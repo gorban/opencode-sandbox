@@ -430,7 +430,7 @@ class ChargedCandidateTests(unittest.TestCase):
             binding, intent.owner, "native-holder", "first-attempt", intent.operation,
             recorded.commit_id, sha256(b"accepted write").hexdigest(), case.wire.packet_sha256,
             intent.grant_commitment, case.wire.endpoint_commitment, _BootMoment(10, "boot", "resume"),
-            recorded, intent.worker_transfer_commitment,
+            recorded, intent.worker_transfer_commitment, sha256(b"native return").hexdigest(),
         )
         raw = case.witness_file.read_bytes()
         journal = charged._ActiveJournalReadback(
@@ -698,10 +698,13 @@ class ChargedCandidateTests(unittest.TestCase):
 
 
 class _PublicationCase:
-    def __init__(self, tests):
-        source = ChargedCandidateTests()
-        tests.addCleanup(source.doCleanups)
-        held, usage, old_bytes = source.fixture(include_journal=True)
+    def __init__(self, tests, *, inputs=None, clock=None):
+        if inputs is None:
+            source = ChargedCandidateTests()
+            tests.addCleanup(source.doCleanups)
+            inputs = source.fixture(include_journal=True)
+        held, usage, old_bytes = inputs
+        self.clock = clock
         candidate = charged._build_charged_candidate(held, usage)
         identities = tuple(ObjectIdentity("fixture-mount", 1, inode, f"object-{inode}") for inode in range(1, 5))
         directory, lock, old, new = identities
@@ -727,7 +730,16 @@ class _PublicationCase:
         self.trace = []
         self.faults = {}
         self.observation = {}
-        self.history_observation = {}
+        # The observer retains source evidence independently of the proposed transition.
+        terminal = [asdict(usage.scope), usage.observer, usage.terminal_association,
+                    usage.units, usage.attempts, usage.usage, usage.terminal_evidence_sha256]
+        encoded = json.dumps(terminal, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        self.history_observation = {
+            "prior": held.witness, "receipt": held.receipt, "spent": spent,
+            "spent_predecessor_sequence": self.spent_predecessor_sequence,
+            "terminal_attribution": usage.terminal_evidence_sha256,
+            "terminal_charge": sha256(b"ordinary-exposure-terminal-charge-v1\0" + encoded + b"\n").hexdigest(),
+        }
         self.read_override = None
         self.live = True
 
@@ -744,12 +756,15 @@ class _PublicationCase:
             f"invocation-{self.owner_count}", f"lease-{self.owner_count}", os.getpid(), current_thread(),
             1000, _BootMoment(1000, f"boot-{self.owner_count}", "resume"),
         ), **lease_changes)
-        self.moment = 0
+        if self.clock is None:
+            self.moment = 0
         ports = publication._Ports(self.current, self.read, self.advance, self.inspect, self.history,
                                    self.sync, self.exchange)
         return publication._PublicationAttempt(self.transition, self.candidate, self.lease, self.fds, ports)
 
     def current(self, lease):
+        if self.clock is not None:
+            return publication._Live(self.lease, self.clock(), self.live)
         self.moment += 1
         moment = replace(lease.cutoff, nanoseconds=self.moment)
         return publication._Live(self.lease, moment, self.live)
@@ -810,11 +825,7 @@ class _PublicationCase:
         self.observe_phase("history")
         if lease is not self.lease:
             raise AssertionError("history used unexpected lease")
-        t = self.transition
-        return replace(publication._HistoryReadback(
-            lease, t.prior, t.receipt, self.spent_predecessor_sequence, t.spent, t.terminal_attribution,
-            t.terminal_charge,
-        ), **self.history_observation)
+        return publication._HistoryReadback(**{"lease": lease, **self.history_observation})
 
     def sync(self, fd):
         event = ("sync", fd, self.phase(self.state))
@@ -841,6 +852,47 @@ class _PublicationCase:
 
 
 class ChargePublicationTests(unittest.TestCase):
+    def test_changed_terminal_cannot_redefine_history_before_publication(self):
+        case = _PublicationCase(self)
+        case.transition = replace(case.transition, terminal_attribution=sha256(b"another terminal").hexdigest())
+        self.refuse(case.attempt())
+        self.assertEqual(case.exchange_count, 0)
+        self.assertFalse(any(event[0] in ("sync", "advance") for event in case.trace))
+
+    def test_phase_v1_preserves_original_receipt_projection(self):
+        transition = _PublicationCase(self).transition
+        legacy_fields = (
+            "binding", "owner_instance", "holder", "attempt", "operation", "durable_spend_receipt",
+            "first_write_receipt", "provider_application_sha256", "grant_commitment", "endpoint_commitment",
+            "accepted_at", "recorded_reservation", "original_worker_transfer_commitment",
+        )
+        record = asdict(transition)
+        receipt = record["receipt"]
+        self.assertEqual(tuple(receipt), (*legacy_fields, "native_return_sha256"))
+        record["receipt"] = {name: receipt[name] for name in legacy_fields}
+        record["prior"]["phase"] = transition.prior.phase.value
+        previous = transition.prior.commit_id
+        values = [previous, record, "prepared", None]
+        encoded = json.dumps(values, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        expected = sha256(b"ordinary-exposure-publication-phase-v1\0" + encoded + b"\n").hexdigest()
+
+        def commitment(**changes):
+            updated = replace(transition, receipt=replace(transition.receipt, **changes))
+            return publication._step_commit(updated, publication._Phase.PREPARED, None, previous)
+
+        self.assertEqual(commitment(), expected)
+        self.assertEqual(commitment(native_return_sha256="c" * 64), expected)
+        for name in legacy_fields:
+            with self.subTest(name=name):
+                self.assertNotEqual(commitment(**{name: None}), expected)
+
+    def test_publication_validates_native_return_even_outside_v1_projection(self):
+        case = _PublicationCase(self)
+        invalid = replace(case.transition.receipt, native_return_sha256="A" * 64)
+        case.transition = replace(case.transition, receipt=invalid)
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace, [])
+
     def refuse(self, attempt):
         with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_charge_publication_refused$") as caught:
             attempt.run()

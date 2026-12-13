@@ -21,11 +21,13 @@ from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
-from oc_claude.text_protocol import _WIRE_BYTES, read_native_turn
+from oc_claude.text_protocol import _WIRE_BYTES, TextWireError, read_native_turn, render_stock_reply
+from oc_google.text_delivery import OriginalWorker, _tcp_identity
 from oc_google.text_protocol import MAX_HTTP_BODY, collect_reply
-from oc_google.text_turn import GoogleTextBinding
+from oc_google.text_turn import GoogleTextBinding, SyntheticGoogleTurn
 from oc_google.tool_continuation import ToolContinuation, TurnBinding
-from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER
+from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER, StreamAborted
+from oc_providers import ordinary_charged_candidate as charged_candidate
 from oc_providers import ordinary_entry_client as entry_client
 from oc_providers import ordinary_entry_transport as transport
 from oc_providers import ordinary_exposure_reservation as reservation
@@ -47,6 +49,7 @@ from oc_providers.catalog import (
     ResolvedLaunchPlan,
     expected_provider_display_name,
 )
+from oc_providers.exposure_accounting import OutstandingDebit
 from oc_providers.contracts import (
     ActiveBinding,
     ExcludedInstance,
@@ -95,7 +98,7 @@ from oc_providers.worker_handoff import (
     receive_original_worker,
     send_original_worker,
 )
-from tests.test_exposure_accounting import _ReservationCase
+from tests.test_exposure_accounting import _PublicationCase, _ReservationCase
 
 
 def ready(kind, label, models, exposure_hold=None):
@@ -1202,11 +1205,11 @@ class _FirstDispatchCase:
         arguments.update(changes)
         return self.dispatch.ready(**arguments)
 
-    def native_pins(self):
+    def native_pins(self, operation="a" * 64):
         google = self.approval.binding.registration.provider == "google"
         return first_dispatch._NativePrompt(
             self.approval.binding, self.observed.request_id, self.observed.event_id, self.observed.transfer_id,
-            "holder-a", "attempt-a", "a" * 64,
+            "holder-a", "attempt-a", operation,
             "session-a" if google else "1" * 32, None if google else "2" * 32,
         )
 
@@ -2014,7 +2017,7 @@ class _FirstWriteWitness:
         return self.head
 
 
-class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
+class _FirstWriteFixture(_FirstWorkerFixture):
     @staticmethod
     def native_wire(kind, literal=b"  caf\xc3\xa9 sandbox  "):
         if kind == "google":
@@ -2023,16 +2026,27 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         return (b'{"type":"user","session":"11111111111111111111111111111111",'
                 b'"challenge":"22222222222222222222222222222222","role":"user","text":"' + literal + b'"}\n')
 
-    def make_write(self, kind="google", *, witness=True, native=True,
-                   captured_transfer_commitment=None, text=None):
-        mode = DiscoveryUiMode.FULL if kind == "google" else DiscoveryUiMode.MINI
+    def compose_write(self, kind, mode, text, raw, clock, cutoff):
+        if mode is None:
+            mode = DiscoveryUiMode.FULL if kind == "google" else DiscoveryUiMode.MINI
         text = self.prompt if text is None else text
         composed, approval, submitted = self.make_composed(kind, mode, prompt=text.encode())
         case = _FirstDispatchCase(
-            composed, approval, submitted, self.make_worker_target(), self.wire(self.request_body(text)),
+            composed, approval, submitted, self.make_worker_target(),
+            self.wire(self.request_body(text)) if raw is None else raw,
         )
+        case.pins = replace(case.pins, cutoff=case.moment(cutoff))
         case.samples.update(write_preflight=case.moment(320), write_return=case.moment(450))
-        operation = "a" * 64
+        if clock is not None:
+            case.current.side_effect = lambda _pins, phase, _prepared: (
+                clock() if phase.startswith("write_") else case.samples[phase]
+            )
+        return case, approval, text
+
+    def make_write(self, kind="google", *, witness=True, native=True,
+                   captured_transfer_commitment=None, text=None, mode=None, raw=None,
+                   operation="a" * 64, transfer_commitment=None, clock=None, cutoff=500):
+        case, approval, text = self.compose_write(kind, mode, text, raw, clock, cutoff)
         stop = Event()
         grant_fence, outer_guard, canonical_guard = Lock(), Lock(), Lock()
         cell = first_dispatch._FirstWriteScopeCell(
@@ -2048,13 +2062,14 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         )
         case.start()
         case.ready()
-        transfer_commitment = sha256(b"original transfer-a").hexdigest()
+        if transfer_commitment is None:
+            transfer_commitment = sha256(b"original transfer-a").hexdigest()
         body_readback = case.body_witness(
             transfer_commitment if captured_transfer_commitment is None else captured_transfer_commitment,
         )
         case.capture(
             body_readback=body_readback if witness else None,
-            native_prompt=case.native_pins() if witness and native else None,
+            native_prompt=case.native_pins(operation) if witness and native else None,
         )
 
         archive = _ReservationCase(self.enterContext(ExitStack()))
@@ -2065,6 +2080,7 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         grant_commitment = first_dispatch._grant_commitment(case.grant.reference)
         intent = replace(
             archive.intent, route=approval.binding, operation=operation, owner=case.pins.owner_instance,
+            generation=approval.binding.registration.generation,
             grant_commitment=grant_commitment,
             submission_commitment=sha256(b"consumed submission").hexdigest(),
             retirement_commitment=sha256(b"discovery retirement").hexdigest(),
@@ -2082,10 +2098,13 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
             archive.authority, intent=intent, wire=archive.approved, cutoff=case.pins.cutoff,
         )
         tick = 320
-        def clock():
+
+        def fixture_clock():
             nonlocal tick
             tick += 1
             return case.moment(tick)
+
+        clock = fixture_clock if clock is None else clock
 
         def current(authority):
             return reservation._Current(authority, clock(), False)
@@ -2168,6 +2187,8 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         offer = first_dispatch._FirstWriteOffer(packet, len(packet), packet_digest)
         return case, held, offer, observed, outer_guard, archive, effects, release_count, phase_calls
 
+
+class OrdinaryFirstProviderWriteTests(_FirstWriteFixture, unittest.TestCase):
     def make_text_result(self, kind="google"):
         case, held, offer, observed, outer, archive, _, _, _ = self.make_write(kind)
         records = []
@@ -2195,13 +2216,14 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
             held.binding, held.owner_instance, held.holder, held.attempt, held.operation, spend_commit,
             first_write, offer.packet_sha256, held.transfer_commitment, held.endpoint_commitment,
         )
-        session = "1" * 32
-        prompt = "2" * 32
         require_total = kind == "google"
+        session = "session-a" if require_total else "1" * 32
+        prompt = "3" if require_total else "2" * 32
+        native_packet_digest = held.local_handoffs[-1]
         policy = text_result._UsagePolicy("synthetic_tokens", 20, 20, require_total)
         origin = text_result._HeldTextResultOrigin(
             receipt, recorded, accepted, held.transfer_commitment, held.cutoff, "app-reader", "response-a",
-            "holder-reader", session, prompt, policy,
+            "holder-reader", session, prompt, policy, native_packet_digest,
         )
         terminal, decoded, observed_total = self.decode_text_result(kind, held.binding.model, session, prompt)
         holder_result = text_result._ObservedTextResult(
@@ -2221,7 +2243,7 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
                                    5 if require_total else None),
         )
         return (origin, text_result._ApplicationTextResult("response-a", app_result),
-                text_result._NativeTextResult(session, prompt, holder_result), case.moment(480))
+                text_result._NativeTextResult(session, prompt, holder_result, native_packet_digest), case.moment(480))
 
     def decode_text_result(self, kind, model, session, prompt):
         parts = ("caf", "é reply")
@@ -2252,6 +2274,15 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         )
         return terminal, decoded, observed_total
 
+    @staticmethod
+    def expected_native_return_digest(receipt, session, correlation, packet_digest):
+        pins = [
+            receipt.binding.registration.provider, receipt.holder, receipt.attempt, receipt.operation,
+            receipt.original_worker_transfer_commitment, session, correlation, packet_digest,
+        ]
+        canonical_json = json.dumps(pins, sort_keys=True, separators=(",", ":"))
+        return sha256(b"ordinary-initial-native-return-v1\0" + canonical_json.encode("ascii") + b"\n").hexdigest()
+
     def test_initial_text_result_matches_both_native_lanes_without_effects(self):
         for kind in ("google", "claude"):
             with self.subTest(kind=kind):
@@ -2264,6 +2295,12 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
                     effect.assert_not_called()
                 literal = "café reply".encode()
                 self.assertIs(matched.receipt, origin.receipt)
+                packet_digest = sha256(self.native_wire(kind, self.prompt.encode())).hexdigest()
+                self.assertEqual(origin.native_packet_sha256, packet_digest)
+                self.assertEqual(native.native_packet_sha256, packet_digest)
+                self.assertEqual(origin.receipt.native_return_sha256, self.expected_native_return_digest(
+                    origin.receipt, native.holder_session, native.prompt_correlation, packet_digest,
+                ))
                 self.assertEqual((matched.text_size, matched.text_sha256), (len(literal), sha256(literal).hexdigest()))
                 self.assertEqual((matched.usage.input_count, matched.usage.output_count), (3, 2))
                 self.assertIs(matched.application_terminal, app.observed.terminal)
@@ -2272,6 +2309,8 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
                                  matched.application_terminal.terminal_sha256)
                 self.assertNotEqual(matched.application_terminal.transcript_sha256,
                                     matched.native_terminal.transcript_sha256)
+                self.assertEqual(repr(origin), "_HeldTextResultOrigin(<redacted>)")
+                self.assertEqual(repr(native), "_NativeTextResult(<redacted>)")
                 self.assertEqual(repr(matched), "_MatchedTextResult(<redacted>)")
 
     def assert_text_result_refused(self, origin, app, native, now):
@@ -2279,6 +2318,88 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
             with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_result_refused$"):
                 text_result._match_initial_text_result(origin, app, native, now)
             send.assert_not_called()
+
+    def test_initial_text_result_refuses_jointly_crossed_native_session_or_challenge(self):
+        for kind, change in (
+            ("google", {"holder_session": "session-b"}),
+            ("claude", {"prompt_correlation": "3" * 32}),
+        ):
+            with self.subTest(kind=kind):
+                origin, app, native, now = self.make_text_result(kind)
+                self.assert_text_result_refused(replace(origin, **change), app, replace(native, **change), now)
+
+    def test_initial_text_result_refuses_crossed_native_packet_or_receipt_digest(self):
+        different_digest = sha256(b"unrelated native packet").hexdigest()
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                origin, app, native, now = self.make_text_result(kind)
+                other_origin = replace(origin, native_packet_sha256=different_digest)
+                other_native = replace(native, native_packet_sha256=different_digest)
+                self.assert_text_result_refused(other_origin, app, native, now)
+                self.assert_text_result_refused(origin, app, other_native, now)
+                self.assert_text_result_refused(other_origin, app, other_native, now)
+                wrong_receipt = replace(origin.receipt, native_return_sha256=different_digest)
+                self.assert_text_result_refused(replace(origin, receipt=wrong_receipt), app, native, now)
+
+    def test_initial_text_result_refuses_malformed_native_pins_before_equality(self):
+        class ForeignString(str):
+            __eq__ = Mock(side_effect=AssertionError("compared malformed primitive"))
+            __ne__ = Mock(side_effect=AssertionError("compared malformed primitive"))
+
+        origin, app, native, now = self.make_text_result()
+        for field, value in (
+            ("holder_session", None), ("prompt_correlation", 3), ("native_packet_sha256", None),
+            ("native_packet_sha256", "A" * 64), ("native_packet_sha256", "0" * 63),
+            ("holder_session", ForeignString(native.holder_session)),
+            ("prompt_correlation", ForeignString(native.prompt_correlation)),
+            ("native_packet_sha256", ForeignString(native.native_packet_sha256)),
+        ):
+            with self.subTest(field=field, value_type=type(value)):
+                self.assert_text_result_refused(replace(origin, **{field: value}), app, native, now)
+                self.assert_text_result_refused(origin, app, replace(native, **{field: value}), now)
+        for value in (None, ForeignString(origin.receipt.native_return_sha256)):
+            receipt = replace(origin.receipt, native_return_sha256=value)
+            self.assert_text_result_refused(replace(origin, receipt=receipt), app, native, now)
+        for record, field in (
+            (origin, "native_packet_sha256"), (native, "native_packet_sha256"), (origin.receipt, "native_return_sha256"),
+        ):
+            with self.subTest(record=type(record), missing=field):
+                missing = replace(record)
+                object.__delattr__(missing, field)
+                if record is origin:
+                    self.assert_text_result_refused(missing, app, native, now)
+                elif record is native:
+                    self.assert_text_result_refused(origin, app, missing, now)
+                else:
+                    self.assert_text_result_refused(replace(origin, receipt=missing), app, native, now)
+        for comparison in (ForeignString.__eq__, ForeignString.__ne__):
+            comparison.assert_not_called()
+
+    def test_native_return_commitment_refuses_invalid_provider_and_correlation_pins(self):
+        class ForeignString(str):
+            __eq__ = Mock(side_effect=AssertionError("compared malformed primitive"))
+            __ne__ = Mock(side_effect=AssertionError("compared malformed primitive"))
+
+        google = {
+            "provider": "google", "holder": "holder-a", "attempt": "attempt-a", "operation": "a" * 64,
+            "worker_transfer_commitment": "b" * 64, "session": "session-a", "correlation": "3",
+            "packet_sha256": "c" * 64,
+        }
+        claude = {**google, "provider": "claude", "session": "1" * 32, "correlation": "2" * 32}
+        invalid = (
+            (google, {"provider": "openai"}), (google, {"provider": ForeignString("google")}),
+            (google, {"holder": None}), (google, {"attempt": "invalid attempt"}),
+            (google, {"correlation": "4"}), (google, {"correlation": ForeignString("3")}),
+            (google, {"worker_transfer_commitment": "B" * 64}),
+            (claude, {"session": "g" * 32}), (claude, {"correlation": "2" * 31}),
+            (claude, {"correlation": "1" * 32}),
+        )
+        for pins, change in invalid:
+            with self.subTest(provider=pins["provider"], field=tuple(change)):
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                    first_dispatch._native_return_commitment(**{**pins, **change})
+        for comparison in (ForeignString.__eq__, ForeignString.__ne__):
+            comparison.assert_not_called()
 
     def test_initial_text_result_refuses_crossed_origin_even_for_equal_text(self):
         origin, app, native, now = self.make_text_result()
@@ -2345,6 +2466,7 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
             scope.application_request_sha256, scope.worker_transfer_commitment, scope.operation,
             scope.reservation_commit, scope.first_write_receipt, scope.endpoint_commitment,
             origin.receipt.grant_commitment, record.file_sha256, record.frame_sha256, record.pool.snapshot_digest,
+            origin.native_packet_sha256, origin.receipt.native_return_sha256,
         )
         for index, digest in enumerate(origin_digests):
             with self.subTest(observer="application", origin_digest=index):
@@ -2368,14 +2490,30 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         transfer_alias = replace(origin, worker_transfer_commitment=scope.endpoint_commitment, receipt=replace(
             origin.receipt, original_worker_transfer_commitment=scope.endpoint_commitment,
         ))
+        packet_alias = replace(origin, native_packet_sha256=scope.application_request_sha256)
         for label, changed, changed_scope in (
             ("operation", operation_alias, replace(scope, operation=record.operation)),
             ("worker transfer", transfer_alias, replace(scope, worker_transfer_commitment=scope.endpoint_commitment)),
+            ("native packet", packet_alias, scope),
         ):
             with self.subTest(label=label):
+                digest = self.expected_native_return_digest(
+                    changed.receipt, changed.holder_session, changed.prompt_correlation, changed.native_packet_sha256,
+                )
+                changed = replace(changed, receipt=replace(changed.receipt, native_return_sha256=digest))
                 changed_app = replace(app, observed=replace(app.observed, scope=changed_scope))
-                changed_native = replace(native, observed=replace(native.observed, scope=changed_scope))
+                changed_native = replace(native, observed=replace(native.observed, scope=changed_scope),
+                                         native_packet_sha256=changed.native_packet_sha256)
                 self.assert_text_result_refused(changed, changed_app, changed_native, now)
+
+        for digest in (scope.application_request_sha256, origin.native_packet_sha256):
+            aliased_receipt = replace(origin.receipt, native_return_sha256=digest)
+            aliased_origin = replace(origin, receipt=aliased_receipt)
+            with self.subTest(aliased_receipt_digest=digest):
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_result_refused$"):
+                    text_result._validate_result_identities(
+                        aliased_origin, scope, app.observed.terminal, native.observed.terminal,
+                    )
 
     def test_initial_text_result_refuses_route_binding_digests_as_reply_evidence(self):
         origin, app, native, now = self.make_text_result()
@@ -2488,7 +2626,9 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
                 self.assertEqual(commitment.packet_sha256, expected)
                 self.assertEqual(held.local_handoffs[-1], expected)
                 self.assertNotEqual(offer.packet_sha256, expected)
-                self.assertEqual(set(commitment.__slots__), {"holder", "attempt", "operation", "packet_sha256"})
+                self.assertEqual(set(commitment.__slots__), {
+                    "holder", "attempt", "operation", "packet_sha256", "native_return_sha256",
+                })
                 self.assertEqual(repr(commitment), "_NativePromptCommitment(<redacted>)")
                 self.assertEqual(repr(case.native_pins()), "_NativePrompt(<redacted>)")
                 with outer:
@@ -2663,6 +2803,33 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
                     return validate_acceptance(replace(attempt, sealed=sealed), accepted)
 
                 with outer, patch.object(first_dispatch, "_validate_acceptance", validate_with_other_readback):
+                    with self.assertRaises(first_dispatch._FirstWriteUncertain):
+                        case.dispatch.write_first(held, offer, observed)
+                self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                self.assertEqual(case.dispatch._quarantine.durable_spend_receipt, archive.witness.head.commit_id)
+                self.assertEqual(effects, [offer.packet])
+                self.assertEqual(releases, [True])
+
+    def test_acceptance_quarantines_changed_sealed_native_return_commitment(self):
+        for fault, change in (
+            ("missing", lambda _: None),
+            ("wrong holder", lambda commitment: replace(commitment, holder="other-holder")),
+            ("malformed packet", lambda commitment: replace(commitment, packet_sha256="invalid")),
+            ("crossed packet", lambda commitment: replace(commitment, packet_sha256="d" * 64)),
+            ("malformed return digest", lambda commitment: replace(commitment, native_return_sha256="invalid")),
+            ("copied packet digest", lambda commitment: replace(
+                commitment, native_return_sha256=commitment.packet_sha256,
+            )),
+        ):
+            with self.subTest(fault=fault):
+                case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                validate_acceptance = first_dispatch._validate_acceptance
+
+                def validate_with_changed_commitment(attempt, accepted):
+                    sealed = replace(attempt.sealed, native_prompt=change(attempt.sealed.native_prompt))
+                    return validate_acceptance(replace(attempt, sealed=sealed), accepted)
+
+                with outer, patch.object(first_dispatch, "_validate_acceptance", validate_with_changed_commitment):
                     with self.assertRaises(first_dispatch._FirstWriteUncertain):
                         case.dispatch.write_first(held, offer, observed)
                 self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
@@ -10446,6 +10613,568 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
             self.assertTrue(raised.exception.__suppress_context__)
         self.assertEqual(scope.connection.fileno(), -1)
         self.assertEqual(peer.recv(128), b"")
+
+
+class OrdinaryFullTextReturnTests(_HandoffFixture, _FirstWriteFixture, unittest.TestCase):
+    prompt = "Reply with exactly: ok"
+
+    def open_worker(self, kind):
+        _, _, _, approval = self.make_case(kind, DiscoveryUiMode.FULL)
+        self.binding = replace(self.binding, scoped_id=approval.binding.scoped_id,
+                               worker_incarnation=approval.binding.worker_incarnation)
+        self.listener.close()
+        port = self.binding.listening_port
+        identity = _tcp_identity(self.accepted, port)
+        request = self.wire(self.request_body())
+        self.worker.sendall(request)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            relayed = pool.submit(
+                send_original_worker, self.relay, self.accepted, self.binding, self.key, deadline=self.deadline,
+            )
+            peer = self.enterContext(self.receive())
+            relayed.result(timeout=3)
+        self.assertEqual(self.accepted.fileno(), -1)
+        self.assertFalse(os.get_inheritable(peer.fileno()))
+        self.assertEqual(_tcp_identity(peer, port), identity)
+        peer.setblocking(False)
+        self.original = OriginalWorker(peer, port, identity)
+        raw = self.original.read_request(self.deadline, self.original.checkpoint)
+        self.assertEqual(raw, request)
+        self.assertFalse(select.select([peer], [], [], 0)[0])
+        transfer_record = [self.binding.scoped_id, self.binding.worker_incarnation, self.binding.relay_incarnation,
+                           "transfer-a", RELAY_PORT_MIN, port, *identity, sha256(raw).hexdigest()]
+        self.transfer = self.commitment(b"fixture-original-worker-v1", transfer_record)
+        self.identity = identity
+        return raw
+
+    @staticmethod
+    def commitment(domain, record):
+        payload = json.dumps(record, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        return sha256(domain + b"\0" + payload + b"\n").hexdigest()
+
+    def clock(self):
+        self.tick += 1
+        return composer._BootMoment(self.tick, "test-boot", "resume-a")
+
+    def write(self, kind):
+        self.tick = 320
+        raw = self.open_worker(kind)
+        operation = sha256(b"fixture Full fixed-ok operation").hexdigest()
+        case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write(
+            kind, mode=DiscoveryUiMode.FULL, raw=raw, operation=operation,
+            transfer_commitment=self.transfer, clock=self.clock, cutoff=2000,
+        )
+        self.held, self.archive, self.effects = held, archive, effects
+        self.committed = None
+        self.delivered = False
+        records = []
+        record_possible_send = reservation.record_possible_send
+
+        def observe_reservation(loan, intent, wire):
+            recorded = record_possible_send(loan, intent, wire)
+            records.append(recorded)
+            return recorded
+
+        with outer, patch.object(reservation, "record_possible_send", observe_reservation):
+            self.receipt = case.dispatch.write_first(held, offer, observed)
+        self.assertEqual(effects, [offer.packet])
+        self.assertEqual(releases, [True])
+        self.assertEqual(archive.witness.phases.count("complete"), 1)
+        self.recorded, = records
+        acceptance = held.ports.observe_acceptance()
+        key = active_turn._TurnKey(
+            held.binding, held.owner_instance, held.holder, held.attempt, held.grant_commitment,
+            held.endpoint_commitment,
+        )
+        spend = archive.witness.head.commit_id
+        first_write = first_dispatch._first_write_acceptance_receipt(acceptance)
+        self.accepted = active_turn._AcceptedSpend(key, spend, first_write, sha256(effects[0]).hexdigest(),
+                                                   acceptance.accepted_at)
+        self.scope = text_result._ResultScope(
+            held.binding, held.owner_instance, held.holder, held.attempt, operation, spend, first_write,
+            self.accepted.provider_application_sha256, self.transfer, held.endpoint_commitment,
+        )
+        receipt = self.receipt
+        self.assertIs(receipt.recorded_reservation, self.recorded)
+        self.assertEqual(
+            (receipt.binding, receipt.owner_instance, receipt.holder, receipt.attempt, receipt.operation,
+             receipt.grant_commitment, receipt.endpoint_commitment, receipt.original_worker_transfer_commitment,
+             receipt.durable_spend_receipt, receipt.first_write_receipt, receipt.provider_application_sha256,
+             receipt.accepted_at),
+            (key.binding, key.owner, key.holder, key.attempt, operation, key.grant_commitment,
+             key.endpoint_commitment, self.transfer, spend, first_write,
+             self.accepted.provider_application_sha256, acceptance.accepted_at),
+        )
+        self.assertEqual(case.composed.selection.context.placement.ui_mode, DiscoveryUiMode.FULL)
+        self.assertEqual((receipt.binding.scoped_id, receipt.binding.worker_incarnation),
+                         (self.binding.scoped_id, self.binding.worker_incarnation))
+        self.assertEqual(held.transfer_commitment, self.transfer)
+        self.session, self.correlation = ("session-a", "3") if kind == "google" else ("1" * 32, "2" * 32)
+        self.packet = sha256(self.native_wire(kind, b"Reply with exactly: ok")).hexdigest()
+        self.assertEqual(held.local_handoffs[-1], self.packet)
+        expected = self.commitment(b"ordinary-initial-native-return-v1", [
+            kind, key.holder, key.attempt, operation, self.transfer, self.session, self.correlation, self.packet,
+        ])
+        self.assertEqual(receipt.native_return_sha256, expected)
+
+    @staticmethod
+    def native_frames(kind, session, correlation, model, answer, fault):
+        if kind == "google":
+            delta = {"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
+                                                 "content": {"type": "text", "text": answer}},
+            }}
+            terminal = {"jsonrpc": "2.0", "id": 4 if fault == "id" else 3, "result": {
+                "stopReason": "end_turn", "usage": {"inputTokens": 2, "outputTokens": 1, "totalTokens": 3},
+            }}
+        else:
+            route = {"session": session, "challenge": correlation, "model": model}
+            delta = {"type": "delta", **route, "role": "assistant", "text": answer}
+            terminal = {"type": "result", **route, "stop": "end_turn", "tool_calls": int(fault == "tool"),
+                        "input_tokens": 2, "output_tokens": 2 if fault == "usage" else 1}
+        frames = (delta,) if fault == "incomplete" else (delta, terminal)
+        if fault == "extra":
+            frames += (delta,)
+        return tuple(json.dumps(frame, separators=(",", ":")).encode() + b"\n" for frame in frames)
+
+    def decode_reply(self, kind, answer, fault):
+        model = self.held.binding.model
+        frames = self.native_frames(kind, self.session, self.correlation, model, answer, fault)
+        transcript = b"".join(frames)
+        if kind == "google":
+            reply = collect_reply(transcript, session_id=self.session, prompt_limit=4, output_limit=4)
+            total = json.loads(frames[-1])["result"]["usage"]["totalTokens"]
+        else:
+            reply = read_native_turn(iter(frames), session=self.session, challenge=self.correlation,
+                                     model=model, max_input=4, max_output=4)
+            total = None
+            self.assertEqual(reply.terminal_digest, sha256(frames[-1]).hexdigest())
+        terminal = text_result._TerminalResult(
+            "native-terminal", sha256(transcript).hexdigest(), sha256(frames[-1]).hexdigest(),
+        )
+        usage = text_result._TextUsage("tokens", reply.input_tokens, reply.output_tokens, total)
+        observed = text_result._ObservedTextResult(
+            self.scope, "native-observer", terminal, self.clock(), True, 1, 0, 0, 0, 0, 0,
+            reply.text.encode(), usage,
+        )
+        return reply, text_result._NativeTextResult(self.session, self.correlation, observed, self.packet)
+
+    def observe_result(self, kind, answer="ok", fault=None):
+        # Separate fixture records represent independent producers.
+        application_wire = b'{"reply":"ok","input":2,"output":1,"siblings":0,"terminal":"app-terminal"}'
+        application = json.loads(application_wire)
+        self.assertEqual(application["siblings"], 0)
+        app_digest = sha256(application_wire).hexdigest()
+        terminal = text_result._TerminalResult(application["terminal"], app_digest, app_digest)
+        retired = Event()
+
+        def observe(key, ordinal):
+            self.assertEqual(key, self.accepted.key)
+            self.assertTrue(self.held.grant_fence.locked())
+            state = active_turn._ObservedState
+            # This fixture owner has only these two observations and no second child.
+            self.assertIn(ordinal, (1, 2))
+            if ordinal == 1:
+                return active_turn._TurnObservation(self.accepted, ordinal, state.ACTIVE, self.clock(), None)
+            self.assertTrue(retired.is_set())
+            independently_seen = active_turn._Terminal("app-terminal", sha256(application_wire).hexdigest())
+            return active_turn._TurnObservation(self.accepted, ordinal, state.TERMINAL, self.clock(), independently_seen)
+
+        with self.held.grant_fence:
+            view = active_turn._open_active_turn(
+                self.accepted, cutoff=self.held.cutoff, stop=self.held.stop, clock=self.clock, observe=observe,
+            )
+        self.addCleanup(view.close)
+        require_total = kind == "google"
+        observed = text_result._ObservedTextResult(
+            self.scope, "app-observer", terminal, self.clock(), True, 1, 0, 0, 0, 0, 0,
+            application["reply"].encode(), text_result._TextUsage("tokens", application["input"],
+                                                                   application["output"], 3 if require_total else None),
+        )
+        self.app = text_result._ApplicationTextResult("fallback-free-response", observed)
+        self.reply, native = self.decode_reply(kind, answer, fault)
+        retired.set()  # Complete native transcript and disposable synthetic holder/peer.
+        with self.held.grant_fence:
+            terminal_input = "crossed-terminal" if fault == "terminal" else terminal.terminal_id
+            view.confirm_terminal(self.accepted.key, active_turn._Terminal(terminal_input, app_digest))
+            with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_active_turn_refused$"):
+                view.check(self.accepted.key)
+        origin = text_result._HeldTextResultOrigin(
+            self.receipt, self.recorded, self.accepted, self.transfer, self.held.cutoff, "app-observer",
+            "fallback-free-response", "native-observer", self.session, self.correlation,
+            text_result._UsagePolicy("tokens", 4, 4, require_total), self.held.local_handoffs[-1],
+        )
+        if fault == "crossed":
+            claims = {"holder_session": "session-b"} if kind == "google" else {"prompt_correlation": "3" * 32}
+            origin, native = replace(origin, **claims), replace(native, **claims)
+        return text_result._match_initial_text_result(origin, self.app, native, self.clock())
+
+    def charge_inputs(self, fault=None):
+        raw = self.archive.witness_file.read_bytes()
+        head = self.archive.witness.readback()
+        intent, scope, recorded = self.archive.intent, self.scope, self.recorded
+        limits = self.archive.authority.limits
+        journal = charged_candidate._ActiveJournalReadback(
+            recorded.pool, intent.cohort, sha256(raw).hexdigest(), sha256(raw[len(self.archive.base):]).hexdigest(),
+        )
+        debit = OutstandingDebit(intent.operation, recorded.pool.epoch, intent.attempts, intent.reserved_usage, True)
+        snapshot = replace(self.archive.snapshot, binding=recorded.pool, outstanding=(debit,))
+        held = charged_candidate._HeldCharge(
+            self.receipt, recorded, intent, head, journal, snapshot, limits, self.archive.authority.rule_limits,
+            "charge-observer", "fallback-free-response", "tokens",
+        )
+        charge_scope = charged_candidate._ChargeScope(
+            scope.binding, scope.owner, scope.holder, scope.attempt, scope.endpoint_commitment,
+            scope.worker_transfer_commitment, scope.first_write_receipt, scope.application_request_sha256,
+            scope.operation, scope.reservation_commit, recorded.pool, journal.file_sha256, journal.frame_sha256,
+        )
+        # The usage observer's evidence is independent of both reply decoders.
+        bill = json.loads(b'{"input":2,"output":1,"attempts":1,"association":"fallback-free-response"}')
+        reported = self.app.observed.usage
+        self.assertEqual((bill["input"], bill["output"]), (reported.input_count, reported.output_count))
+        self.assertEqual(bill["association"], self.app.response_association)
+        usage = charged_candidate._ChargedUsage(
+            charge_scope, "charge-observer", bill["association"], "tokens", bill["attempts"],
+            bill["input"] + bill["output"], self.app.observed.terminal.terminal_sha256,
+        )
+        if fault == "amount":
+            usage = replace(usage, usage=5)
+        if fault == "identity":
+            usage = replace(usage, scope=replace(charge_scope, attempt="crossed-attempt"))
+        if fault == "journal":
+            held = replace(held, journal=replace(journal, frame_sha256=sha256(b"prior frame").hexdigest()))
+        return held, usage, raw
+
+    def charge(self, fault=None):
+        case = _PublicationCase(self, inputs=self.charge_inputs(fault), clock=self.clock)
+        self.publication = case
+        if fault == "history":
+            case.history_observation["terminal_attribution"] = sha256(b"crossed terminal").hexdigest()
+        if fault == "sync":
+            case.faults[("sync", 44, "recorded")] = False
+        if fault == "exchange":
+            case.faults[("exchange", "exchange_armed")] = (True, OSError("uncertain exchange"))
+        if fault == "committed readback":
+            case.faults[("advance", "committed")] = (False, True)
+        evidence = case.attempt(cutoff=self.held.cutoff).run()
+        readback = case.read()
+        pair = case.inspect(case.fds, ("exposure.lock", reservation._JOURNAL, "ordinary-exposure-next-v1.jsonl"),
+                            131_073)
+        self.assertEqual(case.phase(readback), "committed")
+        self.assertEqual(evidence.witness_commit, readback.history[-1].commit)
+        self.assertEqual(readback.transition.receipt.operation, self.held.operation)
+        self.assertEqual(readback.transition.terminal_attribution, self.app.observed.terminal.terminal_sha256)
+        self.assertEqual(evidence.operation, self.held.operation)
+        self.assertEqual(evidence.terminal_charge, readback.transition.terminal_charge)
+        self.assertEqual(evidence.terminal_charge, case.candidate.terminal_charge_commitment)
+        self.assertEqual(evidence.after, case.candidate.after)
+        self.assertEqual((evidence.active, evidence.retained), (pair.active, pair.stage))
+        self.assertEqual((evidence.active, evidence.retained),
+                         (case.transition.new.identity, case.transition.old.identity))
+        self.assertEqual(case.exchange_count, 1)
+        effects = [entry for entry in case.trace if entry[0] in {"sync", "exchange"}]
+        self.assertEqual(effects, [("sync", 44, "recorded"), ("sync", 41, "recorded"), ("exchange", "exchange_armed"),
+                                   ("sync", 44, "exchange_armed-inspection"), ("sync", 41, "exchange_armed-inspection")])
+        self.assertEqual(sha256(pair.new_bytes).hexdigest(), case.candidate.base_sha256)
+        successor = json.loads(pair.new_bytes)
+        self.assertEqual(successor["outstanding"], [])
+        debit, = successor["settled"]
+        self.assertEqual((debit["operation"], debit["outcome"], debit["attempts"], debit["usage"]),
+                         (self.held.operation, "verified_charged", 1, 3))
+        self.committed = readback
+
+    def require_delivery_current(self, worker):
+        moment = self.clock()
+        cutoff = self.held.cutoff
+        if not (worker is self.original and self.held.transfer_commitment == self.transfer
+                and not self.held.stop.is_set() and moment.nanoseconds < cutoff.nanoseconds
+                and moment.boot_id == cutoff.boot_id and moment.resume_epoch == cutoff.resume_epoch
+                and time.monotonic() < min(self.deadline, self.held.grant._deadline)
+                and self.committed is not None and self.publication.read() is self.committed
+                and self.publication.active_new):
+            raise StreamAborted("fixture_delivery_currentness")
+        try:
+            self.assertEqual(self.held.fence_current(), self.receipt.binding)
+        except ProviderIntegrityError:
+            raise StreamAborted("fixture_delivery_currentness") from None
+
+    def require_unspent_delivery(self, worker):
+        self.require_delivery_current(worker)
+        if self.delivered:
+            raise StreamAborted("fixture_delivery_spent")
+        worker.checkpoint()
+        self.assertFalse(select.select([self.worker], [], [], 0)[0])
+
+    def deliver(self, kind, result, worker=None, *, stop_after_burn=False):
+        if worker is None:
+            worker = self.original
+        with self.held.grant_fence:
+            self.require_unspent_delivery(worker)
+        self.assertIs(result.receipt, self.receipt)
+        self.assertEqual((result.text_size, result.text_sha256, self.reply.text.encode()),
+                         (2, sha256(b"ok").hexdigest(), b"ok"))
+        model = self.held.binding.model
+        if kind == "google":
+            encoder = SimpleNamespace(_binding=SimpleNamespace(model=model))
+            wire, usage = SyntheticGoogleTurn._encode_reply(encoder, self.reply)
+            self.assertEqual(usage, (2, 1, 3))
+        else:
+            wire = render_stock_reply(self.reply, response_id="3" * 32, model=model)
+        self.rendered = wire
+        expected = len(wire), sha256(wire).hexdigest()
+        with self.held.grant_fence:
+            self.require_unspent_delivery(worker)
+            self.delivered = True
+        if stop_after_burn:
+            self.held.stop.set()
+        # The submit method acquires the same fence per slice. The inter-slice
+        # wait checkpoint also checks the fence, so it needs a separate wrapper.
+        fence = self.held.grant_fence
+        inside_fence = False
+
+        @contextmanager
+        def submission_fence():
+            nonlocal inside_fence
+            with fence:
+                inside_fence = True
+                try:
+                    yield
+                finally:
+                    inside_fence = False
+
+        def checkpoint():
+            if inside_fence:
+                self.require_delivery_current(worker)
+            else:
+                with fence:
+                    self.require_delivery_current(worker)
+
+        sent = worker.submit(wire, deadline=self.deadline, fence=submission_fence, checkpoint=checkpoint)
+        with fence:
+            self.require_delivery_current(worker)
+            worker.verify_submitted_socket()
+            self.assertEqual((sent.worker_cookie, sent.worker_peer_port), self.identity)
+            self.assertEqual((sent.byte_count, sent.sha256), expected)
+        return sent
+
+    def worker_readback(self):
+        self.original.close()
+        with self.worker.makefile("rb") as output:
+            raw = output.read(65_537)
+            self.assertLessEqual(len(raw), 65_536)
+            self.assertEqual(output.read(1), b"")
+        return raw
+
+    def decode_http_sse(self, raw):
+        headers, chunks = raw.split(b"\r\n\r\n", 1)
+        self.assertTrue(headers.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertIn(b"transfer-encoding: chunked", headers.lower())
+        payload = b""
+        while chunks != b"0\r\n\r\n":
+            count, chunks = chunks.split(b"\r\n", 1)
+            size = int(count, 16)
+            self.assertGreater(size, 0)
+            self.assertEqual(chunks[size:size + 2], b"\r\n")
+            payload += chunks[:size]
+            chunks = chunks[size + 2:]
+        self.assertTrue(payload.endswith(b"\n\n"))
+        frames = []
+        for frame in payload[:-2].split(b"\n\n"):
+            event, data = frame.split(b"\n")
+            self.assertTrue(event.startswith(b"event: "))
+            self.assertTrue(data.startswith(b"data: "))
+            value = json.loads(data[6:])
+            self.assertEqual(event[7:].decode(), value["type"])
+            frames.append(value)
+        return frames
+
+    def assert_stock_reply(self, raw):
+        frames = self.decode_http_sse(raw)
+        self.assertEqual([frame["type"] for frame in frames], [
+            "response.created", "response.output_item.added", "response.content_part.added",
+            "response.output_text.delta", "response.output_text.done", "response.content_part.done",
+            "response.output_item.done", "response.completed",
+        ])
+        head, added, _, delta, done, part, item, completed = frames
+        response = completed["response"]
+        message, = response["output"]
+        content, = message["content"]
+        self.assertEqual(response["id"], head["response"]["id"])
+        self.assertEqual(response["model"], self.held.binding.model)
+        self.assertEqual(response["status"], "completed")
+        self.assertEqual((delta["delta"], done["text"], part["part"]["text"], content["text"]), ("ok",) * 4)
+        self.assertEqual({added["item"]["id"], delta["item_id"], done["item_id"], item["item"]["id"]},
+                         {message["id"]})
+        self.assertEqual((message["role"], message["type"], content["type"]), ("assistant", "message", "output_text"))
+        self.assertEqual(response["usage"], {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3})
+
+    def run_full_case(self, kind):
+        self.write(kind)
+        result = self.observe_result(kind)
+        self.charge()
+        sent = self.deliver(kind, result)
+        raw = self.worker_readback()
+        self.assertEqual((len(raw), sha256(raw).hexdigest()), (sent.byte_count, sent.sha256))
+        self.assert_stock_reply(raw)
+        self.assertEqual(len(self.effects), 1)
+
+    def test_google_full_settles_and_replies_on_original_worker(self):
+        self.run_full_case("google")
+
+    def test_claude_full_settles_and_replies_on_original_worker(self):
+        self.run_full_case("claude")
+
+    def test_wrong_native_reply_leaves_charge_committed_without_delivery(self):
+        self.write("google")
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_result_refused$"):
+            self.observe_result("google", "no")
+        self.charge()
+        self.assertEqual(self.worker_readback(), b"")
+        self.assertEqual(len(self.effects), 1)
+
+    def assert_crossed_return_withheld(self, kind):
+        self.write(kind)
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_result_refused$"):
+            self.observe_result(kind, fault="crossed")
+        self.assertEqual(self.worker_readback(), b"")
+        self.assertEqual(len(self.effects), 1)
+
+    def test_crossed_google_session_emits_nothing(self):
+        self.assert_crossed_return_withheld("google")
+
+    def test_crossed_claude_challenge_emits_nothing(self):
+        self.assert_crossed_return_withheld("claude")
+
+    def test_stale_or_foreign_owner_cannot_render_after_charge(self):
+        self.write("google")
+        result = self.observe_result("google")
+        self.charge()
+        with patch.object(first_dispatch, "getpid", return_value=os.getpid() + 1):
+            with self.assertRaisesRegex(StreamAborted, "^fixture_delivery_currentness$"):
+                self.deliver("google", result)
+        self.tick = self.held.cutoff.nanoseconds - 1
+        self.assert_delivery_stays_closed("google", result)
+        self.assertFalse(hasattr(self, "rendered"))
+
+    def test_stop_after_delivery_burn_writes_nothing_and_cannot_retry(self):
+        self.write("claude")
+        result = self.observe_result("claude")
+        self.charge()
+        with patch.object(self.original, "_send", wraps=self.original._send) as send:
+            with self.assertRaises(StreamAborted):
+                self.deliver("claude", result, stop_after_burn=True)
+            self.assertTrue(self.delivered)
+            # Even if STOP were incorrectly cleared, the opportunity stays spent.
+            self.held.stop.clear()
+            with self.assertRaisesRegex(StreamAborted, "^fixture_delivery_spent$"):
+                self.deliver("claude", result)
+            send.assert_not_called()
+        self.assertEqual(self.worker_readback(), b"")
+        self.assertEqual(len(self.effects), 1)
+
+    def test_partial_send_and_stop_leave_only_the_prefix(self):
+        self.write("google")
+        result = self.observe_result("google")
+        self.charge()
+        send = self.original._send
+
+        def short_send(view):
+            count = send(view[:13])
+            self.assertEqual(count, 13)
+            self.held.stop.set()
+            return count
+
+        with patch.object(self.original, "_send", side_effect=short_send) as write_slice:
+            with self.assertRaises(StreamAborted):
+                self.deliver("google", result)
+            write_slice.assert_called_once()
+        self.assertEqual(self.worker_readback(), self.rendered[:13])
+        self.assertEqual(len(self.effects), 1)
+
+    def test_wrong_worker_receives_no_reply(self):
+        self.write("claude")
+        result = self.observe_result("claude")
+        self.charge()
+        sibling = _HandoffFixture()
+        sibling.addCleanup = self.addCleanup
+        sibling.setUp()
+        port = sibling.binding.listening_port
+        sibling.accepted.setblocking(False)
+        other = OriginalWorker(sibling.accepted, port, _tcp_identity(sibling.accepted, port))
+        sibling.worker.sendall(self.wire(self.request_body()))
+        self.assertEqual(other.read_request(sibling.deadline, other.checkpoint), self.wire(self.request_body()))
+        with self.assertRaisesRegex(StreamAborted, "^fixture_delivery_currentness$"):
+            self.deliver("claude", result, other)
+        other.close()
+        self.assertEqual(sibling.worker.recv(1), b"")
+        self.assertEqual(self.worker_readback(), b"")
+
+
+    def assert_delivery_stays_closed(self, kind, result):
+        with patch.object(self.original, "_send", wraps=self.original._send) as send:
+            with self.assertRaisesRegex(StreamAborted, "^fixture_delivery_currentness$"):
+                self.deliver(kind, result)
+            send.assert_not_called()
+        self.assertFalse(self.delivered)
+        self.assertEqual(self.worker_readback(), b"")
+        self.assertEqual(len(self.effects), 1)
+
+    def test_missing_or_invalid_charge_cannot_unlock_delivery(self):
+        self.write("google")
+        result = self.observe_result("google")
+        for fault in ("amount", "identity", "journal"):
+            with self.subTest(fault=fault):
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_charged_candidate_refused$"):
+                    self.charge(fault)
+        self.assert_delivery_stays_closed("google", result)
+
+    def test_ambiguous_publication_cannot_unlock_delivery(self):
+        self.write("claude")
+        result = self.observe_result("claude")
+        for fault, expected_exchanges in (("history", 0), ("sync", 0), ("exchange", 1), ("committed readback", 1)):
+            with self.subTest(fault=fault):
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_charge_publication_refused$"):
+                    self.charge(fault)
+                self.assertEqual(self.publication.exchange_count, expected_exchanges)
+                self.assertIsNone(self.committed)
+        self.assert_delivery_stays_closed("claude", result)
+
+    def test_failed_final_socket_readback_remains_spent_after_charge_recovery(self):
+        self.write("google")
+        result = self.observe_result("google")
+        self.charge()
+        with patch.object(self.original, "verify_submitted_socket", side_effect=StreamAborted("lost readback")):
+            with self.assertRaisesRegex(StreamAborted, "lost readback"):
+                self.deliver("google", result)
+        recovered = self.publication.attempt(cutoff=self.held.cutoff).run()
+        self.assertEqual(recovered.witness_commit, self.committed.history[-1].commit)
+        self.assertEqual(self.publication.exchange_count, 1)
+        with self.assertRaisesRegex(StreamAborted, "^fixture_delivery_spent$"):
+            self.deliver("google", result)
+        self.assertEqual(self.worker_readback(), self.rendered)
+        self.assertEqual(len(self.effects), 1)
+
+    def test_incomplete_extra_and_wrong_id_native_frames_emit_nothing(self):
+        self.write("google")
+        for fault in ("id", "extra", "incomplete"):
+            with self.subTest(fault=fault):
+                with self.assertRaisesRegex(StreamAborted, "^google_acp_reply_invalid$"):
+                    self.decode_reply("google", "ok", fault)
+        self.assertEqual(self.worker_readback(), b"")
+
+    def test_claude_rejects_tool_terminal_and_crossed_terminal_observation(self):
+        self.write("claude")
+        with self.assertRaises(TextWireError):
+            self.decode_reply("claude", "ok", "tool")
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_active_turn_refused$"):
+            self.observe_result("claude", fault="terminal")
+        self.assertEqual(self.worker_readback(), b"")
+
+    def test_claude_rejects_altered_usage(self):
+        self.write("claude")
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_result_refused$"):
+            self.observe_result("claude", fault="usage")
+        self.assertEqual(self.worker_readback(), b"")
 
 
 class WorkerHandoffTests(_HandoffFixture, unittest.TestCase):

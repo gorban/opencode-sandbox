@@ -210,6 +210,7 @@ def _validate_receipt(receipt: _FirstWriteReceipt) -> None:
         receipt.provider_application_sha256, receipt.grant_commitment, receipt.endpoint_commitment,
         receipt.original_worker_transfer_commitment, recorded.operation, recorded.commit_id,
         recorded.file_sha256, recorded.frame_sha256, recorded.provider_application_request_sha256,
+        receipt.native_return_sha256,
     )))
     _require((recorded.operation, recorded.commit_id, recorded.provider_application_request_sha256)
              == (receipt.operation, receipt.durable_spend_receipt, receipt.provider_application_sha256))
@@ -256,6 +257,7 @@ def _remaining_digests(transition: _Transition) -> tuple[str, ...]:
         proposal.base.file_sha256, proposal.base.pool.snapshot_digest,
         proposal.frame_sha256, transition.before.snapshot_digest, transition.after.snapshot_digest,
         transition.old.sha256, transition.new.sha256, route.config_digest, route.placement_digest, *optional,
+        receipt.native_return_sha256,
     )
 
 
@@ -293,6 +295,8 @@ def _validate_transition(transition: _Transition, candidate: _ChargedCandidate) 
 def _step_commit(transition: _Transition, phase: _Phase, inspection: str | None, previous: str) -> str:
     record = asdict(transition)
     record["prior"]["phase"] = transition.prior.phase.value
+    # The v1 charge commitment predates the in-memory native reply binding.
+    del record["receipt"]["native_return_sha256"]
     return reservation._commitment(
         "ordinary-exposure-publication-phase-v1", [previous, record, phase.value, inspection],
     )

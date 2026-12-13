@@ -8,7 +8,7 @@ from .exposure_accounting import _valid_binding
 from .ordinary_active_turn import _AcceptedSpend, _TurnKey, _validate_accepted
 from .ordinary_composer import _BootMoment, _time_in_scope, _valid_moment
 from .ordinary_exposure_reservation import RecordedReservation
-from .ordinary_first_dispatch import _FirstWriteReceipt
+from .ordinary_first_dispatch import _FirstWriteReceipt, _native_return_commitment
 from .prepared_route import PreparedRouteBinding, _digest, _opaque_id
 from .standing_policy_records import number
 
@@ -51,6 +51,10 @@ class _HeldTextResultOrigin:
     holder_session: str
     prompt_correlation: str
     usage_policy: _UsagePolicy
+    native_packet_sha256: str
+
+    def __repr__(self) -> str:
+        return "_HeldTextResultOrigin(<redacted>)"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -96,6 +100,10 @@ class _NativeTextResult:
     holder_session: str
     prompt_correlation: str
     observed: _ObservedTextResult
+    native_packet_sha256: str
+
+    def __repr__(self) -> str:
+        return "_NativeTextResult(<redacted>)"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -209,8 +217,12 @@ def _validate_result_identities(
         scope.application_request_sha256, scope.worker_transfer_commitment, scope.operation,
         scope.reservation_commit, scope.first_write_receipt, scope.endpoint_commitment,
         origin.receipt.grant_commitment, recorded.file_sha256, recorded.frame_sha256, recorded.pool.snapshot_digest,
+        origin.native_packet_sha256, origin.receipt.native_return_sha256,
     )
-    _require(origin_digests.count(scope.operation) == 1 and origin_digests.count(scope.worker_transfer_commitment) == 1)
+    _require(all(origin_digests.count(value) == 1 for value in (
+        scope.operation, scope.worker_transfer_commitment,
+        origin.native_packet_sha256, origin.receipt.native_return_sha256,
+    )))
     # One observer may report a single record as both its transcript and terminal.
     application_digests = {application.transcript_sha256, application.terminal_sha256}
     native_digests = {native.transcript_sha256, native.terminal_sha256}
@@ -234,6 +246,9 @@ def _match_initial_text_result(
                  and _opaque_id(native.prompt_correlation)
                  and native.holder_session == origin.holder_session
                  and native.prompt_correlation == origin.prompt_correlation)
+        _require(_digest(origin.native_packet_sha256) and _digest(native.native_packet_sha256)
+                 and origin.native_packet_sha256 == native.native_packet_sha256
+                 and _digest(origin.receipt.native_return_sha256))
         app, holder = application.observed, native.observed
         policy, cutoff = origin.usage_policy, origin.cutoff
         # Strict UTF-8 is one-to-one, so equality without normalization preserves byte identity.
@@ -242,6 +257,11 @@ def _match_initial_text_result(
             == _validate_observation(holder, scope, origin.native_observer, policy)
         )
         _validate_result_identities(origin, scope, app.terminal, holder.terminal)
+        _require(_native_return_commitment(
+            scope.binding.registration.provider, scope.holder, scope.attempt, scope.operation,
+            scope.worker_transfer_commitment, native.holder_session, native.prompt_correlation,
+            native.native_packet_sha256,
+        ) == origin.receipt.native_return_sha256)
         _require(_valid_moment(cutoff))
         accepted_at = _time_in_scope(origin.receipt.accepted_at, cutoff)
         observed_now = _time_in_scope(now, cutoff)

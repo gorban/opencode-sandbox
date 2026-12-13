@@ -7,13 +7,14 @@ from hashlib import sha256
 import json
 import math
 from os import getpid
+import re
 from threading import Event, Lock, current_thread
 from types import MethodType
 import time
 from typing import Callable, Literal, Protocol, cast
 
 from oc_claude.text_protocol import native_packet
-from oc_google.text_protocol import prompt_packet
+from oc_google.text_protocol import PROMPT_ID, prompt_packet
 
 from .contracts import (
     AUTH_MODES, PROVIDERS, ActiveBinding, ProviderIntegrityError, is_valid_instance_label, is_valid_model_slug,
@@ -38,6 +39,7 @@ from .prepared_route import PreparedRouteBinding, PreparedRouteGrant, PreparedRo
 
 _REFUSAL = "ordinary_first_dispatch_refused"
 _MAX_FIRST_WRITE_NS = 285_000_000_000
+_CLAUDE_NATIVE_ID = re.compile(r"[0-9a-f]{32}\Z", re.ASCII)
 
 
 def _require(condition: bool) -> None:
@@ -212,6 +214,7 @@ class _NativePromptCommitment:
     attempt: str
     operation: str
     packet_sha256: str
+    native_return_sha256: str
 
     def __repr__(self) -> str:
         return "_NativePromptCommitment(<redacted>)"
@@ -267,6 +270,24 @@ def _validate_original_body(raw: bytes, verified: VerifiedFirstWorkerRequest,
              and sha256(raw[boundary:]).hexdigest() == observed.body_sha256)
 
 
+def _native_return_commitment(
+    provider: str, holder: str, attempt: str, operation: str, worker_transfer_commitment: str,
+    session: str, correlation: str, packet_sha256: str,
+) -> str:
+    _require(type(provider) is str and provider in ("google", "claude"))
+    _require(all(_opaque_id(value) for value in (holder, attempt, session, correlation)))
+    _require(all(_digest(value) for value in (operation, worker_transfer_commitment, packet_sha256)))
+    if provider == "google":
+        _require(correlation == str(PROMPT_ID))
+    else:
+        _require(_CLAUDE_NATIVE_ID.fullmatch(session) is not None
+                 and _CLAUDE_NATIVE_ID.fullmatch(correlation) is not None
+                 and session != correlation)
+    return _reservation._commitment("ordinary-initial-native-return-v1", [
+        provider, holder, attempt, operation, worker_transfer_commitment, session, correlation, packet_sha256,
+    ])
+
+
 def _seal_native_prompt(ready: _Ready, verified: VerifiedFirstWorkerRequest,
                         body_readback: _OriginalWorkerBodyReadback | None,
                         native: _NativePrompt | None) -> _NativePromptCommitment | None:
@@ -284,12 +305,19 @@ def _seal_native_prompt(ready: _Ready, verified: VerifiedFirstWorkerRequest,
     provider = verified.binding.registration.provider
     if provider == "google":
         _require(native.challenge is None)
+        correlation = str(PROMPT_ID)
         packet = prompt_packet(native.session, literal)
     else:
         _require(provider == "claude" and type(native.challenge) is str and native.challenge != native.session)
+        correlation = native.challenge
         # The writer separately checks its physical PIPE_BUF.
-        packet = native_packet(literal, session=native.session, challenge=native.challenge, pipe_buf=4096)
-    return _NativePromptCommitment(native.holder, native.attempt, native.operation, sha256(packet).hexdigest())
+        packet = native_packet(literal, session=native.session, challenge=correlation, pipe_buf=4096)
+    packet_sha256 = sha256(packet).hexdigest()
+    native_return_sha256 = _native_return_commitment(
+        provider, native.holder, native.attempt, native.operation, body_readback.worker_transfer_commitment,
+        native.session, correlation, packet_sha256,
+    )
+    return _NativePromptCommitment(native.holder, native.attempt, native.operation, packet_sha256, native_return_sha256)
 
 
 _RegistrationProjection = tuple[str, str, str, str, str]
@@ -629,6 +657,7 @@ class _FirstWriteReceipt:
     accepted_at: _BootMoment
     recorded_reservation: _reservation.RecordedReservation
     original_worker_transfer_commitment: str
+    native_return_sha256: str
 
     def __repr__(self) -> str:
         return "_FirstWriteReceipt(<redacted>)"
@@ -727,7 +756,8 @@ def _write_fences_available(held: _HeldFirstWrite) -> bool:
 def _validate_native_handoffs(sealed: _Sealed, handoffs: object) -> _NativePromptCommitment:
     provider = sealed.verified.binding.registration.provider
     commitment = sealed.native_prompt
-    _require(type(commitment) is _NativePromptCommitment and provider in ("google", "claude"))
+    _require(type(commitment) is _NativePromptCommitment and _digest(commitment.packet_sha256)
+             and provider in ("google", "claude"))
     count = 1 if provider == "google" else 2
     # Claude's SDK slot is matched separately with the independent observation.
     _require(type(handoffs) is tuple and len(handoffs) == count
@@ -880,16 +910,19 @@ def _validate_acceptance(attempt: _Attempting,
              and type(attempt.recorded) is _reservation.RecordedReservation
              and type(readback) is _OriginalWorkerBodyReadback
              and readback.worker_transfer_commitment == held.transfer_commitment)
+    commitment = _validate_native_handoffs(attempt.sealed, held.local_handoffs)
+    _require((commitment.holder, commitment.attempt, commitment.operation)
+             == (held.holder, held.attempt, held.operation))
     first_write_receipt = _first_write_acceptance_receipt(accepted)
     durable_spend_receipt = attempt.recorded.commit_id
     _distinct_digests((durable_spend_receipt, first_write_receipt,
                        held.provider_application_request_sha256, held.grant_commitment,
-                       held.endpoint_commitment))
+                       held.endpoint_commitment, commitment.packet_sha256, commitment.native_return_sha256))
     return _FirstWriteReceipt(
         held.binding, held.owner_instance, held.holder, held.attempt, held.operation,
         durable_spend_receipt, first_write_receipt, held.provider_application_request_sha256,
         held.grant_commitment, held.endpoint_commitment, accepted.accepted_at,
-        attempt.recorded, readback.worker_transfer_commitment,
+        attempt.recorded, readback.worker_transfer_commitment, commitment.native_return_sha256,
     )
 
 
