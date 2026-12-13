@@ -299,6 +299,15 @@ def parse_report(output):
     return root
 
 
+def _strip_report_indentation(report):
+    """Remove indentation between elements while preserving leaf text."""
+    for element in report.iter():
+        if len(element) and element.text and element.text.isspace():
+            element.text = None
+        if element.tail and element.tail.isspace():
+            element.tail = None
+
+
 def merge_reports(outputs, accepts):
     """One report holding every class of the reports of several containers, in the same framing.
 
@@ -318,6 +327,7 @@ def merge_reports(outputs, accepts):
         raise PublishError(FILES_MISMATCH)
     for root in roots[1:]:
         classes.extend(root.findall(CLASSES_PATH))
+    _strip_report_indentation(roots[0])
     merged = REPORT_HEADER + XML.tostring(roots[0], encoding='unicode').encode('utf-8')
     if len(merged) > REPORT_LIMIT:
         raise PublishError('Coverage output has missing framing or exceeds the report limit')
