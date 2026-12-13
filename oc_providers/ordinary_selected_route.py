@@ -8,6 +8,7 @@ from .catalog import (
     DiscoveryPlacement,
     DiscoveryRow,
     DiscoveryTarget,
+    DiscoveryUiMode,
     LaunchRefusedError,
     ResolvedLaunchPlan,
     _discovery_scope_valid,
@@ -71,6 +72,29 @@ class OrdinarySelection:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _PickerProposal:
+    scoped_provider_id: str
+    model: str
+    proposal_epoch: str
+    event_id: str
+    context: OrdinarySelectionContext
+
+    def __repr__(self) -> str:
+        return "_PickerProposal(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ApprovedPick:
+    held: HeldOrdinaryDiscovery
+    row: DiscoveryRow
+    proposal_epoch: str
+    event_id: str
+
+    def __repr__(self) -> str:
+        return "_ApprovedPick(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class PreparedSelectionApproval:
     request_id: str
     event_id: str
@@ -121,6 +145,53 @@ def _resolve_ordinary_row(
     row, = matching
     _check_row(row)
     return row
+
+
+def _check_proposed_scope(proposal: _PickerProposal, proposal_epoch: str) -> None:
+    scope = proposal.scoped_provider_id
+    _require(type(scope) is str and len(scope) <= 40)
+    kind, separator, label = scope.partition("--")
+    _require(separator == "--" and _discovery_scope_valid(kind, label)
+             and scope == scoped_provider_id(kind, label))
+    _require(is_valid_model_slug(proposal.model)
+             and _opaque_id(proposal_epoch) and _opaque_id(proposal.proposal_epoch)
+             and _opaque_id(proposal.event_id))
+
+
+def _bind_picker_proposal(
+    collected: StockDiscoveryConfig,
+    *,
+    held: HeldOrdinaryDiscovery,
+    proposal: _PickerProposal,
+    approved: _ApprovedPick,
+    proposal_epoch: str,
+) -> OrdinarySelection:
+    """Match a Full picker proposal to the owner's independently approved choice.
+
+    The resolver checks event ID syntax. The caller supplies the independently
+    current event and epoch, holds the evidence stable, and uses the same
+    epoch for the separate composer opening, where the owner consumes the event.
+    """
+    try:
+        _require(type(proposal) is _PickerProposal and type(approved) is _ApprovedPick
+                 and type(held) is HeldOrdinaryDiscovery)
+        _validate_context(proposal.context)
+        _validate_context(held.context)
+        _require(proposal.context.placement.ui_mode is DiscoveryUiMode.FULL
+                 and held.context.placement.ui_mode is DiscoveryUiMode.FULL)
+        _check_proposed_scope(proposal, proposal_epoch)
+        _require(approved.held is held and _opaque_id(approved.proposal_epoch)
+                 and approved.proposal_epoch == proposal_epoch and _opaque_id(approved.event_id))
+        _check_row(approved.row)
+        selection = OrdinarySelection(held.context, approved.event_id, approved.row.target)
+        row = _resolve_ordinary_row(collected, held=held, selection=selection)
+        _require(row is approved.row and proposal.context == held.context
+                 and proposal.proposal_epoch == proposal_epoch
+                 and proposal.event_id == approved.event_id
+                 and (proposal.scoped_provider_id, proposal.model) == (row.scoped_provider_id, row.target.model))
+        return selection
+    except (AttributeError, LaunchRefusedError, ProviderIntegrityError, TypeError, ValueError):
+        raise ProviderIntegrityError("ordinary_picker_refused") from None
 
 
 def _validate_approval(approval: PreparedSelectionApproval, selection: OrdinarySelection) -> None:
