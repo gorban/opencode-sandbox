@@ -1458,15 +1458,21 @@ class IssuerTests(unittest.TestCase):
         for argv in (("--no-mini",), ("--mini",), ("--provider", "google")):
             with self.subTest(argv=argv):
                 raw = acquisition._bootstrap_request(argv)
-                self.ledger.raw = raw
+                self.ledger = IssuerLedger(self, self.action, raw)
+                with patch.object(self.ledger, "consume", wraps=self.ledger.consume) as consume, self.assertRaises(
+                    installed_client.OrdinaryInstalledClientRefused,
+                ):
+                    self.continuation().run(raw)
+                consume.assert_not_called()
+                self.assertEqual(self.ledger.audit, ["abort"])
+                self.assertIsNone(self.ledger.pair)
+        for raw in (b"", b"x" * 1025, self.request + self.request, self.request, acquisition._bootstrap_request(())):
+            with self.subTest(length=len(raw)):
+                self.ledger = IssuerLedger(self, self.action, b"")
                 with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
                     self.continuation().run(raw)
-        for raw in (b"", b"x" * 1025, self.request + self.request, self.request, acquisition._bootstrap_request(())):
-            self.ledger.raw = b""
-            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
-                self.continuation().run(raw)
-        self.assertIsNone(self.ledger.pair)
-        self.assertNotIn("consume", self.ledger.audit)
+                self.assertEqual(self.ledger.audit, ["abort"])
+                self.assertIsNone(self.ledger.pair)
 
     def test_attempt_spent_and_no_unrelated_data_before_adoption(self):
         owner = self.continuation()
@@ -1749,22 +1755,53 @@ class IssuerTests(unittest.TestCase):
     def test_pre_adoption_cleanup_attempts_both_ends_once(self):
         close = socket.socket.close
         calls = []
+        first = KeyboardInterrupt()
+        abort = self.ledger.abort
+
+        def interrupt_abort(state, pending):
+            abort(state, pending)
+            raise SystemExit(12)
 
         def interrupted(endpoint):
             calls.append(endpoint)
             close(endpoint)
-            if len(calls) == 1:
-                raise KeyboardInterrupt()
+            raise first if len(calls) == 1 else SystemExit()
 
         with patch.object(acquisition._IssuerPair, "capture", side_effect=OSError("private")), patch.object(
             socket.socket, "close", interrupted,
-        ), self.assertRaises(installed_client.OrdinaryInstalledClientRefused) as raised:
+        ), patch.object(self.ledger, "abort", side_effect=interrupt_abort), self.assertRaises(KeyboardInterrupt) as raised:
             self.continuation().run(self.request)
-        self.assertNotIn("private", str(raised.exception))
+        self.assertIs(raised.exception, first)
         self.assertEqual(self.ledger.failed.name, "PAIR_UNCERTAIN")
         self.assertEqual(tuple(calls), self.ledger.pending)
         self.assertEqual([endpoint.fileno() for endpoint in calls], [-1, -1])
         self.assertIsNone(self.ledger.pair)
+
+    def test_abort_interruption_propagates_after_ordinary_failure(self):
+        owner = self.continuation()
+        interruption = SystemExit(19)
+        abort = self.ledger.abort
+
+        def interrupt(state, pending):
+            abort(state, pending)
+            raise interruption
+
+        with patch.object(self.ledger, "abort", side_effect=interrupt), self.assertRaises(SystemExit) as raised:
+            owner.run(b"")
+        self.assertIs(raised.exception, interruption)
+        self.assertEqual(self.ledger.failed.name, "UNSENT")
+        self.assertEqual(self.ledger.audit, ["abort"])
+        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            owner.run(self.request)
+        self.assertNotIn("consume", self.ledger.audit)
+
+    def test_ordinary_cleanup_failures_still_give_a_fixed_refusal(self):
+        with patch.object(self.ledger, "current", side_effect=ValueError("private")), patch.object(
+            self.ledger, "abort", side_effect=OSError("private"),
+        ) as abort, self.assertRaises(installed_client.OrdinaryInstalledClientRefused) as raised:
+            self.continuation().run(self.request)
+        abort.assert_called_once()
+        self.assertNotIn("private", str(raised.exception))
 
     def test_unknown_adoption_never_closes_a_possible_ledger_handle(self):
         for result in (False, 1, None):

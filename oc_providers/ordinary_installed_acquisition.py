@@ -1809,19 +1809,32 @@ class _IssuerContinuation:
             self._state = _IssuerDisposition.PUBLISHED
             _issuer_check(not self._denied)
 
-    def _abort(self) -> None:
+    def _close_pending(self) -> BaseException | None:
+        if self._pending is None or self._state is not _IssuerDisposition.UNSENT:
+            return None
+        interrupted = None
+        for endpoint in self._pending:
+            try:
+                endpoint.close()
+                _issuer_check(endpoint.fileno() == -1)
+            except BaseException as error:
+                self._state = _IssuerDisposition.PAIR_UNCERTAIN
+                if interrupted is None and not isinstance(error, Exception):
+                    interrupted = error
+        if self._state is _IssuerDisposition.UNSENT:
+            self._pending = None
+        return interrupted
+
+    def _abort(self) -> BaseException | None:
+        """Finish both closes and report custody before propagating an interruption."""
         self._denied = True
-        if self._pending is not None and self._state is _IssuerDisposition.UNSENT:
-            for endpoint in self._pending:
-                try:
-                    endpoint.close()
-                    _issuer_check(endpoint.fileno() == -1)
-                except BaseException:
-                    self._state = _IssuerDisposition.PAIR_UNCERTAIN
-            if self._state is _IssuerDisposition.UNSENT:
-                self._pending = None
-        with suppress(BaseException):
+        interrupted = self._close_pending()
+        try:
             self._authority.abort(self._state, self._pending)
+        except BaseException as error:
+            if interrupted is None and not isinstance(error, Exception):
+                interrupted = error
+        return interrupted
 
     def run(self, raw: bytes) -> None:
         """Accept the single bounded record from protected ingress, never a second attempt."""
@@ -1836,12 +1849,15 @@ class _IssuerContinuation:
             pair = self._reserve_pair(cutoff)
             binding, size, send = self._authorize(raw, request, pair, cutoff)
             self._send(binding, pair, size, send)
-        except Exception:
-            self._abort()
-            raise OrdinaryInstalledClientRefused() from None
-        except BaseException:
-            self._abort()
-            raise
+        except BaseException as primary:
+            interrupted = self._abort()
+            if not isinstance(primary, Exception):
+                raise
+        else:
+            return
+        if interrupted is not None:
+            raise interrupted from None
+        raise OrdinaryInstalledClientRefused() from None
 
 
 def _prepare_issuer_grant(control: int, wire: bytes, client: int) -> Callable[[], int]:
