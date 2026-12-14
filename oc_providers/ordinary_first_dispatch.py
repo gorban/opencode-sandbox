@@ -1951,25 +1951,52 @@ class _FirstDispatch:
         finally:
             packet = offer = observed = None
 
+    def _write_preflight(self, attempt: _Attempting, sealed: _Sealed | _ReplacementWriteSeal) -> None:
+        self._write_phase(attempt, "preflight")
+        if type(sealed) is _ReplacementWriteSeal:
+            self._successor_checkpoint(attempt)
+            attempt.last_sample = self._successor_write_current(
+                attempt, sealed, "successor_preflight", floor=attempt.last_sample,
+            )
+            self._successor_checkpoint(attempt)
+        else:
+            attempt.last_sample = self._current(
+                sealed.pins, "write_preflight", sealed.prepared, floor=attempt.last_sample,
+            )
+        self._write_guard(attempt)
+        self._write_clock(attempt)
+
+    def _write_receipt(
+        self, attempt: _Attempting, sealed: _Sealed | _ReplacementWriteSeal, pins: _HeldFirstWrite,
+    ) -> _FirstWriteReceipt | _SuccessorWriteReceipt:
+        self._write_phase(attempt, "acceptance")
+        accepted = pins.ports.observe_acceptance()
+        self._write_guard(attempt)
+        receipt = _validate_acceptance(attempt, accepted)
+        if type(sealed) is _ReplacementWriteSeal:
+            returned = self._successor_write_current(
+                attempt, sealed, "successor_return", floor=attempt.sink_after,
+            )
+        else:
+            returned = self._current(
+                sealed.pins, "write_return", sealed.prepared, floor=attempt.sink_after,
+            )
+        self._write_guard(attempt)
+        _require(_time_in_scope(receipt.accepted_at, pins.cutoff) <= returned)
+        attempt.last_sample = returned
+        self._write_clock(attempt)
+        self._successor_checkpoint(attempt)
+        if type(sealed) is _ReplacementWriteSeal:
+            return _SuccessorWriteReceipt(receipt, sealed.permit, sealed.provenance)
+        return receipt
+
     def _dispatch_write(self, sealed: _Sealed | _ReplacementWriteSeal, pins: _HeldFirstWrite,
                         packet: bytes) -> _FirstWriteReceipt | _SuccessorWriteReceipt:
         attempt = _Attempting(sealed, pins, packet, sealed.sample, self._violations)
         self._active = True
         self._state = attempt
         try:
-            self._write_phase(attempt, "preflight")
-            if type(sealed) is _ReplacementWriteSeal:
-                self._successor_checkpoint(attempt)
-                attempt.last_sample = self._successor_write_current(
-                    attempt, sealed, "successor_preflight", floor=attempt.last_sample,
-                )
-                self._successor_checkpoint(attempt)
-            else:
-                attempt.last_sample = self._current(
-                    sealed.pins, "write_preflight", sealed.prepared, floor=attempt.last_sample,
-                )
-            self._write_guard(attempt)
-            self._write_clock(attempt)
+            self._write_preflight(attempt, sealed)
             self._write_phase(attempt, "grant_entry")
             _require(self._write_fence_eligible(attempt))
             attempt.grant_scope_exited = False
@@ -1984,25 +2011,7 @@ class _FirstDispatch:
                     attempt.grant_scope_exited = True
             self._write_guard(attempt)
             _require(type(result) is int and result == pins.provider_application_size)
-            self._write_phase(attempt, "acceptance")
-            accepted = pins.ports.observe_acceptance()
-            self._write_guard(attempt)
-            receipt = _validate_acceptance(attempt, accepted)
-            if type(sealed) is _ReplacementWriteSeal:
-                returned = self._successor_write_current(
-                    attempt, sealed, "successor_return", floor=attempt.sink_after,
-                )
-            else:
-                returned = self._current(
-                    sealed.pins, "write_return", sealed.prepared, floor=attempt.sink_after,
-                )
-            self._write_guard(attempt)
-            _require(_time_in_scope(receipt.accepted_at, pins.cutoff) <= returned)
-            attempt.last_sample = returned
-            self._write_clock(attempt)
-            self._successor_checkpoint(attempt)
-            result_receipt = (_SuccessorWriteReceipt(receipt, sealed.permit, sealed.provenance)
-                              if type(sealed) is _ReplacementWriteSeal else receipt)
+            result_receipt = self._write_receipt(attempt, sealed, pins)
             self._state = _Status.CLOSED
             return result_receipt
         except BaseException as error:
