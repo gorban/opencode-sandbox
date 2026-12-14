@@ -1806,6 +1806,21 @@ def _compose_initial(job, collected, held, owner, opening, pins, ports):
         job.start(session, owner, pins=pins, collected=collected, held=held)
 
 
+def _check_ordinary_google_cutover(job, started, collected, held, instance, cutover):
+    from .ordinary_initial_cutover import _InitialCutover
+
+    pins = started.pins
+    # _check_pick has already checked this exact instance's enabled subscription and selected row.
+    _require(instance.kind == "google" and pins.selection.context.placement.ui_mode is DiscoveryUiMode.FULL
+             and type(cutover) is _InitialCutover and cutover._first_pins is pins
+             and cutover._collected is collected and cutover._held is held
+             and callable(cutover._services.read_google_submit))
+    _require(not job._active and job._violations == 0
+             and started.collected is collected and started.held is held)
+    dispatch._validate_consumed(started.submission, pins, collected, held)
+    _require(job._state is started)
+
+
 def _validate_loan(job, started, loan):
     _require(type(loan) is _RouteLoan and type(loan.peer) is socket.socket)
     pins = loan.pins
@@ -1877,7 +1892,8 @@ def _run_initial_text_route(
             job._returned()
             started = job._state
             _require(type(started) is dispatch._Started and started.pins is first_pins)
-            _require(started.submission.draft.prompt == _PROMPT)
+            if started.submission.draft.prompt != _PROMPT:
+                _check_ordinary_google_cutover(job, started, collected, held, instance, ports.cutover)
             loan = ports.cutover(job)
             _validate_loan(job, started, loan)
             return _deliver_loan(job, loan)

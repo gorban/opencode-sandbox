@@ -13199,6 +13199,374 @@ class OrdinaryInitialCutoverTests(_InitialCutoverFixture, unittest.TestCase):
         self.assertEqual(self.worker.recv(1), b"")
 
 
+class OrdinaryGoogleInitialCutoverTests(_InitialCutoverFixture, unittest.TestCase):
+    def make_case(self, kind="google", mode=DiscoveryUiMode.FULL, *, suggest=True):
+        return super().make_case(kind, self.placement_mode, suggest=suggest)
+
+    def google_inputs(self, literal="  Keep café exactly.  ", *, kind="google",
+                      mode=DiscoveryUiMode.FULL, approval_id="deliberate-a"):
+        self.placement_mode = mode
+        args = self.cutover_inputs(kind)
+        self.prompt = literal
+        self.prompt_input = literal.encode()
+        self.native_answer = "海 near the bay."
+        self.application_wire = b'{"reply":"\\u6d77 near the bay.","input":2,"output":1,"siblings":0,"terminal":"app-terminal"}'
+        pins = args["first_pins"]
+        # The synthetic parent holds both its entered event and a separate positive decision
+        # over known literal bytes before the composer starts. No callback mints one from the draft.
+        digest = sha256(literal.encode()).hexdigest()
+        moment = replace(self.composed.now, nanoseconds=self.composed.now.nanoseconds + 4)
+        event = composer._Enter(
+            composer._Observation(pins.selection, pins.composer_pins, moment),
+            pins.composer_pins.initial_render_generation + 1, 1, digest,
+        )
+        self.deliberate_enter = event
+        self.approved_submit = text_delivery._GoogleSubmit(
+            pins, digest, event.revision, event.render_generation, moment, approval_id,
+        )
+        self.reader = Mock(return_value=self.approved_submit)
+        self.services = replace(self.services, read_google_submit=self.reader)
+        return self.bind_exact_cutover(args)
+
+    def bind_exact_cutover(self, args, **changes):
+        params = dict(first_pins=args["first_pins"], collected=args["collected"],
+                      held=args["held"], services=self.services, stop=self.stop, io_deadline=self.deadline)
+        self.cutover = initial_cutover._InitialCutover(**(params | changes))
+        return args | {"ports": replace(self.route_ports, cutover=self.cutover)}
+
+    def enter_route(self):
+        self.events.append("enter")
+        self.assertEqual(self.composed.observe(), self.deliberate_enter.observation)
+        return self.deliberate_enter
+
+    def retire_discovery(self, scope):
+        self.job, self.cutover_started = self.cutover._job, self.cutover._started
+        return super().retire_discovery(scope)
+
+    def authorize_worker(self, scope, released):
+        issued = super().authorize_worker(scope, released)
+        context = issued.context
+        packet = sha256(self.native_wire("google", self.prompt.encode())).hexdigest()
+        turn = text_delivery._GoogleTurn(self.approved_submit, context.expected, packet, context.session, None)
+        self.issued = replace(issued, context=replace(context, google_turn=turn))
+        return self.issued
+
+    def complete_route_pair(self, receipt, window):
+        def capture(*_args, **_kwargs):
+            frames = self.native_frames("google", self.session, "3", self.held.binding.model,
+                                        self.native_answer, None)
+            return None, text_result._NativeCapture(
+                self.scope, "native-observer", self.session, "3", self.packet, "google-native-terminal",
+                self.clock(), True, 1, 0, 0, 0, 0, 0, b"".join(frames),
+            )
+
+        with patch.object(self, "decode_reply", side_effect=capture):
+            return self.complete_route(receipt, window, application_wire=self.application_wire)
+
+    def amend_issuance(self, transform):
+        port = self.services.authorize
+        authorize = port.side_effect
+        port.side_effect = lambda *args: transform(authorize(*args))
+
+    def assert_unspent_cutover(self):
+        self.assertEqual(self.effects, [])
+        self.assertIsNone(self.committed)
+        self.assertEqual(os.fstat(self.receiver.fileno()).st_ino, self.control.st_ino)
+        self.assertTrue(all(not grant._spent for grant in self.grants))
+        self.cutover_ports.prepare.assert_not_called()
+        self.cutover_ports.complete.assert_not_called()
+        self.assertIsNone(self.cutover._google_submit)
+        self.assertIsNone(self.cutover._released)
+        self.assertIsNone(self.cutover._issued_context)
+
+    def test_two_independent_literals_deliver_the_actual_reply_on_the_original_worker(self):
+        vectors = (
+            ("  Keep café exactly.  ", "海 near the bay.",
+             b'{"reply":"\\u6d77 near the bay.","input":2,"output":1,"siblings":0,"terminal":"app-terminal"}'),
+            ("Draw a small 🌍.", "Small and green.",
+             b'{"reply":"Small and green.","input":2,"output":1,"siblings":0,"terminal":"app-terminal"}'),
+        )
+        for ordinal, (literal, reply, application) in enumerate(vectors):
+            with self.subTest(approval=ordinal):
+                args = self.google_inputs(literal, approval_id=f"deliberate-{ordinal}")
+                self.native_answer, self.application_wire = reply, application
+                try:
+                    submitted = text_delivery._run_initial_text_route(**args)
+                    self.relay_task.result(timeout=3)
+                    peer = self.acquisition.peer
+                    self.assertEqual(_tcp_identity(peer, self.target.port), (submitted.cookie, submitted.peer_port))
+                    self.assertEqual(self.relay_accepted.fileno(), -1)
+                    self.services.submit.assert_called_once()
+                    self.assertEqual(self.services.submit.call_args.args[-1], literal.encode())
+                    self.assertEqual(self.packet, sha256(self.native_wire("google", literal.encode())).hexdigest())
+                    self.assertEqual(self.receipt.native_return_sha256,
+                                     OrdinaryFirstProviderWriteTests.expected_native_return_digest(
+                                         self.receipt, "session-a", "3", self.packet))
+                    self.assertTrue(all(call.args == () and call.kwargs == {} for call in self.reader.call_args_list))
+                    self.assertIs(self.issued.context.google_turn.submit, self.approved_submit)
+                    self.assertEqual(json.loads(self.effects[0])["text"], literal)
+                    self.assert_initial_effects()
+                    self.assertEqual(self.publication.exchange_count, 1)
+                    with self.assertRaises(ProviderIntegrityError):
+                        self.cutover(self.job)
+                    self.services.submit.assert_called_once()
+                finally:
+                    self.parent_close()
+                with self.worker.makefile("rb") as output:
+                    wire = output.read(submitted.byte_count + 1)
+                    self.assertEqual(output.read(1), b"")
+                self.assertEqual((len(wire), sha256(wire).hexdigest()), (submitted.byte_count, submitted.sha256))
+                frames = self.decode_http_sse(wire)
+                response = frames[-1]["response"]
+                message, = response["output"]
+                part, = message["content"]
+                self.assertEqual((frames[3]["delta"], part["text"]), (reply, reply))
+                self.assertEqual(response["usage"], {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3})
+
+    def test_cutover_requires_an_exact_port_for_the_enabled_google_full_subscription(self):
+        cases = (
+            ("generic", "google", DiscoveryUiMode.FULL),
+            ("no-reader", "google", DiscoveryUiMode.FULL),
+            ("pins", "google", DiscoveryUiMode.FULL),
+            ("collected", "google", DiscoveryUiMode.FULL),
+            ("held", "google", DiscoveryUiMode.FULL),
+            ("disabled", "google", DiscoveryUiMode.FULL),
+            ("api-key", "google", DiscoveryUiMode.FULL),
+            ("kind", "claude", DiscoveryUiMode.FULL),
+            ("mode", "google", DiscoveryUiMode.MINI),
+        )
+        for fault, kind, mode in cases:
+            with self.subTest(fault=fault):
+                args = self.google_inputs(kind=kind, mode=mode)
+                generic = Mock(wraps=self.cutover)
+                if fault == "generic":
+                    args["ports"] = replace(args["ports"], cutover=generic)
+                elif fault == "no-reader":
+                    args = self.bind_exact_cutover(args, services=replace(self.services, read_google_submit=None))
+                elif fault in ("pins", "collected", "held"):
+                    key = "first_pins" if fault == "pins" else fault
+                    args = self.bind_exact_cutover(args, **{key: replace(args[key])})
+                elif fault == "disabled":
+                    args["instance"] = replace(args["instance"], enabled=False)
+                elif fault == "api-key":
+                    args["instance"] = replace(args["instance"], auth_mode="api-key")
+                try:
+                    self.assert_route_refused(args)
+                    generic.assert_not_called()
+                    self.reader.assert_not_called()
+                    self.services.retire.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_crossed_submit_evidence_refuses_before_retirement(self):
+        for fault in ("absent", "workspace", "request", "event", "epoch", "digest", "revision", "generation", "time"):
+            with self.subTest(fault=fault):
+                args = self.google_inputs()
+                submit = self.approved_submit
+                pins = submit.first_pins
+                selection = pins.selection
+                crossed = {
+                    "absent": None,
+                    "workspace": replace(submit, first_pins=replace(pins, workspace="crossed-workspace")),
+                    "request": replace(submit, first_pins=replace(pins, selection=replace(
+                        selection, context=replace(selection.context, request_id="crossed-request")))),
+                    "event": replace(submit, first_pins=replace(pins, selection=replace(
+                        selection, event_id="crossed-event"))),
+                    "epoch": replace(submit, first_pins=replace(pins, composer_pins=replace(
+                        pins.composer_pins, proposal_epoch="crossed-epoch"))),
+                    "digest": replace(submit, prompt_sha256="0" * 64),
+                    "revision": replace(submit, revision=2),
+                    "generation": replace(submit, render_generation=3),
+                    "time": replace(submit, submitted_at=replace(submit.submitted_at, nanoseconds=15)),
+                }
+                self.reader.return_value = crossed[fault]
+                try:
+                    self.assert_route_refused(args)
+                    self.reader.assert_called_once_with()
+                    self.services.retire.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_bad_literals_refuse_before_any_approval_read(self):
+        for raw in (b"", b" \t ", b"bad \xff", b"a" * 513):
+            with self.subTest(size=len(raw)):
+                args = self.google_inputs()
+                self.prompt_input = raw
+                try:
+                    self.assert_route_refused(args)
+                    self.reader.assert_not_called()
+                    self.services.retire.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_outer_route_rechecks_the_consumed_job_before_invoking_cutover(self):
+        original = first_dispatch._FirstDispatch.start
+        for fault in ("wrong-pins", "crossed-draft", "violated"):
+            with self.subTest(fault=fault):
+                args = self.google_inputs()
+
+                def start(job, *values, **keywords):
+                    original(job, *values, **keywords)
+                    started = job._state
+                    if fault == "wrong-pins":
+                        job._state = replace(started, pins=replace(started.pins))
+                    elif fault == "crossed-draft":
+                        submission = started.submission
+                        job._state = replace(started, submission=replace(
+                            submission, draft=replace(submission.draft, digest="0" * 64),
+                        ))
+                    else:
+                        job._violations += 1
+
+                try:
+                    with patch.object(first_dispatch._FirstDispatch, "start", autospec=True, side_effect=start), \
+                            patch.object(initial_cutover._InitialCutover, "__call__", autospec=True) as call_cutover:
+                        self.assert_route_refused(args)
+                    call_cutover.assert_not_called()
+                    self.reader.assert_not_called()
+                    self.services.retire.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_approval_reader_cannot_alias_any_cutover_service_or_the_dispatch_currentness(self):
+        args = self.google_inputs()
+        try:
+            for name in ("retire", "prepare", "authorize", "publish", "launch_record", "attach",
+                         "submit", "observe_stream", "current", "read_authority"):
+                with self.subTest(port=name), self.assertRaises(ProviderIntegrityError):
+                    self.bind_exact_cutover(args, services=replace(
+                        self.services, read_google_submit=getattr(self.services, name),
+                    ))
+            self.reader.side_effect = self.route_current
+            self.assert_route_refused(args | {"require_current": self.reader})
+            self.reader.assert_called_once_with(args["first_pins"], "start", None)
+            self.services.retire.assert_not_called()
+            self.assert_unspent_cutover()
+        finally:
+            self.parent_close()
+
+    def test_fixed_diagnostic_does_not_read_an_ordinary_google_approval(self):
+        args = self.google_inputs(literal=text_delivery._PROMPT.decode())
+        try:
+            self.assert_route_refused(args)
+            self.reader.assert_not_called()
+            self.services.retire.assert_not_called()
+            self.assert_unspent_cutover()
+        finally:
+            self.parent_close()
+
+    def test_bad_issued_turn_or_release_refuses_before_publication(self):
+        def change_turn(issued, **changes):
+            context = issued.context
+            return replace(issued, context=replace(context, google_turn=replace(context.google_turn, **changes)))
+
+        def change_both_packet_pins(issued):
+            changed = change_turn(issued, packet_sha256="0" * 64)
+            return replace(changed, context=replace(changed.context, packet_sha256="0" * 64))
+
+        for fault, transform in (
+            ("copy", lambda issued: change_turn(issued, submit=replace(issued.context.google_turn.submit))),
+            ("release", lambda issued: replace(issued, released=replace(issued.released))),
+            ("authority", lambda issued: change_turn(issued, expected=replace(issued.context.expected))),
+            ("packet", lambda issued: change_turn(issued, packet_sha256="0" * 64)),
+            ("recompute-packet", change_both_packet_pins),
+            ("clock-alias", lambda issued: replace(issued, context=replace(issued.context, clock=self.reader))),
+            ("completion-alias", lambda issued: replace(issued, context=replace(
+                issued.context, ports=replace(issued.context.ports, complete=self.reader)))),
+        ):
+            with self.subTest(fault=fault):
+                args = self.google_inputs()
+                self.amend_issuance(transform)
+                try:
+                    self.assert_route_refused(args)
+                    self.assertEqual(self.cutover_stages, ["retire", "prepare", "authorize"])
+                    self.services.publish.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_changed_approval_refuses_at_every_checkpoint_without_a_later_effect(self):
+        effects = ("retire", "prepare", "authorize", "publish", "launch_record", "attach", "launch_record",
+                   "submit", "observe_stream", "launch_record")
+        # Each entry is the effect count when the corresponding reader call is made.
+        before_and_after = ((0, 1), (1, 2), (2, 3), (3, 3), (3, 3), (3, 4), (4, 5),
+                            (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (10, 10))
+        checkpoints = [count for pair in before_and_after for count in pair] + [10]
+        for ordinal, count in enumerate(checkpoints, start=2):
+            with self.subTest(reader_call=ordinal):
+                args = self.google_inputs()
+                self.reader.side_effect = lambda: (
+                    replace(self.approved_submit) if self.reader.call_count == ordinal else self.approved_submit
+                )
+                try:
+                    project_launch = PreparedRouteGrant.project_launch
+                    build_config = initial_cutover.build_prepared_worker_config
+                    with patch.object(PreparedRouteGrant, "project_launch", autospec=True,
+                                      side_effect=project_launch) as project, \
+                            patch.object(initial_cutover, "build_prepared_worker_config",
+                                         wraps=build_config) as build:
+                        self.assert_route_refused(args)
+                    self.assertEqual(project.call_count, int(ordinal >= 9))
+                    self.assertEqual(build.call_count, int(ordinal >= 11))
+                    self.assertEqual(self.reader.call_count, ordinal)
+                    self.assertEqual(tuple(self.cutover_stages), effects[:count])
+                    self.assert_unspent_cutover()
+                    if ordinal >= 27:
+                        self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.HELD)
+                        self.assertGreaterEqual(self.acquisition.peer.fileno(), 0)
+                    else:
+                        self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.EMPTY)
+                finally:
+                    self.parent_close()
+
+    def test_lost_read_and_cancellation_during_read_stop_before_worker_input(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                args = self.google_inputs()
+
+                def read():
+                    if not self.services.attach.called:
+                        return self.approved_submit
+                    if cancel:
+                        self.stop.set()
+                        return self.approved_submit
+                    return None
+
+                self.reader.side_effect = read
+                try:
+                    self.assert_route_refused(args)
+                    self.services.attach.assert_called_once()
+                    self.services.submit.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_held_issuance_identity_is_checked_again_after_authorization(self):
+        for field in ("scope", "released", "context", "google_turn"):
+            with self.subTest(field=field):
+                args = self.google_inputs()
+                current = self.services.current.side_effect
+
+                def crossed(scope, stage, prepared):
+                    if stage == "project":
+                        record = self.issued.context if field == "google_turn" else self.issued
+                        object.__setattr__(record, field, replace(getattr(record, field)))
+                    return current(scope, stage, prepared)
+
+                self.services.current.side_effect = crossed
+                try:
+                    self.assert_route_refused(args)
+                    self.assertEqual(self.cutover_stages, ["retire", "prepare", "authorize"])
+                    self.services.publish.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+
 class OrdinaryInitialTextRouteTests(_InitialTextRouteFixture, unittest.TestCase):
     def test_unfiltered_full_picks_each_subscription_and_replies_on_the_original_socket(self):
         for kind in ("google", "claude"):
