@@ -22,7 +22,7 @@ from .contracts import (
 )
 from .ordinary_composer import (
     _BootMoment, _Composer, _DraftRender, _Owner, _Pins, _Submission,
-    _check_pins, _literal, _time_in_scope, _valid_moment,
+    _check_pins, _check_submission_route, _literal, _time_in_scope, _valid_moment,
 )
 from .ordinary_discovery_config import StockDiscoveryConfig
 from . import ordinary_exposure_reservation as _reservation
@@ -1352,6 +1352,7 @@ def _validate_consumed(submission: _Submission, pins: _FirstWritePins,
     _require(submission.pins == pins.composer_pins and submission.selection == pins.selection)
     row = _resolve_ordinary_row(collected, held=held, selection=pins.selection)
     _require(type(submission.row) is type(row) and submission.row == row)
+    _check_submission_route(submission)
 
     displayed = _time_in_scope(submission.displayed_at, submission.pins.cutoff)
     rendered = _time_in_scope(submission.draft_displayed_at, submission.pins.cutoff)
