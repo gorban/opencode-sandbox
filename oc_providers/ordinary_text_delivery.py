@@ -1276,7 +1276,14 @@ class _WorkerDelivery:
         pins.dispatch.capture_for_replacement_write(
             frame, observed=prepared.observed, body_readback=prepared.held.body_readback,
             native_prompt=prepared.native_prompt, permit=permit, write_current=replacement.write_current,
+            not_before=self._last_sample,
         )
+        # The next delivery checkpoint must also follow the final capture read.
+        sealed = pins.dispatch._state
+        _require(type(sealed) is dispatch._ReplacementWriteSeal and type(sealed.sample) is int
+                 and self._last_sample <= sealed.sample < pins.first_pins.cutoff.nanoseconds
+                 and sealed.sample < self._switch_cutoff.nanoseconds)
+        self._last_sample = sealed.sample
 
     def _replacement_write(
         self, prepared: _Prepared, permit: dispatch._SuccessorPermit,
@@ -1290,7 +1297,9 @@ class _WorkerDelivery:
                  and state.write_current is replacement.write_current)
         _require(self._scope_state().active is True)
         held = prepared.held
-        written = job.write_replacement(held, prepared.offer, prepared.observed_application)
+        written = job.write_replacement(
+            held, prepared.offer, prepared.observed_application, not_before=self._last_sample,
+        )
         self._check_live()
         _require(type(written) is dispatch._SuccessorWriteReceipt
                  and written.permit is permit and self._permit is permit

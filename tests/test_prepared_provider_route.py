@@ -15949,6 +15949,9 @@ class _ReplacementDeliveryFixture(_InitialWorkerDeliveryFixture, _SuccessorWrite
             observe_stream=self.observe_replacement_stream, clock=self.clock,
         )
         case = fixture.case
+        case.current.side_effect = lambda evidence, phase, prepared: self.replacement_readback(
+            evidence, phase, prepared, moment=self.clock(),
+        )
         fixture.prior, fixture.prior_wire = predecessor.observed, predecessor.wire
         fixture.prior_worker, fixture.prior_peer = predecessor.worker, predecessor.peer
         fixture.prior_receipt, fixture.prior_held = predecessor.submitted, predecessor.held
@@ -15975,8 +15978,8 @@ class _ReplacementDeliveryFixture(_InitialWorkerDeliveryFixture, _SuccessorWrite
         )
         writer = case.dispatch.write_replacement
 
-        def record_write(*args):
-            fixture.written = writer(*args)
+        def record_write(*args, **kwargs):
+            fixture.written = writer(*args, **kwargs)
             return fixture.written
 
         fixture.write = self.enterContext(patch.object(case.dispatch, "write_replacement", side_effect=record_write))
@@ -17306,6 +17309,21 @@ class OrdinarySuccessorWriteRefusalTests(_SuccessorWriteFixture, unittest.TestCa
     def _other_digest(field):
         return sha256(("unrelated successor fixture " + field).encode()).hexdigest()
 
+    def test_delivery_floor_must_be_nonnegative_plain_nanoseconds(self):
+        for value in (True, -1, 0.0):
+            for at_write in (False, True):
+                with self.subTest(value=value, at_write=at_write):
+                    fixture = self.make_successor_write(capture=at_write)
+                    owner = fixture.case.dispatch
+                    with fixture.outer_guard, self.assertRaises(ProviderIntegrityError):
+                        if at_write:
+                            owner.write_replacement(fixture.held, fixture.offer, fixture.observed, not_before=value)
+                        else:
+                            self.capture_successor_write(fixture, not_before=value)
+                    fixture.write_current.assert_not_called()
+                    self.assert_no_successor_effects(fixture)
+                    owner.close()
+
     def assert_successor_refused(self, fixture, **changes):
         owner = fixture.case.dispatch
         sealed = owner._state
@@ -17938,6 +17956,49 @@ class OrdinaryReplacementDeliveryRefusalTests(_ReplacementDeliveryFixture, unitt
         if charges:
             self.assertEqual(self.publication.exchange_count, 1)
 
+    def test_capture_reads_cannot_fall_behind_delivery(self):
+        for fault in ("first", "both", "second", "ahead"):
+            with self.subTest(fault=fault):
+                fixture = self.make_replacement_delivery()
+                readings = []
+
+                def sample(evidence, phase, prepared):
+                    floor = fixture.delivery._last_sample
+                    tick = self.clock().nanoseconds
+                    if fault == "both" or (fault == "first" and not readings):
+                        tick = floor - 1
+                    elif fault == "second" and readings:
+                        tick = readings[0] - 1
+                    elif fault == "ahead" and readings:
+                        tick += 2
+                    readings.append(tick)
+                    return self.replacement_readback(evidence, phase, prepared, sample=tick)
+
+                fixture.case.current.side_effect = sample
+                self.refuse_replacement(fixture)
+                self.assertEqual(len(readings), 1 if fault in ("first", "both") else 2)
+                fixture.write.assert_not_called()
+                self.assert_replacement_effects(fixture)
+
+    def test_preflight_cannot_reuse_a_seal_time_before_the_last_delivery_checkpoint(self):
+        fixture = self.make_replacement_delivery()
+        observe = fixture.write_current.side_effect
+        samples = []
+
+        def stale(*args):
+            observed = observe(*args)
+            if observed.phase == "successor_preflight":
+                tick = fixture.delivery._last_sample - 1
+                samples.append(tick)
+                return replace(observed, moment=replace(observed.moment, nanoseconds=tick))
+            return observed
+
+        fixture.write_current.side_effect = stale
+        self.refuse_replacement(fixture)
+        self.assertEqual(len(samples), 1)
+        fixture.write.assert_called_once()
+        self.assert_replacement_effects(fixture)
+
     def test_constructor_rejects_independent_prior_consumption_changes(self):
         faults = (
             ("unconsumed", lambda p: replace(p, consumed=False)),
@@ -18198,7 +18259,7 @@ class OrdinaryReplacementDeliveryRefusalTests(_ReplacementDeliveryFixture, unitt
         interrupt = KeyboardInterrupt("private interruption")
         dispatch = fixture.case.dispatch
 
-        def interrupt_sealed(*_args):
+        def interrupt_sealed(*_args, **_kwargs):
             self.assertIs(type(dispatch._state), first_dispatch._ReplacementWriteSeal)
             self.assertIs(dispatch._state.permit, fixture.permit)
             raise interrupt
@@ -18221,7 +18282,7 @@ class OrdinaryReplacementDeliveryRefusalTests(_ReplacementDeliveryFixture, unitt
                 dispatch = fixture.case.dispatch
                 states = []
 
-                def cross_sealed(*_args):
+                def cross_sealed(*_args, **_kwargs):
                     sealed = dispatch._state
                     self.assertIs(type(sealed), first_dispatch._ReplacementWriteSeal)
                     value = replace(sealed.permit) if field == "permit" else Mock()
