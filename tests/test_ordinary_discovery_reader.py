@@ -1109,6 +1109,7 @@ class OrdinaryDiscoveryReaderTests(unittest.TestCase):
 
 def matched_command(now, argv=()):
     return acquisition._MatchedCommand(
+        origin=acquisition._ActionOrigin.INDEPENDENT,
         issuer_identity_sha256="22" * 32, issuer_generation=13, event_ordinal=8,
         operator_id="operator", session_id="session", seat_id="seat-fixture",
         foreground_generation="foreground-fixture", boot_id="boot-fixture", resume_epoch="resume-fixture",
@@ -1127,6 +1128,7 @@ class IssuerLedger:
     def __init__(self, test, expected, raw):
         self.test = test
         self.expected = expected
+        self.policy = (acquisition._ActionOrigin.INDEPENDENT, "11" * 32)
         self.raw = raw
         self.audit = []
         self.fence = Lock()
@@ -1135,6 +1137,9 @@ class IssuerLedger:
         self.binding = None
         self.pair = None
         self.failed = None
+
+    def origin_policy(self):
+        return self.policy
 
     def current(self, observed):
         return self.live and self.expected is observed
@@ -1428,19 +1433,122 @@ class IssuerTests(unittest.TestCase):
             "accepted_request_sha256": sha256(accepted).hexdigest(), "transfer_receipt_sha256": post["transfer_receipt_sha256"],
         }))
 
+    def test_missing_origin_policy_refuses_before_consume(self):
+        with patch.object(self.ledger, "origin_policy", None, create=True), self.assertRaises(
+            installed_client.OrdinaryInstalledClientRefused,
+        ):
+            self.continuation()
+        self.assertFalse(self.ledger.audit)
+
+    def test_origin_policy_must_be_read_again_before_consume(self):
+        owner = self.continuation()
+        with patch.object(self.ledger, "origin_policy", return_value=None, create=True), self.assertRaises(
+            installed_client.OrdinaryInstalledClientRefused,
+        ):
+            owner.run(self.request)
+        self.assertEqual(self.ledger.audit, ["abort"])
+
+    def test_origin_policy_requires_exact_pair_and_registration(self):
+        class TupleAlias(tuple):
+            pass
+
+        class DigestAlias(str):
+            pass
+
+        origin, digest = self.ledger.policy
+        for policy in (
+            None, (), (origin,), (origin, digest, 1), [origin, digest], TupleAlias(self.ledger.policy),
+            ("INDEPENDENT", digest), (origin.value, digest), (None, digest),
+            (origin, DigestAlias(digest)), (origin, "FF" * 32), (origin, digest[:-1]),
+            (origin, "22" * 32), (acquisition._ActionOrigin.ENROLLED_DESKTOP, digest),
+        ):
+            with self.subTest(policy=policy), patch.object(self.ledger, "policy", policy), self.assertRaises(
+                installed_client.OrdinaryInstalledClientRefused,
+            ):
+                self.continuation()
+        for change in ({"origin": None}, {"effective_policy_sha256": DigestAlias(digest)}):
+            with self.subTest(change=change), patch.object(self, "action", replace(self.action, **change)), self.assertRaises(
+                installed_client.OrdinaryInstalledClientRefused,
+            ):
+                self.continuation()
+        self.assertFalse(self.ledger.audit)
+        self.assertTrue(self.pin.live())
+
+    def test_enrolled_action_requires_the_matching_policy_through_publication(self):
+        self.action = replace(self.action, origin=acquisition._ActionOrigin.ENROLLED_DESKTOP)
+        self.ledger = IssuerLedger(self, self.action, self.request)
+        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            self.continuation()
+        self.ledger.policy = (acquisition._ActionOrigin.ENROLLED_DESKTOP, "11" * 32)
+        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            self.action.bind(self.request, json.loads(self.request), (acquisition._ActionOrigin.INDEPENDENT, "11" * 32))
+        self.continuation().run(self.request)
+        self.assertEqual(self.ledger.audit, ["consume", "allocate", "adopt", "authorize", "publish"])
+        self.assertEqual(self.ledger.binding.frontend_action_sha256, self.ledger.action)
+        self.assertEqual(json.loads(self.remote.recv(4096))["frontend_action_sha256"], self.ledger.action)
+
+    def test_policy_change_at_each_checkpoint_stops_without_retry(self):
+        # Before consume, allocation, pair creation, issue, adoption, approval, send and publication.
+        effects = ["consume", "allocate", "adopt", "authorize"]
+        origin, digest = self.ledger.policy
+        for replacement in ((acquisition._ActionOrigin.ENROLLED_DESKTOP, digest), (origin, "33" * 32)):
+            for index, count in enumerate((0, 1, 2, 2, 2, 3, 4, 4)):
+                with self.subTest(replacement=replacement, index=index):
+                    self.ledger = IssuerLedger(self, self.action, self.request)
+                    owner = self.continuation()
+                    reads = [self.ledger.policy] * index + [replacement]
+                    with patch.object(self.ledger, "origin_policy", side_effect=reads) as reader:
+                        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                            owner.run(self.request)
+                        self.assertEqual(reader.call_count, index + 1)
+                    self.assertEqual(self.ledger.audit, effects[:count] + ["abort"])
+                    self.assertEqual(self.ledger.failed.name, "SENT" if index == 7 else "UNSENT")
+                    with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                        owner.run(self.request)
+                    if index == 7:
+                        self.assertTrue(self.remote.recv(4096))
+                    with self.assertRaises(BlockingIOError):
+                        self.remote.recv(1, socket.MSG_DONTWAIT)
+
+    def test_matching_replacements_cannot_repin_registration(self):
+        owner = self.continuation()
+        other = replace(self.action, effective_policy_sha256="aa" * 32)
+        self.ledger.expected = other
+        self.ledger.policy = (acquisition._ActionOrigin.INDEPENDENT, "aa" * 32)
+        with patch.object(owner, "_command", other), self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            owner.run(self.request)
+        self.assertEqual(self.ledger.audit, ["abort"])
+
+    def test_recomputed_action_must_equal_consumed_action(self):
+        action = self.action.bind(self.request, json.loads(self.request), self.ledger.policy)
+        for reads, effects in ((2, ["consume", "allocate"]), (3, ["consume", "allocate", "adopt"])):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+            with self.subTest(reads=reads), patch.object(
+                acquisition._MatchedCommand, "bind", side_effect=[action] * (reads - 1) + ["aa" * 32],
+            ) as bind, self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                self.continuation().run(self.request)
+            self.assertEqual(bind.call_count, reads)
+            self.assertEqual(self.ledger.audit, effects + ["abort"])
+
     def test_distinct_binary_commitments(self):
         action = matched_command(1)
         record = json.loads(self.request)
-        digest = action.bind(self.request, record)
+        policy = self.ledger.policy
+        digest = action.bind(self.request, record, policy)
         self.assertEqual(digest, "e74618892e25f1593d85ca8abcd4a9d376d568a838a4c86aafc2963699a285ac")
         pair = acquisition._IssuerPair(
             "attempt-fixture", self.control, self.remote, replace(self.pin, device=3, inode=71), self.pin,
         )
         self.assertEqual(pair.approve(action, digest).approval_sha256,
                          "9ee72ef38fd5bd6f23b787a4b6b672b95d1e86f391156921c08f26d54aebe1de")
+        enrolled = replace(action, origin=acquisition._ActionOrigin.ENROLLED_DESKTOP)
+        desktop = enrolled.bind(self.request, record, (acquisition._ActionOrigin.ENROLLED_DESKTOP, policy[1]))
+        self.assertEqual(desktop, "e1c30e4935a3fd0f2d70434f2d576a9e32bfa8182c5a68c1c0566920b182e818")
+        self.assertEqual(pair.approve(enrolled, desktop).approval_sha256,
+                         "14b68da7639699b0bcbabcfe58b68bcf985a50efc9d96ba95e6dd9ea06d95c0b")
         for field in fields(action):
             name = field.name
-            if name in ("matched_ns", "intent_record"):
+            if name in ("matched_ns", "intent_record", "origin"):
                 continue
             value = getattr(action, name)
             if type(value) is int:
@@ -1449,10 +1557,10 @@ class IssuerTests(unittest.TestCase):
                 changed = "cc" * 32 if name.endswith("_sha256") else value + "x"
             with self.subTest(name=name):
                 other = replace(action, **{name: changed})
-                self.assertNotEqual(other.bind(self.request, record), digest)
+                self.assertNotEqual(other.bind(self.request, record, (policy[0], other.effective_policy_sha256)), digest)
         for name in ("request_nonce", "request_sha256"):
-            self.assertNotEqual(action.bind(self.request, {**record, name: "00" * 32}), digest)
-        self.assertNotEqual(action.bind(self.request + b" ", record), digest)
+            self.assertNotEqual(action.bind(self.request, {**record, name: "00" * 32}, policy), digest)
+        self.assertNotEqual(action.bind(self.request + b" ", record, policy), digest)
 
     def test_no_authority_from_wire(self):
         for argv in (("--no-mini",), ("--mini",), ("--provider", "google")):
@@ -1556,7 +1664,7 @@ class IssuerTests(unittest.TestCase):
         self.assertEqual(self.ledger.audit, ["consume", "abort"])
 
     def test_interrupt_at_each_effect_preserves_first_failure(self):
-        for step in ("current", "consume", "allocate", "adopt", "authorize", "publish"):
+        for step in ("origin_policy", "current", "consume", "allocate", "adopt", "authorize", "publish"):
             self.ledger = IssuerLedger(self, self.action, self.request)
             first = KeyboardInterrupt()
             owner = self.continuation()

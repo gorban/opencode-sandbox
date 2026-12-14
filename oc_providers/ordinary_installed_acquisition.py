@@ -1528,10 +1528,19 @@ def _issuer_id(value: str) -> bytes:
     return _issuer_frame(value.encode("ascii"))
 
 
+class _ActionOrigin(Enum):
+    INDEPENDENT = b"oc-sandbox ordinary frontend action v1\0"
+    ENROLLED_DESKTOP = b"oc-sandbox ordinary enrolled desktop action v1\0"
+
+
+_OriginPolicy = tuple[_ActionOrigin, str]
+
+
 @dataclass(frozen=True, slots=True, repr=False, kw_only=True)
 class _MatchedCommand:
     """Private registration after the issuer has matched its supervised peer."""
 
+    origin: _ActionOrigin
     issuer_identity_sha256: str
     issuer_generation: int
     event_ordinal: int
@@ -1562,10 +1571,20 @@ class _MatchedCommand:
         _issuer_check(self.submitted_ns <= _U64_MAX - duration)
         return min(self.submitted_ns + duration, self.authority_expiry_ns)
 
-    def bind(self, raw: bytes, request: dict) -> str:
+    def checked_policy(self, policy: _OriginPolicy) -> _OriginPolicy:
+        _issuer_check(type(policy) is tuple and len(policy) == 2)
+        origin, digest = policy
+        _issuer_check(origin is _ActionOrigin.INDEPENDENT or origin is _ActionOrigin.ENROLLED_DESKTOP)
+        _issuer_check(origin is self.origin)
+        _issuer_check(_digest(digest) and _digest(self.effective_policy_sha256))
+        _issuer_check(digest == self.effective_policy_sha256)
+        return policy
+
+    def bind(self, raw: bytes, request: dict, policy: _OriginPolicy) -> str:
+        origin, _ = self.checked_policy(policy)
         _issuer_check(type(self.intent_record) is bytes and self.intent_record == request["intent_record"].encode("ascii"))
         return sha256(b"".join((
-            b"oc-sandbox ordinary frontend action v1\0",
+            origin.value,
             _issuer_hash(self.issuer_identity_sha256),
             _issuer_integer(self.issuer_generation), _issuer_integer(self.event_ordinal),
             _issuer_id(self.operator_id), _issuer_id(self.session_id), _issuer_id(self.seat_id),
@@ -1633,8 +1652,9 @@ class _IssuerPair:
 
 def _issue_bootstrap(
     command: _MatchedCommand, raw: bytes, request: dict, pair: _IssuerPair, issued: int,
+    policy: _OriginPolicy, action: str,
 ) -> tuple[_IssuerBootstrapBinding, bytes]:
-    action = command.bind(raw, request)
+    _issuer_check(command.bind(raw, request, policy) == action)
     approval = pair.approve(command, action)
     cutoff = command.deadline(_ACQUISITION_NS)
     _issuer_check(issued <= _U64_MAX - _MAX_LEASE_NS)
@@ -1702,6 +1722,8 @@ class _IssuerAuthority(Protocol):
     client object. Reconcile publication against the ledger before STOP.
     """
 
+    # Independently retained. Bounded and nonblocking even while the caller holds the fence.
+    def origin_policy(self) -> _OriginPolicy: ...
     def current(self, command: _MatchedCommand) -> bool: ...
     def consume(self, command: _MatchedCommand, raw: bytes, action: str, cutoff: int) -> bool: ...
     def allocate(self, command: _MatchedCommand, cutoff: int) -> str: ...
@@ -1739,8 +1761,9 @@ class _IssuerContinuation:
         _issuer_check(type(control) is socket.socket and type(fence) is LockType)
         for record in (command, control_pin):
             _issuer_check(all(hasattr(record, field.name) for field in dataclass_fields(record)))
-        for name in ("current", "consume", "allocate", "adopt", "authorize", "publish", "abort"):
+        for name in ("origin_policy", "current", "consume", "allocate", "adopt", "authorize", "publish", "abort"):
             _issuer_check(callable(getattr(authority, name, None)))
+        self._policy = command.checked_policy(authority.origin_policy())
         self._pending: tuple[socket.socket, socket.socket] | None = None
         self._command = command
         self._control = control
@@ -1764,9 +1787,10 @@ class _IssuerContinuation:
         _issuer_check(_pinned_socket(self._control, self._pin))
         _issuer_check(not self._denied)
         _issuer_check(self._authority.current(self._command))
+        _issuer_check(self._command.checked_policy(self._authority.origin_policy()) == self._policy)
         _issuer_check(not self._denied)
 
-    def _consume(self, raw: bytes, cutoff: int) -> dict:
+    def _consume(self, raw: bytes, cutoff: int) -> tuple[dict, str]:
         command = self._command
         command.deadline(285_000_000_000)
         _issuer_integer(command.matched_ns)
@@ -1774,17 +1798,22 @@ class _IssuerContinuation:
         self._sample(min(command.matched_ns + 250_000_000, cutoff))
         request = _decode_wire(_BOOTSTRAP_REQUEST, raw)
         _issuer_check(request is not None)
-        action = command.bind(raw, request)
         self._current()
+        action = command.bind(raw, request, self._policy)
         self._sample(cutoff)
         _issuer_check(self._authority.consume(command, raw, action, cutoff))
-        return request
+        return request, action
 
-    def _verify_terms(self, binding: _IssuerBootstrapBinding, pair: _IssuerPair, raw: bytes, request: dict) -> None:
+    def _verify_terms(
+        self, binding: _IssuerBootstrapBinding, pair: _IssuerPair, raw: bytes, request: dict,
+        policy: _OriginPolicy, action: str,
+    ) -> None:
         command = self._command
         issued = binding.issued_boottime_ns
         cutoff = command.deadline(_ACQUISITION_NS)
-        approval = pair.approve(command, command.bind(raw, request))
+        _issuer_check(command.bind(raw, request, policy) == action)
+        _issuer_check(binding.frontend_action_sha256 == action)
+        approval = pair.approve(command, action)
         _issuer_check(approval == binding.approval and binding.state_sequence == 1)
         _issuer_check(command.matched_ns <= issued <= self._last and binding.cutoff_boottime_ns == cutoff)
         _issuer_check(binding.lease_deadline_boottime_ns == min(
@@ -1804,9 +1833,9 @@ class _IssuerContinuation:
         pair.verify(self._pin)
         return pair
 
-    def _authorize(self, raw: bytes, request: dict, pair: _IssuerPair, cutoff: int):
+    def _authorize(self, raw: bytes, request: dict, pair: _IssuerPair, cutoff: int, action: str):
         self._current()
-        binding, wire = _issue_bootstrap(self._command, raw, request, pair, self._sample(cutoff))
+        binding, wire = _issue_bootstrap(self._command, raw, request, pair, self._sample(cutoff), self._policy, action)
         send = _prepare_issuer_grant(self._pin.number, wire, pair.client_pin.number)
         with self._fence:
             self._current()
@@ -1820,8 +1849,7 @@ class _IssuerContinuation:
             self._state = _IssuerDisposition.UNSENT
             self._current()
             pair.verify(self._pin)
-            self._verify_terms(binding, pair, raw, request)
-            _issuer_check(binding.frontend_action_sha256 == self._command.bind(raw, request))
+            self._verify_terms(binding, pair, raw, request, self._policy, action)
             now = self._sample(binding.lease_deadline_boottime_ns)
             _issuer_check(_issuer_bootstrap_matches(binding, raw, wire, now))
             _issuer_check(self._authority.authorize(binding, pair))
@@ -1875,9 +1903,9 @@ class _IssuerContinuation:
         try:
             self._used = True
             cutoff = self._command.deadline(_ACQUISITION_NS)
-            request = self._consume(raw, cutoff)
+            request, action = self._consume(raw, cutoff)
             pair = self._reserve_pair(cutoff)
-            binding, size, send = self._authorize(raw, request, pair, cutoff)
+            binding, size, send = self._authorize(raw, request, pair, cutoff, action)
             self._send(binding, pair, size, send)
         except BaseException as primary:
             if not isinstance(primary, Exception):
