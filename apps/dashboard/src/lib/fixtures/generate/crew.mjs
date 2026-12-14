@@ -29,7 +29,6 @@ const gateLinks = [...approvedLinks, { kind: 'inbox_item', id: 'hi-pl-01' }];
 const run1 = (o) => ({ ...RUN1, generation: 1, ...o });
 
 const SBX = {
-  none: () => [],
   running: () => [V.sandbox('impl', { last: t('15:38:45') }), V.sandbox('rev', { last: t('15:33:40'), health: 'idle' })],
   verifying: () => [V.sandbox('impl', { last: t('15:49:30'), health: 'idle' }), V.sandbox('rev', { last: t('15:33:40'), health: 'idle' })],
   gate: () => [V.sandbox('impl', { attention: 1, last: t('15:53:12'), health: 'idle' }), V.sandbox('rev', { last: t('15:33:40'), health: 'idle' })],

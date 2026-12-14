@@ -261,6 +261,7 @@ class HostMetricsAggregator:
         now_wall = self._clock.wall_us()
         boot_id = self._clock.boot_id()
         restored = self._load_persisted_progress_state(lane_key, boot_id=boot_id)
+        carried_seq = self._load_max_progress_seq(lane_key)
         with self._lock:
             if restored is not None and restored["incarnation_id"] == incarnation_id:
                 rec = _LaneRuntimeRecord(
@@ -272,7 +273,9 @@ class HostMetricsAggregator:
                     boot_id=boot_id,
                     last_progress_monotonic_us=int(restored["last_progress_monotonic_us"]),
                     stage_started_monotonic_us=int(restored["stage_started_monotonic_us"]),
-                    host_verified_progress_seq=int(restored["host_verified_progress_seq"]),
+                    host_verified_progress_seq=max(
+                        int(restored["host_verified_progress_seq"]), carried_seq
+                    ),
                     class_a_resets_this_stage=int(restored["class_a_resets_this_stage"]),
                     counted_pinned_test_ids=set(json.loads(str(restored["counted_pinned_test_ids_json"]))),
                     counted_pinned_check_ids=set(json.loads(str(restored["counted_pinned_check_ids_json"]))),
@@ -287,9 +290,22 @@ class HostMetricsAggregator:
                     boot_id=boot_id,
                     last_progress_monotonic_us=now_mono,
                     stage_started_monotonic_us=now_mono,
+                    host_verified_progress_seq=carried_seq,
                 )
             self._lanes[lane_key] = rec
         self._persist_lane_progress(rec, now_wall)
+
+    def _load_max_progress_seq(self, lane_key: str) -> int:
+        with self._store.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(MAX(host_verified_progress_seq), 0) AS max_seq
+                  FROM supervision_lane_progress_state
+                 WHERE run_id = ? AND lane_key = ?
+                """,
+                (self._run_id, lane_key),
+            ).fetchone()
+            return int(row["max_seq"])
 
     def _load_persisted_progress_state(
         self, lane_key: str, *, boot_id: str

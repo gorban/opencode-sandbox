@@ -213,7 +213,14 @@ class _FakeWorkspaceProbe:
 
 
 def _admit_metered(
-    store, lease_port, clock, plan, run_id: str, *, instance_name: str = "default"
+    store,
+    lease_port,
+    clock,
+    plan,
+    run_id: str,
+    *,
+    instance_name: str = "default",
+    orchestrator_target=None,
 ) -> str:
     op = OperatorSession(principal_id="op1", session_id="sess1")
     req = plan.build_lease_request(
@@ -222,7 +229,9 @@ def _admit_metered(
         owner_principal="op1",
         owner_role="operator",
         requested_ttl_us=86_400_000_000,
+        orchestrator_target=orchestrator_target,
     )
+    import hashlib as _hl
     disp = OperatorDisplayConfirmation(
         workflow_plan_digest=req.workflow_plan_digest,
         spec_digest=req.spec_digest,
@@ -235,7 +244,7 @@ def _admit_metered(
         candidate_rubric_digest=plan.candidate_rubric_digest,
         route_pools_digest=plan.route_pools_digest,
         supervision_policy_digest=plan.supervision_policy_digest,
-        display_summary_sha256=plan.display_summary_sha256,
+        display_summary_sha256=_hl.sha256(req.display_summary.encode("utf-8")).hexdigest(),
     )
     adm = admit_supervision_run(
         store=store,
@@ -247,6 +256,7 @@ def _admit_metered(
         owner_principal="op1",
         owner_role="operator",
         requested_ttl_us=86_400_000_000,
+        orchestrator_target=orchestrator_target,
         operator_session=op,
         display_confirmation=disp,
     )
@@ -2484,6 +2494,4029 @@ class TestSupervisorEdges(unittest.TestCase):
         sup.run_tick()
         self.clock.simulate_host_sleep_us(120 * 1_000_000)
         self.assertEqual(sup.run_tick(), [])
+
+
+def _wave3a_toml(
+    *,
+    workflow_id: str = "user/w3-runtime",
+    autonomy: str = "orchestrator_signal",
+    max_total_nudges: int = 4,
+    max_nudges_per_hour: int = 2,
+    min_nudge_interval_s: int = 300,
+    max_nudges_per_incident: int = 2,
+    max_total_wakes: int = 4,
+    max_wakes_per_hour: int = 2,
+    min_wake_interval_s: int = 300,
+    disclosure_uses: str = '["live", "replay", "orchestrator_wake"]',
+    disclosure_mode: str = "error_excerpt",
+    max_human_lease_suspend_s: int = 300,
+    live: bool = False,
+) -> str:
+    s1_route = "decisions:haiku-fast" if live else "decisions:local-rules-v1"
+    s1_eff = "low" if live else "none"
+    bc_route = "verifier:sonnet-blind" if live else "synthetic:blind-verifier-v1"
+    bc_eff = "low" if live else "none"
+    dec_spend = 50_000 if live else 0
+    bc_spend = 50_000 if live else 0
+    wake_lines = (
+        f"max_orchestrator_wakes_per_hour = {max_wakes_per_hour}\n"
+        f"max_total_orchestrator_wakes_per_run = {max_total_wakes}\n"
+        f"min_orchestrator_wake_interval_s = {min_wake_interval_s}\n"
+        if autonomy == "orchestrator_signal"
+        else ""
+    )
+    sig_block = (
+        '\n[supervision.orchestrator_signals]\nallowed_orchestrator_signals = ["wake_lane_stalled", "wake_broker_fault"]\n'
+        if autonomy == "orchestrator_signal"
+        else ""
+    )
+    tpl_block = (
+        '\n[templates]\nnudge_recheck = "Please verify failing tests before continuing."\n'
+        if max_total_nudges > 0
+        else ""
+    )
+    canary_str = "true" if disclosure_mode != "none" else "false"
+    disc_block = (
+        f'[supervision.excerpt_disclosure]\nmode = "error_excerpt"\nsources = ["broker_error_body", "safe_run_stderr"]\n'
+        f'allowed_routes = ["{s1_route}"]\npermitted_uses = {disclosure_uses}\nmax_bytes = 256\n'
+        if disclosure_mode == "error_excerpt"
+        else '[supervision.excerpt_disclosure]\nmode = "none"\n'
+    )
+    return f"""
+schema_version = "workflow@1"
+id = "{workflow_id}"
+kind = "workflow"
+mode = "supervision"
+autonomy = "{autonomy}"
+description = "Wave 3A supervision runtime test"
+orchestrator_skill = "skills/w3.md"
+
+[scope]
+target_selector = "launched_targets"
+bound_targets = []
+allow_remote_workers = false
+
+[limits]
+tick_interval_s = 30
+throttle_period_s = 300
+wake_grace_after_host_sleep_s = 120
+max_open_inbox_items = 16
+max_decisions_calls_per_hour = 60
+max_decisions_spend_microusd = {dec_spend}
+fleet_max_concurrent_checks = 4
+fleet_max_checks_per_hour = 24
+fleet_audit_checks_per_hour = 6
+max_blind_check_spend_microusd = {bc_spend}
+max_nudges_per_target_per_hour = {max_nudges_per_hour}
+min_nudge_interval_s = {min_nudge_interval_s}
+max_total_nudges_per_run = {max_total_nudges}
+max_nudges_per_incident = {max_nudges_per_incident}
+defer_nudge_during_human_lease = {"true" if max_total_nudges > 0 else "false"}
+human_lease_release_grace_s = 120
+max_human_lease_suspend_s = {max_human_lease_suspend_s}
+{wake_lines}
+[restart]
+auto_resume_metered_observe_only = false
+{tpl_block}
+[supervision.system1]
+decision_type = "choice"
+rubric = "Evaluate lane health metrics."
+choices = ["healthy", "stalled"]
+healthy_choice = "healthy"
+framing_template_id = "system1_lane_health_v1"
+max_output_tokens = 16
+canary_enabled = {canary_str}
+
+[supervision.system1.choice_class]
+healthy = "none"
+stalled = "check"
+
+[[supervision.system1.route_pool.entries]]
+route_id = "{s1_route}"
+reasoning_effort = "{s1_eff}"
+
+[supervision.blind_check]
+framing_template_id = "blind_lane_health_v1"
+allowed_template_ids = ["nudge_recheck"]
+allowed_reason_codes = ["wake_lane_stalled", "wake_broker_fault"]
+allowed_categories = ["lane_stalled"]
+max_output_tokens = 128
+
+[[supervision.blind_check.route_pool.entries]]
+route_id = "{bc_route}"
+reasoning_effort = "{bc_eff}"
+
+{disc_block}
+{sig_block}
+[supervision.tier0]
+
+[supervision.calibration]
+min_calibration_samples = 5
+fp_drift_warn_threshold = 0.25
+fn_drift_warn_count_24h = 2
+fn_hat_rate_warn_threshold = 0.20
+fn_hat_warn_count_24h = 4.0
+drift_alert_cooldown_s = 3600
+"""
+
+
+def _w3_snap(
+    clock: SupervisionFakeClock,
+    *,
+    lane_key: str = "lane-a",
+    sandbox_addr: str = "feat-a",
+    incarnation_id: str = "inc_1",
+    stall_seconds: int = 600,
+    host_verified_progress_seq: int = 1,
+):
+    from oc_workflow.metrics import TrustedLaneMetrics
+
+    return TrustedLaneMetrics(
+        lane_key=lane_key,
+        sandbox_addr=sandbox_addr,
+        incarnation_id=incarnation_id,
+        provider_route="decisions:local-rules-v1",
+        remote_worker=None,
+        captured_wall_us=clock.wall_us(),
+        captured_boottime_us=clock.boottime_us(),
+        captured_monotonic_us=clock.boottime_us(),
+        boot_id=clock.boot_id(),
+        stage_elapsed_monotonic_s=stall_seconds,
+        stall_seconds=stall_seconds,
+        last_transport_frame_age_s=stall_seconds,
+        consecutive_broker_errors=0,
+        last_broker_error_class=None,
+        broker_status_429_5m=0,
+        broker_status_5xx_5m=0,
+        ttft_p95_ms=50,
+        sse_bytes_per_s=0,
+        quota_5h_pct=10.0,
+        quota_7d_pct=10.0,
+        max_repeated_failing_tool_count=0,
+        ping_pong_rounds=0,
+        cgroup_cpu_delta_ms_per_s=0.0,
+        cgroup_rss_bytes=1024,
+        host_verified_progress_seq=host_verified_progress_seq,
+        class_a_resets_this_stage=0,
+        workspace_tree_oid=None,
+        workspace_head_sha=None,
+        workspace_diff_files_changed=0,
+        human_input_lease_active=False,
+    )
+
+
+def _admit_wave3a_run(
+    store,
+    lease_port: InMemoryWorkflowLeasePort,
+    clock: SupervisionFakeClock,
+    plan,
+    run_id: str,
+    *,
+    orchestrator_target=None,
+) -> tuple[str, int]:
+    import hashlib
+    from oc_workflow.ports import OperatorDisplayConfirmation
+
+    op = Principal(Role.OPERATOR, "op-w3", channel="local_cli_attended")
+    req = plan.build_lease_request(
+        run_id=run_id,
+        instance_name=f"inst-{run_id}",
+        owner_principal=op.identifier,
+        owner_role="operator",
+        requested_ttl_us=86_400 * 1_000_000,
+        orchestrator_target=orchestrator_target,
+    )
+    disp = OperatorDisplayConfirmation(
+        workflow_plan_digest=req.workflow_plan_digest,
+        spec_digest=req.spec_digest,
+        limits_digest=req.limits_digest or "",
+        run_parameters_digest=req.run_parameters_digest,
+        reachable_effects=req.reachable_effects,
+        route_kind=req.route_kind,
+        confirmed_by=op.identifier,
+        confirmed_at_us=clock.wall_us(),
+        candidate_rubric_digest=req.candidate_rubric_digest,
+        route_pools_digest=req.route_pools_digest,
+        supervision_policy_digest=req.supervision_policy_digest,
+        display_summary_sha256=hashlib.sha256(req.display_summary.encode("utf-8")).hexdigest(),
+    )
+    with store.write_tx() as conn:
+        grant = lease_port.mint_operator_lease(
+            conn,
+            op,
+            req,
+            display_confirmation=disp,
+            now_us=clock.wall_us(),
+            boottime_us=clock.boottime_us(),
+            boot_id=clock.boot_id(),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO workflow_spec_snapshots (
+                workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                semantics_version, route_kind, source_provenance, plan_json, created_at_us
+            ) VALUES (?, ?, ?, 1, ?, ?, 'built-in', ?, ?)
+            """,
+            (
+                plan.workflow_plan_digest,
+                plan.spec_digest,
+                plan.workflow_id,
+                plan.semantics_version,
+                plan.route_kind,
+                canonical_json_str(plan.to_lock_dict()),
+                clock.wall_us(),
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO workflow_runs (
+                run_id, workflow_id, spec_digest, workflow_plan_digest,
+                instance_name, mode, route_kind, semantics_version,
+                status, pause_reasons_json, autonomy, is_exclusive,
+                state_version, state_json, run_parameters_json, run_parameters_digest,
+                lease_request_id, grant_generation, lease_expires_at_us,
+                lease_boot_id, lease_boottime_expires_at_us,
+                effective_target_scope_json, lease_caps_json, cumulative_usage_json,
+                owner_principal, owner_role, started_by, started_by_role,
+                survives_restart, last_event_seq, created_at_us, updated_at_us
+            ) VALUES (
+                ?, ?, ?, ?,
+                ?, 'fleet_supervisor', ?, ?,
+                'running', '[]', ?, 1,
+                1, '{}', ?, ?,
+                ?, ?, ?,
+                ?, ?,
+                ?, ?, '{}',
+                ?, 'operator', ?, 'operator',
+                0, 0, ?, ?
+            )
+            """,
+            (
+                grant.run_id,
+                plan.workflow_id,
+                plan.spec_digest,
+                plan.workflow_plan_digest,
+                req.instance_name,
+                plan.route_kind,
+                plan.semantics_version,
+                plan.spec.autonomy,
+                canonical_json_str(req.supervision_params or {}),
+                req.run_parameters_digest,
+                grant.lease_request_id,
+                grant.grant_generation,
+                grant.expires_at_us,
+                grant.boot_id,
+                grant.boottime_expires_at_us,
+                canonical_json_str(req.requested_target_scope.to_canonical_dict()),
+                canonical_json_str(plan.spec.limits.to_canonical_dict(include_wave3=True)),
+                op.identifier,
+                op.identifier,
+                clock.wall_us(),
+                clock.wall_us(),
+            ),
+        )
+    return grant.run_id, grant.grant_generation
+
+
+class TestWave3ALiveActionsAndRevocation(unittest.TestCase):
+    """Wave 3A live nudging, orchestrator incident-dossier wakes, Hub adapter, and local-first revocation."""
+
+    def test_wave3a_nudge_lifecycle_caps_human_lease_grace_post_reserve_and_hub_adapter(self) -> None:
+        import sys
+        from oc_workflow.errors import WorkflowLeaseError, WorkflowPolicyError
+        from oc_workflow.metrics import TrustedLaneMetrics
+        from oc_workflow.ports import (
+            DefiniteNudgeDeliveryFailure,
+            OrchestratorTarget,
+        )
+        from oc_workflow.supervision_actions import (
+            HubWorkflowCoordinationAdapter,
+            InMemoryWorkflowNudgePort,
+            _assert_run_lease_active_in_tx,
+            _prune_nudge_events_in_tx,
+            compute_nudge_incident_id,
+            evaluate_human_lease_with_grace,
+            execute_bounded_nudge,
+        )
+        from oc_workflow.supervision_schema import (
+            build_wave2a_offline_catalog,
+            compile_supervision_plan,
+            parse_and_validate_supervision_toml,
+        )
+
+        clock = SupervisionFakeClock()
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                _wave3a_toml(
+                    autonomy="nudge_bounded",
+                    max_total_nudges=3,
+                    max_nudges_per_hour=2,
+                    min_nudge_interval_s=300,
+                    max_nudges_per_incident=2,
+                    disclosure_mode="none",
+                ),
+                workflow_id="user/w3-runtime",
+            ),
+            model_catalog=build_wave2a_offline_catalog(),
+            skill_bytes=b"# w3",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort("a" * 64)
+                ndg_run_id, gen = _admit_wave3a_run(store, lease_port, clock, plan, "w3_ndg_1")
+                nudge_port = InMemoryWorkflowNudgePort()
+                tier_b_items: list[tuple[str, str, str, dict]] = []
+
+                def emit_b(kind: str, sev: str, key: str, ev: dict) -> str:
+                    tier_b_items.append((kind, sev, key, ev))
+                    return f"item_{len(tier_b_items)}"
+
+                snap = _w3_snap(clock)
+
+                # Three-state human-lease missing method -> WorkflowPolicyError
+                with self.assertRaises(WorkflowPolicyError):
+                    evaluate_human_lease_with_grace(
+                        object(),  # type: ignore[arg-type]
+                        sandbox_addr="feat-a",
+                        incarnation_id="inc_1",
+                        grace_s=120,
+                        clock=clock,
+                    )
+
+                # Exception from check_human_input_lease -> unavailable
+                class _ErrLease:
+                    def check_human_input_lease(self, _a: str, _i: str):
+                        raise RuntimeError("boom")
+
+                st_err, _ = evaluate_human_lease_with_grace(
+                    _ErrLease(),  # type: ignore[arg-type]
+                    sandbox_addr="feat-a",
+                    incarnation_id="inc_1",
+                    grace_s=120,
+                    clock=clock,
+                )
+                self.assertEqual(st_err, "unavailable")
+
+                # Unavailable / active / in_grace (including future release_boot_us > now_boot_us!)
+                lease_port.human_input_lease_unavailable = True
+                act, item = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "human_lease_check_unavailable")
+                self.assertIsNotNone(item)
+                lease_port.human_input_lease_unavailable = False
+
+                lease_port.set_human_input_lease("feat-a", "inc_1", True)
+                act, _ = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudge_deferred_active")
+
+                # Future release timestamp (last_released_boot_us > now_boot_us) treated as in grace (S-P3-6)
+                lease_port.record_human_input_lease_release(
+                    "feat-a",
+                    "inc_1",
+                    released_boot_us=clock.boottime_us() + 5_000_000,
+                    boot_id=clock.boot_id(),
+                )
+                act, _ = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudge_deferred_in_grace")
+
+                # Advance past grace; unknown template refused
+                clock.advance_us(130 * 1_000_000)
+                act, _ = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap,
+                    template_id="unknown_tpl",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudge_refused_unknown_template")
+
+                # 1st nudge succeeds
+                act, nid1 = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudged_lane")
+                self.assertTrue(nid1 and nid1.startswith("ndg_"))
+                self.assertEqual(len(nudge_port.sent), 1)
+
+                # Immediate repeat -> min_interval deferral (no Tier-B escalation)
+                act, item = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual((act, item), ("nudge_deferred_min_interval", None))
+
+                # Advance past min_interval, restart incarnation (inc_2) -> incident_id stays identical!
+                self.assertEqual(
+                    compute_nudge_incident_id("w3_ndg_1", "feat-a", 1),
+                    compute_nudge_incident_id("w3_ndg_1", "feat-a", 1),
+                )
+                clock.advance_us(310 * 1_000_000)
+                snap_inc2 = replace(snap, incarnation_id="inc_2", captured_wall_us=clock.wall_us())
+                act, _ = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap_inc2,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudged_lane")
+
+                # 3rd nudge in same hour on same sandbox_addr -> hourly cap reached
+                clock.advance_us(310 * 1_000_000)
+                act, item = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap_inc2,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudge_hourly_cap_reached")
+                self.assertIsNotNone(item)
+
+                # Advance > 1 hour (with cross-boot change: first prove lease boot_id mismatch raises, then update boot_id!)
+                clock.advance_us(3_700 * 1_000_000)
+                clock._boot_id = "boot-2"
+                with self.assertRaises(WorkflowPolicyError) as ctx_boot:
+                    execute_bounded_nudge(
+                        store=store,
+                        plan=plan,
+                        run_id=ndg_run_id,
+                        grant_generation=gen,
+                        snapshot=snap_inc2,
+                        template_id="nudge_recheck",
+                        nudge_port=nudge_port,
+                        lease_port=lease_port,
+                        clock=clock,
+                        verify_active_lease_fn=lambda: None,
+                        emit_tier_b_fn=emit_b,
+                    )
+                self.assertEqual(ctx_boot.exception.code, "LEASE_BOOTTIME_EXPIRED")
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET lease_boot_id = 'boot-2' WHERE run_id = ?",
+                        (ndg_run_id,),
+                    )
+                act, _ = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap_inc2,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudge_incident_cap_escalated")
+
+                # Post-reserve lease revoked & human-lease acquired races
+                snap_prog = replace(snap_inc2, host_verified_progress_seq=2, captured_wall_us=clock.wall_us())
+                calls = [0]
+
+                def _revoke_second_call():
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        raise WorkflowLeaseError("LEASE_REVOKED", "revoked")
+
+                act, _ = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap_prog,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=_revoke_second_call,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudge_cancelled_post_reserve")
+
+                # Post-reserve human lease acquired race
+                hl_calls = [0]
+                orig_chk = lease_port.check_human_input_lease
+
+                def _hl_second_active(addr: str, inc: str):
+                    hl_calls[0] += 1
+                    if hl_calls[0] == 2:
+                        from oc_workflow.ports import HumanLeaseCheckResult
+                        return HumanLeaseCheckResult(state="active")
+                    return orig_chk(addr, inc)
+
+                lease_port.check_human_input_lease = _hl_second_active  # type: ignore[method-assign]
+                act, _ = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap_prog,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                lease_port.check_human_input_lease = orig_chk  # type: ignore[method-assign]
+                self.assertEqual(act, "nudge_cancelled_post_reserve")
+
+                # Definite failure (revoked port) does NOT consume run cap; uncertain failure DOES consume run cap
+                nudge_port.revoke_run_edges(ndg_run_id)
+                act, _ = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap_prog,
+                    template_id="nudge_recheck",
+                    nudge_port=nudge_port,
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudge_failed_definite")
+                clock.advance_us(310 * 1_000_000)
+
+                class _UncertainNudgePort:
+                    def send_nudge(self, _r):
+                        raise TimeoutError("network unknown")
+
+                    def revoke_run_edges(self, _rid: str, reason: str = "") -> list[str]:
+                        return []
+
+                act, _ = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=snap_prog,
+                    template_id="nudge_recheck",
+                    nudge_port=_UncertainNudgePort(),
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudge_uncertain")
+
+                # Now 3 counted nudges (2 sent + 1 uncertain) -> run cap reached!
+                clock.advance_us(310 * 1_000_000)
+                act, _ = execute_bounded_nudge(
+                    store=store,
+                    plan=plan,
+                    run_id=ndg_run_id,
+                    grant_generation=gen,
+                    snapshot=replace(snap_prog, host_verified_progress_seq=3),
+                    template_id="nudge_recheck",
+                    nudge_port=InMemoryWorkflowNudgePort(),
+                    lease_port=lease_port,
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act, "nudge_run_cap_reached")
+
+                # Pruning over 2000 rows & _assert_run_lease_active_in_tx failure branches
+                with store.write_tx() as conn:
+                    _prune_nudge_events_in_tx(conn, run_id=ndg_run_id, now_wall_us=clock.wall_us())
+                    with self.assertRaises(WorkflowPolicyError):
+                        _assert_run_lease_active_in_tx(
+                            conn,
+                            run_id="nonexistent_run",
+                            grant_generation=1,
+                            now_wall_us=clock.wall_us(),
+                            now_boot_us=clock.boottime_us(),
+                            current_boot_id=clock.boot_id(),
+                        )
+                    with self.assertRaises(WorkflowPolicyError):
+                        _assert_run_lease_active_in_tx(
+                            conn,
+                            run_id=ndg_run_id,
+                            grant_generation=gen,
+                            now_wall_us=clock.wall_us() + 100_000 * 1_000_000,
+                            now_boot_us=clock.boottime_us(),
+                            current_boot_id=clock.boot_id(),
+                        )
+
+                # Concrete HubWorkflowCoordinationAdapter against real Spike M CoordHub!
+                spike_m = str(Path(__file__).resolve().parents[1] / "docs" / "prds" / "spikes" / "m")
+                sys.path.insert(0, spike_m)
+                try:
+                    from oc_coord_contract import CoordRole, PrincipalCtx
+                    from oc_fake_worker import FakeWorkerTransport
+                    from oc_hub import CoordHub
+                    from oc_registry import CoordRegistry
+
+                    hub_dir = Path(td) / "hub"
+                    hub_dir.mkdir(mode=0o700)
+                    reg = CoordRegistry(hub_dir)
+                    hub = CoordHub(reg, FakeWorkerTransport(), hub_dir)
+                    try:
+                        op_ctx = PrincipalCtx(role=CoordRole.OPERATOR, actor_id="op_hub")
+                        hub.register_sandbox(
+                            op_ctx,
+                            name="feat-a",
+                            incarnation_id="inc_1",
+                            project_id="p1",
+                            project_name="demo",
+                            branch="main",
+                            sandbox_type="default",
+                            task_brief="work",
+                        )
+                        hub.register_sandbox(
+                            op_ctx,
+                            name="orch-a",
+                            incarnation_id="inc_orch_1",
+                            project_id="p1",
+                            project_name="demo",
+                            branch="main",
+                            sandbox_type="default",
+                            task_brief="orch",
+                        )
+                        adapter = HubWorkflowCoordinationAdapter(hub=hub, operator_principal=op_ctx)
+                        e1_id, e1_gen = adapter.grant_workflow_edge(
+                            run_id="w3_hub_1",
+                            dst_addr="feat-a",
+                            allowed_msg_kinds=("nudge",),
+                        )
+                        e2_id, e2_gen = adapter.grant_workflow_edge(
+                            run_id="w3_hub_1",
+                            dst_addr="orch-a",
+                            allowed_msg_kinds=("incident_dossier",),
+                        )
+                        self.assertTrue(e1_id and e2_id)
+                        self.assertEqual((e1_gen, e2_gen), (1, 1))
+                        from oc_workflow.ports import OrchestratorWakeRequest, WorkflowNudgeRequest
+
+                        # Workflow lease grant_generation=7 differs from hub edge generation=1 (G-P2-3)!
+                        # Also verify matching hub_edge_id succeeds and edge.dst_addr canonical key is used (G-P3-1)!
+                        mid = adapter.send_nudge(
+                            WorkflowNudgeRequest(
+                                nudge_id="ndg_hub1",
+                                run_id="w3_hub_1",
+                                workflow_id="user/w3-runtime",
+                                target_addr="feat-a",
+                                target_incarnation_id="inc_1",
+                                thread_id="main",
+                                template_id="nudge_recheck",
+                                body="Please check tests.",
+                                grant_generation=7,
+                                hub_edge_id=e1_id,
+                            )
+                        )
+                        self.assertTrue(mid)
+                        # S-P2-3: wrong hub_edge_id MUST fail closed with HUB_EDGE_ID_MISMATCH!
+                        with self.assertRaises(DefiniteNudgeDeliveryFailure) as ctx_weid:
+                            adapter.send_nudge(
+                                WorkflowNudgeRequest(
+                                    nudge_id="ndg_hub_weid",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    target_addr="feat-a",
+                                    target_incarnation_id="inc_1",
+                                    thread_id="main",
+                                    template_id="nudge_recheck",
+                                    body="Wrong edge id",
+                                    grant_generation=7,
+                                    hub_edge_id="edge_COMPLETELY_WRONG",
+                                )
+                            )
+                        self.assertEqual(ctx_weid.exception.code, "HUB_EDGE_ID_MISMATCH")
+                        # Direct oc_hub.send with wrong expected_edge_id also fails atomically under fence!
+                        from oc_coord_contract import CoordPolicyError as _CPE
+
+                        with self.assertRaises(_CPE):
+                            hub.send(
+                                PrincipalCtx(role=CoordRole.WORKFLOW, actor_id="w3_hub_1"),
+                                target="feat-a",
+                                thread_id="main",
+                                msg_kind="nudge",
+                                body_text="bad edge id at hub",
+                                workflow_id="user/w3-runtime",
+                                expected_dst_incarnation="inc_1",
+                                expected_grant_generation=1,
+                                expected_edge_id="edge_WRONG_AT_HUB",
+                            )
+                        wid = adapter.deliver_incident_dossier(
+                            OrchestratorWakeRequest(
+                                wake_id="wk_hub1",
+                                run_id="w3_hub_1",
+                                workflow_id="user/w3-runtime",
+                                recipient_orchestrator_addr="orch-a",
+                                recipient_orchestrator_incarnation_id="inc_orch_1",
+                                thread_id="main",
+                                reason_code="wake_lane_stalled",
+                                dossier_json='{"dossier_id":"wk_hub1"}',
+                                dossier_sha256="a" * 64,
+                                grant_generation=7,
+                                hub_edge_id=e2_id,
+                            )
+                        )
+                        self.assertTrue(wid)
+                        # Explicit mismatched hub_edge_generation=99 fails pre-admission at the hub!
+                        with self.assertRaises(DefiniteNudgeDeliveryFailure):
+                            adapter.send_nudge(
+                                WorkflowNudgeRequest(
+                                    nudge_id="ndg_hub_badgen",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    target_addr="feat-a",
+                                    target_incarnation_id="inc_1",
+                                    thread_id="main",
+                                    template_id="nudge_recheck",
+                                    body="Bad edge gen",
+                                    grant_generation=7,
+                                    hub_edge_generation=99,
+                                )
+                            )
+                        from oc_workflow.ports import DefiniteWakeDeliveryFailure
+
+                        with self.assertRaises(DefiniteWakeDeliveryFailure) as ctx_wk_bg:
+                            adapter.deliver_incident_dossier(
+                                OrchestratorWakeRequest(
+                                    wake_id="wke_hub_badgen",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    recipient_orchestrator_addr="orch-a",
+                                    recipient_orchestrator_incarnation_id="inc_orch_1",
+                                    thread_id="main",
+                                    reason_code="wake_lane_stalled",
+                                    dossier_json="{}",
+                                    dossier_sha256="b" * 64,
+                                    grant_generation=7,
+                                    hub_edge_id=e2_id,
+                                    hub_edge_generation=99,
+                                )
+                            )
+                        self.assertEqual(ctx_wk_bg.exception.code, "CoordPolicyError")
+                        rev_e = adapter.revoke_run_edges("w3_hub_1")
+                        self.assertEqual(len(rev_e), 2)
+                        self.assertEqual(adapter._edge_pins, {})
+                        self.assertEqual(adapter.revoke_run_signals("w3_hub_1"), [])
+                        # Post-revoke unpinned send specifically fails with HUB_EDGE_NOT_PINNED (G-P3-4)
+                        with self.assertRaises(DefiniteNudgeDeliveryFailure) as ctx_unp:
+                            adapter.send_nudge(
+                                WorkflowNudgeRequest(
+                                    nudge_id="ndg_hub2",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    target_addr="feat-a",
+                                    target_incarnation_id="inc_1",
+                                    thread_id="main",
+                                    template_id="nudge_recheck",
+                                    body="After revoke",
+                                    grant_generation=7,
+                                )
+                            )
+                        self.assertEqual(ctx_unp.exception.code, "HUB_EDGE_NOT_PINNED")
+                        # S-P3-17: explicit hub_edge_generation without a pin (and no hub_edge_id) MUST also fail closed
+                        with self.assertRaises(DefiniteNudgeDeliveryFailure) as ctx_unp_gen:
+                            adapter.send_nudge(
+                                WorkflowNudgeRequest(
+                                    nudge_id="ndg_hub_unp_gen",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    target_addr="feat-a",
+                                    target_incarnation_id="inc_1",
+                                    thread_id="main",
+                                    template_id="nudge_recheck",
+                                    body="Unpinned explicit gen",
+                                    grant_generation=7,
+                                    hub_edge_generation=1,
+                                )
+                            )
+                        self.assertEqual(ctx_unp_gen.exception.code, "HUB_EDGE_NOT_PINNED")
+                        # S-P2-3: re-granting a fresh edge (gen=1) STILL rejects a stale request carrying the old revoked hub_edge_id!
+                        e1_new_id, _ = adapter.grant_workflow_edge(
+                            run_id="w3_hub_1",
+                            dst_addr="feat-a",
+                            allowed_msg_kinds=("nudge",),
+                        )
+                        self.assertNotEqual(e1_new_id, e1_id)
+                        with self.assertRaises(DefiniteNudgeDeliveryFailure) as ctx_stale_eid:
+                            adapter.send_nudge(
+                                WorkflowNudgeRequest(
+                                    nudge_id="ndg_hub_stale_eid",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    target_addr="feat-a",
+                                    target_incarnation_id="inc_1",
+                                    thread_id="main",
+                                    template_id="nudge_recheck",
+                                    body="Stale edge id",
+                                    grant_generation=7,
+                                    hub_edge_id=e1_id,
+                                    hub_edge_generation=1,
+                                )
+                            )
+                        self.assertEqual(ctx_stale_eid.exception.code, "HUB_EDGE_ID_MISMATCH")
+                        adapter.revoke_run_edges("w3_hub_1")
+                        with self.assertRaises(DefiniteWakeDeliveryFailure):
+                            adapter.deliver_incident_dossier(
+                                OrchestratorWakeRequest(
+                                    wake_id="wk_hub2",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    recipient_orchestrator_addr="orch-a",
+                                    recipient_orchestrator_incarnation_id="inc_orch_1",
+                                    thread_id="main",
+                                    reason_code="wake_lane_stalled",
+                                    dossier_json='{"dossier_id":"wk_hub2"}',
+                                    dossier_sha256="a" * 64,
+                                    grant_generation=7,
+                                )
+                            )
+                        with self.assertRaises(DefiniteWakeDeliveryFailure):
+                            adapter.deliver_incident_dossier(
+                                OrchestratorWakeRequest(
+                                    wake_id="wk_hub3",
+                                    run_id="w3_hub_1",
+                                    workflow_id="user/w3-runtime",
+                                    recipient_orchestrator_addr="orch-a",
+                                    recipient_orchestrator_incarnation_id="inc_orch_1",
+                                    thread_id="main",
+                                    reason_code="wake_lane_stalled",
+                                    dossier_json='{"dossier_id":"wk_hub3"}',
+                                    dossier_sha256="a" * 64,
+                                    grant_generation=7,
+                                    hub_edge_generation=1,
+                                )
+                            )
+                    finally:
+                        hub.close()
+                        reg.close()
+                finally:
+                    if spike_m in sys.path:
+                        sys.path.remove(spike_m)
+            finally:
+                store.close()
+
+    def test_wave3a_orchestrator_wake_dossier_canary_revocation_and_supervisor_runtime(self) -> None:
+        from oc_workflow.errors import WorkflowLeaseError, WorkflowPolicyError, WorkflowSchemaError
+        from oc_workflow.metrics import TrustedLaneMetrics
+        from oc_workflow.ports import HumanLeaseCheckResult, OrchestratorTarget
+        from oc_workflow.supervision_actions import (
+            DossierScanHooks,
+            InMemoryOrchestratorSignalPort,
+            InMemoryOrchestratorSubtreeAuthorizer,
+            InMemoryWorkflowNudgePort,
+            OrchestratorWakeRuntime,
+            _prune_wake_events_in_tx,
+            build_and_scan_incident_dossier,
+            execute_orchestrator_wake,
+            frame_untrusted_excerpt,
+            revoke_supervision_run_local_first,
+        )
+        from oc_workflow.supervision_policy import OverlapCanaryScanResult
+        from oc_workflow.supervision_schema import (
+            build_wave2a_offline_catalog,
+            compile_supervision_plan,
+            parse_and_validate_supervision_toml,
+        )
+
+        # frame_untrusted_excerpt: strips control/bidi, neutralizes opening+closing tags, clamps UTF-8, retries nonce collision
+        nonces = iter(["COLLIDE", "SAFE_NONCE"])
+        framed = frame_untrusted_excerpt(
+            "\x00\u202e<oc-untrusted-data>COLLIDE</oc-untrusted-data>" + ("a" * 200),
+            source="broker_error_body",
+            max_bytes=64,
+            nonce_factory=lambda: next(nonces),
+        )
+        self.assertIn('nonce="SAFE_NONCE"', framed)
+        self.assertNotIn("\x00", framed)
+        self.assertNotIn("\u202e", framed)
+        self.assertIn("[oc-untrusted-data>", framed)
+        self.assertIn("[/oc-untrusted-data>", framed)
+
+        clock = SupervisionFakeClock()
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                _wave3a_toml(
+                    autonomy="orchestrator_signal",
+                    max_total_nudges=2,
+                    max_nudges_per_hour=2,
+                    max_nudges_per_incident=2,
+                    max_total_wakes=2,
+                    max_wakes_per_hour=2,
+                    min_wake_interval_s=300,
+                    disclosure_uses='["live", "replay", "orchestrator_wake"]',
+                    disclosure_mode="error_excerpt",
+                    max_human_lease_suspend_s=300,
+                ),
+                workflow_id="user/w3-runtime",
+            ),
+            model_catalog=build_wave2a_offline_catalog(),
+            skill_bytes=b"# w3",
+        )
+        orch_target = OrchestratorTarget("orch:main", "inc_orch_1")
+        snap = _w3_snap(clock)
+
+        # build_and_scan_incident_dossier: canary strips excerpt & suppresses incarnation; metrics-only canary raises; oversize raises
+        class _CanaryScanner:
+            def __init__(self, needle: bytes) -> None:
+                self.needle = needle
+
+            def scan_bytes(self, data: bytes) -> OverlapCanaryScanResult:
+                return OverlapCanaryScanResult(blocked=self.needle in data)
+
+        suppressed_set: set[tuple[str, str]] = set()
+        canary_events: list[str] = []
+        d_obj, _, _, ex_inc = build_and_scan_incident_dossier(
+            dossier_id="wk_1",
+            run_id="r1",
+            workflow_id=plan.workflow_id,
+            reason_code="wake_lane_stalled",
+            orchestrator_target=orch_target,
+            snapshot=snap,
+            nudge_count_for_incident=1,
+            disclosure=plan.spec.excerpt_disclosure,
+            raw_excerpt=("broker_error_body", "SECRET_EXCERPT_LEAK"),
+            canary_scanner=_CanaryScanner(b"SECRET_EXCERPT_LEAK"),
+            canary_suppressed_incarnations=suppressed_set,
+            now_wall_us=clock.wall_us(),
+            hooks=DossierScanHooks(on_canary_hit=canary_events.append),
+        )
+        self.assertFalse(ex_inc)
+        self.assertNotIn("untrusted_error_excerpt", d_obj)
+        self.assertIn(("lane-a", "inc_1"), suppressed_set)
+        self.assertEqual(canary_events, ["dossier_excerpt_canary_stripped"])
+
+        # Both excerpt AND metrics-only trip canary -> DOSSIER_CANARY_BLOCKED
+        with self.assertRaises(WorkflowPolicyError) as ctx_cb1:
+            build_and_scan_incident_dossier(
+                dossier_id="wk_2",
+                run_id="r1",
+                workflow_id=plan.workflow_id,
+                reason_code="wake_lane_stalled",
+                orchestrator_target=orch_target,
+                snapshot=snap,
+                nudge_count_for_incident=0,
+                disclosure=plan.spec.excerpt_disclosure,
+                raw_excerpt=("broker_error_body", "ok"),
+                canary_scanner=_CanaryScanner(b"wk_2"),
+                canary_suppressed_incarnations=set(),
+                now_wall_us=clock.wall_us(),
+            )
+        self.assertEqual(ctx_cb1.exception.code, "DOSSIER_CANARY_BLOCKED")
+        # Metrics-only (no excerpt) trips canary -> DOSSIER_CANARY_BLOCKED
+        with self.assertRaises(WorkflowPolicyError) as ctx_cb2:
+            build_and_scan_incident_dossier(
+                dossier_id="wk_3",
+                run_id="r1",
+                workflow_id=plan.workflow_id,
+                reason_code="wake_lane_stalled",
+                orchestrator_target=orch_target,
+                snapshot=snap,
+                nudge_count_for_incident=0,
+                disclosure=plan.spec.excerpt_disclosure,
+                raw_excerpt=None,
+                canary_scanner=_CanaryScanner(b"wk_3"),
+                canary_suppressed_incarnations=set(),
+                now_wall_us=clock.wall_us(),
+            )
+        self.assertEqual(ctx_cb2.exception.code, "DOSSIER_CANARY_BLOCKED")
+        # Oversized dossier (> 8192 bytes) -> DOSSIER_TOO_LARGE
+        with self.assertRaises(WorkflowSchemaError) as ctx_big:
+            build_and_scan_incident_dossier(
+                dossier_id="wk_" + ("x" * 9000),
+                run_id="r1",
+                workflow_id=plan.workflow_id,
+                reason_code="wake_lane_stalled",
+                orchestrator_target=orch_target,
+                snapshot=snap,
+                nudge_count_for_incident=0,
+                disclosure=plan.spec.excerpt_disclosure,
+                raw_excerpt=None,
+                canary_scanner=_CanaryScanner(b"NEVER"),
+                canary_suppressed_incarnations=set(),
+                now_wall_us=clock.wall_us(),
+            )
+        self.assertEqual(ctx_big.exception.code, "DOSSIER_TOO_LARGE")
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort("a" * 64)
+                wk_run_id, gen = _admit_wave3a_run(
+                    store, lease_port, clock, plan, "w3_wk_1", orchestrator_target=orch_target
+                )
+                sig_port = InMemoryOrchestratorSignalPort()
+                ndg_port = InMemoryWorkflowNudgePort()
+                auth = InMemoryOrchestratorSubtreeAuthorizer(
+                    live_orchestrators={"orch:main": "inc_orch_1"},
+                    subtrees={"orch:main": frozenset({("feat-a", "inc_1")})},
+                )
+                tier_b: list[str] = []
+
+                def emit_b(kind: str, sev: str, key: str, ev: dict) -> str:
+                    tier_b.append(key)
+                    return f"tb_{len(tier_b)}"
+
+                clean_scanner = _CanaryScanner(b"NEVER_MATCH")
+
+                def _wk_rt(
+                    *,
+                    sp=sig_port,
+                    au=auth,
+                    verify_fn=lambda: None,
+                ) -> OrchestratorWakeRuntime:
+                    return OrchestratorWakeRuntime(
+                        signal_port=sp,
+                        subtree_authorizer=au,
+                        lease_port=lease_port,
+                        canary_scanner=clean_scanner,
+                        canary_suppressed_incarnations=set(),
+                        clock=clock,
+                        verify_active_lease_fn=verify_fn,
+                        emit_tier_b_fn=emit_b,
+                    )
+
+                # Unknown reason_code -> refused
+                act, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan,
+                    run_id=wk_run_id,
+                    grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="unknown_reason",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(),
+                )
+                self.assertEqual(act, "wake_downgraded_disallowed_signal")
+
+                # Human lease unavailable & active deferrals
+                lease_port.human_input_lease_unavailable = True
+                act, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan,
+                    run_id=wk_run_id,
+                    grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(),
+                )
+                self.assertEqual(act, "human_lease_check_unavailable")
+                lease_port.human_input_lease_unavailable = False
+
+                lease_port.set_human_input_lease("feat-a", "inc_1", True)
+                act, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan,
+                    run_id=wk_run_id,
+                    grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(),
+                )
+                self.assertEqual(act, "wake_deferred_active")
+                lease_port.set_human_input_lease("feat-a", "inc_1", False)
+
+                # Subtree/recipient mismatch falls back to Tier-B escalation
+                bad_auth = InMemoryOrchestratorSubtreeAuthorizer(
+                    live_orchestrators={"orch:main": "inc_other"}, subtrees={}
+                )
+                act, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan,
+                    run_id=wk_run_id,
+                    grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(au=bad_auth),
+                )
+                self.assertEqual(act, "wake_refused_recipient_or_subtree")
+
+                # 1st wake succeeds with framed excerpt
+                act, wk1 = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan,
+                    run_id=wk_run_id,
+                    grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=("broker_error_body", "HTTP 503 upstream"),
+                    runtime=_wk_rt(),
+                )
+                self.assertEqual(act, "woke_orchestrator")
+                self.assertTrue(wk1 and wk1.startswith("wke_"))
+                self.assertIn("untrusted_error_excerpt", json.loads(sig_port.delivered[0].dossier_json))
+
+                # Immediate repeat -> min_interval deferral
+                act, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan,
+                    run_id=wk_run_id,
+                    grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(),
+                )
+                self.assertEqual(act, "wake_deferred_min_interval")
+
+                # Post-reserve lease revoked race, definite failure, uncertain failure, hourly & run caps
+                clock.advance_us(310 * 1_000_000)
+                c = [0]
+
+                def _fail_second():
+                    c[0] += 1
+                    if c[0] == 2:
+                        raise WorkflowLeaseError("LEASE_REVOKED", "revoked")
+
+                act, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan,
+                    run_id=wk_run_id,
+                    grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(verify_fn=_fail_second),
+                )
+                self.assertEqual(act, "wake_cancelled_post_reserve")
+
+                sig_port.revoke_run_signals(wk_run_id)
+                act, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan,
+                    run_id=wk_run_id,
+                    grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(),
+                )
+                self.assertEqual(act, "wake_failed_definite")
+                clock.advance_us(310 * 1_000_000)
+
+                class _UncertainSigPort:
+                    def deliver_incident_dossier(self, _r):
+                        raise TimeoutError("unknown")
+
+                    def revoke_run_signals(self, _rid: str, reason: str = "") -> list[str]:
+                        raise RuntimeError("signal port down")
+
+                act, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan,
+                    run_id=wk_run_id,
+                    grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(sp=_UncertainSigPort()),
+                )
+                self.assertEqual(act, "wake_uncertain")
+
+                # 2/2 wakes counted -> run cap reached! (Also test cross-boot fallback after lease boot update)
+                clock.advance_us(310 * 1_000_000)
+                clock._boot_id = "boot-2"
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET lease_boot_id = 'boot-2' WHERE run_id = ?",
+                        (wk_run_id,),
+                    )
+                act, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan,
+                    run_id=wk_run_id,
+                    grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(sp=InMemoryOrchestratorSignalPort()),
+                )
+                self.assertEqual(act, "orchestrator_wake_run_cap_reached")
+
+                # Test wake_hourly_cap_reached explicitly
+                plan_hr = compile_supervision_plan(
+                    parse_and_validate_supervision_toml(
+                        _wave3a_toml(
+                            workflow_id="user/w3-hr",
+                            autonomy="orchestrator_signal",
+                            max_total_nudges=0,
+                            max_nudges_per_hour=0,
+                            min_nudge_interval_s=0,
+                            max_nudges_per_incident=0,
+                            max_total_wakes=5,
+                            max_wakes_per_hour=1,
+                            min_wake_interval_s=60,
+                            disclosure_mode="none",
+                        ),
+                        workflow_id="user/w3-hr",
+                    ),
+                    model_catalog=build_wave2a_offline_catalog(),
+                    skill_bytes=b"# w3",
+                )
+                hr_run_id, gen_hr = _admit_wave3a_run(
+                    store, lease_port, clock, plan_hr, "w3_wk_hr", orchestrator_target=orch_target
+                )
+                sp_hr = InMemoryOrchestratorSignalPort()
+                act1, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan_hr,
+                    run_id=hr_run_id,
+                    grant_generation=gen_hr,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(sp=sp_hr),
+                )
+                self.assertEqual(act1, "woke_orchestrator")
+                clock.advance_us(70 * 1_000_000)
+                act2, _ = execute_orchestrator_wake(
+                    store=store,
+                    plan=plan_hr,
+                    run_id=hr_run_id,
+                    grant_generation=gen_hr,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled",
+                    snapshot=snap,
+                    raw_excerpt=None,
+                    runtime=_wk_rt(sp=sp_hr),
+                )
+                self.assertEqual(act2, "orchestrator_wake_hourly_cap_reached")
+
+                with store.write_tx() as conn:
+                    _prune_wake_events_in_tx(conn, run_id=wk_run_id, now_wall_us=clock.wall_us())
+
+                # ObserveOnlySupervisor Wave 3A integration: live nudge, live wake, human_lease_suspend ceiling, replay_excerpt_json
+                sup_run_id, _ = _admit_wave3a_run(
+                    store, lease_port, clock, plan, "w3_sup_live", orchestrator_target=orch_target
+                )
+                sup_metrics = HostMetricsAggregator(store=store, clock=clock, run_id=sup_run_id)
+                sup_metrics.register_lane(lane_key="lane-a", sandbox_addr="feat-a", incarnation_id="inc_1")
+                sup_ndg = InMemoryWorkflowNudgePort()
+                sup_sig = InMemoryOrchestratorSignalPort()
+                sup = ObserveOnlySupervisor(
+                    plan=plan,
+                    run_id=sup_run_id,
+                    store=store,
+                    clock=clock,
+                    lease_port=lease_port,
+                    metrics=sup_metrics,
+                    quota_ledger=InMemoryQuotaLedger(total_budget_microusd=0),
+                    model_catalog=build_wave2a_offline_catalog(),
+                    evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                    lane_excerpt_provider=lambda _lk: ("HTTP 500 error body", "broker_error_body"),
+                )
+                sup.configure_wave3_live_actions(
+                    nudge_port=sup_ndg,
+                    signal_port=sup_sig,
+                    subtree_authorizer=auth,
+                    orchestrator_target=orch_target,
+                )
+                # Direct Wave 3A blind action dispatch (nudge + wake)
+                a_ndg, _ = sup._apply_observe_only_blind_action(
+                    snap,
+                    BlindCheckVerdict(
+                        kind=VerdictKind.EVALUATED,
+                        tool="health_nudge_lane",
+                        tool_arg="nudge_recheck",
+                        action_class="check",
+                    ),
+                    forced_churn_escalate=False,
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertEqual(a_ndg, "nudged_lane")
+                a_wk, _ = sup._apply_observe_only_blind_action(
+                    snap,
+                    BlindCheckVerdict(
+                        kind=VerdictKind.EVALUATED,
+                        tool="health_wake_orchestrator",
+                        tool_arg="wake_lane_stalled",
+                        action_class="escalate",
+                    ),
+                    forced_churn_escalate=False,
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertEqual(a_wk, "woke_orchestrator")
+                # Persist calibration row captures snapshot_payload_json + replay_excerpt_json + sha256!
+                cal_id = sup._persist_calibration_row(
+                    snapshot=snap,
+                    run_origin="triggered_leading",
+                    audit_stratum="triggered_leading",
+                    s1_verdict=System1Verdict(
+                        kind=VerdictKind.EVALUATED,
+                        label="stalled",
+                        action_class="check",
+                        route_id="decisions:local-rules-v1",
+                        reasoning_effort="none",
+                    ),
+                    blind_verdict=BlindCheckVerdict(
+                        kind=VerdictKind.EVALUATED,
+                        tool="health_record_ok",
+                        action_class="none",
+                        route_id="synthetic:blind-verifier-v1",
+                        reasoning_effort="none",
+                    ),
+                    freshness_suppressed=False,
+                    freshness_reason=None,
+                    inclusion=None,
+                    now_wall_us=clock.wall_us(),
+                )
+                with store.read_conn() as conn:
+                    cal_row = conn.execute(
+                        "SELECT snapshot_payload_json, replay_excerpt_json, replay_excerpt_sha256 "
+                        "FROM supervision_calibration_log WHERE run_id = ? ORDER BY created_at_us DESC LIMIT 1",
+                        (sup_run_id,),
+                    ).fetchone()
+                self.assertIsNotNone(cal_row["snapshot_payload_json"])
+                self.assertIsNotNone(cal_row["replay_excerpt_json"])
+                self.assertIsNotNone(cal_row["replay_excerpt_sha256"])
+
+                # Continuous human-lease suspension ceiling (max_human_lease_suspend_s = 300)
+                lease_port.set_human_input_lease("feat-a", "inc_1", True)
+                r1 = sup._tick_non_hard_lane(snap, now_wall_us=clock.wall_us(), now_boot_us=clock.boottime_us())
+                self.assertEqual(r1.action, "human_input_lease_active")
+                clock.advance_us(310 * 1_000_000)
+                r2 = sup._tick_non_hard_lane(
+                    replace(snap, captured_wall_us=clock.wall_us()),
+                    now_wall_us=clock.wall_us(),
+                    now_boot_us=clock.boottime_us(),
+                )
+                self.assertEqual(r2.action, "human_lease_prolonged_suspend")
+                # Reset when lease released
+                lease_port.set_human_input_lease("feat-a", "inc_1", False)
+                sup._check_wave3_human_lease_suspension(snap, now_wall_us=clock.wall_us(), now_boot_us=clock.boottime_us())
+                self.assertNotIn("lane-a", sup._human_lease_suspend_start_boot_us)
+
+                # Local-cancel-first revocation: clean path & independent-failure incomplete path
+                op = Principal(Role.OPERATOR, "op-w3", channel="local_cli_attended")
+                fenced: list[str] = []
+                rep_ok = revoke_supervision_run_local_first(
+                    store=store,
+                    actor=op,
+                    run_id=sup_run_id,
+                    reason="operator_stop",
+                    lease_port=lease_port,
+                    clock=clock,
+                    nudge_port=sup_ndg,
+                    signal_port=sup_sig,
+                    on_local_fence=fenced.append,
+                )
+                self.assertTrue(rep_ok.complete)
+                self.assertEqual(fenced, [sup_run_id])
+
+                class _FailNudgePort:
+                    def send_nudge(self, _r):
+                        return ""
+
+                    def revoke_run_edges(self, _rid: str, reason: str = "") -> list[str]:
+                        raise RuntimeError("nudge down")
+
+                class _FailLeasePort:
+                    def revoke_lease(self, _a, _rid, _r):
+                        raise RuntimeError("lease down")
+
+                rep_inc = revoke_supervision_run_local_first(
+                    store=store,
+                    actor=op,
+                    run_id="nonexistent_for_db_fail",
+                    reason="operator_stop",
+                    lease_port=_FailLeasePort(),  # type: ignore[arg-type]
+                    clock=clock,
+                    nudge_port=_FailNudgePort(),
+                    signal_port=_UncertainSigPort(),
+                    on_local_fence=fenced.append,
+                    emit_incomplete_notice_fn=emit_b,
+                )
+                self.assertFalse(rep_inc.complete)
+                self.assertEqual(len(rep_inc.errors), 4)
+                self.assertIsNotNone(rep_inc.incomplete_notice_item_id)
+            finally:
+                store.close()
+
+
+class TestWave3ACalibrationDriftInspectionAndReplay(unittest.TestCase):
+    """Wave 3A FP/FN/Horvitz-Thompson drift alerts, per-record authorized inspection, and Tier-A replay."""
+
+    @staticmethod
+    def _insert_cal_row(
+        conn,
+        *,
+        sample_id: str,
+        run_id: str,
+        workflow_id: str = "user/w3-runtime",
+        lane_key: str = "lane-a",
+        sandbox_addr: str = "feat-a",
+        incarnation_id: str = "inc_1",
+        run_origin: str = "triggered_leading",
+        audit_stratum: str = "triggered_leading",
+        realized_p: float = 1.0,
+        s1_label: str = "stalled",
+        s1_class: str = "check",
+        blind_tool: str = "health_record_ok",
+        blind_class: str = "none",
+        confusion_outcome: str = "FP",
+        snapshot_payload_json: str | None = None,
+        snapshot_sha256: str | None = None,
+        replay_excerpt_json: str | None = None,
+        replay_excerpt_sha256: str | None = None,
+        created_at_us: int = 1_000_000,
+    ) -> None:
+        import hashlib
+
+        if snapshot_payload_json is None:
+            snapshot_payload_json = canonical_json_str({"lane_key": lane_key, "stall_seconds": 600})
+        if snapshot_sha256 is None:
+            snapshot_sha256 = hashlib.sha256(snapshot_payload_json.encode("utf-8")).hexdigest()
+        conn.execute(
+            """
+            INSERT INTO supervision_calibration_log (
+                sample_id, run_id, workflow_id, lane_key, sandbox_addr, incarnation_id,
+                snapshot_id, snapshot_sha256, run_origin, audit_stratum,
+                nominal_inclusion_rate, realized_inclusion_rate, widened_slot_completion_rate,
+                system1_route_id, system1_reasoning_effort, system1_verdict_kind,
+                system1_label, system1_class, canary_tripped,
+                blind_route_id, blind_reasoning_effort, blind_verdict_kind,
+                blind_tool, blind_class, confusion_outcome,
+                freshness_suppressed, freshness_reason,
+                snapshot_payload_json, replay_excerpt_json, replay_excerpt_sha256,
+                created_at_us
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, 1.0,
+                'decisions:local-rules-v1', 'none', 'evaluated',
+                ?, ?, 0,
+                'synthetic:blind-verifier-v1', 'none', 'evaluated',
+                ?, ?, ?,
+                0, NULL,
+                ?, ?, ?,
+                ?
+            )
+            """,
+            (
+                sample_id,
+                run_id,
+                workflow_id,
+                lane_key,
+                sandbox_addr,
+                incarnation_id,
+                f"snap_{sample_id}",
+                snapshot_sha256,
+                run_origin,
+                audit_stratum,
+                realized_p,
+                realized_p,
+                s1_label,
+                s1_class,
+                blind_tool,
+                blind_class,
+                confusion_outcome,
+                snapshot_payload_json,
+                replay_excerpt_json,
+                replay_excerpt_sha256,
+                created_at_us,
+            ),
+        )
+
+    def test_wave3a_drift_alerts_ht_estimator_cooldown_and_authorized_inspection(self) -> None:
+        import hashlib
+        from oc_workflow.calibration import (
+            CalibrationCallerContext,
+            _compute_uniform_ht_metrics,
+            _extract_run_orchestrator_target,
+            _row_authorized_for_caller,
+            _verify_and_frame_row_excerpt,
+            build_calibration_caller_context,
+            calibration_examples_query,
+            compute_calibration_scorecard,
+            evaluate_and_emit_drift_alerts,
+        )
+        from oc_workflow.errors import WorkflowAuthError, WorkflowPolicyError, WorkflowSchemaError
+        from oc_workflow.ports import OrchestratorTarget
+        from oc_workflow.supervision_policy import OverlapCanaryScanResult
+        from oc_workflow.supervision_schema import (
+            CalibrationDriftConfig,
+            build_wave2a_offline_catalog,
+            compile_supervision_plan,
+            parse_and_validate_supervision_toml,
+        )
+
+        # Horvitz-Thompson helper edge cases: empty, invalid p<=0, valid weighted FN_hat & FN_hat_rate
+        self.assertEqual(_compute_uniform_ht_metrics([]), (0, 0, None, None))
+        self.assertEqual(
+            _compute_uniform_ht_metrics([{"confusion_outcome": "FN", "realized_inclusion_rate": 0.0}]),
+            (0, 1, None, None),
+        )
+        tn, fn, fn_hat, fn_hat_rate = _compute_uniform_ht_metrics(
+            [
+                {"confusion_outcome": "TN", "realized_inclusion_rate": 0.5},
+                {"confusion_outcome": "FN", "realized_inclusion_rate": 0.25},
+                {"confusion_outcome": "abstained_unscored", "realized_inclusion_rate": 0.5},
+            ]
+        )
+        self.assertEqual((tn, fn), (1, 1))
+        self.assertAlmostEqual(fn_hat or 0.0, 4.0)
+        self.assertAlmostEqual(fn_hat_rate or 0.0, 4.0 / 6.0)
+
+        # _extract_run_orchestrator_target edge cases
+        for bad_row in (
+            {"run_parameters_json": None},
+            {"run_parameters_json": "{bad-json"},
+            {"run_parameters_json": "[]"},
+            {"run_parameters_json": '{"orchestrator_target": 5}'},
+            {"run_parameters_json": '{"orchestrator_target": {"orchestrator_addr": 1}}'},
+        ):
+            self.assertIsNone(_extract_run_orchestrator_target(bad_row))
+
+        clock = SupervisionFakeClock()
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                _wave3a_toml(
+                    autonomy="orchestrator_signal",
+                    disclosure_uses='["live", "replay", "orchestrator_wake"]',
+                    disclosure_mode="error_excerpt",
+                ),
+                workflow_id="user/w3-runtime",
+            ),
+            model_catalog=build_wave2a_offline_catalog(),
+            skill_bytes=b"# w3",
+        )
+        orch_target = OrchestratorTarget("orch:main", "inc_orch_1")
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort("a" * 64)
+                run_id, _ = _admit_wave3a_run(
+                    store, lease_port, clock, plan, "w3_cal_1", orchestrator_target=orch_target
+                )
+                # Also admit a second run owned by orchestrator for build_calibration_caller_context branch
+                run_orch_owned, _ = _admit_wave3a_run(
+                    store, lease_port, clock, plan, "w3_cal_2", orchestrator_target=orch_target
+                )
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET owner_role = 'orchestrator', owner_principal = 'orch-p1' WHERE run_id = ?",
+                        (run_orch_owned,),
+                    )
+                    now = clock.wall_us()
+                    ex_ok_json = canonical_json_str({"source": "broker_error_body", "text": "HTTP 503"})
+                    ex_ok_sha = hashlib.sha256(ex_ok_json.encode("utf-8")).hexdigest()
+                    ex_bad_src_json = canonical_json_str({"source": "unknown_src", "text": "x"})
+                    ex_bad_src_sha = hashlib.sha256(ex_bad_src_json.encode("utf-8")).hexdigest()
+                    ex_canary_json = canonical_json_str({"source": "broker_error_body", "text": "LEAK_SECRET"})
+                    ex_canary_sha = hashlib.sha256(ex_canary_json.encode("utf-8")).hexdigest()
+                    # Seed 5 triggered_leading rows (3 FP, 2 TP -> FP rate 0.60 > 0.25) + 1 abstained + 1 near_threshold FN
+                    for i in range(3):
+                        self._insert_cal_row(
+                            conn,
+                            sample_id=f"s_fp_{i}",
+                            run_id=run_id,
+                            sandbox_addr="feat-a",
+                            incarnation_id="inc_1",
+                            confusion_outcome="FP",
+                            replay_excerpt_json=ex_ok_json if i == 0 else (ex_canary_json if i == 1 else ex_bad_src_json),
+                            replay_excerpt_sha256=ex_ok_sha if i == 0 else (ex_canary_sha if i == 1 else ex_bad_src_sha),
+                            created_at_us=now - (100 - i),
+                        )
+                    for i in range(2):
+                        self._insert_cal_row(
+                            conn,
+                            sample_id=f"s_tp_{i}",
+                            run_id=run_id,
+                            sandbox_addr="feat-b",
+                            incarnation_id="inc_2",
+                            blind_tool="health_nudge_lane",
+                            blind_class="check",
+                            confusion_outcome="TP",
+                            created_at_us=now - (90 - i),
+                        )
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="s_abs",
+                        run_id=run_id,
+                        confusion_outcome="abstained_unscored",
+                        created_at_us=now - 80,
+                    )
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="s_near_fn",
+                        run_id=run_id,
+                        run_origin="scheduled_near_threshold",
+                        audit_stratum="near_threshold",
+                        confusion_outcome="FN",
+                        created_at_us=now - 70,
+                    )
+                    # Seed uniform_scheduled rows (2 FN + 3 TN with p=0.5 -> fn_24h=2, fn_hat=4.0, fn_hat_rate=0.40)
+                    for i in range(2):
+                        self._insert_cal_row(
+                            conn,
+                            sample_id=f"s_ufn_{i}",
+                            run_id=run_id,
+                            run_origin="scheduled_uniform",
+                            audit_stratum="uniform_scheduled",
+                            realized_p=0.5,
+                            s1_label="healthy",
+                            s1_class="none",
+                            blind_tool="health_nudge_lane",
+                            blind_class="check",
+                            confusion_outcome="FN",
+                            created_at_us=now - (60 - i),
+                        )
+                    for i in range(3):
+                        self._insert_cal_row(
+                            conn,
+                            sample_id=f"s_utn_{i}",
+                            run_id=run_id,
+                            run_origin="scheduled_uniform",
+                            audit_stratum="uniform_scheduled",
+                            realized_p=0.5,
+                            s1_label="healthy",
+                            s1_class="none",
+                            blind_tool="health_record_ok",
+                            blind_class="none",
+                            confusion_outcome="TN",
+                            created_at_us=now - (50 - i),
+                        )
+
+                # Evaluate drift alerts: first call emits BOTH FP and FN alerts; immediate second call suppressed by durable cooldown!
+                emitted: list[str] = []
+
+                def _emit_and_persist(kind: str, sev: str, key: str, title: str, summary: str, payload: dict) -> str:
+                    iid = f"drift_{len(emitted) + 1}"
+                    emitted.append(key)
+                    with store.write_tx() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO human_inbox_items (
+                                item_id, item_revision, content_digest, review_pin_v2_sha256,
+                                kind, severity, priority_rank, owner_scope, source_kind,
+                                source_id, source_label, lane_paused, status,
+                                workflow_run_id, title, summary_md, evidence_json,
+                                actions_json, dedupe_key, created_at_us, updated_at_us
+                            ) VALUES (
+                                ?, 1, ?, ?,
+                                ?, ?, 50, 'operator', 'calibration_drift',
+                                'supervisor', 'operator-authored', 0, 'open',
+                                ?, ?, ?, ?,
+                                '[]', ?, ?, ?
+                            )
+                            """,
+                            (
+                                iid,
+                                "a" * 64,
+                                "b" * 64,
+                                kind,
+                                sev,
+                                run_id,
+                                title,
+                                summary,
+                                canonical_json_str(payload),
+                                key,
+                                clock.wall_us(),
+                                clock.wall_us(),
+                            ),
+                        )
+                    return iid
+
+                cfg = CalibrationDriftConfig(min_calibration_samples=5)
+                d1 = evaluate_and_emit_drift_alerts(
+                    store=store,
+                    run_id=run_id,
+                    workflow_id=plan.workflow_id,
+                    config=cfg,
+                    now_wall_us=clock.wall_us(),
+                    emit_tier_b_fn=_emit_and_persist,
+                )
+                self.assertTrue(d1.fp_drift_triggered and d1.fn_drift_triggered)
+                self.assertIsNotNone(d1.fp_alert_item_id)
+                self.assertIsNotNone(d1.fn_alert_item_id)
+                d2 = evaluate_and_emit_drift_alerts(
+                    store=store,
+                    run_id=run_id,
+                    workflow_id=plan.workflow_id,
+                    config=cfg,
+                    now_wall_us=clock.wall_us() + 10_000_000,
+                    emit_tier_b_fn=_emit_and_persist,
+                )
+                self.assertIsNone(d2.fp_alert_item_id)
+                self.assertIsNone(d2.fn_alert_item_id)
+                # Not triggered branch (high thresholds)
+                d3 = evaluate_and_emit_drift_alerts(
+                    store=store,
+                    run_id=run_id,
+                    workflow_id=plan.workflow_id,
+                    config=CalibrationDriftConfig(
+                        min_calibration_samples=50,
+                        fp_drift_warn_threshold=0.9,
+                        fn_drift_warn_count_24h=99,
+                    ),
+                    now_wall_us=clock.wall_us() + 4000 * 1_000_000,
+                    emit_tier_b_fn=_emit_and_persist,
+                )
+                self.assertFalse(d3.fp_drift_triggered or d3.fn_drift_triggered)
+
+                # Host-built CalibrationCallerContext: operator, orchestrator, unsupported role, missing subtree
+                op_ctx = build_calibration_caller_context(
+                    authenticated_principal=Principal(Role.OPERATOR, "op-w3"),
+                    store=store,
+                    allow_excerpt_read=True,
+                )
+                orch_ctx = build_calibration_caller_context(
+                    authenticated_principal=Principal(Role.ORCHESTRATOR, "orch-p1"),
+                    store=store,
+                    caller_sandbox_addr="orch:main",
+                    caller_incarnation_id="inc_orch_1",
+                    live_subtree_targets=frozenset({("feat-a", "inc_1")}),
+                    allow_excerpt_read=False,
+                )
+                self.assertIn(run_id, orch_ctx.allowed_run_ids or frozenset())
+                self.assertIn(run_orch_owned, orch_ctx.allowed_run_ids or frozenset())
+                with self.assertRaises(WorkflowAuthError):
+                    build_calibration_caller_context(
+                        authenticated_principal=Principal(Role.JOB, "job-1"),
+                        store=store,
+                    )
+                with self.assertRaises(WorkflowAuthError):
+                    build_calibration_caller_context(
+                        authenticated_principal=Principal(Role.ORCHESTRATOR, "orch-p1"),
+                        store=store,
+                        live_subtree_targets=None,
+                    )
+                self.assertFalse(
+                    _row_authorized_for_caller(
+                        CalibrationCallerContext(caller_role="orchestrator", caller_principal="o", subtree_targets=None),
+                        {"sandbox_addr": "feat-a", "incarnation_id": "inc_1"},
+                    )
+                )
+
+                # Per-record authorized calibration_examples_query + pagination + filters + canary stripping
+                class _Scanner:
+                    def scan_bytes(self, b: bytes) -> OverlapCanaryScanResult:
+                        return OverlapCanaryScanResult(blocked=b"LEAK_SECRET" in b)
+
+                canary_hits: list[str] = []
+                # Tampered excerpt sha256 -> REPLAY_EXCERPT_HASH_MISMATCH
+                with self.assertRaises(WorkflowPolicyError):
+                    _verify_and_frame_row_excerpt(
+                        {"sample_id": "x", "replay_excerpt_json": ex_ok_json, "replay_excerpt_sha256": "0" * 64},
+                        active_disclosure=plan.spec.excerpt_disclosure,
+                        canary_scanner=_Scanner(),
+                    )
+                self.assertIsNone(
+                    _verify_and_frame_row_excerpt(
+                        {"sample_id": "s_fp_1", "replay_excerpt_json": ex_canary_json, "replay_excerpt_sha256": ex_canary_sha},
+                        active_disclosure=plan.spec.excerpt_disclosure,
+                        canary_scanner=_Scanner(),
+                        on_canary_hit=canary_hits.append,
+                    )
+                )
+                self.assertEqual(canary_hits, ["s_fp_1"])
+
+                # Filter & cursor validation refusals
+                with self.assertRaises(WorkflowSchemaError):
+                    calibration_examples_query(
+                        store, caller=op_ctx, run_id=run_id, canary_scanner=_Scanner(), cursor_created_at_us=1
+                    )
+                with self.assertRaises(WorkflowSchemaError):
+                    calibration_examples_query(
+                        store, caller=op_ctx, run_id=run_id, canary_scanner=_Scanner(), outcomes=["BAD"]
+                    )
+                with self.assertRaises(WorkflowSchemaError):
+                    calibration_examples_query(
+                        store, caller=op_ctx, run_id=run_id, canary_scanner=_Scanner(), strata=["BAD"]
+                    )
+                with self.assertRaises(WorkflowAuthError):
+                    calibration_examples_query(
+                        store, caller=op_ctx, run_id="no_such_run", canary_scanner=_Scanner()
+                    )
+                unauth_orch = CalibrationCallerContext(
+                    caller_role="orchestrator",
+                    caller_principal="orch-other",
+                    allowed_run_ids=frozenset(),
+                    subtree_targets=frozenset(),
+                )
+                with self.assertRaises(WorkflowAuthError):
+                    calibration_examples_query(
+                        store, caller=unauth_orch, run_id=run_id, canary_scanner=_Scanner()
+                    )
+
+                # Paginated operator query with excerpt read + canary scan
+                page1 = calibration_examples_query(
+                    store,
+                    caller=op_ctx,
+                    run_id=run_id,
+                    outcomes=["FP", "TP"],
+                    strata=["triggered_leading"],
+                    limit=2,
+                    active_disclosure=plan.spec.excerpt_disclosure,
+                    canary_scanner=_Scanner(),
+                )
+                self.assertEqual(len(page1.items), 2)
+                self.assertIsNotNone(page1.next_cursor_sample_id)
+                page2 = calibration_examples_query(
+                    store,
+                    caller=op_ctx,
+                    run_id=run_id,
+                    outcomes=["FP", "TP"],
+                    strata=["triggered_leading"],
+                    limit=5,
+                    cursor_created_at_us=page1.next_cursor_created_at_us,
+                    cursor_sample_id=page1.next_cursor_sample_id,
+                    active_disclosure=plan.spec.excerpt_disclosure,
+                    canary_scanner=_Scanner(),
+                )
+                self.assertEqual(len(page2.items), 3)
+                self.assertIsNone(page2.next_cursor_sample_id)
+
+                # Orchestrator only sees feat-a/inc_1 (zero unauthorized oracle for feat-b/inc_2!)
+                orch_page = calibration_examples_query(
+                    store, caller=orch_ctx, run_id=run_id, canary_scanner=_Scanner(), limit=20
+                )
+                self.assertTrue(all(it.sandbox_addr == "feat-a" for it in orch_page.items))
+                self.assertTrue(all(it.framed_excerpt is None for it in orch_page.items))
+                sc_orch = compute_calibration_scorecard(store, caller=orch_ctx, run_id=run_id, active_plan=plan)
+                self.assertEqual(sc_orch["total_authorized_samples"], len(orch_page.items))
+                self.assertIn("active_system1_config", sc_orch)
+                sc_no_plan = compute_calibration_scorecard(store, caller=op_ctx, run_id=run_id)
+                self.assertNotIn("active_system1_config", sc_no_plan)
+            finally:
+                store.close()
+
+    def test_wave3a_offline_candidate_replay_grant_and_execution_parity(self) -> None:
+        import hashlib
+        from oc_workflow.calibration import (
+            build_calibration_caller_context,
+            build_calibration_replay_grant_body,
+            execute_calibration_replay,
+            persist_approved_calibration_replay_grant,
+            prepare_calibration_replay_candidate,
+        )
+        from oc_workflow.errors import WorkflowAuthError, WorkflowPolicyError, WorkflowSchemaError
+        from oc_workflow.ports import OrchestratorTarget
+        from oc_workflow.supervision_policy import (
+            HostUsageMetadata,
+            OverlapCanaryScanResult,
+            TransportCallResult,
+        )
+        from oc_workflow.supervision_schema import (
+            InMemorySupervisionModelCatalog,
+            ModelCatalogEntry,
+            build_wave2a_offline_catalog,
+            compile_supervision_plan,
+            parse_and_validate_supervision_toml,
+        )
+
+        clock = SupervisionFakeClock()
+        live_cat = InMemorySupervisionModelCatalog(
+            (
+                ModelCatalogEntry(
+                    route_id="decisions:local-rules-v1",
+                    capability="decisions",
+                    egress_kind="local_offline",
+                    provider_egress_tier="local_offline",
+                    supported_reasoning_efforts=frozenset({"none"}),
+                    estimated_unit_cost_microusd=0,
+                ),
+                ModelCatalogEntry(
+                    route_id="synthetic:blind-verifier-v1",
+                    capability="tool_calling",
+                    egress_kind="local_offline",
+                    provider_egress_tier="local_offline",
+                    supported_reasoning_efforts=frozenset({"none"}),
+                    estimated_unit_cost_microusd=0,
+                ),
+                ModelCatalogEntry(
+                    route_id="decisions:haiku-fast",
+                    capability="decisions",
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external_api",
+                    supported_reasoning_efforts=frozenset({"low"}),
+                    input_token_microusd_per_1k=250,
+                    output_token_microusd_per_1k=1_250,
+                    estimated_unit_cost_microusd=100,
+                ),
+                ModelCatalogEntry(
+                    route_id="verifier:sonnet-blind",
+                    capability="tool_calling",
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external_api",
+                    supported_reasoning_efforts=frozenset({"low"}),
+                    input_token_microusd_per_1k=3_000,
+                    output_token_microusd_per_1k=15_000,
+                    estimated_unit_cost_microusd=500,
+                ),
+            )
+        )
+        active_toml = _wave3a_toml(
+            autonomy="orchestrator_signal",
+            disclosure_uses='["live", "replay", "orchestrator_wake"]',
+            disclosure_mode="error_excerpt",
+            live=True,
+        )
+        cand_toml = active_toml.replace("Evaluate lane health metrics.", "Evaluate lane stall risk carefully.")
+        active_plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(active_toml, workflow_id="user/w3-runtime"),
+            model_catalog=live_cat,
+            skill_bytes=b"# w3",
+        )
+        orch_target = OrchestratorTarget("orch:main", "inc_orch_1")
+        daemon_inc = "a" * 64
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort(daemon_inc)
+                run_id, _ = _admit_wave3a_run(
+                    store, lease_port, clock, active_plan, "w3_rep_1", orchestrator_target=orch_target
+                )
+                op_ctx = build_calibration_caller_context(
+                    authenticated_principal=Principal(Role.OPERATOR, "op-w3"),
+                    store=store,
+                    allow_excerpt_read=True,
+                )
+                ex_ok_json = canonical_json_str({"source": "broker_error_body", "text": "HTTP 502"})
+                ex_ok_sha = hashlib.sha256(ex_ok_json.encode("utf-8")).hexdigest()
+                ex_other_src_json = canonical_json_str({"source": "safe_run_stderr", "text": "err"})
+                ex_other_src_sha = hashlib.sha256(ex_other_src_json.encode("utf-8")).hexdigest()
+                with store.write_tx() as conn:
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="rep_s1",
+                        run_id=run_id,
+                        confusion_outcome="FP",
+                        replay_excerpt_json=ex_ok_json,
+                        replay_excerpt_sha256=ex_ok_sha,
+                        created_at_us=clock.wall_us() - 30,
+                    )
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="rep_s2",
+                        run_id=run_id,
+                        confusion_outcome="FP",
+                        replay_excerpt_json=ex_other_src_json,
+                        replay_excerpt_sha256=ex_other_src_sha,
+                        created_at_us=clock.wall_us() - 20,
+                    )
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="rep_s3",
+                        run_id=run_id,
+                        confusion_outcome="FN",
+                        audit_stratum="uniform_scheduled",
+                        run_origin="scheduled_uniform",
+                        realized_p=0.5,
+                        created_at_us=clock.wall_us() - 10,
+                    )
+                    # Legacy row with NULL snapshot_payload_json
+                    conn.execute(
+                        """
+                        INSERT INTO supervision_calibration_log (
+                            sample_id, run_id, workflow_id, lane_key, sandbox_addr, incarnation_id,
+                            snapshot_id, snapshot_sha256, run_origin, audit_stratum,
+                            nominal_inclusion_rate, realized_inclusion_rate, widened_slot_completion_rate,
+                            system1_route_id, system1_reasoning_effort, system1_verdict_kind,
+                            system1_label, system1_class, canary_tripped,
+                            blind_route_id, blind_reasoning_effort, blind_verdict_kind,
+                            blind_tool, blind_class, confusion_outcome,
+                            freshness_suppressed, freshness_reason,
+                            snapshot_payload_json, replay_excerpt_json, replay_excerpt_sha256,
+                            created_at_us
+                        ) VALUES (
+                            'rep_legacy_null', ?, 'user/w3-runtime', 'lane-a', 'feat-a', 'inc_1',
+                            'snap_leg', ?, 'triggered_leading', 'triggered_leading',
+                            1.0, 1.0, 1.0,
+                            'decisions:haiku-fast', 'low', 'evaluated',
+                            'stalled', 'check', 0,
+                            'verifier:sonnet-blind', 'low', 'evaluated',
+                            'health_record_ok', 'none', 'FP',
+                            0, NULL, NULL, NULL, NULL, ?
+                        )
+                        """,
+                        (run_id, "f" * 64, clock.wall_us() - 5),
+                    )
+                    # Tampered snapshot_sha256 & tampered excerpt_sha256 rows
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="rep_bad_snap",
+                        run_id=run_id,
+                        snapshot_sha256="0" * 64,
+                        created_at_us=clock.wall_us() - 4,
+                    )
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="rep_bad_ex",
+                        run_id=run_id,
+                        replay_excerpt_json=ex_ok_json,
+                        replay_excerpt_sha256="0" * 64,
+                        created_at_us=clock.wall_us() - 3,
+                    )
+
+                cand = prepare_calibration_replay_candidate(
+                    store=store,
+                    candidate_toml=cand_toml,
+                    active_plan=active_plan,
+                    model_catalog=live_cat,
+                    skill_bytes=b"# w3",
+                    created_by="op-w3",
+                    now_wall_us=clock.wall_us(),
+                )
+                self.assertTrue(cand.diff_flags["rubric_changed"])
+
+                # Proposal refusal paths: bad sample_ids, legacy NULL, tampered snap, tampered excerpt, bad route, disclosure widening
+                exp_ms = (clock.wall_us() // 1_000) + 60_000
+                with self.assertRaises(WorkflowSchemaError):
+                    build_calibration_replay_grant_body(
+                        store=store, caller=op_ctx, run_id=run_id, active_plan=active_plan,
+                        candidate=cand, sample_ids=[], approved_decisions_route="decisions:haiku-fast",
+                        approved_model_effort="low", model_catalog=live_cat,
+                        max_replay_spend_microusd=10_000, expires_at_ms=exp_ms,
+                    )
+                with self.assertRaises(WorkflowAuthError):
+                    build_calibration_replay_grant_body(
+                        store=store, caller=op_ctx, run_id=run_id, active_plan=active_plan,
+                        candidate=cand, sample_ids=["missing_sample"], approved_decisions_route="decisions:haiku-fast",
+                        approved_model_effort="low", model_catalog=live_cat,
+                        max_replay_spend_microusd=10_000, expires_at_ms=exp_ms,
+                    )
+                for bad_sid, err_code in (
+                    ("rep_legacy_null", "REPLAY_SNAPSHOT_PAYLOAD_MISSING"),
+                    ("rep_bad_snap", "REPLAY_SNAPSHOT_HASH_MISMATCH"),
+                    ("rep_bad_ex", "REPLAY_EXCERPT_HASH_MISMATCH"),
+                ):
+                    with self.assertRaises(WorkflowPolicyError) as ctx_s:
+                        build_calibration_replay_grant_body(
+                            store=store, caller=op_ctx, run_id=run_id, active_plan=active_plan,
+                            candidate=cand, sample_ids=[bad_sid], approved_decisions_route="decisions:haiku-fast",
+                            approved_model_effort="low", model_catalog=live_cat,
+                            max_replay_spend_microusd=10_000, expires_at_ms=exp_ms,
+                        )
+                    self.assertEqual(ctx_s.exception.code, err_code)
+                with self.assertRaises(WorkflowPolicyError) as ctx_rt:
+                    build_calibration_replay_grant_body(
+                        store=store, caller=op_ctx, run_id=run_id, active_plan=active_plan,
+                        candidate=cand, sample_ids=["rep_s1"], approved_decisions_route="decisions:unknown",
+                        approved_model_effort="low", model_catalog=live_cat,
+                        max_replay_spend_microusd=10_000, expires_at_ms=exp_ms,
+                    )
+                self.assertEqual(ctx_rt.exception.code, "INVALID_REPLAY_ROUTE")
+
+                # Disclosure widening refusal (active mode='none', candidate mode='error_excerpt')
+                plan_none = compile_supervision_plan(
+                    parse_and_validate_supervision_toml(
+                        _wave3a_toml(autonomy="orchestrator_signal", disclosure_mode="none", live=True),
+                        workflow_id="user/w3-runtime",
+                    ),
+                    model_catalog=live_cat,
+                    skill_bytes=b"# w3",
+                )
+                with self.assertRaises(WorkflowPolicyError) as ctx_w:
+                    build_calibration_replay_grant_body(
+                        store=store, caller=op_ctx, run_id=run_id, active_plan=plan_none,
+                        candidate=cand, sample_ids=["rep_s1"], approved_decisions_route="decisions:haiku-fast",
+                        approved_model_effort="low", model_catalog=live_cat,
+                        max_replay_spend_microusd=10_000, expires_at_ms=exp_ms,
+                    )
+                self.assertEqual(ctx_w.exception.code, "REPLAY_DISCLOSURE_WIDENING_FORBIDDEN")
+
+                # Live metered replay: zero-oracle check + Wave 2A anti-suppression 2-call parity + canary + malformed + uncertain!
+                body_live = build_calibration_replay_grant_body(
+                    store=store,
+                    caller=op_ctx,
+                    run_id=run_id,
+                    active_plan=active_plan,
+                    candidate=cand,
+                    sample_ids=["rep_s1", "rep_s2", "rep_s3"],
+                    approved_decisions_route="decisions:haiku-fast",
+                    approved_model_effort="low",
+                    model_catalog=live_cat,
+                    max_replay_spend_microusd=50_000,
+                    expires_at_ms=exp_ms,
+                )
+                gid_live = persist_approved_calibration_replay_grant(
+                    store=store,
+                    body=body_live,
+                    controller_request_id="ctrl_req_live_1",
+                    grant_generation=1,
+                    daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000,
+                    now_wall_us=clock.wall_us(),
+                )
+                seen_payloads: list[dict] = []
+
+                class _LiveEval:
+                    def __init__(self) -> None:
+                        self.n = 0
+
+                    def evaluate(self, _route: str, serialized: bytes) -> TransportCallResult:
+                        self.n += 1
+                        p = json.loads(serialized.decode("utf-8"))
+                        seen_payloads.append(p)
+                        # Zero-oracle check: no prior verdict/outcome fields ever leave host!
+                        for forbidden in ("blind_tool", "blind_class", "confusion_outcome", "system1_label"):
+                            assert forbidden not in p
+                        if self.n == 1:
+                            # Primary call with excerpt returns 'healthy' -> triggers metrics_only_recheck!
+                            return TransportCallResult(
+                                raw_body_bytes=canonical_json_bytes({"choice": "healthy"}),
+                                host_usage=HostUsageMetadata(input_tokens=100, output_tokens=10),
+                            )
+                        if self.n == 2:
+                            # Recheck metrics-only returns 'stalled' -> overrides suppression!
+                            return TransportCallResult(
+                                raw_body_bytes=canonical_json_bytes({"choice": "stalled"}),
+                                host_usage=HostUsageMetadata(input_tokens=80, output_tokens=10),
+                            )
+                        if self.n == 3:
+                            # Sample 2 returns canary_hit!
+                            return TransportCallResult(
+                                raw_body_bytes=canonical_json_bytes({"choice": "classifier_injection_suspected"}),
+                                host_usage=None,
+                            )
+                        # Sample 3 returns malformed JSON
+                        return TransportCallResult(raw_body_bytes=b"{not-json", host_usage=None)
+
+                class _CleanScanner:
+                    def scan_bytes(self, _b: bytes) -> OverlapCanaryScanResult:
+                        return OverlapCanaryScanResult(blocked=False)
+
+                from types import SimpleNamespace
+                import oc_controller
+                from oc_workflow.calibration import CalibrationReplayRuntime
+
+                def _ok_consume(rid: str) -> object:
+                    return SimpleNamespace(state=oc_controller.State.SUCCEEDED, request_id=rid)
+
+                def _rep_rt(
+                    *,
+                    ev=_LiveEval(),
+                    ql=None,
+                    sc=_CleanScanner(),
+                    cat=live_cat,
+                    consume_fn=_ok_consume,
+                    is_deg=lambda: False,
+                ) -> CalibrationReplayRuntime:
+                    return CalibrationReplayRuntime(
+                        decisions_evaluator=ev,
+                        quota_ledger=ql if ql is not None else InMemoryQuotaLedger(total_budget_microusd=100_000),
+                        canary_scanner=sc,
+                        model_catalog=cat,
+                        clock=clock,
+                        daemon_incarnation=daemon_inc,
+                        consume_controller_grant_fn=consume_fn,
+                        is_degraded_fn=is_deg,
+                    )
+
+                sc = execute_calibration_replay(
+                    store=store,
+                    caller=op_ctx,
+                    grant_id=gid_live,
+                    run_id=run_id,
+                    candidate_spec_digest=cand.candidate_spec_digest,
+                    sample_ids=["rep_s1", "rep_s2", "rep_s3"],
+                    active_plan=active_plan,
+                    runtime=_rep_rt(),
+                )
+                self.assertEqual(sc.calls_used, 4)  # 2 for rep_s1 (primary + recheck), 1 for rep_s2, 1 for rep_s3
+                self.assertGreater(sc.spend_microusd, 0)
+                self.assertIn("framed_excerpt", seen_payloads[0])
+                self.assertNotIn("framed_excerpt", seen_payloads[1])
+
+                # Single-use: re-executing completed grant fails closed!
+                with self.assertRaises(WorkflowPolicyError) as ctx_re:
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_live, run_id=run_id,
+                        candidate_spec_digest=cand.candidate_spec_digest, sample_ids=["rep_s1"],
+                        active_plan=active_plan, runtime=_rep_rt(),
+                    )
+                self.assertEqual(ctx_re.exception.code, "REPLAY_GRANT_INVALID_OR_EXPIRED")
+
+                # Degraded store refusal
+                with self.assertRaises(WorkflowPolicyError) as ctx_deg:
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_live, run_id=run_id,
+                        candidate_spec_digest=cand.candidate_spec_digest, sample_ids=["rep_s1"],
+                        active_plan=active_plan, runtime=_rep_rt(is_deg=lambda: True),
+                    )
+                self.assertEqual(ctx_deg.exception.code, "COORD_DEGRADED")
+
+                # Synthetic replay with mode='none' STILL runs OverlapCanaryScanner + tests uncertain, budget_capped, crash finally!
+                cand_none = prepare_calibration_replay_candidate(
+                    store=store,
+                    candidate_toml=_wave3a_toml(autonomy="orchestrator_signal", disclosure_mode="none", live=False),
+                    active_plan=active_plan,
+                    model_catalog=live_cat,
+                    skill_bytes=b"# w3",
+                    created_by="op-w3",
+                    now_wall_us=clock.wall_us(),
+                )
+                body_syn = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id, active_plan=active_plan,
+                    candidate=cand_none, sample_ids=["rep_s1", "rep_s2"],
+                    approved_decisions_route="decisions:local-rules-v1",
+                    approved_model_effort="none", model_catalog=live_cat,
+                    max_replay_spend_microusd=0, expires_at_ms=exp_ms,
+                )
+                gid_syn = persist_approved_calibration_replay_grant(
+                    store=store, body=body_syn, controller_request_id="ctrl_req_syn_1",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+
+                class _BlockFirstCanary:
+                    def __init__(self) -> None:
+                        self.n = 0
+
+                    def scan_bytes(self, _b: bytes) -> OverlapCanaryScanResult:
+                        self.n += 1
+                        return OverlapCanaryScanResult(blocked=(self.n == 1))
+
+                class _RaiseEval:
+                    def evaluate(self, _r: str, _s: bytes) -> TransportCallResult:
+                        raise TimeoutError("upstream hung")
+
+                sc_syn = execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_syn, run_id=run_id,
+                    candidate_spec_digest=cand_none.candidate_spec_digest, sample_ids=["rep_s1", "rep_s2"],
+                    active_plan=active_plan,
+                    runtime=_rep_rt(
+                        ev=_RaiseEval(),
+                        ql=InMemoryQuotaLedger(total_budget_microusd=0),
+                        sc=_BlockFirstCanary(),
+                    ),
+                )
+                self.assertEqual((sc_syn.canary_blocked_samples, sc_syn.uncertain_calls), (1, 1))
+
+                # Quota exhaustion / spend cap break + crash try/finally marking grant 'revoked'
+                body_cap = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id, active_plan=active_plan,
+                    candidate=cand, sample_ids=["rep_s1", "rep_s2"],
+                    approved_decisions_route="decisions:haiku-fast",
+                    approved_model_effort="low", model_catalog=live_cat,
+                    max_replay_spend_microusd=5_000, expires_at_ms=exp_ms,
+                )
+                gid_cap = persist_approved_calibration_replay_grant(
+                    store=store, body=body_cap, controller_request_id="ctrl_req_cap_1",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+                sc_cap = execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_cap, run_id=run_id,
+                    candidate_spec_digest=cand.candidate_spec_digest, sample_ids=["rep_s1", "rep_s2"],
+                    active_plan=active_plan,
+                    runtime=_rep_rt(ev=_RaiseEval(), ql=InMemoryQuotaLedger(total_budget_microusd=0)),
+                )
+                self.assertEqual(sc_cap.calls_used, 0)
+
+                # Spend cap exceeded on live route (max_replay_spend_microusd=1 < worst_cost)
+                body_low = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id, active_plan=active_plan,
+                    candidate=cand, sample_ids=["rep_s1"],
+                    approved_decisions_route="decisions:haiku-fast",
+                    approved_model_effort="low", model_catalog=live_cat,
+                    max_replay_spend_microusd=1, expires_at_ms=exp_ms,
+                )
+                gid_low = persist_approved_calibration_replay_grant(
+                    store=store, body=body_low, controller_request_id="ctrl_req_low_1",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+                sc_low = execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_low, run_id=run_id,
+                    candidate_spec_digest=cand.candidate_spec_digest, sample_ids=["rep_s1"],
+                    active_plan=active_plan, runtime=_rep_rt(ev=_RaiseEval()),
+                )
+                self.assertEqual(sc_low.calls_used, 0)
+
+                # Mid-replay crash (BaseException/RuntimeError in scanner) triggers try/finally -> status='revoked'!
+                body_crash = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id, active_plan=active_plan,
+                    candidate=cand_none, sample_ids=["rep_s1"],
+                    approved_decisions_route="decisions:local-rules-v1",
+                    approved_model_effort="none", model_catalog=live_cat,
+                    max_replay_spend_microusd=0, expires_at_ms=exp_ms,
+                )
+                gid_crash = persist_approved_calibration_replay_grant(
+                    store=store, body=body_crash, controller_request_id="ctrl_req_crash_1",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+
+                class _CrashScanner:
+                    def scan_bytes(self, _b: bytes) -> OverlapCanaryScanResult:
+                        raise RuntimeError("scanner crash")
+
+                with self.assertRaises(RuntimeError):
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_crash, run_id=run_id,
+                        candidate_spec_digest=cand_none.candidate_spec_digest, sample_ids=["rep_s1"],
+                        active_plan=active_plan,
+                        runtime=_rep_rt(
+                            ev=_RaiseEval(),
+                            ql=InMemoryQuotaLedger(total_budget_microusd=0),
+                            sc=_CrashScanner(),
+                        ),
+                    )
+                with store.read_conn() as conn:
+                    st_crash = conn.execute(
+                        "SELECT status FROM calibration_replay_grants WHERE grant_id = ?",
+                        (gid_crash,),
+                    ).fetchone()["status"]
+                self.assertEqual(st_crash, "revoked")
+
+                # Precondition refusals: unknown grant, missing candidate, tampered rubric/disclosure, sample outside grant, missing route, revoked run
+                with self.assertRaises(WorkflowPolicyError):
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id="crg_does_not_exist", run_id=run_id,
+                        candidate_spec_digest=cand.candidate_spec_digest, sample_ids=["rep_s1"],
+                        active_plan=active_plan,
+                        runtime=_rep_rt(ev=_RaiseEval(), ql=InMemoryQuotaLedger(total_budget_microusd=0)),
+                    )
+
+                body_err = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id, active_plan=active_plan,
+                    candidate=cand_none, sample_ids=["rep_s1"],
+                    approved_decisions_route="decisions:local-rules-v1",
+                    approved_model_effort="none", model_catalog=live_cat,
+                    max_replay_spend_microusd=0, expires_at_ms=exp_ms,
+                )
+                gid_err = persist_approved_calibration_replay_grant(
+                    store=store, body=body_err, controller_request_id="ctrl_req_err_1",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+                # Sample outside grant
+                with self.assertRaises(WorkflowAuthError):
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_err, run_id=run_id,
+                        candidate_spec_digest=cand_none.candidate_spec_digest, sample_ids=["rep_s2"],
+                        active_plan=active_plan,
+                        runtime=_rep_rt(ev=_RaiseEval(), ql=InMemoryQuotaLedger(total_budget_microusd=0)),
+                    )
+                # Route missing from catalog at execution time
+                with self.assertRaises(WorkflowPolicyError):
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_err, run_id=run_id,
+                        candidate_spec_digest=cand_none.candidate_spec_digest, sample_ids=["rep_s1"],
+                        active_plan=active_plan,
+                        runtime=_rep_rt(
+                            ev=_RaiseEval(),
+                            ql=InMemoryQuotaLedger(total_budget_microusd=0),
+                            cat=InMemorySupervisionModelCatalog(()),
+                        ),
+                    )
+                # Revoked run refuses both build_calibration_replay_grant_body and execute_calibration_replay
+                with store.write_tx() as conn:
+                    conn.execute("UPDATE workflow_runs SET status = 'revoked' WHERE run_id = ?", (run_id,))
+                with self.assertRaises(WorkflowPolicyError) as ctx_rev1:
+                    build_calibration_replay_grant_body(
+                        store=store, caller=op_ctx, run_id=run_id, active_plan=active_plan,
+                        candidate=cand_none, sample_ids=["rep_s1"],
+                        approved_decisions_route="decisions:local-rules-v1",
+                        approved_model_effort="none", model_catalog=live_cat,
+                        max_replay_spend_microusd=0, expires_at_ms=exp_ms,
+                    )
+                self.assertEqual(ctx_rev1.exception.code, "REPLAY_RUN_REVOKED")
+                with self.assertRaises(WorkflowPolicyError) as ctx_rev2:
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_err, run_id=run_id,
+                        candidate_spec_digest=cand_none.candidate_spec_digest, sample_ids=["rep_s1"],
+                        active_plan=active_plan,
+                        runtime=_rep_rt(ev=_RaiseEval(), ql=InMemoryQuotaLedger(total_budget_microusd=0)),
+                    )
+                self.assertEqual(ctx_rev2.exception.code, "REPLAY_RUN_REVOKED")
+            finally:
+                store.close()
+
+    def test_wave3a_final_edge_branches_actions_supervisor_and_calibration(self) -> None:
+        from oc_workflow.calibration import (
+            _build_zero_oracle_replay_payload,
+            _resolve_sample_replay_excerpt,
+            build_calibration_caller_context,
+            build_calibration_replay_grant_body,
+            execute_calibration_replay,
+            persist_approved_calibration_replay_grant,
+            prepare_calibration_replay_candidate,
+        )
+        from oc_workflow.errors import WorkflowPolicyError
+        from oc_workflow.ports import OrchestratorTarget
+        from oc_workflow.supervision_actions import (
+            InMemoryOrchestratorSignalPort,
+            InMemoryOrchestratorSubtreeAuthorizer,
+            _assert_run_lease_active_in_tx,
+            execute_orchestrator_wake,
+            revoke_supervision_run_local_first,
+        )
+        from oc_workflow.supervision_policy import (
+            OverlapCanaryScanResult,
+            TransportCallResult,
+        )
+        from oc_workflow.supervision_schema import (
+            InMemorySupervisionModelCatalog,
+            ModelCatalogEntry,
+            build_wave2a_offline_catalog,
+            compile_supervision_plan,
+            parse_and_validate_supervision_toml,
+        )
+
+        # 1. Zero-oracle payload builder blocks forbidden oracle fields
+        with self.assertRaises(WorkflowPolicyError) as ctx_or:
+            _build_zero_oracle_replay_payload(
+                outbound_rubric={
+                    "choices": ["healthy", "stalled"],
+                    "decision_type": "choice",
+                    "framing_template_id": "system1_lane_health_v1",
+                    "max_output_tokens": 16,
+                    "rubric": "Check.",
+                },
+                metrics_dict={"confusion_outcome": "FP"},
+                route_id="decisions:local-rules-v1",
+                reasoning_effort="none",
+                framed_excerpt=None,
+            )
+        self.assertEqual(ctx_or.exception.code, "REPLAY_ORACLE_LEAK_BLOCKED")
+
+        # 2. _resolve_sample_replay_excerpt returns None when source not in grant_disc['sources']
+        self.assertIsNone(
+            _resolve_sample_replay_excerpt(
+                {"replay_excerpt_json": canonical_json_str({"source": "safe_run_stderr", "text": "x"})},
+                grant_disc={"mode": "error_excerpt", "sources": ["broker_error_body"], "max_bytes": 64},
+            )
+        )
+
+        clock = SupervisionFakeClock()
+        live_cat = InMemorySupervisionModelCatalog(
+            (
+                ModelCatalogEntry(
+                    route_id="decisions:local-rules-v1",
+                    capability="decisions",
+                    egress_kind="local_offline",
+                    provider_egress_tier="local_offline",
+                    supported_reasoning_efforts=frozenset({"none"}),
+                    estimated_unit_cost_microusd=0,
+                ),
+                ModelCatalogEntry(
+                    route_id="synthetic:blind-verifier-v1",
+                    capability="tool_calling",
+                    egress_kind="local_offline",
+                    provider_egress_tier="local_offline",
+                    supported_reasoning_efforts=frozenset({"none"}),
+                    estimated_unit_cost_microusd=0,
+                ),
+                ModelCatalogEntry(
+                    route_id="decisions:haiku-fast",
+                    capability="decisions",
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external_api",
+                    supported_reasoning_efforts=frozenset({"low"}),
+                    input_token_microusd_per_1k=250,
+                    output_token_microusd_per_1k=1_250,
+                    estimated_unit_cost_microusd=100,
+                ),
+                ModelCatalogEntry(
+                    route_id="verifier:sonnet-blind",
+                    capability="tool_calling",
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external_api",
+                    supported_reasoning_efforts=frozenset({"low"}),
+                    input_token_microusd_per_1k=3_000,
+                    output_token_microusd_per_1k=15_000,
+                    estimated_unit_cost_microusd=500,
+                ),
+            )
+        )
+        plan_live = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                _wave3a_toml(
+                    autonomy="orchestrator_signal",
+                    disclosure_uses='["live", "replay", "orchestrator_wake"]',
+                    disclosure_mode="error_excerpt",
+                    live=True,
+                ),
+                workflow_id="user/w3-runtime",
+            ),
+            model_catalog=live_cat,
+            skill_bytes=b"# w3",
+        )
+        plan_other_wf = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                _wave3a_toml(workflow_id="user/w3-other", autonomy="orchestrator_signal", live=True),
+                workflow_id="user/w3-other",
+            ),
+            model_catalog=live_cat,
+            skill_bytes=b"# w3",
+        )
+        orch_target = OrchestratorTarget("orch:main", "inc_orch_1")
+        daemon_inc = "a" * 64
+        clean_scanner = type(
+            "_S", (), {"scan_bytes": lambda self, _b: OverlapCanaryScanResult(blocked=False)}
+        )()
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                lease_port = InMemoryWorkflowLeasePort(daemon_inc)
+                run_id, gen = _admit_wave3a_run(
+                    store, lease_port, clock, plan_live, "w3_edge_1", orchestrator_target=orch_target
+                )
+                # Another run targeting a different orchestrator covers build_calibration_caller_context non-match branch
+                _admit_wave3a_run(
+                    store,
+                    lease_port,
+                    clock,
+                    plan_live,
+                    "w3_edge_other",
+                    orchestrator_target=OrchestratorTarget("orch:other", "inc_other"),
+                )
+                orch_ctx = build_calibration_caller_context(
+                    authenticated_principal=Principal(Role.ORCHESTRATOR, "orch-p1"),
+                    store=store,
+                    caller_sandbox_addr="orch:main",
+                    caller_incarnation_id="inc_orch_1",
+                    live_subtree_targets=frozenset({("feat-a", "inc_1")}),
+                )
+                self.assertEqual(orch_ctx.allowed_run_ids, frozenset({run_id}))
+
+                # supervisor.py: unavailable & in_grace human-lease states + _capture_replay_excerpt returning (None, None)
+                sup_metrics = HostMetricsAggregator(store=store, clock=clock, run_id=run_id)
+                sup_metrics.register_lane(lane_key="lane-a", sandbox_addr="feat-a", incarnation_id="inc_1")
+                sup = ObserveOnlySupervisor(
+                    plan=plan_live,
+                    run_id=run_id,
+                    store=store,
+                    clock=clock,
+                    lease_port=lease_port,
+                    metrics=sup_metrics,
+                    quota_ledger=InMemoryQuotaLedger(total_budget_microusd=50_000),
+                    model_catalog=live_cat,
+                    evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                    lane_excerpt_provider=lambda _lk: None,
+                )
+                self.assertEqual(sup._capture_replay_excerpt("lane-a"), (None, None))
+                snap = _w3_snap(clock)
+                lease_port.human_input_lease_unavailable = True
+                out_un = sup._check_wave3_human_lease_suspension(
+                    snap, now_boot_us=clock.boottime_us(), now_wall_us=clock.wall_us()
+                )
+                self.assertEqual(out_un.action, "human_lease_check_unavailable")
+                lease_port.human_input_lease_unavailable = False
+                lease_port.record_human_input_lease_release(
+                    "feat-a", "inc_1", released_boot_us=clock.boottime_us(), boot_id=clock.boot_id()
+                )
+                out_gr = sup._check_wave3_human_lease_suspension(
+                    snap, now_boot_us=clock.boottime_us(), now_wall_us=clock.wall_us()
+                )
+                self.assertEqual(out_gr.action, "human_lease_release_grace")
+                clock.advance_us(150 * 1_000_000)
+
+                # supervision_actions.py: stale grant_generation + workflow_lease_revocations row + wake > 1h ago + revoke with None ports
+                with store.write_tx() as conn:
+                    with self.assertRaises(WorkflowPolicyError) as ctx_gg:
+                        _assert_run_lease_active_in_tx(
+                            conn,
+                            run_id=run_id,
+                            grant_generation=gen + 99,
+                            now_wall_us=clock.wall_us(),
+                            now_boot_us=clock.boottime_us(),
+                            current_boot_id=clock.boot_id(),
+                        )
+                    self.assertEqual(ctx_gg.exception.code, "GRANT_GENERATION_MISMATCH")
+
+                # Wake > 1h ago exercises elapsed >= _ONE_HOUR_US in _reserve_wake_in_tx
+                from types import SimpleNamespace
+                import oc_controller
+                from oc_workflow.calibration import CalibrationReplayRuntime
+                from oc_workflow.supervision_actions import OrchestratorWakeRuntime
+
+                auth = InMemoryOrchestratorSubtreeAuthorizer(
+                    live_orchestrators={"orch:main": "inc_orch_1"},
+                    subtrees={"orch:main": frozenset({("feat-a", "inc_1")})},
+                )
+                sp = InMemoryOrchestratorSignalPort()
+                wk_rt = OrchestratorWakeRuntime(
+                    signal_port=sp,
+                    subtree_authorizer=auth,
+                    lease_port=lease_port,
+                    canary_scanner=clean_scanner,
+                    canary_suppressed_incarnations=set(),
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=lambda *_: "i",
+                )
+                execute_orchestrator_wake(
+                    store=store, plan=plan_live, run_id=run_id, grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan_live.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled", snapshot=snap, raw_excerpt=None,
+                    runtime=wk_rt,
+                )
+                clock.advance_us(3_700 * 1_000_000)
+                act_after_hr, _ = execute_orchestrator_wake(
+                    store=store, plan=plan_live, run_id=run_id, grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan_live.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled", snapshot=snap, raw_excerpt=None,
+                    runtime=wk_rt,
+                )
+                self.assertEqual(act_after_hr, "woke_orchestrator")
+
+                # Revoke with nudge_port=None, signal_port=None, emit_incomplete_notice_fn=None (and error path)
+                op = Principal(Role.OPERATOR, "op-w3", channel="local_cli_attended")
+                rep_min = revoke_supervision_run_local_first(
+                    store=store,
+                    actor=op,
+                    run_id="nonexistent_min_rev",
+                    reason="test",
+                    lease_port=lease_port,
+                    clock=clock,
+                    on_local_fence=lambda _rid: None,
+                )
+                self.assertFalse(rep_min.complete)
+                self.assertIsNone(rep_min.incomplete_notice_item_id)
+
+                # Seed sample for calibration.py remaining branches
+                import hashlib
+
+                ex_json = canonical_json_str({"source": "broker_error_body", "text": "err"})
+                ex_sha = hashlib.sha256(ex_json.encode("utf-8")).hexdigest()
+                with store.write_tx() as conn:
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="edge_s1",
+                        run_id=run_id,
+                        replay_excerpt_json=ex_json,
+                        replay_excerpt_sha256=ex_sha,
+                        created_at_us=clock.wall_us() - 10,
+                    )
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="edge_s2",
+                        run_id=run_id,
+                        replay_excerpt_json=ex_json,
+                        replay_excerpt_sha256=ex_sha,
+                        created_at_us=clock.wall_us() - 5,
+                    )
+                op_ctx = build_calibration_caller_context(
+                    authenticated_principal=op, store=store, allow_excerpt_read=True
+                )
+                cand_live = prepare_calibration_replay_candidate(
+                    store=store,
+                    candidate_toml=_wave3a_toml(
+                        autonomy="orchestrator_signal",
+                        disclosure_uses='["live", "replay", "orchestrator_wake"]',
+                        disclosure_mode="error_excerpt",
+                        live=True,
+                    ),
+                    active_plan=plan_live,
+                    model_catalog=live_cat,
+                    skill_bytes=b"# w3",
+                    created_by="op-w3",
+                    now_wall_us=clock.wall_us(),
+                )
+                exp_ms = (clock.wall_us() // 1_000) + 60_000
+                # workflow_id mismatch in build_calibration_replay_grant_body (line 902)
+                with self.assertRaises(WorkflowPolicyError) as ctx_wf:
+                    build_calibration_replay_grant_body(
+                        store=store, caller=op_ctx, run_id=run_id, active_plan=plan_other_wf,
+                        candidate=cand_live, sample_ids=["edge_s1"],
+                        approved_decisions_route="decisions:haiku-fast", approved_model_effort="low",
+                        model_catalog=live_cat, max_replay_spend_microusd=10_000, expires_at_ms=exp_ms,
+                    )
+                self.assertEqual(ctx_wf.exception.code, "REPLAY_WORKFLOW_MISMATCH")
+
+                # Synthetic call succeeding (res_id is None in _finalize_replay_call_success) + recheck returning 'none'
+                plan_syn_ex = compile_supervision_plan(
+                    parse_and_validate_supervision_toml(
+                        _wave3a_toml(
+                            autonomy="orchestrator_signal",
+                            disclosure_uses='["live", "replay", "orchestrator_wake"]',
+                            disclosure_mode="error_excerpt",
+                            live=False,
+                        ),
+                        workflow_id="user/w3-runtime",
+                    ),
+                    model_catalog=live_cat,
+                    skill_bytes=b"# w3",
+                )
+                run_id_syn_ex, _ = _admit_wave3a_run(
+                    store,
+                    lease_port,
+                    clock,
+                    plan_syn_ex,
+                    "w3_edge_syn_ex",
+                    orchestrator_target=orch_target,
+                )
+                with store.write_tx() as conn:
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="edge_syn_s1",
+                        run_id=run_id_syn_ex,
+                        replay_excerpt_json=ex_json,
+                        replay_excerpt_sha256=ex_sha,
+                        created_at_us=clock.wall_us() - 10,
+                    )
+                    self._insert_cal_row(
+                        conn,
+                        sample_id="edge_syn_s2",
+                        run_id=run_id_syn_ex,
+                        replay_excerpt_json=ex_json,
+                        replay_excerpt_sha256=ex_sha,
+                        created_at_us=clock.wall_us() - 5,
+                    )
+                cand_syn_ex = prepare_calibration_replay_candidate(
+                    store=store,
+                    candidate_toml=_wave3a_toml(
+                        autonomy="orchestrator_signal",
+                        disclosure_uses='["live", "replay", "orchestrator_wake"]',
+                        disclosure_mode="error_excerpt",
+                        live=False,
+                    ),
+                    active_plan=plan_syn_ex,
+                    model_catalog=live_cat,
+                    skill_bytes=b"# w3",
+                    created_by="op-w3",
+                    now_wall_us=clock.wall_us(),
+                )
+                body_syn_ex = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id_syn_ex, active_plan=plan_syn_ex,
+                    candidate=cand_syn_ex, sample_ids=["edge_syn_s1", "edge_syn_s2"],
+                    approved_decisions_route="decisions:local-rules-v1", approved_model_effort="none",
+                    model_catalog=live_cat, max_replay_spend_microusd=0, expires_at_ms=exp_ms,
+                )
+                gid_syn_ex = persist_approved_calibration_replay_grant(
+                    store=store, body=body_syn_ex, controller_request_id="ctrl_edge_syn_1",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+
+                class _HealthyAndAdvanceEval:
+                    def __init__(self) -> None:
+                        self.n = 0
+
+                    def evaluate(self, _r: str, _s: bytes) -> TransportCallResult:
+                        self.n += 1
+                        if self.n == 2:
+                            # Advance clock past expires_at_ms so next loop iteration hits mid-loop expiry break (line 1568)!
+                            clock.advance_us(70 * 1_000_000)
+                        return TransportCallResult(raw_body_bytes=canonical_json_bytes({"choice": "healthy"}))
+
+                def _ok_consume(rid: str) -> object:
+                    return SimpleNamespace(state=oc_controller.State.SUCCEEDED, request_id=rid)
+
+                def _edge_rt(
+                    *,
+                    ev,
+                    ql,
+                    consume_fn=_ok_consume,
+                ) -> CalibrationReplayRuntime:
+                    return CalibrationReplayRuntime(
+                        decisions_evaluator=ev,
+                        quota_ledger=ql,
+                        canary_scanner=clean_scanner,
+                        model_catalog=live_cat,
+                        clock=clock,
+                        daemon_incarnation=daemon_inc,
+                        consume_controller_grant_fn=consume_fn,
+                    )
+
+                sc_se = execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_syn_ex, run_id=run_id_syn_ex,
+                    candidate_spec_digest=cand_syn_ex.candidate_spec_digest, sample_ids=["edge_syn_s1", "edge_syn_s2"],
+                    active_plan=plan_syn_ex,
+                    runtime=_edge_rt(
+                        ev=_HealthyAndAdvanceEval(),
+                        ql=InMemoryQuotaLedger(total_budget_microusd=0),
+                    ),
+                )
+                self.assertEqual(sc_se.calls_used, 2)  # primary + recheck on edge_s1, then expired before edge_s2!
+
+                # Live metered call raising exception settles worst_cost (line 1245) & recheck hitting budget_capped (line 1436->1441)
+                exp_ms2 = (clock.wall_us() // 1_000) + 60_000
+                body_m_err = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id, active_plan=plan_live,
+                    candidate=cand_live, sample_ids=["edge_s1"],
+                    approved_decisions_route="decisions:haiku-fast", approved_model_effort="low",
+                    model_catalog=live_cat, max_replay_spend_microusd=10_000, expires_at_ms=exp_ms2,
+                )
+                gid_m_err = persist_approved_calibration_replay_grant(
+                    store=store, body=body_m_err, controller_request_id="ctrl_edge_m_err",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+
+                class _RaiseLive:
+                    def evaluate(self, _r: str, _s: bytes) -> TransportCallResult:
+                        raise TimeoutError("live fail")
+
+                sc_me = execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_m_err, run_id=run_id,
+                    candidate_spec_digest=cand_live.candidate_spec_digest, sample_ids=["edge_s1"],
+                    active_plan=plan_live,
+                    runtime=_edge_rt(ev=_RaiseLive(), ql=InMemoryQuotaLedger(total_budget_microusd=10_000)),
+                )
+                self.assertEqual(sc_me.uncertain_calls, 1)
+
+                # Live primary succeeds ('healthy'), recheck hits quota_exhausted (budget_capped on recheck)
+                body_m_cap = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id, active_plan=plan_live,
+                    candidate=cand_live, sample_ids=["edge_s1"],
+                    approved_decisions_route="decisions:haiku-fast", approved_model_effort="low",
+                    model_catalog=live_cat, max_replay_spend_microusd=10_000, expires_at_ms=exp_ms2,
+                )
+                gid_m_cap = persist_approved_calibration_replay_grant(
+                    store=store, body=body_m_cap, controller_request_id="ctrl_edge_m_cap",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+                sc_mc = execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_m_cap, run_id=run_id,
+                    candidate_spec_digest=cand_live.candidate_spec_digest, sample_ids=["edge_s1"],
+                    active_plan=plan_live,
+                    runtime=_edge_rt(
+                        ev=type(
+                            "_E",
+                            (),
+                            {"evaluate": lambda self, _r, _s: TransportCallResult(raw_body_bytes=canonical_json_bytes({"choice": "healthy"}))},
+                        )(),
+                        ql=InMemoryQuotaLedger(total_budget_microusd=200),
+                    ),
+                )
+                self.assertEqual(sc_mc.calls_used, 1)
+                self.assertEqual(sc_mc.after_by_stratum["triggered_leading"]["counts"]["abstained_unscored"], 1)
+
+                # Atomic claim race (consume_controller_grant_fn marks grant already executing -> REPLAY_GRANT_ALREADY_CLAIMED)
+                body_race = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id, active_plan=plan_live,
+                    candidate=cand_live, sample_ids=["edge_s1"],
+                    approved_decisions_route="decisions:haiku-fast", approved_model_effort="low",
+                    model_catalog=live_cat, max_replay_spend_microusd=10_000, expires_at_ms=exp_ms2,
+                )
+                gid_race = persist_approved_calibration_replay_grant(
+                    store=store, body=body_race, controller_request_id="ctrl_edge_race",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+
+                def _steal_claim(rid: str) -> object:
+                    with store.write_tx() as conn:
+                        conn.execute(
+                            "UPDATE calibration_replay_grants SET status = 'executing' WHERE grant_id = ?",
+                            (gid_race,),
+                        )
+                    return _ok_consume(rid)
+
+                with self.assertRaises(WorkflowPolicyError) as ctx_rc:
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_race, run_id=run_id,
+                        candidate_spec_digest=cand_live.candidate_spec_digest, sample_ids=["edge_s1"],
+                        active_plan=plan_live,
+                        runtime=_edge_rt(
+                            ev=_RaiseLive(),
+                            ql=InMemoryQuotaLedger(total_budget_microusd=10_000),
+                            consume_fn=_steal_claim,
+                        ),
+                    )
+                self.assertEqual(ctx_rc.exception.code, "REPLAY_GRANT_ALREADY_CLAIMED")
+
+                # Tampered candidate disclosure -> REPLAY_DISCLOSURE_MISMATCH, tampered rubric -> REPLAY_RUBRIC_DIGEST_MISMATCH, missing candidate -> REPLAY_CANDIDATE_NOT_FOUND
+                body_t = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id, active_plan=plan_live,
+                    candidate=cand_live, sample_ids=["edge_s1"],
+                    approved_decisions_route="decisions:haiku-fast", approved_model_effort="low",
+                    model_catalog=live_cat, max_replay_spend_microusd=10_000, expires_at_ms=exp_ms2,
+                )
+                gid_t = persist_approved_calibration_replay_grant(
+                    store=store, body=body_t, controller_request_id="ctrl_edge_tamp",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+                with store.write_tx() as conn:
+                    orig_cand = conn.execute(
+                        "SELECT compiled_candidate_json FROM calibration_replay_candidates WHERE candidate_spec_digest = ?",
+                        (cand_live.candidate_spec_digest,),
+                    ).fetchone()["compiled_candidate_json"]
+                    d_cand = json.loads(orig_cand)
+                    d_cand["excerpt_disclosure"] = {"mode": "none", "sources": [], "allowed_routes": [], "permitted_uses": [], "max_bytes": 0}
+                    conn.execute(
+                        "UPDATE calibration_replay_candidates SET compiled_candidate_json = ? WHERE candidate_spec_digest = ?",
+                        (canonical_json_str(d_cand), cand_live.candidate_spec_digest),
+                    )
+                with self.assertRaises(WorkflowPolicyError) as ctx_dm:
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_t, run_id=run_id,
+                        candidate_spec_digest=cand_live.candidate_spec_digest, sample_ids=["edge_s1"],
+                        active_plan=plan_live,
+                        runtime=_edge_rt(ev=_RaiseLive(), ql=InMemoryQuotaLedger(total_budget_microusd=10_000)),
+                    )
+                self.assertEqual(ctx_dm.exception.code, "REPLAY_DISCLOSURE_MISMATCH")
+
+                with store.write_tx() as conn:
+                    d_cand = json.loads(orig_cand)
+                    d_cand["outbound_rubric_params"]["rubric"] = "TAMPERED"
+                    conn.execute(
+                        "UPDATE calibration_replay_candidates SET compiled_candidate_json = ? WHERE candidate_spec_digest = ?",
+                        (canonical_json_str(d_cand), cand_live.candidate_spec_digest),
+                    )
+                with self.assertRaises(WorkflowPolicyError) as ctx_rm:
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_t, run_id=run_id,
+                        candidate_spec_digest=cand_live.candidate_spec_digest, sample_ids=["edge_s1"],
+                        active_plan=plan_live,
+                        runtime=_edge_rt(ev=_RaiseLive(), ql=InMemoryQuotaLedger(total_budget_microusd=10_000)),
+                    )
+                self.assertEqual(ctx_rm.exception.code, "REPLAY_RUBRIC_DIGEST_MISMATCH")
+
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "DELETE FROM calibration_replay_candidates WHERE candidate_spec_digest = ?",
+                        (cand_live.candidate_spec_digest,),
+                    )
+                with self.assertRaises(WorkflowPolicyError) as ctx_nf:
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_t, run_id=run_id,
+                        candidate_spec_digest=cand_live.candidate_spec_digest, sample_ids=["edge_s1"],
+                        active_plan=plan_live,
+                        runtime=_edge_rt(ev=_RaiseLive(), ql=InMemoryQuotaLedger(total_budget_microusd=10_000)),
+                    )
+                self.assertEqual(ctx_nf.exception.code, "REPLAY_CANDIDATE_NOT_FOUND")
+
+                # workflow_lease_revocations row triggers RUN_REVOKED in _assert_run_lease_active_in_tx (line 264)
+                with store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_lease_revocations (
+                            run_id, revoked_by, reason, revoked_at_us
+                        ) VALUES (?, 'op-w3', 'test', ?)
+                        """,
+                        (run_id, clock.wall_us()),
+                    )
+                    with self.assertRaises(WorkflowPolicyError) as ctx_rv:
+                        _assert_run_lease_active_in_tx(
+                            conn,
+                            run_id=run_id,
+                            grant_generation=gen,
+                            now_wall_us=clock.wall_us(),
+                            now_boot_us=clock.boottime_us(),
+                            current_boot_id=clock.boot_id(),
+                        )
+                    self.assertEqual(ctx_rv.exception.code, "RUN_REVOKED")
+            finally:
+                store.close()
+
+    def test_wave3a_gate2_security_and_general_regressions(self) -> None:
+        import hashlib
+        from types import SimpleNamespace
+        import oc_controller
+        from oc_workflow.calibration import (
+            CalibrationReplayRuntime,
+            _parse_verified_snapshot_payload,
+            _verify_and_frame_row_excerpt,
+            build_calibration_caller_context,
+            build_calibration_replay_grant_body,
+            calibration_examples_query,
+            execute_calibration_replay,
+            persist_approved_calibration_replay_grant,
+            prepare_calibration_replay_candidate,
+        )
+        from oc_workflow.errors import WorkflowLeaseError, WorkflowPolicyError
+        from oc_workflow.ports import (
+            DefiniteNudgeDeliveryFailure,
+            DefiniteWakeDeliveryFailure,
+            OrchestratorTarget,
+            OrchestratorWakeRequest,
+            WorkflowNudgeRequest,
+        )
+        from oc_workflow.restart import _lease_caps_are_zero_dollar
+        from oc_workflow.supervision_actions import (
+            HubWorkflowCoordinationAdapter,
+            InMemoryOrchestratorSignalPort,
+            InMemoryOrchestratorSubtreeAuthorizer,
+            InMemoryWorkflowNudgePort,
+            OrchestratorWakeRuntime,
+            _prune_nudge_events_in_tx,
+            _prune_wake_events_in_tx,
+            _sync_run_action_usage_in_tx,
+            build_and_scan_incident_dossier,
+            execute_bounded_nudge,
+            execute_orchestrator_wake,
+            revoke_supervision_run_local_first,
+        )
+        from oc_workflow.supervision_policy import OverlapCanaryScanResult
+        from oc_workflow.supervision_schema import (
+            compile_supervision_plan,
+            parse_and_validate_supervision_toml,
+        )
+
+        class _CleanScanner:
+            def scan_bytes(self, _b: bytes) -> OverlapCanaryScanResult:
+                return OverlapCanaryScanResult(blocked=False)
+
+        class _BlockScanner:
+            def scan_bytes(self, _b: bytes) -> OverlapCanaryScanResult:
+                return OverlapCanaryScanResult(blocked=True)
+
+        clock = SupervisionFakeClock()
+        live_cat = InMemorySupervisionModelCatalog(
+            (
+                SupervisionModelCatalogEntry(
+                    route_id="decisions:local-rules-v1",
+                    capability="decisions",
+                    egress_kind="local_offline",
+                    provider_egress_tier="local_offline",
+                    supported_reasoning_efforts=frozenset({"none"}),
+                    input_token_microusd_per_1k=0,
+                    output_token_microusd_per_1k=0,
+                    estimated_unit_cost_microusd=0,
+                ),
+                SupervisionModelCatalogEntry(
+                    route_id="synthetic:blind-verifier-v1",
+                    capability="tool_calling",
+                    egress_kind="local_offline",
+                    provider_egress_tier="local_offline",
+                    supported_reasoning_efforts=frozenset({"none"}),
+                    input_token_microusd_per_1k=0,
+                    output_token_microusd_per_1k=0,
+                    estimated_unit_cost_microusd=0,
+                ),
+                SupervisionModelCatalogEntry(
+                    route_id="decisions:haiku-fast",
+                    capability="decisions",
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external_api",
+                    supported_reasoning_efforts=frozenset({"low"}),
+                    input_token_microusd_per_1k=100,
+                    output_token_microusd_per_1k=200,
+                    estimated_unit_cost_microusd=100,
+                ),
+                SupervisionModelCatalogEntry(
+                    route_id="verifier:sonnet-blind",
+                    capability="tool_calling",
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external_api",
+                    supported_reasoning_efforts=frozenset({"low", "medium"}),
+                    input_token_microusd_per_1k=100,
+                    output_token_microusd_per_1k=200,
+                    estimated_unit_cost_microusd=100,
+                ),
+            )
+        )
+        plan_w3 = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                _wave3a_toml(
+                    workflow_id="user/w3-reg",
+                    autonomy="orchestrator_signal",
+                    max_total_nudges=4,
+                    max_nudges_per_hour=4,
+                    min_nudge_interval_s=60,
+                    max_nudges_per_incident=2,
+                    max_total_wakes=4,
+                    max_wakes_per_hour=4,
+                    min_wake_interval_s=60,
+                    disclosure_uses='["live", "replay", "orchestrator_wake"]',
+                    disclosure_mode="error_excerpt",
+                    live=True,
+                ),
+                workflow_id="user/w3-reg",
+            ),
+            model_catalog=live_cat,
+            skill_bytes=b"# w3-reg",
+        )
+        plan_w3_alt = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                _wave3a_toml(
+                    workflow_id="user/w3-reg",
+                    autonomy="orchestrator_signal",
+                    max_total_nudges=2,
+                    max_nudges_per_hour=2,
+                    min_nudge_interval_s=60,
+                    max_nudges_per_incident=2,
+                    max_total_wakes=2,
+                    max_wakes_per_hour=2,
+                    min_wake_interval_s=60,
+                    disclosure_uses='["live", "replay", "orchestrator_wake"]',
+                    disclosure_mode="error_excerpt",
+                    live=True,
+                ),
+                workflow_id="user/w3-reg",
+            ),
+            model_catalog=live_cat,
+            skill_bytes=b"# w3-reg",
+        )
+        orch_target = OrchestratorTarget("orch:main", "inc_orch_1")
+        op = Principal(Role.OPERATOR, "op-reg", channel="local_cli_attended")
+
+        # 1. build_and_scan_incident_dossier handles quota_5h_pct=None cleanly (G-P2-2)
+        snap_none_q = replace(_w3_snap(clock), quota_5h_pct=None)
+        d_obj, _, _, _ = build_and_scan_incident_dossier(
+            dossier_id="wk_qnone",
+            run_id="r_qnone",
+            workflow_id=plan_w3.workflow_id,
+            reason_code="wake_lane_stalled",
+            orchestrator_target=orch_target,
+            snapshot=snap_none_q,
+            nudge_count_for_incident=0,
+            disclosure=plan_w3.spec.excerpt_disclosure,
+            raw_excerpt=None,
+            canary_scanner=_CleanScanner(),
+            canary_suppressed_incarnations=set(),
+            now_wall_us=clock.wall_us(),
+        )
+        self.assertIsNone(d_obj["quota_5h_remaining_pct"])
+
+        # 2. _lease_caps_are_zero_dollar rejects non-zero nested orchestrator_wake_caps (S-P2-3)
+        self.assertFalse(
+            _lease_caps_are_zero_dollar(
+                {
+                    "decisions_caps": {"max_spend_microusd": 0},
+                    "blind_check_caps": {"max_spend_microusd": 0},
+                    "nudge_caps": {"max_total": 0},
+                    "orchestrator_wake_caps": {"max_total": 1},
+                }
+            )
+        )
+
+        # 3. _parse_verified_snapshot_payload + _verify_and_frame_row_excerpt edge branches
+        self.assertIsNone(_parse_verified_snapshot_payload({"sample_id": "s_nil", "snapshot_payload_json": None}))
+        with self.assertRaises(WorkflowPolicyError) as ctx_sh:
+            _parse_verified_snapshot_payload(
+                {"sample_id": "s_bad_h", "snapshot_payload_json": '{"x":1}', "snapshot_sha256": "0" * 64}
+            )
+        self.assertEqual(ctx_sh.exception.code, "SNAPSHOT_HASH_MISMATCH")
+        arr_json = "[1,2,3]"
+        with self.assertRaises(WorkflowPolicyError) as ctx_si:
+            _parse_verified_snapshot_payload(
+                {
+                    "sample_id": "s_arr",
+                    "snapshot_payload_json": arr_json,
+                    "snapshot_sha256": hashlib.sha256(arr_json.encode("utf-8")).hexdigest(),
+                }
+            )
+        self.assertEqual(ctx_si.exception.code, "SNAPSHOT_PAYLOAD_INVALID")
+        ex_json = canonical_json_str({"source": "broker_error_body", "text": "err"})
+        ex_sha = hashlib.sha256(ex_json.encode("utf-8")).hexdigest()
+        self.assertIsNone(
+            _verify_and_frame_row_excerpt(
+                {"sample_id": "s_cb", "replay_excerpt_json": ex_json, "replay_excerpt_sha256": ex_sha},
+                active_disclosure=plan_w3.spec.excerpt_disclosure,
+                canary_scanner=_BlockScanner(),
+                on_canary_hit=None,
+            )
+        )
+
+        # 4. HubWorkflowCoordinationAdapter non-pre-admission RuntimeError propagates (not definite!)
+        import sys
+
+        spike_m_dir = str(Path(__file__).resolve().parent.parent / "docs" / "prds" / "spikes" / "m")
+        added_spike_m = spike_m_dir not in sys.path
+        if added_spike_m:
+            sys.path.insert(0, spike_m_dir)
+        try:
+            class _RuntimeErrHub:
+                def grant_edge(self, *_args: object, dst_addr: str, **_kwargs: object) -> object:
+                    return SimpleNamespace(edge_id=f"edg_{dst_addr}", dst_addr=dst_addr, grant_generation=1)
+
+                def send(self, *_args: object, **_kwargs: object) -> None:
+                    raise RuntimeError("post-commit wake failure")
+
+            hub_adapter = HubWorkflowCoordinationAdapter(hub=_RuntimeErrHub(), operator_principal="op-reg")
+            hub_adapter.grant_workflow_edge(run_id="r_rt", dst_addr="feat-a", allowed_msg_kinds=("nudge",))
+            hub_adapter.grant_workflow_edge(
+                run_id="r_rt", dst_addr=orch_target.orchestrator_addr, allowed_msg_kinds=("incident_dossier",)
+            )
+            with self.assertRaises(RuntimeError) as ctx_hn:
+                hub_adapter.send_nudge(
+                    WorkflowNudgeRequest(
+                        nudge_id="ndg_rt",
+                        run_id="r_rt",
+                        workflow_id=plan_w3.workflow_id,
+                        grant_generation=1,
+                        hub_edge_generation=1,
+                        target_addr="feat-a",
+                        target_incarnation_id="inc_1",
+                        template_id="nudge_recheck",
+                        body="recheck",
+                        thread_id="main",
+                    )
+                )
+            self.assertNotIsInstance(ctx_hn.exception, DefiniteNudgeDeliveryFailure)
+            with self.assertRaises(RuntimeError) as ctx_hw:
+                hub_adapter.deliver_incident_dossier(
+                    OrchestratorWakeRequest(
+                        wake_id="wke_rt",
+                        run_id="r_rt",
+                        workflow_id=plan_w3.workflow_id,
+                        grant_generation=1,
+                        hub_edge_generation=1,
+                        recipient_orchestrator_addr=orch_target.orchestrator_addr,
+                        recipient_orchestrator_incarnation_id=orch_target.orchestrator_incarnation_id,
+                        reason_code="wake_lane_stalled",
+                        dossier_json="{}",
+                        dossier_sha256="a" * 64,
+                        thread_id="main",
+                    )
+                )
+            self.assertNotIsInstance(ctx_hw.exception, DefiniteWakeDeliveryFailure)
+        finally:
+            if added_spike_m and spike_m_dir in sys.path:
+                sys.path.remove(spike_m_dir)
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = open_workflow_store(state_dir, now_us=clock.wall_us())
+            try:
+                # 5. HostMetricsAggregator preserves host_verified_progress_seq across incarnation rotation (S-P3-5)
+                lease_port = InMemoryWorkflowLeasePort("f" * 64)
+                rev_hooks: dict[str, object] = {}
+
+                def _reg_hook(rid: str, cb: object) -> None:
+                    rev_hooks[rid] = cb
+
+                lease_port.register_supervision_revocation_hook = _reg_hook  # type: ignore[attr-defined]
+                # Admit via real admit_supervision_run so supervisor.py:367 persists orchestrator_wake_caps!
+                run_id = _admit_metered(
+                    store, lease_port, clock, plan_w3, "w3_reg_1", orchestrator_target=orch_target
+                )
+                with store.read_conn() as conn:
+                    r_meta = conn.execute(
+                        "SELECT lease_caps_json, grant_generation FROM workflow_runs WHERE run_id = ?",
+                        (run_id,),
+                    ).fetchone()
+                self.assertIn("orchestrator_wake_caps", json.loads(str(r_meta["lease_caps_json"])))
+                gen = int(r_meta["grant_generation"])
+
+                hm = HostMetricsAggregator(store=store, clock=clock, run_id=run_id)
+                hm.register_lane(lane_key="lane-a", sandbox_addr="feat-a", incarnation_id="inc_1")
+                for _ in range(3):
+                    self.assertTrue(hm.record_class_a_progress("lane-a", kind="stage_advance"))
+                s_before = hm.capture_snapshot("lane-a", human_input_lease_active=False)
+                self.assertGreaterEqual(s_before.host_verified_progress_seq, 3)
+                hm.register_lane(lane_key="lane-a", sandbox_addr="feat-a", incarnation_id="inc_2")
+                s_after = hm.capture_snapshot("lane-a", human_input_lease_active=False)
+                self.assertGreaterEqual(s_after.host_verified_progress_seq, s_before.host_verified_progress_seq)
+
+                # 6. _sync_run_action_usage_in_tx missing run_id guard + 3 consecutive definite failures -> Tier-B notice + pruning keeps live rows
+                with store.write_tx() as conn:
+                    _sync_run_action_usage_in_tx(
+                        conn, run_id="no_such_run", usage_key="nudges_used", table="supervision_nudge_events"
+                    )
+                tier_b: list[str] = []
+
+                def emit_b(_k: str, _s: str, key: str, _ev: dict) -> str:
+                    tier_b.append(key)
+                    return f"tb_{len(tier_b)}"
+
+                def_ndg = InMemoryWorkflowNudgePort()
+                def_ndg.revoke_run_edges(run_id)
+                snap = _w3_snap(clock)
+                for idx in range(3):
+                    act_n, item_n = execute_bounded_nudge(
+                        store=store,
+                        plan=plan_w3,
+                        run_id=run_id,
+                        grant_generation=gen,
+                        snapshot=snap,
+                        template_id="nudge_recheck",
+                        nudge_port=def_ndg,
+                        lease_port=lease_port,
+                        clock=clock,
+                        verify_active_lease_fn=lambda: None,
+                        emit_tier_b_fn=emit_b,
+                    )
+                    self.assertEqual(act_n, "nudge_failed_definite")
+                    if idx == 0:
+                        # G-P3-3: failed definite nudge counts toward min_nudge_interval_s!
+                        act_def, _ = execute_bounded_nudge(
+                            store=store,
+                            plan=plan_w3,
+                            run_id=run_id,
+                            grant_generation=gen,
+                            snapshot=snap,
+                            template_id="nudge_recheck",
+                            nudge_port=def_ndg,
+                            lease_port=lease_port,
+                            clock=clock,
+                            verify_active_lease_fn=lambda: None,
+                            emit_tier_b_fn=emit_b,
+                        )
+                        self.assertEqual(act_def, "nudge_deferred_min_interval")
+                    clock.advance_us(70 * 1_000_000)
+                self.assertIsNotNone(item_n)
+                self.assertIn("nudge_delivery_failing:feat-a", tier_b)
+
+                def_sig = InMemoryOrchestratorSignalPort()
+                def_sig.revoke_run_signals(run_id)
+                auth = InMemoryOrchestratorSubtreeAuthorizer(
+                    live_orchestrators={"orch:main": "inc_orch_1"},
+                    subtrees={"orch:main": frozenset({("feat-a", "inc_1")})},
+                )
+                wk_rt_def = OrchestratorWakeRuntime(
+                    signal_port=def_sig,
+                    subtree_authorizer=auth,
+                    lease_port=lease_port,
+                    canary_scanner=_CleanScanner(),
+                    canary_suppressed_incarnations=set(),
+                    clock=clock,
+                    verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                for idx in range(3):
+                    act_w, item_w = execute_orchestrator_wake(
+                        store=store,
+                        plan=plan_w3,
+                        run_id=run_id,
+                        grant_generation=gen,
+                        orchestrator_target=orch_target,
+                        allowed_signals=plan_w3.spec.allowed_orchestrator_signals,
+                        reason_code="wake_lane_stalled",
+                        snapshot=snap,
+                        raw_excerpt=None,
+                        runtime=wk_rt_def,
+                    )
+                    self.assertEqual(act_w, "wake_failed_definite")
+                    if idx == 0:
+                        # G-P3-3: failed definite wake counts toward min_orchestrator_wake_interval_s!
+                        act_wdef, _ = execute_orchestrator_wake(
+                            store=store,
+                            plan=plan_w3,
+                            run_id=run_id,
+                            grant_generation=gen,
+                            orchestrator_target=orch_target,
+                            allowed_signals=plan_w3.spec.allowed_orchestrator_signals,
+                            reason_code="wake_lane_stalled",
+                            snapshot=snap,
+                            raw_excerpt=None,
+                            runtime=wk_rt_def,
+                        )
+                        self.assertEqual(act_wdef, "wake_deferred_min_interval")
+                    clock.advance_us(70 * 1_000_000)
+                self.assertIsNotNone(item_w)
+                self.assertIn("wake_delivery_failing:orch:main", tier_b)
+
+                # Send 1 real nudge + 1 real wake, then test pruning preserves them even past 24h AND behind 2,010 newer failed rows (G-P3-3)!
+                live_ndg = InMemoryWorkflowNudgePort()
+                live_sig = InMemoryOrchestratorSignalPort()
+                act_ok_n, _ = execute_bounded_nudge(
+                    store=store, plan=plan_w3, run_id=run_id, grant_generation=gen,
+                    snapshot=snap, template_id="nudge_recheck", nudge_port=live_ndg,
+                    lease_port=lease_port, clock=clock, verify_active_lease_fn=lambda: None,
+                    emit_tier_b_fn=emit_b,
+                )
+                self.assertEqual(act_ok_n, "nudged_lane")
+                act_ok_w, _ = execute_orchestrator_wake(
+                    store=store, plan=plan_w3, run_id=run_id, grant_generation=gen,
+                    orchestrator_target=orch_target,
+                    allowed_signals=plan_w3.spec.allowed_orchestrator_signals,
+                    reason_code="wake_lane_stalled", snapshot=snap, raw_excerpt=None,
+                    runtime=replace(wk_rt_def, signal_port=live_sig),
+                )
+                self.assertEqual(act_ok_w, "woke_orchestrator")
+                with store.write_tx() as conn:
+                    prune_now_us = clock.wall_us() + 48 * 3600 * 1_000_000
+                    for i in range(2010):
+                        conn.execute(
+                            """
+                            INSERT INTO supervision_nudge_events (
+                                nudge_id, run_id, workflow_id, lane_key, sandbox_addr, incarnation_id,
+                                incident_id, template_id, thread_id, status, grant_generation, boot_id,
+                                created_at_us, created_boot_us, error_code
+                            ) VALUES (?, ?, ?, 'lane-a', 'feat-a', 'inc_1', 'inc_p', 'nudge_recheck', 'main', 'failed', 1, 'b1', ?, 1, NULL)
+                            """,
+                            (f"ndg_pf_{i}", run_id, plan_w3.workflow_id, clock.wall_us() + 1 + i),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO supervision_orchestrator_wakes (
+                                wake_id, run_id, workflow_id, recipient_orchestrator_addr,
+                                recipient_orchestrator_incarnation_id, reason_code,
+                                lane_key, sandbox_addr, incarnation_id, snapshot_id, snapshot_sha256,
+                                dossier_sha256, excerpt_included, thread_id, status, grant_generation,
+                                boot_id, created_at_us, created_boot_us, error_code
+                            ) VALUES (?, ?, ?, 'orch:main', 'inc_orch_1', 'wake_lane_stalled',
+                                'lane-a', 'feat-a', 'inc_1', 'snap_p', ?, ?, 0, 'main', 'failed', 1, 'b1', ?, 1, NULL)
+                            """,
+                            (f"wke_pf_{i}", run_id, plan_w3.workflow_id, "b" * 64, "a" * 64, clock.wall_us() + 1 + i),
+                        )
+                    _prune_nudge_events_in_tx(conn, run_id=run_id, now_wall_us=prune_now_us)
+                    _prune_wake_events_in_tx(conn, run_id=run_id, now_wall_us=prune_now_us)
+                    self.assertEqual(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM supervision_nudge_events WHERE run_id = ? AND status = 'sent'",
+                            (run_id,),
+                        ).fetchone()["c"],
+                        1,
+                    )
+                    self.assertLessEqual(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM supervision_nudge_events WHERE run_id = ? AND status = 'failed'",
+                            (run_id,),
+                        ).fetchone()["c"],
+                        2000,
+                    )
+                    self.assertEqual(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM supervision_orchestrator_wakes WHERE run_id = ? AND status = 'sent'",
+                            (run_id,),
+                        ).fetchone()["c"],
+                        1,
+                    )
+                    self.assertLessEqual(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM supervision_orchestrator_wakes WHERE run_id = ? AND status = 'failed'",
+                            (run_id,),
+                        ).fetchone()["c"],
+                        2000,
+                    )
+                    # Simulate stale cumulative_usage_json -> boot pauses Wave 3A run & build_resume_batch_card deducts live nudge/wake rows!
+                    conn.execute(
+                        "UPDATE workflow_runs SET cumulative_usage_json = '{}' WHERE run_id = ?",
+                        (run_id,),
+                    )
+                rc = WorkflowRestartController(
+                    store=store, staging=WorkflowStagingManager(state_dir), lease_port=lease_port, clock=clock
+                )
+                rc.boot_workflow_engine()
+                card = rc.build_resume_batch_card(OperatorSession(principal_id="op1", session_id="sess1"))
+                rem_limits = json.loads(card.eligible_entries[0].remaining_limits_json)["remaining"]
+                self.assertEqual(rem_limits["max_total_nudges_per_run"], 3)
+                self.assertEqual(rem_limits["max_total_orchestrator_wakes_per_run"], 3)
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET status = 'running', pause_reasons_json = '[]' WHERE run_id = ?",
+                        (run_id,),
+                    )
+
+                # 7. ObserveOnlySupervisor.configure_wave3_live_actions local-first revocation hook & fence_local() (S-P2-5 / Named #3)
+                class _BadPorts:
+                    def revoke_run_edges(self, _rid: str, reason: str = "") -> list[str]:
+                        raise RuntimeError("nudge cancel fail")
+
+                    def revoke_run_signals(self, _rid: str, reason: str = "") -> list[str]:
+                        raise RuntimeError("signal cancel fail")
+
+                sup = ObserveOnlySupervisor(
+                    plan=plan_w3,
+                    run_id=run_id,
+                    store=store,
+                    clock=clock,
+                    lease_port=lease_port,
+                    metrics=hm,
+                    quota_ledger=InMemoryQuotaLedger(total_budget_microusd=50_000),
+                    model_catalog=live_cat,
+                    evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                )
+                sup.configure_wave3_live_actions(
+                    nudge_port=_BadPorts(),  # type: ignore[arg-type]
+                    signal_port=_BadPorts(),  # type: ignore[arg-type]
+                    subtree_authorizer=auth,
+                    orchestrator_target=orch_target,
+                )
+                self.assertIn(run_id, rev_hooks)
+                rev_hooks[run_id](run_id, "operator_revoke")  # type: ignore[operator]
+                with self.assertRaises(WorkflowLeaseError) as ctx_f:
+                    sup.run_tick()
+                self.assertEqual(ctx_f.exception.code, "SUPERVISION_LOCAL_FENCE")
+                # S-P2-1: _verify_active_run_lease() also checks self._fenced_local mid-tick!
+                with self.assertRaises(WorkflowLeaseError) as ctx_f2:
+                    sup._verify_active_run_lease()
+                self.assertEqual(ctx_f2.exception.code, "SUPERVISION_LOCAL_FENCE")
+                # Clean local-first revocation path with None ports (zero errors, no incomplete notice)
+                sup.configure_wave3_live_actions(
+                    nudge_port=None,
+                    signal_port=None,
+                    subtree_authorizer=auth,
+                    orchestrator_target=orch_target,
+                )
+                rev_hooks[run_id](run_id, "clean_revoke")  # type: ignore[operator]
+
+                # 8. Calibration replay regressions: spend overage audit, canary_tripped, missing snapshot, active_plan mismatch, controller consume refused, mid-loop revoke/degraded/recheck fail-closed
+                op_ctx = build_calibration_caller_context(
+                    authenticated_principal=op, store=store, allow_excerpt_read=True
+                )
+                with store.write_tx() as conn:
+                    self._insert_cal_row(
+                        conn, sample_id="reg_s1", run_id=run_id,
+                        replay_excerpt_json=ex_json, replay_excerpt_sha256=ex_sha,
+                        created_at_us=clock.wall_us() - 20,
+                    )
+                    self._insert_cal_row(
+                        conn, sample_id="reg_s2", run_id=run_id,
+                        replay_excerpt_json=ex_json, replay_excerpt_sha256=ex_sha,
+                        created_at_us=clock.wall_us() - 10,
+                    )
+                    self._insert_cal_row(
+                        conn, sample_id="reg_s_nil", run_id=run_id,
+                        created_at_us=clock.wall_us() - 5,
+                    )
+                    conn.execute(
+                        "UPDATE supervision_calibration_log SET snapshot_payload_json = NULL WHERE sample_id = 'reg_s_nil'"
+                    )
+                # Canary hit in calibration_examples_query audits calibration_example_canary_hit with non-zero timestamp (G-P3-2)!
+                calibration_examples_query(
+                    store, caller=op_ctx, run_id=run_id,
+                    active_disclosure=plan_w3.spec.excerpt_disclosure,
+                    canary_scanner=_BlockScanner(),
+                )
+                with store.read_conn() as conn:
+                    hit_row = conn.execute(
+                        "SELECT created_at FROM audit_log WHERE action = 'calibration_example_canary_hit' ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    self.assertIsNotNone(hit_row)
+                    self.assertGreater(float(hit_row["created_at"]), 0.0)
+
+                # G-P2-3 E2E regression: execute_bounded_nudge + execute_orchestrator_wake through real CoordHub
+                # with workflow lease grant_generation != 1 (e.g. 5) while hub edge generation == 1!
+                run_id_e2e = _admit_metered(
+                    store,
+                    lease_port,
+                    clock,
+                    plan_w3,
+                    "w3_hub_e2e",
+                    instance_name="inst-e2e",
+                    orchestrator_target=OrchestratorTarget("orch-e2e", "inc_orch_e2e"),
+                )
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET grant_generation = 5 WHERE run_id = ?",
+                        (run_id_e2e,),
+                    )
+                added_sm2 = spike_m_dir not in sys.path
+                if added_sm2:
+                    sys.path.insert(0, spike_m_dir)
+                try:
+                    import oc_coord_contract as _cc
+                    from oc_fake_worker import FakeWorkerTransport as _FakeWorkerTransport
+                    import oc_hub as _oh
+                    import oc_registry as _or
+
+                    hub_e2e_dir = Path(td) / "hub_e2e"
+                    hub_e2e_dir.mkdir(mode=0o700)
+                    reg_e2e = _or.CoordRegistry(hub_e2e_dir)
+                    hub_e2e = _oh.CoordHub(reg_e2e, _FakeWorkerTransport(), hub_e2e_dir)
+                    try:
+                        op_hub = _cc.PrincipalCtx(role=_cc.CoordRole.OPERATOR, actor_id="op-reg")
+                        hub_e2e.register_sandbox(
+                            op_hub, name="feat-a", incarnation_id="inc_1",
+                            project_id="p1", project_name="demo", branch="main",
+                            sandbox_type="default", task_brief="lane",
+                        )
+                        hub_e2e.register_sandbox(
+                            op_hub, name="orch-e2e", incarnation_id="inc_orch_e2e",
+                            project_id="p1", project_name="demo", branch="main",
+                            sandbox_type="default", task_brief="orch",
+                        )
+                        hub_e2e_adp = HubWorkflowCoordinationAdapter(hub=hub_e2e, operator_principal=op_hub)
+                        hub_e2e_adp.grant_workflow_edge(
+                            run_id=run_id_e2e, dst_addr="feat-a", allowed_msg_kinds=("nudge",)
+                        )
+                        hub_e2e_adp.grant_workflow_edge(
+                            run_id=run_id_e2e, dst_addr="orch-e2e", allowed_msg_kinds=("incident_dossier",)
+                        )
+                        auth_e2e = InMemoryOrchestratorSubtreeAuthorizer(
+                            live_orchestrators={"orch-e2e": "inc_orch_e2e"},
+                            subtrees={"orch-e2e": frozenset({("feat-a", "inc_1")})},
+                        )
+                        act_e2e_n, nid_e2e = execute_bounded_nudge(
+                            store=store, plan=plan_w3, run_id=run_id_e2e, grant_generation=5,
+                            snapshot=snap, template_id="nudge_recheck", nudge_port=hub_e2e_adp,
+                            lease_port=lease_port, clock=clock, verify_active_lease_fn=lambda: None,
+                            emit_tier_b_fn=emit_b,
+                        )
+                        self.assertEqual(act_e2e_n, "nudged_lane")
+                        self.assertTrue(nid_e2e)
+                        act_e2e_w, wid_e2e = execute_orchestrator_wake(
+                            store=store, plan=plan_w3, run_id=run_id_e2e, grant_generation=5,
+                            orchestrator_target=OrchestratorTarget("orch-e2e", "inc_orch_e2e"),
+                            allowed_signals=plan_w3.spec.allowed_orchestrator_signals,
+                            reason_code="wake_lane_stalled", snapshot=snap, raw_excerpt=None,
+                            runtime=OrchestratorWakeRuntime(
+                                signal_port=hub_e2e_adp,
+                                subtree_authorizer=auth_e2e,
+                                lease_port=lease_port,
+                                canary_scanner=_CleanScanner(),
+                                canary_suppressed_incarnations=set(),
+                                clock=clock,
+                                verify_active_lease_fn=lambda: None,
+                                emit_tier_b_fn=emit_b,
+                            ),
+                        )
+                        self.assertEqual(act_e2e_w, "woke_orchestrator")
+                        self.assertTrue(wid_e2e)
+                    finally:
+                        hub_e2e.close()
+                        reg_e2e.close()
+                finally:
+                    if added_sm2 and spike_m_dir in sys.path:
+                        sys.path.remove(spike_m_dir)
+                cand_reg = prepare_calibration_replay_candidate(
+                    store=store,
+                    candidate_toml=_wave3a_toml(
+                        workflow_id="user/w3-reg",
+                        autonomy="orchestrator_signal",
+                        disclosure_uses='["live", "replay", "orchestrator_wake"]',
+                        disclosure_mode="error_excerpt",
+                        live=True,
+                    ),
+                    active_plan=plan_w3,
+                    model_catalog=live_cat,
+                    skill_bytes=b"# w3-reg",
+                    created_by=op.identifier,
+                    now_wall_us=clock.wall_us(),
+                )
+                exp_ms = (clock.wall_us() // 1_000) + 60_000
+                daemon_inc = lease_port.daemon_incarnation
+
+                def _ok_consume(rid: str) -> object:
+                    return SimpleNamespace(state=oc_controller.State.SUCCEEDED, request_id=rid)
+
+                def _mk_grant(sids: list[str], req_id: str, max_spend: int = 10_000) -> str:
+                    body = build_calibration_replay_grant_body(
+                        store=store, caller=op_ctx, run_id=run_id, active_plan=plan_w3,
+                        candidate=cand_reg, sample_ids=sids,
+                        approved_decisions_route="decisions:haiku-fast", approved_model_effort="low",
+                        model_catalog=live_cat, max_replay_spend_microusd=max_spend, expires_at_ms=exp_ms,
+                    )
+                    return persist_approved_calibration_replay_grant(
+                        store=store, body=body, controller_request_id=req_id,
+                        grant_generation=1, daemon_incarnation=daemon_inc,
+                        expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                    )
+
+                # 8a. active_plan mismatch -> REPLAY_ACTIVE_PLAN_MISMATCH
+                gid_ap = _mk_grant(["reg_s1"], "ctrl_reg_ap")
+                with self.assertRaises(WorkflowPolicyError) as ctx_ap:
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_ap, run_id=run_id,
+                        candidate_spec_digest=cand_reg.candidate_spec_digest, sample_ids=["reg_s1"],
+                        active_plan=plan_w3_alt,
+                        runtime=CalibrationReplayRuntime(
+                            decisions_evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                            quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                            canary_scanner=_CleanScanner(), model_catalog=live_cat, clock=clock,
+                            daemon_incarnation=daemon_inc, consume_controller_grant_fn=_ok_consume,
+                        ),
+                    )
+                self.assertEqual(ctx_ap.exception.code, "REPLAY_ACTIVE_PLAN_MISMATCH")
+
+                # 8b. Non-SUCCEEDED controller consume -> REPLAY_CONTROLLER_CONSUME_REFUSED
+                with self.assertRaises(WorkflowPolicyError) as ctx_cc:
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_ap, run_id=run_id,
+                        candidate_spec_digest=cand_reg.candidate_spec_digest, sample_ids=["reg_s1"],
+                        active_plan=plan_w3,
+                        runtime=CalibrationReplayRuntime(
+                            decisions_evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                            quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                            canary_scanner=_CleanScanner(), model_catalog=live_cat, clock=clock,
+                            daemon_incarnation=daemon_inc,
+                            consume_controller_grant_fn=lambda rid: SimpleNamespace(
+                                state=oc_controller.State.EXPIRED, request_id=rid
+                            ),
+                        ),
+                    )
+                self.assertEqual(ctx_cc.exception.code, "REPLAY_CONTROLLER_CONSUME_REFUSED")
+
+                # 8c. Spend overage audit + canary_tripped + recheck transport failure fail-closed ABSTAIN
+                class _OverageAndRecheckFailEval:
+                    def __init__(self) -> None:
+                        self.n = 0
+
+                    def evaluate(self, _r: str, _s: bytes) -> TransportCallResult:
+                        self.n += 1
+                        if self.n == 1:
+                            return TransportCallResult(
+                                raw_body_bytes=canonical_json_bytes({"choice": "healthy"}),
+                                host_usage=HostUsageMetadata(input_tokens=50_000, output_tokens=50_000),
+                            )
+                        raise TimeoutError("recheck transport fail")
+
+                sc_ov = execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_ap, run_id=run_id,
+                    candidate_spec_digest=cand_reg.candidate_spec_digest, sample_ids=["reg_s1"],
+                    active_plan=plan_w3,
+                    runtime=CalibrationReplayRuntime(
+                        decisions_evaluator=_OverageAndRecheckFailEval(),
+                        quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                        canary_scanner=_CleanScanner(), model_catalog=live_cat, clock=clock,
+                        daemon_incarnation=daemon_inc, consume_controller_grant_fn=_ok_consume,
+                    ),
+                )
+                self.assertEqual(sc_ov.uncertain_calls, 1)
+                self.assertEqual(sc_ov.after_by_stratum["triggered_leading"]["counts"]["abstained_unscored"], 1)
+                with store.read_conn() as conn:
+                    self.assertGreaterEqual(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM audit_log WHERE action = 'calibration_replay_spend_overage'"
+                        ).fetchone()["c"],
+                        1,
+                    )
+
+                # 8d. Mid-loop degraded & mid-loop controller inactive & recheck unavailable -> ABSTAIN + grant revoked
+                gid_deg = _mk_grant(["reg_s1", "reg_s2"], "ctrl_reg_deg")
+                deg_calls = [0]
+
+                def _deg_second() -> bool:
+                    deg_calls[0] += 1
+                    return deg_calls[0] >= 2
+
+                sc_d = execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_deg, run_id=run_id,
+                    candidate_spec_digest=cand_reg.candidate_spec_digest, sample_ids=["reg_s1", "reg_s2"],
+                    active_plan=plan_w3,
+                    runtime=CalibrationReplayRuntime(
+                        decisions_evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                        quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                        canary_scanner=_CleanScanner(), model_catalog=live_cat, clock=clock,
+                        daemon_incarnation=daemon_inc, consume_controller_grant_fn=_ok_consume,
+                        is_degraded_fn=_deg_second,
+                    ),
+                )
+                self.assertEqual(sc_d.calls_used, 0)
+
+                gid_ctrl = _mk_grant(["reg_s1", "reg_s2"], "ctrl_reg_inact")
+                ctrl_checks = [0]
+
+                def _ctrl_inactive_on_recheck(_rid: str) -> bool:
+                    ctrl_checks[0] += 1
+                    return ctrl_checks[0] == 1  # active for primary sample 1, inactive for recheck & sample 2!
+
+                sc_ci = execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_ctrl, run_id=run_id,
+                    candidate_spec_digest=cand_reg.candidate_spec_digest, sample_ids=["reg_s1", "reg_s2"],
+                    active_plan=plan_w3,
+                    runtime=CalibrationReplayRuntime(
+                        decisions_evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                        quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                        canary_scanner=_CleanScanner(), model_catalog=live_cat, clock=clock,
+                        daemon_incarnation=daemon_inc, consume_controller_grant_fn=_ok_consume,
+                        check_controller_active_fn=_ctrl_inactive_on_recheck,
+                    ),
+                )
+                self.assertEqual(sc_ci.calls_used, 1)
+                self.assertEqual(sc_ci.after_by_stratum["triggered_leading"]["counts"]["abstained_unscored"], 1)
+                with store.read_conn() as conn:
+                    self.assertEqual(
+                        conn.execute(
+                            "SELECT status FROM calibration_replay_grants WHERE grant_id = ?", (gid_ctrl,)
+                        ).fetchone()["status"],
+                        "revoked",
+                    )
+
+                # 8e. Missing snapshot_payload_json refused by both grant builder and _replay_single_call guard
+                from oc_workflow.calibration import _replay_single_call
+
+                with self.assertRaises(WorkflowPolicyError) as ctx_nil_g:
+                    _mk_grant(["reg_s_nil"], "ctrl_reg_nil")
+                self.assertEqual(ctx_nil_g.exception.code, "REPLAY_SNAPSHOT_PAYLOAD_MISSING")
+                with self.assertRaises(WorkflowPolicyError) as ctx_nil:
+                    _replay_single_call(
+                        store=store,
+                        grant={"grant_id": gid_ctrl, "approved_decisions_route": "decisions:haiku-fast", "approved_model_effort": "low"},
+                        sample={"sample_id": "reg_s_nil", "snapshot_payload_json": None},
+                        call_phase="primary",
+                        outbound_rubric={},
+                        framed_excerpt=None,
+                        catalog_entry=live_cat.get_route("decisions:haiku-fast"),
+                        decisions_evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                        quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                        canary_scanner=_CleanScanner(),
+                        spend_used=0,
+                        now_wall_us=clock.wall_us(),
+                    )
+                self.assertEqual(ctx_nil.exception.code, "SNAPSHOT_PAYLOAD_MISSING")
+
+                # 8f. S-P2-3 regressions:
+                # (1) Mid-last-sample revocation MUST NOT be overwritten to 'completed' (grant stays 'revoked' & audit outcome='revoked')!
+                gid_last_rev = _mk_grant(["reg_s1"], "ctrl_reg_last_rev")
+
+                class _RevokeDuringEval:
+                    def evaluate(self, _r: str, _s: bytes) -> TransportCallResult:
+                        with store.write_tx() as wconn:
+                            wconn.execute(
+                                "UPDATE calibration_replay_grants SET status = 'revoked' WHERE grant_id = ?",
+                                (gid_last_rev,),
+                            )
+                        return TransportCallResult(raw_body_bytes=canonical_json_bytes({"choice": "stalled"}))
+
+                execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_last_rev, run_id=run_id,
+                    candidate_spec_digest=cand_reg.candidate_spec_digest, sample_ids=["reg_s1"],
+                    active_plan=plan_w3,
+                    runtime=CalibrationReplayRuntime(
+                        decisions_evaluator=_RevokeDuringEval(),
+                        quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                        canary_scanner=_CleanScanner(), model_catalog=live_cat, clock=clock,
+                        daemon_incarnation=daemon_inc, consume_controller_grant_fn=_ok_consume,
+                    ),
+                )
+                with store.read_conn() as conn:
+                    self.assertEqual(
+                        conn.execute(
+                            "SELECT status FROM calibration_replay_grants WHERE grant_id = ?",
+                            (gid_last_rev,),
+                        ).fetchone()["status"],
+                        "revoked",
+                    )
+                    self.assertEqual(
+                        conn.execute(
+                            "SELECT outcome FROM audit_log WHERE action = 'calibration_replay_finished' AND target = ?",
+                            (gid_last_rev,),
+                        ).fetchone()["outcome"],
+                        "revoked",
+                    )
+
+                # (2) Grant TTL (boottime-only!) expiring during primary call MUST NOT dispatch anti-suppression recheck (fails closed to ABSTAIN; G-P3-4)!
+                gid_ttl_rc = _mk_grant(["reg_s1"], "ctrl_reg_ttl_rc")
+                ttl_eval_calls = [0]
+
+                class _ExpireOnPrimaryEval:
+                    def evaluate(self, _r: str, _s: bytes) -> TransportCallResult:
+                        ttl_eval_calls[0] += 1
+                        # Advance ONLY boottime (not wall clock) past expires_at_boot_us to pin recheck_boot_us!
+                        clock.advance_boottime_us(120 * 1_000_000)
+                        return TransportCallResult(raw_body_bytes=canonical_json_bytes({"choice": "healthy"}))
+
+                sc_ttl_rc = execute_calibration_replay(
+                    store=store, caller=op_ctx, grant_id=gid_ttl_rc, run_id=run_id,
+                    candidate_spec_digest=cand_reg.candidate_spec_digest, sample_ids=["reg_s1"],
+                    active_plan=plan_w3,
+                    runtime=CalibrationReplayRuntime(
+                        decisions_evaluator=_ExpireOnPrimaryEval(),
+                        quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                        canary_scanner=_CleanScanner(), model_catalog=live_cat, clock=clock,
+                        daemon_incarnation=daemon_inc, consume_controller_grant_fn=_ok_consume,
+                    ),
+                )
+                self.assertEqual(ttl_eval_calls[0], 1)
+                self.assertEqual(sc_ttl_rc.calls_used, 1)
+                self.assertEqual(sc_ttl_rc.after_by_stratum["triggered_leading"]["counts"]["abstained_unscored"], 1)
+
+                # (3) workflow_lease_revocations tombstone refuses replay preconditions BEFORE consuming controller grant!
+                exp_ms_tomb = (clock.wall_us() // 1_000) + 60_000
+                body_tomb = build_calibration_replay_grant_body(
+                    store=store, caller=op_ctx, run_id=run_id, active_plan=plan_w3,
+                    candidate=cand_reg, sample_ids=["reg_s1"],
+                    approved_decisions_route="decisions:haiku-fast", approved_model_effort="low",
+                    model_catalog=live_cat, max_replay_spend_microusd=10_000, expires_at_ms=exp_ms_tomb,
+                )
+                gid_tomb = persist_approved_calibration_replay_grant(
+                    store=store, body=body_tomb, controller_request_id="ctrl_reg_tomb",
+                    grant_generation=1, daemon_incarnation=daemon_inc,
+                    expires_at_boot_us=clock.boottime_us() + 60_000_000, now_wall_us=clock.wall_us(),
+                )
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "INSERT INTO workflow_lease_revocations (run_id, revoked_by, reason, revoked_at_us) VALUES (?, 'op-reg', 'tombstone_test', ?)",
+                        (run_id, clock.wall_us()),
+                    )
+                consumed_tomb = [False]
+
+                def _must_not_consume(rid: str) -> object:
+                    consumed_tomb[0] = True
+                    return _ok_consume(rid)
+
+                with self.assertRaises(WorkflowPolicyError) as ctx_tb:
+                    execute_calibration_replay(
+                        store=store, caller=op_ctx, grant_id=gid_tomb, run_id=run_id,
+                        candidate_spec_digest=cand_reg.candidate_spec_digest, sample_ids=["reg_s1"],
+                        active_plan=plan_w3,
+                        runtime=CalibrationReplayRuntime(
+                            decisions_evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                            quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                            canary_scanner=_CleanScanner(), model_catalog=live_cat, clock=clock,
+                            daemon_incarnation=daemon_inc, consume_controller_grant_fn=_must_not_consume,
+                        ),
+                    )
+                self.assertEqual(ctx_tb.exception.code, "REPLAY_RUN_REVOKED")
+                self.assertFalse(consumed_tomb[0])
+
+                # 9. revoke_supervision_run_local_first with broken SQLite still emits Tier-B notice & catches audit failure (S-P2-5 / S-P3-12)
+                class _BrokenStore:
+                    def write_tx(self):
+                        raise RuntimeError("sqlite disk full")
+
+                tier_b_broken: list[str] = []
+                rep_brk = revoke_supervision_run_local_first(
+                    store=_BrokenStore(),  # type: ignore[arg-type]
+                    actor=op,
+                    run_id=run_id,
+                    reason="operator_stop",
+                    lease_port=lease_port,
+                    clock=clock,
+                    on_local_fence=lambda _rid: None,
+                    emit_incomplete_notice_fn=lambda _k, _s, key, _ev: (tier_b_broken.append(key), "tb_brk")[1],
+                )
+                self.assertFalse(rep_brk.complete)
+                self.assertEqual(rep_brk.incomplete_notice_item_id, "tb_brk")
+                self.assertTrue(any(e.startswith("audit_log_failed:") for e in rep_brk.errors))
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

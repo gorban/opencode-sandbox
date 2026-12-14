@@ -1251,13 +1251,19 @@ def _render_discovery_rows(
     eligible: dict[tuple[ProviderId, str], tuple[Billing, tuple[str, ...]]],
     label_counts: Counter[str],
 ) -> tuple[DiscoveryRow, ...]:
+    slug_kinds: dict[str, set[ProviderId]] = {}
+    for (kind, _label), (_billing, models) in eligible.items():
+        for model in models:
+            slug_kinds.setdefault(model, set()).add(kind)
+
     rows = []
     for (kind, label), (billing, models) in eligible.items():
-        instance_label = f"{kind}/{label}" if label_counts[label] > 1 else label
         for model in models:
+            qualify_label = label_counts[label] > 1 or len(slug_kinds[model]) > 1
+            display_scope = f"{kind}/{label}" if qualify_label else label
             rows.append(DiscoveryRow(
                 DiscoveryTarget(kind, label, model), scoped_provider_id(kind, label),
-                f"{model} - {instance_label}", _billing_display(billing.credit), _billing_display(billing.overage),
+                f"{model} - {display_scope}", _billing_display(billing.credit), _billing_display(billing.overage),
             ))
     rows.sort(key=lambda row: (row.target.model.casefold(), row.target.model, row.display_label, row.scoped_provider_id))
     return tuple(rows)

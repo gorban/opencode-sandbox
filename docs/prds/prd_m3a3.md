@@ -176,7 +176,11 @@ Decided by the operator on 2026-11-28.
 ### Order of work
 
 The foundation is built in three parts, which are steps 2 to 4 of
-[Wave 0](prd_m.md#wave-0-prove-and-decide). Step 5 then joins it to the contract.
+[Wave 0](prd_m.md#wave-0-prove-and-decide). Step 5 then joins it to the contract. Gate 1 design
+walkthrough and draft style guide (staged under `docs/prds/spikes/m/frontend-foundation/` prior to
+step 2 scratch-and-overlay scaffolding around the already-merged `apps/dashboard/src/lib/{contract,fixtures}/`
+trees): [WALKTHROUGH.md](spikes/m/frontend-foundation/WALKTHROUGH.md) and
+[STYLE_GUIDE.md](spikes/m/frontend-foundation/STYLE_GUIDE.md).
 
 1. **Seed the common base.** After the toolchain pins are set, generate the project in the
    [code home](#code-home) with only what is settled: the template, `eslint`, `prettier`,
@@ -209,9 +213,10 @@ The foundation is built in three parts, which are steps 2 to 4 of
 
 Who may start, and when:
 
-- The contract lane drafts from the start, in its own branch. It does not wait for any spike
-  result. It merges into the code home only after the base is seeded, so the generator runs in
-  an empty directory and the manifest covers generator-owned files only.
+- The contract lane owns `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/`
+  (already merged on `main`). Step 2 runs `sv create` in a clean scratch directory so
+  `GENERATOR.manifest` covers generator-owned files only, asserts zero path collision, and overlays
+  generator-owned files into `apps/dashboard/` without touching `src/lib/{contract,fixtures}/`.
 - The [conversion lane](#conversion-lane) starts when part 3 is done. It builds presentational
   components, which read no data.
 - Every other UI stream starts when part 4 is done.
@@ -222,19 +227,25 @@ Who may start, and when:
 
 ### Skeleton
 
-- [ ] **Generate without installing.** Generate the base in the [code home](#code-home) with a
-      recorded sequence of commands: `sv create` (the `minimal` template, TypeScript) with the
-      base add-ons. Every command names its tool at an exact version, gives every answer on the
-      command line, and passes the option that skips installation, which is `--no-install` for
-      `sv create`. None may resolve `@latest` or a version range, none may prompt, and none may
-      install. Installing is always a separate, explicit step.
+- [ ] **Generate without installing (scratch-and-overlay around merged contract/fixtures).** Verify
+      that any pre-existing files in the [code home](#code-home) lie strictly under the already-merged
+      `apps/dashboard/src/lib/{contract,fixtures}/` trees, then run the recorded command sequence
+      (`sv create`, `minimal` template, TypeScript, base add-ons) in a clean empty scratch directory.
+      Every command names its tool at an exact version, gives every answer on the command line, and
+      passes the option that skips installation, which is `--no-install` for `sv create`. None may
+      resolve `@latest` or a version range, none may prompt, and none may install. Installing is
+      always a separate, explicit step.
 - [ ] **`ai-tools` is answered for Claude Code only**: individual tools, the local MCP setup, the
       instruction file, and no opt-in skill. No other client is selected. The OpenCode client is
       never selected, because selecting it writes a project configuration that loads its plugin
       ([decisions below](#open-decisions)).
-- [ ] **Capture the generator manifest.** Straight after generation and before any edit, record
-      a manifest of the generated files with their hashes, beside the command sequence. It
-      covers generator-owned files only. The spike reruns the commands and compares against it.
+- [ ] **Capture the generator manifest and overlay without collision.** Straight after generation in
+      the clean scratch directory and before overlay or any edit, record `GENERATOR.md` and
+      `GENERATOR.manifest` with file hashes beside the command sequence so the manifest covers
+      generator-owned files only (never `src/lib/{contract,fixtures}/`). Assert zero path collision
+      against `apps/dashboard/src/lib/{contract,fixtures}/`, then overlay the generator-owned files
+      into `apps/dashboard/` without modifying `src/lib/{contract,fixtures}/`. The spike reruns the
+      commands in scratch and compares against `GENERATOR.manifest`.
 - [ ] **Apply the recorded departures.** Then make the changes the deviation register lists.
       They include exact version pins in `package.json` and the locally installed MCP package,
       so the lockfile is produced from the project as it will be committed.

@@ -4,6 +4,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field
 import fcntl
+import math
 import os
 from pathlib import Path
 import re
@@ -46,6 +47,7 @@ ADMISSION_SECONDS = 285
 SETUP_SECONDS = 3600
 CREATION_SECONDS = 115
 CLEANUP_SECONDS = 25
+WATCHER_SETTLE_SECONDS = 1.0
 _INTENT_KEYS = frozenset({
     "instance", "cwd", "provider_filter", "cli_ui_mode", "workspace_mode", "caller_cwd",
     "lifecycle_dir", "sandbox", "worktree_repo", "worktree_branch",
@@ -80,6 +82,33 @@ class OrdinaryAdmissionOwner(Protocol):
         ...
 
 
+@dataclass(slots=True, repr=False)
+class _WatcherOutcome:
+    completed: threading.Event = field(default_factory=threading.Event)
+    failed: threading.Event = field(default_factory=threading.Event)
+    interruption: BaseException | None = None
+    watcher: threading.Thread | None = None
+    _control_lock: threading.Lock = field(default_factory=threading.Lock)
+    _control_closed: bool = False
+
+    def record_failure(self, error: BaseException) -> None:
+        with self._control_lock:
+            if not self._control_closed and not isinstance(error, Exception):
+                self.interruption = error
+        self.failed.set()
+
+    def take_interruption(self) -> BaseException | None:
+        with self._control_lock:
+            self._control_closed = True
+            interruption, self.interruption = self.interruption, None
+            return interruption
+
+    def abandon_interruption(self) -> None:
+        with self._control_lock:
+            self._control_closed = True
+            self.interruption = None
+
+
 class AdmissionChannel:
     """Receive two delimited frames, then require a live, silent owner until exit."""
 
@@ -90,12 +119,35 @@ class AdmissionChannel:
         self.cancelled = threading.Event()
         self._finished = threading.Event()
         self._watcher = None
+        self._retained_watcher = None
+        self._watcher_outcome: _WatcherOutcome | None = None
+        self._retained_outcome: _WatcherOutcome | None = None
+        self._watcher_start_succeeded = False
+        self._watcher_unsettled = False
+
+    @staticmethod
+    def _watcher_refusal():
+        return LaunchRefusedError("launch_watcher_unsettled", "Managed launch owner watcher did not settle.")
 
     def _owner_missing(self) -> bool:
         return os.getppid() != self.parent
 
+    def _watcher_unavailable(self) -> bool:
+        watcher = self._watcher
+        outcome = self._watcher_outcome
+        if self._watcher_unsettled or watcher is not self._retained_watcher:
+            return True
+        if watcher is None:
+            return outcome is not None or self._retained_outcome is not None
+        return (self._watcher_start_succeeded is not True or type(outcome) is not _WatcherOutcome
+                or self._retained_outcome is not outcome
+                or outcome.watcher is not watcher or outcome.failed.is_set()
+                or watcher.is_alive() is not True)
+
     def checkpoint(self):
-        if self.cancelled.is_set() or self._owner_missing() or select.select([self.reader], [], [], 0)[0]:
+        if (self.cancelled.is_set() or self._watcher_unavailable() or self._owner_missing()
+                or select.select([self.reader], [], [], 0)[0] or self.cancelled.is_set()
+                or self._watcher_unavailable()):
             self.cancelled.set()
             raise LaunchRefusedError("launch_owner_lost", "Managed launch cancelled or owner channel closed.")
 
@@ -132,22 +184,88 @@ class AdmissionChannel:
             os.close(self.writer)
 
     def watch_owner(self):
+        if self._watcher is not None or self._watcher_unavailable():
+            raise self._watcher_refusal()
         self._finished.clear()
+        outcome = _WatcherOutcome()
+        watcher = threading.Thread(target=self._watch_owner_until_finished, args=(outcome,),
+                                   name="oc-launch-owner", daemon=True)
+        outcome.watcher = watcher
+        self._watcher = watcher
+        self._watcher_outcome = outcome
+        watcher.start()
+        self._retained_watcher = watcher
+        self._retained_outcome = outcome
+        self._watcher_start_succeeded = True
 
-        def watch():
-            while not self._finished.is_set():
-                if self._owner_missing() or select.select([self.reader], [], [], 0.1)[0]:
-                    self.cancelled.set()
-                    break
+    def _watch_owner_until_finished(self, outcome: _WatcherOutcome) -> None:
+        # The caller consumes a recorded control interruption at bounded settlement.
+        with suppress(BaseException):
+            try:
+                while not self._finished.is_set():
+                    if self._owner_missing() or select.select([self.reader], [], [], 0.1)[0]:
+                        self.cancelled.set()
+                        break
+                outcome.completed.set()
+            except BaseException as error:
+                outcome.record_failure(error)
+                self.cancelled.set()
+                raise
 
-        self._watcher = threading.Thread(target=watch, name="oc-launch-owner", daemon=True)
-        self._watcher.start()
+    def _settle_watcher(self, watcher, retained, outcome, retained_outcome):
+        if self._watcher_unsettled or (retained is not None and retained is not watcher):
+            raise self._watcher_refusal()
+        seconds = WATCHER_SETTLE_SECONDS
+        if type(seconds) is not float or not math.isfinite(seconds) or seconds <= 0:
+            raise self._watcher_refusal()
+        self._finished.set()
+        watcher.join(timeout=seconds)
+        if (watcher.is_alive() is not False or self._watcher is not watcher
+                or self._retained_watcher is not retained or retained is not watcher
+                or self._watcher_start_succeeded is not True
+                or type(outcome) is not _WatcherOutcome or self._watcher_outcome is not outcome
+                or retained_outcome is not outcome or self._retained_outcome is not retained_outcome
+                or outcome.watcher is not watcher):
+            raise self._watcher_refusal()
+        if outcome.completed.is_set() and not outcome.failed.is_set():
+            outcome.abandon_interruption()
+            return
+        interruption = outcome.take_interruption()
+        if interruption is not None:
+            raise interruption from None
+        raise self._watcher_refusal()
+
+    def _latch_failed_settlement(self, watcher, outcome):
+        self._watcher_unsettled = True
+        try:
+            self.cancelled.set()
+        finally:
+            if type(outcome) is _WatcherOutcome and outcome.watcher is watcher:
+                outcome.abandon_interruption()
 
     def finish(self):
-        self._finished.set()
-        if self._watcher is not None:
-            self._watcher.join()
-            self._watcher = None
+        watcher, retained = self._watcher, self._retained_watcher
+        outcome, retained_outcome = self._watcher_outcome, self._retained_outcome
+        if watcher is None:
+            if retained is not None or retained_outcome is not None:
+                self._latch_failed_settlement(retained, retained_outcome)
+                raise self._watcher_refusal()
+            return
+        try:
+            self._settle_watcher(watcher, retained, outcome, retained_outcome)
+        except BaseException as error:
+            cleanup_guard = nullcontext() if isinstance(error, Exception) else suppress(BaseException)
+            with cleanup_guard:
+                if retained is None and retained_outcome is None:
+                    self._latch_failed_settlement(watcher, outcome)
+                else:
+                    self._latch_failed_settlement(retained, retained_outcome)
+            raise
+        self._retained_watcher = None
+        self._watcher = None
+        self._watcher_outcome = None
+        self._retained_outcome = None
+        self._watcher_start_succeeded = False
 
 
 class AdmissionTerminal(StreamTerminal):
@@ -430,6 +548,19 @@ def _rollback_disposition(channel, placement):
                 select.select([channel.reader], [], [], 5)
 
 
+@contextmanager
+def _preserve_admission_control(primary: BaseException | None, note: str):
+    if primary is None:
+        yield
+        return
+    with suppress(BaseException):
+        try:
+            yield
+        except BaseException:
+            BaseException.add_note(primary, note)
+            raise
+
+
 def run_admission_session(
     channel: AdmissionChannel, terminal: StreamTerminal, *, prepare_route=None,
     ordinary_owner: OrdinaryAdmissionOwner | None = None,
@@ -439,21 +570,33 @@ def run_admission_session(
         channel.cancelled.set()
 
     replaced = _install_signal_handlers((signal.SIGINT, signal.SIGTERM, signal.SIGHUP), cancel)
+    primary = None
     try:
-        return _run_admission_session(channel, terminal, prepare_route=prepare_route, ordinary_owner=ordinary_owner)
-    except (ValueError, OSError):
-        terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
-        return 1
-    except Exception as error:
-        return broker._report_session_error(terminal, error)
-    finally:
-        # A failed cleanup still ends the call with an error and never with a normal return, and
-        # must not leave the process with handlers that only set an event nobody reads any more.
-        # If a restore also fails, its error ends the call, with the cleanup error as its context.
         try:
-            channel.finish()
+            return _run_admission_session(channel, terminal, prepare_route=prepare_route, ordinary_owner=ordinary_owner)
+        except (ValueError, OSError):
+            terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
+            return 1
+        except Exception as error:
+            return broker._report_session_error(terminal, error)
+    except BaseException as error:
+        if not isinstance(error, Exception):
+            primary = error
+        raise
+    finally:
+        try:
+            with _preserve_admission_control(primary, "Managed launch watcher settlement failed."):
+                channel.finish()
+        except BaseException as error:
+            if not isinstance(error, Exception):
+                primary = error
+            raise
         finally:
-            _restore_signal_handlers(replaced)
+            try:
+                with _preserve_admission_control(primary, "Managed launch signal handler restoration failed."):
+                    _restore_signal_handlers(replaced)
+            finally:
+                primary = None
 
 
 def _install_signal_handlers(signals, handler):

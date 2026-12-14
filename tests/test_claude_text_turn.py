@@ -1,6 +1,8 @@
 """Exercise the private Claude adapter with real pipes and the pinned #112 child."""
 
 import ast
+import builtins
+from contextlib import ExitStack
 import fcntl
 from dataclasses import replace
 from hashlib import sha256
@@ -10,23 +12,620 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import subprocess
 import tempfile
 from threading import Event, Thread
 import time
+import traceback
+from typing import cast
 import unittest
 from unittest.mock import patch
 
 from e2e import claude_named_text_launcher as launcher
 from e2e.claude_named_text_launcher import FixtureTurn
 from oc_claude import text_turn
+from oc_claude import tool_continuation as read_turn
+from oc_claude.agent_text_envelope import AgentTextRefused
 from oc_claude.session_adapter import ClaudeTextAdapter
 from oc_claude.text_protocol import NativeText, TextWireError
-from oc_claude.text_turn import RetirementWitness, StockRequestTarget, TurnRefused
+from oc_claude.text_turn import RetirementWitness, StockRequestTarget, TurnRefused, WriteWitness
+from oc_providers.catalog import ResolvedLaunchPlan
+from oc_providers.contracts import (
+    ActiveBinding, ExposureHoldSummary, InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState,
+)
+from oc_providers.ordinary_composer import _BootMoment
+from oc_providers.prepared_route import PreparedRouteBinding, build_prepared_worker_config, project_prepared_route
 
 
 def checkpoint():
     return None
+
+
+class ClaudeReadContinuationTests(unittest.TestCase):
+    marker_path = "marker.txt"
+    tool_name = "read"
+    native_name = "mcp__opencode__read"
+    text = "1: café marker\n\t"
+    max_inner_id = 2**31 - 1
+    wire_failure = "^Claude read continuation refused\\.$"
+
+    def setUp(self):
+        registration = ActiveBinding("claude", "reg", "gen", "label", "epoch")
+        route = PreparedRouteBinding(
+            registration, "subscription", "model", "policy", "worker", "turn", "a" * 64, "b" * 64, None,
+        )
+        self.cutoff = _BootMoment(90, "boot", "resume")
+        self.scope = read_turn._ReadScope(
+            route, "owner", "attempt", "lifetime", "native-conv", "stock-conv", "native-endpoint", "stock-endpoint",
+            self.cutoff,
+        )
+        self.initial = read_turn._InitialUser(self.scope, "initial-witness", "initial-obs", "d" * 64, self.at(10))
+        # The approved file is an opaque identity. The requested path is a separate literal.
+        self.pins = read_turn._ReadPins(
+            self.scope, self.initial, "e" * 64, self.initial.observer, "native-witness", "stock-witness",
+            "effect-witness", "workspace", "file", "c" * 64,
+        )
+        self.arguments_digest = sha256(b'{"path":"marker.txt"}').hexdigest()
+        pre = read_turn._ToolUse(
+            self.scope, self.pins.native_observer, "pre-obs", read_turn._ToolUseRole.PRE_TOOL_USE, self.native_name,
+            "tool-use", self.arguments_digest, self.at(20),
+        )
+        assistant = replace(pre, observation="assistant-obs", role=read_turn._ToolUseRole.ASSISTANT_TOOL_USE, at=self.at(30))
+        self.native = read_turn._NativeRead(
+            self.scope, self.pins.native_observer, "native-obs", self.initial, self.pins.inventory_sha256, "f" * 64,
+            "sdk", 1, pre, assistant, self.at(40),
+        )
+
+    def at(self, nanoseconds):
+        return replace(self.cutoff, nanoseconds=nanoseconds)
+
+    @staticmethod
+    def wire(frame):
+        return json.dumps(frame, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+
+    def read_frame(self, *, outer=None, inner=None, params=None):
+        return {
+            "type": "control_request", "request_id": self.native.outer_id if outer is None else outer,
+            "request": {"subtype": "mcp_message", "server_name": "opencode", "message": {
+                "jsonrpc": "2.0", "id": self.native.inner_id if inner is None else inner, "method": "tools/call",
+                "params": {"name": self.tool_name, "arguments": {"path": self.marker_path}} if params is None else params,
+            }},
+        }
+
+    def response_frame(self, *, text=None, outer=None, inner=None, is_error=False):
+        return {
+            "type": "control_response", "response": {
+                "subtype": "success", "request_id": self.native.outer_id if outer is None else outer,
+                "response": {"mcp_response": {
+                    "jsonrpc": "2.0", "id": self.native.inner_id if inner is None else inner,
+                    "result": {"content": [{"type": "text", "text": self.text if text is None else text}],
+                               "isError": is_error},
+                }},
+            },
+        }
+
+    def stock_evidence(self, offer, *, text=None, raw=None):
+        text = self.text if text is None else text
+        raw = self.wire(self.response_frame(text=text)) if raw is None else raw
+        delivery = read_turn._StockDelivery(
+            self.scope, self.pins.stock_observer, "delivered-obs", offer.offer_sha256, self.tool_name,
+            self.native.pre_tool_use.tool_use_id, "stock-operation", self.arguments_digest, True, self.at(50),
+        )
+        effect = read_turn._ReadEffect(
+            self.scope, self.pins.effect_observer, "effect-obs", offer.offer_sha256, delivery.observation,
+            delivery.operation, self.tool_name, self.marker_path, self.pins.workspace, self.pins.file,
+            self.pins.file_sha256, sha256(text.encode()).hexdigest(), True, 0, 0, True, self.at(60), self.at(70),
+        )
+        result = read_turn._StockResult(
+            self.scope, self.pins.stock_observer, "result-obs", offer.offer_sha256, delivery.observation,
+            effect.observation, delivery.operation, sha256(raw).hexdigest(), self.at(80),
+        )
+        return raw, delivery, effect, result
+
+    def bound_request(self, raw):
+        return replace(self.native, wire_sha256=sha256(raw).hexdigest())
+
+    def prepare(self, *, raw=None, native=None):
+        machine = read_turn._ClaudeReadContinuation(self.pins)
+        raw = self.wire(self.read_frame()) if raw is None else raw
+        offer = machine.observe_read(raw, self.bound_request(raw) if native is None else native)
+        return machine, offer
+
+    def assert_refused(self, action, *args):
+        with self.assertRaisesRegex(read_turn.ClaudeReadContinuationRefused, self.wire_failure):
+            action(*args)
+
+    def assert_phase(self, machine, phase, *, poisoned=False):
+        self.assertIs(machine._phase, phase)
+        self.assertIs(machine._poisoned, poisoned)
+        self.assertIs(machine._in_flight, False)
+        if phase is not read_turn._Phase.PENDING:
+            self.assertIsNone(machine._pending)
+
+    def test_positive_correlation_is_one_shot_and_has_no_runtime_effects(self):
+        raw = self.wire(self.read_frame())
+        with ExitStack() as stack:
+            for module, name in ((builtins, "open"), (os, "open"), (socket, "socket"), (subprocess, "Popen"),
+                                 (time, "monotonic")):
+                stack.enter_context(patch.object(module, name, side_effect=AssertionError("unexpected runtime effect")))
+            machine, offer = self.prepare(raw=raw)
+            self.assert_phase(machine, read_turn._Phase.PENDING)
+            result_raw, delivery, effect, result = self.stock_evidence(offer)
+            receipt = machine.accept_result(result_raw, delivery, effect, result)
+        self.assertNotEqual(effect.file_sha256, effect.rendered_text_sha256)
+        self.assertEqual(offer, read_turn._OfferCorrelation(
+            self.scope, self.initial.observation, self.native.observation, self.native.pre_tool_use.tool_use_id,
+            self.native.outer_id, self.native.inner_id, read_turn._offer_digest(self.pins, self.bound_request(raw)),
+        ))
+        self.assertEqual(receipt, read_turn._PreAccountingReadCorrelation(
+            offer, delivery.operation, delivery.observation, effect.observation, result.observation,
+            result.wire_sha256, effect.rendered_text_sha256,
+        ))
+        machine.stop()
+        self.assert_refused(machine.observe_read, raw, self.bound_request(raw))
+        self.assert_refused(machine.accept_result, result_raw, delivery, effect, result)
+        self.assert_phase(machine, read_turn._Phase.CONSUMED)
+
+    def test_offer_digest_matches_frozen_vector_and_every_pin_has_its_own_position(self):
+        expected = "5eade9de4c7a1d0dee8e9e24a1810d57789f37a70d44dc5375a9434d392d792a"
+        self.assertEqual(read_turn._offer_digest(self.pins, self.native), expected)
+        for field, changed in (
+            ("initial_observer", "changed-initial"), ("native_observer", "changed-native"),
+            ("stock_observer", "changed-stock"), ("effect_observer", "changed-effect"),
+            ("workspace", "changed-workspace"), ("file", "changed-file"), ("file_sha256", "9" * 64),
+        ):
+            with self.subTest(pin=field):
+                self.assertNotEqual(read_turn._offer_digest(replace(self.pins, **{field: changed}), self.native), expected)
+        paid_route = replace(self.scope.route, exposure_digest="9" * 64)
+        for scope in (replace(self.scope, route=paid_route), replace(self.scope, owner="owne", attempt="rattempt")):
+            self.assertNotEqual(read_turn._offer_digest(replace(self.pins, scope=scope), self.native), expected)
+        self.assertEqual(self.scope.owner + self.scope.attempt, "owne" + "rattempt")
+
+    def test_pins_refuse_invalid_route_original_objects_and_scalar_types(self):
+        invalid_route = object.__new__(PreparedRouteBinding)
+        google = replace(self.scope.route, registration=replace(self.scope.route.registration, provider="google"))
+        api = replace(self.scope.route, auth_mode="api_key")
+        unbounded = replace(self.scope.route, route_policy="embedded space")
+        bad_scope = (
+            {"route": invalid_route}, {"route": google}, {"route": api}, {"route": unbounded}, {"attempt": ""},
+            {"cutoff": replace(self.cutoff, nanoseconds=2**63)}, {"cutoff": replace(self.cutoff, nanoseconds=True)},
+            {"native_conversation": "\N{SNOWMAN}"},
+        )
+        for change in bad_scope:
+            scope = replace(self.scope, **change)
+            with self.subTest(scope=tuple(change)):
+                self.assert_refused(read_turn._ClaudeReadContinuation,
+                                    replace(self.pins, scope=scope, initial=replace(self.initial, scope=scope)))
+        for change in (
+            {"initial": replace(self.initial, scope=replace(self.scope))},
+            {"initial": replace(self.initial, observer="other-source")},
+            {"initial": replace(self.initial, wire_sha256="A" * 64)},
+            {"initial": replace(self.initial, at=self.cutoff)},
+            {"initial": object.__new__(read_turn._InitialUser)}, {"file": self.marker_path},
+            {"inventory_sha256": "short"}, {"effect_observer": False},
+        ):
+            with self.subTest(pins=tuple(change)):
+                self.assert_refused(read_turn._ClaudeReadContinuation, replace(self.pins, **change))
+        self.assert_refused(read_turn._ClaudeReadContinuation, object.__new__(read_turn._ReadPins))
+
+    def test_native_receipt_refuses_crossed_source_identity_and_timing(self):
+        raw = self.wire(self.read_frame())
+        native = self.bound_request(raw)
+        cases = (
+            {"scope": replace(self.scope)}, {"scope": replace(self.scope, native_lifetime="replacement")},
+            {"initial": replace(self.initial)}, {"inventory_sha256": "9" * 64},
+            {"wire_sha256": "9" * 64}, {"observer": "wrong-source"}, {"observation": self.initial.observation},
+            {"outer_id": "different-sdk"}, {"inner_id": 2}, {"inner_id": True},
+            {"at": self.at(30)}, {"at": replace(self.at(40), boot_id="different-boot")},
+            {"at": replace(self.at(40), resume_epoch="different-resume")},
+            {"at": replace(self.at(40), domain="CLOCK_MONOTONIC")},
+        )
+        for change in cases:
+            machine = read_turn._ClaudeReadContinuation(self.pins)
+            with self.subTest(native=tuple(change)):
+                self.assert_refused(machine.observe_read, raw, replace(native, **change))
+                self.assert_phase(machine, read_turn._Phase.CLOSED)
+
+    def test_native_tool_events_bind_both_roles_names_arguments_and_third_id(self):
+        raw = self.wire(self.read_frame())
+        native = self.bound_request(raw)
+        for field in ("pre_tool_use", "assistant_tool_use"):
+            old = getattr(native, field)
+            wrong_role = (read_turn._ToolUseRole.ASSISTANT_TOOL_USE if field == "pre_tool_use"
+                          else read_turn._ToolUseRole.PRE_TOOL_USE)
+            changes = (
+                {"tool_use_id": "other-tool-use"}, {"name": "mcp__opencode__write"},
+                {"arguments_sha256": "9" * 64}, {"observer": "unapproved-observer"},
+                {"scope": replace(self.scope)}, {"role": wrong_role}, {"at": self.initial.at},
+            )
+            for change in changes:
+                with self.subTest(field=field, evidence=tuple(change)):
+                    machine = read_turn._ClaudeReadContinuation(self.pins)
+                    self.assert_refused(machine.observe_read, raw, replace(native, **{field: replace(old, **change)}))
+        machine = read_turn._ClaudeReadContinuation(self.pins)
+        reused = replace(native.assistant_tool_use, observation=native.pre_tool_use.observation)
+        self.assert_refused(machine.observe_read, raw, replace(native, assistant_tool_use=reused))
+        reversed_before = replace(native.pre_tool_use, at=self.at(35))
+        machine = read_turn._ClaudeReadContinuation(self.pins)
+        machine.observe_read(raw, replace(native, pre_tool_use=reversed_before))
+        self.assert_phase(machine, read_turn._Phase.PENDING)
+
+    def test_read_decoder_rejects_unknown_shapes_and_preserves_strict_wire_ids(self):
+        frame = self.read_frame()
+        request = frame["request"]
+        message = request["message"]
+        wrong_path = {"name": self.tool_name, "arguments": {"path": "beside.txt"}}
+        extra_argument = {"name": self.tool_name, "arguments": {"path": self.marker_path, "limit": 1}}
+        cases = (
+            {**frame, "type": "user"}, {**frame, "extra": 1}, {**frame, "request_id": "same-role-wrong-sdk"},
+            {**frame, "request": {**request, "server_name": "another-server"}},
+            {**frame, "request": {**request, "subtype": "hook_callback"}},
+            {**frame, "request": {**request, "message": {**message, "jsonrpc": 2.0}}},
+            {**frame, "request": {**request, "message": {**message, "method": "tools/list"}}},
+            self.read_frame(inner=True), self.read_frame(inner=0), self.read_frame(inner=self.max_inner_id + 1),
+            self.read_frame(inner="1"), self.read_frame(inner=2), self.read_frame(params=wrong_path),
+            self.read_frame(params=extra_argument), self.read_frame(params={**wrong_path, "name": "write"}),
+            self.read_frame(params={"name": self.tool_name, "arguments": {"path": self.marker_path}, "_meta": {}}),
+        )
+        for sequence, invalid in enumerate(cases):
+            with self.subTest(case=sequence):
+                raw = self.wire(invalid)
+                machine = read_turn._ClaudeReadContinuation(self.pins)
+                self.assert_refused(machine.observe_read, raw, self.bound_request(raw))
+
+    def test_response_decoder_rejects_wrong_ids_errors_extra_content_and_controls(self):
+        response = self.response_frame()
+        envelope = response["response"]
+        rpc = envelope["response"]["mcp_response"]
+        cases = (
+            self.response_frame(outer="wrong-outer"), self.response_frame(inner=2), self.response_frame(inner=True),
+            self.response_frame(inner="1"), self.response_frame(is_error=0), self.response_frame(is_error=True),
+            {**response, "unexpected": True}, {**response, "type": "user"},
+            {**response, "response": {**envelope, "subtype": "error"}},
+            {**response, "response": {**envelope, "response": {"mcp_response": {**rpc, "error": {}}}}},
+        )
+        for sequence, invalid in enumerate(cases):
+            with self.subTest(case=sequence):
+                self.assert_bad_response(self.wire(invalid))
+        for text in ("forbidden\x80", "forbidden\r", "forbidden\x7f"):
+            with self.subTest(text=ascii(text)):
+                machine, offer = self.prepare()
+                self.assert_refused(machine.accept_result, *self.stock_evidence(offer, text=text))
+        for blocks in ([], [{"type": "image", "text": self.text}], rpc["result"]["content"] * 2,
+                       [{"type": "text", "text": None}]):
+            rpc["result"]["content"] = blocks
+            self.assert_bad_response(self.wire(response))
+
+    def assert_bad_response(self, raw):
+        machine, offer = self.prepare()
+        self.assert_refused(machine.accept_result, *self.stock_evidence(offer, raw=raw))
+        self.assert_phase(machine, read_turn._Phase.CLOSED)
+
+    def test_wire_precheck_refuses_oversize_nonbytes_framing_and_digests_before_decoder(self):
+        request_raw = self.wire(self.read_frame())
+        response_raw = self.wire(self.response_frame())
+        with patch.object(read_turn, "_decode") as decode:
+            for invalid in (
+                b"", request_raw[:-1], request_raw + b"\n", b"\xef\xbb\xbf" + request_raw, b" " + request_raw,
+                request_raw.replace(b"}\n", b"}\r\n"), request_raw + b"x", b"[]" + b"\n", bytearray(request_raw),
+                self.pad_frame(request_raw, 4097),
+            ):
+                machine = read_turn._ClaudeReadContinuation(self.pins)
+                self.assert_refused(machine.observe_read, invalid, self.bound_request(invalid))
+            machine = read_turn._ClaudeReadContinuation(self.pins)
+            self.assert_refused(machine.observe_read, request_raw, self.native)
+            decode.assert_not_called()
+        machine, offer = self.prepare()
+        with patch.object(read_turn, "_decode") as decode:
+            self.assert_refused(machine.accept_result, *self.stock_evidence(offer, raw=self.pad_frame(response_raw, 8193)))
+            decode.assert_not_called()
+        machine, offer = self.prepare()
+        _, delivery, effect, result = self.stock_evidence(offer)
+        with patch.object(read_turn, "_decode") as decode:
+            self.assert_refused(machine.accept_result, response_raw, delivery, effect, replace(result, wire_sha256="9" * 64))
+            decode.assert_not_called()
+
+    @staticmethod
+    def pad_frame(raw, length):
+        return raw[:-2] + b" " * (length - len(raw)) + raw[-2:]
+
+    def test_exact_frame_and_encoded_text_caps_and_empty_text(self):
+        request_raw = self.pad_frame(self.wire(self.read_frame()), 4096)
+        for text in ("", "\N{LATIN SMALL LETTER E WITH ACUTE}" * 2048):
+            with self.subTest(encoded_bytes=len(text.encode())):
+                machine, offer = self.prepare(raw=request_raw)
+                response = self.pad_frame(self.wire(self.response_frame(text=text)), 8192)
+                receipt = machine.accept_result(*self.stock_evidence(offer, text=text, raw=response))
+                self.assertEqual(receipt.rendered_text_sha256, sha256(text.encode()).hexdigest())
+        oversized = "\N{LATIN SMALL LETTER E WITH ACUTE}" * 2048 + "x"
+        machine, offer = self.prepare()
+        self.assert_refused(machine.accept_result, *self.stock_evidence(offer, text=oversized))
+
+    def test_largest_synthetic_inner_request_id_matches_the_same_conversation_result(self):
+        self.native = replace(self.native, inner_id=self.max_inner_id)
+        machine, offer = self.prepare()
+        self.assertEqual(offer.inner_id, self.max_inner_id)
+        machine.accept_result(*self.stock_evidence(offer))
+        self.assert_phase(machine, read_turn._Phase.CONSUMED)
+
+    def test_strict_json_decoder_refusals_are_cause_free(self):
+        raw = self.wire(self.read_frame())
+        for badly_encoded in (
+            b'{"bad":"\xff"}\n', b'{"bad":"\\ud800"}\n', b'{"bad":NaN}\n', b'{"bad":Infinity}\n',
+            b'{"bad":1.0}\n', b'{"bad":1,"bad":2}\n', b'{"bad":' + b"[" * 20 + b"0" + b"]" * 20 + b"}\n",
+            b'{"unterminated":}\n',
+        ):
+            machine = read_turn._ClaudeReadContinuation(self.pins)
+            self.assert_refused(machine.observe_read, badly_encoded, self.bound_request(badly_encoded))
+
+        machine = read_turn._ClaudeReadContinuation(self.pins)
+        diagnostic = "PRIVATE_DECODER_DIAGNOSTIC"
+        with patch.object(read_turn, "_decode", side_effect=AgentTextRefused(diagnostic)):
+            try:
+                machine.observe_read(raw, self.bound_request(raw))
+            except read_turn.ClaudeReadContinuationRefused as caught:
+                self.assertEqual(str(caught), "Claude read continuation refused.")
+                self.assertTrue(caught.__suppress_context__)
+                self.assertNotIn(diagnostic, "".join(traceback.format_exception(caught)))
+            else:
+                self.fail("expected cause-free restriction")
+
+    def test_stock_delivery_must_name_the_exact_offer_operation_and_third_id(self):
+        changes = (
+            {"scope": replace(self.scope)}, {"observer": "crossed-stock-observer"},
+            {"observation": self.initial.observation}, {"offer_sha256": "9" * 64}, {"name": "write"},
+            {"tool_use_id": "another-use"}, {"operation": "different-op"}, {"arguments_sha256": "9" * 64},
+            {"complete": False}, {"complete": 1}, {"at": self.native.at},
+        )
+        for change in changes:
+            with self.subTest(delivery=tuple(change)):
+                machine, offer = self.prepare()
+                raw, delivery, effect, result = self.stock_evidence(offer)
+                self.assert_refused(machine.accept_result, raw, replace(delivery, **change), effect, result)
+                self.assert_phase(machine, read_turn._Phase.CLOSED)
+
+    def test_observed_read_effect_must_be_complete_confined_and_on_the_exact_file(self):
+        changes = (
+            {"scope": replace(self.scope)}, {"observer": "crossed-effect-observer"},
+            {"observation": self.native.pre_tool_use.observation}, {"offer_sha256": "9" * 64},
+            {"delivery_observation": "crossed-delivery"}, {"operation": "crossed-operation"},
+            {"name": "write"}, {"requested_path": "another.txt"}, {"resolved_workspace": "another-workspace"},
+            {"resolved_file": self.marker_path}, {"file_sha256": "9" * 64},
+            {"rendered_text_sha256": "9" * 64}, {"sandbox_only": False}, {"sandbox_only": 1},
+            {"denied_effects": 1}, {"denied_effects": False}, {"extra_effects": 1},
+            {"extra_effects": False}, {"completed": False}, {"completed": 1},
+        )
+        for change in changes:
+            with self.subTest(effect=tuple(change)):
+                machine, offer = self.prepare()
+                raw, delivery, effect, result = self.stock_evidence(offer)
+                self.assert_refused(machine.accept_result, raw, delivery, replace(effect, **change), result)
+                self.assert_phase(machine, read_turn._Phase.CLOSED)
+
+    def test_effect_started_after_delivery_and_finished_before_result(self):
+        for change in (
+            {"started_at": self.at(45)}, {"started_at": self.at(50)}, {"started_at": self.at(71)},
+            {"at": self.at(80)}, {"at": replace(self.at(70), resume_epoch="different-resume")},
+        ):
+            with self.subTest(effect=change):
+                machine, offer = self.prepare()
+                raw, delivery, effect, result = self.stock_evidence(offer)
+                self.assert_refused(machine.accept_result, raw, delivery, replace(effect, **change), result)
+        machine, offer = self.prepare()
+        raw, delivery, effect, result = self.stock_evidence(offer)
+        machine.accept_result(raw, delivery, replace(effect, started_at=effect.at), result)
+        self.assert_phase(machine, read_turn._Phase.CONSUMED)
+
+    def test_stock_result_requires_original_causal_witnesses_and_fresh_cutoff(self):
+        changes = (
+            {"scope": replace(self.scope)}, {"observer": "crossed-stock-observer"},
+            {"observation": self.native.assistant_tool_use.observation}, {"offer_sha256": "9" * 64},
+            {"delivery_observation": "other-delivery"}, {"effect_observation": "other-effect"},
+            {"operation": "other-operation"}, {"at": self.at(70)}, {"at": self.cutoff},
+        )
+        for change in changes:
+            with self.subTest(result=tuple(change)):
+                machine, offer = self.prepare()
+                raw, delivery, effect, result = self.stock_evidence(offer)
+                self.assert_refused(machine.accept_result, raw, delivery, effect, replace(result, **change))
+        machine, offer = self.prepare()
+        raw, delivery, effect, result = self.stock_evidence(offer)
+        same_id = replace(result, observation=delivery.observation)
+        self.assert_refused(machine.accept_result, raw, delivery, effect, same_id)
+
+    def test_replacement_with_identical_wire_ids_cannot_receive_old_read_result(self):
+        old_machine, old_offer = self.prepare()
+        old_stock = self.stock_evidence(old_offer)
+        new_scope = replace(self.scope, native_lifetime="replacement", native_endpoint="other-endpoint")
+        initial = replace(self.initial, scope=new_scope)
+        pins = replace(self.pins, scope=new_scope, initial=initial)
+        pre = replace(self.native.pre_tool_use, scope=new_scope)
+        assistant = replace(self.native.assistant_tool_use, scope=new_scope)
+        raw = self.wire(self.read_frame())
+        native = replace(self.bound_request(raw), scope=new_scope, initial=initial,
+                         pre_tool_use=pre, assistant_tool_use=assistant)
+        machine = read_turn._ClaudeReadContinuation(pins)
+        offer = machine.observe_read(raw, native)
+        self.assertEqual((old_offer.outer_id, old_offer.inner_id, old_offer.native_tool_use_id),
+                         (offer.outer_id, offer.inner_id, offer.native_tool_use_id))
+        self.assertNotEqual(old_offer.offer_sha256, offer.offer_sha256)
+        self.assert_refused(machine.accept_result, *old_stock)
+        self.assert_phase(machine, read_turn._Phase.CLOSED)
+        self.assert_phase(old_machine, read_turn._Phase.PENDING)
+
+    def test_phase_misordering_stop_and_duplicate_proposals_close_only_the_owned_state(self):
+        raw = self.wire(self.read_frame())
+        stopped = read_turn._ClaudeReadContinuation(self.pins)
+        stopped.stop()
+        stopped.stop()
+        self.assert_refused(stopped.observe_read, raw, self.bound_request(raw))
+        self.assert_phase(stopped, read_turn._Phase.CLOSED)
+
+        pending, offer = self.prepare()
+        stock = self.stock_evidence(offer)
+        self.assert_refused(pending.observe_read, raw, self.bound_request(raw))
+        self.assert_refused(pending.accept_result, *stock)
+        self.assert_phase(pending, read_turn._Phase.CLOSED)
+
+        pending, offer = self.prepare()
+        pending.stop()
+        self.assert_refused(pending.accept_result, *self.stock_evidence(offer))
+        self.assert_phase(pending, read_turn._Phase.CLOSED)
+
+        empty = read_turn._ClaudeReadContinuation(self.pins)
+        self.assert_refused(empty.accept_result, *stock)
+        self.assert_refused(empty.observe_read, raw, self.bound_request(raw))
+        self.assert_phase(empty, read_turn._Phase.CLOSED)
+
+    def test_foreign_pid_and_thread_refuse_all_operations_without_altering_pending(self):
+        machine, offer = self.prepare()
+        pending = machine._pending
+        raw = self.wire(self.read_frame())
+        methods = (
+            (machine.observe_read, (raw, self.bound_request(raw))),
+            (machine.accept_result, self.stock_evidence(offer)), (machine.stop, ()),
+        )
+        for method, args in methods:
+            with self.subTest(operation=method.__name__):
+                with (
+                    patch.object(read_turn, "getpid", return_value=os.getpid() + 1),
+                    patch.object(read_turn, "current_thread", side_effect=AssertionError("checked thread first")),
+                ):
+                    self.assert_refused(method, *args)
+                with patch.object(read_turn, "current_thread", return_value=object()):
+                    self.assert_refused(method, *args)
+                self.assert_phase(machine, read_turn._Phase.PENDING)
+                self.assertIs(machine._pending, pending)
+        machine.accept_result(*self.stock_evidence(offer))
+        with patch.object(read_turn, "current_thread", return_value=object()):
+            self.assert_refused(machine.stop)
+        self.assert_phase(machine, read_turn._Phase.CONSUMED)
+
+    def test_foreign_in_flight_operation_cannot_poison_original_decode(self):
+        machine = read_turn._ClaudeReadContinuation(self.pins)
+        raw = self.wire(self.read_frame())
+        decode = read_turn._decode
+
+        def foreign_stop(unframed):
+            with patch.object(read_turn, "current_thread", return_value=object()):
+                self.assert_refused(machine.stop)
+            self.assertIs(machine._in_flight, True)
+            self.assertIs(machine._poisoned, False)
+            return decode(unframed)
+
+        with patch.object(read_turn, "_decode", side_effect=foreign_stop):
+            machine.observe_read(raw, self.bound_request(raw))
+        self.assert_phase(machine, read_turn._Phase.PENDING)
+
+    def test_swallowed_reentry_quarantines_outer_observe_and_accept(self):
+        decode = read_turn._decode
+        raw = self.wire(self.read_frame())
+        receipt = self.bound_request(raw)
+        for operation in ("observe_read", "accept_result", "stop"):
+            for entering in ("observe_read", "accept_result"):
+                with self.subTest(outer=entering, inner=operation):
+                    machine = read_turn._ClaudeReadContinuation(self.pins)
+                    if entering == "accept_result":
+                        offer = machine.observe_read(raw, receipt)
+                        outer_args = self.stock_evidence(offer)
+                    else:
+                        outer_args = (raw, receipt)
+                    inner_args = {"observe_read": (raw, receipt), "accept_result": (None, None, None, None), "stop": ()}
+
+                    def reenter(unframed):
+                        self.assert_refused(getattr(machine, operation), *inner_args[operation])
+                        return decode(unframed)
+
+                    with patch.object(read_turn, "_decode", side_effect=reenter):
+                        self.assert_refused(getattr(machine, entering), *outer_args)
+                    self.assert_phase(machine, read_turn._Phase.QUARANTINED, poisoned=True)
+                    machine.stop()
+                    self.assert_refused(machine.observe_read, raw, receipt)
+                    self.assert_phase(machine, read_turn._Phase.QUARANTINED, poisoned=True)
+
+    def test_swallowed_reentry_at_stop_cannot_publish_closed_over_quarantine(self):
+        machine, _ = self.prepare()
+        owner_type = read_turn._ClaudeReadContinuation
+        publish = owner_type._publish
+
+        def reenter(state, phase, pending=None):
+            self.assertIs(state, machine)
+            self.assert_refused(state.stop)
+            publish(state, phase, pending)
+
+        with patch.object(owner_type, "_publish", reenter):
+            self.assert_refused(machine.stop)
+        self.assert_phase(machine, read_turn._Phase.QUARANTINED, poisoned=True)
+        machine.stop()
+        self.assert_phase(machine, read_turn._Phase.QUARANTINED, poisoned=True)
+
+    def test_swallowed_reentry_after_state_publication_blocks_the_outer_receipt(self):
+        raw = self.wire(self.read_frame())
+        machine = read_turn._ClaudeReadContinuation(self.pins)
+        owner_type = read_turn._ClaudeReadContinuation
+        publish = owner_type._publish
+
+        def publish_then_reenter(state, phase, pending=None):
+            publish(state, phase, pending)
+            self.assert_refused(state.stop)
+
+        with patch.object(owner_type, "_publish", publish_then_reenter):
+            self.assert_refused(machine.observe_read, raw, self.bound_request(raw))
+        self.assert_phase(machine, read_turn._Phase.QUARANTINED, poisoned=True)
+
+    def test_original_interrupts_escape_with_pending_cleared_and_terminal_quarantine(self):
+        raw = self.wire(self.read_frame())
+        receipt = self.bound_request(raw)
+        for interruption in (KeyboardInterrupt("interrupt"), SystemExit(91)):
+            with self.subTest(interruption=type(interruption).__name__):
+                empty = read_turn._ClaudeReadContinuation(self.pins)
+                pending, offer = self.prepare()
+                methods = ((empty, empty.observe_read, (raw, receipt)),
+                           (pending, pending.accept_result, self.stock_evidence(offer)))
+                for machine, action, args in methods:
+                    with patch.object(read_turn, "_decode", side_effect=interruption):
+                        with self.assertRaises(type(interruption)) as caught:
+                            action(*args)
+                    self.assertIs(caught.exception, interruption)
+                    machine.stop()
+                    self.assertIs(machine._phase, read_turn._Phase.QUARANTINED)
+                    self.assertIsNone(machine._pending)
+                    self.assertIs(machine._in_flight, False)
+
+    def test_exact_records_redact_nested_text_and_runtime_class_renames(self):
+        machine, offer = self.prepare()
+        self.assertEqual(repr(machine), "_ClaudeReadContinuation(<redacted>)")
+        raw, delivery, effect, result = self.stock_evidence(offer)
+        receipt = machine.accept_result(raw, delivery, effect, result)
+        records = (
+            (self.scope, "_ReadScope(<redacted>)"), (self.pins, "_ReadPins(<redacted>)"),
+            (self.initial, "_InitialUser(<redacted>)"), (self.native.pre_tool_use, "_ToolUse(<redacted>)"),
+            (self.native, "_NativeRead(<redacted>)"), (offer, "_OfferCorrelation(<redacted>)"),
+            (delivery, "_StockDelivery(<redacted>)"), (effect, "_ReadEffect(<redacted>)"),
+            (result, "_StockResult(<redacted>)"), (receipt, "_PreAccountingReadCorrelation(<redacted>)"),
+        )
+        for value, expected in records:
+            kind = type(value)
+            original_name = kind.__name__
+            try:
+                kind.__name__ = "PRIVATE_RENAMED"
+                self.assertEqual(repr(value), expected)
+                self.assertEqual(str(value), expected)
+            finally:
+                kind.__name__ = original_name
+        all_records = repr(tuple(record for record, _ in records))
+        self.assertNotIn(self.text, all_records)
+        self.assertNotIn(self.scope.native_endpoint, all_records)
+        for structure in (object.__new__(read_turn._StockDelivery), object.__new__(read_turn._ReadEffect),
+                          object.__new__(read_turn._StockResult)):
+            machine, offer = self.prepare()
+            raw, delivery, effect, result = self.stock_evidence(offer)
+            records = [delivery, effect, result]
+            for index, value in enumerate(records):
+                if type(value) is type(structure):
+                    records[index] = structure
+            self.assert_refused(machine.accept_result, raw, *records)
 
 
 class PrivateClaudeTextTests(unittest.TestCase):
@@ -36,10 +635,10 @@ class PrivateClaudeTextTests(unittest.TestCase):
         self.root = Path(private.name)
         self.route = ClaudeTextAdapter("personal", "claude-fixture")
 
-    def issue(self, *, route=None, deadline=None):
+    def issue(self, *, route=None, deadline=None, generation="generation-1", epoch="epoch-1", exposure="0" * 64):
         route = self.route if route is None else route
         return route.issue_grant(
-            self.root, credential_generation="generation-1", selection_epoch="epoch-1", exposure_digest="0" * 64,
+            self.root, credential_generation=generation, selection_epoch=epoch, exposure_digest=exposure,
             deadline=time.monotonic() + 10 if deadline is None else deadline,
             request_target=StockRequestTarget(
                 port=8401, token="fixture-only-token", instructions_digest=sha256(b"fixture instructions").hexdigest(),
@@ -739,6 +1338,380 @@ class PrivateClaudeTextTests(unittest.TestCase):
         with self.assertRaisesRegex(TurnRefused, "delivery_closed"):
             self.commit(grant, checkpoint)
 
+    def prepared_binding(self):
+        return PreparedRouteBinding(
+            registration=ActiveBinding(
+                provider="claude", registration_id="registration-1", generation="generation-1",
+                label="personal", selection_epoch="epoch-1",
+            ),
+            auth_mode="subscription", model=self.route.model, route_policy="fixture-text",
+            worker_incarnation="worker-1", turn="turn-1", config_digest="a" * 64,
+            placement_digest="b" * 64, exposure_digest="0" * 64,
+        )
+
+    def issue_prepared(self, *, binding=None, **issuance):
+        approved = self.prepared_binding() if binding is None else binding
+        route = replace(self.route, prepared_binding=approved)
+        return self.issue(route=route, **issuance)
+
+    def prepared_grant(self):
+        grant = self.issue_prepared()
+        self.addCleanup(grant.close)
+        return grant
+
+    def prepared_turn(self, grant, holder, *, binding=None, check=checkpoint, raw=None):
+        return text_turn.run_prepared_text_turn(
+            self.stock_request("Describe a notebook") if raw is None else raw,
+            binding=self.prepared_binding() if binding is None else binding,
+            grant=grant, run_holder=holder, checkpoint=check,
+        )
+
+    def fixture_holder(self, grant, request, check):
+        check()
+        result = FixtureTurn(grant.workspace, _grant=grant).run(request)
+        check()
+        return result.reply, result.retirement
+
+    def send_prepared_fixture(self, grant, child, pidfd, request, check):
+        return grant.send(
+            request=request, session="1" * 32, challenge="2" * 32, fd=child.stdin.fileno(),
+            pid=child.pid, pidfd=pidfd, verify=checkpoint, checkpoint=check, local_cancelled=lambda: False,
+        )
+
+    def assert_no_prepared_delivery(self, grant, *, expect_claim=False, expect_settlement=False):
+        self.assertEqual(self.record(grant, grant.claim_name).exists(), expect_claim)
+        self.assertEqual(self.record(grant, grant.settlement_name).exists(), expect_settlement)
+        self.assertIsNone(grant.receive())
+
+    def test_prepared_turn_uses_one_holder_and_returns_only_the_settled_reply(self):
+        grant = self.prepared_grant()
+        holder_calls = []
+
+        def hold(request, check):
+            holder_calls.append(grant.verify_request(request))
+            return self.fixture_holder(grant, request, check)
+
+        approved = self.prepared_binding()
+        copied = replace(approved, registration=replace(approved.registration))
+        answer = self.prepared_turn(grant, hold, binding=copied)
+        self.assertEqual(holder_calls, ["Describe a notebook"])
+        self.assertIn(b"fixture: Describe a notebook", answer)
+        claim = self.record(grant, grant.claim_name).read_bytes()
+        settlement = json.loads(self.record(grant, grant.settlement_name).read_bytes())
+        recorded_scope = json.loads(claim)["binding"]
+        self.assertEqual(set(recorded_scope), {
+            "route", "model", "job", "lease", "credential_generation", "selection_epoch", "exposure_digest",
+        })
+        self.assertEqual(settlement["claim_digest"], sha256(claim).hexdigest())
+        self.assertEqual(settlement["reply_digest"], sha256(answer).hexdigest())
+        self.assertIsNone(grant.receive())
+
+    def test_prepared_turn_refuses_other_authority_before_callbacks(self):
+        grant = self.prepared_grant()
+        binding = self.prepared_binding()
+        wrong_registrations = (
+            replace(binding.registration, provider="google"),
+            replace(binding.registration, label="work"),
+            replace(binding.registration, generation="generation-2"),
+            replace(binding.registration, selection_epoch="epoch-2"),
+        )
+        wrong_bindings = [replace(binding, registration=record) for record in wrong_registrations]
+        wrong_bindings.extend((
+            replace(binding, auth_mode="api_key"), replace(binding, model="wrong-model"),
+            replace(binding, exposure_digest=None), replace(binding, exposure_digest="f" * 64),
+        ))
+        with patch.object(grant, "_authorize_request") as authorize:
+            for wrong in wrong_bindings:
+                with self.subTest(wrong=wrong):
+                    with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                        self.prepared_turn(grant, self.fail, binding=wrong)
+            authorize.assert_not_called()
+        self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_turn_refuses_all_changes_to_full_approval_before_callbacks(self):
+        approved = self.prepared_binding()
+        changed = {
+            "registration": replace(approved.registration, registration_id="registration-2"),
+            "route_policy": "different-policy",
+            "worker_incarnation": "worker-2",
+            "turn": "turn-2",
+            "config_digest": "c" * 64,
+            "placement_digest": "d" * 64,
+        }
+        for field, value in changed.items():
+            with self.subTest(field=field), self.issue_prepared(binding=approved) as grant:
+                other = replace(approved, **{field: value})
+                with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                    self.prepared_turn(grant, self.fail, binding=other, check=self.fail)
+                self.assertFalse(grant.is_set())
+                self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_issuance_refuses_stale_grant_values_without_opening_resources(self):
+        changes = ({"generation": "generation-2"}, {"epoch": "epoch-2"}, {"exposure": "f" * 64})
+        with patch.object(text_turn.HostGrant, "_open") as open_grant:
+            for values in changes:
+                with self.subTest(values=values):
+                    with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                        self.issue_prepared(**values)
+            open_grant.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_prepared_issuance_requires_exposure_and_rejects_an_invalid_direct_binding(self):
+        approved = replace(self.prepared_binding(), exposure_digest=None)
+        target = StockRequestTarget(8401, "fixture-only-token", "a" * 64, 1024)
+        with patch.object(text_turn.HostGrant, "_open") as open_grant:
+            with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                self.issue_prepared(binding=approved)
+            with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                text_turn.HostGrant(
+                    self.root, route=self.route.scoped_id, model=self.route.model, credential_generation="generation-1",
+                    selection_epoch="epoch-1", exposure_digest="0" * 64, deadline=1, request_target=target,
+                    prepared_binding=object(),
+                )
+            open_grant.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_prepared_and_legacy_grants_refuse_crossed_authorization(self):
+        legacy = self.grant()
+        prepared = self.prepared_grant()
+        with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+            self.prepared_turn(legacy, self.fail, check=self.fail)
+        raw = self.stock_request("Legacy fixture prompt")
+        request = self.route.lower_request(raw, grant=legacy)
+        self.assertEqual(legacy.verify_request(request), "Legacy fixture prompt")
+        with patch.object(text_turn, "lower_stock_request") as lower:
+            with self.assertRaisesRegex(TurnRefused, "prepared_turn_required"):
+                self.route.lower_request(raw, grant=prepared)
+            lower.assert_not_called()
+        self.assertFalse(prepared.is_set())
+        self.assert_no_prepared_delivery(prepared)
+
+    def test_prepared_turn_refuses_invalid_arguments_and_wire_without_claim(self):
+        grant = self.prepared_grant()
+        with self.assertRaisesRegex(TurnRefused, "prepared_turn_callbacks_invalid"):
+            self.prepared_turn(grant, None, check=self.fail)
+        with self.assertRaisesRegex(TurnRefused, "prepared_turn_callbacks_invalid"):
+            self.prepared_turn(grant, self.fail, check=False)
+        with self.assertRaises(TextWireError):
+            self.prepared_turn(grant, self.fail, raw=b"malformed")
+        self.assertFalse(grant.is_set())
+        self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_turn_requires_exact_binding_and_grant_objects(self):
+        grant = self.prepared_grant()
+        binding = self.prepared_binding()
+        for supplied_binding, supplied_grant in ((object(), grant), (binding, object())):
+            with self.subTest(binding_type=type(supplied_binding), grant_type=type(supplied_grant)):
+                with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                    self.prepared_turn(supplied_grant, self.fail, binding=supplied_binding, check=self.fail)
+        with patch.object(grant, "binding", object()):
+            with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                self.prepared_turn(grant, self.fail, check=self.fail)
+        self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_turn_checks_authority_before_binding_and_before_holder(self):
+        for stage in (1, 2):
+            with self.subTest(stage=stage), self.issue_prepared() as grant:
+                checks = 0
+
+                def veto():
+                    nonlocal checks
+                    checks += 1
+                    if checks == stage:
+                        raise TurnRefused("fixture_owner_veto")
+
+                with self.assertRaisesRegex(TurnRefused, "fixture_owner_veto"):
+                    self.prepared_turn(grant, self.fail, check=veto)
+                self.assertEqual(grant.is_set(), stage == 2)
+                self.assert_no_prepared_delivery(grant)
+                if stage == 2:
+                    with self.assertRaisesRegex(TurnRefused, "grant_issuer_retired"):
+                        self.prepared_turn(grant, self.fail)
+
+    def test_prepared_turn_veto_in_send_checkpoint_writes_nothing(self):
+        grant = self.prepared_grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        claim = self.record(grant, grant.claim_name)
+
+        def veto():
+            if claim.exists():
+                raise TurnRefused("fixture_owner_veto")
+
+        def hold(request, check):
+            try:
+                return self.send_prepared_fixture(grant, child, pidfd, request, check)
+            finally:
+                child.stdin.close()
+                child.wait(3)
+
+        with self.assertRaisesRegex(TurnRefused, "fixture_owner_veto"):
+            self.prepared_turn(grant, hold, check=veto)
+        self.assertEqual(child.stdout.read(), b"")
+        self.assertTrue(grant.is_set())
+        self.assert_no_prepared_delivery(grant, expect_claim=True)
+
+    def test_prepared_turn_veto_at_final_checkpoint_exports_nothing(self):
+        grant = self.prepared_grant()
+        settlement = self.record(grant, grant.settlement_name)
+
+        def veto():
+            if settlement.exists():
+                raise TurnRefused("fixture_owner_veto")
+
+        def hold(request, check):
+            return self.fixture_holder(grant, request, check)
+
+        with self.assertRaisesRegex(TurnRefused, "fixture_owner_veto"):
+            self.prepared_turn(grant, hold, check=veto)
+        self.assertTrue(grant.is_set())
+        self.assert_no_prepared_delivery(grant, expect_claim=True, expect_settlement=True)
+
+    def test_prepared_turn_malformed_holder_result_and_failure_close_the_grant(self):
+        reply = NativeText("synthetic", 1, 1, "a" * 64)
+        malformed = RetirementWitness(cast(WriteWitness, None))
+        for result in (None, (reply,), [reply, malformed], (None, malformed), (reply, None), (reply, malformed)):
+            with self.subTest(result_type=type(result)), self.issue_prepared() as grant:
+                with self.assertRaisesRegex(TurnRefused, "native_retirement_unverified"):
+                    self.prepared_turn(grant, lambda *_: result)
+                self.assertTrue(grant.is_set())
+                self.assert_no_prepared_delivery(grant)
+
+        with self.issue_prepared() as grant:
+            def failed_holder(*_):
+                raise OSError("fixture failure")
+
+            with self.assertRaisesRegex(OSError, "fixture failure"):
+                self.prepared_turn(grant, failed_holder)
+            self.assertTrue(grant.is_set())
+            self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_turn_refuses_wrong_retirement_after_a_real_claim(self):
+        for error in ("native_retirement_unverified", "grant_reply_mismatch"):
+            with self.subTest(error=error), self.issue_prepared() as grant:
+                def hold(request, check):
+                    reply, retirement = self.fixture_holder(grant, request, check)
+                    written = (cast(WriteWitness, None) if error == "native_retirement_unverified"
+                               else replace(retirement.write, claim_digest="f" * 64))
+                    return reply, RetirementWitness(written)
+
+                with self.assertRaisesRegex(TurnRefused, error):
+                    self.prepared_turn(grant, hold)
+                self.assertTrue(grant.is_set())
+                self.assert_no_prepared_delivery(grant, expect_claim=True)
+
+    def test_prepared_turn_missing_committed_reply_is_a_fixed_refusal(self):
+        grant = self.prepared_grant()
+
+        def hold(request, check):
+            return self.fixture_holder(grant, request, check)
+
+        with patch.object(grant, "receive", return_value=None) as receive:
+            with self.assertRaisesRegex(TurnRefused, "prepared_turn_reply_missing"):
+                self.prepared_turn(grant, hold)
+            receive.assert_called_once_with()
+        settlement = self.record(grant, grant.settlement_name)
+        self.assertTrue(settlement.exists())
+        self.assertIn(b"fixture: Describe a notebook", grant.receive())
+        self.assertIsNone(grant.receive())
+
+    def test_prepared_turn_ordinary_cleanup_error_preserves_the_primary_failure(self):
+        grant = self.prepared_grant()
+
+        def fail(*_):
+            raise TurnRefused("fixture_holder_failed")
+
+        with patch.object(grant, "_cancel_prepared_request", side_effect=OSError("private fixture detail")):
+            with self.assertRaisesRegex(TurnRefused, "fixture_holder_failed") as failure:
+                self.prepared_turn(grant, fail)
+        self.assertEqual(failure.exception.__notes__, ["prepared_turn_cancellation_failed"])
+        self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_turn_interrupt_cancels_only_after_atomic_publication(self):
+        original = text_turn.HostGrant.__setattr__
+        for published in (False, True):
+            with self.subTest(published=published), self.issue_prepared() as grant:
+                def interrupt(instance, name, value):
+                    if instance is grant and name == "_request":
+                        if published:
+                            original(instance, name, value)
+                        raise KeyboardInterrupt("fixture authorization interrupt")
+                    original(instance, name, value)
+
+                with patch.object(text_turn.HostGrant, "__setattr__", interrupt):
+                    with self.assertRaisesRegex(KeyboardInterrupt, "fixture authorization interrupt"):
+                        self.prepared_turn(grant, self.fail)
+                self.assertEqual(grant.is_set(), published)
+                self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_duplicate_does_not_cancel_or_take_the_first_turn(self):
+        grant = self.prepared_grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        ready, resume = Event(), Event()
+        answers, errors = [], []
+
+        def hold(request, check):
+            ready.set()
+            if not resume.wait(5):
+                raise RuntimeError("fixture holder release missing")
+            written = self.send_prepared_fixture(grant, child, pidfd, request, check)
+            child.stdin.close()
+            self.assertEqual(child.wait(3), 0)
+            self.assertIn(b"Describe a notebook", child.stdout.read())
+            reply = NativeText("synthetic first reply", 1, 1, "a" * 64)
+            return reply, grant.confirm_retirement(written, pidfd, reply, check_reaped=lambda: child.returncode == 0)
+
+        def first():
+            try:
+                answers.append(self.prepared_turn(grant, hold))
+            except Exception as error:
+                errors.append(error)
+
+        thread = Thread(target=first)
+        thread.start()
+        try:
+            self.assertTrue(ready.wait(5))
+            with self.assertRaisesRegex(TurnRefused, "grant_request_already_bound"):
+                self.prepared_turn(grant, self.fail)
+            self.assertFalse(grant.is_set())
+            self.assert_no_prepared_delivery(grant)
+        finally:
+            resume.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(answers), 1)
+        self.assertIn(b"synthetic first reply", answers[0])
+        self.assertIsNone(grant.receive())
+
+    def test_conditional_cancel_rejects_a_nonissuer_with_the_exact_marker(self):
+        grant = self.prepared_grant()
+
+        def hold(request, check):
+            marker = grant._request.marker
+            child = os.fork()
+            if child == 0:
+                try:
+                    with self.assertRaisesRegex(TurnRefused, "grant_issuer_required"):
+                        self.prepared_turn(grant, self.fail, check=self.fail)
+                    with self.assertRaisesRegex(TurnRefused, "grant_issuer_required"):
+                        grant._cancel_prepared_request(marker)
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            self.assertEqual(os.waitpid(child, 0), (child, 0))
+            return self.fixture_holder(grant, request, check)
+
+        answer = self.prepared_turn(grant, hold)
+        self.assertIn(b"fixture: Describe a notebook", answer)
+
+    def test_conditional_cancel_does_not_own_a_legacy_request(self):
+        grant = self.grant()
+        raw = self.stock_request("Describe a notebook")
+        request = self.route.lower_request(raw, grant=grant)
+        grant._cancel_prepared_request(None)
+        self.assertFalse(grant.is_set())
+        self.assertEqual(grant.verify_request(request), "Describe a notebook")
+
 
 class ClaudeTextAdapterTests(unittest.TestCase):
     def test_route_and_relay_metadata_are_validated_before_use(self):
@@ -752,6 +1725,130 @@ class ClaudeTextAdapterTests(unittest.TestCase):
             with self.subTest(port=port, token=token), \
                     self.assertRaisesRegex(ValueError, "^Invalid Claude fixture relay metadata$"):
                 route.provider_entry(port=port, worker_token=token)
+
+
+class _StringSubclass(str):
+    pass
+
+
+class ClaudePreparedConfigTests(unittest.TestCase):
+    port = 8401
+    token = "fixture-worker-only"
+
+    def setUp(self):
+        self.registration = ActiveBinding("claude", "fixture-registration", "generation-a", "personal", "epoch-a")
+        self.binding = PreparedRouteBinding(
+            registration=self.registration, auth_mode="subscription", model="claude-fixture",
+            route_policy="synthetic Claude", worker_incarnation="fixture-worker", turn="fixture-turn",
+            config_digest="a" * 64, placement_digest="b" * 64, exposure_digest=None,
+        )
+        self.spec = ProviderInstanceSpec("claude", "personal", True, "subscription")
+        self.preflight = InstancePreflight(
+            self.spec, ReadinessState.READY, ("claude-fixture",), route_policy=self.binding.route_policy,
+            handle=self.registration,
+        )
+
+    def adapter(self, binding=None):
+        return ClaudeTextAdapter("personal", "claude-fixture", prepared_binding=self.binding if binding is None else binding)
+
+    def test_shared_projection_builds_one_tool_denied_claude_worker(self):
+        adapter = self.adapter()
+        chosen = replace(self.preflight, models=("claude-fixture", "another-claude"))
+        same_model_sibling = replace(self.preflight, spec=replace(self.spec, label="team"))
+        plan = ResolvedLaunchPlan(
+            (chosen, same_model_sibling), (), {}, "claude--personal", "claude-fixture", "full", "cli",
+        )
+
+        projection = project_prepared_route(plan, self.binding)
+        config = build_prepared_worker_config(
+            projection, {"claude": adapter}, {"claude--personal": self.port}, {"claude--personal": self.token},
+        )
+
+        self.assertEqual(config["model"], "claude--personal/claude-fixture")
+        legacy = ClaudeTextAdapter("personal", "claude-fixture").provider_entry(port=self.port, worker_token=self.token)
+        self.assertEqual(config["providers"], {"claude--personal": legacy})
+        self.assertEqual(legacy["settings"]["baseURL"], "http://127.0.0.1:8401/v1")
+        self.assertEqual(legacy["settings"]["apiKey"], self.token)
+        self.assertFalse(legacy["models"]["claude-fixture"]["capabilities"]["tools"])
+        self.assertEqual(config["permissions"], [{"action": "*", "resource": "*", "effect": "deny"}])
+        self.assertEqual(config["plugins"], ["-opencode.tool.*"])
+        self.assertIn({"action": "integration.connect", "resource": "*", "effect": "deny"}, config["policies"])
+        self.assertFalse(config["snapshots"])
+        self.assertNotIn("mcp", config)
+
+    def assert_config_refused(self, adapter, preflight, *, display_label=None):
+        with patch.object(ClaudeTextAdapter, "provider_entry") as legacy:
+            with self.assertRaisesRegex(ProviderIntegrityError, "^claude_prepared_config_refused$"):
+                adapter.provider_config_entry(
+                    preflight, port=self.port, worker_token=self.token, display_label=display_label,
+                )
+            legacy.assert_not_called()
+
+    def test_prepared_config_refuses_other_routes_or_invalid_shape(self):
+        for field, value in (
+            ("kind", "google"), ("kind", _StringSubclass("claude")), ("label", "team"),
+            ("label", _StringSubclass("personal")), ("enabled", 1),
+            ("auth_mode", "api_key"), ("auth_mode", _StringSubclass("subscription")),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assert_config_refused(self.adapter(), replace(self.preflight, spec=replace(self.spec, **{field: value})))
+        for field, value in (
+            ("spec", object()), ("readiness", ReadinessState.DISCONNECTED),
+            ("readiness", ReadinessState.READY.value), ("models", ("another-claude",)),
+            ("models", ("claude-fixture", "another-claude")), ("models", ["claude-fixture"]),
+            ("models", (_StringSubclass("claude-fixture"),)), ("route_policy", "other"),
+            ("route_policy", _StringSubclass("synthetic Claude")),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assert_config_refused(self.adapter(), replace(self.preflight, **{field: value}))
+        self.assert_config_refused(self.adapter(), object())
+        self.assert_config_refused(self.adapter(), self.preflight, display_label="claude/personal")
+        self.assert_config_refused(self.adapter(), self.preflight, display_label=_StringSubclass("personal"))
+
+    def test_prepared_config_refuses_changed_registration(self):
+        for field, value in (
+            ("provider", "google"), ("label", "team"), ("registration_id", "other-registration"),
+            ("generation", "generation-b"), ("selection_epoch", "epoch-b"),
+            ("selection_epoch", _StringSubclass("epoch-a")),
+        ):
+            with self.subTest(field=field):
+                handle = replace(self.registration, **{field: value})
+                self.assert_config_refused(self.adapter(), replace(self.preflight, handle=handle))
+        for missing in (None, object()):
+            with self.subTest(handle=missing):
+                self.assert_config_refused(self.adapter(), replace(self.preflight, handle=missing))
+
+    def test_prepared_config_requires_matching_exposure(self):
+        held = ExposureHoldSummary("fixture-scope", 1, 1, "c" * 64)
+        binding = replace(self.binding, exposure_digest=held.digest)
+        row = replace(self.preflight, exposure_hold=held)
+        self.assertEqual(
+            self.adapter(binding).provider_config_entry(row, port=self.port, worker_token=self.token),
+            self.adapter().provider_entry(port=self.port, worker_token=self.token),
+        )
+        self.assert_config_refused(self.adapter(), row)
+        for replacement in (
+            None, object(), replace(held, digest="d" * 64), replace(held, digest=_StringSubclass(held.digest)),
+        ):
+            with self.subTest(hold=replacement):
+                self.assert_config_refused(self.adapter(binding), replace(row, exposure_hold=replacement))
+
+    def test_binding_is_optional_private_and_checked_at_construction(self):
+        unbound = ClaudeTextAdapter("personal", "claude-fixture")
+        self.assert_config_refused(unbound, self.preflight)
+        for binding in (
+            object(), replace(self.binding, auth_mode="api_key"), replace(self.binding, model="another-claude"),
+            replace(self.binding, registration=replace(self.registration, label="team")),
+            replace(self.binding, registration=replace(self.registration, provider="google")),
+        ):
+            with self.subTest(binding=binding):
+                with self.assertRaisesRegex(ProviderIntegrityError, "^claude_prepared_config_refused$"):
+                    self.adapter(binding)
+        adapter = self.adapter()
+        self.assertEqual(repr(adapter), repr(unbound))
+        for method in ("is_qualified", "preflight_instance", "open_slot"):
+            with self.subTest(method=method):
+                self.assertFalse(hasattr(adapter, method))
 
 
 class HostGrantEdgeTests(unittest.TestCase):

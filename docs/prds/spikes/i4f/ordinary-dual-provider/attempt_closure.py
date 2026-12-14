@@ -21,6 +21,8 @@ from submit_witness import ClockSample, ClockScope, EXPECTED_FLOWS, RealtimeInte
 _LIMIT = 64
 _METADATA_LIMIT = 64 * 1024
 _PRIVATE_LIMIT = _MAX_SCRIPTED_HEAD + _MAX_SCRIPTED_BODY
+_SINGLE_FRAME_LIMIT = 32 * 1024
+_HEADER_DELIMITER = b"\r\n\r\n"
 _CONTROL_FRAME = 32
 _CLOSE_RECEIPT = b"C"
 _CONTROL_LIMIT = 2 * _CONTROL_FRAME + len(_CLOSE_RECEIPT)
@@ -674,6 +676,18 @@ class AttemptClosureV2:
     ledger: ScopedLedger
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _SingleFlowClosure:
+    closure: AttemptClosureV2
+    projection: DestinationAttempt
+    owner_closed_ns: int
+    owner_close_sequence: int
+    stock_exit: StockExit
+
+    def __repr__(self):
+        return "_SingleFlowClosure(<redacted>)"
+
+
 # Existing DTOs have postponed annotations. Only their closed, data-only fields
 # are accepted by the structural validator.
 _EXISTING_SHAPES = {
@@ -784,6 +798,26 @@ def _cap_write_slices(policy, writes):
     _require(total <= _CONTROL_LIMIT, "capacity")
     if policy.mode == "prepared":
         _require(total == _CONTROL_LIMIT, "control")
+
+
+def _cap_single_frame(policy, batch):
+    _require(type(policy.capture) is CapturePin and type(batch.capture) is CaptureEvidenceV1, "shape")
+    ingress = batch.capture.ingress
+    _require(ingress.authenticated is True and ingress.relay_closed is True, "frame")
+    head, body = ingress.head, ingress.body
+    length = len(head) + len(body)
+    _require(0 < len(head) <= _MAX_SCRIPTED_HEAD and 0 < len(body) and length <= _SINGLE_FRAME_LIMIT, "capacity")
+    _require(head.endswith(_HEADER_DELIMITER) and _HEADER_DELIMITER not in head[:-len(_HEADER_DELIMITER)], "frame")
+
+    _check_shape(policy.capture.control, ControlPin)
+    for write in batch.writes:
+        _require(type(write.site) is CallSite, "shape")
+        _check_shape(write.site.socket, SocketId)
+    worker, control = _split_writes(policy, batch.writes)
+    worker_size = sum(len(write.accepted) for write in worker)
+    _require(0 < worker_size <= _SINGLE_FRAME_LIMIT, "capacity")
+    _require(worker_size == length, "frame")
+    _require(len(control) == 3 and sum(len(write.accepted) for write in control) == _CONTROL_LIMIT, "control")
 
 
 def _joined_chunks(items):
@@ -1067,7 +1101,11 @@ class _OwnedFd:
     closed: int
     states: list[tuple[int, SocketFd]]
     introduction: str
-    explicit_close: bool = False
+    close_event: SocketEventV1 | None = None
+
+    @property
+    def explicit_close(self):
+        return self.close_event is not None
 
     def state_at(self, span):
         """Accept a state only when it is stable throughout the observation."""
@@ -1237,7 +1275,7 @@ class _Inventory:
             _require(self._fd(event.actor, descriptor.number, event.at) == descriptor, "inventory")
             entry = self._active[event.actor].pop(descriptor.number)
             entry.closed = event.at
-            entry.explicit_close = True
+            entry.close_event = event
 
     def finish(self):
         _require(self._retired == self._roles.keys() and not self._pending_rights, "inventory")
@@ -1250,6 +1288,16 @@ class _Inventory:
                     and entry.states[0][1].socket == socket):
                 return entry
         raise ClosureRefused("ownership")
+
+    def single_flow_close(self, capture):
+        owner = capture.owner
+        fd = owner.descriptor
+        entry = self.owned(owner.actor, fd.number, fd.socket, capture.frame.captured)
+        history = self._history[(owner.actor, fd.number)]
+        close = entry.close_event
+        _require(len(history) == 1 and close is not None and close.action == "close"
+                 and close.actor == owner.actor and close.descriptor == fd and close.at == entry.closed, "frame")
+        return close
 
     def covers_only(self, sockets):
         return self._sockets.keys() == set(sockets)
@@ -1612,8 +1660,9 @@ def _capture_bytes(batch, policy, stock, stock_exit, timeline, resolved, project
     _require(b"".join(write.accepted for write in worker) == frame, "frame")
 
 
-def _prepared(batch, policy, stock, roles, timeline, resolved, offsets_seen, dynamic=False):
-    _require(len(batch.attempts) == len(resolved) == EXPECTED_FLOWS, "prepared")
+def _prepared(batch, policy, stock, roles, timeline, resolved, offsets_seen, *, dynamic=False,
+              expected_flows=EXPECTED_FLOWS):
+    _require(len(batch.attempts) == len(resolved) == expected_flows, "prepared")
     projections = []
     for attempt, packet, entry_clock, syn_clock in resolved:
         _require(attempt.site.actor == stock and attempt.site.operation == "connect" and attempt.category == _TCP
@@ -1858,22 +1907,48 @@ def _dynamic_custody(policy, batch, stock_role, relay_role, timeline, client):
     _require(lifetime < custody.retirement.absent_at < custody.window.last, "unix-retirement")
 
 
-def reconcile_dynamic_prepared(policy: DynamicPolicyV2, batch: DynamicBatchV2) -> AttemptClosureV2:
-    """Reconcile supplied V2 evidence for one no-forward dynamic prepared fixture."""
+def _check_dynamic_inputs(policy, batch, *, single_flow=False):
     try:
         _require(type(policy) is DynamicPolicyV2 and type(batch) is DynamicBatchV2, "shape")
         _cap_inputs(policy.common, batch.common)
+        if single_flow:
+            _cap_single_frame(policy.common, batch.common)
         _check_shape(policy, DynamicPolicyV2)
         _check_shape(batch, DynamicBatchV2)
+        if single_flow:
+            _require(type(batch.common.clocks.stock_exit) is StockExit, "stock-control-time")
     except AttributeError:
         raise ClosureRefused("shape") from None
     _require((policy.schema, policy.mode) == (batch.schema, batch.mode) == (_DYNAMIC_SCHEMA, _DYNAMIC_MODE)
              and policy.common.mode == "prepared" and batch.common.capture is not None, "schema")
-    _cap_write_slices(policy.common, batch.common.writes)
+    if not single_flow:
+        _cap_write_slices(policy.common, batch.common.writes)
+
+
+def reconcile_dynamic_prepared(policy: DynamicPolicyV2, batch: DynamicBatchV2) -> AttemptClosureV2:
+    """Reconcile supplied V2 evidence for one no-forward dynamic prepared fixture."""
+    _check_dynamic_inputs(policy, batch)
     try:
-        return _reconcile_dynamic(policy, batch)
+        closure, _ = _reconcile_dynamic(policy, batch, expected_flows=EXPECTED_FLOWS)
     except WitnessError:
         raise ClosureRefused("clock") from None
+    return closure
+
+
+def _check_single_flow_inputs(policy: DynamicPolicyV2, batch: DynamicBatchV2):
+    """Check the private frame and write caps before any decoder or payload join."""
+    _check_dynamic_inputs(policy, batch, single_flow=True)
+
+
+def _reconcile_dynamic_single_flow(policy: DynamicPolicyV2, batch: DynamicBatchV2) -> _SingleFlowClosure:
+    _check_single_flow_inputs(policy, batch)
+    try:
+        closure, timeline = _reconcile_dynamic(policy, batch, expected_flows=1)
+    except WitnessError:
+        raise ClosureRefused("clock") from None
+    close = timeline.single_flow_close(batch.common.capture)
+    return _SingleFlowClosure(closure, closure.ledger.attempts[0], close.at, close.sequence,
+                              batch.common.clocks.stock_exit)
 
 
 def _dynamic_peer_counts(policy, observed, peer):
@@ -1905,12 +1980,12 @@ def _dynamic_socket_scope(policy, observed, timeline):
     _require(timeline.covers_only(sockets), "inventory")
 
 
-def _reconcile_dynamic(policy, batch):
+def _reconcile_dynamic(policy, batch, *, expected_flows):
     common, observed = policy.common, batch.common
     roles, stock = _policy_roles(common, policy.control)
     _containment(common, observed.containment, roles)
     attempts = _raw_attempts(observed, batch.connect)
-    _require(len(attempts) == EXPECTED_FLOWS + 1 and not observed.local_failures, "unix-connect")
+    _require(len(attempts) == expected_flows + 1 and not observed.local_failures, "unix-connect")
     _coverage(common, observed.attempt_coverage, common.attempts, attempts, _DESTINATION)
     _coverage(common, observed.write_coverage, common.writes, observed.writes, _WRITES)
     _coverage(common, observed.packet_coverage, common.packets, observed.packets)
@@ -1924,11 +1999,13 @@ def _reconcile_dynamic(policy, batch):
     client = _unix_attempt(batch.connect, calls[batch.connect.site.invocation], capture, timeline, roles, offsets)
     _dynamic_socket_scope(policy, observed, timeline)
     _dynamic_custody(policy, batch, roles[stock], roles[capture.relay], timeline, client)
-    projections = _prepared(observed, common, stock, roles, timeline, resolved, offsets, dynamic=True)
+    projections = _prepared(observed, common, stock, roles, timeline, resolved, offsets,
+                            dynamic=True, expected_flows=expected_flows)
     _require(max(low for low, _ in offsets) <= min(high for _, high in offsets), "clock")
-    return AttemptClosureV2(
+    closure = AttemptClosureV2(
         policy.schema, policy.mode, common.epoch, _receipt(attempts), _receipt(observed.writes),
         _receipt(observed.inventory, count=len(observed.inventory.events)), _receipt(observed.packets),
         sha256(_encoded(batch.custody)).hexdigest(), sha256(_encoded(observed.clocks)).hexdigest(),
         sha256(_encoded((policy, batch))).hexdigest(), ScopedLedger(common.pins, projections, 0, 0, 0, True),
     )
+    return closure, timeline

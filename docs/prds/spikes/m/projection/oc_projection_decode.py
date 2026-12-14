@@ -45,7 +45,17 @@ from oc_projection_contract import (  # noqa: E402
     ProjectedArtifactRef,
     ProjectedSubtreeBudget,
 )
-from oc_registry import _TRUST_CLASS_TO_BADGE, _UNTRUSTED_DETAIL_KEYS  # noqa: E402
+from oc_coord_contract import (  # noqa: E402
+    CoordRole,
+    ProvenanceBadge,
+    ROLE_TO_TRUST_CLASS,
+    TrustClass,
+)
+from oc_registry import (  # noqa: E402
+    _TRUST_CLASS_TO_BADGE,
+    _UNTRUSTED_DETAIL_KEYS,
+    _resolve_dispatch_badge,
+)
 
 ANOMALY_NON_USER_BADGE = "non_user_event_has_badge"
 ANOMALY_INVALID_BADGE = "invalid_or_missing_badge"
@@ -64,6 +74,7 @@ _HOST_BADGES = frozenset(
         ProvenanceBadge.OPERATOR.value,
         ProvenanceBadge.ORCHESTRATOR.value,
         ProvenanceBadge.PEER.value,
+        ProvenanceBadge.WORKFLOW.value,
     }
 )
 _TRUSTED_BADGES = frozenset(
@@ -73,6 +84,7 @@ _BADGE_AUTHORITY_RANK = {
     ProvenanceBadge.OPERATOR.value: 3,
     ProvenanceBadge.ORCHESTRATOR.value: 2,
     ProvenanceBadge.PEER.value: 1,
+    ProvenanceBadge.WORKFLOW.value: 0,
 }
 _COL_BODY_SHA256 = "body_sha256"
 _COL_TRUST_CLASS = "trust_class"
@@ -556,6 +568,8 @@ def _fetch_envelope_and_receipt(
         conn,
         """
         SELECT
+            CASE WHEN typeof(src_role) = 'text' AND LENGTH(CAST(src_role AS BLOB)) <= 64
+                 THEN src_role ELSE NULL END AS src_role,
             CASE WHEN typeof(trust_class) = 'text' AND LENGTH(CAST(trust_class AS BLOB)) <= 64
                  THEN trust_class ELSE NULL END AS trust_class,
             CASE WHEN typeof(src_actor) = 'text' AND LENGTH(CAST(src_actor AS BLOB)) <= 256
@@ -580,6 +594,8 @@ def _fetch_envelope_and_receipt(
                  THEN trust_class ELSE NULL END AS trust_class,
             CASE WHEN typeof(src_actor) = 'text' AND LENGTH(CAST(src_actor AS BLOB)) <= 256
                  THEN src_actor ELSE NULL END AS src_actor,
+            CASE WHEN typeof(src_role) = 'text' AND LENGTH(CAST(src_role AS BLOB)) <= 64
+                 THEN src_role ELSE NULL END AS src_role,
             CASE WHEN typeof(body_sha256) = 'text' AND LENGTH(CAST(body_sha256 AS BLOB)) <= 128
                  THEN body_sha256 ELSE NULL END AS body_sha256
         FROM dispatch_receipts
@@ -593,12 +609,30 @@ def _fetch_envelope_and_receipt(
     return ev, receipts
 
 
-def _receipt_badge_matches(rcpt: Mapping[str, Any], raw_badge: str) -> bool:
+def _receipt_badge_matches(
+    rcpt: Mapping[str, Any], raw_badge: str, ev: Mapping[str, Any] | None = None
+) -> bool:
     try:
         rcpt_tc = TrustClass(rcpt[_COL_TRUST_CLASS])
     except (ValueError, TypeError):
         return False
-    return rcpt["badge"] == raw_badge and _TRUST_CLASS_TO_BADGE[rcpt_tc].value == raw_badge
+    ev_src_role = ev.get("src_role") if ev is not None else None
+    rcpt_src_role = rcpt["src_role"] if "src_role" in rcpt.keys() else None
+    if rcpt_tc is TrustClass.SYSTEM_ALERT:
+        if ev_src_role != CoordRole.WORKFLOW.value or rcpt_src_role != CoordRole.WORKFLOW.value:
+            return False
+        expected_badge = ProvenanceBadge.WORKFLOW.value
+    elif ev_src_role is not None:
+        try:
+            ev_role = CoordRole(ev_src_role)
+        except (ValueError, TypeError):
+            return False
+        if ROLE_TO_TRUST_CLASS.get(ev_role) is not rcpt_tc:
+            return False
+        expected_badge = _resolve_dispatch_badge(rcpt_tc, ev_role).value
+    else:
+        expected_badge = _TRUST_CLASS_TO_BADGE[rcpt_tc].value
+    return rcpt["badge"] == raw_badge and expected_badge == raw_badge
 
 
 def _verify_host_stream_provenance(
@@ -633,7 +667,7 @@ def _verify_host_stream_provenance(
         return _downgrade(ANOMALY_AMBIGUOUS_RECEIPT)
 
     rcpt = receipts[0]
-    if not _receipt_badge_matches(rcpt, raw_badge):
+    if not _receipt_badge_matches(rcpt, raw_badge, ev):
         return _downgrade(ANOMALY_TRUST_MISMATCH)
     if not _receipt_matches_envelope(rcpt, ev):
         return _downgrade(ANOMALY_ENVELOPE_MISMATCH)

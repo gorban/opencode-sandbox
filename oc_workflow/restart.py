@@ -62,6 +62,7 @@ from oc_workflow.ports import (
     ResumedGrantSpec,
     Role,
     SEMANTICS_VERSION_WAVE2_SUPERVISION,
+    SEMANTICS_VERSION_WAVE3_SUPERVISION,
     SUPERVISION_METERED_EFFECTS,
     WorkflowLeasePort,
     WorkflowResumeBatchCard,
@@ -131,6 +132,8 @@ _FLEET_ZERO_INT_KEYS: tuple[str, ...] = (
     "fleet_max_concurrent_checks",
     "fleet_max_checks_per_hour",
     "fleet_audit_checks_per_hour",
+    "max_total_orchestrator_wakes_per_run",
+    "max_orchestrator_wakes_per_hour",
 )
 _ZERO_SPEND_USD_KEYS: tuple[str, ...] = (
     "max_decisions_spend_usd",
@@ -139,6 +142,7 @@ _ZERO_SPEND_USD_KEYS: tuple[str, ...] = (
 _MAX_SQLITE_INT64 = (1 << 63) - 1
 _CAP_USAGE_PAIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("max_total_nudges_per_run", ("nudges_used",)),
+    ("max_total_orchestrator_wakes_per_run", ("orchestrator_wakes_used",)),
     (
         "max_decisions_spend_microusd",
         ("decisions_spend_microusd", "decisions_reserved_microusd"),
@@ -333,6 +337,13 @@ _NESTED_CAP_MAP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("max_per_target_per_hour", "max_nudges_per_target_per_hour"),
         ),
     ),
+    (
+        "orchestrator_wake_caps",
+        (
+            ("max_total", "max_total_orchestrator_wakes_per_run"),
+            ("max_per_hour", "max_orchestrator_wakes_per_hour"),
+        ),
+    ),
 )
 
 
@@ -354,6 +365,39 @@ def _normalize_caps_dict(caps: Mapping[str, Any]) -> dict[str, Any]:
     for section_key, key_pairs in _NESTED_CAP_MAP:
         _merge_nested_cap_section(flat, caps.get(section_key), key_pairs)
     return flat
+
+
+def _effective_usage_json_in_tx(
+    conn: sqlite3.Connection, run_id: str, cumulative_usage_json: str
+) -> str:
+    """Merge live counted nudge/wake ledger rows into cumulative_usage_json conservatively."""
+    usage = _parse_json_object(cumulative_usage_json, "cumulative_usage_json")
+    nudge_row = conn.execute(
+        """
+        SELECT COUNT(*) AS cnt
+          FROM supervision_nudge_events
+         WHERE run_id = ? AND status IN ('reserved', 'sent', 'uncertain')
+        """,
+        (run_id,),
+    ).fetchone()
+    wake_row = conn.execute(
+        """
+        SELECT COUNT(*) AS cnt
+          FROM supervision_orchestrator_wakes
+         WHERE run_id = ? AND status IN ('reserved', 'sent', 'uncertain')
+        """,
+        (run_id,),
+    ).fetchone()
+    nudge_cnt = int(nudge_row["cnt"])
+    wake_cnt = int(wake_row["cnt"])
+    cur_nudge = _strict_nonneg_int(usage, "nudges_used")
+    cur_wake = _strict_nonneg_int(usage, "orchestrator_wakes_used")
+    if nudge_cnt <= cur_nudge and wake_cnt <= cur_wake:
+        return cumulative_usage_json
+    merged = dict(usage)
+    merged["nudges_used"] = max(nudge_cnt, cur_nudge)
+    merged["orchestrator_wakes_used"] = max(wake_cnt, cur_wake)
+    return canonical_json_str(merged)
 
 
 def compute_remaining_limits_json(lease_caps_json: str, cumulative_usage_json: str) -> str:
@@ -461,7 +505,7 @@ def _verify_run_snapshot_in_tx(
         return None
     plan_json = str(snap["plan_json"])
     sem = str(run["semantics_version"])
-    if sem == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+    if sem in (SEMANTICS_VERSION_WAVE2_SUPERVISION, SEMANTICS_VERSION_WAVE3_SUPERVISION):
         verifier = verify_supervision_snapshot_integrity
     elif sem == "wave2-statechart-v1":
         from oc_workflow.statechart_v2 import verify_wave2_statechart_snapshot_integrity
@@ -519,7 +563,11 @@ def _nested_lease_caps_are_zero_dollar(caps: Mapping[str, Any]) -> bool:
         and _nested_subdict_is_zero(caps.get("nudge_caps"), "max_total")
     ):
         return False
-    for key in _ZERO_INT_CAP_KEYS:
+    if "orchestrator_wake_caps" in caps and not _nested_subdict_is_zero(
+        caps.get("orchestrator_wake_caps"), "max_total"
+    ):
+        return False
+    for key in (*_ZERO_INT_CAP_KEYS, *_FLEET_ZERO_INT_KEYS):
         if key in caps and not _is_zero_int(caps[key]):
             return False
     for key in _ZERO_SPEND_USD_KEYS:
@@ -1537,6 +1585,12 @@ class WorkflowRestartController:
                 ),
             )
 
+        with self.store.write_tx() as conn:
+            reconcile_interrupted_replay_grants_in_tx(
+                conn,
+                current_daemon_incarnation=new_incarnation,
+                now_wall_us=self.clock.wall_us(),
+            )
         self._live_cards.clear()
         self._card_cache_index.clear()
         self.daemon_incarnation = new_incarnation
@@ -2224,8 +2278,9 @@ class WorkflowRestartController:
     ) -> tuple[Mapping[str, Any], str, str, int, int]:
         run_id = str(run["run_id"])
         head_hash = _read_run_latest_event_hash_in_tx(conn, run_id)
+        eff_usage = _effective_usage_json_in_tx(conn, run_id, str(run["cumulative_usage_json"]))
         rem_json = compute_remaining_limits_json(
-            str(run[_COL_LEASE_CAPS_JSON]), str(run["cumulative_usage_json"])
+            str(run[_COL_LEASE_CAPS_JSON]), eff_usage
         )
         if fresh_lease_ttl_us is not None:
             fresh_exp = mint_now_us + fresh_lease_ttl_us
@@ -2509,7 +2564,11 @@ class WorkflowRestartController:
         body = (
             plan_doc["plan_body"]
             if str(run.get("semantics_version", ""))
-            in (SEMANTICS_VERSION_WAVE2_SUPERVISION, "wave2-statechart-v1")
+            in (
+                SEMANTICS_VERSION_WAVE2_SUPERVISION,
+                SEMANTICS_VERSION_WAVE3_SUPERVISION,
+                "wave2-statechart-v1",
+            )
             and isinstance(plan_doc.get("plan_body"), Mapping)
             else plan_doc
         )
@@ -2982,8 +3041,9 @@ class WorkflowRestartController:
             resume_boot_after_us=resume_boot_after_us,
             pinned_entry_boottime_exp=pinned_entry_boottime_exp,
         )
+        eff_usage = _effective_usage_json_in_tx(conn, entry.run_id, str(run["cumulative_usage_json"]))
         expected_rem = compute_remaining_limits_json(
-            str(run[_COL_LEASE_CAPS_JSON]), str(run["cumulative_usage_json"])
+            str(run[_COL_LEASE_CAPS_JSON]), eff_usage
         )
         if not _utf8_digest_equal(expected_rem, entry.remaining_limits_json):
             raise WorkflowStaleError(
@@ -3549,3 +3609,96 @@ class WorkflowRestartController:
                 boot_id=decision_boot_id,
                 require_boottime=self.require_clean_shutdown_guard,
             )
+
+
+def reconcile_interrupted_replay_grants_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    current_daemon_incarnation: str,
+    now_wall_us: int,
+) -> dict[str, list[str]]:
+    """Expire prior-incarnation/expired active replay grants and fence interrupted executing grants."""
+    now_ms = now_wall_us // 1_000
+    expired_ids = [
+        str(r["grant_id"])
+        for r in conn.execute(
+            """
+            SELECT grant_id FROM calibration_replay_grants
+             WHERE status = 'active'
+               AND (daemon_incarnation != ? OR expires_at_ms <= ?)
+            """,
+            (current_daemon_incarnation, now_ms),
+        ).fetchall()
+    ]
+    if expired_ids:
+        placeholders = ",".join("?" for _ in expired_ids)
+        conn.execute(
+            f"""
+            UPDATE calibration_replay_grants
+               SET status = 'expired', completed_at_us = COALESCE(completed_at_us, ?)
+             WHERE grant_id IN ({placeholders})
+            """,
+            (now_wall_us, *expired_ids),
+        )
+    revoked_exec_ids = [
+        str(r["grant_id"])
+        for r in conn.execute(
+            """
+            SELECT grant_id FROM calibration_replay_grants
+             WHERE status = 'executing'
+               AND daemon_incarnation != ?
+            """,
+            (current_daemon_incarnation,),
+        ).fetchall()
+    ]
+    uncertain_call_ids: list[str] = []
+    if revoked_exec_ids:
+        placeholders = ",".join("?" for _ in revoked_exec_ids)
+        conn.execute(
+            f"""
+            UPDATE calibration_replay_grants
+               SET status = 'revoked', completed_at_us = COALESCE(completed_at_us, ?)
+             WHERE grant_id IN ({placeholders})
+            """,
+            (now_wall_us, *revoked_exec_ids),
+        )
+        uncertain_call_ids = [
+            str(r["call_id"])
+            for r in conn.execute(
+                f"""
+                SELECT call_id FROM calibration_replay_calls
+                 WHERE grant_id IN ({placeholders}) AND status = 'in_flight'
+                """,
+                tuple(revoked_exec_ids),
+            ).fetchall()
+        ]
+        if uncertain_call_ids:
+            call_ph = ",".join("?" for _ in uncertain_call_ids)
+            conn.execute(
+                f"""
+                UPDATE calibration_replay_calls
+                   SET status = 'uncertain'
+                 WHERE call_id IN ({call_ph})
+                """,
+                tuple(uncertain_call_ids),
+            )
+    return {
+        "expired_grant_ids": expired_ids,
+        "revoked_executing_grant_ids": revoked_exec_ids,
+        "uncertain_call_ids": uncertain_call_ids,
+    }
+
+
+def reconcile_interrupted_replay_grants(
+    store: WorkflowStore,
+    *,
+    current_daemon_incarnation: str,
+    now_wall_us: int,
+) -> dict[str, list[str]]:
+    """Transactional startup/recovery reconciliation for interrupted calibration replay grants."""
+    with store.write_tx() as conn:
+        return reconcile_interrupted_replay_grants_in_tx(
+            conn,
+            current_daemon_incarnation=current_daemon_incarnation,
+            now_wall_us=now_wall_us,
+        )

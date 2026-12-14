@@ -468,6 +468,115 @@ class RecoveryProofTests(unittest.TestCase):
                 finally:
                     case.doCleanups()
 
+    @contextmanager
+    def loading(self, name, transform):
+        # Hand the recovery code a record the ledger's own reader would already refuse, to pin the
+        # recovery-side checks that stand behind it.
+        real = self.ledger._load
+
+        def load(directory, loaded, **kwargs):
+            value = real(directory, loaded, **kwargs)
+            return transform(value) if loaded == name else value
+
+        with patch.object(self.ledger, "_load", side_effect=load):
+            yield
+
+    def test_inconsistent_recovery_flags_or_a_wrong_first_slot_are_refused(self):
+        first = self.slot("4")
+        cases = (
+            (first, SOURCE, {"after_retry": True}),
+            (first, SOURCE, {"worker_only": True, "trace_only": True}),
+            (first, SOURCE, {"worker_only": True, "after_trace": True}),
+            (first, SOURCE, {"worker_only": True, "after_retry": True, "trace_only": True, "after_trace": True}),
+            (first, SOURCE, {"worker_only": True, "after_retry": True, "moderation_trace": True}),
+            (replace(first, phase=Phase.INITIAL), SOURCE, {}),
+            (first, "A" * 64, {}),
+            (first, None, {}),
+            (Slot("x", self.binding, Phase.ORCHESTRATOR), SOURCE, {}),
+        )
+        for slot, source, flags in cases:
+            with self.subTest(flags=flags, phase=slot.phase, source=source):
+                with self.assertRaisesRegex(ExposureError, "diagnostic_unavailable"):
+                    RecoveryLedger(self.ledger, slot, source, **flags)
+        self.assertFalse(self.receipt.exists())
+
+    def test_a_stream_diagnostic_that_does_not_follow_the_history_is_refused(self):
+        stream = "diagnostic-stream.json"
+        cases = (
+            lambda value: [value],
+            lambda value: {**value, "run": "x"},
+            lambda value: {**value, "run": self.slot("1").run_id},
+            lambda value: {**value, "original_run": "9" * 32},
+            lambda value: {**value, "run": self.slot("2").run_id},
+        )
+        for index, transform in enumerate(cases):
+            with self.subTest(case=index), self.loading(stream, transform):
+                with self.assertRaisesRegex(ExposureError, "diagnostic_unavailable"):
+                    RecoveryLedger(self.ledger, self.slot("4"), SOURCE)
+
+    def test_a_worker_retry_needs_an_exact_settled_predecessor(self):
+        self.prepare_worker_retry()
+        first = self.slot("5", Phase.INITIAL)
+        RecoveryLedger(self.ledger, first, SOURCE, worker_only=True).close()
+        name = "recovery-proof.json"
+        cases = (
+            lambda value: {**value, "phases": [value["phases"][0], {**value["phases"][1], "actual": None}]},
+            lambda value: [value],
+            lambda value: {**value, "version": True},
+            lambda value: {**value, "version": 2},
+            lambda value: {**value, "source": SOURCE},
+            lambda value: {**value, "phases": [{"phase": "initial"}]},
+            lambda value: {**value, "phases": value["phases"][:1]},
+            lambda value: {**value, "phases": [{**row, "binding": "b" * 64} for row in value["phases"]]},
+            lambda value: {**value, "phases": [{**row, "run": self.slot("1").run_id} for row in value["phases"]]},
+            lambda value: {**value, "phases": [{**row, "actual": [10 ** 9, 0]} for row in value["phases"]]},
+        )
+        for index, transform in enumerate(cases):
+            with self.subTest(case=index), self.loading(name, transform):
+                with self.assertRaisesRegex(ExposureError, "diagnostic_unavailable"):
+                    RecoveryLedger(self.ledger, first, SOURCE, worker_only=True)
+        self.assertFalse((self.state / "recovery-worker.json").exists())
+
+    def test_reading_back_a_recovery_record_refuses_every_mismatch(self):
+        first = self.slot("4")
+        ledger = RecoveryLedger(self.ledger, first, SOURCE)
+        ledger.approve(time.monotonic(), lambda: True)
+        with self.assertRaisesRegex(ExposureError, "diagnostic_unavailable"):
+            ledger.approve(time.monotonic() + 600, lambda: True)
+        closed = RecoveryLedger(self.ledger, first, SOURCE)
+        closed.close()
+        with self.assertRaisesRegex(ExposureError, "diagnostic_unavailable"):
+            closed.approve(time.monotonic(), lambda: True)
+        # Nothing reserved yet: there is no record to settle.
+        with self.assertRaisesRegex(ExposureError, "diagnostic_unavailable"):
+            ledger.settle(first, 1, 1)
+        ledger.reserve(first)
+        name = "recovery-proof.json"
+        cases = (
+            lambda value: [value],
+            lambda value: {**value, "version": False},
+            lambda value: {**value, "source": "b" * 64},
+            lambda value: {**value, "phases": []},
+            lambda value: {**value, "phases": [{"phase": "orchestrator"}]},
+            lambda value: {**value, "phases": [{**value["phases"][0], "run": "6" * 32}]},
+        )
+        for index, transform in enumerate(cases):
+            with self.subTest(case=index), self.loading(name, transform):
+                with self.assertRaisesRegex(ExposureError, "diagnostic_unavailable"):
+                    ledger.settle(first, 1, 1)
+        for usage in ((-1, 1), (1, True), (1.5, 1)):
+            with self.subTest(usage=usage):
+                with self.assertRaisesRegex(ExposureError, "invalid_terminal_usage"):
+                    ledger.settle(first, *usage)
+        for slot in (replace(first, phase=Phase.INITIAL), self.slot("6"), Slot("x", self.binding, Phase.ORCHESTRATOR)):
+            with self.subTest(slot=slot):
+                with self.assertRaisesRegex(ExposureError, "unmatched_exposure_settlement"):
+                    ledger.settle(slot, 1, 1)
+        ledger.settle(first, 1, 1)
+        with self.assertRaisesRegex(ExposureError, "unmatched_exposure_settlement"):
+            ledger.settle(first, 1, 1)
+        ledger.close()
+
     def test_moderation_trace_retains_prior_phase_and_fences_execution_and_replay(self):
         import threading
         from oc_openai.managed import protocol

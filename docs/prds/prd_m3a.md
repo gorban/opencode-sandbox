@@ -80,6 +80,14 @@ explicit handlers.
       browser modules until their views are opened. Consider build-time prerendering of public,
       static content only if measurement shows a useful improvement.
 
+## Dashboard and headless CLI
+
+The [UI SDK plan](prd_m3a2.md) guides dashboard collaboration between operators and agents.
+It leaves bridge and component primitive adoption subject to the Wave 0 decisions.
+Headless workflow inspection uses the [CLI's plain-text and JSON output](prd_l2.md#read-only-workflow-output),
+with the daemon authorizing the data in either format. Consider Svelte custom renderers for a
+future live, keyboard-driven terminal UI (TUI).
+
 [SvelteKit page options](https://svelte.dev/docs/kit/page-options) ·
 [Tauri's SvelteKit integration](https://v2.tauri.app/start/frontend/sveltekit/) ·
 [UI SDK](https://ui-sdk.dev)

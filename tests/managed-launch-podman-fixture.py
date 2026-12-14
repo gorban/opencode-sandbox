@@ -43,6 +43,9 @@ def main(args):
 
     members = [(pod, ctr) for pod in pods for ctr in pod["Containers"]]
     if args[:2] == ["pod", "ls"]:
+        if "--format" in args and "json" in args:
+            print(json.dumps([{**pod, "Status": "Running"} for pod in pods]))
+            return 0
         if mode not in {"inspect-failed", "empty-inventory"}:
             print(*[pod["Name"] for pod in pods], sep="\n")
         return 0
@@ -84,6 +87,8 @@ def main(args):
             print(json.dumps(pod))
         elif fmt == "{{.Id}}":
             print(pod["Id"])
+        elif fmt == "{{.InfraContainerID}}":
+            print(pod["InfraContainerID"])
         elif fmt == '{{json .InfraConfig.PortBindings}}':
             print("{}")
         elif fmt.startswith("{{range .Containers}}"):
@@ -122,6 +127,10 @@ def main(args):
             print(pod["Id"])
         elif fmt == "{{.State.Status}}":
             print("running")
+        elif fmt == "{{.State.Pid}}":
+            print("4242")
+        elif fmt == "{{.NetworkSettings.SandboxKey}}":
+            print("/run/user/1000/netns/stub")
         elif fmt.startswith("{{.Id}} {{.Pod}}"):
             print(ctr["Id"], pod["Id"], ctr["Name"],
                   *(labels.get(label, "") for label in ("oc.sandbox", "oc.instance", "oc.launch", "oc.role")))

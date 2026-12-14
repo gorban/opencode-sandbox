@@ -43,6 +43,9 @@ reservation explicitly in this index.
 - [*] PRD M first PoC — local worker addressing, orchestration, and thread projection
   ([M first PoC split](prd_m.md#first-poc-split)) — **PRD M coordination**.
 - [*] Local compiled-profile proof ([L](prd_l.md#local-compiled-profile-proof)) — **Codex**.
+- [*] Layered settings and skill sets ([L3](prd_l3.md)) — **Codex**, with **AGY** coordination
+  on provider and workflow integration. PRD L owns the common contract. Coordinate the
+  workflow layer with **PRD N workflows & supervision** before any workflow schema change.
 - [*] Read-only thread projection ([M3](prd_m3.md#concrete-gaps-and-checkboxes)) —
   **PRD M coordination**.
 - [*] PRD N planning & initial workflow/supervision slices (**N0–N2**) — `workflow@1`
@@ -87,34 +90,35 @@ reservation explicitly in this index.
     `workflow_stage_contract_changed` delta trigger, host-generated tables + allowlisted Mermaid
     diagram (`oc_workflow/diagram.py`), read-only `scout_lane`, isolated-worktree `parallel_lanes`,
     coupled per-stage/subagent `(route_id, reasoning_effort)` pools (`host_auto_fallback` with
-    mandatory `QuotaLedger` reservation; `orchestrator_pick_from_pool` remains `(decision needed)`
-    in [prd_n1](prd_n1.md)),
+    mandatory `QuotaLedger` reservation; Option B `orchestrator_pick_from_pool` chosen by the
+    operator on 2026-12-02 in PR `#276`, with Gate 1 review and implementation follow-up open in
+    [prd_n1](prd_n1.md)),
     `builtin/prd-delivery-pipeline-v2`, and SQLite-backed workflow queue with closed worker
     registry, workstation/remote concurrency caps and fail-closed blocker annotations
-    (`oc_workflow/queue.py`), plus a containerized parallel-merge helper (merged, not yet wired
-    into live engine dispatch; follow-up hardening tracked in [prd_n1](prd_n1.md)).
-  - [*] **Wave 3A (live `nudge_bounded` & `orchestrator_signal` supervision actions, `FP` / `FN` /
+    (`oc_workflow/queue.py`), plus a containerized parallel-merge helper (hardened in PR `#276`,
+    `309efd2f`, alongside 2026-12-02 PRD N operator decisions; live engine dispatch wiring
+    tracked in [prd_n1](prd_n1.md)).
+  - [x] **Wave 3A (live `nudge_bounded` & `orchestrator_signal` supervision actions, `FP` / `FN` /
     `FN_hat` drift alerts, per-record `calibration_examples_query`, and Tier-A
-    `CalibrationReplayGrant` replay):** coordinated `docs/prds/spikes/m/` extensions
-    (`oc_address.py`, `oc_coord_contract.py`, `oc_registry.py`, `oc_hub.py`,
-    `projection/oc_projection.py`, `projection/oc_projection_decode.py`) for `CoordRole.WORKFLOW`
-    -> `TrustClass.SYSTEM_ALERT` / `ProvenanceBadge.WORKFLOW`, role-bound `WORKFLOW_MSG_KINDS`,
-    and verified hub-backed dispatch; extend `oc_workflow/` and `oc_controller.py` for
-    `semantics_version = "wave3-supervision-v1"` (28-key covered run-lease body with pinned
-    `orchestrator_target` and 6-key `nudge_caps` + 18-key resume entry) and
+    `CalibrationReplayGrant` replay):** merged on `main` in PR `#274` (`b267de28`, Gate 1 design
+    in [WAVE3A_GATE1_WALKTHROUGH.md](spikes/n/WAVE3A_GATE1_WALKTHROUGH.md)). Shipped coordinated
+    `docs/prds/spikes/m/` extensions (`oc_address.py`, `oc_coord_contract.py`, `oc_registry.py`,
+    `oc_hub.py`, `projection/oc_projection.py`, `projection/oc_projection_decode.py`) for
+    `CoordRole.WORKFLOW` -> `TrustClass.SYSTEM_ALERT` / `ProvenanceBadge.WORKFLOW`, role-bound
+    `WORKFLOW_MSG_KINDS`, and verified hub-backed dispatch; `oc_workflow/` and `oc_controller.py`
+    extensions for `semantics_version = "wave3-supervision-v1"` (28-key covered run-lease body
+    with pinned `orchestrator_target` and 6-key `nudge_caps` + 18-key resume entry) and
     `calibration_replay_grant` (`semantics_version = "wave3-calibration-replay-v1"`, 23-key
     single-use short-TTL Tier-A grant with controller-recomputed `candidate_rubric_digest` from
-    `outbound_rubric_params`, `display_summary_sha256`, active-policy excerpt bounds, and
-    `authorized_sample_scope`), printable-ASCII host-static `[templates]` with
-    `workflow_template_changed` delta, three-state human `InputLease` auto-suspend + durable
-    monotonic release grace window + suspension ceiling, recipient/subtree-verified nonce-framed
-    canary-scanned `IncidentDossier` wakes (separate `"orchestrator_wake"` disclosure switch),
-    rolling 24h `FP` / `FN` / Horvitz-Thompson `FN_hat` drift advisories with durable cooldown,
-    host-derived per-record authorized `calibration_examples_query` & scorecard, and offline-first
-    `workflow_calibration_replay` — **PRD N workflows & supervision** (Gate 1 design in
-    [WAVE3A_GATE1_WALKTHROUGH.md](spikes/n/WAVE3A_GATE1_WALKTHROUGH.md)). Untouched seams:
-    `oc-sandbox`, `oc-bridge.py`, `oc_claude/`, `oc_openai/`, `oc_google/`, `oc_providers/`,
-    `oc_orchestrator/`, and `apps/dashboard/` remain untouched.
+    `outbound_rubric_params`, `display_summary_sha256`, monotonic boottime deadline clamping,
+    active-policy excerpt bounds, and `authorized_sample_scope`), printable-ASCII host-static
+    `[templates]` with `workflow_template_changed` delta, three-state human `InputLease`
+    auto-suspend + durable monotonic release grace window + suspension ceiling, recipient/subtree-
+    verified nonce-framed canary-scanned `IncidentDossier` wakes (separate `"orchestrator_wake"`
+    disclosure switch), local-first revocation fencing with preserved `incomplete_revocation`
+    advisories, rolling 24h `FP` / `FN` / Horvitz-Thompson `FN_hat` drift advisories with durable
+    cooldown, host-derived per-record authorized `calibration_examples_query` & scorecard, and
+    offline-first `workflow_calibration_replay` — **PRD N workflows & supervision**.
   - [ ] The rest of N3 stays open until a workstream reserves it here: the workflow list,
     definition and run views, the Tier B Human Inbox drawer, `oc-ui@1` surfaces, `-o` MCP tools,
     and workflow change review. Their visual design stays with **Dashboard design**.
@@ -138,7 +142,17 @@ reservation explicitly in this index.
   dashboard design, and the Outside-in integrations. Epics that no entry above reserves stay
   open `[ ]` until a workstream reserves them here. The additions to PRDs reserved above were
   made at the operator's direction and wait for those owners' reciprocal review.
-  Acknowledgments still open: **Dashboard design**, **PRD M coordination**.
+  The "Common egress relay" item and the critical-path note in Wave 0 of `prd_m`, its networked-step
+  notes in steps 2 and 4, and the matching dependency bullet in `prd_n` were added at the operator's
+  direction on 2026-12-01 ([prd_l1a](prd_l1a.md)). They wait for the same acknowledgments, and
+  they reserve nothing.
+  **Dashboard design** acknowledges [PR #113](https://github.com/gorban/opencode-sandbox/pull/113)'s
+  design supplement, the locked mockup as the visual reference, and the separate frontend foundation
+  and shared contract reservations. The
+  [workflow design council brief](spikes/m/dashboard-design/brief/WORKFLOW_DESIGN_COUNCIL.md)
+  records the design slice. The remaining Delivery planning edits to M3a, M3a2 and N3 §4,
+  and the 2026-12-01 [egress-relay additions](prd_l1a.md), still await **Dashboard design** review.
+  The **PRD M coordination** acknowledgment remains open.
   Acknowledged with challenges: **PRD N workflows & supervision** (N0 reciprocal review,
   `agy/prd-n-wave0-gate1`; commit recorded when it lands). The challenges below are for one
   paired Delivery planning change to `prd_n` and `prd_m`, and stay open until it lands. PRD N did
@@ -183,18 +197,71 @@ reservation explicitly in this index.
      route" means (the staged live acceptance of the exact provider, model and placement). Say
      that "the same definition" differs only in route and limit bindings. Give the live-run
      slice its own Gate 1 note.
-- [ ] Frontend foundation: Wave 0 steps 1 to 5
-  ([prd_m](prd_m.md#wave-0-prove-and-decide), [M3a3](prd_m3a3.md)) — open. The workstream that
-  takes it marks this line `[*]` and adds its name and branch. It alone edits the shared files
-  of `apps/dashboard/` listed under the [code home](prd_m3a3.md#code-home), and it owns the
-  typed client in `apps/dashboard/src/lib/client/`.
+- [*] Frontend foundation: Wave 0 steps 1 to 5
+  ([prd_m](prd_m.md#wave-0-prove-and-decide), [M3a3](prd_m3a3.md)) — **Frontend foundation Wave 0**:
+  The dashboard tooling and Node pins merged in PR `#235` (`45059092`). The generator overlay tooling
+  merged in PR `#349` (`fab6326b`). The [trusted dashboard runbook](../../tools/dashboard/README.md#trusted-workflow-provenance)
+  merged in PR `#351` (`76197167`), with positive hosted provenance observed. The strict
+  cache-only consumer merged in PR `#358` (`2a74a60d`); its full local Step 2A qualification
+  remains open. Ruleset enrollment
+  and the accepted-job and missing-check hosted probes remain open. Step 2A also awaits the
+  [egress prerequisites](prd_m.md#wave-0-egress-relay), including a reviewed post-Slice-1B
+  tooling follow-up for confined lock review and protected-main orchestration of hosted npm, plus
+  the focused
+  [protected-main cache-only record judge design](spikes/m/frontend-foundation/CACHE_ONLY_RECORD_JUDGE.md).
+  The existing direct-network `lock_review.py --online` steps and default-network npm steps in the
+  PR-editable advisory workflow must be replaced or disabled before publishing the seed.
+  The browser image build requires a passing confined signature audit of the inventoried local
+  install. Step 2B needs the merged seed and a separate reviewed follow-up for confined Svelte docs
+  acquisition. Steps 2 to 5 (`apps/dashboard/` shared scaffolding listed under the
+  [code home](prd_m3a3.md#code-home), style guide with rule IDs & story review
+  checklist, tech-stack spike, frontend foundation finish, and the typed client in
+  `apps/dashboard/src/lib/client/`) are reserved here (PR `#319` merged the Gate 1
+  [walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md) and draft
+  [style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md); operator decided on `2026-12-03` to
+  wait for **PRD L1a** Slice 1 `registries-only` proxy rather than take a trusted-fetcher
+  exception; coordinated with **Shared UI contract**, which owns `apps/dashboard/src/lib/contract/`
+  and `apps/dashboard/src/lib/fixtures/`).
+- [*] Local extension requirements and discovery ([P](prd_p.md)) — **Frontend foundation Wave 0**
+  (`codex/extensions-prd`), documentation only. Extension execution and implementation ownership
+  remain open until the extension-point and trust-boundary design is reviewed. The workflow-screen
+  design supplement stays with **Dashboard design**.
 - [*] Shared UI contract and fixture set
   ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)) — **Shared UI contract**
   (`ui-contract-design`, then `ui-contract`; design
   [walkthrough](spikes/m/ui-contract/WALKTHROUGH.md)). It owns
-  `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/`. It drafts in its
-  own branch from the start and merges into `apps/dashboard/` only after the base is seeded
-  (step 2). The client is built on its work in step 5.
+  `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/` (core contract and
+  fixtures merged on `main`; Step 2A overlays clean scratch-generated scaffolding around them with
+  zero collision). The client is built on its work in step 5.
+- [*] Common egress relay and credential broker ([prd_l1a](prd_l1a.md)) — **Common egress relay &
+  credential broker** (`l1a-egress-reserve`). Owns [prd_l1a](prd_l1a.md), its spikes under
+  `docs/prds/spikes/l1a/`, and the new shared address-policy library, egress relay, sandbox shim,
+  canary harness, and credential broker adapters (staged starting with the `registries-only` slice
+  needed by [Wave 0](prd_m.md#wave-0-egress-relay)). Coordinates with existing owners before
+  touching `oc-sandbox`, `oc-bridge.py`, `oc_controller.py`, or `tools/dashboard/box.py`, and
+  leaves `prd_l1.md` amendments and `prd_l1a.md` decision updates to dedicated reviewed PRs after
+  operator decisions.
+- [*] PRD O — CI speedups, deterministic content-hashed caching, and test tiers
+  ([prd_o](prd_o.md), [prd_o1](prd_o1.md), [prd_o2](prd_o2.md), [prd_o3](prd_o3.md)) — **CI
+  speedups, caching & test tiers** (`ci/prd-o-reserve`, then phase branches after open decisions
+  and Gate 1 review). Owns `docs/prds/prd_o*.md` and PRD O CI speedup, caching, and test-tier
+  changes in `.github/workflows/pr.yml`, `.github/workflows/ci-baselines.yml`, `tools/ci/run.py`,
+  `tools/ci/toolchain.py`, and `tests/test_ci*.py`. PR `#235` has merged; its temporary sequencing
+  hold no longer applies. Other lanes remain free to register
+  new suites in `tools/ci/run.py` and update the matching suite-inventory test in
+  `tests/test_ci.py`. Future edits to `tools/ci/sonar-project.properties`,
+  `tools/ci/supervisor.py`, `tests/test_ci_supervisor.py`, `.github/workflows/dashboard.yml`,
+  and `tools/dashboard/**` require coordination with the dashboard and Sonar owners under their
+  current reservations; this PRD O reservation assigns no new ownership of those paths. Coordinates
+  before touching `tools/ci/core_coverage.py`, `tools/ci/coverage_check.py`,
+  `tools/ci/sonar_ci.py`, or shared `mise` pinning ([prd_f](prd_f.md)). Does not alter
+  [prd_k](prd_k.md) required-check ownership or the two-workflow Sonar trust boundary.
+- [*] Pinned host tools, per-instance DNS, and local HTTPS
+  ([F](prd_f.md), [D](prd_d.md), [E](prd_e.md)) — **Pinned host tools, DNS & local HTTPS**
+  (sequential: PRD F -> PRD D -> PRD E). Owns `tools/mise.toml`, `tools/mise.lock`,
+  `lockcmp.py`, and the PRD D/E DNS and TLS implementation; excludes `tools/ci/` and
+  `tools/dashboard/`, and coordinates with in-flight `oc-sandbox` launcher work and
+  [prd_l1a](prd_l1a.md) on egress relay / brokered data-source naming and CA scope.
 
 Coordinate SSH fixtures and remote acceptance with **Warm worker seeding**
 (`codex/warm-worker-seeding`). That workstream owns [I5](prd_i5.md) warm-start
@@ -233,10 +300,11 @@ These gates are in addition to the [Human review gate](../../AGENTS.md#human-rev
 | [prd_i](prd_i.md) | OpenCode orchestrator and sandbox fleet | proposed; host-only Claude routing spike open |
 | [prd_j](prd_j.md) | Host configuration and bridge merge tool preferences | proposed; TOML and editor design deferred |
 | [prd_k](prd_k.md) | Contributor checks and repository layout | local CI and documentation PoCs human-approved; hosted qualification and final review open |
-| [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), production port, and final review open |
-| [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
-| [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | Wave 1A (`#118`), Wave 1B (`#126`), and Wave 1C (`#215`) merged on `main`; Wave 1D (`oc_controller.py` Tier-A adapter + DP-47 `CLOCK_BOOTTIME` expiry) reserved under the 2026-11-28 maintainer exception; open Wave 2/3 decisions & human review pending |
-| [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | proposed; empirical CI baseline measured (`9b608f43`); open decisions & human review pending |
+| [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), a common egress relay and credential broker plan ([prd_l1a](prd_l1a.md), proposed 2026-12-01, decisions open), production port, and final review open |
+| [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; Wave 0 Steps 2–5 Gate 1 [walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md) and draft [style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md) merged in `#319`; generator overlay merged in `#349`; trusted dashboard provenance runbook merged in `#351`; Step 2A awaits ruleset enrollment, hosted enforcement probes, the focused [cache-record judge design](spikes/m/frontend-foundation/CACHE_ONLY_RECORD_JUDGE.md), the separate hosted npm/release prerequisite, and the [Wave 0 egress prerequisites](prd_m.md#wave-0-egress-relay); Step 2B also awaits qualified Svelte docs acquisition; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
+| [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | Waves 1A (`#118`), 1B (`#126`), 1C (`#215`), 1D (`#242`), 2A (`#251`), 2B (`#263`), 2C (`#269` + hardening `#276`), and 3A (`#274`) merged on `main`; live statechart-v2 dispatch, N3 surfaces, and human review pending |
+| [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | reserved (`[*]`); empirical CI baseline measured (`9b608f43`), ShellCheck direct download landed ([prd_o1](prd_o1.md)), coverage package policy decided ([prd_o2](prd_o2.md)); open decisions, Gate 1 & human review pending |
+| [prd_p](prd_p.md) | Operator-loaded extensions: local unpacked first, discovery and cards later | requirements draft reserved; oc-sandbox target confirmed; manifest details, isolation and extension points need design and review before implementation; human review open |
 
 The imported findings are evidence, not production implementation:
 

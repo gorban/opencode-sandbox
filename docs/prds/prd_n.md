@@ -244,7 +244,12 @@ Wave 1 kernel, inbox and restart items. The pre-implementation Wave 1 Gate 1 wal
 (minimal statechart schema delta, crew pipeline and skill, Human Inbox resolve path, Option A
 restart path, and settled `oc_workflow/` module home + `oc_controller.py` follow-up exception) is
 in [WAVE1_GATE1_WALKTHROUGH.md](spikes/n/WAVE1_GATE1_WALKTHROUGH.md) (external security & PR-style
-review cleared at `beaae65`).
+review cleared at `beaae65`). Subsequent Wave 1D–3A Gate 1 walkthroughs are recorded under
+`docs/prds/spikes/n/`, and the Wave 2D Gate 1 walkthrough (live `WorkflowEngine` statechart-v2
+dispatch-loop integration, Option B `orchestrator_pick_from_pool`, and
+[prd_l3.md#workflow-integration-and-review](prd_l3.md#workflow-integration-and-review) workflow-layer
+overrides & named skill sets under `semantics_version = "wave2-statechart-v2"`) is staged in
+[WAVE2D_GATE1_WALKTHROUGH.md](spikes/n/WAVE2D_GATE1_WALKTHROUGH.md).
 
 Wave 1 of the [delivery order](#delivery-order) is a local, synthetic slice. From the list above
 it needs the production ports of the daemon core and local worker transport, and Trusted Host
@@ -426,6 +431,11 @@ Decisions:
   reviewed it ([prd_m3a3](prd_m3a3.md#open-decisions)). It does not block seeding.
 - Whether the managed-tier workspace lockout should cover only the product floor: open, for
   the [prd_l](prd_l.md#open-follow-up--production-port-items) owners.
+- Network egress: Part 1 relay decisions are recorded in
+  [prd_l1a](prd_l1a.md#decisions-and-open-items) (Part 2 credential broker decisions remain open),
+  and the Wave 0 lockfile interim path is decided (`2026-12-03`: wait for `PRD L1a` Slice 1
+  `registries-only` proxy, no trusted-fetcher exception;
+  [prd_m Wave 0](prd_m.md#wave-0-egress-relay)).
 - Model route for the first slice, decided: synthetic in Wave 1, then one live run in Wave 2.
 - Engine under the first slice, decided: `workflow@1` from the start, pipeline first
   ([prd_n](prd_n.md#open-top-level-decisions)).
@@ -444,6 +454,12 @@ Dependencies owned elsewhere:
 - Credential brokering for sandboxes: [prd_i3](prd_i3.md), [prd_i3a](prd_i3a.md),
   [prd_i4](prd_i4.md) and [prd_l1](prd_l1.md). The dashboard's part is the Approval Inbox and
   grant revocation.
+- Network egress for sandboxes and dashboard boxes: the common egress relay and its operator
+  permits ([prd_l1a](prd_l1a.md)). Wave 0's networked steps wait on it
+  ([prd_m Wave 0](prd_m.md#wave-0-egress-relay)), and so does anything in a workflow that runs a
+  networked step in a sandbox. Permits are grants, so the Approval Inbox is where the operator
+  approves a requested one. [prd_m](prd_m.md#shared-blockers-and-decisions) carries the same
+  bullet; keep the two in step.
 - Sandbox profiles and the config tools the orchestrator uses: the
   [prd_l](prd_l.md) production port.
 - Named workstream [reservations](README.md#workstream-reservations). Take an epic by reserving it

@@ -393,11 +393,24 @@ Wave 3 (live nudging, calibration and replay; Gate 1 design in [WAVE3A_GATE1_WAL
 
 - [ ] **(Wave 3)** Bounded nudging on live routes through the `health_nudge_lane` tool (and
       `orchestrator_signal` incident-dossier wakes through `health_wake_orchestrator`).
-- [ ] **(Wave 3)** Calibration drift alerts (`FP`, `FN`, and uniform-stratum `FN_hat`),
+  - [x] Schema, controller, hub coordination, durable caps/grace, canary-scanned IncidentDossier
+        (control-char stripping, tag neutralization, length clamping, and `OverlapCanaryScanner`),
+        `HubWorkflowCoordinationAdapter`, local-first revocation wiring into `revoke_lease`,
+        `revoke_pending_proposal`, and `WorkflowEngine.revoke_run_in_tx` (engine and lease-port
+        paths only; restart paths remain part of the open daemon-wiring item below), and
+        unit/integration suites *(branch `prd-n-wave3a`)*.
+  - [ ] Live daemon process wiring: grant `workflow:<run_id>` hub edges at run startup and
+        construct `ObserveOnlySupervisor.configure_wave3_live_actions(...)` with live
+        `HubWorkflowCoordinationAdapter` and `OrchestratorSubtreeAuthorizerPort` before enabling
+        live nudging/wakes in production.
+- [x] **(Wave 3)** Calibration drift alerts (`FP`, `FN`, and uniform-stratum `FN_hat`),
       per-record `calibration_examples_query`, the System-1 Type I / Type II error-rate and
       rubric/signal/trigger inspection read model (UI view + `/btw` orchestrator fork stay with
       the dashboard lane), and the rubric-digest-bound `CalibrationReplayGrant`-gated
-      `workflow_calibration_replay` with per-record authorization.
+      `workflow_calibration_replay` with per-record authorization and controller-verified approval
+      minting *(branch `prd-n-wave3a`; excerpt control uses control-char stripping, tag
+      neutralization, length clamping, and `OverlapCanaryScanner` rather than regex secret
+      redaction)*.
 - [x] **Decided by the operator on 2026-12-01: Option A + explicit role-named coupled `(route_id, reasoning_effort)` route pools** (dedicated model tier for the blind real-model health check, Trap T2). `workflow@1` uses explicit role-named `route_pool` slots (`health_watch_system1`, `health_verifier`, and Wave 2B per-stage / subagent pools) where every candidate entry couples `(route_id, reasoning_effort, max_reasoning_effort)` (for example `Luna <= max` <-> `Terra <= medium` <-> `Sol <= low`), validated against `ModelCatalog`, pinned in `workflow_plan_digest`, displayed on the single Tier-A `WorkflowRunLease` card, and host-clamped on every call. Supervision pools (`health_watch_system1` and `health_verifier`) are strictly host-selected (`host_auto_fallback` via `QuotaLedger` headroom, never `-o`-chosen); `orchestrator_pick_from_pool` is reserved for Wave 2B stages and subagent presets. See [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md).
   - **Option A (Chosen):** Allow `workflow@1` (`[supervision.blind_check].route_pool`) to
     pin a dedicated lightweight reasoning model/profile pool in `ModelCatalog` (separate from
@@ -411,12 +424,14 @@ Wave 3 (live nudging, calibration and replay; Gate 1 design in [WAVE3A_GATE1_WAL
     - *Cons:* Higher token/quota burn on scheduled unalerted audits, forcing sparser audit intervals
       and slower `FN` detection.
     - *Effort:* ~0 days extra.
-- [x] **Decided by the operator on 2026-12-01: Option A** (scheduled unalerted audit sampling strategy, Trap T11; detailed in [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md)).
-  - **Option A (Chosen):** Periodic active-lane audit (`scheduled_audit_interval_s = 900`,
-    uniform across active lanes with dynamic interval widening under `fleet_audit_checks_per_hour`
-    and actual inclusion-rate, cap-drop, and abstention accounting) plus optional tagged
-    `near_threshold` audits (capped at `<= 25%` of audit budget and kept in a separate
-    `audit_stratum` so they do not mix with the uniform-stratum miss-rate metric).
+- [x] **Decided by the operator on 2026-12-02: Option A (Choice 4: uniform active-lane audits every 900 s by default, plus a separate `near_threshold` stratum capped at 25% of the audit budget; detailed in [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md)).** Operator's words: *"Yes on Choice 4, but it should be a configurable, same with the distance for 'near_threshold' should be configurable, defaults are fine for now."*
+  - [ ] Implementation requirement: make `scheduled_audit_interval_s` (default `900`) and the `near_threshold` alert-threshold distance configurable in the workflow/supervision config with validated ranges.
+  - **Option A (Chosen):** Periodic active-lane audit (`scheduled_audit_interval_s` configurable,
+    default `900`, uniform across active lanes with dynamic interval widening under
+    `fleet_audit_checks_per_hour` and actual inclusion-rate, cap-drop, and abstention accounting)
+    plus tagged `near_threshold` audits (configurable alert-threshold distance, capped at `<= 25%`
+    of audit budget and kept in a separate `audit_stratum` so they do not mix with the
+    uniform-stratum miss-rate metric).
     - *Pros:* Clean uniform-stratum reference-verdict miss-rate estimate AND faster discovery of
       borderline FNs.
     - *Cons:* Slightly more SQLite schema fields (`audit_stratum`, inclusion-rate columns).

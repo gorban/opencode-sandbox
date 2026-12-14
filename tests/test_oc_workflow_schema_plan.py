@@ -3519,13 +3519,22 @@ terminal_outcome = "complete"
 
         # PodmanMergeContainerRunner command builder, distrobox dispatch, timeout cleanup & error branches
         recorded_cmds: list[list[str]] = []
+        recorded_envs: list[dict[str, str] | None] = []
+        pinned_img = "localhost/oc-agent@sha256:" + ("a" * 64)
 
-        def _fake_exec(cmd: list[str], *, stdin_text: str | None = None, timeout_s: int = 30) -> subprocess.CompletedProcess[str]:
+        def _fake_exec(
+            cmd: list[str],
+            *,
+            env: dict[str, str] | None = None,
+            stdin_text: str | None = None,
+            timeout_s: int = 30,
+        ) -> subprocess.CompletedProcess[str]:
             recorded_cmds.append(list(cmd))
+            recorded_envs.append(dict(env) if env is not None else None)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        pm_runner = PodmanMergeContainerRunner(exec_fn=_fake_exec)
-        with patch.dict(os.environ, {}, clear=False):
+        pm_runner = PodmanMergeContainerRunner(image=pinned_img, exec_fn=_fake_exec)
+        with patch.dict(os.environ, {"UNTRUSTED_VAR": "drop-me", "LD_PRELOAD": "/tmp/evil.so"}, clear=False):
             os.environ.pop("CONTAINER_ID", None)
             cp = pm_runner.run_merge_container(
                 base_repo_dir=Path("/tmp/base"),
@@ -3536,22 +3545,51 @@ terminal_outcome = "complete"
                 timeout_s=30,
             )
             self.assertEqual(cp.returncode, 0)
-            self.assertEqual(recorded_cmds[-1][0], "podman")
+            self.assertEqual(recorded_cmds[-1][0], "/usr/bin/podman")
+            self.assertIn("--remote=false", recorded_cmds[-1])
+            self.assertIn("--default-mounts-file=/dev/null", recorded_cmds[-1])
+            self.assertIn("--log-driver=none", recorded_cmds[-1])
             self.assertIn("--network=none", recorded_cmds[-1])
             self.assertIn("--cap-drop=ALL", recorded_cmds[-1])
             self.assertIn("--read-only", recorded_cmds[-1])
+            self.assertNotIn("--security-opt=label=disable", recorded_cmds[-1])
+            mount_vals = [
+                recorded_cmds[-1][i + 1]
+                for i, tok in enumerate(recorded_cmds[-1])
+                if tok == "--mount"
+            ]
+            self.assertTrue(mount_vals)
+            self.assertTrue(all("relabel=private" in m for m in mount_vals))
+            self.assertIsNotNone(recorded_envs[-1])
+            self.assertEqual(recorded_envs[-1]["PATH"], "/usr/bin:/bin")
+            self.assertNotIn("UNTRUSTED_VAR", recorded_envs[-1])
+            self.assertNotIn("LD_PRELOAD", recorded_envs[-1])
         with patch.dict(os.environ, {"CONTAINER_ID": "devbox"}):
-            self.assertEqual(pm_runner.build_podman_prefix(), ["distrobox-host-exec", "podman"])
+            self.assertEqual(
+                pm_runner.build_podman_prefix(),
+                [
+                    "/usr/bin/distrobox-host-exec",
+                    "/usr/bin/podman",
+                    "--remote=false",
+                    "--default-mounts-file=/dev/null",
+                ],
+            )
 
         rm_cmds: list[list[str]] = []
 
-        def _timeout_exec(cmd: list[str], *, stdin_text: str | None = None, timeout_s: int = 30) -> subprocess.CompletedProcess[str]:
+        def _timeout_exec(
+            cmd: list[str],
+            *,
+            env: dict[str, str] | None = None,
+            stdin_text: str | None = None,
+            timeout_s: int = 30,
+        ) -> subprocess.CompletedProcess[str]:
             rm_cmds.append(list(cmd))
             if "run" in cmd:
                 raise WorkflowPolicyError("PARALLEL_BRANCH_MERGE_CONFLICT", "timeout")
             raise OSError("rm failed")
 
-        pm_timeout = PodmanMergeContainerRunner(exec_fn=_timeout_exec)
+        pm_timeout = PodmanMergeContainerRunner(image="sha256:" + ("b" * 64), exec_fn=_timeout_exec)
         with self.assertRaises(WorkflowPolicyError):
             pm_timeout.run_merge_container(
                 base_repo_dir=Path("/tmp/base"),
@@ -3587,18 +3625,20 @@ terminal_outcome = "complete"
             with self.assertRaises(WorkflowPolicyError):
                 sv2._validate_safe_host_mount_path(reg_f, "x")
             with self.assertRaises(WorkflowPolicyError):
-                sv2._validate_untrusted_git_repo_dir(non_git, "x")
+                sv2._snapshot_untrusted_git_repo_nofollow(non_git, root / "snap_bad", "x")
             with self.assertRaises(WorkflowPolicyError):
                 sv2._validate_host_delivery_repo(non_git)
             with patch.object(os, "getuid", return_value=os.getuid() + 1):
                 with self.assertRaises(WorkflowPolicyError):
                     sv2._validate_host_delivery_repo(bare_del)
             # Bare repo accepted as base_repo_dir when allow_bare=True
-            sv2._validate_untrusted_git_repo_dir(bare_del, "base", allow_bare=True)
-            # Entry limit exceeded in _inspect_git_metadata_dir
+            sv2._snapshot_untrusted_git_repo_nofollow(
+                bare_del, root / "snap_bare.git", "base", allow_bare=True
+            )
+            # Entry limit exceeded in _snapshot_untrusted_git_repo_nofollow
             with patch.object(sv2, "MAX_GIT_PREFLIGHT_ENTRIES", 1):
                 with self.assertRaises(WorkflowPolicyError):
-                    sv2._inspect_git_metadata_dir(base_ok / ".git", "x")
+                    sv2._snapshot_untrusted_git_repo_nofollow(base_ok, root / "snap_lim.git", "x")
             # Subprocess timeout kills process group
             with self.assertRaises(WorkflowPolicyError):
                 sv2._run_subprocess_bounded_pg([sys.executable, "-c", "import time; time.sleep(5)"], timeout_s=1)
@@ -3653,7 +3693,7 @@ terminal_outcome = "complete"
                     expected_base_sha=base_ok_sha, expected_branches=(), max_bundle_bytes=1024, timeout_s=10,
                 )
             ok_cp = subprocess.CompletedProcess(["git"], 0, stdout="0" * 40, stderr="")
-            with patch.object(sv2, "_run_host_delivery_git", side_effect=[ok_cp, ok_cp, ok_cp, ok_cp]):
+            with patch.object(sv2, "_run_host_delivery_git", side_effect=[ok_cp, ok_cp, ok_cp, ok_cp, ok_cp]):
                 with self.assertRaises(WorkflowPolicyError):
                     sv2._deliver_verified_bundle_to_host_repo(
                         delivery_repo_dir=bare_del, out_dir=out_d, delivered_ref_name=None,
@@ -3735,11 +3775,15 @@ terminal_outcome = "complete"
             with patch.object(
                 sv2, "_run_host_delivery_git",
                 side_effect=[
-                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
-                    subprocess.CompletedProcess(["git"], 0, stdout=base_ok_sha, stderr=""),
-                    subprocess.CompletedProcess(["git"], 0, stdout="commit", stderr=""),
-                    subprocess.CompletedProcess(["git"], 0, stdout=base_ok_tree, stderr=""),
-                    subprocess.CompletedProcess(["git"], 1, stdout="", stderr="ref lock failed"),
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),  # init verify
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),  # fetch bundle into verify
+                    subprocess.CompletedProcess(["git"], 0, stdout=base_ok_sha, stderr=""),  # rev-parse verify
+                    subprocess.CompletedProcess(["git"], 0, stdout="commit", stderr=""),  # cat-file verify
+                    subprocess.CompletedProcess(["git"], 0, stdout=base_ok_tree, stderr=""),  # tree verify
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),  # fetch into delivery
+                    subprocess.CompletedProcess(["git"], 0, stdout=base_ok_sha, stderr=""),  # rev-parse staging
+                    subprocess.CompletedProcess(["git"], 1, stdout="", stderr="ref lock failed"),  # update-ref
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),  # finally delete staging
                 ],
             ):
                 with self.assertRaises(WorkflowPolicyError):
@@ -3969,6 +4013,978 @@ terminal_outcome = "complete"
                 self.assertEqual(obs_grant.autonomy, "observe_only")
             finally:
                 store.close()
+
+    def test_wave2c_parallel_merge_hardening_regressions(self) -> None:
+        import shutil
+        import stat
+        from unittest.mock import patch
+        import oc_workflow.statechart_v2 as sv2
+        from oc_workflow.statechart_v2 import (
+            ParallelBranchOutcome,
+            PodmanMergeContainerRunner,
+            merge_parallel_branches_deterministic,
+            resolve_pinned_merge_image,
+        )
+
+        # 1. Image pinning enforcement & digest resolver
+        for bad_img in ("localhost/oc-agent:latest", "", 123, "localhost/oc-agent@sha256:short"):
+            with self.assertRaises(WorkflowPolicyError) as img_ctx:
+                PodmanMergeContainerRunner(image=bad_img)  # type: ignore[arg-type]
+            self.assertEqual(img_ctx.exception.code, "UNPINNED_CONTAINER_IMAGE")
+
+        digest64 = "c" * 64
+        for bad_tag in ("", "-evil", 42):
+            with self.assertRaises(WorkflowPolicyError) as tag_ctx:
+                resolve_pinned_merge_image(bad_tag)  # type: ignore[arg-type]
+            self.assertEqual(tag_ctx.exception.code, "UNPINNED_CONTAINER_IMAGE")
+        self.assertEqual(
+            resolve_pinned_merge_image(
+                "localhost/oc-agent:latest",
+                exec_fn=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout=digest64 + "\n", stderr=""),
+            ),
+            digest64,
+        )
+        with self.assertRaises(WorkflowPolicyError):
+            resolve_pinned_merge_image(
+                "localhost/oc-agent:latest",
+                exec_fn=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not found"),
+            )
+        with self.assertRaises(WorkflowPolicyError):
+            resolve_pinned_merge_image(
+                "localhost/oc-agent:latest",
+                exec_fn=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="not-a-digest\n", stderr=""),
+            )
+
+        with tempfile.TemporaryDirectory(prefix="oc-wf-hardening-") as td:
+            root = Path(td)
+            base_repo = root / "base"
+            base_repo.mkdir(mode=0o700)
+            _v2_git(base_repo, "init", "-q")
+            (base_repo / "README.md").write_text("base\n", encoding="utf-8")
+            _v2_git(base_repo, "add", "README.md")
+            _v2_git(base_repo, "commit", "-q", "-m", "base")
+            _v2_git(base_repo, "pack-refs", "--all")  # exercises packed-refs snapshot path
+            base_sha = _v2_git(base_repo, "rev-parse", "HEAD")
+
+            delivery_repo = root / "delivery.git"
+            delivery_repo.mkdir(mode=0o700)
+            _v2_git(delivery_repo, "init", "--bare", "-q")
+
+            b1 = root / "b1"
+            _v2_git(root, "clone", "-q", str(base_repo), str(b1))
+            (b1 / "f1.txt").write_text("one\n", encoding="utf-8")
+            _v2_git(b1, "add", "f1.txt")
+            _v2_git(b1, "commit", "-q", "-m", "b1")
+            b1_sha = _v2_git(b1, "rev-parse", "HEAD")
+
+            b2_noop = root / "b2_noop"
+            _v2_git(root, "clone", "-q", str(base_repo), str(b2_noop))
+
+            seen_mount_dirs: list[Path] = []
+
+            class _SnapshotInspectRunner:
+                def run_merge_container(
+                    self,
+                    *,
+                    base_repo_dir: Path,
+                    branch_repo_dirs: list[Path],
+                    cfg_dir: Path,
+                    out_dir: Path,
+                    helper_script: str,
+                    timeout_s: int,
+                ) -> subprocess.CompletedProcess[str]:
+                    seen_mount_dirs.clear()
+                    seen_mount_dirs.append(base_repo_dir)
+                    seen_mount_dirs.extend(branch_repo_dirs)
+                    # Host-owned snapshot copy must NEVER equal original untrusted paths
+                    assert base_repo_dir != base_repo
+                    for bd in branch_repo_dirs:
+                        assert bd not in (b1, b2_noop)
+                    manifest = json.loads((cfg_dir / "manifest.json").read_text(encoding="utf-8"))
+                    local_work = cfg_dir.parent / "local_work"
+                    local_work.mkdir(mode=0o700, exist_ok=True)
+                    local_manifest = {
+                        **manifest,
+                        "base_dir": str(base_repo_dir),
+                        "branches": [
+                            {**br, "repo_dir": str(branch_repo_dirs[i])}
+                            for i, br in enumerate(manifest["branches"])
+                        ],
+                        "out_dir": str(out_dir),
+                        "work_dir": str(local_work),
+                    }
+                    mpath = cfg_dir / "local_manifest.json"
+                    mpath.write_text(json.dumps(local_manifest), encoding="utf-8")
+                    return subprocess.run(
+                        [sys.executable, "-I", "-", str(mpath)],
+                        input=helper_script,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_s,
+                    )
+
+            runner = _SnapshotInspectRunner()
+
+            # 2. No-op branch (commit == base_sha) + active branch merges cleanly and leaves no _staging ref
+            res_noop = merge_parallel_branches_deterministic(
+                base_repo_dir=base_repo,
+                base_commit_sha=base_sha,
+                outcomes=[
+                    ParallelBranchOutcome("a_active", "ship_lane", "succeeded", b1_sha, b1),
+                    ParallelBranchOutcome("b_noop", "ship_lane", "succeeded", base_sha, b2_noop),
+                ],
+                join_policy="all_succeeded",
+                delivery_repo_dir=delivery_repo,
+                delivered_ref_name="refs/oc-workflow/merges/noop-mix",
+                container_runner=runner,
+            )
+            self.assertEqual(res_noop.merged_branch_ids, ("a_active", "b_noop"))
+            self.assertEqual(_v2_git(delivery_repo, "for-each-ref", "refs/oc-workflow/_staging"), "")
+            self.assertEqual(
+                _v2_git(delivery_repo, "rev-parse", "--verify", "refs/oc-workflow/merges/noop-mix"),
+                res_noop.merged_commit_sha,
+            )
+
+            # All ship_lane branches no-op delivers base_sha cleanly
+            res_all_noop = merge_parallel_branches_deterministic(
+                base_repo_dir=base_repo,
+                base_commit_sha=base_sha,
+                outcomes=[
+                    ParallelBranchOutcome("b_noop_1", "ship_lane", "succeeded", base_sha, b2_noop),
+                    ParallelBranchOutcome("b_noop_2", "ship_lane", "succeeded", base_sha, b2_noop),
+                ],
+                join_policy="all_succeeded",
+                delivery_repo_dir=delivery_repo,
+                delivered_ref_name="refs/oc-workflow/merges/all-noop",
+                container_runner=runner,
+            )
+
+            # G-P3-6 & G-P3-7: verify raise_on_incomplete=not primary_failed in merge_parallel_branches_deterministic
+            # (a) when primary merge fails AND scratch cleanup is incomplete, the primary error MUST NOT be masked
+            class _FailRunner:
+                def run_merge_container(self, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                    return subprocess.CompletedProcess(["podman"], 1, stdout="", stderr="primary container boom")
+
+            scratch_p = Path(tempfile.mkdtemp(prefix="oc-wf-gp36-"))
+            try:
+                with (
+                    patch.object(sv2, "_teardown_dir_tree_nofollow", side_effect=OSError("teardown failed")),
+                    self.assertLogs("oc_workflow.statechart_v2", level="WARNING"),
+                    self.assertRaises(WorkflowPolicyError) as ctx_prim,
+                ):
+                    merge_parallel_branches_deterministic(
+                        base_repo_dir=base_repo,
+                        base_commit_sha=base_sha,
+                        outcomes=[ParallelBranchOutcome("a_active", "ship_lane", "succeeded", b1_sha, b1)],
+                        join_policy="all_succeeded",
+                        delivery_repo_dir=delivery_repo,
+                        delivered_ref_name="refs/oc-workflow/merges/gp36-fail",
+                        container_runner=_FailRunner(),
+                        scratch_parent=scratch_p,
+                    )
+                self.assertEqual(ctx_prim.exception.code, "PARALLEL_BRANCH_MERGE_CONFLICT")
+                self.assertIn("primary container boom", str(ctx_prim.exception))
+
+                # (b) when merge succeeds AND scratch cleanup is incomplete, raise distinct
+                # PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE (not PARALLEL_BRANCH_MERGE_CONFLICT)
+                with (
+                    patch.object(
+                        sv2, "_teardown_dir_tree_nofollow", side_effect=OSError("post-delivery teardown failed")
+                    ),
+                    self.assertLogs("oc_workflow.statechart_v2", level="WARNING"),
+                    self.assertRaises(WorkflowPolicyError) as ctx_post,
+                ):
+                    merge_parallel_branches_deterministic(
+                        base_repo_dir=base_repo,
+                        base_commit_sha=base_sha,
+                        outcomes=[ParallelBranchOutcome("b_noop_1", "ship_lane", "succeeded", base_sha, b2_noop)],
+                        join_policy="all_succeeded",
+                        delivery_repo_dir=delivery_repo,
+                        delivered_ref_name="refs/oc-workflow/merges/gp36-ok-retire-fail",
+                        container_runner=runner,
+                        scratch_parent=scratch_p,
+                    )
+                self.assertEqual(ctx_post.exception.code, "PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE")
+                self.assertIn("post-delivery teardown failed", str(ctx_post.exception))
+            finally:
+                for leftover in scratch_p.iterdir():
+                    sv2._cleanup_scratch_tree(leftover)
+                scratch_p.rmdir()
+            self.assertEqual(res_all_noop.merged_commit_sha, base_sha)
+
+            # 3. Forged merge commit with right parents (base_sha, b1_sha) but tampered tree MUST be refused
+            #    AND must NOT leave any forged objects inside delivery_repo!
+            forged_commit_holder: list[str] = []
+
+            class _ForgedTreeRunner:
+                def run_merge_container(
+                    self,
+                    *,
+                    base_repo_dir: Path,
+                    branch_repo_dirs: list[Path],
+                    cfg_dir: Path,
+                    out_dir: Path,
+                    helper_script: str,
+                    timeout_s: int,
+                ) -> subprocess.CompletedProcess[str]:
+                    del cfg_dir, helper_script, timeout_s
+                    forge_dir = out_dir.parent / "forge"
+                    forge_dir.mkdir(mode=0o700)
+                    _v2_git(forge_dir, "init", "-q")
+                    _v2_git(forge_dir, "fetch", "-q", str(base_repo_dir), "HEAD")
+                    _v2_git(forge_dir, "checkout", "-q", "--detach", base_sha)
+                    _v2_git(forge_dir, "fetch", "-q", str(branch_repo_dirs[0]), "HEAD")
+                    _v2_git(forge_dir, "merge", "--no-ff", "--no-edit", "-m", "merge:a", b1_sha)
+                    # Tamper tree while preserving exact (base_sha, b1_sha) parents!
+                    (forge_dir / "backdoor.txt").write_text("tampered\n", encoding="utf-8")
+                    _v2_git(forge_dir, "add", "backdoor.txt")
+                    forged_tree = _v2_git(forge_dir, "write-tree")
+                    forged_commit = _v2_git(
+                        forge_dir, "commit-tree", forged_tree, "-p", base_sha, "-p", b1_sha, "-m", "forged"
+                    )
+                    forged_commit_holder.append(forged_commit)
+                    _v2_git(forge_dir, "update-ref", "refs/heads/merged", forged_commit)
+                    _v2_git(forge_dir, "bundle", "create", str(out_dir / "merged.bundle"), "refs/heads/merged")
+                    (out_dir / "result.json").write_text(
+                        json.dumps(
+                            {
+                                "merged_branch_ids": ["a_active"],
+                                "merged_commit_sha": forged_commit,
+                                "merged_tree_oid": forged_tree,
+                            },
+                            sort_keys=True,
+                        ),
+                        encoding="utf-8",
+                    )
+                    return subprocess.CompletedProcess(["fake"], 0, stdout="", stderr="")
+
+            with self.assertRaises(WorkflowPolicyError) as forge_ctx:
+                merge_parallel_branches_deterministic(
+                    base_repo_dir=base_repo,
+                    base_commit_sha=base_sha,
+                    outcomes=[ParallelBranchOutcome("a_active", "ship_lane", "succeeded", b1_sha, b1)],
+                    join_policy="all_succeeded",
+                    delivery_repo_dir=delivery_repo,
+                    delivered_ref_name="refs/oc-workflow/merges/forged-ref",
+                    container_runner=_ForgedTreeRunner(),
+                )
+            self.assertEqual(forge_ctx.exception.code, "PARALLEL_BRANCH_MERGE_CONFLICT")
+            self.assertEqual(_v2_git(delivery_repo, "for-each-ref", "refs/oc-workflow/merges/forged-ref"), "")
+            self.assertEqual(_v2_git(delivery_repo, "for-each-ref", "refs/oc-workflow/_staging"), "")
+            # S-P1-1: forged commit object MUST NOT pollute delivery_repo's object database!
+            cat_check = subprocess.run(
+                ["git", "cat-file", "-t", forged_commit_holder[0]],
+                cwd=delivery_repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(cat_check.returncode, 0)
+
+            # 3b. S-P1-1: Host merge driver in non-bare delivery_repo MUST NOT execute during verification!
+            nb_driver_del = root / "nb_driver_del"
+            nb_driver_del.mkdir(mode=0o700)
+            _v2_git(nb_driver_del, "init", "-q")
+            driver_canary = root / "host_driver_ran.txt"
+            _v2_git(nb_driver_del, "config", "merge.evil.driver", f"touch {driver_canary}")
+            (nb_driver_del / ".gitattributes").write_text("* merge=evil\n", encoding="utf-8")
+            b1_nb = root / "b1_nb"
+            _v2_git(root, "clone", "-q", str(base_repo), str(b1_nb))
+            (b1_nb / "README.md").write_text("base\nline1\n", encoding="utf-8")
+            _v2_git(b1_nb, "add", "README.md")
+            _v2_git(b1_nb, "commit", "-q", "-m", "l1")
+            b1_nb_sha = _v2_git(b1_nb, "rev-parse", "HEAD")
+            res_nb_driver = merge_parallel_branches_deterministic(
+                base_repo_dir=base_repo,
+                base_commit_sha=base_sha,
+                outcomes=[ParallelBranchOutcome("a_active", "ship_lane", "succeeded", b1_nb_sha, b1_nb)],
+                join_policy="all_succeeded",
+                delivery_repo_dir=nb_driver_del,
+                delivered_ref_name="refs/oc-workflow/merges/nb-safe",
+                container_runner=runner,
+            )
+            self.assertEqual(res_nb_driver.delivered_ref, "refs/oc-workflow/merges/nb-safe")
+            self.assertFalse(driver_canary.exists())
+
+            # 3c. S-P3-12: Correct tree & parents but forged author/message MUST be refused!
+            class _ForgedMetadataRunner:
+                def run_merge_container(
+                    self,
+                    *,
+                    base_repo_dir: Path,
+                    branch_repo_dirs: list[Path],
+                    cfg_dir: Path,
+                    out_dir: Path,
+                    helper_script: str,
+                    timeout_s: int,
+                ) -> subprocess.CompletedProcess[str]:
+                    del cfg_dir, helper_script, timeout_s
+                    forge_dir = out_dir.parent / "forge_meta.git"
+                    forge_dir.mkdir(mode=0o700)
+                    _v2_git(forge_dir, "init", "--bare", "-q")
+                    _v2_git(forge_dir, "fetch", "-q", str(base_repo_dir), "HEAD")
+                    _v2_git(forge_dir, "fetch", "-q", str(branch_repo_dirs[0]), "HEAD")
+                    good_tree = _v2_git(forge_dir, "merge-tree", "--write-tree", "--no-messages", base_sha, b1_sha)
+                    bad_commit = _v2_git(
+                        forge_dir, "commit-tree", good_tree, "-p", base_sha, "-p", b1_sha, "-m", "forged-author"
+                    )
+                    _v2_git(forge_dir, "update-ref", "refs/heads/merged", bad_commit)
+                    _v2_git(forge_dir, "bundle", "create", str(out_dir / "merged.bundle"), "refs/heads/merged")
+                    (out_dir / "result.json").write_text(
+                        json.dumps(
+                            {
+                                "merged_branch_ids": ["a_active"],
+                                "merged_commit_sha": bad_commit,
+                                "merged_tree_oid": good_tree,
+                            },
+                            sort_keys=True,
+                        ),
+                        encoding="utf-8",
+                    )
+                    return subprocess.CompletedProcess(["fake"], 0, stdout="", stderr="")
+
+            with self.assertRaises(WorkflowPolicyError):
+                merge_parallel_branches_deterministic(
+                    base_repo_dir=base_repo,
+                    base_commit_sha=base_sha,
+                    outcomes=[ParallelBranchOutcome("a_active", "ship_lane", "succeeded", b1_sha, b1)],
+                    join_policy="all_succeeded",
+                    delivery_repo_dir=delivery_repo,
+                    delivered_ref_name="refs/oc-workflow/merges/forged-meta",
+                    container_runner=_ForgedMetadataRunner(),
+                )
+
+            # 3d. G-P1-1: Bare container & bare host verifier both run plain git merge-tree (git >= 2.38
+            #     compatible, ignoring untrusted .gitattributes merge rules deterministically)
+            union_base = root / "union_base"
+            union_base.mkdir(mode=0o700)
+            _v2_git(union_base, "init", "-q")
+            (union_base / ".gitattributes").write_text("shared.txt merge=union\n", encoding="utf-8")
+            (union_base / "shared.txt").write_text("top\n", encoding="utf-8")
+            _v2_git(union_base, "add", ".gitattributes", "shared.txt")
+            _v2_git(union_base, "commit", "-q", "-m", "init")
+            union_base_sha = _v2_git(union_base, "rev-parse", "HEAD")
+            ub1 = root / "ub1"
+            _v2_git(root, "clone", "-q", str(union_base), str(ub1))
+            (ub1 / "shared.txt").write_text("top\nfrom-b1\n", encoding="utf-8")
+            _v2_git(ub1, "add", "shared.txt")
+            _v2_git(ub1, "commit", "-q", "-m", "ub1")
+            ub1_sha = _v2_git(ub1, "rev-parse", "HEAD")
+            ub2 = root / "ub2"
+            _v2_git(root, "clone", "-q", str(union_base), str(ub2))
+            (ub2 / "shared.txt").write_text("top\nfrom-b2\n", encoding="utf-8")
+            _v2_git(ub2, "add", "shared.txt")
+            _v2_git(ub2, "commit", "-q", "-m", "ub2")
+            ub2_sha = _v2_git(ub2, "rev-parse", "HEAD")
+            with self.assertRaises(WorkflowPolicyError):
+                merge_parallel_branches_deterministic(
+                    base_repo_dir=union_base,
+                    base_commit_sha=union_base_sha,
+                    outcomes=[
+                        ParallelBranchOutcome("u1", "ship_lane", "succeeded", ub1_sha, ub1),
+                        ParallelBranchOutcome("u2", "ship_lane", "succeeded", ub2_sha, ub2),
+                    ],
+                    join_policy="all_succeeded",
+                    delivery_repo_dir=delivery_repo,
+                    delivered_ref_name="refs/oc-workflow/merges/union-conflict",
+                    container_runner=runner,
+                )
+
+            # 4. Untrusted group/world-writable, hostile sandbox, or host-state scratch_parent/delivery_repo_dir refused
+            ww_dir = root / "world_writable"
+            ww_dir.mkdir(mode=0o700)
+            os.chmod(ww_dir, 0o777)
+            try:
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._validate_host_owned_dir(ww_dir, "scratch_parent", allow_sticky_root_target=True)
+            finally:
+                os.chmod(ww_dir, 0o700)
+            # Hostile sandbox & host state exclusions (S-P2-1)
+            fake_home = root / "fake_home"
+            fake_sb = fake_home / "opencode-sandbox" / "repo"
+            fake_sb.mkdir(parents=True, mode=0o700)
+            fake_xdg = root / "xdg_cfg"
+            fake_xdg_oc = fake_xdg / "oc-sandbox"
+            fake_xdg_oc.mkdir(parents=True, mode=0o700)
+            with (
+                patch.object(sv2, "_account_home_dir", return_value=fake_home),
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(fake_xdg), "HOME": ""}, clear=False),
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._validate_host_owned_dir(fake_sb, "delivery_repo_dir")
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._validate_host_owned_dir(
+                        fake_xdg_oc, "scratch_parent", allow_sticky_root_target=True, forbid_host_state=True
+                    )
+            # Non-owner target refused when allow_sticky_root_target=False
+            real_lstat = os.lstat
+
+            def _fake_root_non_sticky(p: object, *a: object, **kw: object) -> os.stat_result:
+                st = real_lstat(p, *a, **kw)  # type: ignore[arg-type]
+                if Path(str(p)) == ww_dir:
+                    return os.stat_result(
+                        (stat.S_IFDIR | 0o755, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+                    )
+                return st
+
+            with patch.object(os, "lstat", side_effect=_fake_root_non_sticky):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._validate_host_owned_dir(ww_dir, "delivery_repo_dir")
+
+            # 5. Snapshot edge protections: FIFO, symlink, byte limit, depth limit, growing file,
+            #    commondir, missing subdirs, race swaps, post-copy alternates, symlinked lockfile
+            fifo_repo = root / "fifo_repo"
+            _v2_git(root, "clone", "-q", str(base_repo), str(fifo_repo))
+            os.mkfifo(fifo_repo / ".git" / "refs" / "evil_fifo")
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._snapshot_untrusted_git_repo_nofollow(fifo_repo, root / "snap_fifo.git", "fifo")
+
+            sym_head_repo = root / "sym_head"
+            _v2_git(root, "clone", "-q", str(base_repo), str(sym_head_repo))
+            (sym_head_repo / ".git" / "HEAD").unlink()
+            (sym_head_repo / ".git" / "HEAD").symlink_to("/etc/hostname")
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._snapshot_untrusted_git_repo_nofollow(sym_head_repo, root / "snap_sh.git", "sh")
+
+            dir_head_repo = root / "dir_head"
+            _v2_git(root, "clone", "-q", str(base_repo), str(dir_head_repo))
+            (dir_head_repo / ".git" / "HEAD").unlink()
+            (dir_head_repo / ".git" / "HEAD").mkdir()
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._snapshot_untrusted_git_repo_nofollow(dir_head_repo, root / "snap_dh.git", "dh")
+
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._snapshot_untrusted_git_repo_nofollow(
+                    base_repo, root / "snap_bytes.git", "bytes", max_copy_bytes=1
+                )
+
+            deep_repo = root / "deep_repo"
+            _v2_git(root, "clone", "-q", str(base_repo), str(deep_repo))
+            cur_d = deep_repo / ".git" / "refs"
+            for i in range(4):
+                cur_d = cur_d / f"d{i}"
+                cur_d.mkdir()
+            with patch.object(sv2, "MAX_GIT_PREFLIGHT_DEPTH", 2):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._snapshot_untrusted_git_repo_nofollow(deep_repo, root / "snap_deep.git", "deep")
+
+            commondir_repo = root / "commondir_repo"
+            _v2_git(root, "clone", "-q", str(base_repo), str(commondir_repo))
+            (commondir_repo / ".git" / "commondir").write_text("..\n", encoding="utf-8")
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._snapshot_untrusted_git_repo_nofollow(commondir_repo, root / "snap_cd.git", "cd")
+
+            missing_refs = root / "missing_refs"
+            _v2_git(root, "clone", "-q", str(base_repo), str(missing_refs))
+            shutil.rmtree(missing_refs / ".git" / "refs")
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._snapshot_untrusted_git_repo_nofollow(missing_refs, root / "snap_mr.git", "mr")
+
+            # Simulated mid-copy race errors (stat failure, dir open failure, file growth, .git swap, post-copy alternates)
+            b1_git_fd = os.open(b1 / ".git", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with patch.object(os, "lstat", side_effect=OSError("vanished")):
+                    with self.assertRaises(WorkflowPolicyError):
+                        sv2._copy_dir_tree_nofollow(
+                            b1_git_fd, root / "race_stat", "r", sv2._CopyBudget(100, 100_000)
+                        )
+                orig_open = os.open
+
+                def _fail_sub_open(path: object, flags: int, *a: object, **kw: object) -> int:
+                    if kw.get("dir_fd") is not None and (flags & os.O_DIRECTORY):
+                        raise OSError("swapped to symlink")
+                    return orig_open(path, flags, *a, **kw)  # type: ignore[arg-type]
+
+                with patch.object(os, "open", side_effect=_fail_sub_open):
+                    with self.assertRaises(WorkflowPolicyError):
+                        sv2._copy_dir_tree_nofollow(
+                            b1_git_fd, root / "race_dir", "r", sv2._CopyBudget(100, 100_000)
+                        )
+                orig_fstat = os.fstat
+
+                def _shrink_fstat(fd: int) -> os.stat_result:
+                    st = orig_fstat(fd)
+                    return os.stat_result(
+                        (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 1, st.st_atime, st.st_mtime, st.st_ctime)
+                    )
+
+                with patch.object(os, "fstat", side_effect=_shrink_fstat):
+                    with self.assertRaises(WorkflowPolicyError):
+                        sv2._copy_regular_file_nofollow(
+                            b1_git_fd, "HEAD", root / "grew_head", "r", sv2._CopyBudget(100, 100_000)
+                        )
+                with patch.object(os, "open", side_effect=OSError("dotgit swapped")):
+                    b1_root_fd = orig_open(b1, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        with self.assertRaises(WorkflowPolicyError):
+                            sv2._open_untrusted_git_dir_fd(b1_root_fd, "r", allow_bare=False)
+                    finally:
+                        os.close(b1_root_fd)
+            finally:
+                os.close(b1_git_fd)
+
+            # Post-copy alternates check catches even if pre-check was bypassed
+            with patch.object(sv2, "_check_no_git_indirection_fd", return_value=None):
+                alt_race = root / "alt_race"
+                _v2_git(root, "clone", "-q", str(base_repo), str(alt_race))
+                (alt_race / ".git" / "objects" / "info" / "alternates").write_text("/tmp\n", encoding="utf-8")
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._snapshot_untrusted_git_repo_nofollow(alt_race, root / "snap_alt.git", "alt")
+
+            # _open_allowed_root_symlink helper: canonical root-owned symlink allowed, non-canonical/non-root refused
+            fake_lnk_root = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+            fake_lnk_user = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 1000, 1000, 0, 0, 0, 0))
+            with (
+                patch.object(os, "lstat", return_value=fake_lnk_root),
+                patch.object(os, "readlink", return_value="var/home"),
+                patch.object(sv2, "_open_dir_nofollow_from_root", return_value=os.open("/tmp", os.O_RDONLY | os.O_DIRECTORY)),
+            ):
+                fd_ok = sv2._open_allowed_root_symlink("home", "x", OSError("eloop"))
+                os.close(fd_ok)
+            with (
+                patch.object(os, "lstat", return_value=fake_lnk_root),
+                patch.object(os, "readlink", return_value="/evil/target"),
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._open_allowed_root_symlink("home", "x", OSError("eloop"))
+            with patch.object(os, "lstat", return_value=fake_lnk_user):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._open_allowed_root_symlink("tmp", "x", OSError("eloop"))
+            # _open_dir_nofollow_from_root invokes _open_allowed_root_symlink on root OSError
+            real_open = os.open
+
+            def _eloop_first(path: object, flags: int, *a: object, **kw: object) -> int:
+                if path == "tmp" and kw.get("dir_fd") is not None:
+                    raise OSError("eloop")
+                return real_open(path, flags, *a, **kw)  # type: ignore[arg-type]
+
+            with (
+                patch.object(os, "open", side_effect=_eloop_first),
+                patch.object(sv2, "_open_allowed_root_symlink", side_effect=lambda p, l, e: real_open("/tmp", os.O_RDONLY | os.O_DIRECTORY)),
+            ):
+                fd_t = sv2._open_dir_nofollow_from_root(Path("/tmp"), "t")
+                os.close(fd_t)
+
+            # _lock_delivery_repo refuses symlinked lockfile, symlinked .git, and times out on held lock (G-P3-3)
+            sym_lock_del = root / "sym_lock.git"
+            sym_lock_del.mkdir(mode=0o700)
+            _v2_git(sym_lock_del, "init", "--bare", "-q")
+            (sym_lock_del / ".oc-workflow-delivery.lock").symlink_to(root / "target")
+            with self.assertRaises(WorkflowPolicyError):
+                with sv2._lock_delivery_repo(sym_lock_del):
+                    pass
+            sym_dotgit = root / "sym_dotgit"
+            sym_dotgit.mkdir(mode=0o700)
+            (sym_dotgit / ".git").symlink_to(sym_lock_del)
+            with self.assertRaises(WorkflowPolicyError):
+                with sv2._lock_delivery_repo(sym_dotgit):
+                    pass
+            lock_timeout_del = root / "lock_timeout.git"
+            lock_timeout_del.mkdir(mode=0o700)
+            _v2_git(lock_timeout_del, "init", "--bare", "-q")
+            mono_vals = iter([100.0, 100.1, 102.0])
+            with (
+                patch.object(sv2.fcntl, "flock", side_effect=BlockingIOError),
+                patch.object(sv2.time, "monotonic", side_effect=lambda: next(mono_vals)),
+                patch.object(sv2.time, "sleep", return_value=None),
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    with sv2._lock_delivery_repo(lock_timeout_del, timeout_s=1):
+                        pass
+
+            # _cleanup_scratch_tree cleans mode-0000 real subdirs/files inside out_dir WITHOUT touching symlink targets (S-P1-1)
+            victim_file = root / "victim_file.txt"
+            victim_file.write_text("keep-mode\n", encoding="utf-8")
+            os.chmod(victim_file, 0o444)
+            victim_dir = root / "victim_dir"
+            victim_dir.mkdir(mode=0o700)
+            os.chmod(victim_dir, 0o555)
+            try:
+                perm_scratch = root / "perm_scratch"
+                perm_out = perm_scratch / "out"
+                perm_sub = perm_out / "sub"
+                perm_sub_ok = perm_out / "sub_ok"
+                perm_sub.mkdir(parents=True, mode=0o700)
+                perm_sub_ok.mkdir(parents=True, mode=0o700)
+                perm_file = perm_sub / "locked.txt"
+                perm_file.write_text("x", encoding="utf-8")
+                (perm_out / "sym_to_file").symlink_to(victim_file)
+                (perm_out / "sym_to_dir").symlink_to(victim_dir)
+                os.chmod(perm_file, 0o000)
+                os.chmod(perm_sub, 0o000)
+                os.chmod(perm_out, 0o000)
+                sv2._cleanup_scratch_tree(perm_scratch)
+                self.assertFalse(perm_scratch.exists())
+                self.assertEqual(stat.S_IMODE(os.lstat(victim_file).st_mode), 0o444)
+                self.assertEqual(stat.S_IMODE(os.lstat(victim_dir).st_mode), 0o555)
+            finally:
+                os.chmod(victim_dir, 0o700)
+                os.chmod(victim_file, 0o600)
+
+            # S-P2-1: dst_path.open("wb") error in _copy_regular_file_nofollow MUST NOT double-close src fd!
+            b1_git_fd_err = os.open(b1 / ".git", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with patch.object(Path, "open", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError) as dst_err:
+                        sv2._copy_regular_file_nofollow(
+                            b1_git_fd_err, "HEAD", root / "dst_fail", "r", sv2._CopyBudget(100, 100_000)
+                        )
+                    self.assertIn("disk full", str(dst_err.exception))
+            finally:
+                os.close(b1_git_fd_err)
+
+            # S-P2-1: non-FileNotFoundError from os.lstat(".git") closes repo_fd cleanly
+            with patch.object(os, "lstat", side_effect=PermissionError("denied")):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._open_delivery_lock_dir_fd(delivery_repo)
+
+            # _cleanup_scratch_tree handles symlink at out_dir safely without following
+            sym_scratch = root / "sym_scratch"
+            sym_scratch.mkdir(mode=0o700)
+            (sym_scratch / "out").symlink_to(victim_dir)
+            os.chmod(victim_dir, 0o555)
+            try:
+                sv2._cleanup_scratch_tree(sym_scratch)
+                self.assertFalse(sym_scratch.exists())
+                self.assertEqual(stat.S_IMODE(os.lstat(victim_dir).st_mode), 0o555)
+            finally:
+                os.chmod(victim_dir, 0o700)
+
+            # _parse_container_merge_result catches OSError (e.g. chmod 000)
+            unreadable_out = root / "unreadable_out"
+            unreadable_out.mkdir(mode=0o700)
+            unreadable_res = unreadable_out / "result.json"
+            unreadable_res.write_text("{}", encoding="utf-8")
+            with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._parse_container_merge_result(unreadable_out, expected_branch_ids=[])
+
+            # Verify extra error branches in _verify_delivered_merge_chain_in_host_repo / _init_clean_bare_verify_repo / delivery fetch:
+            ok0 = subprocess.CompletedProcess(["git"], 0, stdout="", stderr="")
+            fail1 = subprocess.CompletedProcess(["git"], 1, stdout="", stderr="err")
+            with patch.object(sv2, "_run_host_delivery_git", return_value=fail1):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._init_clean_bare_verify_repo(root / "bad_init.git", timeout_s=10)
+            with patch.object(sv2, "_run_host_delivery_git", side_effect=[ok0, fail1]):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._verify_delivered_merge_chain_in_host_repo(
+                        delivery_repo, head_sha="a" * 40, expected_base_sha="b" * 40,
+                        expected_branches=[("x", "c" * 40)], timeout_s=10,
+                    )
+            with patch.object(
+                sv2, "_run_host_delivery_git",
+                side_effect=[ok0, subprocess.CompletedProcess(["git"], 0, stdout="1 2 3\n4 5 6\n", stderr="")],
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._verify_delivered_merge_chain_in_host_repo(
+                        delivery_repo, head_sha="a" * 40, expected_base_sha="b" * 40,
+                        expected_branches=[("x", "c" * 40)], timeout_s=10,
+                    )
+            with patch.object(
+                sv2, "_run_host_delivery_git",
+                side_effect=[ok0, subprocess.CompletedProcess(["git"], 0, stdout="a b c\n", stderr=""), fail1],
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._verify_delivered_merge_chain_in_host_repo(
+                        delivery_repo, head_sha="a" * 40, expected_base_sha="b" * 40,
+                        expected_branches=[("x", "c" * 40)], timeout_s=10,
+                    )
+            with patch.object(
+                sv2, "_run_host_delivery_git",
+                side_effect=[ok0, ok0, ok0, fail1],
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._verify_delivered_merge_chain_in_host_repo(
+                        delivery_repo, head_sha="a" * 40, expected_base_sha="b" * 40,
+                        expected_branches=[("x", "c" * 40)], timeout_s=10,
+                    )
+            with patch.object(sv2, "_run_host_delivery_git", return_value=fail1):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._verify_single_merge_step_tree(
+                        delivery_repo, branch_id="a", commit_oid="a" * 40,
+                        parent1="b" * 40, parent2="c" * 40, timeout_s=10,
+                    )
+            # Delivery import failure and staged_head mismatch branches
+            good_out = root / "good_out"
+            good_out.mkdir(mode=0o700)
+            base_tree = _v2_git(base_repo, "rev-parse", "HEAD^{tree}")
+            _v2_git(base_repo, "update-ref", "refs/heads/merged", base_sha)
+            _v2_git(base_repo, "bundle", "create", str(good_out / "merged.bundle"), "refs/heads/merged")
+            (good_out / "result.json").write_text(
+                json.dumps({"merged_branch_ids": [], "merged_commit_sha": base_sha, "merged_tree_oid": base_tree}),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(sv2, "_verify_bundle_in_clean_repo", return_value=None),
+                patch.object(sv2, "_run_host_delivery_git", side_effect=[fail1, ok0]),
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._deliver_verified_bundle_to_host_repo(
+                        delivery_repo_dir=delivery_repo, out_dir=good_out, delivered_ref_name=None,
+                        expected_base_sha=base_sha, expected_branches=(), max_bundle_bytes=65536, timeout_s=10,
+                    )
+            with (
+                patch.object(sv2, "_verify_bundle_in_clean_repo", return_value=None),
+                patch.object(
+                    sv2, "_run_host_delivery_git",
+                    side_effect=[ok0, subprocess.CompletedProcess(["git"], 0, stdout="0" * 40, stderr=""), ok0],
+                ),
+            ):
+                with self.assertRaises(WorkflowPolicyError):
+                    sv2._deliver_verified_bundle_to_host_repo(
+                        delivery_repo_dir=delivery_repo, out_dir=good_out, delivered_ref_name=None,
+                        expected_base_sha=base_sha, expected_branches=(), max_bundle_bytes=65536, timeout_s=10,
+                    )
+            # _fd_relpath_exists_nofollow catches missing parent segment cleanly (branch coverage)
+            b1_root_fd2 = os.open(b1, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                self.assertFalse(sv2._fd_relpath_exists_nofollow(b1_root_fd2, "no_such_dir/leaf"))
+            finally:
+                os.close(b1_root_fd2)
+            # allow_bare=True on empty non-git dir fails closed
+            empty_dir = root / "empty_bare"
+            empty_dir.mkdir()
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._snapshot_untrusted_git_repo_nofollow(
+                    empty_dir, root / "snap_eb.git", "eb", allow_bare=True
+                )
+            # _verify_expected_merge_step rejects mismatched parents
+            with self.assertRaises(WorkflowPolicyError):
+                sv2._verify_expected_merge_step(
+                    delivery_repo,
+                    branch_id="x",
+                    forward_lines=["a" * 40 + " " + "d" * 40 + " " + "c" * 40],
+                    step_idx=0,
+                    current_oid="b" * 40,
+                    expected_branch_sha="c" * 40,
+                    timeout_s=10,
+                )
+
+    def test_snapshot_streaming_entry_limit_refuses_before_materializing_or_sorting(self) -> None:
+        from unittest.mock import patch
+        import oc_workflow.statechart_v2 as sv2
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            big_dir = root / "many_entries"
+            big_dir.mkdir()
+            for i in range(25):
+                (big_dir / f"entry_{i:02d}").write_text("x", encoding="utf-8")
+
+            real_scandir = os.scandir
+            yielded = 0
+
+            class _CountingScandir:
+                def __init__(self, path: int) -> None:
+                    self._inner = real_scandir(path)
+
+                def __enter__(self) -> "_CountingScandir":
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    self._inner.__exit__(*args)
+
+                def __iter__(self) -> "_CountingScandir":
+                    return self
+
+                def __next__(self) -> os.DirEntry[str]:
+                    nonlocal yielded
+                    item = next(self._inner)
+                    yielded += 1
+                    return item
+
+            src_fd = os.open(big_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                budget = sv2._CopyBudget(entries_left=3, bytes_left=1024 * 1024)
+                with (
+                    patch("os.listdir", side_effect=AssertionError("must not call os.listdir")),
+                    patch("os.scandir", side_effect=_CountingScandir),
+                ):
+                    with self.assertRaises(WorkflowPolicyError) as ctx:
+                        sv2._copy_dir_tree_nofollow(src_fd, root / "dst_stream", "stream_test", budget)
+                self.assertIn("entry limit exceeded", str(ctx.exception))
+                # Streaming stops immediately on entry 4 (entries_left + 1), never reading all 25 entries.
+                self.assertEqual(yielded, 4)
+            finally:
+                os.close(src_fd)
+
+            # Nested sibling exhaustion still exercises _CopyBudget.consume_entry directly.
+            nested_dir = root / "nested_budget"
+            (nested_dir / "a_sub").mkdir(parents=True)
+            (nested_dir / "a_sub" / "inner").write_text("x", encoding="utf-8")
+            (nested_dir / "z_file").write_text("y", encoding="utf-8")
+            nested_fd = os.open(nested_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                budget2 = sv2._CopyBudget(entries_left=2, bytes_left=1024 * 1024)
+                with self.assertRaises(WorkflowPolicyError) as ctx2:
+                    sv2._copy_dir_tree_nofollow(nested_fd, root / "dst_nested", "nested_test", budget2)
+                self.assertIn("entry limit exceeded", str(ctx2.exception))
+            finally:
+                os.close(nested_fd)
+
+            # Deep nesting (1100 levels including mode-0o000 dirs and external symlink) tears down iteratively
+            # with O(N) os.open calls and O(1) FDs under a lowered recursion limit (proving linear work and
+            # zero recursion on Python 3.11+, closing S-P2-4).
+            import sys
+
+            deep_outside = root / "deep_outside_555"
+            deep_outside.mkdir(mode=0o555)
+            deep_scratch = Path(tempfile.mkdtemp(prefix="oc-wf-deep-test-"))
+            old_limit = sys.getrecursionlimit()
+            real_os_open = os.open
+            deep_open_calls = 0
+
+            def _counting_open(*args: object, **kwargs: object) -> int:
+                nonlocal deep_open_calls
+                deep_open_calls += 1
+                return real_os_open(*args, **kwargs)  # type: ignore[arg-type]
+
+            try:
+                cur = deep_scratch / "out"
+                cur.mkdir(parents=True)
+                (cur / "ext_sym").symlink_to(deep_outside)
+                deep_dirs: list[Path] = []
+                for _ in range(1100):
+                    cur = cur / "d"
+                    cur.mkdir()
+                    deep_dirs.append(cur)
+                (cur / "leaf.txt").write_text("x", encoding="utf-8")
+                for locked in reversed(deep_dirs[::50]):
+                    os.chmod(locked, 0o000)
+                sys.setrecursionlimit(200)
+                with patch("os.open", side_effect=_counting_open):
+                    sv2._cleanup_scratch_tree(deep_scratch)
+            finally:
+                sys.setrecursionlimit(old_limit)
+                if deep_scratch.exists():
+                    sv2._cleanup_scratch_tree(deep_scratch)
+            self.assertFalse(deep_scratch.exists())
+            self.assertEqual(os.lstat(deep_outside).st_mode & 0o777, 0o555)
+            # Linear bound: O(N) opens (~2 * 1100), not O(D^2) (>1,200,000).
+            self.assertLessEqual(
+                deep_open_calls,
+                3 * 1100 + 20,
+                f"Expected linear O(N) os.open calls for 1100 levels, got {deep_open_calls}",
+            )
+
+            # G-P3-6: swapping a just-unlocked child dir for a symlink right before _teardown_dir_tree_nofollow
+            # opens it for scanning MUST be refused via O_NOFOLLOW and leave outside target untouched.
+            swap_outside = root / "swap_outside"
+            swap_outside.mkdir(mode=0o700)
+            swap_sentinel = swap_outside / "sentinel.txt"
+            swap_sentinel.write_text("keep-me", encoding="utf-8")
+            swap_scratch = Path(tempfile.mkdtemp(prefix="oc-wf-swap-test-"))
+            try:
+                swap_out = swap_scratch / "out"
+                victim = swap_out / "victim_dir"
+                victim.mkdir(parents=True)
+                swapped = False
+
+                def _swap_before_scan_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+                    nonlocal swapped
+                    if (
+                        not swapped
+                        and path == "victim_dir"
+                        and (flags & os.O_PATH) == 0
+                        and "dir_fd" in kwargs
+                    ):
+                        swapped = True
+                        os.rmdir(victim)
+                        victim.symlink_to(swap_outside)
+                    return real_os_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+                with (
+                    patch("os.open", side_effect=_swap_before_scan_open),
+                    self.assertLogs("oc_workflow.statechart_v2", level="WARNING"),
+                    self.assertRaises(WorkflowPolicyError) as ctx_sw,
+                ):
+                    sv2._cleanup_scratch_tree(swap_scratch)
+                self.assertTrue(swapped)
+                self.assertEqual(ctx_sw.exception.code, "PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE")
+                self.assertTrue(swap_sentinel.exists())
+                self.assertEqual(swap_sentinel.read_text(encoding="utf-8"), "keep-me")
+            finally:
+                if swap_scratch.exists():
+                    sv2._cleanup_scratch_tree(swap_scratch)
+            self.assertFalse(swap_scratch.exists())
+
+            # Bounded cleanup refusal & incomplete retirement reporting: exceeding max_entries refuses
+            # and reports warning + WorkflowPolicyError (and returns reason without masking when raise_on_incomplete=False).
+            bound_scratch = Path(tempfile.mkdtemp(prefix="oc-wf-bound-test-"))
+            try:
+                bound_out = bound_scratch / "out"
+                bound_out.mkdir(parents=True)
+                for i in range(10):
+                    (bound_out / f"f_{i}").write_text("x", encoding="utf-8")
+                with self.assertLogs("oc_workflow.statechart_v2", level="WARNING") as cm_log:
+                    with self.assertRaises(WorkflowPolicyError) as ctx_b:
+                        sv2._cleanup_scratch_tree(bound_scratch, max_entries=4)
+                self.assertEqual(ctx_b.exception.code, "PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE")
+                self.assertIn("Incomplete scratch retirement", str(ctx_b.exception))
+                self.assertIn("entry limit exceeded", str(ctx_b.exception))
+                self.assertTrue(any("Incomplete scratch retirement" in m for m in cm_log.output))
+                # With raise_on_incomplete=False, returns failure reason without masking a primary error
+                reason_nomask = sv2._cleanup_scratch_tree(
+                    bound_scratch, max_entries=2, raise_on_incomplete=False
+                )
+                self.assertIsNotNone(reason_nomask)
+                self.assertIn("entry limit exceeded", str(reason_nomask))
+            finally:
+                if bound_scratch.exists():
+                    sv2._cleanup_scratch_tree(bound_scratch)
+            self.assertFalse(bound_scratch.exists())
+
+            # G-P3-6: _cleanup_scratch_tree passes ignore_errors=False to real shutil.rmtree so an
+            # unremovable host subdir (real 0o500 dir containing a file) surfaces PermissionError.
+            no_out_scratch = Path(tempfile.mkdtemp(prefix="oc-wf-noout-test-"))
+            ro_parent = no_out_scratch / "ro_parent"
+            try:
+                ro_parent.mkdir(mode=0o700)
+                (ro_parent / "child.txt").write_text("locked", encoding="utf-8")
+                os.chmod(ro_parent, 0o500)
+                with (
+                    self.assertLogs("oc_workflow.statechart_v2", level="WARNING"),
+                    self.assertRaises(WorkflowPolicyError) as ctx_rm,
+                ):
+                    sv2._cleanup_scratch_tree(no_out_scratch)
+                self.assertEqual(ctx_rm.exception.code, "PARALLEL_BRANCH_SCRATCH_RETIREMENT_INCOMPLETE")
+                self.assertIn("Incomplete scratch retirement", str(ctx_rm.exception))
+            finally:
+                if ro_parent.exists():
+                    os.chmod(ro_parent, 0o700)
+                if no_out_scratch.exists():
+                    sv2._cleanup_scratch_tree(no_out_scratch)
+            self.assertFalse(no_out_scratch.exists())
+
+            # _chmod_dir_nofollow pins real directories via O_PATH and never follows symlinks.
+            outside_dir = root / "outside_555"
+            outside_dir.mkdir(mode=0o555)
+            race_scratch = root / "race_scratch"
+            race_out = race_scratch / "out"
+            race_out.mkdir(parents=True)
+            (race_out / "sym_dir").symlink_to(outside_dir)
+            (race_out / "locked_dir").mkdir(mode=0o000)
+            chmod_targets: list[object] = []
+            real_chmod = os.chmod
+
+            def _record_chmod(path: object, mode: int, **kwargs: object) -> None:
+                chmod_targets.append((path, kwargs))
+                real_chmod(path, mode, **kwargs)  # type: ignore[arg-type]
+
+            with patch("os.chmod", side_effect=_record_chmod):
+                sv2._cleanup_scratch_tree(race_scratch)
+            self.assertFalse(race_scratch.exists())
+            self.assertEqual(os.lstat(outside_dir).st_mode & 0o777, 0o555)
+            self.assertTrue(
+                all(isinstance(p, str) and p.startswith("/proc/self/fd/") and not kw for p, kw in chmod_targets),
+                f"Expected only /proc/self/fd/ chmods, got {chmod_targets!r}",
+            )
+
+            # _account_home_dir falls back to $HOME when uid is absent from passwd DB.
+            with patch("pwd.getpwuid", side_effect=KeyError("missing")), patch.dict(
+                os.environ, {"HOME": str(root)}
+            ):
+                self.assertEqual(sv2._account_home_dir(), root)
 
 
 # --- Wave 2C host-generated tables & allowlisted Mermaid diagram ---

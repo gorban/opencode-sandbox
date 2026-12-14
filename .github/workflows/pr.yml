@@ -7,6 +7,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: ci-pr-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 defaults:
   run:
     shell: bash
@@ -27,10 +31,9 @@ jobs:
           checked_sha=$(git rev-parse --verify HEAD)
           [[ "$checked_sha" == "$GITHUB_SHA" ]]
           printf 'Checked merge SHA %s\n' "$checked_sha"
-          exec python3 -B tools/ci/run.py tests
+          exec python3 -B tools/ci/run.py tests --jobs auto
 
   quality:
-    needs: tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

@@ -1185,6 +1185,57 @@ def _require_nonneg_seq(val: Any) -> int:
     return val
 
 
+def _stored_badge_for_trust_class(
+    tc_val: str | None, src_role: str | None, *, tc_valid: bool, is_system_alert: bool
+) -> str | None:
+    if not (tc_valid and tc_val):
+        return None
+    if is_system_alert and src_role == CoordRole.WORKFLOW.value:
+        return ProvenanceBadge.WORKFLOW.value
+    return _TRUST_CLASS_TO_BADGE[TrustClass(tc_val)].value
+
+
+def _resolve_event_provenance(
+    tc_val: str | None,
+    src_role: str | None,
+    src_actor: str | None,
+) -> tuple[bool, str | None, str | None, str | None, int, bool, bool, str | None]:
+    tc_valid = tc_val in _TRUST_AUTHORITY_RANK
+    is_system_alert = tc_val == TrustClass.SYSTEM_ALERT.value
+    sys_alert_role_ok = (not is_system_alert) or (src_role == CoordRole.WORKFLOW.value)
+    stored_badge = _stored_badge_for_trust_class(
+        tc_val, src_role, tc_valid=tc_valid, is_system_alert=is_system_alert
+    )
+    actor_verified = src_actor if (tc_valid and sys_alert_role_ok and src_actor is not None) else None
+    if actor_verified is not None:
+        return (
+            tc_valid,
+            stored_badge,
+            actor_verified,
+            stored_badge,
+            _TRUST_AUTHORITY_RANK.get(tc_val or "", 0),
+            tc_val not in _TRUSTED_TRUST_CLASSES,
+            False,
+            None,
+        )
+    if not tc_valid:
+        anomaly_reason = "invalid_or_missing_badge"
+    elif not sys_alert_role_ok:
+        anomaly_reason = "invalid_system_alert_role"
+    else:
+        anomaly_reason = "invalid_envelope_actor"
+    return (
+        tc_valid,
+        stored_badge,
+        None,
+        ProvenanceBadge.SANDBOX_LOCAL_UNVERIFIED.value,
+        0,
+        True,
+        True,
+        anomaly_reason,
+    )
+
+
 def _project_event_log_row(
     row: Mapping[str, Any], *, sandbox_addr: str, incarnation_id: str, thread_id: str
 ) -> ProjectedThreadEvent:
@@ -1211,25 +1262,16 @@ def _project_event_log_row(
         row[_COL_CREATED_AT], row[_COL_CREATED_AT_MALFORMED]
     )
     tc_val, bad_tc_chars = sanitize_optional_ref(row["trust_class"])
-    tc_valid = tc_val in _TRUST_AUTHORITY_RANK
-    stored_badge = (
-        _TRUST_CLASS_TO_BADGE[TrustClass(tc_val)].value if tc_valid and tc_val else None
-    )
-    actor_verified = src_actor if (tc_valid and src_actor is not None) else None
-    if actor_verified is not None:
-        eff_badge: str | None = stored_badge
-        auth_rank = _TRUST_AUTHORITY_RANK.get(tc_val or "", 0)
-        untrusted = tc_val not in _TRUSTED_TRUST_CLASSES
-        prov_anomaly = False
-        anomaly_reason: str | None = None
-    else:
-        eff_badge = ProvenanceBadge.SANDBOX_LOCAL_UNVERIFIED.value
-        auth_rank = 0
-        untrusted = True
-        prov_anomaly = True
-        anomaly_reason = (
-            "invalid_envelope_actor" if tc_valid else "invalid_or_missing_badge"
-        )
+    (
+        tc_valid,
+        stored_badge,
+        actor_verified,
+        eff_badge,
+        auth_rank,
+        untrusted,
+        prov_anomaly,
+        anomaly_reason,
+    ) = _resolve_event_provenance(tc_val, src_role, src_actor)
     malformed = any(
         (
             bad_utf8,

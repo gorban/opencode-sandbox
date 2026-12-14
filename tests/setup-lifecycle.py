@@ -770,6 +770,7 @@ set -euo pipefail
 CHROME=chrome CHROME_IMG=chrome-image CHROME_MEM=1g CHROMEVOL=retained-profile
 POD=retained-pod POLDIR=$PWD SCRIPT_REAL=$1 WL=$PWD/test-wayland INST=test ILABEL=test NOKEY=0 MANAGED_MODE=0
 log() { :; }
+ensure_seccomp() { SECCOMP=$PWD/seccomp-fixture.json HARDENING=seccomp-fixture-core0; }
 cstate() { printf 'running\n'; }
 detect_keys() { printf '/dev/hidraw-fixture|test-key|test-id\n'; printf 'detect\n' >> trace; }
 fido_device_nodes() { cut -d'|' -f1; }
@@ -787,6 +788,7 @@ pm() {
     *) return 97 ;;
   esac
 }
+pm_pod() { pm "$@"; }
 for CHROMIUM_MODE in headless headless wayland wayland headless headless; do
 '''
         with tempfile.TemporaryDirectory() as temporary:
@@ -826,13 +828,13 @@ class LaunchHandoffTests(unittest.TestCase):
 pm() { printf '%064d\\n' 1; }
 release_launch_guards() { : > "$REPLACED"; }
 log() { :; }; die() { exit 2; }
-AGENT=shared-name POD=p ILABEL=i LEVEL=l AGENT_MEM=1 SB=/sandbox HOMEVOL=v CWD=. AGENT_IMG=img
+AGENT=shared-name POD=p ILABEL=i LEVEL=l AGENT_MEM=1 SB=/sandbox HOMEVOL=v CWD=. AGENT_IMG=img POD_PASTA_CONF=/tmp/pasta-p.conf
 envargs=(); H=("$HOST")
 '''
             env={**os.environ,'HOST':str(host),'OBSERVED':str(observed),'REPLACED':str(replaced)}
             result=subprocess.run(['bash','-c',prefix+launch],env=env,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=5)
             self.assertEqual(result.returncode,0,result.stderr)
-            self.assertEqual(observed.read_text().strip(),'podman start -ai '+('0'*63+'1'))
+            self.assertEqual(observed.read_text().strip(),'env CONTAINERS_CONF_OVERRIDE=/tmp/pasta-p.conf podman start -ai '+('0'*63+'1'))
 
 
 class AgentGuardTests(unittest.TestCase):
