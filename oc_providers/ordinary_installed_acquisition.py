@@ -27,7 +27,9 @@ from .ordinary_entry_codec import (
     encode_ordinary_launch_intent,
     parse_ordinary_launch_args,
 )
-from .ordinary_entry_transport import _Iovec, _MessageHeader, _layout_matches, _native_calls
+from .ordinary_entry_transport import (
+    OrdinaryEntryTransportRefused, _Iovec, _MessageHeader, _layout_matches, _native_calls, receive_ordinary_request,
+)
 from .ordinary_installed_client import (
     OrdinaryInstalledClientRefused,
     _InstalledEntryScope,
@@ -1982,6 +1984,8 @@ class _EnrolledController:
         self._creator, self._pid = current_thread(), os.getpid()
         self._used = self._active = self._denied = False
         self._pending_denial = False
+        self._accepted = False
+        self._transfer = self._registration = None
         self._cell, self._submitted, self._fence = cell, submitted_ns, fence
         self._association, self._supervisor, self._ingress, self._ledger = association, supervisor, ingress, ledger
         self._policy = None
@@ -2071,6 +2075,7 @@ class _EnrolledController:
         seal = self._present(argv)
         child = self._start(seal, argv)
         match, raw = self._read(child)
+        self._registration = match
         command = match.command(seal)
         _issuer_check(self._call(self._ledger.attach, self._cell, match, command, raw))
         continuation = _IssuerContinuation(command, match.control, match.pin, self._ledger, self._fence)
@@ -2093,19 +2098,37 @@ class _EnrolledController:
             with cleanup:
                 _issuer_check(self._ledger.deny(self._cell))
 
+    def _reject_transfer(self, cleanup):
+        # Drain before denying the shared clock. A delivered grant may still
+        # have a valid STOP interval even when the handoff itself failed.
+        with cleanup:
+            self._transfer._shutdown()
+        with cleanup:
+            self._deny()
+
     def _finish(self, success):
         cleanup = _IssuerCleanup()
+        transfer = self._transfer
         try:
-            if not success:
+            if not success and transfer is not None:
+                self._reject_transfer(cleanup)
+            elif not success:
                 with cleanup:
                     self._deny()
             self._confirm_denial(cleanup)
             with cleanup:
                 _issuer_check(self._ingress.reconcile(self._cell))
             self._confirm_denial(cleanup)
+            if transfer is not None and not transfer._ready():
+                self._reject_transfer(cleanup)
             with cleanup:
                 _issuer_check(self._ledger.finish_invocation(self._cell))
             self._confirm_denial(cleanup)
+            accepted = success and not cleanup.failed and not self._denied
+            if transfer is None:
+                self._accepted = accepted
+            elif not transfer._handoff(accepted):
+                self._reject_transfer(cleanup)
         finally:
             self._active = False
         return cleanup
@@ -2349,6 +2372,430 @@ class _DataDisposition(Enum):
     SOCKET_CLOSED = auto()
     VOID = auto()
     UNKNOWN = auto()
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _StagedTransfer:
+    """Original objects retained by the ledger, including the now historical client pin."""
+
+    binding: _IssuerBootstrapBinding
+    pair: _IssuerPair
+    wire: bytes
+    client_pin: _DescriptorPin
+    retained_pin: _DescriptorPin
+    retained: socket.socket
+
+    def verify(self, raw, now):
+        pair = self.pair
+        _issuer_check(pair.client_pin is self.client_pin and pair.retained_pin is self.retained_pin)
+        _issuer_check(pair.retained is self.retained and _pinned_socket(self.retained, self.retained_pin))
+        _issuer_check(pair.client.fileno() == -1 and pair.attempt_id == self.binding.expected_attempt_id)
+        _issuer_check(_issuer_bootstrap_matches(self.binding, raw, self.wire, now))
+
+
+def _exchange_packet(layout, values):
+    fields = {name: values[name] for name in layout.fields}
+    wire = _encode_wire(layout, fields)
+    _issuer_check(type(wire) is bytes)
+    return wire
+
+
+class _IssuerExchange:
+    """One ledger-owned R5 exchange. No discovery or caller-visible success receipt.
+
+    The authorizing ledger constructs this under the controller fence before
+    sending the grant. Its exchange_current snapshot must independently bind
+    this holder, command, pair, registration, recipient, generation, continuity
+    and clock domain. The committed form also requires the finished handoff.
+    Snapshot and fence allocation ports are bounded, nonblocking operations.
+    The external supervisor retains STOP authority and all settlement duties.
+    """
+
+    def __init__(self, controller, match, command, raw, binding, pair):
+        _issuer_check(type(controller) is _EnrolledController)
+        controller._owner()
+        _issuer_check(controller._active and controller._transfer is None and controller._fence.locked())
+        _record(match, _RegisteredMatch)
+        _record(command, _MatchedCommand)
+        _record(binding, _IssuerBootstrapBinding)
+        _record(pair, _IssuerPair)
+        _record(binding.approval, _EntryApproval)
+        _record(match.child, _HeldChild)
+        _record(match.child.creation_handle, _CreationHandle)
+        _record(match.child.seal, _InvocationSeal)
+        _record(match.child.seal.snapshot, _InvocationSnapshot)
+        _record(match.child.seal.display, _InvocationDisplay)
+        _issuer_check(match is controller._registration)
+        self._controller, self._cell = controller, controller._cell
+        self._ledger, self._fence = controller._ledger, controller._fence
+        self._clock, self._policy = controller._clock, controller._policy
+        self._creator, self._pid = current_thread(), os.getpid()
+        self._child, self._match, self._command, self._raw = match.child, match, command, raw
+        self._creation = self._child.creation_handle
+        self._pin, self._control = match.pin, match.control
+        self._registered = controller._ingress.registered
+        self._held = controller._supervisor.held
+        self._current_attempt = self._ledger.exchange_current
+        self._stop = self._ledger.stop_exchange
+        self._allocate = self._ledger.allocate_fence
+        _issuer_check(all(callable(port) for port in (
+            self._registered, self._held, self._current_attempt, self._stop, self._allocate,
+        )))
+        _issuer_check(match.cell is self._cell and match.command(self._child.seal) == command)
+        match.quiet(self._child)
+        pair.verify(self._pin)
+        request = _decode_wire(_BOOTSTRAP_REQUEST, raw)
+        _issuer_check(request is not None)
+        expected, wire = _issue_bootstrap(
+            command, raw, request, pair, binding.issued_boottime_ns, self._policy, binding.frontend_action_sha256,
+        )
+        _issuer_check(_issuer_bootstrap_matches(binding, raw, wire, self._clock.sample()))
+        _issuer_check(binding == expected and command.matched_ns <= binding.issued_boottime_ns)
+        self._transfer = _StagedTransfer(binding, pair, wire, pair.client_pin, pair.retained_pin, pair.retained)
+        self._grant = _decode_wire(_BOOTSTRAP_GRANT, wire)
+        self._lease = self._limit = binding.lease_deadline_boottime_ns
+        self._native, self._custody = _ControlNative(), _ReceiveCustody()
+        self._staged = self._used = self._denied = False
+        self._reader = Lock()
+        self._decision = Lock()
+        self._stopped = self._write_uncertain = False
+        self._settlement_pending = False
+        self._loan = _DataDisposition.LIVE
+        self._sequence, self._outbox = 1, []
+        self._current = self._consumption = self._confirmation = None
+        controller._transfer = self
+
+    def _process(self):
+        _issuer_check(self._pid == self._controller._pid == os.getpid())
+
+    def _owner(self):
+        self._process()
+        _issuer_check(self._creator is current_thread())
+        self._controller._owner()
+
+    def _ready(self):
+        return self._staged and not self._denied
+
+    def _handoff(self, accepted):
+        # Serialize only the decision with the supervisor latch. Never call
+        # a port or acquire the ledger fence while holding this lock.
+        with self._decision:
+            self._controller._accepted = accepted and self._ready()
+            if self._controller._accepted:
+                self._controller._active = False
+            return self._controller._accepted
+
+    def _live(self):
+        self._owner()
+        _issuer_check(self._controller._clock is self._clock and self._controller._ledger is self._ledger)
+        _issuer_check(not self._denied and not self._controller._denied)
+        _issuer_check(self._controller._transfer is self and self._controller._fence is self._fence)
+
+    def _snapshot(self, port, *args):
+        self._live()
+        result = port(*args)
+        self._live()
+        return result
+
+    def _check(self, *, committed=True):
+        _issuer_check(self._snapshot(self._current_attempt, self, self._transfer, committed))
+        _issuer_check(self._snapshot(self._ledger.current, self._command))
+        policy = self._snapshot(self._ledger.origin_policy)
+        _issuer_check(self._command.checked_policy(policy) == self._policy)
+        _issuer_check(self._snapshot(self._registered, self._cell, self._match))
+        _issuer_check(self._snapshot(self._held, self._child, self._creation))
+        _issuer_check(self._match.control is self._control and self._match.pin is self._pin)
+        self._match.verify(self._child)
+        now = self._clock.sample(limit=self._limit)
+        self._transfer.verify(self._raw, now)
+        self._live()
+        return self._clock.sample(limit=self._limit)
+
+    def _enter(self):
+        self._owner()
+        # Never acquire the nonrecursive fence from a reentrant callback.
+        if not self._reader.acquire(False):
+            self._denied = True
+            raise OrdinaryInstalledClientRefused()
+        if self._used or self._denied:
+            self._reader.release()
+            self.stop()
+            raise OrdinaryInstalledClientRefused()
+
+    def stage(self, binding, pair):
+        """Ledger.publish only, under the original fence. No release to a reader yet."""
+        self._owner()
+        if self._staged or not self._controller._active:
+            self._denied = True
+            raise OrdinaryInstalledClientRefused()
+        self._enter()
+        try:
+            _issuer_check(self._fence.locked())
+            _issuer_check(binding is self._transfer.binding and pair is self._transfer.pair)
+            self._check(committed=False)
+            pair.verify_retained()
+            self._live()
+            self._staged = True
+            return True
+        finally:
+            if not self._staged:
+                self._denied = True
+            self._reader.release()
+
+    def _wait(self, *, data):
+        watched = ((self._pin.number, select.POLLIN), (self._transfer.retained_pin.number, select.POLLIN))
+        # Keep the reader responsive to a supervisor latch even on idle sockets.
+        while True:
+            with self._fence:
+                start = self._check()
+            remaining = _remaining_poll_ms(start, self._limit)
+            ready = self._native.poll_once(watched, min(remaining, 10))
+            if ready != (0, 0):
+                break
+            with self._fence:
+                _issuer_check(self._check() > start)
+        with self._fence:
+            self._check()
+            if data:
+                _issuer_check(ready in ((0, select.POLLIN), (select.POLLIN, select.POLLIN)))
+            else:
+                _issuer_check(ready == (select.POLLIN, 0))
+                self._transfer.pair.verify_retained()
+
+    def _challenge(self, layout, earliest):
+        self._wait(data=False)
+        known = frozenset((self._pin.number, self._transfer.retained_pin.number))
+        self._live()
+        packet = self._native.receive_record(self._pin.number, self._custody, known, grant=False)
+        with self._fence:
+            observed = self._check()
+            _issuer_check(type(packet) is _ReceivedRecord and not self._custody.quarantined)
+            challenge = _decode_wire(layout, packet.payload)
+            _issuer_check(challenge is not None and _same_lineage(self._grant, challenge))
+            _issuer_check(challenge["expected_state_sequence"] == self._sequence + 1)
+            sent = challenge["sent_boottime_ns"]
+            _issuer_check(earliest <= sent <= observed and sent <= _U64_MAX - _CALLBACK_NS)
+            self._limit = min(self._lease, sent + _CALLBACK_NS)
+            self._quiet()
+            self._clock.sample(limit=self._limit)
+            return challenge
+
+    def _quiet(self):
+        self._match.quiet(self._child)
+        self._transfer.pair.verify_retained()
+
+    def _reply(self, layout, challenge):
+        now = self._check()
+        self._quiet()
+        return {
+            **challenge, **dict(layout.labels), "state_sequence": self._sequence + 1,
+            "evaluated_boottime_ns": now, "lease_deadline_boottime_ns": self._lease,
+        }
+
+    def _arm(self):
+        challenge = self._challenge(_PRE_CHALLENGE, self._transfer.binding.issued_boottime_ns)
+        with self._fence:
+            self._check()
+            fence_id = self._snapshot(self._allocate, self._cell)
+            _issuer_check(_opaque_id(fence_id))
+            current = self._reply(_CURRENT, challenge)
+            current["send_fence_id"] = fence_id
+            current["send_fence_sha256"] = _expected_fence(self._grant, current)
+            wire = _exchange_packet(_CURRENT, current)
+            reply = _decode_wire(_CURRENT, wire)
+            _issuer_check(_valid_current(self._grant, challenge, reply, self._check(), self._limit))
+            self._quiet()
+            self._current = reply
+            self._enqueue(wire, self._limit)
+        self._flush()
+        self._live()
+
+    def _receive(self):
+        endpoint = self._transfer.retained
+        # Before the decoder takes ownership a refusal leaves the wrapper live.
+        # After that boundary any lost return must quarantine it.
+        with self._fence:
+            self._check()
+            self._loan = _DataDisposition.UNKNOWN
+        try:
+            returned, intent = receive_ordinary_request(
+                endpoint, deadline_boottime_ns=self._current["lease_deadline_boottime_ns"],
+            )
+        except OrdinaryEntryTransportRefused:
+            if endpoint.fileno() == -1:
+                self._loan = _DataDisposition.SOCKET_CLOSED
+            raise
+        _issuer_check(returned is endpoint and _pinned_socket(endpoint, self._transfer.retained_pin))
+        self._loan = _DataDisposition.LIVE
+        self._live()
+        return encode_ordinary_launch_intent(intent)
+
+    def _consume(self):
+        self._wait(data=True)
+        raw = self._receive()
+        with self._fence:
+            _issuer_check(raw == self._command.intent_record == self._grant["intent_record"].encode("ascii"))
+            attempt = self._transfer
+            _issuer_check(raw == encode_ordinary_launch_intent(attempt.binding.approval.intent))
+            consumed = self._check()
+            attempt.pair.verify_retained()
+            _issuer_check(consumed > self._current["evaluated_boottime_ns"])
+            self._consumption = {
+                "consumed_send_fence_sha256": self._current["send_fence_sha256"],
+                "consumed_at_boottime_ns": consumed, "accepted_request_sha256": sha256(raw).hexdigest(),
+                "client_endpoint_device": attempt.client_pin.device, "client_endpoint_inode": attempt.client_pin.inode,
+                "issuer_data_peer_device": attempt.retained_pin.device, "issuer_data_peer_inode": attempt.retained_pin.inode,
+            }
+
+    def _confirm(self):
+        challenge = self._challenge(_POST_CHALLENGE, self._current["evaluated_boottime_ns"])
+        with self._fence:
+            approval = self._transfer.binding.approval
+            receipt = _EntryTransferReceipt(approval.attempt_id, approval.approval_sha256)
+            expected = _transfer_commitment(self._grant, self._current, receipt)
+            _issuer_check(challenge["transfer_receipt_sha256"] == expected)
+            reply = self._reply(_CONSUMED, challenge)
+            reply.update(self._consumption)
+            wire = _exchange_packet(_CONSUMED, reply)
+            _issuer_check(_valid_consumed(
+                self._grant, self._current, challenge, _decode_wire(_CONSUMED, wire),
+                endpoint=(approval.device, approval.inode), observed_at=self._check(), cutoff=self._limit,
+            ))
+            self._quiet()
+            self._enqueue(wire, self._limit)
+        cutoff = self._limit
+        self._flush()
+        with self._fence:
+            self._check()
+            self._clock.sample(limit=cutoff)
+            # A client can retire both peers immediately upon CONSUMED.
+            # The last quiet check belongs before the irreversible send.
+            self._confirmation = wire
+
+    def _enqueue(self, wire, limit):
+        with self._decision:
+            _issuer_check(self._stopped or not self._denied)
+            self._sequence += 1
+            self._outbox.append((wire, limit))
+
+    def _flush(self):
+        # Only the owner drains. Keep the head until both checks acknowledge
+        # the single send. A failed send permanently blocks the entire tail.
+        self._owner()
+        while self._outbox:
+            with self._fence:
+                _issuer_check(not self._write_uncertain)
+                wire, limit = self._outbox[0]
+                self._match.verify(self._child)
+                if not self._stopped:
+                    self._quiet()
+                self._clock.sample(limit=limit)
+                self._owner()
+                self._write_uncertain = True
+            sent = self._native.send_record(self._pin.number, wire)
+            with self._fence:
+                _issuer_check(sent)
+                self._match.verify(self._child)
+                self._clock.sample(limit=limit)
+                self._outbox.pop(0)
+                self._write_uncertain = False
+        self._limit = self._lease
+
+    def _retire(self, reason):
+        self._owner()
+        with self._fence:
+            delivered = self._staged or self._controller._accepted
+            self._staged = False
+            self._confirmation = None
+            self._limit = self._lease
+            if self._outbox or not delivered:
+                return
+            retired = self._current["send_fence_sha256"] if self._sequence == 2 else _NO_FENCE
+            self._enqueue(_exchange_packet(_STOP, {
+                **self._grant, **dict(_STOP.labels), "reason_code": reason,
+                "state_sequence": self._sequence + 1, "stopped_boottime_ns": self._clock.sample(limit=self._lease),
+                "retired_send_fence_sha256": retired,
+            }), self._lease)
+        self._flush()
+
+    def _fail(self, reason):
+        self._owner()
+        self._denied = True
+        self._stopped = self._settlement_pending = True
+        cleanup = _IssuerCleanup()
+        with cleanup:
+            self._retire(reason)
+        with cleanup:
+            self._owner()
+            _issuer_check(self._stop(self._cell, self, self._loan, self._custody))
+            self._settlement_pending = False
+        return cleanup.interrupted
+
+    def stop(self):
+        """Signal outside the fence. Only the owner drains, including after idle STOP."""
+        self._process()
+        with self._decision:
+            self._denied = True
+        if self._creator is current_thread() and not self._controller._active:
+            self._shutdown()
+
+    def _shutdown(self):
+        self._owner()
+        if self._stopped or not self._reader.acquire(False):
+            return
+        try:
+            self._settle_stop()
+        finally:
+            self._reader.release()
+
+    def _settle_stop(self):
+        interrupted = self._fail("issuer_shutdown")
+        if interrupted is not None:
+            raise interrupted from None
+
+    def _exchange_once(self):
+        _issuer_check(self._staged and self._controller._accepted)
+        self._arm()
+        self._consume()
+        self._confirm()
+        self._live()
+
+    def serve(self):
+        self._owner()
+        if self._controller._active:
+            self._denied = True
+            raise OrdinaryInstalledClientRefused()
+        self._enter()
+        try:
+            self._used = True
+            self._run_guarded()
+        finally:
+            self._release_reader()
+
+    def _release_reader(self):
+        with self._decision:
+            if self._stopped or not self._denied:
+                self._reader.release()
+                return
+        try:
+            self._settle_stop()
+            raise OrdinaryInstalledClientRefused()
+        finally:
+            self._reader.release()
+
+    def _run_guarded(self):
+        try:
+            self._exchange_once()
+        except BaseException as error:
+            if not isinstance(error, Exception):
+                self._fail("data_uncertain")
+                raise
+        else:
+            return
+        interrupted = self._fail("data_uncertain")
+        if interrupted is not None:
+            raise interrupted from None
+        raise OrdinaryInstalledClientRefused() from None
 
 
 class _RemoteEntryCurrentness:
