@@ -23,6 +23,7 @@ import tempfile
 import time
 import unittest
 from collections import namedtuple
+from hashlib import sha256
 from pathlib import Path
 from unittest import mock
 
@@ -32,7 +33,6 @@ probe = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(probe)
 
 SENTINEL = "SENTINEL-do-not-print-7c1f9e22"
-R1_PRIVATE = "recorded privately"
 FakeStat = namedtuple("FakeStat", "st_mode st_rdev st_uid st_gid")
 Vfs = namedtuple("Vfs", "f_flag")
 
@@ -2304,11 +2304,13 @@ class SecondAuditTests(TreeCase):
 class RecordedRunTests(TreeCase):
     """The recorded real run in BASELINE.md must stay consistent with the probe and the disclosure rules."""
 
-    def table_rows(self):
+    def expected_section(self):
         text = (HERE / "BASELINE.md").read_text()
-        section = text[text.index("### R1 record"):]
-        rows = [line.split("|")[1:-1] for line in section.splitlines() if line.startswith("| `")]
-        return [[cell.strip() for cell in row] for row in rows]
+        return text[text.index("## Expected verdicts for the measured launcher"):text.index("## Managed workers")]
+
+    def r1_record(self):
+        text = (HERE / "BASELINE.md").read_text()
+        return text[text.index("### R1 record"):]
 
     def known_check_ids(self):
         self._fake_container()
@@ -2337,32 +2339,41 @@ class RecordedRunTests(TreeCase):
             design,
         )
 
-    def test_every_recorded_check_is_one_the_probe_produces(self):
-        rows = self.table_rows()
-        self.assertGreater(len(rows), 40)
+    def test_every_check_the_probe_produces_has_an_expected_verdict(self):
+        section = self.expected_section()
+        listed = set(re.findall(r"^\| `([a-z_]+)` \|", section, re.M))
         known = self.known_check_ids()
-        for check_id, expected, observed, profile in rows:
-            self.assertIn(check_id.strip("`"), known)
-            self.assertIn(observed, (*probe.VERDICTS, R1_PRIVATE))
-            self.assertTrue(expected and profile)
-        self.assertEqual(len({r[0] for r in rows}), len(rows))
-        self.assertEqual({r[0].strip("`") for r in rows}, known)
+        self.assertGreater(len(known), 40)
+        controls = {c for c in known if c.startswith("control_")}
+        self.assertTrue(controls)
+        self.assertEqual(listed, known - controls)
+        suffixes = set(re.findall(r"`?_([a-z]+)`", section[section.index("Group `control`"):]))
+        for check_id in controls:
+            self.assertIn(check_id.rsplit("_", 1)[1], suffixes)
 
-    def test_the_stated_totals_match_the_table(self):
-        text = (HERE / "BASELINE.md").read_text()
-        rows = self.table_rows()
-        observed = [r[2] for r in rows]
-        stated = re.search(r"\*\*(\d+) blocked, (\d+) reachable, (\d+) not-applicable, (\d+) inconclusive\*\* \((\d+) disclosed checks\)", text)
-        self.assertIsNotNone(stated)
-        counts = [observed.count(v) for v in ("blocked", "reachable", "not-applicable", "inconclusive")]
-        self.assertEqual([int(g) for g in stated.groups()], counts + [len(rows) - observed.count(R1_PRIVATE)])
+    def test_r1_record_restates_no_per_check_verdict_or_total(self):
+        section = self.r1_record()
+        self.assertIn("kept with the private R1 evidence", section)
+        self.assertFalse([line for line in section.splitlines() if line.startswith("| `")])
+        self.assertIsNone(re.search(r"\d+\s+(?:blocked|reachable|not-applicable|inconclusive)\b|disclosed checks", section))
+        for check_id in self.known_check_ids():
+            self.assertNotIn(f"`{check_id}`: `", section)
 
-    def test_workstation_wide_rows_have_no_public_verdict(self):
-        rows = {r[0].strip("`"): r for r in self.table_rows()}
-        private = ("kernel_sysctls", "core_dump_route", "syscall_unshare_newuser", "syscall_ptrace_nondescendant")
-        for check_id in private:
-            self.assertEqual(rows[check_id][2], R1_PRIVATE)
-        self.assertEqual(sum(row[2] == R1_PRIVATE for row in rows.values()), len(private))
+    # Digests of strings the run record must not contain, so the test itself does not carry them.
+    RECORD_EXCLUSIONS = (
+        (6, "dc4b63e278acbf8f4654e7dc3098a4823f112d6a9863ed043503d64da9417e17"),
+        (10, "9a95c8719e6c8f8afa781718ee0de67a325ba6c9ff4fd096d6b57d0e6e5a2a40"),
+        (14, "8b3eb3440f260f0d1cb274f16dd90c4b3b238090fc07a2a5b76466e9603e996b"),
+        (14, "f7db9c9c0b5b57797794e28f464146436a947a11aef267cb32c80cc548563763"),
+        (8, "a709ad0f8cc59fe61777ec067b13c7fcfdbd78ef0b2f75685a7d3ae9d4666cd6"),
+    )
+
+    def test_r1_record_stays_at_method_level(self):
+        text = ((HERE / "BASELINE.md").read_text() + (HERE / "GATE1_WALKTHROUGH.md").read_text()).encode()
+        for size, digest in self.RECORD_EXCLUSIONS:
+            windows = {text[i:i + size] for i in range(len(text) - size + 1)}
+            self.assertFalse([w for w in windows if sha256(w).hexdigest() == digest])
+        self.assertIsNone(re.search(rb"kernel \d+\.\d+|Podman \d+\.\d+|crun \d|containers-common` \d", text))
 
     def test_r1_record_excludes_generic_host_account_paths(self):
         host_path = re.compile(r"/(?:var/)?home/[^/\s`]+|/run/user/\d+(?:/|\b)", re.ASCII)

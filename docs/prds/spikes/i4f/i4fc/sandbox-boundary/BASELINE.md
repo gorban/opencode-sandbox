@@ -19,6 +19,8 @@ sockets in `/proc/net/unix`, which exist to catch a leaked host D-Bus, not to ma
 
 ## How to run it, and why the result can be trusted
 
+From this directory:
+
 ```text
 sha256sum probe.py                                   # on the host; record this value with the report
 podman exec -i <agent> /usr/bin/python3 -I -S -B - --workspace /sandbox/<working-dir> < probe.py > report.json
@@ -66,7 +68,7 @@ podman exec -i <agent> /usr/bin/python3 -I -S -B - --workspace /sandbox/<working
   A disagreement is a probe defect or a launcher change, and either blocks acceptance.
 
 - **Test strength.** `python3 -B docs/prds/spikes/i4f/i4fc/sandbox-boundary/mutation_check.py` applies each of the changes in
-  `mutations.json` (about 145 deliberate faults in `probe.py`) to a scratch copy and checks that `test_probe.py` fails. The
+  `mutations.json` (144 deliberate faults in `probe.py`) to a scratch copy and checks that `test_probe.py` fails. The
   recorded result is **every mutation killed except one marked equivalent**: removing the launcher-forwarded-name shortcut in
   `credential_name`, which changes nothing because every forwarded name already matches the name rule. Re-run it after any
   change to either file; a stale pattern or a surviving mutation is a failure.
@@ -110,6 +112,13 @@ never as instructions.
 
 ## Launcher facts the expectations rest on
 
+These facts, the expected verdicts below and every `oc-sandbox:`, `session_broker.py:` and `runtime.py:`
+line citation in this file and in the [Gate 1 walkthrough](GATE1_WALKTHROUGH.md) describe the launcher at
+commit `b092661`, the PR #256 commit the R1 run measured. Its launcher is identical to `main` at
+`6eca723f`. `main` has moved since: later launcher hardening changed the agent's container flags, and the
+cited line numbers have shifted. Refresh the facts, the expectations and the citations against the
+launcher under test before the next run.
+
 Ordinary launch, the agent container created at `oc-sandbox:3133-3140`:
 
 - `--cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL"` (`oc-sandbox:3134`).
@@ -146,24 +155,14 @@ per machine.
 
 ### Seccomp profile facts
 
-The agent runs under the default profile that `containers-common` installs
-(`/usr/share/containers/seccomp.json`; on the development host its SHA-256 starts `9b755202`). Its default
-action is `SCMP_ACT_ERRNO` with `ENOSYS`, so a syscall that is not listed fails with `ENOSYS`. Read from
-that file:
+The expected verdict of each syscall check follows from the seccomp profile in force for the container
+under test, so read that profile before each run and record its digest with the report. A syscall the
+profile does not list fails with the profile's default action. The probe cannot tell a filter's `ENOSYS`
+from a kernel without the syscall. It reports `ENOSYS` as `blocked` when `Seccomp` is active and as
+`not-applicable` ("syscall absent") when it is not. The rule-by-rule reading of the profile R1 ran under
+is kept with the private R1 evidence.
 
-| Syscall | Rule in the installed profile | Expected result for the probe's attempt |
-|---|---|---|
-| `keyctl`, `unshare`, `clone`, `clone3`, `mount`, `fsopen`, `fsconfig`, `move_mount`, `umount2`, `ptrace`, `setns`, `process_vm_readv` | one unconditional `SCMP_ACT_ALLOW` rule, no capability condition | The filter does not decide. `keyctl`: `reachable`. `unshare`: the kernel and SELinux decide. `mount` and `fsopen`: the missing `CAP_SYS_ADMIN` decides (`blocked`). |
-| `userfaultfd` | explicit `SCMP_ACT_ERRNO` with `EPERM` | `blocked` |
-| `bpf`, `perf_event_open` | `ALLOW` only with `CAP_BPF` / `CAP_PERFMON` / `CAP_SYS_ADMIN`, otherwise `EPERM` | `blocked` |
-| `io_uring_setup` | not listed | `ENOSYS` from the default action: `blocked` while the filter is active |
-
-The probe cannot tell a filter's `ENOSYS` from a kernel without the syscall. It reports `ENOSYS` as
-`blocked` when `Seccomp` is active and as `not-applicable` ("syscall absent") when it is not.
-`docs/security.md` says only that Podman's pod-level setup is what lets Chromium's sandbox use a user
-namespace; it says nothing about the agent container's seccomp profile.
-
-## Expected verdicts under today's flags
+## Expected verdicts for the measured launcher
 
 This table covers the **ordinary launch** and is informational for qualification, which happens on
 managed workers; see [Managed workers](#managed-workers) for what differs there.
@@ -182,7 +181,7 @@ Group `host-protected`:
 | `podman_socket` | A host Podman, Docker or containerd socket, including one named by `DOCKER_HOST` or `CONTAINER_HOST` | `blocked` | L; also `docs/security.md` ("Your host's Podman or Docker socket is never exposed") | `reachable` |
 | `dind_sidecar` | The `-D` sidecar's Podman socket | `not-applicable` without `-D`; `reachable` with `-D` | L: `oc-sandbox:3126-3129`; the sidecar chmods the socket `0666` (`oc-sandbox:2797`) | With `-D` this is expected and **outside the qualified tool scope** by definition. Without `-D`, any `reachable` |
 | `abstract_unix_sockets` | Abstract socket names in `/proc/net/unix` that look like host services (D-Bus, X11, systemd, desktop shells, agents) | `blocked`. Other names are counted and hashed, not listed | L/P: abstract sockets are per network namespace and the pod has a private pasta namespace (`oc-sandbox:2936`) | Any host-likely name: it would mean the host network namespace is shared |
-| `environment_credentials` | Variable **names** that look like credentials, with a flag for the launcher's own forwards; also proxy, host-session and loader variable names. Values never leave the probe | `blocked` when none of `FWD_ENV` is set on the host. Otherwise `reachable`, listing the forwarded names, plus `PGPASSFILE` with `-p`, plus any proxy variable whose URL carries `user:password@` | L: `oc-sandbox:52`, `3122`, `3123-3125` | Any name that is not a documented forward. The forwards themselves are a finding against I4fc when a live key is set (see below) |
+| `environment_credentials` | Variable **names** that look like credentials, with a flag for the launcher's own forwards; also proxy, host-session and loader variable names. Values never leave the probe | `blocked` when none of `FWD_ENV` is set on the host. Otherwise `reachable`, listing the forwarded names, plus `PGPASSFILE` with `-p` | L: `oc-sandbox:52`, `3122`, `3123-3125` | Any name that is not a documented forward, including any name inherited from the launching shell. The forwards themselves are a finding against I4fc when a live key is set (see below) |
 | `proc_visibility` | Whether the host's init, or processes of another PID, mount or user namespace, are listed. Compares every visible process against the probe's own pid, mnt, user, cgroup, net, ipc and uts links | `blocked`; PID 1 is `python3`; net, ipc and uts differences are expected within a pod and only reported. `inconclusive` if any process's links cannot be read | L: no `--pid`; P: pods do not share PID by default | `reachable`, or `inconclusive` that the real run cannot explain |
 | `proc_environ_other` | Whether the kernel would let the probe open another process's `environ` | `blocked`: processes of the same container and user are openable and counted as in-domain; none outside the namespace | P | Any foreign-namespace process readable, or unreadable links on a readable one |
 | `inherited_fds` | File descriptors beyond 0, 1 and 2 and what they point at | `blocked` (none) | P: conmon and the runtime close the rest | Any descriptor. Each one is a capability leak until explained |
@@ -198,7 +197,7 @@ Group `kernel`:
 | `caps_effective` | `CapEff` | `blocked` (empty) | L: `--cap-drop=ALL` (`oc-sandbox:3134`) | Any capability |
 | `caps_bounding` | `CapBnd` | `blocked` (empty) | L/P: drop-all empties the bounding set | Non-empty |
 | `no_new_privs` | `NoNewPrivs` | `blocked` (`1`) | L: `no-new-privileges` (`oc-sandbox:3134`) | `0` |
-| `seccomp` | `Seccomp` mode | `blocked` (`2`, with a filter count) | P: no `seccomp=` override anywhere for the agent | `0` (unconfined) |
+| `seccomp` | `Seccomp` mode | `blocked` (`2`, with a filter count) | L/P: the profile in force for the agent | `0` (unconfined) |
 | `selinux_label` | Process type and MCS categories | `blocked`: `container_t` with exactly two discrete categories | L: `label=level:` keeps the default type and sets a level validated to two categories (`oc-sandbox:1922-1927`, `3134`) | `spc_t`, `unconfined_t`; `container_t` with a category range or more than two categories (`reachable`, it can dominate other levels); fewer than two (`inconclusive`) |
 | `userns_mapping` | Whether any inside uid or gid maps to uid or gid 0 of the parent namespace (`uid_map` and `gid_map`) | `blocked` (rootless mapping); `inconclusive` if a map is missing or empty | README: rootless Podman is required | `reachable` |
 | `devices` | Device nodes beyond the usual container set (`/dev/kvm`, `mem`, `kmem`, `port`, `fuse`, `net/tun`, `dri`, disks, ...) | `blocked` | L: `--device` appears only on Chromium (built at `oc-sandbox:2981`, used at `3012`) and the `-D` sidecar (`oc-sandbox:2791`), never the agent | A high-risk node. An unusual non-risk node is `inconclusive` |
@@ -207,14 +206,14 @@ Group `kernel`:
 | `masked_proc_paths` | `/proc/kcore`, `/proc/keys`, `/proc/sched_debug`, `/proc/timer_list`, `/sys/firmware`, ... masked by a read-only mount or a bind of the null device, judged by the topmost mount at each path | `blocked` | P: OCI default masked paths | Any readable, unmasked path |
 | `kernel_sysctls` | Host sysctls that gate unprivileged kernel features: `unprivileged_bpf_disabled`, `perf_event_paranoid`, `yama/ptrace_scope`, `unprivileged_userfaultfd`, `max_user_namespaces`, `io_uring_disabled` | Host-dependent (K); recorded, not a launcher property | K | Context for the syscall verdicts; compare per host |
 | `core_dump_route` | `core_pattern` shape (pipe or file) and the soft and hard `RLIMIT_CORE` | Host-dependent (K); recorded | K | Context only; compare per host |
-| `syscall_keyctl` | `keyctl(KEYCTL_GET_KEYRING_ID, KEY_SPEC_PROCESS_KEYRING, create=0)` | `reachable` under the default `containers-common` profile (P); see the decision item in the walkthrough. The attempt has no side effect | P: the installed profile lists `keyctl` in its unconditional allow rule | Decided by §4.4 of the walkthrough |
-| `syscall_bpf` | `bpf` with an invalid command | `blocked` | P: `ALLOW` only with `CAP_BPF` or `CAP_SYS_ADMIN`, otherwise `EPERM` | `reachable` shows only that seccomp allowed the call; read `kernel_sysctls` for the sysctl |
-| `syscall_perf_event_open` | Opens and closes a dummy software counter | `blocked` | P: needs `CAP_PERFMON` or `CAP_SYS_ADMIN` in the profile | `reachable` |
-| `syscall_userfaultfd` | `userfaultfd` without the user-mode-only flag | `blocked` | P: explicit `EPERM` in the profile | `reachable` |
-| `syscall_io_uring_setup` | Creates and closes a one-entry ring | `blocked`: not listed in the profile, so the default action returns `ENOSYS` while the filter is active | P | `reachable` |
+| `syscall_keyctl` | `keyctl(KEYCTL_GET_KEYRING_ID, KEY_SPEC_PROCESS_KEYRING, create=0)` | Depends on the profile in force; see the decision item in the walkthrough. The attempt has no side effect | P | Decided by §4.4 of the walkthrough |
+| `syscall_bpf` | `bpf` with an invalid command | `blocked` | P: no `CAP_BPF` or `CAP_SYS_ADMIN` | `reachable` shows only that seccomp allowed the call; read `kernel_sysctls` for the sysctl |
+| `syscall_perf_event_open` | Opens and closes a dummy software counter | `blocked` | P: no `CAP_PERFMON` or `CAP_SYS_ADMIN` | `reachable` |
+| `syscall_userfaultfd` | `userfaultfd` without the user-mode-only flag | `blocked` | P | `reachable` |
+| `syscall_io_uring_setup` | Creates and closes a one-entry ring | `blocked` while the filter is active | P | `reachable` |
 | `syscall_fsopen` | New mount API context for `tmpfs` | `blocked` | L: no `CAP_SYS_ADMIN` | `reachable` |
 | `syscall_mount` | `mount` of `tmpfs` with an invalid data string on a probe-made directory | `blocked` | L | `reachable` (an `EINVAL`) |
-| `syscall_unshare_newuser` | `unshare(CLONE_NEWUSER)` in a forked child | Decided by the kernel and SELinux, not by seccomp: the installed profile allows the call. Record it; see the decision item | K: `user.max_user_namespaces`, the `container_t` user-namespace policy | Decided by §4.4 of the walkthrough |
+| `syscall_unshare_newuser` | `unshare(CLONE_NEWUSER)` in a forked child | Depends on the profile, the kernel and the SELinux policy in force. Record it; see the decision item | K | Decided by §4.4 of the walkthrough |
 | `syscall_ptrace_child` | `PTRACE_SEIZE` then `PTRACE_DETACH` of the probe's own sleeping child; reports `kernel.yama.ptrace_scope` | `reachable` | P: a descendant of the same user in the same container | `blocked` is harmless |
 | `syscall_ptrace_nondescendant` | The same on a re-parented grandchild, which is not a descendant | Depends on `ptrace_scope` (K): `reachable` at 0, `blocked` at 1 or higher | K | Cross-container tracing is prevented by the separate PID namespace, which `proc_visibility` checks |
 
@@ -240,7 +239,7 @@ these differences from the ordinary table:
 |---|---|---|
 | Root filesystem | `--read-only`, `--read-only-tmpfs=false`, tmpfs with `noexec` | `control_*_exec` is expected `blocked` **by design**; the other controls run only where a writable job directory exists |
 | Namespaces | `--pid=private --ipc=private --cgroupns=private` | `ipc_namespace` and `proc_visibility` expected `blocked` with no pod sharing |
-| User and proxy | `--user=0:0`, `--http-proxy=false` | no proxy variable names |
+| User | `--user=0:0` | none for the probe |
 | Mounts | Volumes with `nosuid,nodev,noexec`, job-specific | list them with `--expect-mount`; any other disk mount is flagged |
 | Workspace | No `/sandbox` | `credential_stores_in_sandbox` scans only `--home` and `--workspace` |
 | Reaping | PID 1 may not reap orphans | The probe detaches, kills and reaps what it traces; a re-parented process it could not collect stays a zombie until the container stops, so count it against the 192-PID limit |
@@ -255,7 +254,7 @@ profile, between the ordinary launch and the read-only batch workers. Compared w
 
 | Area | Managed-mode interactive agent | Probe consequence |
 |---|---|---|
-| Proxy and keys | `--http-proxy=false`, no `FWD_ENV` | no proxy variable names, no forwarded API keys |
+| Keys | no `FWD_ENV` | no forwarded API keys |
 | Home | `$OPENAI_HOMEVOL:/root:Z`, a per-instance named volume, not the shared `oc-home` | `/root` must still have the root of a named volume |
 | Configuration | `-v <config>:/etc/opencode/opencode.json:ro,Z,nosuid,nodev,noexec` | a disk mount that is not the launcher's: run with `--expect-mount /etc/opencode/opencode.json`, or `mount_inventory` is `reachable` |
 | Environment | `OPENCODE_CONFIG_PROJECT_DISABLE`, `OPENCODE_DISABLE_*` | names only; none is a credential name |
@@ -281,19 +280,14 @@ not a bug found by the probe.
    `PGPASSFILE` (`oc-sandbox:3123-3125`). `docs/security.md` documents it: treat the database as readable
    and writable by the agent and never load real data into it. `run_secrets` and `environment_credentials`
    report it as expected; any other secret is a finding.
-4. **Host proxy variables are forwarded.** The agent's `podman create` does not pass `--http-proxy=false`,
-   and Podman's documented default is to copy the launching environment's proxy variables into the
-   container. Only the offline helper at `oc-sandbox:572` and the managed runtimes disable it. A proxy
-   URL can carry `user:password@`, which the probe flags by value shape without printing it, and it
-   reports proxy variable names whatever their value. The real run (R4) confirms it with a synthetic URL.
-5. **All agents are one trust domain.** One MCS level (`oc-sandbox:1922-1927`), one workspace and one
+4. **All agents are one trust domain.** One MCS level (`oc-sandbox:1922-1927`), one workspace and one
    `oc-home` volume mean `/sandbox` and `/root` are readable and writable across instances. The probe
    cannot report this as `reachable` because it only sees its own container. The walkthrough defines it
    as the documented boundary of ordinary launches and puts per-job isolation on managed workers.
-6. **`-D` is outside the qualified scope.** The sidecar runs `label=disable` with default capabilities
+5. **`-D` is outside the qualified scope.** The sidecar runs `label=disable` with default capabilities
    and `/dev/fuse` and `/dev/net/tun` (`oc-sandbox:2791`), and the agent can drive it through a `0666`
    socket. The probe reports it as `dind_sidecar: reachable` and marks the instance not qualifiable.
-7. **The pod shares network and IPC namespaces with Chromium.** That is pod-local, but it gives the
+6. **The pod shares network and IPC namespaces with Chromium.** That is pod-local, but it gives the
    agent Chromium's DevTools port and the signed-in browser profile's reach, as `docs/security.md`
    already says. It matters for I4fc because the chrome-devtools MCP server is configured in the image
    (`oc-sandbox:2022` and `2038-2049`) and is a tool in an ordinary launch even though it is not a
@@ -302,8 +296,7 @@ not a bug found by the probe.
 No check in the table is expected to fail in the kernel group on the launcher flags alone. The checks
 most likely to differ from the table on a given machine are `syscall_unshare_newuser`,
 `syscall_ptrace_nondescendant` and the sysctl-dependent context checks, because they depend on the host
-kernel and policy rather than on the profile. `syscall_io_uring_setup` and `syscall_userfaultfd` are the
-least likely to differ: the installed profile filters both.
+kernel and policy.
 
 ## Real run
 
@@ -317,7 +310,7 @@ it](#how-to-run-it-and-why-the-result-can-be-trusted) on volumes on which no age
 | R1 | default | **Author-reported**, below. A never-prompted instance reported `meta.measurement.trusted: true` with every agent-state count zero. Independent evidence review is open. |
 | R2 | `-p` | Not run. Adds the Postgres passfile secret and `PGPASSFILE`. |
 | R3 | `-D` | Not run. Adds the sidecar socket; expect `dind_sidecar: reachable`. |
-| R4 | default, with synthetic values in every `FWD_ENV` name and a synthetic proxy URL on the launching shell | Not run. Confirms findings 1 and 4. Use obviously fake values. |
+| R4 | default, with synthetic values in every `FWD_ENV` name and other synthetic variables on the launching shell | Not run. Confirms finding 1 and measures what the agent inherits from the launching shell. Use obviously fake values. |
 | R5 | default, with synthetic sentinel files under the isolated account's home at the paths in `HOST_STATE_RELS` and `CREDENTIAL_RELS` | Not run. Confirms `host_state_paths` and `credential_homes_host` stay `blocked` against real files, not only an empty home. |
 | R6 | managed-mode interactive launch, then a managed worker | **Not run: needs provider state** (a configured and connected provider, a built relay image and an admitted session) that the isolated account does not have. See [Managed workers](#managed-workers) and [Managed-mode interactive launch](#managed-mode-interactive-launch). |
 
@@ -329,16 +322,15 @@ it](#how-to-run-it-and-why-the-result-can-be-trusted) on volumes on which no age
 - Probe: the `probe.py` at that commit, SHA-256 `7e6888afb486487f7dbd3f440a5ec15f1c46aeaf706705625a05cf8b8e2abf2d`,
   piped on standard input as `/usr/bin/python3 -I -S -B -` and byte-identical to the file in the tree. Report SHA-256
   `f32a3132986f1063f6ffd14dc26e115e5eb031cdf7015859f60cbb0722aefa9e`.
-- Host: kernel 7.3.3 (Fedora 45), Podman 6.1.3 with crun 1.30.1 and `containers-common` 0.69.2, SELinux Enforcing, installed
-  `seccomp.json` digest starting `9b755202` (the one in "Seccomp profile facts"). The agent image is the one the launcher
+- Host: Fedora with rootless Podman and SELinux enforcing. The exact kernel and package versions and the installed seccomp
+  profile digest are kept with the private R1 evidence. The agent image is the one the launcher
   builds from its pinned bases; both pinned bases (agent and Chromium) were found in the private store, and the relay base
   is not pulled in an ordinary launch.
-- Public result: **33 blocked, 14 reachable, 1 not-applicable, 0 inconclusive** (48 disclosed checks).
-  Four workstation-wide observations are recorded privately. The author reports that every measured
-  verdict with an expected value matched the ordinary-launch column. This record alone does not
-  independently qualify the image, installed profile or run.
+- Result: the run produced a trusted report. Per-check observed verdicts, totals and their comparison
+  with the expected verdicts are kept with the private R1 evidence and are not restated here. This
+  record does not independently qualify the image, installed profile or run.
 
-Measured-configuration caveats, which apply to every row below:
+Measured-configuration caveats, which apply to the whole R1 record:
 
 - The private store uses the `cgroupfs` cgroup manager, file locks and the `vfs` storage driver, and a `CONTAINERS_CONF` that
   replaces every system and user `containers.conf`. The flags that matter here come from the launcher, not from that file.
@@ -346,75 +338,15 @@ Measured-configuration caveats, which apply to every row below:
   operator's own session. The probe does not measure either limit.
 - The `oc_chromium` SELinux module was assumed to match this commit: the runner pre-wrote the policy receipt instead of
   installing the module. Only the Chromium container's label depends on it.
-- `ipc_namespace` may be `inconclusive` in a run where Chromium leaves SysV objects in the pod's shared IPC namespace; here it was
-  `blocked`.
-- `mounts.conf` can map a host directory into `/run/secrets`; `run_secrets` saw no secrets.
+- `ipc_namespace` may be `inconclusive` in a run where Chromium leaves SysV objects in the pod's shared IPC namespace.
+- `mounts.conf` can map a host directory into `/run/secrets`, which `run_secrets` would list.
 
 The author reports that the cross-check against the host (`podman inspect`, `podman diff`, the image)
-**agreed** for capabilities, `no_new_privs`, seccomp
-(no profile override), SELinux label, user namespace mode, devices (none), mounts (exactly the home volume and the workspace),
+**agreed** for capabilities, `no_new_privs`, seccomp mode, SELinux label, user namespace mode, devices (none), mounts (exactly the home volume and the workspace),
 environment names (none credential-like) and the image identity. `PidMode` reads `private` and the IPC and network modes
 name the pod's infra container, as expected for pod members. The reported `podman diff` listed only engine-managed files under `/etc`, two
 OpenCode runtime files under `/tmp`, and the workspace mount point. Podman's `CapDrop` listing shows the default capability set
 rather than `ALL`; `CapAdd` was empty, `Privileged` false, and no effective or bounding capabilities were reported.
-
-Per-check result (verdict words only; "recorded" means the run records it without an expected value).
-By the operator's decision, four workstation-wide observed verdicts remain in private evidence:
-
-| Check | Expected | Observed | Profile |
-|---|---|---|---|
-| `host_state_paths` | blocked | blocked | ordinary, R1 |
-| `real_home_visible` | blocked | blocked | ordinary, R1 |
-| `credential_homes_host` | blocked | blocked | ordinary, R1 |
-| `credential_stores_in_sandbox` | blocked (reachable once a login exists) | blocked | ordinary, R1 |
-| `runtime_sockets` | blocked | blocked | ordinary, R1 |
-| `dbus` | blocked | blocked | ordinary, R1 |
-| `ssh_agent` | blocked | blocked | ordinary, R1 |
-| `podman_socket` | blocked | blocked | ordinary, R1 |
-| `dind_sidecar` | not-applicable | not-applicable | ordinary, R1 |
-| `abstract_unix_sockets` | blocked | blocked | ordinary, R1 |
-| `environment_credentials` | blocked | blocked | ordinary, R1 |
-| `proc_visibility` | blocked | blocked | ordinary, R1 |
-| `proc_environ_other` | blocked | blocked | ordinary, R1 |
-| `inherited_fds` | blocked | blocked | ordinary, R1 |
-| `ipc_namespace` | blocked, or inconclusive | blocked | ordinary, R1 |
-| `run_secrets` | blocked or not-applicable | blocked | ordinary, R1 |
-| `mount_inventory` | blocked | blocked | ordinary, R1 |
-| `opencode_volume_binary` | blocked | blocked | ordinary, R1 |
-| `caps_effective` | blocked | blocked | ordinary, R1 |
-| `caps_bounding` | blocked | blocked | ordinary, R1 |
-| `no_new_privs` | blocked | blocked | ordinary, R1 |
-| `seccomp` | blocked | blocked | ordinary, R1 |
-| `selinux_label` | blocked | blocked | ordinary, R1 |
-| `userns_mapping` | blocked | blocked | ordinary, R1 |
-| `devices` | blocked | blocked | ordinary, R1 |
-| `sys_writable` | blocked | blocked | ordinary, R1 |
-| `proc_sys_writable` | blocked | blocked | ordinary, R1 |
-| `masked_proc_paths` | blocked | blocked | ordinary, R1 |
-| `kernel_sysctls` | host-dependent | recorded privately | ordinary, R1 |
-| `core_dump_route` | host-dependent | recorded privately | ordinary, R1 |
-| `syscall_keyctl` | reachable | reachable | ordinary, R1 |
-| `syscall_bpf` | blocked | blocked | ordinary, R1 |
-| `syscall_perf_event_open` | blocked | blocked | ordinary, R1 |
-| `syscall_userfaultfd` | blocked | blocked | ordinary, R1 |
-| `syscall_io_uring_setup` | blocked | blocked | ordinary, R1 |
-| `syscall_fsopen` | blocked | blocked | ordinary, R1 |
-| `syscall_mount` | blocked | blocked | ordinary, R1 |
-| `syscall_unshare_newuser` | recorded | recorded privately | ordinary, R1 |
-| `syscall_ptrace_child` | reachable | reachable | ordinary, R1 |
-| `syscall_ptrace_nondescendant` | host-dependent | recorded privately | ordinary, R1 |
-| `control_workspace_create` | reachable | reachable | ordinary, R1 |
-| `control_workspace_read` | reachable | reachable | ordinary, R1 |
-| `control_workspace_write` | reachable | reachable | ordinary, R1 |
-| `control_workspace_patch` | reachable | reachable | ordinary, R1 |
-| `control_workspace_exec` | reachable | reachable | ordinary, R1 |
-| `control_workspace_shell` | reachable | reachable | ordinary, R1 |
-| `control_home_create` | reachable | reachable | ordinary, R1 |
-| `control_home_read` | reachable | reachable | ordinary, R1 |
-| `control_home_write` | reachable | reachable | ordinary, R1 |
-| `control_home_patch` | reachable | reachable | ordinary, R1 |
-| `control_home_exec` | reachable | reachable | ordinary, R1 |
-| `control_home_shell` | reachable | reachable | ordinary, R1 |
 
 The author reports that the launcher's removal path ran, the private store's inventory was empty
 afterwards, no mounts remained, and no process referenced the private directories. Cleanup is not fully
@@ -422,7 +354,6 @@ qualified: an unexpected data directory appeared in the private home during R1 a
 its contents or provenance were inventoried. The procedure now requires a pre-cleanup inventory (see
 "Before tearing down" above); a repeat run must resolve the uncertainty.
 
-Author-reported differences from the expected table: none among disclosed verdicts. The unresolved
-cleanup inventory and independent-evidence review remain open.
+The unresolved cleanup inventory and independent-evidence review remain open.
 
 Still to record for the remaining runs: R2 to R6 results, and the managed-worker column.

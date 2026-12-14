@@ -47,7 +47,7 @@ blocks unsafe promotion of the relevant routes.
   jobs' state, or unrelated broker profiles. Use synthetic sentinels to test
   the denied paths; keep real secrets out of fixtures.
   Spike: a read-only [boundary probe](spikes/i4f/i4fc/sandbox-boundary/probe.py), its
-  [expected verdicts under today's launcher flags](spikes/i4f/i4fc/sandbox-boundary/BASELINE.md)
+  [expected verdicts for the launcher it measured](spikes/i4f/i4fc/sandbox-boundary/BASELINE.md)
   and the [Gate 1 design](spikes/i4f/i4fc/sandbox-boundary/GATE1_WALKTHROUGH.md#1-what-within-reason-means).
   The first ordinary-launch run is recorded as author-reported evidence;
   independent qualification, the remaining runs and Human review stay open.

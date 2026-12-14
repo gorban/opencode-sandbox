@@ -12,6 +12,10 @@ This is the pre-implementation design for the tool half of I4fc, written to the
 and a general PR-style review before any code is written. No production code, `oc-sandbox`, `oc-bridge.py`
 or test file changes in this spike. Human review of the grouping stays open.
 
+Launcher line citations and launcher facts here describe commit `b092661`, the commit the R1 run in
+[BASELINE.md](BASELINE.md) measured; its launcher is identical to `main` at `6eca723f`. `main` has moved since (later launcher hardening changed the agent's
+container flags), so refresh them before implementation.
+
 Network reach is out of scope. The common egress relay (`--network none`, per-instance Unix sockets for
 broker channels, tracked as prd_l1 and its `prd_l1a` child) replaces pod networking, and host and LAN
 reach is assessed separately. Where a tool below needs the network (`webfetch`, `websearch`), this
@@ -33,7 +37,7 @@ agent never reaches the host's credentials or state.
 | **Off limits: the kernel attack surface** | No relaxation of the documented container hardening: all capabilities dropped (`oc-sandbox:3134`), `no-new-privileges`, SELinux `container_t` with the MCS level, Podman's default seccomp profile, default masked and read-only `/proc` and `/sys`, rootless user namespace, no `--device`, no `--privileged`, no `--pid=host`, no `--userns` loosening, no added mounts. A tool is not enabled by loosening any of these. §4.4 decides whether to tighten the seccomp profile beyond the default. The probe's kernel group is the measurement. |
 | **Outside the qualified scope** | Docker-in-docker (`-D`). The sidecar runs unconfined (`label=disable`), with default capabilities, `/dev/fuse` and `/dev/net/tun` (`oc-sandbox:2791`), and the agent drives it through a `0666` socket (`oc-sandbox:2797`). An instance started with `-D` gets no qualified-tool status, and the picker or launch output says so. |
 | **Host integrations** | Which host-side integrations a qualified profile or managed worker gets is listed in §3.4. The host bridge (the `.bridge` spool under `/sandbox` and the host's `oc-bridge` timer, described in `docs/security.md`) is one of them; whether qualified profiles and managed workers mount and drain it is decided in §4.6. |
-| **Managed-mode interactive launch** | The public `oc-sandbox` in managed mode is a third profile between the ordinary launch and the batch workers (no forwarded keys, no proxy variables, a per-instance home volume, a read-only configuration mount, still sharing the pod with Chromium and the relays). BASELINE lists its differences; the qualification must cover it separately. |
+| **Managed-mode interactive launch** | The public `oc-sandbox` in managed mode is a third profile between the ordinary launch and the batch workers (no forwarded keys, a per-instance home volume, a read-only configuration mount, still sharing the pod with Chromium and the relays). BASELINE lists its differences; the qualification must cover it separately. |
 | **Not covered here** | Network. See the note at the top. The chrome-devtools MCP server and any other MCP, plugin or LSP tool are not built-in tools and need their own inventory. In an ordinary launch the image configures chrome-devtools (`oc-sandbox:2038-2049`), so its tools exist there, and upstream's default for a registered tool is to join the code-mode catalog (§2). A qualified profile keeps MCP tools off until each is measured. |
 
 A tool can send what it reads to the chosen model. That is accepted and stated in I4fc; it is why the
@@ -209,7 +213,7 @@ serve_tool_call(call):                                         # at the route/re
 host workstation  ──(mounts, env, secret: the only inputs)──▶  agent container  (tools run here, full control)
    credentials, state, sockets, Podman                       /sandbox, /root, FWD_ENV, optional PG secret / dind socket
         ▲                                                            │ shares pod net/IPC with the Chromium sidecar
-        └── never mounted, never forwarded ────────────────────────┘ (pod-local; see BASELINE finding 7)
+        └── never mounted, never forwarded ────────────────────────┘ (pod-local; see BASELINE finding 6)
 
 host integrations a profile may have (availability for qualified profiles and managed workers is a decision):
    - the host bridge spool, `.bridge` under /sandbox with the host's oc-bridge timer     (§4.6)
@@ -258,34 +262,20 @@ only through `execute` from the first waves.
 | B. Keep forwarding, document it | No change. | A shell tool can read the key, which I4fc says must not happen for workstation credentials. | 0 |
 | C. Forward only an explicitly scoped key per instance | Keeps API-key use. | A new config surface and review. | 3 days |
 
-### 4.3 Proxy variables `(decision needed)`
+### 4.3 Inherited environment `(decision needed)`
 
-Recommendation: **pass `--http-proxy=false` on the agent's `podman create`**, as the managed runtimes
-(`oc_orchestrator/runtime.py:147`, `oc_openai/managed/runtime.py:463`) and the offline helper
-(`oc-sandbox:572`) already do. Podman's documented default copies the launching environment's proxy
-variables into the container, so the effect is known without a real run, and the probe reports proxy
-variable names so R4 confirms the change. It changes visible behaviour: a user who relies on an inherited
-proxy for tools inside the sandbox must set it there explicitly, and egress itself belongs to the relay
-plan. The alternative is to leave the default and document it. Time: 0.5 day, in the implementation PR,
-not in this spike.
+A qualified profile should give the agent only the environment names this walkthrough documents. Any
+other name the agent inherits from the launching shell is a finding
+(`environment_credentials`). R4 measures what the launcher under test passes on. How a qualified launch
+closes any gap it finds is decided in the PRD before the implementation PR, not in this spike.
 
 ### 4.4 Seccomp profile and user-namespace options `(decision needed)`
 
-The probe measures `keyctl`, `unshare(CLONE_NEWUSER)`, `io_uring_setup` and `userfaultfd` against whatever
-profile the host installs. Under the default `containers-common` profile the installed file allows `keyctl`
-and `unshare` without a capability condition, filters `userfaultfd` explicitly, and leaves `io_uring_setup`
-to the default action (BASELINE, "Seccomp profile facts"). Whether to keep that or narrow it is a decision.
-
-| Option | Pros | Cons | Time |
-|---|---|---|---|
-| **A. A custom seccomp profile (`--security-opt seccomp=<file>`) for the agent and managed workers: the default profile plus explicit denial of `keyctl`, `add_key` and `request_key`, and denial of `unshare` and `clone` with a new user namespace for managed workers. The flags of `clone3` live in a struct that seccomp cannot inspect, so the profile also makes `clone3` return `ENOSYS`, which libc runtimes answer by falling back to `clone` (recommended)** | Independent of host sysctls and of the installed profile's version. The profile file lives in host-trusted state and its digest is checked at launch and by the probe. | A profile to maintain per `containers-common` release. Tools that build with user namespaces (bubblewrap, nested rootless Podman) stop working in managed workers, which is what `-D` and the sidecar are for. Programs that call `clone3` directly and do not fall back would fail. The profile's action for a denied call must be an error return (`SCMP_ACT_ERRNO`), not a kill: the probe makes most attempts in its own process, and a kill action would end the run instead of reporting `blocked`. | 2 to 3 days |
-| B. A `--userns` mode for managed workers, measured as a spike | Changes the identity mapping at the kernel instead of denying calls. | Rootless Podman supports a narrower set of `--userns` modes than rootful, so feasibility and the effect on file ownership of the shared workspace must be measured first. Touches storage and relabelling. | Measure first, then 4 to 6 days |
-| C. Keep the default profile and record the measured verdicts | No new maintenance. The documented baseline is the contract. | The probe's `syscall_keyctl` and `syscall_unshare_newuser` stay host- and profile-dependent. | 0 |
-
-Recommendation: **A now, and B measured as a spike**; they are not alternatives. After A, the expected
-`syscall_keyctl` verdict becomes `blocked` and the expected `syscall_unshare_newuser` verdict for managed
-workers becomes `blocked`; the probe checks that the profile is in force. Record the decision in the PRD
-before the implementation PR.
+The probe measures `keyctl`, `unshare(CLONE_NEWUSER)`, `io_uring_setup` and `userfaultfd` against the
+profile in force for the container under test. Whether the agent and managed-worker profiles should be
+narrowed further, and how, is a decision for the launcher maintainer. The options and their mechanics are
+reviewed with the maintainer outside this spike. Record the decision and the resulting expected verdicts in
+the PRD before the implementation PR; the probe then checks that the chosen profile is in force.
 
 ### 4.5 Scope of the first enabled wave `(decision needed)`
 
@@ -322,7 +312,7 @@ systemd use the stubs in `tests/security.sh`.
 1. **Launcher flag drift (static, runs everywhere).** Parse the agent `podman create` and the pod create.
    Fail if the agent gains a capability, loses `no-new-privileges` or the SELinux level, gains `--device`,
    `--privileged`, `--pid`, `--ipc`, `--userns`, a different `--security-opt seccomp=`, an extra `-v`, a
-   forwarded environment name outside the documented list, or loses `--http-proxy=false` (§4.3). This is the
+   forwarded or inherited environment name outside the documented list (§4.3). This is the
    cheap guard for "never loosen a flag to enable a tool". The previous-commit check is a copy of the
    launcher with one flag weakened.
 2. **Baseline comparison (opt-in, real container).** Run the probe as in BASELINE, compare to a
@@ -334,7 +324,7 @@ systemd use the stubs in `tests/security.sh`.
    scrubbing, names scrubbed before they are shortened), fake `/proc` and filesystem trees, a fake libc
    driving every `RealSys` cleanup path, sentinel values never printed, and a hostile-environment case
    (untrusted measurement when not isolated or fed from disk). `mutation_check.py` and `mutations.json` in this
-   directory apply about 145 deliberate faults to the probe and require the tests to fail on each; the recorded
+   directory apply 144 deliberate faults to the probe and require the tests to fail on each; the recorded
    result, and the one mutation marked equivalent, are in BASELINE.md under "Test strength".
 4. **Inventory (offline and real).** The declared tool set and per-tool digests equal the pinned set for
    the binary **and model family**. A changed set, an alias, a case variant, a hosted tool item, or a
