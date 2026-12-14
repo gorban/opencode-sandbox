@@ -6,6 +6,7 @@ from enum import Enum, auto
 from hashlib import sha256
 import math
 import os
+import secrets
 import select
 import socket
 import struct
@@ -13,6 +14,7 @@ import threading
 import time
 from typing import Callable
 
+from oc_claude.text_protocol import _WIRE_BYTES as _CLAUDE_WIRE_BYTES, NativeText, native_packet, render_stock_reply
 from oc_google.text_protocol import MAX_HTTP_BODY, TextReply, response_events
 from oc_openai.session_protocol import (
     MAX_INTERACTIVE_HEADER, ReasoningVault, SessionStreamProjector, encode_chunk, sse_response_headers,
@@ -29,7 +31,7 @@ from . import ordinary_text_result as result
 from .catalog import DiscoveryUiMode
 from .contracts import ProviderIntegrityError
 from .exposure_accounting import PoolBinding, _valid_binding
-from .ordinary_composer import _BootMoment, _time_in_scope, _valid_moment
+from .ordinary_composer import _BootMoment, _literal, _time_in_scope, _valid_moment
 from .ordinary_first_request import ApprovedFirstWorkerTurn, FirstWorkerTextTarget, ObservedFirstWorkerRequest
 from .prepared_route import PreparedRouteBinding, PreparedRouteGrant, PreparedRouteGrantRef, _digest, _opaque_id
 from .standing_policy_fs import ObjectIdentity
@@ -46,6 +48,8 @@ _END = b"\r\n\r\n"
 _HEADER_LIMIT = MAX_INTERACTIVE_HEADER + len(_END)
 _BAD = select.POLLERR | select.POLLNVAL
 _LOCK = type(threading.Lock())
+_REPLY_LIMIT = 65536
+_CLAUDE_PIPE_BUF = 4096
 
 
 def _require(condition: bool) -> None:
@@ -57,6 +61,11 @@ class _Disposition(Enum):
     UNAVAILABLE = auto()
     POSSIBLE_PREFIX = auto()
     SUBMITTED = auto()
+
+
+class _Renderer(Enum):
+    GOOGLE = auto()
+    CLAUDE = auto()
 
 
 class _Redacted:
@@ -80,6 +89,26 @@ class _Authority(_Redacted):
     token_revision: str
     grant_deadline: float
     authorized: bool
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ClaudeNative(_Redacted):
+    """Claude evidence the protected owner holds apart from the prepare port."""
+
+    challenge: str
+    sdk_sha256: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Profile(_Redacted):
+    """Provider-specific delivery values, chosen once from the pinned approved binding."""
+
+    provider: str
+    correlation: str
+    handoffs: tuple[str, ...]
+    require_total: bool
+    frame_limit: int
+    renderer: _Renderer
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -113,6 +142,7 @@ class _Pins(_Redacted):
     association: str
     usage_policy: result._UsagePolicy
     observe_submission: Callable
+    claude: _ClaudeNative | None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -237,10 +267,13 @@ def _authority(value):
 def _check_route(pins):
     expected = pins.expected
     binding = expected.binding
-    _require(binding.registration.provider == "google" and binding.auth_mode == "subscription")
+    provider = binding.registration.provider
+    _require(type(provider) is str and provider in ("google", "claude") and binding.auth_mode == "subscription")
     dispatch._validate_pins(pins.first_pins)
     selection = pins.first_pins.selection
     _require(selection.context.placement.ui_mode is DiscoveryUiMode.FULL)
+    kind = selection.target.kind
+    _require(type(kind) is str and kind == provider)
     _require(expected.owner_instance == pins.first_pins.owner_instance)
     _require(type(pins.approval) is ApprovedFirstWorkerTurn and type(pins.prepared) is dispatch._PreparedObservation)
     request._validate_target(pins.target)
@@ -262,12 +295,46 @@ def _check_handoff(pins):
     _require(type(pins.cookie) is int and 0 < pins.cookie < 2**64)
 
 
-def _check_policy(policy):
-    # The text result accepts any opaque unit and an optional total; this route needs bounded tokens with a total.
+def _check_policy(policy, require_total: bool):
+    # The text result accepts any opaque unit and an optional total. Google reports a total and Claude never does.
     _require(type(policy) is result._UsagePolicy)
     _require(type(policy.units) is str and policy.units == _TOKENS)
     _require(number(policy.max_input) and number(policy.max_output))
-    _require(policy.require_total is True)
+    _require(policy.require_total is require_total)
+
+
+def _claude_id(value) -> bool:
+    # A pattern match alone accepts str subclasses; the native identifiers must be plain strings.
+    return type(value) is str and dispatch._CLAUDE_NATIVE_ID.fullmatch(value) is not None
+
+
+def _claude_profile(pins) -> _Profile:
+    claude = pins.claude
+    _require(type(claude) is _ClaudeNative)
+    _require(_claude_id(pins.session) and _claude_id(claude.challenge) and pins.session != claude.challenge)
+    _require(_digest(claude.sdk_sha256) and claude.sdk_sha256 != pins.packet_sha256)
+    try:
+        # The same pure codec the dispatcher seals with; no prepared value enters this recomputation.
+        packet = native_packet(
+            _literal(_PROMPT), session=pins.session, challenge=claude.challenge, pipe_buf=_CLAUDE_PIPE_BUF,
+        )
+    except Exception:
+        raise ProviderIntegrityError(_REFUSAL) from None
+    _require(sha256(packet).hexdigest() == pins.packet_sha256)
+    return _Profile(
+        "claude", claude.challenge, (claude.sdk_sha256, pins.packet_sha256), False,
+        _CLAUDE_WIRE_BYTES, _Renderer.CLAUDE,
+    )
+
+
+def _profile(pins) -> _Profile:
+    _require(_digest(pins.packet_sha256))
+    if pins.expected.binding.registration.provider == "claude":
+        return _claude_profile(pins)
+    _require(pins.claude is None)
+    return _Profile(
+        "google", _CORRELATION, (pins.packet_sha256,), True, _HEADER_LIMIT + MAX_HTTP_BODY, _Renderer.GOOGLE,
+    )
 
 
 def _check_fence(pins, current):
@@ -288,13 +355,14 @@ def _check_ports(pins, ports):
     _require(callable(observer) and all(observer is not port for port in existing))
 
 
-def _validate_pins(pins, ports, current):
+def _validate_pins(pins, ports, current) -> _Profile:
     _require(type(pins) is _Pins and type(ports) is _Ports and type(pins.dispatch) is dispatch._FirstDispatch)
     _authority(pins.expected)
     _authority(current)
     _require(current == pins.expected)
-    _check_policy(pins.usage_policy)
     _check_route(pins)
+    profile = _profile(pins)
+    _check_policy(pins.usage_policy, profile.require_total)
     _check_handoff(pins)
     _check_ports(pins, ports)
     _require(all(type(v) is float and math.isfinite(v) for v in (pins.io_deadline, pins.grant_deadline)))
@@ -305,7 +373,7 @@ def _validate_pins(pins, ports, current):
     observers = pins.application_observer, pins.native_observer, pins.usage_observer, pins.disposal_observer
     _require(all(_opaque_id(key) for key in (*observers, pins.session, pins.association)))
     _require(pins.native_observer not in (pins.application_observer, pins.usage_observer))
-    _require(_digest(pins.packet_sha256))
+    return profile
 
 
 def _check_ready(pins):
@@ -355,7 +423,17 @@ def _check_write_owner(pins, held):
     _require(held.ports.clock is pins.clock and held.cutoff == pins.first_pins.cutoff)
 
 
-def _check_prepared(pins, prepared, transfer):
+def _check_native(pins, profile, native):
+    _require(type(native) is dispatch._NativePrompt)
+    if profile.renderer is _Renderer.CLAUDE:
+        _require(_claude_id(native.session) and _claude_id(native.challenge))
+        _require(native.challenge == profile.correlation)
+    else:
+        _require(_opaque_id(native.session) and native.challenge is None)
+    _require(native.session == pins.session)
+
+
+def _check_prepared(pins, profile, prepared, transfer):
     _require(type(prepared) is _Prepared and type(prepared.held) is dispatch._HeldFirstWrite)
     held = prepared.held
     _check_write_owner(pins, held)
@@ -365,22 +443,22 @@ def _check_prepared(pins, prepared, transfer):
         held.transfer_commitment, held.body_readback.worker_transfer_commitment,
         held.intent.worker_transfer_commitment, observed.transfer_commitment,
     )))
-    native = prepared.native_prompt
-    _require(type(native) is dispatch._NativePrompt and _opaque_id(native.session) and native.challenge is None)
-    _require(native.session == pins.session)
+    _check_native(pins, profile, prepared.native_prompt)
     for handoffs in (held.local_handoffs, observed.local_handoffs):
         _require(type(handoffs) is tuple and all(_digest(item) for item in handoffs))
-    _require(held.local_handoffs == (pins.packet_sha256,) and observed.local_handoffs == held.local_handoffs)
+    # Claude's SDK slot comes from the protected owner's pin, never from the prepare port; both records must match.
+    _require(held.local_handoffs == profile.handoffs and observed.local_handoffs == held.local_handoffs)
 
 
 class _Socket:
     """Borrow one authenticated, exclusive worker socket for this attempt."""
 
-    def __init__(self, peer, pins):
+    def __init__(self, peer, pins, frame_limit=_HEADER_LIMIT + MAX_HTTP_BODY):
         _require(type(peer) is socket.socket)
         self._peer = peer
         self._fd = peer.fileno()
         self._pins = pins
+        self._frame_limit = frame_limit
         self._deadline = min(pins.io_deadline, pins.grant_deadline)
         self.identity()
 
@@ -442,6 +520,8 @@ class _Socket:
         length = _parse_content_length(header)
         _require(1 <= length <= MAX_HTTP_BODY)
         limit = len(header) + len(_END) + length
+        # Claude bounds the whole frame, separator included, before any further body byte is read.
+        _require(limit <= self._frame_limit)
         _require(len(data) <= limit)
         while len(data) < limit:
             self._read_into(data, limit, checkpoint)
@@ -469,8 +549,27 @@ def _render_google(model, matched):
              ))
     frames.append(b"0\r\n\r\n")
     wire = b"".join(frames)
-    _require(len(wire) <= 65536)
+    _require(len(wire) <= _REPLY_LIMIT)
     return wire
+
+
+def _render_claude(model, matched):
+    usage = matched.usage
+    # A fresh host-local ID, never logged, persisted or returned.
+    response_id = secrets.token_hex(16)
+    try:
+        reply = NativeText(_OK.decode(), usage.input_count, usage.output_count, matched.native_terminal.terminal_sha256)
+        wire = render_stock_reply(reply, response_id=response_id, model=model)
+    except Exception:
+        raise ProviderIntegrityError(_REFUSAL) from None
+    _require(type(wire) is bytes and 0 < len(wire) <= _REPLY_LIMIT)
+    return wire
+
+
+def _render(profile, model, matched):
+    if profile.renderer is _Renderer.CLAUDE:
+        return _render_claude(model, matched)
+    return _render_google(model, matched)
 
 
 def _verify_accepted(receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend) -> None:
@@ -510,16 +609,21 @@ def _verify_settlement(settlement: _Settlement, receipt: dispatch._FirstWriteRec
               receipt.original_worker_transfer_commitment) == (accepted, terminal, transfer, transfer))
 
 
-def _verify_fixed_reply(pins: _Pins, receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend,
-                        completion: _Completion, transfer: str, now: _BootMoment) -> result._MatchedTextResult:
+def _verify_fixed_reply(pins: _Pins, profile: _Profile, receipt: dispatch._FirstWriteReceipt,
+                        accepted: turn._AcceptedSpend, completion: _Completion, transfer: str,
+                        now: _BootMoment) -> result._MatchedTextResult:
     origin = result._HeldTextResultOrigin(
         receipt, receipt.recorded_reservation, accepted, transfer, pins.first_pins.cutoff,
         pins.application_observer, pins.association, pins.native_observer, pins.session,
-        _CORRELATION, pins.usage_policy, pins.packet_sha256,
+        profile.correlation, pins.usage_policy, pins.packet_sha256,
     )
     matched = result._match_initial_text_result(origin, completion.application, completion.native, now)
     _require((completion.application.observed.text, completion.native.observed.text,
               matched.text_size, matched.text_sha256) == (_OK, _OK, len(_OK), sha256(_OK).hexdigest()))
+    if not profile.require_total:
+        # The shared matcher accepts a supplied matching total; Claude's native result never has one.
+        _require(completion.application.observed.usage.total_count is None
+                 and completion.native.observed.usage.total_count is None)
     return matched
 
 
@@ -662,13 +766,14 @@ def _verify_pair(measured: _Charge, settlement: _Settlement, transition: charge.
     _require(sha256(pair.new_bytes).hexdigest() == computed.base_sha256 == settlement.active_sha256)
 
 
-def _verify_completion(pins: _Pins, receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend,
+def _verify_completion(pins: _Pins, profile: _Profile, receipt: dispatch._FirstWriteReceipt,
+                       accepted: turn._AcceptedSpend,
                        terminal: turn._Terminal, settlement: _Settlement, completion: _Completion,
                        window: charge._PublicationWindow, preconfirm: _BootMoment, now: _BootMoment,
                        intent: reserve.ReservationIntent, transfer: str) -> tuple[result._MatchedTextResult, _Sealed]:
     _require(_terminal(completion) == terminal)
     _verify_settlement(settlement, receipt, accepted, terminal, transfer)
-    matched = _verify_fixed_reply(pins, receipt, accepted, completion, transfer, now)
+    matched = _verify_fixed_reply(pins, profile, receipt, accepted, completion, transfer, now)
     _verify_disposal(pins, receipt, accepted, terminal, completion, preconfirm)
     measured = completion.charge
     computed = _build_charge(pins, receipt, intent, terminal, matched.usage, measured)
@@ -710,11 +815,11 @@ class _InitialWorkerDelivery:
 
     def __init__(self, pins: _Pins, ports: _Ports, current: _Authority) -> None:
         try:
-            _validate_pins(pins, ports, current)
+            profile = _validate_pins(pins, ports, current)
         except Exception:
             # Shared validators raise their own refusal types; construction reports one refusal.
             raise ProviderIntegrityError(_REFUSAL) from None
-        self._pins, self._ports = pins, ports
+        self._pins, self._ports, self._profile = pins, ports, profile
         self._state = _State(current, None, False, False, False, _Disposition.UNAVAILABLE)
         self._pid, self._thread = os.getpid(), threading.current_thread()
         self._used = self._running = self._poisoned = False
@@ -901,7 +1006,7 @@ class _InitialWorkerDelivery:
         self._checkpoint()
         prepared = self._ports.prepare(sha256(frame).hexdigest(), transfer)
         self._checkpoint()
-        _check_prepared(self._pins, prepared, transfer)
+        _check_prepared(self._pins, self._profile, prepared, transfer)
         return prepared
 
     def _observe(self, key: turn._TurnKey, ordinal: int) -> turn._TurnObservation:
@@ -973,7 +1078,7 @@ class _InitialWorkerDelivery:
             self._current()
         now = self._checkpoint()
         matched, sealed = _verify_completion(
-            self._pins, receipt, accepted, terminal, settlement, completion, window,
+            self._pins, self._profile, receipt, accepted, terminal, settlement, completion, window,
             preconfirm, now, prepared.held.intent, transfer,
         )
         with self._guards():
@@ -1065,14 +1170,14 @@ class _InitialWorkerDelivery:
         self._last_sample = ready.sample
         self._claim()
         self._checkpoint()
-        stream = _Socket(peer, pins)
+        stream = _Socket(peer, pins, self._profile.frame_limit)
         frame = stream.read(self._checkpoint)
         self._checkpoint()
         transfer = _transfer(pins, frame)
         prepared = self._prepare(stream, frame, transfer)
         receipt, accepted = self._write(stream, ready, frame, prepared)
         matched, settlement = self._complete(receipt, accepted, prepared, transfer)
-        wire = _render_google(pins.expected.binding.model, matched)
+        wire = _render(self._profile, pins.expected.binding.model, matched)
         return self._submit_original(stream, wire, settlement)
 
     def run(self, peer) -> _Submitted:

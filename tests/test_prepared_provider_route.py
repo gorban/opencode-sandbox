@@ -3,7 +3,7 @@
 from array import array
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import ctypes
 import errno
 from hashlib import sha256
@@ -11187,6 +11187,10 @@ class OrdinaryFullTextReturnTests(_FullTextReturnFixture, _HandoffFixture, _Firs
 
 
 class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture, _FirstWriteFixture, unittest.TestCase):
+    delivery_kind = "google"
+    # The SDK slot is held by the protected owner, apart from the prepare port's records.
+    claude_sdk_sha256 = sha256(b"original SDK handoff").hexdigest()
+
     def test_headroom_poll_timeout_does_not_consume_the_request(self):
         self.make_delivery()
         peer = self.delivery_peer
@@ -11412,8 +11416,10 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         self.assert_initial_effects()
 
     def make_delivery(self, *, request=None, approved_frame=None, shutdown=False,
-                      recovery=None, close_worker=False):
+                      recovery=None, close_worker=False, kind=None):
         _HandoffFixture.setUp(self)
+        self.kind = kind = self.delivery_kind if kind is None else kind
+        google = kind == "google"
         self.tick = 260
         self.committed = None
         self.receipt = None
@@ -11425,7 +11431,7 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         if close_worker:
             self.worker.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             self.worker.close()
-        _, _, _, approval = self.make_case("google", DiscoveryUiMode.FULL)
+        _, _, _, approval = self.make_case(kind, DiscoveryUiMode.FULL)
         target = self.make_worker_target()
         operation = sha256(b"fixture Full fixed-ok operation").hexdigest()
         digest = sha256(raw).hexdigest()
@@ -11436,13 +11442,15 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         ])
         self.transfer = self.submission_transfer
         case, held, offer, observed, outer, self.archive, self.effects, self.releases, _ = self.make_write(
-            raw=raw, operation=operation, transfer_commitment=self.transfer, clock=self.clock,
-            cutoff=4000, capture=False,
+            kind, mode=DiscoveryUiMode.FULL, raw=raw, operation=operation, transfer_commitment=self.transfer,
+            clock=self.clock, cutoff=4000, capture=False,
         )
         self.held = held
-        self.packet = sha256(self.native_wire("google", self.prompt.encode())).hexdigest()
+        self.packet = sha256(self.native_wire(kind, self.prompt.encode())).hexdigest()
         native = case.native_pins(operation)
-        self.session, self.correlation = native.session, "3"
+        # Independently held literals, not values read back from the prepared records.
+        self.session, self.correlation = ("session-a", "3") if google else ("1" * 32, "2" * 32)
+        claude = None if google else text_delivery._ClaudeNative(self.correlation, self.claude_sdk_sha256)
         self.submission_authority = text_delivery._Authority(
             held.owner_instance, held.holder, held.attempt, operation, approval.binding, held.endpoint_commitment,
             held.credential_generation, "approval-revision-a", "policy-revision-a", "token-revision-a",
@@ -11461,13 +11469,15 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
             outer, held.grant_fence, held.canonical_guard, held.fence_current, held.stop, held.ports.clock,
             self.delivery_authority, self.session, self.packet, "app-observer", "native-observer",
             "charge-observer", "disposal-observer", "fallback-free-response",
-            text_result._UsagePolicy("tokens", 4, 4, True), self.submission_read,
+            text_result._UsagePolicy("tokens", 4, 4, google), self.submission_read, claude,
         )
+
+        self.delivery_prepared = text_delivery._Prepared(case.observed, native, held, offer, observed)
 
         def prepare(frame_digest, transfer):
             self.assertFalse(outer.locked())
             self.assertEqual((frame_digest, transfer), (digest, self.transfer))
-            return text_delivery._Prepared(case.observed, native, held, offer, observed)
+            return self.delivery_prepared
 
         self.delivery_ports = text_delivery._Ports(
             Mock(side_effect=prepare), Mock(side_effect=self.accepted_spend), Mock(side_effect=self.observe_turn),
@@ -11479,7 +11489,7 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         return self.delivery
 
     def borrow_worker(self, request, shutdown):
-        _, _, _, approval = self.make_case("google", DiscoveryUiMode.FULL)
+        _, _, _, approval = self.make_case(self.kind, DiscoveryUiMode.FULL)
         self.binding = replace(self.binding, scoped_id=approval.binding.scoped_id,
                                worker_incarnation=approval.binding.worker_incarnation)
         self.listener.close()
@@ -11553,11 +11563,12 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         self.terminal = active_turn._Terminal(application["terminal"], digest)
         observed = text_result._ObservedTextResult(
             self.scope, "app-observer", terminal, self.clock(), True, 1, 0, 0, 0, 0, 0,
-            application["reply"].encode(), text_result._TextUsage("tokens", application["input"],
-                                                                   application["output"], 3),
+            application["reply"].encode(), text_result._TextUsage(
+                "tokens", application["input"], application["output"], 3 if self.kind == "google" else None,
+            ),
         )
         self.app = text_result._ApplicationTextResult("fallback-free-response", observed)
-        _, native = self.decode_reply("google", answer, None)
+        _, native = self.decode_reply(self.kind, answer, None)
         disposal = text_delivery._Disposal(
             "disposal-observer", self.accepted, self.held.operation, self.transfer, self.terminal,
             self.clock(), True, True, application["siblings"],
@@ -11713,7 +11724,9 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         policy = self.delivery_pins.usage_policy
         for invalid in (
             None, replace(policy, units=Unit("tokens")), replace(policy, units="seconds"),
-            replace(policy, require_total=False), replace(policy, require_total=1),
+            # Google requires a reported total and Claude forbids one; the other provider's value refuses.
+            replace(policy, require_total=not policy.require_total), replace(policy, require_total=1),
+            replace(policy, require_total=int(policy.require_total)),
             replace(policy, max_input=True), replace(policy, max_input=0),
             replace(policy, max_output=False), replace(policy, max_output=-1),
         ):
@@ -12206,9 +12219,25 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         self.assert_stock_reply(self.delivery_readback())
         self.assert_initial_effects()
 
+    def test_render_interrupt_propagates_before_any_worker_byte(self):
+        self.make_delivery()
+        renderer = "_render_google" if self.kind == "google" else "render_stock_reply"
+        with patch.object(text_delivery, renderer, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.delivery.run(self.delivery_peer)
+        state = self.delivery._state
+        self.assertTrue(state.retired)
+        self.assertFalse(state.consumed)
+        self.assertIs(state.disposition, text_delivery._Disposition.UNAVAILABLE)
+        self.assertIsNone(state.settlement)
+        self.assertFalse(self.delivery._running)
+        self.assertEqual(select.select([self.worker], [], [], 0)[0], [])
+        self.submission_read.assert_not_called()
+        self.assert_initial_effects()
+
     def test_failed_render_retires_without_consuming_settlement(self):
         self.make_delivery()
-        with patch.object(text_delivery, "_render_google", side_effect=ValueError("render failed")):
+        renderer = "_render_google" if self.kind == "google" else "render_stock_reply"
+        with patch.object(text_delivery, renderer, side_effect=ValueError("render failed")):
             self.assert_delivery_refused()
         self.assertIsNotNone(self.committed)
         self.assert_initial_effects()
@@ -12305,6 +12334,199 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
             self.delivery.run(self.delivery_peer)
         self.delivery._invalidate()
         self.assertTrue(self.delivery._state.retired)
+
+
+class OrdinaryInitialClaudeDeliveryTests(OrdinaryInitialWorkerDeliveryTests):
+    """Run every shared delivery control again on the approved Claude Full binding."""
+
+    delivery_kind = "claude"
+
+    def claude_frame(self, size):
+        body = json.dumps(self.request_body()).encode()
+        pad = 0
+        for _ in range(4):
+            # Trailing JSON whitespace keeps the strict stock body valid; Content-Length may change width.
+            raw = self.wire(body + b" " * pad)
+            if len(raw) == size:
+                return raw
+            pad += size - len(raw)
+            self.assertGreaterEqual(pad, 0)
+        self.fail("no exact Claude frame size")
+
+    def test_exact_header_and_body_caps_are_accepted(self):
+        # Claude bounds the whole frame, separator included, rather than header and body separately.
+        frame = self.claude_frame(_WIRE_BYTES)
+        self.make_delivery(approved_frame=frame, shutdown=True)
+        self.delivery.run(self.delivery_peer)
+        self.assert_stock_reply(self.delivery_readback())
+        self.assert_initial_effects()
+
+    def test_one_byte_over_the_whole_frame_cap_refuses_before_prepare(self):
+        frame = self.claude_frame(_WIRE_BYTES + 1)
+        self.assertLessEqual(len(frame.partition(b"\r\n\r\n")[2]), MAX_HTTP_BODY)
+        self.make_delivery(approved_frame=frame)
+        self.assert_delivery_refused()
+        self.delivery_ports.prepare.assert_not_called()
+        self.assertEqual(self.effects, [])
+
+    def test_claude_reply_uses_a_fresh_host_response_id(self):
+        identifiers = []
+        for _ in range(2):
+            self.make_delivery(shutdown=True)
+            self.delivery.run(self.delivery_peer)
+            raw = self.delivery_readback()
+            self.assert_stock_reply(raw)
+            response = self.decode_http_sse(raw)[-1]["response"]
+            self.assertRegex(response["id"], r"\Aresp_[0-9a-f]{32}\Z")
+            self.assertEqual(response["output"][0]["id"], "msg_" + response["id"][5:])
+            identifiers.append(response["id"])
+            self.assert_initial_effects()
+        self.assertNotEqual(*identifiers)
+
+    def test_claude_pins_require_plain_independent_native_evidence(self):
+        class Text(str):
+            pass
+
+        @dataclass(frozen=True)
+        class Lookalike:
+            challenge: str
+            sdk_sha256: str
+
+        self.make_delivery()
+        pins = self.delivery_pins
+        claude = pins.claude
+
+        def native(session=pins.session, challenge=claude.challenge):
+            # Re-seal the packet for the changed identifiers so only the check under test can refuse.
+            packet = sha256(json.dumps(
+                {"type": "user", "session": session, "challenge": challenge, "role": "user", "text": self.prompt},
+                ensure_ascii=False, separators=(",", ":"),
+            ).encode() + b"\n").hexdigest()
+            return {"session": session, "claude": replace(claude, challenge=challenge), "packet_sha256": packet}
+
+        self.assertEqual(native()["packet_sha256"], pins.packet_sha256)
+        selection = pins.first_pins.selection
+        for changes in (
+            {"claude": None},
+            {"claude": (claude.challenge, claude.sdk_sha256)},
+            {"claude": Lookalike(claude.challenge, claude.sdk_sha256)},
+            native(challenge=Text(claude.challenge)),
+            native(challenge="A" * 32),
+            native(challenge=pins.session),
+            native(session=Text(pins.session)),
+            native(session="session-a"),
+            {"claude": replace(claude, challenge="3" * 32)},
+            {"claude": replace(claude, sdk_sha256=Text(claude.sdk_sha256))},
+            {"claude": replace(claude, sdk_sha256=pins.packet_sha256)},
+            {"packet_sha256": sha256(self.native_wire("google", self.prompt.encode())).hexdigest()},
+            {"packet_sha256": Text(pins.packet_sha256)},
+            {"first_pins": replace(pins.first_pins, selection=replace(
+                selection, target=replace(selection.target, kind="google")))},
+        ):
+            with self.subTest(pin=tuple(changes)), self.assertRaises(ProviderIntegrityError):
+                self.build_delivery(**changes)
+        self.assertFalse(self.delivery._state.claimed)
+        self.delivery_ports.prepare.assert_not_called()
+        self.assertEqual(self.effects, [])
+
+    def test_packet_codec_failure_refuses_and_interrupt_propagates(self):
+        self.make_delivery()
+        with patch.object(text_delivery, "native_packet", side_effect=ValueError("codec")):
+            with self.assertRaises(ProviderIntegrityError) as raised:
+                self.build_delivery()
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertTrue(raised.exception.__suppress_context__)
+        with patch.object(text_delivery, "native_packet", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.build_delivery()
+        self.assertEqual(self.effects, [])
+
+    def test_google_binding_refuses_a_claude_record(self):
+        self.make_delivery(kind="google")
+        with self.assertRaises(ProviderIntegrityError):
+            self.build_delivery(claude=text_delivery._ClaudeNative("2" * 32, self.claude_sdk_sha256))
+        self.assertEqual(self.effects, [])
+
+    def test_prepare_check_refuses_crossed_native_values_on_its_own(self):
+        class Text(str):
+            pass
+
+        self.make_delivery()
+        prepared = self.delivery_prepared
+        def check(value, transfer):
+            text_delivery._check_prepared(self.delivery_pins, self.delivery._profile, value, transfer)
+
+        check(prepared, self.transfer)
+        native = prepared.native_prompt
+        sdk, packet = self.claude_sdk_sha256, self.delivery_pins.packet_sha256
+        for alter in (
+            {"native_prompt": replace(native, challenge="3" * 32)},
+            {"native_prompt": replace(native, challenge=Text(native.challenge))},
+            {"native_prompt": replace(native, session=Text(native.session))},
+            {"native_prompt": replace(native, challenge=None)},
+            {"native_prompt": replace(native, session="session-a")},
+        ) + tuple(
+            {"held": replace(prepared.held, local_handoffs=value),
+             "observed_application": replace(prepared.observed_application, local_handoffs=value)}
+            for value in ((packet, sdk), (packet,), (sha256(b"changed SDK slot").hexdigest(), packet))
+        ):
+            with self.subTest(alter=tuple(alter)), self.assertRaises(ProviderIntegrityError):
+                check(replace(prepared, **alter), self.transfer)
+
+    def test_crossed_challenge_and_handoffs_refuse_before_capture(self):
+        class Text(str):
+            pass
+
+        sdk, packet = self.claude_sdk_sha256, sha256(self.native_wire("claude", self.prompt.encode())).hexdigest()
+
+        def handoffs(value):
+            return lambda p: replace(p, held=replace(p.held, local_handoffs=value),
+                                     observed_application=replace(p.observed_application, local_handoffs=value))
+
+        for alter in (
+            lambda p: replace(p, native_prompt=replace(p.native_prompt, challenge="3" * 32)),
+            lambda p: replace(p, native_prompt=replace(p.native_prompt, challenge=Text("2" * 32))),
+            lambda p: replace(p, native_prompt=replace(p.native_prompt, session=Text("1" * 32))),
+            lambda p: replace(p, native_prompt=replace(p.native_prompt, challenge=None)),
+            handoffs((packet, sdk)),
+            handoffs((packet,)),
+            handoffs((sha256(b"changed SDK slot").hexdigest(), packet)),
+            handoffs((Text(sdk), packet)),
+        ):
+            with self.subTest(alter=alter):
+                self.make_delivery()
+                prepare = self.delivery_ports.prepare.side_effect
+                self.delivery_ports.prepare.side_effect = lambda *args: alter(prepare(*args))
+                self.assert_delivery_refused()
+                self.delivery_ports.accepted_spend.assert_not_called()
+                self.assertEqual(self.effects, [])
+                self.assertIs(self.delivery_pins.dispatch._state, first_dispatch._Status.CLOSED)
+
+    def test_a_supplied_total_refuses_after_the_charge_is_kept(self):
+        def with_total(observed):
+            return replace(observed, usage=replace(observed.usage, total_count=3))
+
+        for sides in (("application", "native"), ("application",), ("native",)):
+            with self.subTest(sides=sides):
+                self.make_delivery()
+                complete = self.delivery_ports.complete.side_effect
+
+                def totals(receipt, window, sides=sides):
+                    completion = complete(receipt, window)
+                    application, native = completion.application, completion.native
+                    if "application" in sides:
+                        application = replace(application, observed=with_total(application.observed))
+                    if "native" in sides:
+                        native = replace(native, observed=with_total(native.observed))
+                    return replace(completion, application=application, native=native)
+
+                self.delivery_ports.complete.side_effect = totals
+                self.assert_delivery_refused()
+                self.assertIsNotNone(self.committed)
+                self.assertEqual(self.publication.exchange_count, 1)
+                self.submission_read.assert_not_called()
+                self.assertEqual(self.delivery_readback(), b"")
+                self.assert_initial_effects()
 
 
 class WorkerHandoffTests(_HandoffFixture, unittest.TestCase):
