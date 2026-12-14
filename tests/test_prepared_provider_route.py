@@ -12900,7 +12900,7 @@ class _InitialTextRouteFixture(_InitialWorkerDeliveryFixture):
             proposal=ordinary_selected_route._PickerProposal(
                 row.scoped_provider_id, row.target.model, epoch, selection.event_id, selection.context,
             ),
-            approved=ordinary_selected_route._ApprovedPick(held, row, epoch, selection.event_id),
+            pick=ordinary_selected_route._GesturePick(held, row, epoch, selection.event_id),
             owner=composed.owner, opening=composed.opening, first_pins=first_pins, instance=instances[kind],
             require_current=self.route_currentness, ports=self.route_ports,
         )
@@ -13352,7 +13352,7 @@ class OrdinaryGoogleInitialCutoverTests(_InitialCutoverFixture, unittest.TestCas
         moment = replace(self.composed.now, nanoseconds=self.composed.now.nanoseconds + 4)
         event = composer._Enter(
             composer._Observation(pins.selection, pins.composer_pins, moment),
-            pins.composer_pins.initial_render_generation + 1, 1, digest, composer._route_digest(args["approved"].row),
+            pins.composer_pins.initial_render_generation + 1, 1, digest, composer._route_digest(args["pick"].row),
         )
         self.deliberate_enter = event
         self.approved_submit = text_delivery._GoogleSubmit(
@@ -13769,14 +13769,14 @@ class OrdinaryInitialTextRouteTests(_InitialTextRouteFixture, unittest.TestCase)
 
     def test_crossed_picker_evidence_and_unsupported_instance_refuse_before_opening(self):
         args = self.route_inputs()
-        proposal, approved, pins = args["proposal"], args["approved"], args["first_pins"]
+        proposal, pick, pins = args["proposal"], args["pick"], args["first_pins"]
         other = args["collected"].catalog.rows[1]
         changes = (
             {"proposal": replace(proposal, scoped_provider_id=other.scoped_provider_id)},
             {"proposal": replace(proposal, event_id="another-event")},
             {"proposal": replace(proposal, proposal_epoch="another-epoch")},
             {"proposal": replace(proposal, context=replace(proposal.context, request_id="another-request"))},
-            {"approved": replace(approved, row=replace(approved.row))},
+            {"pick": replace(pick, row=replace(pick.row))},
             {"first_pins": replace(pins, selection=replace(pins.selection, target=other.target))},
             {"first_pins": replace(pins, cutoff=replace(pins.cutoff, resume_epoch="other-resume"))},
             {"instance": replace(args["instance"], label="other")},

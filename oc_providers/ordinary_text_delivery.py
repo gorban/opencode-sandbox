@@ -1753,14 +1753,14 @@ class _RoutePorts(_Redacted):
     cutover: Callable[[dispatch._FirstDispatch], _RouteLoan]
 
 
-def _check_pick(collected, held, proposal, approved, pins, instance):
+def _check_pick(collected, held, proposal, pick, pins, instance):
     dispatch._validate_pins(pins)
     display = pins.composer_pins.cutoff
     cutoff = pins.cutoff
     _require((display.domain, display.boot_id, display.resume_epoch)
              == (cutoff.domain, cutoff.boot_id, cutoff.resume_epoch))
     selected = _bind_picker_proposal(
-        collected, held=held, proposal=proposal, approved=approved,
+        collected, held=held, proposal=proposal, pick=pick,
         proposal_epoch=pins.composer_pins.proposal_epoch,
     )
     _require(selected == pins.selection)
@@ -1866,7 +1866,7 @@ def _deliver_loan(job, loan):
 
 
 def _run_initial_text_route(
-    *, collected, held, proposal, approved, owner, opening, first_pins, instance,
+    *, collected, held, proposal, pick, owner, opening, first_pins, instance,
     require_current, ports: _RoutePorts,
 ) -> _Submitted:
     """Consume one protected opening and submit one reply under the caller's lifecycle fence.
@@ -1880,7 +1880,7 @@ def _run_initial_text_route(
         _require(type(ports) is _RoutePorts and all(callable(port) for port in (
             ports.display, ports.edit, ports.show_draft, ports.enter, ports.cutover, require_current,
         )))
-        _check_pick(collected, held, proposal, approved, first_pins, instance)
+        _check_pick(collected, held, proposal, pick, first_pins, instance)
         job = dispatch._FirstDispatch(require_current=require_current)
 
         def close_started():
