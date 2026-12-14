@@ -2203,6 +2203,36 @@ class ControllerTests(unittest.TestCase):
                     self.assertEqual(self.owner.closed, ["ledger" if self.owner.claimed else "ingress"])
                 self.assertLessEqual(self.owner.audit.count("abort"), 1)
 
+    def test_lost_return_after_committed_consumption(self):
+        for fault, expected in ((ConnectionAbortedError, self.refused), (KeyboardInterrupt, KeyboardInterrupt)):
+            with self.subTest(fault=fault):
+                controller = self.make()
+                owner = self.owner
+                consume = owner.consume
+
+                def lose_return(*args):
+                    self.assertIs(consume(*args), True)
+                    raise fault
+
+                with (patch.object(owner, "consume", lose_return),
+                      patch.object(owner, "allocate", wraps=owner.allocate) as allocate,
+                      patch.object(owner, "publish", wraps=owner.publish) as publish):
+                    with self.assertRaises(expected):
+                        controller.run(())
+                    self.assertTrue(owner.spent)
+                    audit = owner.audit.copy()
+                    self.assertEqual(audit[-5:], ["consume", "abort", "deny", "reconcile", "finish"])
+                    for step in ("consume", "reconcile", "finish"):
+                        self.assertEqual(audit.count(step), 1)
+                    with self.assertRaises(self.refused):
+                        controller.run(())
+                    self.assertEqual(owner.audit, audit)
+                    self.assertTrue(owner.spent)
+                    self.assertFalse(owner.published)
+                    self.assertEqual(owner.closed, ["ledger"])
+                    allocate.assert_not_called()
+                    publish.assert_not_called()
+
     def test_no_rollback_at_any_live_sample(self):
         controller = self.make()
         with patch.object(acquisition, "_boottime", return_value=100) as clock:
