@@ -44,6 +44,7 @@ from oc_providers.catalog import (
     DiscoveryCatalog,
     DiscoveryExclusion,
     DiscoveryExclusionReason,
+    DiscoveryInstance,
     DiscoveryPlacement,
     DiscoveryRow,
     DiscoverySuggestionStatus,
@@ -1156,13 +1157,13 @@ class _FiniteGrantFence:
 
 
 class _FirstDispatchCase:
-    def __init__(self, composed, approval, submitted, target, raw):
+    def __init__(self, composed, approval, submitted, target, raw, *, dispatch=None, pins=None):
         self.composed = composed
         self.approval = approval
         self.submitted = submitted
         self.target = target
         self.raw = raw
-        self.pins = first_dispatch._FirstWritePins(
+        self.pins = pins or first_dispatch._FirstWritePins(
             "synthetic-owner", "synthetic-workspace", composed.selection, composed.pins,
             replace(submitted, nanoseconds=500),
         )
@@ -1173,7 +1174,7 @@ class _FirstDispatchCase:
         )
         self.samples = {"start": self.moment(100), "ready": self.moment(260), "capture": self.moment(300)}
         self.current = Mock(side_effect=lambda _pins, phase, _prepared: self.samples[phase])
-        self.dispatch = first_dispatch._FirstDispatch(require_current=self.current)
+        self.dispatch = dispatch or first_dispatch._FirstDispatch(require_current=self.current)
         self.fence = _FiniteGrantFence()
         self.stop = Event()
         self.grant_current = Mock(return_value=approval.binding)
@@ -2050,22 +2051,39 @@ class _FirstWriteFixture(_FirstWorkerFixture):
                    captured_transfer_commitment=None, text=None, mode=None, raw=None,
                    operation="a" * 64, transfer_commitment=None, clock=None, cutoff=500, capture=True):
         case, approval, text = self.compose_write(kind, mode, text, raw, clock, cutoff)
+        guards = self.prepare_write_grant(case, operation)
+        case.start()
+        case.ready()
+        if not capture:
+            case.current.side_effect = lambda _pins, phase, _prepared: clock()
+        return self.write_evidence(
+            case, kind, text, guards, operation, transfer_commitment, clock,
+            capture=capture, witness=witness, native=native,
+            captured_transfer_commitment=captured_transfer_commitment,
+        )
+
+    def prepare_write_grant(self, case, operation):
+        binding = case.approval.binding
         stop = Event()
         grant_fence, outer_guard, canonical_guard = Lock(), Lock(), Lock()
         cell = first_dispatch._FirstWriteScopeCell(
-            first_dispatch._FirstWriteScopeState(True, operation, approval.binding),
+            first_dispatch._FirstWriteScopeState(True, operation, binding),
         )
         checker = first_dispatch._FenceFirstWriteCurrent(
-            approval.binding, operation, os.getpid(), current_thread(),
+            binding, operation, os.getpid(), current_thread(),
             stop, cell,
         )
         case.grant_deadline = time.monotonic() + 30
         case.grant = PreparedRouteGrant(
-            approval.binding, fence=grant_fence, pending_stop=stop,
+            binding, fence=grant_fence, pending_stop=stop,
             current_binding=checker, deadline=case.grant_deadline,
         )
-        case.start()
-        case.ready()
+        return grant_fence, outer_guard, canonical_guard, checker, cell, stop
+
+    def write_evidence(self, case, kind, text, guards, operation, transfer_commitment, clock, *,
+                       capture, witness=True, native=True, captured_transfer_commitment=None):
+        approval = case.approval
+        grant_fence, outer_guard, canonical_guard, checker, cell, stop = guards
         if transfer_commitment is None:
             transfer_commitment = sha256(b"original transfer-a").hexdigest()
         body_readback = case.body_witness(
@@ -2076,8 +2094,6 @@ class _FirstWriteFixture(_FirstWorkerFixture):
                 body_readback=body_readback if witness else None,
                 native_prompt=case.native_pins(operation) if witness and native else None,
             )
-        else:
-            case.current.side_effect = lambda _pins, phase, _prepared: clock()
 
         archive = _ReservationCase(self.enterContext(ExitStack()))
         packet = json.dumps(
@@ -4948,13 +4964,13 @@ class OrdinaryFirstReadCaptureTests(_FirstWorkerFixture, unittest.TestCase):
         return SimpleNamespace(raw=raw, intent=intent, policy=policy, observed=observed,
                                before=current, after=replace(current, at=prereturn))
 
-    def _verify(self, case, clock, **changes):
+    def _verify(self, case, clock, *, verify=first_read.verify_first_read_capture, **changes):
         raw = changes.pop("raw", case.raw)
         inputs = dict(intent=case.intent, policy=case.policy, observed=case.observed, clock=clock)
         with patch.object(composer._Composer, "take_submission",
                           side_effect=AssertionError("capture attempted another composer take")) as take:
             try:
-                return first_read.verify_first_read_capture(raw, **(inputs | changes))
+                return verify(raw, **(inputs | changes))
             finally:
                 take.assert_not_called()
 
@@ -5013,6 +5029,38 @@ class OrdinaryFirstReadCaptureTests(_FirstWorkerFixture, unittest.TestCase):
                 self.assertEqual(len(set(dict(commitments).values())), len(commitments))
                 self.assertEqual(repr(receipt), "_VerifiedReadCapture(<redacted>)")
 
+    def test_private_capture_returns_the_exact_projection_and_unchanged_receipt(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self._case(kind)
+                issued = []
+                project_initial = gemini_ingress.project_initial
+
+                def remember_projection(*args, **kwargs):
+                    projection = project_initial(*args, **kwargs)
+                    issued.append(projection)
+                    return projection
+
+                with patch.object(gemini_ingress, "project_initial", side_effect=remember_projection) as project:
+                    retained = self._verify(case, Mock(side_effect=(case.before, case.after)),
+                                            verify=first_read._verify_retained_read_capture)
+                    if kind == "google":
+                        project.assert_called_once()
+                        inputs = case.policy.gemini
+                        project.assert_called_with(case.raw[case.observed.body_start:], scope=inputs.scope,
+                                                   manifest=inputs.manifest, transfer=inputs.expected,
+                                                   observed=inputs.observed)
+                        self.assertIs(retained.projection, issued[0])
+                    else:
+                        project.assert_not_called()
+                        self.assertIsNone(retained.projection)
+                self.assertEqual(repr(retained), "_RetainedReadCapture(<redacted>)")
+                with patch.object(gemini_ingress, "project_initial", wraps=project_initial) as project:
+                    public = self._verify(case, Mock(side_effect=(case.before, case.after)))
+                self.assertEqual(project.call_count, int(kind == "google"))
+                self.assertIs(type(public), first_read._VerifiedReadCapture)
+                self.assertEqual(retained.receipt, public)
+
     def test_reads_final_currentness_after_decoding_projection_and_receipt(self):
         for kind, stop in (("claude", False), ("google", False), ("google", True)):
             with self.subTest(kind=kind, stop=stop):
@@ -5042,18 +5090,21 @@ class OrdinaryFirstReadCaptureTests(_FirstWorkerFixture, unittest.TestCase):
             patch.object(first_read, "_decode_body", wraps=first_read._decode_body) as decode,
             patch.object(gemini_ingress, "project_initial", wraps=gemini_ingress.project_initial) as project,
             patch.object(first_read, "_receipt", side_effect=assemble_receipt) as assemble,
+            patch.object(first_read, "_RetainedReadCapture", wraps=first_read._RetainedReadCapture) as pair,
         ):
             milestones.attach_mock(decode, "decode")
             milestones.attach_mock(project, "project")
             milestones.attach_mock(assemble, "receipt")
+            milestones.attach_mock(pair, "pair")
             if stop:
                 with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_read_capture_refused$"):
                     self._verify(case, clock)
             else:
                 self.assertEqual(self._verify(case, clock).phase, "CLOSED")
         projection = ["project"] if kind == "google" else []
+        returned = [] if stop else ["pair"]
         self.assertEqual([event[0] for event in milestones.mock_calls],
-                         ["clock", "decode", *projection, "receipt", "clock"])
+                         ["clock", "decode", *projection, "receipt", "clock", *returned])
 
     def test_google_noncanonical_original_has_separate_canonical_projection_digest(self):
         case = self._case()
@@ -5061,11 +5112,36 @@ class OrdinaryFirstReadCaptureTests(_FirstWorkerFixture, unittest.TestCase):
         raw = self.wire(json.dumps(stock, ensure_ascii=False).encode())
         observed = self._observe(raw, case.observed)
         inputs = self._gemini(case.intent, case.policy, observed, (self.read,))
-        receipt = self._verify(case, Mock(side_effect=(case.before, case.after)), raw=raw, observed=observed,
-                               policy=replace(case.policy, gemini=inputs))
+        retained = self._verify(case, Mock(side_effect=(case.before, case.after)), raw=raw,
+                                observed=observed, policy=replace(case.policy, gemini=inputs),
+                                verify=first_read._verify_retained_read_capture)
+        digests = dict(retained.receipt.digests)
         self.assertNotEqual(observed.body_sha256, case.observed.body_sha256)
-        self.assertEqual(dict(receipt.digests)["original-http-body"], observed.body_sha256)
-        self.assertEqual(dict(receipt.digests)["google-projected-body"], case.observed.body_sha256)
+        self.assertEqual(digests["original-http-body"], observed.body_sha256)
+        self.assertEqual(digests["google-projected-body"], self._sha(retained.projection.projected_body))
+        self.assertEqual(digests["google-projected-body"], case.observed.body_sha256)
+
+    def test_refuses_invalid_or_crossed_projection_before_final_currentness(self):
+        case = self._case()
+        inputs = case.policy.gemini
+        valid = gemini_ingress.project_initial(
+            case.raw[case.observed.body_start:], scope=inputs.scope, manifest=inputs.manifest,
+            transfer=inputs.expected, observed=inputs.observed,
+        )
+        invalid = (
+            ("type", SimpleNamespace(projected_sha256=valid.projected_sha256)),
+            ("scope", replace(valid, scope=replace(valid.scope))),
+            ("manifest", replace(valid, manifest=replace(valid.manifest))),
+            ("observed", replace(valid, observed=replace(valid.observed))),
+            ("phase type", replace(valid, phase=None)),
+            ("phase", replace(valid, phase="successor")),
+            ("digest", replace(valid, projected_sha256="invalid")),
+        )
+        for label, projection in invalid:
+            with self.subTest(label=label):
+                with patch.object(gemini_ingress, "project_initial", return_value=projection) as project:
+                    self._refuse(case, calls=1, verify=first_read._verify_retained_read_capture)
+                project.assert_called_once()
 
     def test_coherent_other_port_token_or_discovery_fail_before_regeneration_and_clocks(self):
         case = self._case()
@@ -5415,6 +5491,50 @@ class OrdinaryFirstReadCaptureTests(_FirstWorkerFixture, unittest.TestCase):
         failure = ValueError("private currentness adapter detail")
         self._refuse(case, samples=(failure,), calls=1)
         self._refuse(case, samples=(case.before, failure), calls=2)
+
+    def _assert_no_retained_capture(self, error):
+        frames = []
+        trace = error.__traceback__
+        while trace is not None:
+            frame = trace.tb_frame
+            if frame.f_globals is vars(first_read):
+                frames.append(frame.f_code.co_name)
+                for value in frame.f_locals.values():
+                    self.assertNotIsInstance(value, (gemini_ingress._Projection, first_read._RetainedReadCapture))
+                if frame.f_code.co_name == "_verify":
+                    self.assertNotIn("projection", frame.f_locals)
+            trace = trace.tb_next
+        self.assertIn("_verify", frames)
+
+    def _fail_final_currentness(self, verify, error):
+        case = self._case()
+        milestones = Mock()
+        clock = Mock(side_effect=(case.before, error))
+        milestones.attach_mock(clock, "clock")
+        with patch.object(gemini_ingress, "project_initial", wraps=gemini_ingress.project_initial) as project:
+            milestones.attach_mock(project, "project")
+            if isinstance(error, ValueError):
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_read_capture_refused$") as raised:
+                    self._verify(case, clock, verify=verify)
+                self.assertIsNone(raised.exception.__cause__)
+                self.assertIsNone(raised.exception.__context__)
+                self._assert_no_retained_capture(error)
+            else:
+                try:
+                    self._verify(case, clock, verify=verify)
+                except (KeyboardInterrupt, SystemExit) as interrupted:
+                    self.assertIs(interrupted, error)
+                    self._assert_no_retained_capture(interrupted)
+                else:
+                    self.fail("Final currentness interruption did not propagate")
+        self.assertEqual([event[0] for event in milestones.mock_calls], ["clock", "project", "clock"])
+        self.assertEqual(clock.call_args_list, [call(), call()])
+
+    def test_retained_final_currentness_errors_clear_private_traceback_locals(self):
+        for verify in (first_read.verify_first_read_capture, first_read._verify_retained_read_capture):
+            for kind in (ValueError, KeyboardInterrupt, SystemExit):
+                with self.subTest(verify=verify.__name__, kind=kind.__name__):
+                    self._fail_final_currentness(verify, kind("synthetic final currentness failure"))
 
     def test_old_text_only_verifier_still_accepts_plain_turn_and_refuses_declared_read(self):
         for kind in ("google", "claude"):
@@ -11186,11 +11306,272 @@ class OrdinaryFullTextReturnTests(_FullTextReturnFixture, _HandoffFixture, _Firs
         self.assertEqual(self.worker_readback(), b"")
 
 
-class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture, _FirstWriteFixture, unittest.TestCase):
+class _InitialWorkerDeliveryFixture(_FullTextReturnFixture, _HandoffFixture, _FirstWriteFixture):
     delivery_kind = "google"
     # The SDK slot is held by the protected owner, apart from the prepare port's records.
     claude_sdk_sha256 = sha256(b"original SDK handoff").hexdigest()
 
+    def make_delivery(self, *, request=None, approved_frame=None, shutdown=False,
+                      recovery=None, close_worker=False, kind=None):
+        kind = self.delivery_kind if kind is None else kind
+        raw = self.wire(self.request_body()) if approved_frame is None else approved_frame
+        _, _, _, approval = self.make_case(kind, DiscoveryUiMode.FULL)
+        cookie, peer_port = self.start_delivery_fixture(
+            kind, approval, raw, raw if request is None else request, shutdown, recovery,
+        )
+        if close_worker:
+            self.worker.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.worker.close()
+        fixture = self.make_write(
+            kind, mode=DiscoveryUiMode.FULL, raw=raw, operation=self.operation, transfer_commitment=self.transfer,
+            clock=self.clock, cutoff=4000, capture=False,
+        )
+        self.delivery_material(fixture, cookie, peer_port, self.complete_delivery)
+        self.delivery = text_delivery._InitialWorkerDelivery(
+            self.delivery_pins, self.delivery_ports, self.delivery_authority,
+        )
+        return self.delivery
+
+    def start_delivery_fixture(self, kind, approval, raw, request, shutdown, recovery=None):
+        _HandoffFixture.setUp(self)
+        self.kind = kind
+        self.tick = 260
+        self.committed = None
+        self.receipt = None
+        self.recovery = recovery
+        self.publish_attempt = lambda window, attempt: window.publish(attempt)
+        self.submission_ordinals = []
+        cookie, peer_port = self.borrow_worker(request, shutdown, approval)
+        target = self.make_worker_target()
+        self.operation = sha256(b"fixture Full fixed-ok operation").hexdigest()
+        digest = sha256(raw).hexdigest()
+        self.submission_transfer = reservation._commitment("ordinary-initial-worker-stream-v1", [
+            self.binding.scoped_id, self.binding.worker_incarnation, self.binding.relay_incarnation,
+            approval.request_id, approval.event_id, "transfer-a", target.port, self.binding.listening_port,
+            cookie, peer_port, digest,
+        ])
+        self.transfer = self.submission_transfer
+        return cookie, peer_port
+
+    def delivery_material(self, fixture, cookie, peer_port, complete):
+        case, held, offer, observed, outer, self.archive, self.effects, self.releases, _ = fixture
+        self.delivery_case = case
+        kind = self.kind
+        google = kind == "google"
+        approval, operation, target = case.approval, self.operation, case.target
+        digest = sha256(case.raw).hexdigest()
+        self.held = held
+        self.packet = sha256(self.native_wire(kind, self.prompt.encode())).hexdigest()
+        native = case.native_pins(operation)
+        # Independently held literals, not values read back from the prepared records.
+        self.session, self.correlation = ("session-a", "3") if google else ("1" * 32, "2" * 32)
+        claude = None if google else text_delivery._ClaudeNative(self.correlation, self.claude_sdk_sha256)
+        self.submission_authority = text_delivery._Authority(
+            held.owner_instance, held.holder, held.attempt, operation, approval.binding, held.endpoint_commitment,
+            held.credential_generation, "approval-revision-a", "policy-revision-a", "token-revision-a",
+            case.grant_deadline, True,
+        )
+        self.delivery_authority = replace(self.submission_authority)
+        self.submission_read = Mock(side_effect=self.observe_submission)
+        row = next(row for row in case.composed.collected.catalog.rows if row.target == approval.target)
+        approved = ApprovedFirstWorkerTurn(
+            approval, case.pins.selection, row, sha256(self.prompt.encode()).hexdigest(),
+            case.observed.transfer_id, target,
+        )
+        self.delivery_pins = text_delivery._Pins(
+            case.dispatch, case.pins, approved, case.prepared, target, case.observed.transfer_id, self.binding,
+            cookie, peer_port, case.grant, case.grant.reference, case.grant_deadline, self.deadline,
+            outer, held.grant_fence, held.canonical_guard, held.fence_current, held.stop, held.ports.clock,
+            self.delivery_authority, self.session, self.packet, "app-observer", "native-observer",
+            "charge-observer", "disposal-observer", "fallback-free-response",
+            text_result._UsagePolicy("tokens", 4, 4, google), self.submission_read, claude,
+        )
+
+        self.delivery_prepared = text_delivery._Prepared(case.observed, native, held, offer, observed)
+
+        def prepare(frame_digest, transfer):
+            self.assertFalse(outer.locked())
+            self.assertEqual((frame_digest, transfer), (digest, self.transfer))
+            return self.delivery_prepared
+
+        self.delivery_ports = text_delivery._Ports(
+            Mock(side_effect=prepare), Mock(side_effect=self.accepted_spend), Mock(side_effect=self.observe_turn),
+            Mock(side_effect=complete),
+        )
+
+    def borrow_worker(self, request, shutdown, approval):
+        self.binding = replace(self.binding, scoped_id=approval.binding.scoped_id,
+                               worker_incarnation=approval.binding.worker_incarnation)
+        self.listener.close()
+        identity = _tcp_identity(self.accepted, self.binding.listening_port)
+        self.worker.sendall(request)
+        if shutdown:
+            self.worker.shutdown(socket.SHUT_WR)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            relay = pool.submit(
+                send_original_worker, self.relay, self.accepted, self.binding, self.key, deadline=self.deadline,
+            )
+            self.delivery_peer = self.enterContext(self.receive())
+            relay.result(timeout=3)
+        self.assertEqual(self.accepted.fileno(), -1)
+        self.assertEqual(_tcp_identity(self.delivery_peer, self.binding.listening_port), identity)
+        return identity
+
+    def accepted_spend(self, receipt):
+        self.assertTrue(self.held.outer_guard.locked())
+        self.assertTrue(self.held.grant_fence.locked())
+        self.receipt = receipt
+        self.recorded = receipt.recorded_reservation
+        held = self.held
+        key = active_turn._TurnKey(
+            held.binding, held.owner_instance, held.holder, held.attempt, held.grant_commitment,
+            held.endpoint_commitment,
+        )
+        acceptance = held.ports.observe_acceptance()
+        spend = self.archive.witness.head.commit_id
+        first_write = first_dispatch._first_write_acceptance_receipt(acceptance)
+        application_digest = sha256(self.effects[0]).hexdigest()
+        self.accepted = active_turn._AcceptedSpend(key, spend, first_write, application_digest, acceptance.accepted_at)
+        self.scope = text_result._ResultScope(
+            held.binding, held.owner_instance, held.holder, held.attempt, held.operation, spend, first_write,
+            application_digest, self.transfer, held.endpoint_commitment,
+        )
+        return self.accepted
+
+    def observe_turn(self, key, ordinal):
+        self.assertTrue(self.held.outer_guard.locked())
+        self.assertTrue(self.held.grant_fence.locked())
+        self.assertEqual(key, self.accepted.key)
+        state = active_turn._ObservedState
+        if ordinal == 1:
+            return active_turn._TurnObservation(self.accepted, ordinal, state.ACTIVE, self.clock(), None)
+        self.assertEqual(ordinal, 2)
+        return active_turn._TurnObservation(self.accepted, ordinal, state.TERMINAL, self.clock(), self.terminal)
+
+    def observe_submission(self, ordinal):
+        self.assertTrue(self.held.outer_guard.locked())
+        self.assertTrue(self.held.grant_fence.locked())
+        self.assertFalse(self.held.canonical_guard.locked())
+        self.assertEqual(ordinal, len(self.submission_ordinals) + 1)
+        self.submission_ordinals.append(ordinal)
+        case = self.publication
+        # Read the accounting fixture's memory projection without inspecting descriptors.
+        return text_delivery._SubmissionObservation(
+            ordinal, self.submission_authority, self.submission_transfer, case.current(case.lease),
+            case.state, case.submission_active, case.submission_retained,
+            sha256(case.submission_contents).hexdigest(),
+        )
+
+    def complete_delivery(self, receipt, window, *, answer="ok"):
+        settlement, completion = self.complete_route(receipt, window, answer=answer)
+        self.delivery._settle(settlement)
+        return completion
+
+    def complete_route(self, receipt, window, *, answer="ok"):
+        self.assertIs(receipt, self.receipt)
+        for guard in (self.held.outer_guard, self.held.grant_fence, self.held.canonical_guard):
+            self.assertFalse(guard.locked())
+        application_wire = b'{"reply":"ok","input":2,"output":1,"siblings":0,"terminal":"app-terminal"}'
+        application = json.loads(application_wire)
+        digest = sha256(application_wire).hexdigest()
+        terminal = text_result._TerminalResult(application["terminal"], digest, digest)
+        self.terminal = active_turn._Terminal(application["terminal"], digest)
+        observed = text_result._ObservedTextResult(
+            self.scope, "app-observer", terminal, self.clock(), True, 1, 0, 0, 0, 0, 0,
+            application["reply"].encode(), text_result._TextUsage(
+                "tokens", application["input"], application["output"], 3 if self.kind == "google" else None,
+            ),
+        )
+        self.app = text_result._ApplicationTextResult("fallback-free-response", observed)
+        _, native = self.decode_reply(self.kind, answer, None)
+        disposal = text_delivery._Disposal(
+            "disposal-observer", self.accepted, self.held.operation, self.transfer, self.terminal,
+            self.clock(), True, True, application["siblings"],
+        )
+        settlement, charge = self.publish_charge(window)
+        return settlement, text_delivery._Completion(self.app, native, disposal, charge)
+
+    def publish_charge(self, window):
+        inputs = self.charge_inputs()
+        case = _PublicationCase(self, inputs=inputs, clock=self.clock)
+        self.publication = case
+        self.start_recovery(case)
+        self.publication_initial = case.state
+        attempt = case.attempt(cutoff=self.held.cutoff)
+        evidence = self.publish_attempt(window, attempt)
+        record = case.read()
+        pair = case.inspect(case.fds, ("exposure.lock", reservation._JOURNAL, "ordinary-exposure-next-v1.jsonl"),
+                            131_073)
+        self.assertEqual(case.phase(record), "committed")
+        self.assertEqual(case.exchange_count, 1)
+        self.assertEqual(len(record.history), 5)
+        self.assertEqual(record.history[-1].commit, evidence.witness_commit)
+        self.committed = record
+        self.assertEqual((pair.active, pair.stage), (case.transition.new.identity, case.transition.old.identity))
+        self.assertEqual(pair.new_bytes, case.candidate.base)
+        case.submission_active = pair.active
+        case.submission_retained = pair.stage
+        case.submission_contents = pair.new_bytes
+        settlement = text_delivery._Settlement(
+            self.receipt, self.accepted, self.transfer, self.terminal, evidence,
+            sha256(pair.new_bytes).hexdigest(), case.lease, case.fds,
+        )
+        return settlement, text_delivery._Charge(inputs[0], inputs[1], 2, 1, case.transition, evidence, record, pair)
+
+    def start_recovery(self, case):
+        if self.recovery is None:
+            return
+        interrupted = case.attempt(cutoff=self.held.cutoff)
+        if self.recovery == "prepared":
+            case.faults[("advance", "prepared")] = (True, OSError("interrupted after prepare"))
+            with self.assertRaises(ProviderIntegrityError):
+                interrupted.run()
+        else:
+            self.assertEqual(self.recovery, "committed")
+            interrupted.run()
+
+    def delivery_readback(self):
+        self.assertNotEqual(self.delivery_peer.fileno(), -1)
+        self.delivery_peer.close()
+        with self.worker.makefile("rb") as output:
+            raw = output.read(65_537)
+            self.assertLessEqual(len(raw), 65_536)
+            self.assertEqual(output.read(1), b"")
+        return raw
+
+    def assert_initial_effects(self):
+        self.assertEqual(len(self.effects), 1)
+        self.assertEqual(self.releases, [True])
+        self.assertEqual(self.archive.witness.phases.count("complete"), 1)
+
+
+class OrdinaryRouteLifetimeTests(unittest.TestCase):
+    def test_close_failure_after_success_propagates(self):
+        for failure in (ValueError(), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure)):
+                close = Mock(side_effect=failure)
+                with self.assertRaises(type(failure)) as raised, text_delivery._route_lifetime(close):
+                    close.assert_not_called()
+                close.assert_called_once_with()
+                self.assertIs(raised.exception, failure)
+
+    def test_primary_interruption_and_uncertain_write_survive_cleanup(self):
+        for primary, cleanup, preserve_first in (
+            (KeyboardInterrupt(), SystemExit(), True),
+            (SystemExit(), ValueError(), True),
+            (first_dispatch._FirstWriteUncertain(), ValueError(), True),
+            (ValueError(), KeyboardInterrupt(), False),
+        ):
+            with self.subTest(primary=type(primary), cleanup=type(cleanup)):
+                close = Mock(side_effect=cleanup)
+                expected = primary if preserve_first else cleanup
+                with self.assertRaises(type(expected)) as raised, text_delivery._route_lifetime(close):
+                    raise primary
+                close.assert_called_once_with()
+                self.assertIs(raised.exception, expected)
+
+
+class OrdinaryInitialWorkerDeliveryTests(_InitialWorkerDeliveryFixture, unittest.TestCase):
     def test_headroom_poll_timeout_does_not_consume_the_request(self):
         self.make_delivery()
         peer = self.delivery_peer
@@ -11414,219 +11795,6 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         with patch.object(text_delivery._InitialWorkerDelivery, "_settle", record):
             self.assert_delivery_refused()
         self.assert_initial_effects()
-
-    def make_delivery(self, *, request=None, approved_frame=None, shutdown=False,
-                      recovery=None, close_worker=False, kind=None):
-        _HandoffFixture.setUp(self)
-        self.kind = kind = self.delivery_kind if kind is None else kind
-        google = kind == "google"
-        self.tick = 260
-        self.committed = None
-        self.receipt = None
-        self.recovery = recovery
-        self.publish_attempt = lambda window, attempt: window.publish(attempt)
-        self.submission_ordinals = []
-        raw = self.wire(self.request_body()) if approved_frame is None else approved_frame
-        cookie, peer_port = self.borrow_worker(raw if request is None else request, shutdown)
-        if close_worker:
-            self.worker.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            self.worker.close()
-        _, _, _, approval = self.make_case(kind, DiscoveryUiMode.FULL)
-        target = self.make_worker_target()
-        operation = sha256(b"fixture Full fixed-ok operation").hexdigest()
-        digest = sha256(raw).hexdigest()
-        self.submission_transfer = reservation._commitment("ordinary-initial-worker-stream-v1", [
-            self.binding.scoped_id, self.binding.worker_incarnation, self.binding.relay_incarnation,
-            approval.request_id, approval.event_id, "transfer-a", target.port, self.binding.listening_port,
-            cookie, peer_port, digest,
-        ])
-        self.transfer = self.submission_transfer
-        case, held, offer, observed, outer, self.archive, self.effects, self.releases, _ = self.make_write(
-            kind, mode=DiscoveryUiMode.FULL, raw=raw, operation=operation, transfer_commitment=self.transfer,
-            clock=self.clock, cutoff=4000, capture=False,
-        )
-        self.held = held
-        self.packet = sha256(self.native_wire(kind, self.prompt.encode())).hexdigest()
-        native = case.native_pins(operation)
-        # Independently held literals, not values read back from the prepared records.
-        self.session, self.correlation = ("session-a", "3") if google else ("1" * 32, "2" * 32)
-        claude = None if google else text_delivery._ClaudeNative(self.correlation, self.claude_sdk_sha256)
-        self.submission_authority = text_delivery._Authority(
-            held.owner_instance, held.holder, held.attempt, operation, approval.binding, held.endpoint_commitment,
-            held.credential_generation, "approval-revision-a", "policy-revision-a", "token-revision-a",
-            case.grant_deadline, True,
-        )
-        self.delivery_authority = replace(self.submission_authority)
-        self.submission_read = Mock(side_effect=self.observe_submission)
-        row = next(row for row in case.composed.collected.catalog.rows if row.target == approval.target)
-        approved = ApprovedFirstWorkerTurn(
-            approval, case.pins.selection, row, sha256(self.prompt.encode()).hexdigest(),
-            case.observed.transfer_id, target,
-        )
-        self.delivery_pins = text_delivery._Pins(
-            case.dispatch, case.pins, approved, case.prepared, target, case.observed.transfer_id, self.binding,
-            cookie, peer_port, case.grant, case.grant.reference, case.grant_deadline, self.deadline,
-            outer, held.grant_fence, held.canonical_guard, held.fence_current, held.stop, held.ports.clock,
-            self.delivery_authority, self.session, self.packet, "app-observer", "native-observer",
-            "charge-observer", "disposal-observer", "fallback-free-response",
-            text_result._UsagePolicy("tokens", 4, 4, google), self.submission_read, claude,
-        )
-
-        self.delivery_prepared = text_delivery._Prepared(case.observed, native, held, offer, observed)
-
-        def prepare(frame_digest, transfer):
-            self.assertFalse(outer.locked())
-            self.assertEqual((frame_digest, transfer), (digest, self.transfer))
-            return self.delivery_prepared
-
-        self.delivery_ports = text_delivery._Ports(
-            Mock(side_effect=prepare), Mock(side_effect=self.accepted_spend), Mock(side_effect=self.observe_turn),
-            Mock(side_effect=self.complete_delivery),
-        )
-        self.delivery = text_delivery._InitialWorkerDelivery(
-            self.delivery_pins, self.delivery_ports, self.delivery_authority,
-        )
-        return self.delivery
-
-    def borrow_worker(self, request, shutdown):
-        _, _, _, approval = self.make_case(self.kind, DiscoveryUiMode.FULL)
-        self.binding = replace(self.binding, scoped_id=approval.binding.scoped_id,
-                               worker_incarnation=approval.binding.worker_incarnation)
-        self.listener.close()
-        identity = _tcp_identity(self.accepted, self.binding.listening_port)
-        self.worker.sendall(request)
-        if shutdown:
-            self.worker.shutdown(socket.SHUT_WR)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            relay = pool.submit(
-                send_original_worker, self.relay, self.accepted, self.binding, self.key, deadline=self.deadline,
-            )
-            self.delivery_peer = self.enterContext(self.receive())
-            relay.result(timeout=3)
-        self.assertEqual(self.accepted.fileno(), -1)
-        self.assertEqual(_tcp_identity(self.delivery_peer, self.binding.listening_port), identity)
-        return identity
-
-    def accepted_spend(self, receipt):
-        self.assertTrue(self.held.outer_guard.locked())
-        self.assertTrue(self.held.grant_fence.locked())
-        self.receipt = receipt
-        self.recorded = receipt.recorded_reservation
-        held = self.held
-        key = active_turn._TurnKey(
-            held.binding, held.owner_instance, held.holder, held.attempt, held.grant_commitment,
-            held.endpoint_commitment,
-        )
-        acceptance = held.ports.observe_acceptance()
-        spend = self.archive.witness.head.commit_id
-        first_write = first_dispatch._first_write_acceptance_receipt(acceptance)
-        application_digest = sha256(self.effects[0]).hexdigest()
-        self.accepted = active_turn._AcceptedSpend(key, spend, first_write, application_digest, acceptance.accepted_at)
-        self.scope = text_result._ResultScope(
-            held.binding, held.owner_instance, held.holder, held.attempt, held.operation, spend, first_write,
-            application_digest, self.transfer, held.endpoint_commitment,
-        )
-        return self.accepted
-
-    def observe_turn(self, key, ordinal):
-        self.assertTrue(self.held.outer_guard.locked())
-        self.assertTrue(self.held.grant_fence.locked())
-        self.assertEqual(key, self.accepted.key)
-        state = active_turn._ObservedState
-        if ordinal == 1:
-            return active_turn._TurnObservation(self.accepted, ordinal, state.ACTIVE, self.clock(), None)
-        self.assertEqual(ordinal, 2)
-        return active_turn._TurnObservation(self.accepted, ordinal, state.TERMINAL, self.clock(), self.terminal)
-
-    def observe_submission(self, ordinal):
-        self.assertTrue(self.held.outer_guard.locked())
-        self.assertTrue(self.held.grant_fence.locked())
-        self.assertFalse(self.held.canonical_guard.locked())
-        self.assertEqual(ordinal, len(self.submission_ordinals) + 1)
-        self.submission_ordinals.append(ordinal)
-        case = self.publication
-        # Read the accounting fixture's memory projection without inspecting descriptors.
-        return text_delivery._SubmissionObservation(
-            ordinal, self.submission_authority, self.submission_transfer, case.current(case.lease),
-            case.state, case.submission_active, case.submission_retained,
-            sha256(case.submission_contents).hexdigest(),
-        )
-
-    def complete_delivery(self, receipt, window, *, answer="ok"):
-        self.assertIs(receipt, self.receipt)
-        for guard in (self.held.outer_guard, self.held.grant_fence, self.held.canonical_guard):
-            self.assertFalse(guard.locked())
-        application_wire = b'{"reply":"ok","input":2,"output":1,"siblings":0,"terminal":"app-terminal"}'
-        application = json.loads(application_wire)
-        digest = sha256(application_wire).hexdigest()
-        terminal = text_result._TerminalResult(application["terminal"], digest, digest)
-        self.terminal = active_turn._Terminal(application["terminal"], digest)
-        observed = text_result._ObservedTextResult(
-            self.scope, "app-observer", terminal, self.clock(), True, 1, 0, 0, 0, 0, 0,
-            application["reply"].encode(), text_result._TextUsage(
-                "tokens", application["input"], application["output"], 3 if self.kind == "google" else None,
-            ),
-        )
-        self.app = text_result._ApplicationTextResult("fallback-free-response", observed)
-        _, native = self.decode_reply(self.kind, answer, None)
-        disposal = text_delivery._Disposal(
-            "disposal-observer", self.accepted, self.held.operation, self.transfer, self.terminal,
-            self.clock(), True, True, application["siblings"],
-        )
-        return text_delivery._Completion(self.app, native, disposal, self.publish_charge(window))
-
-    def publish_charge(self, window):
-        inputs = self.charge_inputs()
-        case = _PublicationCase(self, inputs=inputs, clock=self.clock)
-        self.publication = case
-        self.start_recovery(case)
-        self.publication_initial = case.state
-        attempt = case.attempt(cutoff=self.held.cutoff)
-        evidence = self.publish_attempt(window, attempt)
-        record = case.read()
-        pair = case.inspect(case.fds, ("exposure.lock", reservation._JOURNAL, "ordinary-exposure-next-v1.jsonl"),
-                            131_073)
-        self.assertEqual(case.phase(record), "committed")
-        self.assertEqual(case.exchange_count, 1)
-        self.assertEqual(len(record.history), 5)
-        self.assertEqual(record.history[-1].commit, evidence.witness_commit)
-        self.committed = record
-        self.assertEqual((pair.active, pair.stage), (case.transition.new.identity, case.transition.old.identity))
-        self.assertEqual(pair.new_bytes, case.candidate.base)
-        case.submission_active = pair.active
-        case.submission_retained = pair.stage
-        case.submission_contents = pair.new_bytes
-        self.delivery._settle(text_delivery._Settlement(
-            self.receipt, self.accepted, self.transfer, self.terminal, evidence,
-            sha256(pair.new_bytes).hexdigest(), case.lease, case.fds,
-        ))
-        return text_delivery._Charge(inputs[0], inputs[1], 2, 1, case.transition, evidence, record, pair)
-
-    def start_recovery(self, case):
-        if self.recovery is None:
-            return
-        interrupted = case.attempt(cutoff=self.held.cutoff)
-        if self.recovery == "prepared":
-            case.faults[("advance", "prepared")] = (True, OSError("interrupted after prepare"))
-            with self.assertRaises(ProviderIntegrityError):
-                interrupted.run()
-        else:
-            self.assertEqual(self.recovery, "committed")
-            interrupted.run()
-
-    def delivery_readback(self):
-        self.assertNotEqual(self.delivery_peer.fileno(), -1)
-        self.delivery_peer.close()
-        with self.worker.makefile("rb") as output:
-            raw = output.read(65_537)
-            self.assertLessEqual(len(raw), 65_536)
-            self.assertEqual(output.read(1), b"")
-        return raw
-
-    def assert_initial_effects(self):
-        self.assertEqual(len(self.effects), 1)
-        self.assertEqual(self.releases, [True])
-        self.assertEqual(self.archive.witness.phases.count("complete"), 1)
 
     def test_initial_google_reply_is_settled_and_submitted_once(self):
         delivery = self.make_delivery(shutdown=True)
@@ -12527,6 +12695,561 @@ class OrdinaryInitialClaudeDeliveryTests(OrdinaryInitialWorkerDeliveryTests):
                 self.submission_read.assert_not_called()
                 self.assertEqual(self.delivery_readback(), b"")
                 self.assert_initial_effects()
+
+
+class OrdinaryInitialTextRouteTests(_InitialWorkerDeliveryFixture, unittest.TestCase):
+    def route_inputs(self, kind="google"):
+        collected, held, selection, self.approval = self.make_case(kind)
+        composed = self.composed = _ComposerCase(collected, held, selection)
+        row = next(row for row in collected.catalog.rows if row.target is selection.target)
+        epoch = composed.pins.proposal_epoch
+        first_pins = first_dispatch._FirstWritePins(
+            "synthetic-owner", "synthetic-workspace", selection, composed.pins,
+            replace(composed.now, nanoseconds=4000),
+        )
+        self.job = self.delivery_peer = self.delivery_case = None
+        self.events = []
+        self.start_sample = 100
+        self.ready_samples = 0
+        self.kind = kind
+        self.prompt_input = text_delivery._PROMPT
+        self.alter_loan = lambda loan: loan
+        self.alter_outcome = lambda pair: pair
+        instances = {
+            "google": DiscoveryInstance("google", "home", True, "subscription"),
+            "claude": DiscoveryInstance("claude", "work", True, "subscription"),
+            "openai": DiscoveryInstance("openai", "probe", True, "subscription"),
+        }
+        self.route_ports = text_delivery._RoutePorts(
+            Mock(side_effect=self.display_route), Mock(side_effect=self.edit_route),
+            Mock(side_effect=self.show_route_draft), Mock(side_effect=self.enter_route),
+            Mock(side_effect=self.cutover_route),
+        )
+        self.route_currentness = Mock(side_effect=self.route_current)
+        return dict(
+            collected=collected, held=held,
+            proposal=ordinary_selected_route._PickerProposal(
+                row.scoped_provider_id, row.target.model, epoch, selection.event_id, selection.context,
+            ),
+            approved=ordinary_selected_route._ApprovedPick(held, row, epoch, selection.event_id),
+            owner=composed.owner, opening=composed.opening, first_pins=first_pins, instance=instances[kind],
+            require_current=self.route_currentness, ports=self.route_ports,
+        )
+
+    def display_route(self, rendered):
+        self.events.append("display")
+        self.assertIs(rendered.selection, self.composed.selection)
+        self.assertIs(rendered.row.target, self.composed.selection.target)
+        self.render_generation = rendered.render_generation
+        self.visible = rendered.draft
+        return composer._DisplayAck(self.composed.observe(), self.render_generation, self.visible.digest)
+
+    def edit_route(self):
+        self.events.append("edit")
+        return composer._Replace(self.composed.observe(), self.visible.revision, self.prompt_input)
+
+    def show_route_draft(self, rendered):
+        self.events.append("show")
+        self.assertEqual(rendered.prompt, self.prompt_input)
+        self.visible = rendered
+        self.render_generation += 1
+        return composer._DraftAck(
+            self.composed.observe(), self.render_generation, rendered.revision, rendered.digest,
+        )
+
+    def enter_route(self):
+        self.events.append("enter")
+        return composer._Enter(
+            self.composed.observe(), self.render_generation, self.visible.revision, self.visible.digest,
+        )
+
+    def route_current(self, pins, phase, prepared):
+        if phase == "start":
+            self.events.append("start")
+            self.assertIsNone(prepared)
+            return replace(pins.cutoff, nanoseconds=self.start_sample)
+        if phase == "ready":
+            self.events.append("ready-current")
+            self.ready_samples += 1
+            self.assertIs(prepared, self.delivery_case.prepared)
+            return replace(pins.cutoff, nanoseconds=260)
+        return self.clock()
+
+    def cutover_route(self, job):
+        self.events.append("cutover")
+        self.job = job
+        started = job._state
+        self.assertIs(type(started), first_dispatch._Started)
+        self.assertIs(started.submission.selection, self.composed.selection)
+        self.assertEqual(started.submission.draft.prompt, text_delivery._PROMPT)
+        raw = self.wire(self.request_body())
+        cookie, peer_port = self.start_delivery_fixture(self.kind, self.approval, raw, raw, True)
+        case = _FirstDispatchCase(
+            self.composed, self.approval, started.submission.submitted_at, self.make_worker_target(), raw,
+            dispatch=job, pins=started.pins,
+        )
+        guards = self.prepare_write_grant(case, self.operation)
+        fixture = self.write_evidence(
+            case, self.kind, self.prompt, guards, self.operation, self.transfer, self.clock, capture=False,
+        )
+        self.delivery_material(fixture, cookie, peer_port, self.complete_route_pair)
+        loan = text_delivery._RouteLoan(self.delivery_pins, self.delivery_ports, self.delivery_authority,
+                                        self.delivery_peer)
+        self.assertEqual(repr(loan), "Delivery(<redacted>)")
+        return self.alter_loan(loan)
+
+    def complete_route_pair(self, receipt, window):
+        return self.alter_outcome(self.complete_route(receipt, window))
+
+    @contextmanager
+    def observe_route(self):
+        with ExitStack() as stack:
+            yield SimpleNamespace(**{
+                name: stack.enter_context(patch.object(cls, attr, autospec=True, side_effect=getattr(cls, attr)))
+                for name, cls, attr in (
+                    ("take", composer._Composer, "take_submission"),
+                    ("close_composer", composer._Composer, "close"),
+                    ("start", first_dispatch._FirstDispatch, "start"),
+                    ("ready", first_dispatch._FirstDispatch, "ready"),
+                    ("close_job", first_dispatch._FirstDispatch, "close"),
+                    ("construct", text_delivery._InitialWorkerDelivery, "__init__"),
+                    ("run", text_delivery._InitialWorkerDelivery, "run"),
+                    ("settle", text_delivery._InitialWorkerDelivery, "_settle"),
+                    ("cleanup", text_delivery._InitialWorkerDelivery, "_cleanup"),
+                    ("retire", PreparedRouteGrant, "retire"),
+                )
+            })
+
+    def assert_route_refused(self, arguments):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_delivery_refused$") as caught:
+            text_delivery._run_initial_text_route(**arguments)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertIsNone(caught.exception.__context__)
+
+    def parent_close(self):
+        if self.delivery_case is not None and not self.delivery_case.grant._spent:
+            self.delivery_case.grant.retire()
+        if self.delivery_peer is not None:
+            self.delivery_peer.close()
+
+    def assert_no_route_write(self):
+        self.assertEqual(self.effects, [])
+        self.assertIsNone(self.committed)
+        self.delivery_ports.prepare.assert_not_called()
+        self.delivery_ports.complete.assert_not_called()
+        self.submission_read.assert_not_called()
+        self.assertGreaterEqual(self.delivery_peer.fileno(), 0)
+        self.assertEqual(select.select([self.worker], [], [], 0)[0], [])
+
+    def test_unfiltered_full_picks_each_subscription_and_replies_on_the_original_socket(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                arguments = self.route_inputs(kind)
+                self.assertEqual(
+                    [(row.target.kind, row.target.model) for row in arguments["collected"].catalog.rows],
+                    [("google", "shared"), ("claude", "shared")],
+                )
+                self.assertNotEqual(arguments["collected"].catalog.suggestion.kind, kind)
+                with self.observe_route() as observed:
+                    sent = text_delivery._run_initial_text_route(**arguments)
+                    for once in (observed.take, observed.close_composer, observed.start, observed.ready,
+                                 observed.construct, observed.run, observed.settle, observed.cleanup):
+                        once.assert_called_once()
+                    observed.retire.assert_not_called()  # The accepted grant has spent itself.
+                    self.assertIs(observed.ready.call_args.args[0], self.job)
+                    self.assertIs(observed.run.call_args.args[1], self.delivery_peer)
+                    self.assertEqual(self.events, [
+                        "display", "edit", "show", "enter", "start", "cutover", "ready-current", "ready-current",
+                    ])
+                    self.assertEqual(self.composed.consume_calls, 1)
+                    self.assertGreaterEqual(self.delivery_peer.fileno(), 0)
+                    raw = bytearray()
+                    while len(raw) < sent.byte_count:
+                        chunk = self.worker.recv(sent.byte_count - len(raw))
+                        self.assertTrue(chunk)
+                        raw.extend(chunk)
+                    raw = bytes(raw)
+                    self.assertGreaterEqual(self.delivery_peer.fileno(), 0)
+                    self.assertEqual(select.select([self.worker], [], [], 0)[0], [])
+                    self.assert_stock_reply(raw)
+                    self.assertEqual(sent, text_delivery._Submitted(
+                        self.held.operation, self.transfer, self.committed.history[-1].commit,
+                        self.delivery_pins.cookie, self.delivery_pins.peer_port, len(raw), sha256(raw).hexdigest(),
+                    ))
+                    self.assertEqual(self.held.binding.registration.provider, kind)
+                    self.assertEqual(json.loads(self.effects[0]), {
+                        "provider": kind, "model": "shared", "text": self.prompt,
+                    })
+                    self.assert_initial_effects()
+                    self.assertEqual(self.publication.exchange_count, 1)
+                    self.assertEqual(self.submission_ordinals, [1, 2, 3])
+                    self.assertFalse(self.held.scope_cell.state.active)
+                    self.assertTrue(self.delivery_case.grant._spent)
+                    self.assertEqual(repr(sent), "Delivery(<redacted>)")
+                    self.parent_close()
+                    self.assertEqual(self.delivery_peer.fileno(), -1)
+                    self.assertEqual(self.worker.recv(1), b"")
+
+    def assert_before_opening(self, arguments):
+        with self.observe_route() as observed:
+            self.assert_route_refused(arguments)
+            observed.start.assert_not_called()
+            observed.construct.assert_not_called()
+        self.assertEqual(self.composed.consume_calls, 0)
+        for name in ("display", "edit", "show_draft", "enter", "cutover"):
+            getattr(self.route_ports, name).assert_not_called()
+
+    def test_crossed_picker_evidence_and_unsupported_instance_refuse_before_opening(self):
+        args = self.route_inputs()
+        proposal, approved, pins = args["proposal"], args["approved"], args["first_pins"]
+        other = args["collected"].catalog.rows[1]
+        changes = (
+            {"proposal": replace(proposal, scoped_provider_id=other.scoped_provider_id)},
+            {"proposal": replace(proposal, event_id="another-event")},
+            {"proposal": replace(proposal, proposal_epoch="another-epoch")},
+            {"proposal": replace(proposal, context=replace(proposal.context, request_id="another-request"))},
+            {"approved": replace(approved, row=replace(approved.row))},
+            {"first_pins": replace(pins, selection=replace(pins.selection, target=other.target))},
+            {"first_pins": replace(pins, cutoff=replace(pins.cutoff, resume_epoch="other-resume"))},
+            {"instance": replace(args["instance"], label="other")},
+            {"instance": replace(args["instance"], kind="claude")},
+            {"instance": replace(args["instance"], enabled=False)},
+        )
+        for change in changes:
+            with self.subTest(change=tuple(change)):
+                self.assert_before_opening({**args, **change})
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                args = self.route_inputs(kind)
+                self.assert_before_opening({**args, "instance": replace(args["instance"], auth_mode="api_key")})
+        self.assert_before_opening(self.route_inputs("openai"))
+
+    def test_busy_or_foreign_composer_owner_cannot_consume_an_opening(self):
+        args = self.route_inputs()
+        with self.composed.owner._operation():
+            self.assert_before_opening(args)
+            self.assertTrue(self.composed.owner._active)
+            self.assertFalse(self.composed.owner._reentered)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(self.assert_before_opening, args).result(timeout=2)
+
+    def test_wrong_render_other_prompt_stale_start_and_replayed_opening_never_cut_over(self):
+        for fault in ("render", "prompt", "stale start"):
+            with self.subTest(fault=fault):
+                args = self.route_inputs()
+                if fault == "render":
+                    self.route_ports.show_draft.side_effect = lambda rendered: replace(
+                        self.show_route_draft(rendered), digest=sha256(b"different draft").hexdigest(),
+                    )
+                elif fault == "prompt":
+                    self.prompt_input = b"Different prompt"
+                else:
+                    self.start_sample = 1
+                with self.observe_route() as observed:
+                    self.assert_route_refused(args)
+                    observed.close_composer.assert_called_once()
+                    observed.ready.assert_not_called()
+                    observed.construct.assert_not_called()
+                    self.assertEqual(self.composed.consume_calls, 1)
+                    self.assert_route_refused(args)
+                    observed.close_composer.assert_called_once()
+                self.assertTrue(self.composed.consumed)
+                self.assertEqual(self.composed.consume_calls, 1)
+                self.route_ports.cutover.assert_not_called()
+
+    def test_each_busy_loan_guard_refuses_without_construction_or_scope_cleanup(self):
+        for field in ("outer_guard", "grant_fence", "canonical_guard"):
+            with self.subTest(field=field), ExitStack() as locks:
+                args = self.route_inputs()
+
+                def retain_lock(loan):
+                    locks.enter_context(getattr(loan.pins, field))
+                    return loan
+
+                self.alter_loan = retain_lock
+                with self.observe_route() as observed:
+                    observed.construct.side_effect = AssertionError("busy guard reached delivery construction")
+                    observed.ready.side_effect = AssertionError("busy guard reached ready")
+                    self.assert_route_refused(args)
+                    observed.close_job.assert_called_once_with(self.job)
+                    for skipped in (observed.construct, observed.ready, observed.run, observed.cleanup,
+                                    observed.retire):
+                        skipped.assert_not_called()
+                    self.assertIs(self.job._state, first_dispatch._Status.CLOSED)
+                    self.assertTrue(getattr(self.delivery_pins, field).locked())
+                    self.assertTrue(self.held.scope_cell.state.active)
+                    self.assertFalse(self.held.stop.is_set())
+                    self.assertFalse(self.delivery_case.grant._spent)
+                    self.assert_no_route_write()
+                    locks.close()
+                    self.parent_close()
+                    observed.retire.assert_called_once_with(self.delivery_case.grant)
+
+    def test_crossed_or_malformed_loans_leave_disposal_to_the_parent(self):
+        for fault in ("loan", "peer", "dispatch", "pins", "transfer", "approval", "port alias", "changed job"):
+            with self.subTest(fault=fault):
+                args = self.route_inputs()
+
+                def crossed(loan):
+                    pins = loan.pins
+                    if fault == "loan":
+                        return (loan.pins, loan.ports, loan.current, loan.peer)
+                    if fault == "peer":
+                        return replace(loan, peer=object())
+                    if fault == "dispatch":
+                        pins = replace(pins, dispatch=first_dispatch._FirstDispatch(require_current=Mock()))
+                    elif fault == "pins":
+                        pins = replace(pins, first_pins=replace(pins.first_pins))
+                    elif fault == "transfer":
+                        pins = replace(pins, transfer_id="transfer-b")
+                    elif fault == "approval":
+                        pins = replace(pins, approval=replace(pins.approval, prompt_sha256="a" * 64))
+                    elif fault == "port alias":
+                        pins = replace(pins, observe_submission=loan.ports.complete)
+                    else:
+                        self.job.close()
+                    return replace(loan, pins=pins)
+
+                self.alter_loan = crossed
+                with self.observe_route() as observed:
+                    self.assert_route_refused(args)
+                    observed.construct.assert_not_called()
+                    observed.ready.assert_not_called()
+                    observed.cleanup.assert_not_called()
+                    observed.close_job.assert_called_once_with(self.job)
+                    observed.retire.assert_not_called()
+                    self.assert_no_route_write()
+                    self.parent_close()
+                    observed.retire.assert_called_once_with(self.delivery_case.grant)
+
+    def test_interrupted_loan_return_closes_only_the_local_started_job(self):
+        args = self.route_inputs()
+        interrupt = KeyboardInterrupt("interrupted transfer")
+        self.alter_loan = Mock(side_effect=interrupt)
+        with self.observe_route() as observed, self.assertRaises(KeyboardInterrupt) as caught:
+            try:
+                text_delivery._run_initial_text_route(**args)
+            finally:
+                observed.close_job.assert_called_once_with(self.job)
+                observed.construct.assert_not_called()
+                observed.cleanup.assert_not_called()
+                observed.retire.assert_not_called()
+                self.assert_no_route_write()
+                self.parent_close()
+                observed.retire.assert_called_once_with(self.delivery_case.grant)
+        self.assertIs(caught.exception, interrupt)
+
+    def test_ready_refusal_invalidates_delivery_but_parent_retires_unaccepted_grant(self):
+        args = self.route_inputs()
+
+        def crossed_ready(loan):
+            prepared = replace(loan.pins.prepared, event_id="different-event")
+            return replace(loan, pins=replace(loan.pins, prepared=prepared))
+
+        self.alter_loan = crossed_ready
+        with self.observe_route() as observed:
+            self.assert_route_refused(args)
+            observed.construct.assert_called_once()
+            observed.ready.assert_called_once()
+            observed.run.assert_not_called()
+            observed.cleanup.assert_called_once()
+            observed.retire.assert_not_called()
+            self.assertIs(self.job._state, first_dispatch._Status.CLOSED)
+            self.assertFalse(self.held.scope_cell.state.active)
+            self.assert_no_route_write()
+            self.parent_close()
+            observed.retire.assert_called_once_with(self.delivery_case.grant)
+
+    def test_expired_grant_self_retires_before_delivery_starts(self):
+        args = self.route_inputs()
+
+        def expire(loan):
+            loan.pins.grant._deadline = time.monotonic() - 1
+            return loan
+
+        self.alter_loan = expire
+        with self.observe_route() as observed:
+            self.assert_route_refused(args)
+            observed.ready.assert_called_once()
+            observed.run.assert_not_called()
+            observed.cleanup.assert_called_once()
+            observed.retire.assert_not_called()
+            self.assertTrue(self.delivery_case.grant._spent)
+            self.assertFalse(self.held.scope_cell.state.active)
+            self.assert_no_route_write()
+            self.parent_close()
+
+    def test_actor_change_after_display_does_not_close_the_composer_from_the_wrong_actor(self):
+        args = self.route_inputs()
+        with self.observe_route() as observed, ExitStack() as drift:
+            def foreign_display(rendered):
+                ack = self.display_route(rendered)
+                for module in (composer, first_dispatch):
+                    drift.enter_context(patch.object(module, "getpid", return_value=os.getpid() + 1))
+                return ack
+
+            self.route_ports.display.side_effect = foreign_display
+            self.assert_route_refused(args)
+            observed.close_composer.assert_not_called()
+            observed.close_job.assert_not_called()
+            observed.start.assert_not_called()
+            self.route_ports.edit.assert_not_called()
+            self.route_ports.cutover.assert_not_called()
+            self.assertTrue(self.composed.consumed)
+
+    def test_actor_change_during_cutover_leaves_started_job_and_loan_to_owner(self):
+        args = self.route_inputs()
+        with ExitStack() as moved, self.observe_route() as observed:
+            def child_return(loan):
+                moved.enter_context(patch.object(first_dispatch, "getpid", return_value=os.getpid() + 1))
+                return loan
+
+            self.alter_loan = child_return
+            self.assert_route_refused(args)
+            observed.close_job.assert_not_called()
+            observed.construct.assert_not_called()
+            observed.ready.assert_not_called()
+            self.assertIs(type(self.job._state), first_dispatch._Started)
+            self.assertTrue(self.held.scope_cell.state.active)
+            self.assertFalse(self.held.stop.is_set())
+            self.assert_no_route_write()
+            moved.close()
+            self.job.close()
+            self.parent_close()
+            observed.retire.assert_called_once_with(self.delivery_case.grant)
+
+    def test_interrupt_after_ready_or_begin_retires_the_accepted_grant_once(self):
+        for phase in ("ready", "begin"):
+            with self.subTest(phase=phase):
+                args = self.route_inputs()
+                interrupt = KeyboardInterrupt(phase)
+                begin = text_delivery._InitialWorkerDelivery._begin
+                ready = first_dispatch._FirstDispatch.ready
+
+                def interrupt_ready(job, **kwargs):
+                    ready(job, **kwargs)
+                    self.assertIs(type(job._state), first_dispatch._Ready)
+                    raise interrupt
+
+                def interrupt_begin(delivery):
+                    begin(delivery)
+                    self.assertTrue(delivery._used)
+                    self.assertTrue(delivery._running)
+                    raise interrupt
+
+                with self.observe_route() as observed:
+                    if phase == "ready":
+                        observed.ready.side_effect = interrupt_ready
+                        gap = ExitStack()
+                    else:
+                        gap = patch.object(text_delivery._InitialWorkerDelivery, "_begin", autospec=True,
+                                           side_effect=interrupt_begin)
+                    with gap, self.assertRaises(KeyboardInterrupt) as caught:
+                        text_delivery._run_initial_text_route(**args)
+                    self.assertIs(caught.exception, interrupt)
+                    observed.ready.assert_called_once()
+                    self.assertEqual(observed.run.call_count, int(phase == "begin"))
+                    observed.cleanup.assert_called_once()
+                    self.assertEqual(observed.cleanup.call_args.kwargs, {"interrupted": True})
+                    observed.retire.assert_called_once_with(self.delivery_case.grant)
+                    self.assertIs(self.job._state, first_dispatch._Status.CLOSED)
+                    self.assertFalse(self.held.scope_cell.state.active)
+                    self.assert_no_route_write()
+                    self.parent_close()
+                    observed.retire.assert_called_once_with(self.delivery_case.grant)
+
+
+    def test_malformed_completion_pair_never_deposits_or_submits_after_real_charge(self):
+        class Pair(tuple):
+            pass
+
+        for alter in (list, Pair, lambda pair: (pair[0],), lambda pair: (*pair, None),
+                      lambda pair: (None, pair[1]), lambda pair: (pair[0], None), reversed):
+            with self.subTest(alter=alter):
+                args = self.route_inputs()
+                self.alter_outcome = alter
+                with self.observe_route() as observed:
+                    self.assert_route_refused(args)
+                    observed.settle.assert_not_called()
+                    observed.cleanup.assert_called_once()
+                self.assert_initial_effects()
+                self.assertEqual(self.publication.exchange_count, 1)
+                self.submission_read.assert_not_called()
+                self.assertEqual(self.delivery_readback(), b"")
+
+    def test_crossed_settlement_and_drift_in_protected_authority_withhold_the_reply(self):
+        for fault in ("settlement", "authority"):
+            with self.subTest(fault=fault):
+                args = self.route_inputs("claude")
+
+                def change(pair):
+                    decision, completion = pair
+                    if fault == "settlement":
+                        decision = replace(decision, transfer_commitment="a" * 64)
+                    else:
+                        self.submission_authority = replace(self.submission_authority, token_revision="new-token")
+                    return decision, completion
+
+                self.alter_outcome = change
+                with self.observe_route() as observed:
+                    self.assert_route_refused(args)
+                    observed.settle.assert_called_once()
+                    observed.cleanup.assert_called_once()
+                self.assertEqual(self.submission_ordinals, [1] if fault == "authority" else [])
+                self.assert_initial_effects()
+                self.assertEqual(self.publication.exchange_count, 1)
+                self.assertEqual(self.delivery_readback(), b"")
+
+    def test_uncertain_provider_acceptance_preserves_terminal_uncertainty(self):
+        args = self.route_inputs()
+
+        def lose_acceptance(loan):
+            lost = Mock(side_effect=OSError("synthetic lost acceptance"))
+            held = replace(self.held, ports=replace(self.held.ports, observe_acceptance=lost))
+            self.delivery_prepared = replace(self.delivery_prepared, held=held)
+            return loan
+
+        self.alter_loan = lose_acceptance
+        with self.observe_route() as observed:
+            with self.assertRaises(first_dispatch._FirstWriteUncertain):
+                text_delivery._run_initial_text_route(**args)
+            observed.ready.assert_called_once()
+            observed.run.assert_called_once()
+            observed.cleanup.assert_called_once()
+            observed.settle.assert_not_called()
+            observed.retire.assert_called_once_with(self.delivery_case.grant)
+        self.assertEqual(len(self.effects), 1)
+        self.assertEqual(self.releases, [True])
+        self.assertIs(self.job._state, first_dispatch._Status.QUARANTINED)
+        self.assertTrue(self.delivery_case.grant._spent)
+        self.delivery_ports.complete.assert_not_called()
+        self.submission_read.assert_not_called()
+        self.assertEqual(self.delivery_readback(), b"")
+
+    def test_uncertain_socket_submission_keeps_charge_and_never_retries(self):
+        args = self.route_inputs("claude")
+        prefix = b"HTTP/1.1 200 "
+        send = text_delivery._Socket.send
+
+        def stop_after_prefix(stream, wire):
+            count = send(stream, wire[:len(prefix)])
+            self.held.stop.set()
+            return count
+
+        with self.observe_route() as observed, patch.object(
+            text_delivery._Socket, "send", autospec=True, side_effect=stop_after_prefix,
+        ) as write:
+            self.assert_route_refused(args)
+            write.assert_called_once()
+            observed.ready.assert_called_once()
+            observed.run.assert_called_once()
+            observed.cleanup.assert_called_once()
+            delivery = observed.run.call_args.args[0]
+            self.assertIs(delivery._state.disposition, text_delivery._Disposition.POSSIBLE_PREFIX)
+        self.assert_initial_effects()
+        self.assertEqual(self.publication.exchange_count, 1)
+        self.assertEqual(self.submission_ordinals, [1, 2])
+        self.assertEqual(self.delivery_readback(), prefix)
 
 
 class WorkerHandoffTests(_HandoffFixture, unittest.TestCase):
