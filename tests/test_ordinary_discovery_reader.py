@@ -1772,6 +1772,7 @@ class IssuerTests(unittest.TestCase):
         ), patch.object(self.ledger, "abort", side_effect=interrupt_abort), self.assertRaises(KeyboardInterrupt) as raised:
             self.continuation().run(self.request)
         self.assertIs(raised.exception, first)
+        self.assertIsNone(raised.exception.__context__)
         self.assertEqual(self.ledger.failed.name, "PAIR_UNCERTAIN")
         self.assertEqual(tuple(calls), self.ledger.pending)
         self.assertEqual([endpoint.fileno() for endpoint in calls], [-1, -1])
@@ -1789,6 +1790,7 @@ class IssuerTests(unittest.TestCase):
         with patch.object(self.ledger, "abort", side_effect=interrupt), self.assertRaises(SystemExit) as raised:
             owner.run(b"")
         self.assertIs(raised.exception, interruption)
+        self.assertIsNone(raised.exception.__context__)
         self.assertEqual(self.ledger.failed.name, "UNSENT")
         self.assertEqual(self.ledger.audit, ["abort"])
         with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
@@ -1801,6 +1803,7 @@ class IssuerTests(unittest.TestCase):
         ) as abort, self.assertRaises(installed_client.OrdinaryInstalledClientRefused) as raised:
             self.continuation().run(self.request)
         abort.assert_called_once()
+        self.assertIsNone(raised.exception.__context__)
         self.assertNotIn("private", str(raised.exception))
 
     def test_unknown_adoption_never_closes_a_possible_ledger_handle(self):

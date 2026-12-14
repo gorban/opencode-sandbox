@@ -256,18 +256,26 @@ def _retained_grant_matches(binding: _IssuerBootstrapBinding, grant: dict, inten
     scope_ids = (
         binding.workspace_id, binding.seat_id, binding.foreground_generation, binding.boot_id, binding.resume_epoch,
     )
-    expected = dict(
-        attempt_id=binding.expected_attempt_id, approval_sha256=approval.approval_sha256,
-        workspace_id=binding.workspace_id, seat_id=binding.seat_id,
-        foreground_generation=binding.foreground_generation, boot_id=binding.boot_id,
-        resume_epoch=binding.resume_epoch, deadline_boottime_ns=approval.deadline_boottime_ns,
-        data_socket_device=approval.device, data_socket_inode=approval.inode,
-        issuer_identity_sha256=binding.issuer_identity_sha256,
-        frontend_action_sha256=binding.frontend_action_sha256,
-        workspace_sha256=binding.workspace_sha256, continuity_sha256=binding.continuity_sha256,
-        currentness_epoch=binding.currentness_epoch, state_sequence=binding.state_sequence,
-        lease_deadline_boottime_ns=binding.lease_deadline_boottime_ns, grant_sha256=binding.grant_sha256,
-    )
+    expected = {
+        "attempt_id": binding.expected_attempt_id,
+        "approval_sha256": approval.approval_sha256,
+        "workspace_id": binding.workspace_id,
+        "seat_id": binding.seat_id,
+        "foreground_generation": binding.foreground_generation,
+        "boot_id": binding.boot_id,
+        "resume_epoch": binding.resume_epoch,
+        "deadline_boottime_ns": approval.deadline_boottime_ns,
+        "data_socket_device": approval.device,
+        "data_socket_inode": approval.inode,
+        "issuer_identity_sha256": binding.issuer_identity_sha256,
+        "frontend_action_sha256": binding.frontend_action_sha256,
+        "workspace_sha256": binding.workspace_sha256,
+        "continuity_sha256": binding.continuity_sha256,
+        "currentness_epoch": binding.currentness_epoch,
+        "state_sequence": binding.state_sequence,
+        "lease_deadline_boottime_ns": binding.lease_deadline_boottime_ns,
+        "grant_sha256": binding.grant_sha256,
+    }
     return (
         all(_valid_wire_field(name, value) and grant[name] == value for name, value in expected.items())
         and _opaque_id(approval.attempt_id) and approval.attempt_id == binding.expected_attempt_id
@@ -1633,17 +1641,30 @@ def _issue_bootstrap(
     lease = min(cutoff, issued + _MAX_LEASE_NS, approval.deadline_boottime_ns)
     scope = (command.workspace_id, command.seat_id, command.foreground_generation, command.boot_id, command.resume_epoch)
     invocation = _invocation_fields_digest(command.intent_record, pair.attempt_id, approval.approval_sha256, scope)
-    fields = dict(
-        version=1, request_nonce=request["request_nonce"], request_sha256=request["request_sha256"],
-        attempt_id=pair.attempt_id, approval_sha256=approval.approval_sha256, intent_record=request["intent_record"],
-        workspace_id=command.workspace_id, seat_id=command.seat_id, foreground_generation=command.foreground_generation,
-        boot_id=command.boot_id, resume_epoch=command.resume_epoch, invocation_sha256=invocation,
-        deadline_boottime_ns=approval.deadline_boottime_ns, data_socket_device=approval.device,
-        data_socket_inode=approval.inode, issuer_identity_sha256=command.issuer_identity_sha256,
-        frontend_action_sha256=action, workspace_sha256=command.workspace_sha256,
-        continuity_sha256=command.continuity_sha256, currentness_epoch=command.currentness_epoch,
-        state_sequence=1, lease_deadline_boottime_ns=lease,
-    )
+    fields = {
+        "version": 1,
+        "request_nonce": request["request_nonce"],
+        "request_sha256": request["request_sha256"],
+        "attempt_id": pair.attempt_id,
+        "approval_sha256": approval.approval_sha256,
+        "intent_record": request["intent_record"],
+        "workspace_id": command.workspace_id,
+        "seat_id": command.seat_id,
+        "foreground_generation": command.foreground_generation,
+        "boot_id": command.boot_id,
+        "resume_epoch": command.resume_epoch,
+        "invocation_sha256": invocation,
+        "deadline_boottime_ns": approval.deadline_boottime_ns,
+        "data_socket_device": approval.device,
+        "data_socket_inode": approval.inode,
+        "issuer_identity_sha256": command.issuer_identity_sha256,
+        "frontend_action_sha256": action,
+        "workspace_sha256": command.workspace_sha256,
+        "continuity_sha256": command.continuity_sha256,
+        "currentness_epoch": command.currentness_epoch,
+        "state_sequence": 1,
+        "lease_deadline_boottime_ns": lease,
+    }
     wire = _encode_wire(_BOOTSTRAP_GRANT, fields)
     _issuer_check(type(wire) is bytes)
     binding = _IssuerBootstrapBinding(
@@ -1688,6 +1709,25 @@ class _IssuerAuthority(Protocol):
     def authorize(self, binding: _IssuerBootstrapBinding, pair: _IssuerPair) -> bool: ...
     def publish(self, binding: _IssuerBootstrapBinding, pair: _IssuerPair) -> bool: ...
     def abort(self, state: _IssuerDisposition, pending: tuple[socket.socket, socket.socket] | None) -> None: ...
+
+
+class _IssuerCleanup:
+    """Defer the first interruption until every cleanup action has been attempted."""
+
+    def __init__(self):
+        self.failed = False
+        self.interrupted: BaseException | None = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _kind, error, _traceback) -> bool:
+        if error is None:
+            return False
+        self.failed = True
+        if self.interrupted is None and not isinstance(error, Exception):
+            self.interrupted = error
+        return True
 
 
 class _IssuerContinuation:
@@ -1809,32 +1849,22 @@ class _IssuerContinuation:
             self._state = _IssuerDisposition.PUBLISHED
             _issuer_check(not self._denied)
 
-    def _close_pending(self) -> BaseException | None:
-        if self._pending is None or self._state is not _IssuerDisposition.UNSENT:
-            return None
-        interrupted = None
-        for endpoint in self._pending:
-            try:
-                endpoint.close()
-                _issuer_check(endpoint.fileno() == -1)
-            except BaseException as error:
-                self._state = _IssuerDisposition.PAIR_UNCERTAIN
-                if interrupted is None and not isinstance(error, Exception):
-                    interrupted = error
-        if self._state is _IssuerDisposition.UNSENT:
-            self._pending = None
-        return interrupted
-
     def _abort(self) -> BaseException | None:
         """Finish both closes and report custody before propagating an interruption."""
         self._denied = True
-        interrupted = self._close_pending()
-        try:
+        cleanup = _IssuerCleanup()
+        if self._pending is not None and self._state is _IssuerDisposition.UNSENT:
+            for endpoint in self._pending:
+                with cleanup:
+                    endpoint.close()
+                    _issuer_check(endpoint.fileno() == -1)
+                if cleanup.failed:
+                    self._state = _IssuerDisposition.PAIR_UNCERTAIN
+            if not cleanup.failed:
+                self._pending = None
+        with cleanup:
             self._authority.abort(self._state, self._pending)
-        except BaseException as error:
-            if interrupted is None and not isinstance(error, Exception):
-                interrupted = error
-        return interrupted
+        return cleanup.interrupted
 
     def run(self, raw: bytes) -> None:
         """Accept the single bounded record from protected ingress, never a second attempt."""
@@ -1850,11 +1880,14 @@ class _IssuerContinuation:
             binding, size, send = self._authorize(raw, request, pair, cutoff)
             self._send(binding, pair, size, send)
         except BaseException as primary:
-            interrupted = self._abort()
             if not isinstance(primary, Exception):
+                self._abort()
                 raise
         else:
             return
+        # Leave the ordinary failure handler before cleanup so a new
+        # interruption does not retain that failure as private context.
+        interrupted = self._abort()
         if interrupted is not None:
             raise interrupted from None
         raise OrdinaryInstalledClientRefused() from None
