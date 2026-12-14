@@ -16749,6 +16749,71 @@ class OrdinarySuccessorWriteRefusalTests(_SuccessorWriteFixture, unittest.TestCa
                     fixture, permit=replace(fixture.permit, **{field: change(fixture)}),
                 )
 
+    def test_successor_challenge_cannot_repeat_a_well_formed_prior_session(self):
+        fixture = self.make_successor_write(capture=False)
+        challenge = fixture.permit.native_challenge
+        self.assertRegex(challenge, "^[0-9a-f]{32}$")
+        self.assertNotEqual(challenge, fixture.permit.native_session)
+        permit = replace(fixture.permit, prior_native_session=challenge)
+        self.assert_successor_capture_refused(fixture, permit=permit)
+
+    def test_successor_lease_requires_the_exact_prior_pool_revision(self):
+        def change_revision(lease):
+            prior = lease.prior_pool
+            return replace(lease, prior_pool=replace(prior, revision=prior.revision + 1))
+
+        fixture = self.make_successor_write(change_lease=change_revision)
+        self.assertTrue(first_dispatch._valid_binding(fixture.lease.prior_pool))
+        self.assertEqual(fixture.held.prior_pool, fixture.held.intent.pool)
+        self.assertNotEqual(fixture.lease.prior_pool, fixture.held.prior_pool)
+        self.assert_successor_refused(fixture)
+
+    def test_successor_prior_operation_cannot_equal_the_fresh_endpoint_commitment(self):
+        fixture = self.make_successor_write(capture=False)
+        fixture.permit = replace(fixture.permit, prior_operation=fixture.permit.endpoint_commitment)
+        self.capture_successor_write(fixture)
+        self.assertIs(fixture.case.dispatch._state.permit, fixture.permit)
+        self.assert_successor_refused(fixture)
+
+    def test_successor_prior_binding_is_a_supported_subscription(self):
+        for fault in ("api_key", "openai"):
+            with self.subTest(fault=fault):
+                fixture = self.make_successor_write(capture=False)
+                prior = fixture.permit.prior_binding
+                if fault == "api_key":
+                    prior = replace(prior, auth_mode="api_key")
+                else:
+                    prior = replace(prior, registration=replace(prior.registration, provider="openai"))
+                self.assert_successor_capture_refused(fixture, permit=replace(fixture.permit, prior_binding=prior))
+
+    def test_successor_permit_requires_full_placement(self):
+        fixture = self.make_successor_write()
+        seal = fixture.case.dispatch._state
+        selection = seal.pins.selection
+        placement = replace(selection.context.placement, ui_mode=DiscoveryUiMode.MINI)
+        mini = replace(selection, context=replace(selection.context, placement=placement))
+        self.assert_refused(
+            first_dispatch._validate_successor_permit, seal.permit, seal.provenance,
+            replace(seal.pins, selection=mini), seal.prepared, seal.verified, seal.ref,
+        )
+        self.assert_no_successor_effects(fixture)
+
+    def test_initial_writer_rejects_a_grant_carrying_a_successor_lease(self):
+        successor = self.make_successor_write()
+        case, _, text = self.compose_write("google", None, None, None, None, 500)
+        guards = self.prepare_write_grant(case, "a" * 64, lease=successor.lease)
+        case.start()
+        case.ready()
+        _, held, offer, observed, outer, archive, effects, releases, _ = self.write_evidence(
+            case, "google", text, guards, "a" * 64, None, None, capture=True,
+        )
+        self.addCleanup(case.dispatch.close)
+        with outer:
+            self.assert_fixed_refusal(case.dispatch.write_first, held, offer, observed)
+        self.assertFalse(case.grant._spent)
+        self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+        self.assertEqual((effects, releases), ([], []))
+
     def test_successor_capture_requires_a_distinct_subscription_registration_and_epoch(self):
         for field in ("label", "registration_id", "selection_epoch"):
             with self.subTest(same_as_selected=field):
