@@ -7,10 +7,14 @@ from hashlib import sha256
 import json
 import math
 from os import getpid
+import re
 from threading import Event, Lock, current_thread
 from types import MethodType
 import time
 from typing import Callable, Literal, Protocol, cast
+
+from oc_claude.text_protocol import native_packet
+from oc_google.text_protocol import PROMPT_ID, prompt_packet
 
 from .contracts import (
     AUTH_MODES, PROVIDERS, ActiveBinding, ProviderIntegrityError, is_valid_instance_label, is_valid_model_slug,
@@ -35,6 +39,7 @@ from .prepared_route import PreparedRouteBinding, PreparedRouteGrant, PreparedRo
 
 _REFUSAL = "ordinary_first_dispatch_refused"
 _MAX_FIRST_WRITE_NS = 285_000_000_000
+_CLAUDE_NATIVE_ID = re.compile(r"[0-9a-f]{32}\Z", re.ASCII)
 
 
 def _require(condition: bool) -> None:
@@ -188,12 +193,41 @@ class _Ready:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _NativePrompt:
+    binding: PreparedRouteBinding
+    request_id: str
+    event_id: str
+    transfer_id: str
+    holder: str
+    attempt: str
+    operation: str
+    session: str
+    challenge: str | None = None
+
+    def __repr__(self) -> str:
+        return "_NativePrompt(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _NativePromptCommitment:
+    holder: str
+    attempt: str
+    operation: str
+    packet_sha256: str
+    native_return_sha256: str
+
+    def __repr__(self) -> str:
+        return "_NativePromptCommitment(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _Sealed:
     pins: _FirstWritePins
     prepared: _PreparedObservation
     verified: VerifiedFirstWorkerRequest
     sample: int
     body_readback: "_OriginalWorkerBodyReadback | None"
+    native_prompt: _NativePromptCommitment | None
     grant: PreparedRouteGrant
     ref: PreparedRouteGrantRef
 
@@ -234,6 +268,56 @@ def _validate_original_body(raw: bytes, verified: VerifiedFirstWorkerRequest,
              and observed.body_start == boundary and observed.body_end == len(raw)
              and boundary < len(raw) and _digest(observed.body_sha256)
              and sha256(raw[boundary:]).hexdigest() == observed.body_sha256)
+
+
+def _native_return_commitment(
+    provider: str, holder: str, attempt: str, operation: str, worker_transfer_commitment: str,
+    session: str, correlation: str, packet_sha256: str,
+) -> str:
+    _require(type(provider) is str and provider in ("google", "claude"))
+    _require(all(_opaque_id(value) for value in (holder, attempt, session, correlation)))
+    _require(all(_digest(value) for value in (operation, worker_transfer_commitment, packet_sha256)))
+    if provider == "google":
+        _require(correlation == str(PROMPT_ID))
+    else:
+        _require(_CLAUDE_NATIVE_ID.fullmatch(session) is not None
+                 and _CLAUDE_NATIVE_ID.fullmatch(correlation) is not None
+                 and session != correlation)
+    return _reservation._commitment("ordinary-initial-native-return-v1", [
+        provider, holder, attempt, operation, worker_transfer_commitment, session, correlation, packet_sha256,
+    ])
+
+
+def _seal_native_prompt(ready: _Ready, verified: VerifiedFirstWorkerRequest,
+                        body_readback: _OriginalWorkerBodyReadback | None,
+                        native: _NativePrompt | None) -> _NativePromptCommitment | None:
+    if native is None:
+        return None
+    _require(body_readback is not None and type(native) is _NativePrompt)
+    _require(all(_opaque_id(value) for value in (
+        native.request_id, native.event_id, native.transfer_id, native.holder, native.attempt, native.session,
+    )) and _digest(native.operation))
+    _require(native.binding is verified.binding and native.request_id == verified.request_id
+             and native.event_id == verified.event_id and native.transfer_id == verified.transfer_id)
+    prompt = ready.submission.draft.prompt
+    literal = _literal(prompt)
+    _require(bool(literal.strip()) and sha256(prompt).hexdigest() == verified.prompt_sha256)
+    provider = verified.binding.registration.provider
+    if provider == "google":
+        _require(native.challenge is None)
+        correlation = str(PROMPT_ID)
+        packet = prompt_packet(native.session, literal)
+    else:
+        _require(provider == "claude" and type(native.challenge) is str and native.challenge != native.session)
+        correlation = native.challenge
+        # The writer separately checks its physical PIPE_BUF.
+        packet = native_packet(literal, session=native.session, challenge=correlation, pipe_buf=4096)
+    packet_sha256 = sha256(packet).hexdigest()
+    native_return_sha256 = _native_return_commitment(
+        provider, native.holder, native.attempt, native.operation, body_readback.worker_transfer_commitment,
+        native.session, correlation, packet_sha256,
+    )
+    return _NativePromptCommitment(native.holder, native.attempt, native.operation, packet_sha256, native_return_sha256)
 
 
 _RegistrationProjection = tuple[str, str, str, str, str]
@@ -573,6 +657,7 @@ class _FirstWriteReceipt:
     accepted_at: _BootMoment
     recorded_reservation: _reservation.RecordedReservation
     original_worker_transfer_commitment: str
+    native_return_sha256: str
 
     def __repr__(self) -> str:
         return "_FirstWriteReceipt(<redacted>)"
@@ -668,9 +753,25 @@ def _write_fences_available(held: _HeldFirstWrite) -> bool:
     )
 
 
+def _validate_native_handoffs(sealed: _Sealed, handoffs: tuple[str, ...]) -> _NativePromptCommitment:
+    provider = sealed.verified.binding.registration.provider
+    commitment = sealed.native_prompt
+    _require(type(commitment) is _NativePromptCommitment and _digest(commitment.packet_sha256)
+             and provider in ("google", "claude"))
+    count = 1 if provider == "google" else 2
+    # Claude's SDK slot is matched separately with the independent observation.
+    _require(type(handoffs) is tuple and len(handoffs) == count
+             and all(_digest(value) for value in handoffs) and handoffs[-1] == commitment.packet_sha256)
+    return commitment
+
+
 def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
     _require(type(held) is _HeldFirstWrite and type(sealed.body_readback) is _OriginalWorkerBodyReadback)
+    commitment = _validate_native_handoffs(sealed, held.local_handoffs)
     verified = sealed.verified
+    _require(_opaque_id(held.holder) and _opaque_id(held.attempt) and _digest(held.operation)
+             and held.holder == commitment.holder and held.attempt == commitment.attempt
+             and held.operation == commitment.operation)
     _require(held.owner_instance == sealed.pins.owner_instance
              and held.binding == verified.binding and held.request_id == verified.request_id
              and held.event_id == verified.event_id and held.transfer_id == verified.transfer_id
@@ -679,7 +780,7 @@ def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
              and held.grant_commitment == _grant_commitment(sealed.ref))
     _require(held.transfer_commitment == sealed.body_readback.worker_transfer_commitment)
     _require(all(_opaque_id(value) for value in (
-        held.owner_instance, held.holder, held.attempt, held.transfer_id,
+        held.owner_instance, held.transfer_id,
         held.credential_generation, held.cohort, held.observer_id,
         held.observation_id, held.acceptance_observer_id, held.egress_evidence,
     )))
@@ -713,14 +814,15 @@ def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
                        held.provider_application_request_sha256))
     _require(_digest(held.transfer_commitment) and _digest(held.endpoint_commitment)
              and _digest(held.transport_identity) and _digest(held.transport_transform)
-             and _digest(held.provider_application_request_sha256)
-             and type(held.local_handoffs) is tuple and len(held.local_handoffs) in (1, 2))
+             and _digest(held.provider_application_request_sha256))
     _validate_first_write_ports(held)
 
 
 def _validate_first_write_evidence(sealed: _Sealed, held: _HeldFirstWrite,
                                    offer: _FirstWriteOffer, observed: _ObservedApplication) -> bytes:
     _require(type(offer) is _FirstWriteOffer and type(observed) is _ObservedApplication)
+    _validate_native_handoffs(sealed, observed.local_handoffs)
+    _require(_opaque_id(observed.holder) and _opaque_id(observed.attempt) and _digest(observed.operation))
     packet = offer.packet
     _require(type(packet) is bytes and type(offer.declared_size) is int
              and 1 <= offer.declared_size <= 131_072
@@ -808,16 +910,19 @@ def _validate_acceptance(attempt: _Attempting,
              and type(attempt.recorded) is _reservation.RecordedReservation
              and type(readback) is _OriginalWorkerBodyReadback
              and readback.worker_transfer_commitment == held.transfer_commitment)
+    commitment = _validate_native_handoffs(attempt.sealed, held.local_handoffs)
+    _require((commitment.holder, commitment.attempt, commitment.operation)
+             == (held.holder, held.attempt, held.operation))
     first_write_receipt = _first_write_acceptance_receipt(accepted)
     durable_spend_receipt = attempt.recorded.commit_id
     _distinct_digests((durable_spend_receipt, first_write_receipt,
                        held.provider_application_request_sha256, held.grant_commitment,
-                       held.endpoint_commitment))
+                       held.endpoint_commitment, commitment.packet_sha256, commitment.native_return_sha256))
     return _FirstWriteReceipt(
         held.binding, held.owner_instance, held.holder, held.attempt, held.operation,
         durable_spend_receipt, first_write_receipt, held.provider_application_request_sha256,
         held.grant_commitment, held.endpoint_commitment, accepted.accepted_at,
-        attempt.recorded, readback.worker_transfer_commitment,
+        attempt.recorded, readback.worker_transfer_commitment, commitment.native_return_sha256,
     )
 
 
@@ -1396,7 +1501,8 @@ class _FirstDispatch:
                 )
 
     def capture(self, raw: bytes, *, observed: ObservedFirstWorkerRequest,
-                body_readback: _OriginalWorkerBodyReadback | None = None) -> None:
+                body_readback: _OriginalWorkerBodyReadback | None = None,
+                native_prompt: _NativePrompt | None = None) -> None:
         with self._operation():
             ready = self._state
             _require(type(ready) in (_Ready, _ReplacementReady))
@@ -1406,12 +1512,15 @@ class _FirstDispatch:
             if type(ready) is _Ready:
                 if body_readback is not None:
                     _validate_original_body(raw, verified, body_readback)
+                commitment = _seal_native_prompt(ready, verified, body_readback, native_prompt)
+                self._returned()
                 ready.grant.require_prepared(ready.ref, verified.binding)
                 self._returned()
                 sample = self._current(ready.pins, "capture", ready.prepared, floor=ready.sample)
                 self._state = _Sealed(ready.pins, ready.prepared, verified, sample,
-                                      body_readback, ready.grant, ready.ref)
+                                      body_readback, commitment, ready.grant, ready.ref)
             else:
+                _require(native_prompt is None)
                 replacement_body = None
                 policy_length = 0
                 if body_readback is not None:
@@ -1444,7 +1553,7 @@ class _FirstDispatch:
                     observed: _ObservedApplication, /) -> _FirstWriteReceipt:
         self._entry(writing=True)
         sealed = self._state
-        _require(type(sealed) is _Sealed and sealed.body_readback is not None)
+        _require(type(sealed) is _Sealed and sealed.body_readback is not None and sealed.native_prompt is not None)
         try:
             _validate_first_write_scope(sealed, pins)
             packet = _validate_first_write_evidence(sealed, pins, offer, observed)
