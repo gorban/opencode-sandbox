@@ -183,6 +183,14 @@ class _VerifiedReadCapture(_Redacted):
     cutoff: _BootMoment
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _RetainedReadCapture(_Redacted):
+    _representation = "_RetainedReadCapture(<redacted>)"
+
+    receipt: _VerifiedReadCapture
+    projection: gemini_ingress._Projection | None
+
+
 def _require(condition: bool) -> None:
     if not condition:
         raise ValueError(_REFUSAL)
@@ -523,7 +531,7 @@ def _receipt(intent: _CaptureIntent, policy: _CapturePolicy, observed: _FrameRea
 
 
 def _verify(raw: bytes, intent: _CaptureIntent, policy: _CapturePolicy,
-            observed: _FrameReadback, clock: Callable[[], _CaptureCurrent]) -> _VerifiedReadCapture:
+            observed: _FrameReadback, clock: Callable[[], _CaptureCurrent]) -> _RetainedReadCapture:
     _require(type(observed) is _FrameReadback and type(policy) is _CapturePolicy and callable(clock))
     _validate_key(observed.key)
     binding, plan = _approved_route(intent)
@@ -540,23 +548,41 @@ def _verify(raw: bytes, intent: _CaptureIntent, policy: _CapturePolicy,
     observed_at = closed if inputs is None else _validate_gemini(inputs, policy, intent, observed, declaration)
     preparse = _read_current(clock, intent, binding, max(closed, observed_at))
     _validate_body(raw, body, intent, binding, policy.tool)
-    projected = None
-    if inputs is not None:
-        projected = gemini_ingress.project_initial(
-            body, scope=inputs.scope, manifest=inputs.manifest, transfer=inputs.expected, observed=inputs.observed,
-        ).projected_sha256
-        _require(_digest(projected))
-    result = _receipt(intent, policy, observed, declaration, projected)
-    _read_current(clock, intent, binding, preparse)
-    return result
+    projection = None
+    projected_digest = None
+    try:
+        if inputs is not None:
+            projection = gemini_ingress.project_initial(
+                body, scope=inputs.scope, manifest=inputs.manifest, transfer=inputs.expected, observed=inputs.observed,
+            )
+            _require(type(projection) is gemini_ingress._Projection
+                     and projection.scope is inputs.scope and projection.manifest is inputs.manifest
+                     and projection.observed is inputs.observed
+                     and type(projection.phase) is str and projection.phase == "initial"
+                     and _digest(projection.projected_sha256))
+            projected_digest = projection.projected_sha256
+        receipt = _receipt(intent, policy, observed, declaration, projected_digest)
+        _read_current(clock, intent, binding, preparse)
+        return _RetainedReadCapture(receipt, projection)
+    finally:
+        # A callback may retain its exception and the verifier frame it passed through.
+        del projection
 
 
-def verify_first_read_capture(raw: bytes, *, intent: _CaptureIntent, policy: _CapturePolicy,
-                              observed: _FrameReadback, clock: Callable[[], _CaptureCurrent]) -> _VerifiedReadCapture:
-    """Compare a single closed transfer using an independently scoped, two-read clock port."""
+def _verify_retained_read_capture(
+    raw: bytes, *, intent: _CaptureIntent, policy: _CapturePolicy,
+    observed: _FrameReadback, clock: Callable[[], _CaptureCurrent],
+) -> _RetainedReadCapture:
+    """Return the closed capture and private projection for the original capture owner."""
     try:
         return _verify(raw, intent, policy, observed, clock)
     except Exception:
         # Leave the handler before constructing the refusal to drop the private context.
         pass
     raise ProviderIntegrityError(_REFUSAL) from None
+
+
+def verify_first_read_capture(raw: bytes, *, intent: _CaptureIntent, policy: _CapturePolicy,
+                              observed: _FrameReadback, clock: Callable[[], _CaptureCurrent]) -> _VerifiedReadCapture:
+    """Compare a single closed transfer using an independently scoped, two-read clock port."""
+    return _verify_retained_read_capture(raw, intent=intent, policy=policy, observed=observed, clock=clock).receipt

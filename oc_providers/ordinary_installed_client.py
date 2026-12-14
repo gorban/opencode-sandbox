@@ -134,16 +134,23 @@ def _raw_digest(value: str) -> bytes:
     return bytes.fromhex(value)
 
 
-def _invocation_digest(scope: _InstalledEntryScope, intent_bytes: bytes) -> str:
-    approval = scope.approval
+def _invocation_fields_digest(
+    intent_bytes: bytes, attempt_id: str, approval_sha256: str, scope_ids: tuple[str, str, str, str, str],
+) -> str:
     body = b"".join((
         _INVOCATION_DOMAIN,
         pack(">I", len(intent_bytes)), intent_bytes,
-        _frame(scope.expected_attempt_id), _raw_digest(approval.approval_sha256),
-        _frame(scope.workspace_id), _frame(scope.seat_id),
-        _frame(scope.foreground_generation), _frame(scope.boot_id), _frame(scope.resume_epoch),
+        _frame(attempt_id), _raw_digest(approval_sha256),
+        *(_frame(value) for value in scope_ids),
     ))
     return sha256(body).hexdigest()
+
+
+def _invocation_digest(scope: _InstalledEntryScope, intent_bytes: bytes) -> str:
+    return _invocation_fields_digest(
+        intent_bytes, scope.expected_attempt_id, scope.approval.approval_sha256,
+        (scope.workspace_id, scope.seat_id, scope.foreground_generation, scope.boot_id, scope.resume_epoch),
+    )
 
 
 def _terminal_digest(completion: _TerminalCompletion) -> str:

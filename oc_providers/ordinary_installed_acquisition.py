@@ -1,8 +1,9 @@
 """Acquire an ordinary launch from the authenticated installed issuer."""
 
+from _thread import LockType
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields
 import ctypes
 from enum import Enum, auto
 import errno
@@ -26,7 +27,12 @@ from .ordinary_entry_codec import (
     parse_ordinary_launch_args,
 )
 from .ordinary_entry_transport import _Iovec, _MessageHeader, _layout_matches, _native_calls
-from .ordinary_installed_client import OrdinaryInstalledClientRefused, _InstalledEntryScope, _invocation_digest
+from .ordinary_installed_client import (
+    OrdinaryInstalledClientRefused,
+    _InstalledEntryScope,
+    _invocation_digest,
+    _invocation_fields_digest,
+)
 from .ordinary_parent_entry import _EntryApproval, _EntryTransferReceipt
 from .prepared_route import _digest, _opaque_id
 
@@ -206,6 +212,108 @@ def _decode_wire(layout: _WireLayout, raw: bytes) -> dict[str, str | int] | None
         return None
     fields = {name: record[name] for name in layout.fields}
     return record if _encode_wire(layout, fields) == raw else None
+
+
+@dataclass(frozen=True, slots=True, repr=False, kw_only=True)
+class _IssuerBootstrapBinding:
+    """Issuer-retained facts from one independently approved command action."""
+
+    request_wire: bytes
+    request_nonce: str
+    approval: _EntryApproval
+    expected_attempt_id: str
+    workspace_id: str
+    seat_id: str
+    foreground_generation: str
+    boot_id: str
+    resume_epoch: str
+    currentness_epoch: str
+    issuer_identity_sha256: str
+    frontend_action_sha256: str
+    workspace_sha256: str
+    continuity_sha256: str
+    grant_sha256: str
+    state_sequence: int
+    lease_deadline_boottime_ns: int
+    issued_boottime_ns: int
+    cutoff_boottime_ns: int
+
+
+def _issuer_bootstrap_live(binding: _IssuerBootstrapBinding, observed: int) -> bool:
+    issued = binding.issued_boottime_ns
+    cutoff = binding.cutoff_boottime_ns
+    lease = binding.lease_deadline_boottime_ns
+    deadline = binding.approval.deadline_boottime_ns
+    return (
+        all(type(value) is int and 0 < value <= _U64_MAX for value in (issued, observed, cutoff, lease, deadline))
+        and issued <= observed < min(cutoff, lease) and lease <= deadline
+        and type(binding.state_sequence) is int and 0 < binding.state_sequence < _U64_MAX - 1
+    )
+
+
+def _retained_grant_matches(binding: _IssuerBootstrapBinding, grant: dict, intent: bytes) -> bool:
+    approval = binding.approval
+    scope_ids = (
+        binding.workspace_id, binding.seat_id, binding.foreground_generation, binding.boot_id, binding.resume_epoch,
+    )
+    expected = {
+        "attempt_id": binding.expected_attempt_id,
+        "approval_sha256": approval.approval_sha256,
+        "workspace_id": binding.workspace_id,
+        "seat_id": binding.seat_id,
+        "foreground_generation": binding.foreground_generation,
+        "boot_id": binding.boot_id,
+        "resume_epoch": binding.resume_epoch,
+        "deadline_boottime_ns": approval.deadline_boottime_ns,
+        "data_socket_device": approval.device,
+        "data_socket_inode": approval.inode,
+        "issuer_identity_sha256": binding.issuer_identity_sha256,
+        "frontend_action_sha256": binding.frontend_action_sha256,
+        "workspace_sha256": binding.workspace_sha256,
+        "continuity_sha256": binding.continuity_sha256,
+        "currentness_epoch": binding.currentness_epoch,
+        "state_sequence": binding.state_sequence,
+        "lease_deadline_boottime_ns": binding.lease_deadline_boottime_ns,
+        "grant_sha256": binding.grant_sha256,
+    }
+    return (
+        all(_valid_wire_field(name, value) and grant[name] == value for name, value in expected.items())
+        and _opaque_id(approval.attempt_id) and approval.attempt_id == binding.expected_attempt_id
+        and grant["invocation_sha256"] == _invocation_fields_digest(
+            intent, binding.expected_attempt_id, approval.approval_sha256, scope_ids,
+        )
+    )
+
+
+def _issuer_bootstrap_matches(
+    binding: _IssuerBootstrapBinding, request_wire: bytes, grant_wire: bytes, observed_boottime_ns: int,
+) -> bool:
+    """Compare only. The protected issuer separately owns authentication, freshness and consumption."""
+    if type(binding) is not _IssuerBootstrapBinding or not all(
+        hasattr(binding, key) for key in _IssuerBootstrapBinding.__slots__
+    ):
+        return False
+    approval = binding.approval
+    if type(approval) is not _EntryApproval or not all(hasattr(approval, key) for key in _EntryApproval.__slots__):
+        return False
+    if not _issuer_bootstrap_live(binding, observed_boottime_ns):
+        return False
+    request = _decode_wire(_BOOTSTRAP_REQUEST, request_wire)
+    grant = _decode_wire(_BOOTSTRAP_GRANT, grant_wire)
+    if request is None or grant is None:
+        return False
+    if type(binding.request_wire) is not bytes or request_wire != binding.request_wire:
+        return False
+    try:
+        intent = encode_ordinary_launch_intent(approval.intent)
+    except OrdinaryEntryRefused:
+        return False
+    return (
+        _digest(binding.request_nonce) and binding.request_nonce == request["request_nonce"]
+        and intent == request["intent_record"].encode("ascii")
+        and all(grant[key] == request[key] for key in ("request_nonce", "request_sha256", "intent_record"))
+        and _retained_grant_matches(binding, grant, intent)
+    )
 
 
 def _same_lineage(grant: dict, record: dict) -> bool:
@@ -1394,6 +1502,425 @@ def _pinned_socket(connection: socket.socket, pin: _DescriptorPin) -> bool:
         return connection.fileno() == pin.number and pin.live() and _socket_endpoint(connection)
     except OSError:
         return False
+
+
+def _issuer_check(condition: bool) -> None:
+    if condition is not True:
+        raise OrdinaryInstalledClientRefused()
+
+
+def _issuer_integer(value: int, *, minimum: int = 1) -> bytes:
+    _issuer_check(type(value) is int and minimum <= value <= _U64_MAX)
+    return pack(">Q", value)
+
+
+def _issuer_hash(value: str) -> bytes:
+    _issuer_check(_digest(value))
+    return bytes.fromhex(value)
+
+
+def _issuer_frame(raw: bytes) -> bytes:
+    return pack(">I", len(raw)) + raw
+
+
+def _issuer_id(value: str) -> bytes:
+    _issuer_check(_opaque_id(value))
+    return _issuer_frame(value.encode("ascii"))
+
+
+@dataclass(frozen=True, slots=True, repr=False, kw_only=True)
+class _MatchedCommand:
+    """Private registration after the issuer has matched its supervised peer."""
+
+    issuer_identity_sha256: str
+    issuer_generation: int
+    event_ordinal: int
+    operator_id: str
+    session_id: str
+    seat_id: str
+    foreground_generation: str
+    boot_id: str
+    resume_epoch: str
+    currentness_epoch: str
+    workspace_id: str
+    workspace_sha256: str
+    effective_policy_sha256: str
+    continuity_sha256: str
+    render_sha256: str
+    input_epoch_sha256: str
+    peer_sha256: str
+    connection_sha256: str
+    intent_record: bytes
+    submitted_ns: int
+    authority_expiry_ns: int
+    matched_ns: int
+
+    def deadline(self, duration: int) -> int:
+        _issuer_integer(self.submitted_ns)
+        _issuer_integer(self.authority_expiry_ns)
+        _issuer_check(self.submitted_ns < self.authority_expiry_ns)
+        _issuer_check(self.submitted_ns <= _U64_MAX - duration)
+        return min(self.submitted_ns + duration, self.authority_expiry_ns)
+
+    def bind(self, raw: bytes, request: dict) -> str:
+        _issuer_check(type(self.intent_record) is bytes and self.intent_record == request["intent_record"].encode("ascii"))
+        return sha256(b"".join((
+            b"oc-sandbox ordinary frontend action v1\0",
+            _issuer_hash(self.issuer_identity_sha256),
+            _issuer_integer(self.issuer_generation), _issuer_integer(self.event_ordinal),
+            _issuer_id(self.operator_id), _issuer_id(self.session_id), _issuer_id(self.seat_id),
+            _issuer_id(self.foreground_generation), _issuer_id(self.boot_id), _issuer_id(self.resume_epoch),
+            _issuer_id(self.currentness_epoch), _issuer_id(self.workspace_id),
+            _issuer_hash(self.workspace_sha256), _issuer_hash(self.effective_policy_sha256),
+            _issuer_hash(self.continuity_sha256), _issuer_hash(self.render_sha256),
+            _issuer_hash(self.input_epoch_sha256), _issuer_hash(self.peer_sha256),
+            _issuer_hash(self.connection_sha256), _issuer_frame(self.intent_record), _issuer_frame(raw),
+            _issuer_hash(request["request_sha256"]), _issuer_hash(request["request_nonce"]),
+            _issuer_integer(self.submitted_ns), _issuer_integer(self.authority_expiry_ns),
+            _issuer_integer(self.deadline(_ACQUISITION_NS)),
+        ))).hexdigest()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _IssuerPair:
+    """Both ends of the freshly allocated data channel under exclusive issuer custody."""
+
+    attempt_id: str
+    client: socket.socket
+    retained: socket.socket
+    client_pin: _DescriptorPin
+    retained_pin: _DescriptorPin
+
+    @classmethod
+    def capture(cls, attempt: str, client: socket.socket, retained: socket.socket) -> "_IssuerPair":
+        return cls(attempt, client, retained,
+                   _DescriptorPin.capture(client.fileno()), _DescriptorPin.capture(retained.fileno()))
+
+    @staticmethod
+    def _quiet(endpoint: socket.socket, pin: _DescriptorPin) -> None:
+        _issuer_check(type(endpoint) is socket.socket and _pinned_socket(endpoint, pin))
+        credentials = endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _PEER_CREDENTIALS.size)
+        _issuer_check(credentials == _PEER_CREDENTIALS.pack(os.getpid(), os.getuid(), os.getgid()))
+        reader = select.poll()
+        reader.register(pin.number, select.POLLIN | _POLL_ERROR | select.POLLRDHUP)
+        _issuer_check(not reader.poll(0))
+
+    def verify_retained(self) -> None:
+        self._quiet(self.retained, self.retained_pin)
+
+    def verify(self, control: _DescriptorPin) -> None:
+        pins = (self.client_pin, self.retained_pin, control)
+        _issuer_check(all(type(pin) is _DescriptorPin for pin in pins))
+        _issuer_check(len({(pin.device, pin.inode) for pin in pins}) == 3)
+        _issuer_check(len({pin.number for pin in pins}) == 3)
+        self._quiet(self.client, self.client_pin)
+        self.verify_retained()
+
+    def approve(self, command: _MatchedCommand, action: str) -> _EntryApproval:
+        deadline = command.deadline(285_000_000_000)
+        device, inode = self.client_pin.device, self.client_pin.inode
+        digest = sha256(b"".join((
+            b"oc-sandbox ordinary entry approval v1\0",
+            _issuer_hash(action), _issuer_hash(command.effective_policy_sha256),
+            _issuer_hash(command.workspace_sha256), _issuer_hash(command.continuity_sha256),
+            _issuer_id(self.attempt_id), _issuer_integer(deadline),
+            _issuer_integer(device, minimum=0), _issuer_integer(inode),
+        ))).hexdigest()
+        return _EntryApproval(
+            decode_ordinary_launch_intent(command.intent_record), self.attempt_id, digest, deadline, device, inode,
+        )
+
+
+def _issue_bootstrap(
+    command: _MatchedCommand, raw: bytes, request: dict, pair: _IssuerPair, issued: int,
+) -> tuple[_IssuerBootstrapBinding, bytes]:
+    action = command.bind(raw, request)
+    approval = pair.approve(command, action)
+    cutoff = command.deadline(_ACQUISITION_NS)
+    _issuer_check(issued <= _U64_MAX - _MAX_LEASE_NS)
+    lease = min(cutoff, issued + _MAX_LEASE_NS, approval.deadline_boottime_ns)
+    scope = (command.workspace_id, command.seat_id, command.foreground_generation, command.boot_id, command.resume_epoch)
+    invocation = _invocation_fields_digest(command.intent_record, pair.attempt_id, approval.approval_sha256, scope)
+    fields = {
+        "version": 1,
+        "request_nonce": request["request_nonce"],
+        "request_sha256": request["request_sha256"],
+        "attempt_id": pair.attempt_id,
+        "approval_sha256": approval.approval_sha256,
+        "intent_record": request["intent_record"],
+        "workspace_id": command.workspace_id,
+        "seat_id": command.seat_id,
+        "foreground_generation": command.foreground_generation,
+        "boot_id": command.boot_id,
+        "resume_epoch": command.resume_epoch,
+        "invocation_sha256": invocation,
+        "deadline_boottime_ns": approval.deadline_boottime_ns,
+        "data_socket_device": approval.device,
+        "data_socket_inode": approval.inode,
+        "issuer_identity_sha256": command.issuer_identity_sha256,
+        "frontend_action_sha256": action,
+        "workspace_sha256": command.workspace_sha256,
+        "continuity_sha256": command.continuity_sha256,
+        "currentness_epoch": command.currentness_epoch,
+        "state_sequence": 1,
+        "lease_deadline_boottime_ns": lease,
+    }
+    wire = _encode_wire(_BOOTSTRAP_GRANT, fields)
+    _issuer_check(type(wire) is bytes)
+    binding = _IssuerBootstrapBinding(
+        request_wire=raw, request_nonce=request["request_nonce"], approval=approval,
+        expected_attempt_id=pair.attempt_id, workspace_id=command.workspace_id, seat_id=command.seat_id,
+        foreground_generation=command.foreground_generation, boot_id=command.boot_id, resume_epoch=command.resume_epoch,
+        currentness_epoch=command.currentness_epoch, issuer_identity_sha256=command.issuer_identity_sha256,
+        frontend_action_sha256=action, workspace_sha256=command.workspace_sha256,
+        continuity_sha256=command.continuity_sha256,
+        grant_sha256=_commitment(_BOOTSTRAP_GRANT.domain, _BOOTSTRAP_GRANT.fields, fields),
+        state_sequence=1, lease_deadline_boottime_ns=lease, issued_boottime_ns=issued, cutoff_boottime_ns=cutoff,
+    )
+    return binding, wire
+
+
+class _IssuerDisposition(Enum):
+    UNSENT = auto()
+    PAIR_UNCERTAIN = auto()
+    UNCERTAIN = auto()
+    SENT_CUSTODY_UNCERTAIN = auto()
+    SENT = auto()
+    PUBLISH_UNCERTAIN = auto()
+    PUBLISHED = auto()
+
+
+class _IssuerAuthority(Protocol):
+    """Protected per-connection ledger. No methods are supplied by the connecting peer.
+
+    consume and allocate each revalidate atomically. The fence serializes
+    permission, revocation and adoption. No blocking operation under it.
+    abort latches denial, owns STOP and affirmative retirement, and keeps
+    uncertain reservations quarantined even if cleanup is interrupted.
+    A pending pair is for reconciliation only, never a second close.
+    Once adopted, only UNSENT or UNCERTAIN permits abort to close the
+    client object. Reconcile publication against the ledger before STOP.
+    """
+
+    def current(self, command: _MatchedCommand) -> bool: ...
+    def consume(self, command: _MatchedCommand, raw: bytes, action: str, cutoff: int) -> bool: ...
+    def allocate(self, command: _MatchedCommand, cutoff: int) -> str: ...
+    def adopt(self, pair: _IssuerPair) -> bool: ...
+    def authorize(self, binding: _IssuerBootstrapBinding, pair: _IssuerPair) -> bool: ...
+    def publish(self, binding: _IssuerBootstrapBinding, pair: _IssuerPair) -> bool: ...
+    def abort(self, state: _IssuerDisposition, pending: tuple[socket.socket, socket.socket] | None) -> None: ...
+
+
+class _IssuerCleanup:
+    """Defer the first interruption until every cleanup action has been attempted."""
+
+    def __init__(self):
+        self.failed = False
+        self.interrupted: BaseException | None = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _kind, error, _traceback) -> bool:
+        if error is None:
+            return False
+        self.failed = True
+        if self.interrupted is None and not isinstance(error, Exception):
+            self.interrupted = error
+        return True
+
+
+class _IssuerContinuation:
+    """One matched registration. The ledger owns every reservation through settlement."""
+
+    def __init__(self, command: _MatchedCommand, control: socket.socket, control_pin: _DescriptorPin,
+                 authority: _IssuerAuthority, fence: Lock):
+        _issuer_check(type(command) is _MatchedCommand and type(control_pin) is _DescriptorPin)
+        _issuer_check(type(control) is socket.socket and type(fence) is LockType)
+        for record in (command, control_pin):
+            _issuer_check(all(hasattr(record, field.name) for field in dataclass_fields(record)))
+        for name in ("current", "consume", "allocate", "adopt", "authorize", "publish", "abort"):
+            _issuer_check(callable(getattr(authority, name, None)))
+        self._pending: tuple[socket.socket, socket.socket] | None = None
+        self._command = command
+        self._control = control
+        self._pin = control_pin
+        self._authority = authority
+        self._fence = fence
+        self._creator = current_thread()
+        self._pid = os.getpid()
+        self._used = False
+        self._denied = False
+        self._state = _IssuerDisposition.UNSENT
+        self._last = command.matched_ns
+
+    def _sample(self, limit: int) -> int:
+        now = _boottime()
+        _issuer_check(type(now) is int and self._last <= now < limit)
+        self._last = now
+        return now
+
+    def _current(self) -> None:
+        _issuer_check(_pinned_socket(self._control, self._pin))
+        _issuer_check(not self._denied)
+        _issuer_check(self._authority.current(self._command))
+        _issuer_check(not self._denied)
+
+    def _consume(self, raw: bytes, cutoff: int) -> dict:
+        command = self._command
+        command.deadline(285_000_000_000)
+        _issuer_integer(command.matched_ns)
+        _issuer_check(command.submitted_ns <= command.matched_ns <= _U64_MAX - 250_000_000)
+        self._sample(min(command.matched_ns + 250_000_000, cutoff))
+        request = _decode_wire(_BOOTSTRAP_REQUEST, raw)
+        _issuer_check(request is not None)
+        action = command.bind(raw, request)
+        self._current()
+        self._sample(cutoff)
+        _issuer_check(self._authority.consume(command, raw, action, cutoff))
+        return request
+
+    def _verify_terms(self, binding: _IssuerBootstrapBinding, pair: _IssuerPair, raw: bytes, request: dict) -> None:
+        command = self._command
+        issued = binding.issued_boottime_ns
+        cutoff = command.deadline(_ACQUISITION_NS)
+        approval = pair.approve(command, command.bind(raw, request))
+        _issuer_check(approval == binding.approval and binding.state_sequence == 1)
+        _issuer_check(command.matched_ns <= issued <= self._last and binding.cutoff_boottime_ns == cutoff)
+        _issuer_check(binding.lease_deadline_boottime_ns == min(
+            cutoff, issued + _MAX_LEASE_NS, approval.deadline_boottime_ns,
+        ))
+
+    def _reserve_pair(self, cutoff: int) -> _IssuerPair:
+        self._current()
+        self._sample(cutoff)
+        attempt = self._authority.allocate(self._command, cutoff)
+        _issuer_check(_opaque_id(attempt))
+        self._current()
+        self._pending = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC,
+        )
+        pair = _IssuerPair.capture(attempt, *self._pending)
+        pair.verify(self._pin)
+        return pair
+
+    def _authorize(self, raw: bytes, request: dict, pair: _IssuerPair, cutoff: int):
+        self._current()
+        binding, wire = _issue_bootstrap(self._command, raw, request, pair, self._sample(cutoff))
+        send = _prepare_issuer_grant(self._pin.number, wire, pair.client_pin.number)
+        with self._fence:
+            self._current()
+            pair.verify(self._pin)
+            self._sample(binding.lease_deadline_boottime_ns)
+            # Adoption precedes ALLOCATED -> SENDING. An ambiguous handoff
+            # is always a no-send and must be reconciled by the ledger.
+            self._state = _IssuerDisposition.PAIR_UNCERTAIN
+            _issuer_check(self._authority.adopt(pair))
+            self._pending = None
+            self._state = _IssuerDisposition.UNSENT
+            self._current()
+            pair.verify(self._pin)
+            self._verify_terms(binding, pair, raw, request)
+            _issuer_check(binding.frontend_action_sha256 == self._command.bind(raw, request))
+            now = self._sample(binding.lease_deadline_boottime_ns)
+            _issuer_check(_issuer_bootstrap_matches(binding, raw, wire, now))
+            _issuer_check(self._authority.authorize(binding, pair))
+        return binding, len(wire), send
+
+    def _send(self, binding: _IssuerBootstrapBinding, pair: _IssuerPair, size: int, send: Callable[[], int]) -> None:
+        self._current()
+        pair.verify(self._pin)
+        self._sample(binding.lease_deadline_boottime_ns)
+        self._state = _IssuerDisposition.UNCERTAIN
+        sent = send()
+        _issuer_check(type(sent) is int and sent == size)
+        self._state = _IssuerDisposition.SENT_CUSTODY_UNCERTAIN
+        # We own the only local copy. Its number may already refer to a
+        # different thread's open file immediately after a successful close.
+        pair.client.close()
+        _issuer_check(pair.client.fileno() == -1)
+        self._state = _IssuerDisposition.SENT
+        with self._fence:
+            self._current()
+            pair.verify_retained()
+            self._sample(binding.lease_deadline_boottime_ns)
+            self._state = _IssuerDisposition.PUBLISH_UNCERTAIN
+            _issuer_check(self._authority.publish(binding, pair))
+            self._state = _IssuerDisposition.PUBLISHED
+            _issuer_check(not self._denied)
+
+    def _abort(self) -> BaseException | None:
+        """Finish both closes and report custody before propagating an interruption."""
+        self._denied = True
+        cleanup = _IssuerCleanup()
+        if self._pending is not None and self._state is _IssuerDisposition.UNSENT:
+            for endpoint in self._pending:
+                with cleanup:
+                    endpoint.close()
+                    _issuer_check(endpoint.fileno() == -1)
+                if cleanup.failed:
+                    self._state = _IssuerDisposition.PAIR_UNCERTAIN
+            if not cleanup.failed:
+                self._pending = None
+        with cleanup:
+            self._authority.abort(self._state, self._pending)
+        return cleanup.interrupted
+
+    def run(self, raw: bytes) -> None:
+        """Accept the single bounded record from protected ingress, never a second attempt."""
+        _issuer_check(self._pid == os.getpid() and self._creator is current_thread())
+        if self._used:
+            self._denied = True
+            raise OrdinaryInstalledClientRefused()
+        try:
+            self._used = True
+            cutoff = self._command.deadline(_ACQUISITION_NS)
+            request = self._consume(raw, cutoff)
+            pair = self._reserve_pair(cutoff)
+            binding, size, send = self._authorize(raw, request, pair, cutoff)
+            self._send(binding, pair, size, send)
+        except BaseException as primary:
+            if not isinstance(primary, Exception):
+                self._abort()
+                raise
+        else:
+            return
+        # Leave the ordinary failure handler before cleanup so a new
+        # interruption does not retain that failure as private context.
+        interrupted = self._abort()
+        if interrupted is not None:
+            raise interrupted from None
+        raise OrdinaryInstalledClientRefused() from None
+
+
+def _prepare_issuer_grant(control: int, wire: bytes, client: int) -> Callable[[], int]:
+    """Send one R5 record with one right, without automatic EINTR retry."""
+    _issuer_check(_native_fd(control) and _native_fd(client) and min(control, client) >= 3 and control != client)
+    _issuer_check(_decode_wire(_BOOTSTRAP_GRANT, wire) is not None)
+    _issuer_check((_CMSG_HEADER.size, _NATIVE_FD.size, socket.CMSG_LEN(4), socket.CMSG_SPACE(4)) == (16, 4, 20, 24))
+    _native_calls()
+    sendmsg = ctypes.CDLL("libc.so.6", use_errno=True).sendmsg
+    sendmsg.argtypes = (ctypes.c_int, ctypes.POINTER(_MessageHeader), ctypes.c_int)
+    sendmsg.restype = ctypes.c_ssize_t
+    payload = ctypes.create_string_buffer(wire)
+    vector = _Iovec(ctypes.addressof(payload), len(wire))
+    ancillary = ctypes.create_string_buffer(socket.CMSG_SPACE(_NATIVE_FD.size))
+    _CMSG_HEADER.pack_into(ancillary, 0, socket.CMSG_LEN(_NATIVE_FD.size), socket.SOL_SOCKET, socket.SCM_RIGHTS)
+    _NATIVE_FD.pack_into(ancillary, _CMSG_HEADER.size, client)
+    header = _MessageHeader(
+        iov=ctypes.pointer(vector), iov_length=1, control=ctypes.addressof(ancillary),
+        control_length=ctypes.sizeof(ancillary),
+    )
+
+    def send_once() -> int:
+        # Keep the original vector and buffers alive through the native call.
+        with_buffers = (payload, vector, ancillary)
+        try:
+            return sendmsg(control, ctypes.byref(header), socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+        finally:
+            del with_buffers
+
+    return send_once
 
 
 class _DataDisposition(Enum):

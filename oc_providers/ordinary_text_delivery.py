@@ -1,4 +1,4 @@
-"""Submit a settled, fixed Full Google reply on the original worker stream."""
+"""Route one fixed Full Google or Claude turn back to the original worker stream."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -24,15 +24,17 @@ from oc_openai.session_relay import _parse_content_length
 from . import ordinary_active_turn as turn
 from . import ordinary_charge_publication as charge
 from . import ordinary_charged_candidate as candidate
+from . import ordinary_composer as composer
 from . import ordinary_exposure_reservation as reserve
 from . import ordinary_first_dispatch as dispatch
 from . import ordinary_first_request as request
 from . import ordinary_text_result as result
-from .catalog import DiscoveryUiMode
+from .catalog import DiscoveryInstance, DiscoveryUiMode
 from .contracts import ProviderIntegrityError
 from .exposure_accounting import PoolBinding, _valid_binding
 from .ordinary_composer import _BootMoment, _literal, _time_in_scope, _valid_moment
 from .ordinary_first_request import ApprovedFirstWorkerTurn, FirstWorkerTextTarget, ObservedFirstWorkerRequest
+from .ordinary_selected_route import _bind_picker_proposal
 from .prepared_route import PreparedRouteBinding, PreparedRouteGrant, PreparedRouteGrantRef, _digest, _opaque_id
 from .standing_policy_fs import ObjectIdentity
 from .standing_policy_records import number
@@ -1212,3 +1214,159 @@ class _InitialWorkerDelivery:
                 raise
         finally:
             self._running = False
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RouteLoan(_Redacted):
+    """The lifecycle owner keeps custody of the worker and peer through response consumption."""
+
+    pins: _Pins
+    ports: _Ports
+    current: _Authority
+    peer: socket.socket
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RoutePorts(_Redacted):
+    display: Callable[[composer._Display], composer._DisplayAck]
+    edit: Callable[[], composer._Replace | composer._Paste]
+    show_draft: Callable[[composer._DraftRender], composer._DraftAck]
+    enter: Callable[[], composer._Enter]
+    cutover: Callable[[dispatch._FirstDispatch], _RouteLoan]
+
+
+def _check_pick(collected, held, proposal, approved, pins, instance):
+    dispatch._validate_pins(pins)
+    display = pins.composer_pins.cutoff
+    cutoff = pins.cutoff
+    _require((display.domain, display.boot_id, display.resume_epoch)
+             == (cutoff.domain, cutoff.boot_id, cutoff.resume_epoch))
+    selected = _bind_picker_proposal(
+        collected, held=held, proposal=proposal, approved=approved,
+        proposal_epoch=pins.composer_pins.proposal_epoch,
+    )
+    _require(selected == pins.selection)
+    # Only the opening owner has the current instance. A catalog row alone
+    # cannot establish the authentication mode of its configured subscription.
+    _require(type(instance) is DiscoveryInstance and instance.enabled is True)
+    _require(type(instance.kind) is str and instance.kind == selected.target.kind
+             and type(instance.label) is str and instance.label == selected.target.label)
+    _require(type(instance.auth_mode) is str and instance.auth_mode == "subscription")
+
+
+@contextmanager
+def _route_lifetime(close):
+    """Preserve a primary interruption, and never turn a cleanup failure into success."""
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            close()
+        except BaseException as error:
+            if isinstance(primary, Exception) and not isinstance(error, Exception):
+                raise
+        raise
+    else:
+        close()
+
+
+def _compose_initial(job, collected, held, owner, opening, pins, ports):
+    session = composer._open_composer(
+        collected, held=held, selection=pins.selection, owner=owner,
+        pins=pins.composer_pins, opening=opening,
+    )
+
+    def close():
+        if owner._same_owner():
+            session.close(owner)
+
+    with _route_lifetime(close):
+        session.arm(owner, ports.display(session.display(owner)))
+        draft = session.edit(owner, ports.edit())
+        session.ack_draft(owner, ports.show_draft(draft))
+        session.enter(owner, ports.enter())
+        job.start(session, owner, pins=pins, collected=collected, held=held)
+
+
+def _validate_loan(job, started, loan):
+    _require(type(loan) is _RouteLoan and type(loan.peer) is socket.socket)
+    pins = loan.pins
+    _require(type(pins) is _Pins and pins.dispatch is job and pins.first_pins is started.pins)
+    # Check the original complete and observation ports before wrapping either.
+    _validate_pins(pins, loan.ports, loan.current)
+    request._validate_submission(started.submission, pins.approval)
+    job._returned()
+    _require(job._state is started and not job._active and job._violations == 0)
+    _require(not pins.stop.is_set())
+    # Construction commits us to guarded cleanup. A busy loan still belongs
+    # entirely to the parent and must not be acquired, stopped or invalidated.
+    _require(not any(lock.locked() for lock in (pins.outer_guard, pins.grant_fence, pins.canonical_guard)))
+
+
+def _deliver_loan(job, loan):
+    pins = loan.pins
+
+    def complete(receipt, window):
+        outcome = loan.ports.complete(receipt, window)
+        _require(type(outcome) is tuple and len(outcome) == 2)
+        decision, completion = outcome
+        _require(type(decision) is _Settlement and type(completion) is _Completion)
+        delivery._settle(decision)
+        return completion
+
+    adapted = replace(loan.ports, complete=complete)
+    delivery = _InitialWorkerDelivery(pins, adapted, loan.current)
+    interrupted = False
+    try:
+        job.ready(approval=pins.approval.approval, prepared=pins.prepared, target=pins.target,
+                  transfer_id=pins.transfer_id, grant=pins.grant, ref=pins.ref)
+        return delivery.run(loan.peer)
+    except BaseException as error:
+        interrupted = not isinstance(error, Exception)
+        raise
+    finally:
+        try:
+            # _begin sets both flags before run enters its own cleanup region.
+            # A completed cleanup leaves only _used set.
+            if not delivery._used or delivery._running:
+                delivery._cleanup(False, interrupted=interrupted)
+        finally:
+            del delivery  # Break the callback cycle without retaining the loan.
+
+
+def _run_initial_text_route(
+    *, collected, held, proposal, approved, owner, opening, first_pins, instance,
+    require_current, ports: _RoutePorts,
+) -> _Submitted:
+    """Consume one protected opening and submit one reply under the caller's lifecycle fence.
+
+    The owner supplies an independent current instance and keeps all cutover
+    resources until their disposition is known, including on ambiguous returns.
+    A successful result proves local submission only.
+    """
+    try:
+        _require(type(owner) is composer._Owner and owner._same_owner() and not owner._active)
+        _require(type(ports) is _RoutePorts and all(callable(port) for port in (
+            ports.display, ports.edit, ports.show_draft, ports.enter, ports.cutover, require_current,
+        )))
+        _check_pick(collected, held, proposal, approved, first_pins, instance)
+        job = dispatch._FirstDispatch(require_current=require_current)
+
+        def close_started():
+            if job._same_owner() and type(job._state) is dispatch._Started:
+                job.close()
+
+        with _route_lifetime(close_started):
+            _compose_initial(job, collected, held, owner, opening, first_pins, ports)
+            job._returned()
+            started = job._state
+            _require(type(started) is dispatch._Started and started.pins is first_pins)
+            _require(started.submission.draft.prompt == _PROMPT)
+            loan = ports.cutover(job)
+            _validate_loan(job, started, loan)
+            return _deliver_loan(job, loan)
+    except dispatch._FirstWriteUncertain:
+        raise
+    except Exception:
+        pass
+    raise ProviderIntegrityError(_REFUSAL) from None
