@@ -327,10 +327,10 @@ def _native_frames(packet: bytes, *, google: bool) -> tuple[bytes, ...]:
     return frames
 
 
-def _decode_native_usage(
+def _decode_native_text(
     captured: _NativeCapture, origin: _HeldTextResultOrigin, frames: tuple[bytes, ...], terminal_sha256: str,
-    *, google: bool,
-) -> _TextUsage:
+    *, google: bool, fixed: bool,
+) -> tuple[bytes, _TextUsage]:
     policy = origin.usage_policy
     if google:
         reply = google_text.collect_reply(
@@ -345,13 +345,16 @@ def _decode_native_usage(
         )
         _require(reply.terminal_digest == terminal_sha256)
         total = None
-    _require(reply.text == "ok")
-    return _TextUsage(policy.units, reply.input_tokens, reply.output_tokens, total)
+    if fixed:
+        _require(reply.text == "ok")
+    return reply.text.encode("utf-8", errors="strict"), _TextUsage(
+        policy.units, reply.input_tokens, reply.output_tokens, total,
+    )
 
 
-def _decode_fixed_native(
+def _decode_native(
     origin: _HeldTextResultOrigin, captured: _NativeCapture, now: _BootMoment,
-    switch_cutoff: _BootMoment | None, *, replacement: bool,
+    switch_cutoff: _BootMoment | None, *, replacement: bool, fixed: bool,
 ) -> _NativeTextResult:
     try:
         scope = _scope_for_origin(origin)
@@ -368,18 +371,19 @@ def _decode_fixed_native(
         _validate_native_return(origin, scope, replacement=replacement)
 
         google = scope.binding.registration.provider == "google"
+        _require(fixed or google)
         frames = _native_frames(captured.transcript, google=google)
         transcript_sha256 = sha256(captured.transcript).hexdigest()
         terminal_sha256 = sha256(frames[-1]).hexdigest()
         _require(transcript_sha256 != terminal_sha256 and {transcript_sha256, terminal_sha256}.isdisjoint(
             _origin_result_digests(origin, scope),
         ))
-        usage = _decode_native_usage(captured, origin, frames, terminal_sha256, google=google)
+        text, usage = _decode_native_text(captured, origin, frames, terminal_sha256, google=google, fixed=fixed)
         terminal = _TerminalResult(captured.terminal_id, transcript_sha256, terminal_sha256)
         observed = _ObservedTextResult(
             captured.scope, captured.observer, terminal, captured.observed_at, captured.complete,
             captured.inference_count, captured.tool_callbacks, captured.tool_attempts, captured.tool_executions,
-            captured.tool_declarations, captured.tool_external_effects, b"ok", usage,
+            captured.tool_declarations, captured.tool_external_effects, text, usage,
         )
         _validate_observation(observed, scope, origin.native_observer, origin.usage_policy)
         return _NativeTextResult(
@@ -395,14 +399,28 @@ def _decode_initial_fixed_native(
     origin: _HeldTextResultOrigin, captured: _NativeCapture, now: _BootMoment, /,
 ) -> _NativeTextResult:
     """Project an initial native reply for the independent result matcher."""
-    return _decode_fixed_native(origin, captured, now, None, replacement=False)
+    return _decode_native(origin, captured, now, None, replacement=False, fixed=True)
 
 
 def _decode_replacement_fixed_native(
     origin: _HeldTextResultOrigin, captured: _NativeCapture, now: _BootMoment, switch_cutoff: _BootMoment, /,
 ) -> _NativeTextResult:
     """Project a replacement native reply for the independent result matcher."""
-    return _decode_fixed_native(origin, captured, now, switch_cutoff, replacement=True)
+    return _decode_native(origin, captured, now, switch_cutoff, replacement=True, fixed=True)
+
+
+def _decode_initial_google_native(
+    origin: _HeldTextResultOrigin, captured: _NativeCapture, now: _BootMoment, /,
+) -> _NativeTextResult:
+    """Project one bounded Google answer for the independent initial matcher."""
+    return _decode_native(origin, captured, now, None, replacement=False, fixed=False)
+
+
+def _decode_replacement_google_native(
+    origin: _HeldTextResultOrigin, captured: _NativeCapture, now: _BootMoment, switch_cutoff: _BootMoment, /,
+) -> _NativeTextResult:
+    """Project one bounded Google answer for the independent replacement matcher."""
+    return _decode_native(origin, captured, now, switch_cutoff, replacement=True, fixed=False)
 
 
 def _validate_replacement_lineage(

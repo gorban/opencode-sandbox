@@ -11336,7 +11336,7 @@ class _InitialWorkerDeliveryFixture(_FullTextReturnFixture, _HandoffFixture, _Fi
     claude_sdk_sha256 = sha256(b"original SDK handoff").hexdigest()
 
     def make_delivery(self, *, request=None, approved_frame=None, shutdown=False,
-                      recovery=None, close_worker=False, kind=None):
+                      recovery=None, close_worker=False, kind=None, construct=True):
         kind = self.delivery_kind if kind is None else kind
         raw = self.wire(self.request_body()) if approved_frame is None else approved_frame
         _, _, _, approval = self.make_case(kind, DiscoveryUiMode.FULL)
@@ -11351,9 +11351,11 @@ class _InitialWorkerDeliveryFixture(_FullTextReturnFixture, _HandoffFixture, _Fi
             clock=self.clock, cutoff=4000, capture=False,
         )
         self.delivery_material(fixture, cookie, peer_port, self.complete_delivery)
-        self.delivery = text_delivery._InitialWorkerDelivery(
-            self.delivery_pins, self.delivery_ports, self.delivery_authority,
-        )
+        self.delivery = None
+        if construct:
+            self.delivery = text_delivery._InitialWorkerDelivery(
+                self.delivery_pins, self.delivery_ports, self.delivery_authority,
+            )
         return self.delivery
 
     def start_delivery_fixture(self, kind, approval, raw, request, shutdown, recovery=None):
@@ -11378,11 +11380,12 @@ class _InitialWorkerDeliveryFixture(_FullTextReturnFixture, _HandoffFixture, _Fi
         return cookie, peer_port
 
     def delivery_material(self, fixture, cookie, peer_port, complete, *, native=None,
-                          native_identity=None, association="fallback-free-response"):
+                          native_identity=None, association="fallback-free-response", prompt=None):
         case, held, offer, observed, outer, self.archive, self.effects, self.releases, _ = fixture
         native = case.native_pins(self.operation) if native is None else native
         self.bind_prepared_delivery(case, held, offer, observed, native)
         kind = self.kind
+        prompt = self.prompt if prompt is None else prompt
         google = kind == "google"
         approval, operation, target = case.approval, self.operation, case.target
         # These pins are held independently of the object returned by prepare.
@@ -11390,7 +11393,7 @@ class _InitialWorkerDeliveryFixture(_FullTextReturnFixture, _HandoffFixture, _Fi
             native_identity = ("session-a", None) if google else ("1" * 32, "2" * 32)
         self.session, challenge = native_identity
         self.correlation = "3" if google else challenge
-        self.packet = sha256(self.native_wire(kind, self.prompt.encode(), session=self.session,
+        self.packet = sha256(self.native_wire(kind, prompt.encode(), session=self.session,
                                               challenge=challenge)).hexdigest()
         claude = None if google else text_delivery._ClaudeNative(self.correlation, self.claude_sdk_sha256)
         self.submission_authority = text_delivery._Authority(
@@ -11402,7 +11405,7 @@ class _InitialWorkerDeliveryFixture(_FullTextReturnFixture, _HandoffFixture, _Fi
         self.submission_read = Mock(side_effect=self.observe_submission)
         row = next(row for row in case.composed.collected.catalog.rows if row.target == approval.target)
         approved = ApprovedFirstWorkerTurn(
-            approval, case.pins.selection, row, sha256(self.prompt.encode()).hexdigest(),
+            approval, case.pins.selection, row, sha256(prompt.encode()).hexdigest(),
             case.observed.transfer_id, target,
         )
         self.delivery_pins = text_delivery._Pins(
@@ -13196,6 +13199,379 @@ class OrdinaryInitialCutoverTests(_InitialCutoverFixture, unittest.TestCase):
         self.assertEqual(self.worker.recv(1), b"")
 
 
+class OrdinaryGoogleInitialCutoverTests(_InitialCutoverFixture, unittest.TestCase):
+    def make_case(self, kind="google", mode=DiscoveryUiMode.FULL, *, suggest=True):
+        return super().make_case(kind, self.placement_mode, suggest=suggest)
+
+    def google_inputs(self, literal="  Keep café exactly.  ", *, kind="google",
+                      mode=DiscoveryUiMode.FULL, approval_id="deliberate-a"):
+        self.placement_mode = mode
+        args = self.cutover_inputs(kind)
+        self.prompt = literal
+        self.prompt_input = literal.encode()
+        self.native_answer = "海 near the bay."
+        self.application_wire = b'{"reply":"\\u6d77 near the bay.","input":2,"output":1,"siblings":0,"terminal":"app-terminal"}'
+        pins = args["first_pins"]
+        # The synthetic parent holds both its entered event and a separate positive decision
+        # over known literal bytes before the composer starts. No callback mints one from the draft.
+        digest = sha256(literal.encode()).hexdigest()
+        moment = replace(self.composed.now, nanoseconds=self.composed.now.nanoseconds + 4)
+        event = composer._Enter(
+            composer._Observation(pins.selection, pins.composer_pins, moment),
+            pins.composer_pins.initial_render_generation + 1, 1, digest,
+        )
+        self.deliberate_enter = event
+        self.approved_submit = text_delivery._GoogleSubmit(
+            pins, digest, event.revision, event.render_generation, moment, approval_id,
+        )
+        self.reader = Mock(return_value=self.approved_submit)
+        self.services = replace(self.services, read_google_submit=self.reader)
+        return self.bind_exact_cutover(args)
+
+    def bind_exact_cutover(self, args, **changes):
+        params = dict(first_pins=args["first_pins"], collected=args["collected"],
+                      held=args["held"], services=self.services, stop=self.stop, io_deadline=self.deadline)
+        self.cutover = initial_cutover._InitialCutover(**(params | changes))
+        return args | {"ports": replace(self.route_ports, cutover=self.cutover)}
+
+    def enter_route(self):
+        self.events.append("enter")
+        self.assertEqual(self.composed.observe(), self.deliberate_enter.observation)
+        return self.deliberate_enter
+
+    def retire_discovery(self, scope):
+        self.job, self.cutover_started = self.cutover._job, self.cutover._started
+        return super().retire_discovery(scope)
+
+    def authorize_worker(self, scope, released):
+        issued = super().authorize_worker(scope, released)
+        context = issued.context
+        packet = sha256(self.native_wire("google", self.prompt.encode())).hexdigest()
+        turn = text_delivery._GoogleTurn(self.approved_submit, context.expected, packet, context.session, None)
+        self.issued = replace(issued, context=replace(context, google_turn=turn))
+        return self.issued
+
+    def complete_route_pair(self, receipt, window):
+        def capture(*_args, **_kwargs):
+            frames = self.native_frames("google", self.session, "3", self.held.binding.model,
+                                        self.native_answer, None)
+            return None, text_result._NativeCapture(
+                self.scope, "native-observer", self.session, "3", self.packet, "google-native-terminal",
+                self.clock(), True, 1, 0, 0, 0, 0, 0, b"".join(frames),
+            )
+
+        with patch.object(self, "decode_reply", side_effect=capture):
+            return self.complete_route(receipt, window, application_wire=self.application_wire)
+
+    def amend_issuance(self, transform):
+        port = self.services.authorize
+        authorize = port.side_effect
+        port.side_effect = lambda *args: transform(authorize(*args))
+
+    def assert_unspent_cutover(self):
+        self.assertEqual(self.effects, [])
+        self.assertIsNone(self.committed)
+        self.assertEqual(os.fstat(self.receiver.fileno()).st_ino, self.control.st_ino)
+        self.assertTrue(all(not grant._spent for grant in self.grants))
+        self.cutover_ports.prepare.assert_not_called()
+        self.cutover_ports.complete.assert_not_called()
+        self.assertIsNone(self.cutover._google_submit)
+        self.assertIsNone(self.cutover._released)
+        self.assertIsNone(self.cutover._issued_original)
+        self.assertIsNone(self.cutover._issued_context)
+
+    def test_two_independent_literals_deliver_the_actual_reply_on_the_original_worker(self):
+        vectors = (
+            ("  Keep café exactly.  ", "海 near the bay.",
+             b'{"reply":"\\u6d77 near the bay.","input":2,"output":1,"siblings":0,"terminal":"app-terminal"}'),
+            ("Draw a small 🌍.", "Small and green.",
+             b'{"reply":"Small and green.","input":2,"output":1,"siblings":0,"terminal":"app-terminal"}'),
+        )
+        for ordinal, (literal, reply, application) in enumerate(vectors):
+            with self.subTest(approval=ordinal):
+                args = self.google_inputs(literal, approval_id=f"deliberate-{ordinal}")
+                self.native_answer, self.application_wire = reply, application
+                try:
+                    submitted = text_delivery._run_initial_text_route(**args)
+                    self.relay_task.result(timeout=3)
+                    peer = self.acquisition.peer
+                    self.assertEqual(_tcp_identity(peer, self.target.port), (submitted.cookie, submitted.peer_port))
+                    self.assertEqual(self.relay_accepted.fileno(), -1)
+                    self.services.submit.assert_called_once()
+                    self.assertEqual(self.services.submit.call_args.args[-1], literal.encode())
+                    self.assertEqual(self.packet, sha256(self.native_wire("google", literal.encode())).hexdigest())
+                    self.assertEqual(self.receipt.native_return_sha256,
+                                     OrdinaryFirstProviderWriteTests.expected_native_return_digest(
+                                         self.receipt, "session-a", "3", self.packet))
+                    self.assertTrue(all(call.args == () and call.kwargs == {} for call in self.reader.call_args_list))
+                    self.assertIs(self.issued.context.google_turn.submit, self.approved_submit)
+                    self.assertIsNone(self.cutover._issued_original)
+                    self.assertEqual(json.loads(self.effects[0])["text"], literal)
+                    self.assert_initial_effects()
+                    self.assertEqual(self.publication.exchange_count, 1)
+                    with self.assertRaises(ProviderIntegrityError):
+                        self.cutover(self.job)
+                    self.services.submit.assert_called_once()
+                finally:
+                    self.parent_close()
+                with self.worker.makefile("rb") as output:
+                    wire = output.read(submitted.byte_count + 1)
+                    self.assertEqual(output.read(1), b"")
+                self.assertEqual((len(wire), sha256(wire).hexdigest()), (submitted.byte_count, submitted.sha256))
+                frames = self.decode_http_sse(wire)
+                response = frames[-1]["response"]
+                message, = response["output"]
+                part, = message["content"]
+                self.assertEqual((frames[3]["delta"], part["text"]), (reply, reply))
+                self.assertEqual(response["usage"], {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3})
+
+    def test_cutover_requires_an_exact_port_for_the_enabled_google_full_subscription(self):
+        cases = (
+            ("generic", "google", DiscoveryUiMode.FULL),
+            ("no-reader", "google", DiscoveryUiMode.FULL),
+            ("pins", "google", DiscoveryUiMode.FULL),
+            ("collected", "google", DiscoveryUiMode.FULL),
+            ("held", "google", DiscoveryUiMode.FULL),
+            ("disabled", "google", DiscoveryUiMode.FULL),
+            ("api-key", "google", DiscoveryUiMode.FULL),
+            ("kind", "claude", DiscoveryUiMode.FULL),
+            ("mode", "google", DiscoveryUiMode.MINI),
+        )
+        for fault, kind, mode in cases:
+            with self.subTest(fault=fault):
+                args = self.google_inputs(kind=kind, mode=mode)
+                generic = Mock(wraps=self.cutover)
+                if fault == "generic":
+                    args["ports"] = replace(args["ports"], cutover=generic)
+                elif fault == "no-reader":
+                    args = self.bind_exact_cutover(args, services=replace(self.services, read_google_submit=None))
+                elif fault in ("pins", "collected", "held"):
+                    key = "first_pins" if fault == "pins" else fault
+                    args = self.bind_exact_cutover(args, **{key: replace(args[key])})
+                elif fault == "disabled":
+                    args["instance"] = replace(args["instance"], enabled=False)
+                elif fault == "api-key":
+                    args["instance"] = replace(args["instance"], auth_mode="api-key")
+                try:
+                    self.assert_route_refused(args)
+                    generic.assert_not_called()
+                    self.reader.assert_not_called()
+                    self.services.retire.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_crossed_submit_evidence_refuses_before_retirement(self):
+        for fault in ("absent", "workspace", "request", "event", "epoch", "digest", "revision", "generation", "time"):
+            with self.subTest(fault=fault):
+                args = self.google_inputs()
+                submit = self.approved_submit
+                pins = submit.first_pins
+                selection = pins.selection
+                crossed = {
+                    "absent": None,
+                    "workspace": replace(submit, first_pins=replace(pins, workspace="crossed-workspace")),
+                    "request": replace(submit, first_pins=replace(pins, selection=replace(
+                        selection, context=replace(selection.context, request_id="crossed-request")))),
+                    "event": replace(submit, first_pins=replace(pins, selection=replace(
+                        selection, event_id="crossed-event"))),
+                    "epoch": replace(submit, first_pins=replace(pins, composer_pins=replace(
+                        pins.composer_pins, proposal_epoch="crossed-epoch"))),
+                    "digest": replace(submit, prompt_sha256="0" * 64),
+                    "revision": replace(submit, revision=2),
+                    "generation": replace(submit, render_generation=3),
+                    "time": replace(submit, submitted_at=replace(submit.submitted_at, nanoseconds=15)),
+                }
+                self.reader.return_value = crossed[fault]
+                try:
+                    self.assert_route_refused(args)
+                    self.reader.assert_called_once_with()
+                    self.services.retire.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_bad_literals_refuse_before_any_approval_read(self):
+        for raw in (b"", b" \t ", b"bad \xff", b"a" * 513):
+            with self.subTest(size=len(raw)):
+                args = self.google_inputs()
+                self.prompt_input = raw
+                try:
+                    self.assert_route_refused(args)
+                    self.reader.assert_not_called()
+                    self.services.retire.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_outer_route_rechecks_the_consumed_job_before_invoking_cutover(self):
+        original = first_dispatch._FirstDispatch.start
+        for fault in ("wrong-pins", "crossed-draft", "violated"):
+            with self.subTest(fault=fault):
+                args = self.google_inputs()
+
+                def start(job, *values, **keywords):
+                    original(job, *values, **keywords)
+                    started = job._state
+                    if fault == "wrong-pins":
+                        job._state = replace(started, pins=replace(started.pins))
+                    elif fault == "crossed-draft":
+                        submission = started.submission
+                        job._state = replace(started, submission=replace(
+                            submission, draft=replace(submission.draft, digest="0" * 64),
+                        ))
+                    else:
+                        job._violations += 1
+
+                try:
+                    with patch.object(first_dispatch._FirstDispatch, "start", autospec=True, side_effect=start), \
+                            patch.object(initial_cutover._InitialCutover, "__call__", autospec=True) as call_cutover:
+                        self.assert_route_refused(args)
+                    call_cutover.assert_not_called()
+                    self.reader.assert_not_called()
+                    self.services.retire.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_approval_reader_cannot_alias_any_cutover_service_or_the_dispatch_currentness(self):
+        args = self.google_inputs()
+        try:
+            for name in ("retire", "prepare", "authorize", "publish", "launch_record", "attach",
+                         "submit", "observe_stream", "current", "read_authority"):
+                with self.subTest(port=name), self.assertRaises(ProviderIntegrityError):
+                    self.bind_exact_cutover(args, services=replace(
+                        self.services, read_google_submit=getattr(self.services, name),
+                    ))
+            self.reader.side_effect = self.route_current
+            self.assert_route_refused(args | {"require_current": self.reader})
+            self.reader.assert_called_once_with(args["first_pins"], "start", None)
+            self.services.retire.assert_not_called()
+            self.assert_unspent_cutover()
+        finally:
+            self.parent_close()
+
+    def test_fixed_diagnostic_does_not_read_an_ordinary_google_approval(self):
+        args = self.google_inputs(literal=text_delivery._PROMPT.decode())
+        try:
+            self.assert_route_refused(args)
+            self.reader.assert_not_called()
+            self.services.retire.assert_not_called()
+            self.assert_unspent_cutover()
+        finally:
+            self.parent_close()
+
+    def test_bad_issued_turn_or_release_refuses_before_publication(self):
+        def change_turn(issued, **changes):
+            context = issued.context
+            return replace(issued, context=replace(context, google_turn=replace(context.google_turn, **changes)))
+
+        def change_both_packet_pins(issued):
+            changed = change_turn(issued, packet_sha256="0" * 64)
+            return replace(changed, context=replace(changed.context, packet_sha256="0" * 64))
+
+        for fault, transform in (
+            ("copy", lambda issued: change_turn(issued, submit=replace(issued.context.google_turn.submit))),
+            ("release", lambda issued: replace(issued, released=replace(issued.released))),
+            ("authority", lambda issued: change_turn(issued, expected=replace(issued.context.expected))),
+            ("packet", lambda issued: change_turn(issued, packet_sha256="0" * 64)),
+            ("recompute-packet", change_both_packet_pins),
+            ("clock-alias", lambda issued: replace(issued, context=replace(issued.context, clock=self.reader))),
+            ("completion-alias", lambda issued: replace(issued, context=replace(
+                issued.context, ports=replace(issued.context.ports, complete=self.reader)))),
+        ):
+            with self.subTest(fault=fault):
+                args = self.google_inputs()
+                self.amend_issuance(transform)
+                try:
+                    self.assert_route_refused(args)
+                    self.assertEqual(self.cutover_stages, ["retire", "prepare", "authorize"])
+                    self.services.publish.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_changed_approval_refuses_at_every_checkpoint_without_a_later_effect(self):
+        effects = ("retire", "prepare", "authorize", "publish", "launch_record", "attach", "launch_record",
+                   "submit", "observe_stream", "launch_record")
+        # Each entry is the effect count when the corresponding reader call is made.
+        before_and_after = ((0, 1), (1, 2), (2, 3), (3, 3), (3, 3), (3, 4), (4, 5),
+                            (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (10, 10))
+        checkpoints = [count for pair in before_and_after for count in pair] + [10]
+        for ordinal, count in enumerate(checkpoints, start=2):
+            with self.subTest(reader_call=ordinal):
+                args = self.google_inputs()
+                self.reader.side_effect = lambda: (
+                    replace(self.approved_submit) if self.reader.call_count == ordinal else self.approved_submit
+                )
+                try:
+                    project_launch = PreparedRouteGrant.project_launch
+                    build_config = initial_cutover.build_prepared_worker_config
+                    with patch.object(PreparedRouteGrant, "project_launch", autospec=True,
+                                      side_effect=project_launch) as project, \
+                            patch.object(initial_cutover, "build_prepared_worker_config",
+                                         wraps=build_config) as build:
+                        self.assert_route_refused(args)
+                    self.assertEqual(project.call_count, int(ordinal >= 9))
+                    self.assertEqual(build.call_count, int(ordinal >= 11))
+                    self.assertEqual(self.reader.call_count, ordinal)
+                    self.assertEqual(tuple(self.cutover_stages), effects[:count])
+                    self.assert_unspent_cutover()
+                    if ordinal >= 27:
+                        self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.HELD)
+                        self.assertGreaterEqual(self.acquisition.peer.fileno(), 0)
+                    else:
+                        self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.EMPTY)
+                finally:
+                    self.parent_close()
+
+    def test_lost_read_and_cancellation_during_read_stop_before_worker_input(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                args = self.google_inputs()
+
+                def read():
+                    if not self.services.attach.called:
+                        return self.approved_submit
+                    if cancel:
+                        self.stop.set()
+                        return self.approved_submit
+                    return None
+
+                self.reader.side_effect = read
+                try:
+                    self.assert_route_refused(args)
+                    self.services.attach.assert_called_once()
+                    self.services.submit.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+    def test_held_issuance_identity_is_checked_again_after_authorization(self):
+        for field in ("issued", "scope", "released", "context", "google_turn"):
+            with self.subTest(field=field):
+                args = self.google_inputs()
+                current = self.services.current.side_effect
+
+                def crossed(scope, stage, prepared):
+                    if stage == "project":
+                        if field == "issued":
+                            self.cutover._issued = replace(self.issued)
+                        else:
+                            record = self.issued.context if field == "google_turn" else self.issued
+                            object.__setattr__(record, field, replace(getattr(record, field)))
+                    return current(scope, stage, prepared)
+
+                self.services.current.side_effect = crossed
+                try:
+                    self.assert_route_refused(args)
+                    self.assertEqual(self.cutover_stages, ["retire", "prepare", "authorize"])
+                    self.services.publish.assert_not_called()
+                    self.assert_unspent_cutover()
+                finally:
+                    self.parent_close()
+
+
 class OrdinaryInitialTextRouteTests(_InitialTextRouteFixture, unittest.TestCase):
     def test_unfiltered_full_picks_each_subscription_and_replies_on_the_original_socket(self):
         for kind in ("google", "claude"):
@@ -14797,7 +15173,7 @@ class _SuccessorRetentionFixture(_FirstWorkerFixture):
         original.grant.retire.assert_called_once_with()
         return parked.verified.binding, parked.sample, original.pins.workspace
 
-    def stage_retention(self, vector=None, *, grant_factory=None, prior=None, observe_stream=None):
+    def stage_retention(self, vector=None, *, grant_factory=None, prior=None, observe_stream=None, prompt=None):
         predecessor, successor, frame_digest, commitment = self.retention_vectors[0] if vector is None else vector
         if prior is None:
             binding, parked_at, workspace = self.park_unwritten(predecessor)
@@ -14816,7 +15192,7 @@ class _SuccessorRetentionFixture(_FirstWorkerFixture):
         switcher.pins = replace(switcher.pins, cutoff=switcher_cutoff)
         switcher.opening = composer._Opening(composer._Observation(selection, switcher.pins, switcher.now))
         switcher.arm()
-        second_text = "second inert text" if prior is None else self.prompt
+        second_text = prompt if prompt is not None else ("second inert text" if prior is None else self.prompt)
         switcher.replace_prompt(second_text.encode())
         switcher.session.enter(switcher.owner, switcher.enter_event())
         submission = switcher.session.take_submission(switcher.owner)
@@ -15797,7 +16173,7 @@ class _SuccessorWriteFixture(_SuccessorRetentionFixture, _FirstWriteFixture):
         }
 
     def make_successor_write(self, vector=None, *, capture=True, change_lease=None, prior=None,
-                             observe_stream=None, clock=None):
+                             observe_stream=None, clock=None, prompt=None):
         archive = _ReservationCase(self.enterContext(ExitStack()))
         operation = sha256(b"successor operation").hexdigest()
 
@@ -15811,7 +16187,9 @@ class _SuccessorWriteFixture(_SuccessorRetentionFixture, _FirstWriteFixture):
                 case.lease = change_lease(case.lease)
             case.guards = self.prepare_write_grant(case, operation, lease=case.lease)
 
-        case = self.stage_retention(vector, grant_factory=install_grant, prior=prior, observe_stream=observe_stream)
+        case = self.stage_retention(
+            vector, grant_factory=install_grant, prior=prior, observe_stream=observe_stream, prompt=prompt,
+        )
         binding = case.approval.binding
         kind = binding.registration.provider
         session, challenge = ("session-a", None) if kind == "google" else ("1" * 32, "2" * 32)
@@ -15845,9 +16223,8 @@ class _SuccessorWriteFixture(_SuccessorRetentionFixture, _FirstWriteFixture):
         # Both native frames and application packets are fixed inert byte vectors.
         packet = (b'{"provider":"google","model":"shared","text":"second inert text"}' if kind == "google"
                   else b'{"model":"shared","messages":[{"role":"user","content":"second inert text"}]}')
-        prompt = "second inert text" if prior is None else self.prompt
-        if prior is not None:
-            packet = packet.replace(b"second inert text", b"Reply with exactly: ok")
+        prompt = prompt if prompt is not None else ("second inert text" if prior is None else self.prompt)
+        packet = packet.replace(b"second inert text", prompt.encode())
         fixture = SimpleNamespace(
             case=case, lease=case.lease, permit=permit, native_prompt=native_prompt, write_current=Mock(
                 side_effect=observe_write,
@@ -15875,15 +16252,16 @@ class _SuccessorWriteFixture(_SuccessorRetentionFixture, _FirstWriteFixture):
 
 
 class _ReplacementDeliveryFixture(_InitialWorkerDeliveryFixture, _SuccessorWriteFixture):
-    def deliver_predecessor(self, scope):
+    def deliver_predecessor(self, scope, *, prompt=None, prepare_delivery=None, check_reply=None):
+        prompt = self.prompt if prompt is None else prompt
         collected, held, selection, approval = self.retention_selection(scope, "initial", "b" * 64, "c" * 64)
         composed = _ComposerCase(collected, held, selection)
         composed.arm()
-        composed.replace_prompt(self.prompt.encode())
+        composed.replace_prompt(prompt.encode())
         entered = composed.enter_event()
         composed.session.enter(composed.owner, entered)
         kind = approval.binding.registration.provider
-        raw = self.wire(self.request_body())
+        raw = self.wire(self.request_body(prompt))
         cookie, peer_port = self.start_delivery_fixture(kind, approval, raw, raw, True)
         case = _FirstDispatchCase(composed, approval, entered.observation.moment, self.make_worker_target(), raw,
                                   standalone=False)
@@ -15892,9 +16270,11 @@ class _ReplacementDeliveryFixture(_InitialWorkerDeliveryFixture, _SuccessorWrite
         case.start()
         case.ready()
         case.current.side_effect = lambda _pins, _phase, _prepared: self.clock()
-        material = self.write_evidence(case, kind, self.prompt, guards, self.operation, self.transfer,
+        material = self.write_evidence(case, kind, prompt, guards, self.operation, self.transfer,
                                        self.clock, capture=False)
-        self.delivery_material(material, cookie, peer_port, self.complete_delivery)
+        self.delivery_material(material, cookie, peer_port, self.complete_delivery, prompt=prompt)
+        if prepare_delivery is not None:
+            prepare_delivery(case)
         self.delivery = text_delivery._InitialWorkerDelivery(
             self.delivery_pins, self.delivery_ports, self.delivery_authority,
         )
@@ -15908,7 +16288,7 @@ class _ReplacementDeliveryFixture(_InitialWorkerDeliveryFixture, _SuccessorWrite
             self.assertEqual(select.select([self.worker], [], [], 0)[0], [])
             self.delivery_peer.close()
             self.assertEqual(output.read(1), b"")
-        self.assert_stock_reply(raw)
+        (self.assert_stock_reply if check_reply is None else check_reply)(raw)
         self.assert_initial_effects()
         self.assertEqual(self.publication.exchange_count, 1)
         self.assertEqual(submitted, text_delivery._Submitted(
@@ -15937,7 +16317,7 @@ class _ReplacementDeliveryFixture(_InitialWorkerDeliveryFixture, _SuccessorWrite
             self.binding.listening_port, cookie, peer_port, sha256(raw).hexdigest(),
         ])
 
-    def make_replacement_delivery(self, vector=None, *, construct=True):
+    def make_replacement_delivery(self, vector=None, *, construct=True, prompt=None):
         vector = self.retention_vectors[2] if vector is None else vector
         self.active_replacement_fixture = None
         predecessor = self.deliver_predecessor(vector[0])
@@ -15946,7 +16326,7 @@ class _ReplacementDeliveryFixture(_InitialWorkerDeliveryFixture, _SuccessorWrite
         self.submission_ordinals = []
         fixture = self.make_successor_write(
             vector, capture=False, prior=predecessor.observed,
-            observe_stream=self.observe_replacement_stream, clock=self.clock,
+            observe_stream=self.observe_replacement_stream, clock=self.clock, prompt=prompt,
         )
         case = fixture.case
         case.current.side_effect = lambda evidence, phase, prepared: self.replacement_readback(
@@ -15965,7 +16345,7 @@ class _ReplacementDeliveryFixture(_InitialWorkerDeliveryFixture, _SuccessorWrite
         native_identity = ("session-b", None) if self.kind == "google" else ("4" * 32, "5" * 32)
         self.delivery_material(material, *self.stream_identity, self.complete_replacement,
                                native=fixture.native_prompt, native_identity=native_identity,
-                               association="successor-response")
+                               association="successor-response", prompt=prompt)
         fixture.pins, fixture.ports, fixture.authority = self.delivery_pins, self.delivery_ports, self.delivery_authority
         fixture.releases = self.releases
         self.assertNotEqual(fixture.pins.cookie, predecessor.submitted.cookie)
@@ -16064,6 +16444,415 @@ class _ReplacementDeliveryFixture(_InitialWorkerDeliveryFixture, _SuccessorWrite
             ("submission", 2), ("switch", 5), ("submission", 3), ("switch", 6),
         ])
         self.assertFalse(fixture.cell.state.active)
+
+
+class OrdinaryGoogleWorkerDeliveryTests(_ReplacementDeliveryFixture, unittest.TestCase):
+    initial_prompt = "Keep  café exactly."
+    replacement_prompt = "Keep the bay green."
+    initial_answer = b"The bay is caf\xc3\xa9 \xe6\xb5\xb7."
+    replacement_answer = b"Green \xf0\x9f\x8c\x8d."
+    initial_application = (
+        b'{"reply":"The bay is caf\\u00e9 \\u6d77.","input":2,"output":1,"siblings":0,"terminal":"app-terminal"}'
+    )
+    replacement_application = (
+        b'{"reply":"Green \\ud83c\\udf0d.","input":3,"output":1,"siblings":0,'
+        b'"terminal":"successor-terminal","association":"successor-response"}'
+    )
+
+    def approved_pins(self, pins, prompt, event, *, lease=None, approval_id="deliberate-initial"):
+        submit = text_delivery._GoogleSubmit(
+            pins.first_pins, sha256(prompt.encode()).hexdigest(), event.draft.revision,
+            event.generation, event.now, approval_id,
+        )
+        session = "session-a" if lease is None else "session-b"
+        packet = self.native_wire("google", prompt.encode(), session=session)
+        self.assertEqual(pins.packet_sha256, sha256(packet).hexdigest())
+        return replace(pins, google_turn=text_delivery._GoogleTurn(
+            submit, pins.expected, sha256(packet).hexdigest(), session, lease,
+        ))
+
+    def new_initial_google(self, *, construct=True):
+        with patch.object(self, "prompt", self.initial_prompt):
+            self.make_delivery(shutdown=True, construct=False, kind="google")
+        self.delivery_pins = self.approved_pins(
+            self.delivery_pins, self.initial_prompt, self.delivery_case.composed,
+        )
+        self.delivery_ports.complete.side_effect = self.complete_google
+        if construct:
+            self.delivery = self.new_initial_delivery(self.delivery_pins)
+        return self.delivery_pins
+
+    def new_initial_delivery(self, pins):
+        return text_delivery._InitialWorkerDelivery(pins, self.delivery_ports, self.delivery_authority)
+
+    def new_google_successor(self, vector, *, construct=True):
+        fixture = self.make_replacement_delivery(vector, construct=False, prompt=self.replacement_prompt)
+        fixture.pins = self.approved_pins(
+            fixture.pins, self.replacement_prompt, fixture.case.composed, lease=fixture.lease,
+            approval_id="deliberate-successor",
+        )
+        fixture.ports.complete.side_effect = self.complete_google
+        if construct:
+            fixture.delivery = self.delivery = self.new_replacement_delivery(fixture)
+        return fixture
+
+    def complete_google(self, receipt, window):
+        fixture = getattr(self, "active_replacement_fixture", None)
+        replacement = fixture is not None
+        application = self.replacement_application if replacement else self.initial_application
+        billing_wire = (
+            b'{"input":3,"output":1,"attempts":1,"association":"successor-response"}' if replacement
+            else b'{"input":2,"output":1,"attempts":1}'
+        )
+        chunks = ("Green ", "🌍.") if replacement else ("The bay is ", "café ", "海.")
+        counts = (3, 1) if replacement else (2, 1)
+        if getattr(self, "google_reply_fault", None) == "text":
+            chunks = ("The bay is ", "cafe\u0301 ", "海.")
+        if getattr(self, "google_reply_fault", None) == "usage":
+            counts = (3, 1)
+
+        def capture(*_args, **_kwargs):
+            transcript = self.native_google_transcript(chunks, counts)
+            raw = text_result._NativeCapture(
+                self.scope, "native-observer", self.session, "3", self.packet, "google-native-terminal",
+                self.clock(), True, 1, 0, 0, 0, 0, 0, transcript,
+            )
+            if getattr(self, "google_reply_fault", None) == "projected":
+                pins = self.delivery_pins
+                origin = text_result._HeldTextResultOrigin(
+                    receipt, receipt.recorded_reservation, self.accepted, self.transfer, pins.first_pins.cutoff,
+                    "app-observer", "fallback-free-response", "native-observer", self.session,
+                    "3", pins.usage_policy, self.packet,
+                )
+                return None, text_result._decode_initial_google_native(origin, raw, self.clock())
+            return None, raw
+
+        with patch.object(self, "decode_reply", side_effect=capture):
+            settlement, completion = self.complete_route(
+                receipt, window, application_wire=application, billing_wire=billing_wire,
+            )
+        self.delivery._settle(settlement)
+        return completion
+
+    def native_google_transcript(self, chunks, counts):
+        def frame(value):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+
+        updates = tuple(frame({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": self.session, "update": {"sessionUpdate": "agent_message_chunk",
+                                                    "content": {"type": "text", "text": chunk}},
+        }}) for chunk in chunks)
+        use = frame({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn", "usage": {
+            "inputTokens": counts[0], "outputTokens": counts[1], "totalTokens": sum(counts),
+        }}})
+        return b"".join((*updates, use))
+
+    def assert_actual_google_reply(self, submitted, answer, input_count, output_count=1):
+        wire = self.delivery_readback()
+        self.assertEqual((submitted.byte_count, submitted.sha256), (len(wire), sha256(wire).hexdigest()))
+        frames = self.decode_http_sse(wire)
+        self.assertEqual([item["type"] for item in frames], [
+            "response.created", "response.output_item.added", "response.content_part.added",
+            "response.output_text.delta", "response.output_text.done", "response.content_part.done",
+            "response.output_item.done", "response.completed",
+        ])
+        response = frames[-1]["response"]
+        message, = response["output"]
+        content, = message["content"]
+        self.assertEqual((response["model"], message["role"], message["type"], content["type"]),
+                         ("shared", "assistant", "message", "output_text"))
+        self.assertEqual((frames[3]["delta"].encode(), frames[4]["text"].encode(),
+                          frames[5]["part"]["text"].encode(), content["text"].encode()), (answer,) * 4)
+        self.assertEqual(response["usage"], {
+            "input_tokens": input_count, "output_tokens": output_count, "total_tokens": input_count + output_count,
+        })
+
+    def test_initial_raw_reply_uses_independent_bytes_and_original_stream(self):
+        pins = self.new_initial_google()
+        self.assertEqual(repr(pins.google_turn), "Delivery(<redacted>)")
+        self.assertEqual(repr(pins.google_turn.submit), "Delivery(<redacted>)")
+        self.assertEqual(repr(pins.google_turn.expected), "Delivery(<redacted>)")
+        with patch.object(text_result, "_decode_initial_google_native",
+                          wraps=text_result._decode_initial_google_native) as decode:
+            submitted = self.delivery.run(self.delivery_peer)
+        decode.assert_called_once()
+        self.assert_actual_google_reply(submitted, self.initial_answer, 2)
+        self.assertEqual(self.effects, [b'{"provider":"google","model":"shared","text":"Keep  caf\xc3\xa9 exactly."}'])
+        self.assert_initial_effects()
+        self.assertEqual(self.publication.exchange_count, 1)
+        with self.assertRaises(ProviderIntegrityError):
+            self.delivery.run(self.delivery_peer)
+
+    def test_google_replacement_requires_new_submission_and_original_successor_socket(self):
+        for vector in self.retention_vectors[1:]:
+            with self.subTest(predecessor=vector[0], successor=vector[1]):
+                fixture = self.new_google_successor(vector)
+                with patch.object(text_result, "_decode_replacement_google_native",
+                                  wraps=text_result._decode_replacement_google_native) as decode:
+                    submitted = self.delivery.run(fixture.peer)
+                decode.assert_called_once()
+                self.assert_actual_google_reply(submitted, self.replacement_answer, 3)
+                self.assertEqual(fixture.effects, [
+                    b'{"provider":"google","model":"shared","text":"Keep the bay green."}',
+                ])
+                self.assertEqual(self.publication.exchange_count, 1)
+                self.assertFalse(fixture.cell.state.active)
+                self.assertNotEqual(submitted.cookie, fixture.prior.submitted.cookie)
+                self.assertEqual(fixture.prior_worker.fileno(), -1)
+                self.assertIs(fixture.written.permit, fixture.permit)
+
+    def test_initial_approval_crosses_refuse_before_any_worker_or_grant_operation(self):
+        pins = self.new_initial_google(construct=False)
+        google = pins.google_turn
+        submit = google.submit
+        fake_packet = "c" * 64
+        for suspect in (
+            replace(pins, google_turn=None),
+            replace(pins, google_turn=replace(google, submit=replace(submit, first_pins=replace(pins.first_pins)))),
+            replace(pins, google_turn=replace(google, expected=replace(pins.expected))),
+            replace(pins, google_turn=replace(google, expected=replace(pins.expected, attempt="other-attempt"))),
+            replace(pins, google_turn=replace(google, submit=replace(submit, submit_approval_id=""))),
+            replace(pins, google_turn=replace(google, submit=replace(submit, revision=True))),
+            replace(pins, google_turn=replace(google, submit=replace(submit, render_generation=999))),
+            replace(pins, google_turn=replace(google, submit=replace(
+                submit, submitted_at=replace(submit.submitted_at, nanoseconds=999),
+            ))),
+            replace(pins, google_turn=replace(google, submit=replace(submit, prompt_sha256="f" * 64))),
+            replace(pins, google_turn=replace(google, session="other-session")),
+            replace(pins, packet_sha256=fake_packet, google_turn=replace(google, packet_sha256=fake_packet)),
+        ):
+            with (self.subTest(suspect=suspect), patch.object(pins.grant, "require_prepared") as require_prepared,
+                  self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_delivery_refused$")):
+                self.new_initial_delivery(suspect)
+            require_prepared.assert_not_called()
+        self.assertEqual(self.effects, [])
+        self.delivery_ports.prepare.assert_not_called()
+        self.assertGreater(len(self.delivery_peer.recv(8, socket.MSG_PEEK)), 0)
+
+    def test_started_loan_checks_turn_and_does_not_make_job_ready(self):
+        pins = self.new_initial_google(construct=False)
+        job = pins.dispatch
+        ready = job._state
+        case = self.delivery_case
+        started = first_dispatch._Started(
+            ready.pins, ready.submission, case.composed.collected, case.composed.held, ready.sample,
+        )
+        job._state = started
+        try:
+            with patch.object(job, "ready", wraps=job.ready) as enter_ready:
+                loan = text_delivery._RouteLoan(pins, self.delivery_ports, pins.expected, self.delivery_peer)
+                text_delivery._validate_loan(job, started, loan)
+                self.new_initial_delivery(pins)
+                with self.assertRaises(ProviderIntegrityError):
+                    text_delivery._validate_loan(job, started, replace(loan, pins=replace(pins, google_turn=None)))
+                with self.assertRaises(ProviderIntegrityError):
+                    text_delivery._validate_loan(job, replace(started), loan)
+            enter_ready.assert_not_called()
+        finally:
+            job._state = ready
+        self.assertEqual(self.effects, [])
+        self.delivery_ports.prepare.assert_not_called()
+
+    def test_ready_pin_crossing_is_rechecked_before_the_frame(self):
+        pins = self.new_initial_google()
+        ready = pins.dispatch._state
+        pins.dispatch._state = replace(ready, pins=replace(ready.pins))
+        try:
+            with patch.object(text_delivery._Socket, "read") as read:
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_delivery_refused$"):
+                    self.delivery.run(self.delivery_peer)
+                read.assert_not_called()
+            self.assertFalse(self.delivery._state.claimed)
+            self.assertEqual(self.effects, [])
+            self.delivery_ports.prepare.assert_not_called()
+        finally:
+            if pins.dispatch._state is not first_dispatch._Status.CLOSED:
+                pins.dispatch._state = ready
+
+    def test_replacement_requires_fresh_approval_and_exact_provenance_and_lease(self):
+        def prepare_predecessor(case):
+            self.delivery_pins = self.approved_pins(self.delivery_pins, self.initial_prompt, case.composed)
+            self.prior_google_submit = self.delivery_pins.google_turn.submit
+            self.delivery_ports.complete.side_effect = self.complete_google
+
+        def check_predecessor(wire):
+            result = self.decode_http_sse(wire)[-1]["response"]
+            message, = result["output"]
+            part, = message["content"]
+            self.assertEqual(part["text"].encode(), self.initial_answer)
+
+        def deliver_google_predecessor(scope):
+            return super(OrdinaryGoogleWorkerDeliveryTests, self).deliver_predecessor(
+                scope, prompt=self.initial_prompt, prepare_delivery=prepare_predecessor, check_reply=check_predecessor,
+            )
+
+        with patch.object(self, "deliver_predecessor", side_effect=deliver_google_predecessor):
+            fixture = self.new_google_successor(self.retention_vectors[2], construct=False)
+        original = fixture.pins
+        ready = original.dispatch._state
+        started = first_dispatch._ReplacementStarted(
+            ready.pins, ready.submission, fixture.case.collected, fixture.case.held,
+            ready.provenance, ready.current, ready.sample,
+        )
+        for state in (ready, started):
+            original.dispatch._state = state
+            try:
+                with patch.object(original.dispatch, "ready", wraps=original.dispatch.ready) as enter_ready:
+                    self.new_replacement_delivery(fixture)
+                    for suspect in (
+                        None, replace(original.google_turn, submit=replace(self.prior_google_submit)),
+                        replace(original.google_turn, lease=replace(fixture.lease)),
+                    ):
+                        fixture.pins = replace(original, google_turn=suspect)
+                        with self.assertRaises(ProviderIntegrityError):
+                            self.new_replacement_delivery(fixture)
+                    fixture.pins = original
+                    original.dispatch._state = replace(state, provenance=replace(state.provenance))
+                    with self.assertRaises(ProviderIntegrityError):
+                        self.new_replacement_delivery(fixture)
+                enter_ready.assert_not_called()
+            finally:
+                original.dispatch._state = ready
+                fixture.pins = original
+        fixture.ports.prepare.assert_not_called()
+        fixture.obtain_permit.assert_not_called()
+        self.assertEqual(fixture.effects, [])
+
+    def test_ordinary_replacement_still_requires_independent_permit_and_release(self):
+        for fault in ("permit", "release"):
+            with self.subTest(fault=fault):
+                fixture = self.new_google_successor(self.retention_vectors[2])
+                if fault == "permit":
+                    fixture.obtain_permit.side_effect = None
+                    fixture.obtain_permit.return_value = replace(fixture.permit, lease=replace(fixture.lease))
+                else:
+                    ready = fixture.case.dispatch._state
+                    fixture.case.dispatch._state = replace(ready, provenance=replace(
+                        ready.provenance, release=replace(ready.provenance.release),
+                    ))
+                try:
+                    self.assert_no_google_reply(unread_frame=fault == "release")
+                    self.assertEqual(fixture.effects, [])
+                    fixture.write.assert_not_called()
+                    fixture.ports.prepare.assert_not_called()
+                finally:
+                    if fault == "release" and type(fixture.case.dispatch._state) is first_dispatch._ReplacementReady:
+                        fixture.case.dispatch._state = ready
+
+    def assert_no_google_reply(self, *, submitted_charge=False, unread_frame=False):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_delivery_refused$"):
+            self.delivery.run(self.delivery_peer)
+        self.assertTrue(self.delivery._state.retired)
+        self.assertFalse(self.delivery._state.consumed)
+        self.assertIs(self.delivery._state.disposition, text_delivery._Disposition.UNAVAILABLE)
+        self.submission_read.assert_not_called()
+        if submitted_charge:
+            self.assert_initial_effects()
+            self.assertEqual(self.publication.exchange_count, 1)
+            self.assertIsNotNone(self.committed)
+        with self.assertRaises(ProviderIntegrityError):
+            self.delivery.run(self.delivery_peer)
+        if unread_frame:
+            self.assertEqual(select.select([self.worker], [], [], 0)[0], [])
+            self.assertGreater(len(self.delivery_peer.recv(8, socket.MSG_PEEK)), 0)
+        else:
+            self.assertEqual(self.delivery_readback(), b"")
+
+    def test_mismatched_native_text_usage_or_kind_withholds_bytes_and_preserves_charge(self):
+        for fault in ("text", "usage", "projected"):
+            with self.subTest(fault=fault):
+                self.new_initial_google()
+                self.google_reply_fault = fault
+                observer = self.delivery_ports.observe_turn
+                self.assert_no_google_reply(submitted_charge=True)
+                self.assertEqual(observer.call_count, 1 if fault == "projected" else 2)
+
+    def test_fixed_route_refuses_raw_native_before_terminal_observation(self):
+        self.make_delivery(shutdown=True)
+        self.delivery_ports.complete.side_effect = self.complete_google
+        self.assert_no_google_reply(submitted_charge=True)
+        self.assertEqual(self.delivery_ports.observe_turn.call_count, 1)
+
+    def test_control_interruption_during_decode_or_render_preserves_existing_charge(self):
+        for owner, method in ((text_result, "_decode_initial_google_native"), (text_delivery, "_render_google")):
+            with self.subTest(method=method):
+                self.new_initial_google()
+                interrupt = KeyboardInterrupt()
+                with patch.object(owner, method, side_effect=interrupt), self.assertRaises(KeyboardInterrupt) as raised:
+                    self.delivery.run(self.delivery_peer)
+                self.assertIs(raised.exception, interrupt)
+                self.assertTrue(self.delivery._state.retired)
+                self.assertFalse(self.delivery._state.consumed)
+                self.submission_read.assert_not_called()
+                self.assertEqual(self.delivery_readback(), b"")
+                self.assert_initial_effects()
+                self.assertEqual(self.publication.exchange_count, 1)
+
+    def test_actual_wire_overflow_and_post_render_stop_withhold_the_reply(self):
+        self.new_initial_google()
+        encode = text_delivery.encode_chunk
+
+        def inflated_chunk(frame):
+            return encode(frame) + b"\0" * 16384
+
+        with patch.object(text_delivery, "encode_chunk", side_effect=inflated_chunk):
+            self.assert_no_google_reply(submitted_charge=True)
+
+        self.new_initial_google()
+        render = text_delivery._render_google
+
+        def stop_after_render(*args):
+            wire = render(*args)
+            self.held.stop.set()
+            return wire
+
+        with patch.object(text_delivery, "_render_google", side_effect=stop_after_render):
+            self.assert_no_google_reply(submitted_charge=True)
+
+    def test_partial_worker_write_stays_possible_prefix_without_a_second_send(self):
+        self.new_initial_google()
+        send = text_delivery._Socket.send
+
+        def send_prefix(stream, wire):
+            count = send(stream, wire[:12])
+            self.held.stop.set()
+            return count
+
+        with patch.object(text_delivery._Socket, "send", autospec=True, side_effect=send_prefix) as write:
+            for _ in range(2):
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_delivery_refused$"):
+                    self.delivery.run(self.delivery_peer)
+            write.assert_called_once()
+        self.assertIs(self.delivery._state.disposition, text_delivery._Disposition.POSSIBLE_PREFIX)
+        self.assertTrue(self.delivery._state.consumed)
+        self.assertEqual(self.delivery_readback(), b"HTTP/1.1 200")
+        self.assert_initial_effects()
+        self.assertEqual(self.publication.exchange_count, 1)
+
+    def test_max_reply_bytes_fit_wire_and_usage_just_above_projector_limit_refuses(self):
+        self.new_initial_google(construct=False)
+        for glyph in ("В", "🌍"):
+            chunks = (glyph * (256 // len(glyph.encode())),) * 16
+            text = (glyph * (4096 // len(glyph.encode()))).encode()
+            for input_count in (2**30, 2**30 + 1):
+                with self.subTest(glyph=glyph, input_count=input_count):
+                    raw = self.native_google_transcript(chunks, (input_count, 2**30))
+                    native = collect_reply(raw, session_id=self.session, prompt_limit=2**31, output_limit=2**31)
+                    self.assertEqual(native.text.encode(), text)
+                    use = text_result._TextUsage("tokens", input_count, 2**30, input_count + 2**30)
+                    observed = SimpleNamespace(text=text, usage=use)
+                    completion = SimpleNamespace(application=SimpleNamespace(observed=observed),
+                                                 native=SimpleNamespace(observed=observed))
+                    matched = SimpleNamespace(text_size=4096, text_sha256=sha256(text).hexdigest(), usage=use)
+                    profile = text_delivery._profile(self.delivery_pins)
+                    if input_count > 2**30:
+                        with self.assertRaises(ProviderIntegrityError):
+                            text_delivery._reply_bytes(self.delivery_pins, profile, completion, matched)
+                        continue
+                    reply = text_delivery._reply_bytes(self.delivery_pins, profile, completion, matched)
+                    wire = text_delivery._render_google("m" * 64, matched, reply)
+                    self.assertEqual(len(wire), 63425)
+                    self.assertEqual(self.decode_http_sse(wire)[-1]["response"]["usage"]["total_tokens"], 2**31)
 
 
 class OrdinaryReplacementWorkerDeliveryTests(_ReplacementDeliveryFixture, unittest.TestCase):
@@ -16401,6 +17190,143 @@ class OrdinaryFixedNativeReplyTests(_FullTextReturnFixture, _FirstWriteFixture, 
                             text_result._decode_initial_fixed_native(origin, captured, now)
                     self.assertIs(caught.exception, interruption)
                     decode.assert_called_once()
+
+
+class OrdinaryGoogleNativeReplyTests(_FullTextReturnFixture, _FirstWriteFixture, unittest.TestCase):
+    make_text_result = OrdinaryFirstProviderWriteTests.make_text_result
+    decode_text_result = OrdinaryFirstProviderWriteTests.decode_text_result
+    fixture = OrdinaryFixedNativeReplyTests.fixture
+    with_return_commitment = staticmethod(OrdinaryFixedNativeReplyTests.with_return_commitment)
+
+    def assert_refused(self, project, *args, **kwargs):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_result_refused$") as caught:
+            project(*args, **kwargs)
+        self.assertIsNone(caught.exception.__context__)
+        self.assertIsNone(caught.exception.__cause__)
+
+    def assert_predecode_refused(self, project, *args, **kwargs):
+        with (patch.object(text_result.google_text, "collect_reply") as google,
+              patch.object(text_result.claude_text, "read_native_turn") as claude):
+            self.assert_refused(project, *args, **kwargs)
+        google.assert_not_called()
+        claude.assert_not_called()
+
+    def answer(self, chunks, *, replacement=False):
+        origin, captured, now, frames = self.fixture("google", replacement=replacement)
+        template = json.loads(frames[0])
+        updates = []
+        for chunk in chunks:
+            frame = json.loads(json.dumps(template))
+            frame["params"]["update"]["content"]["text"] = chunk
+            updates.append(json.dumps(frame, ensure_ascii=True).encode() + b"\n")
+        wire = b"".join(updates) + frames[-1]
+        return origin, replace(captured, transcript=wire), now, frames[-1]
+
+    @staticmethod
+    def project(origin, captured, now, *, replacement=False):
+        if replacement:
+            cutoff = replace(origin.cutoff, nanoseconds=origin.cutoff.nanoseconds + 1)
+            return text_result._decode_replacement_google_native(origin, captured, now, cutoff)
+        return text_result._decode_initial_google_native(origin, captured, now)
+
+    def test_distinct_multidelta_answers_preserve_exact_bytes_usage_and_terminal(self):
+        for replacement in (False, True):
+            for chunks in (("The tide ", "is silver."), ("café ", "海🌍"), ("o", "k")):
+                with self.subTest(replacement=replacement, chunks=chunks):
+                    origin, captured, now, terminal = self.answer(chunks, replacement=replacement)
+                    with patch.object(text_result.google_text, "collect_reply", wraps=collect_reply) as decode:
+                        native = self.project(origin, captured, now, replacement=replacement)
+                    decode.assert_called_once()
+                    self.assertEqual(native.observed.text, "".join(chunks).encode())
+                    self.assertEqual(native.observed.usage, text_result._TextUsage("tokens", 2, 1, 3))
+                    self.assertEqual(native.observed.scope, captured.scope)
+                    self.assertEqual(native.observed.terminal.transcript_sha256,
+                                     sha256(captured.transcript).hexdigest())
+                    self.assertEqual(native.observed.terminal.terminal_sha256, sha256(terminal).hexdigest())
+                    fixed = (text_result._decode_replacement_fixed_native if replacement
+                             else text_result._decode_initial_fixed_native)
+                    args = (origin, captured, now)
+                    if replacement:
+                        args += (replace(origin.cutoff, nanoseconds=origin.cutoff.nanoseconds + 1),)
+                    if chunks == ("o", "k"):
+                        self.assertEqual(fixed(*args), native)
+                    else:
+                        self.assert_refused(fixed, *args)
+
+    def test_google_entry_points_refuse_claude_before_either_decoder(self):
+        for replacement in (False, True):
+            origin, captured, now, _ = self.fixture("claude", replacement=replacement)
+            with self.subTest(replacement=replacement):
+                self.assert_predecode_refused(self.project, origin, captured, now, replacement=replacement)
+
+    def test_independent_application_match_requires_identical_bytes_and_usage(self):
+        origin, captured, now, _ = self.answer(("café", "海"))
+        native = self.project(origin, captured, now)
+        app_wire = b'{"answer":"caf\\u00e9\\u6d77","input":2,"output":1}'
+        app_digest = sha256(app_wire).hexdigest()
+        app = json.loads(app_wire)
+        application = text_result._ApplicationTextResult(
+            origin.response_association, text_result._ObservedTextResult(
+                captured.scope, origin.application_observer,
+                text_result._TerminalResult("application-terminal", app_digest, app_digest),
+                replace(now, nanoseconds=now.nanoseconds - 20), True, 1, 0, 0, 0, 0, 0,
+                app["answer"].encode(), text_result._TextUsage("tokens", app["input"], app["output"], 3),
+            ),
+        )
+        matched = text_result._match_initial_text_result(origin, application, native, now)
+        self.assertEqual((matched.text_size, matched.text_sha256),
+                         (len("café海".encode()), sha256("café海".encode()).hexdigest()))
+        for change in ({"text": "cafe\u0301海".encode()}, {"text": b"other"},
+                       {"usage": replace(application.observed.usage, input_count=3, total_count=4)}):
+            with self.subTest(change=change):
+                changed = replace(application, observed=replace(application.observed, **change))
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_result_refused$"):
+                    text_result._match_initial_text_result(origin, changed, native, now)
+
+    def test_byte_and_frame_limits_and_invalid_text(self):
+        for size in (1, 4096):
+            origin, captured, now, _ = self.answer(("a" * size,))
+            self.assertEqual(len(self.project(origin, captured, now).observed.text), size)
+        origin, captured, now, _ = self.answer(tuple("a" for _ in range(16)))
+        self.assertEqual(self.project(origin, captured, now).observed.text, b"a" * 16)
+        for chunks in (("a" * 4097,), (" ", "\t"), ("\0",), ("\ud800",), ("bad\x1btext",),
+                       tuple("a" for _ in range(17))):
+            with self.subTest(chunks=repr(chunks)[:45]):
+                origin, captured, now, _ = self.answer(chunks)
+                self.assert_refused(self.project, origin, captured, now)
+
+    def test_capture_and_clock_refusals_precede_decoding(self):
+        origin, captured, now, _ = self.answer(("bounded answer",))
+        for key, value in (("observer", "wrong"), ("holder_session", "wrong"),
+                           ("native_packet_sha256", "f" * 64), ("prompt_correlation", "4"),
+                           ("complete", False), ("inference_count", 2),
+                           ("scope", replace(captured.scope, worker_transfer_commitment="f" * 64))):
+            with self.subTest(key=key):
+                self.assert_predecode_refused(self.project, origin, replace(captured, **{key: value}), now)
+        for key in ("tool_callbacks", "tool_attempts", "tool_executions",
+                    "tool_declarations", "tool_external_effects"):
+            with self.subTest(key=key):
+                self.assert_predecode_refused(self.project, origin, replace(captured, **{key: 1}), now)
+        for moment in (replace(now, nanoseconds=captured.observed_at.nanoseconds - 1),
+                       replace(now, boot_id="different"), origin.cutoff):
+            self.assert_predecode_refused(self.project, origin, captured, moment)
+        for replacement in (False, True):
+            wrong_domain = self.with_return_commitment(origin, replacement=not replacement)
+            self.assert_predecode_refused(self.project, wrong_domain, captured, now, replacement=replacement)
+
+    def test_malformed_protocol_and_interruption(self):
+        origin, captured, now, terminal = self.answer(("bounded", " text"))
+        for wire in (captured.transcript[:-1], b"bad\n" + terminal,
+                     captured.transcript.replace(b'"id":3', b'"id":4'),
+                     captured.transcript.replace(captured.holder_session.encode(), b"other-session"),
+                     captured.transcript + terminal):
+            with self.subTest(wire=wire[:40]):
+                self.assert_refused(self.project, origin, replace(captured, transcript=wire), now)
+        for interrupt in (KeyboardInterrupt(), SystemExit()):
+            with patch.object(text_result.google_text, "collect_reply", side_effect=interrupt):
+                with self.assertRaises(type(interrupt)) as raised:
+                    self.project(origin, captured, now)
+                self.assertIs(raised.exception, interrupt)
 
 
 class OrdinaryFixedNativeProjectionDeliveryTests(_ReplacementDeliveryFixture, unittest.TestCase):

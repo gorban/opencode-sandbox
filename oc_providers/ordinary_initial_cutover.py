@@ -91,6 +91,7 @@ class _JustIssued(_Redacted):
     clock: Callable
     claude: delivery._ClaudeNative | None
     ports: delivery._Ports
+    google_turn: delivery._GoogleTurn | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -196,6 +197,7 @@ class _Services(_Redacted):
     adapters: dict
     acquisition: _Acquisition
     admission_digest: str
+    read_google_submit: Callable[[], delivery._GoogleSubmit] | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -227,6 +229,7 @@ class _BeforeHandoff(_Redacted):
     usage_policy: delivery.result._UsagePolicy
     observe_submission: Callable
     claude: delivery._ClaudeNative | None
+    google_turn: delivery._GoogleTurn | None = None
 
 
 def _empty(record):
@@ -301,6 +304,8 @@ class _InitialCutover(_Redacted):
         ports = (services.retire, services.prepare, services.authorize, services.publish, services.launch_record,
                  services.attach, services.submit, services.observe_stream, services.current, services.read_authority)
         _require(all(callable(port) for port in ports))
+        reader = services.read_google_submit
+        _require(reader is None or (callable(reader) and all(reader is not port for port in ports)))
         independent = (services.launch_record, services.attach, services.submit, services.observe_stream)
         _require(len({id(port) for port in independent}) == len(independent))
         self._first_pins = first_pins
@@ -315,6 +320,7 @@ class _InitialCutover(_Redacted):
         self._used = self._active = self._violated = False
         self._job = self._started = self._scope = self._prepared = None
         self._issued = self._pins = self._projection = self._expected_projection = self._current = None
+        self._released = self._issued_original = self._issued_context = self._google_submit = None
         self._acknowledged = None
 
     def _same_owner(self):
@@ -337,11 +343,11 @@ class _InitialCutover(_Redacted):
             dispatch._validate_pins(started.pins)
             submitted = dispatch._validate_consumed(started.submission, started.pins, started.collected, started.held)
             _require(started.pins.selection.context.placement.ui_mode is DiscoveryUiMode.FULL
-                     and started.submission.draft.prompt == delivery._PROMPT
                      and type(started.sample) is int and submitted <= started.sample < started.pins.cutoff.nanoseconds)
             self._last = started.sample
             self._scope = _Scope(started.pins.owner_instance, started.pins.workspace, started.pins.selection,
                                  started.pins.composer_pins.proposal_epoch, started.submission.draft.digest)
+            self._read_submit_approval(started)
             return self._run()
         except Exception:
             pass
@@ -349,8 +355,19 @@ class _InitialCutover(_Redacted):
             self._active = False
             self._job = self._started = self._scope = self._prepared = None
             self._issued = self._pins = self._projection = self._expected_projection = self._current = None
+            self._released = self._issued_original = self._issued_context = self._google_submit = None
             self._acknowledged = None
         raise ProviderIntegrityError(_REFUSAL) from None
+
+    def _read_submit_approval(self, started):
+        reader = self._services.read_google_submit
+        if started.submission.draft.prompt == delivery._PROMPT:
+            _require(reader is None)
+            return
+        _require(started.pins.selection.target.kind == "google"
+                 and reader is not None and reader is not self._job._require_current)
+        self._google_submit = self._call(reader)
+        delivery._check_google_submit(self._google_submit, started.pins, started.submission)
 
     def _guard(self):
         job = self._job
@@ -383,6 +400,8 @@ class _InitialCutover(_Redacted):
         self._last = timestamp
         if self._pins is not None:
             self._check_issued()
+        if self._google_submit is not None:
+            _require(self._call(self._services.read_google_submit) is self._google_submit)
         return timestamp
 
     def _retire_and_prepare(self):
@@ -415,8 +434,8 @@ class _InitialCutover(_Redacted):
     def _authorize(self, released):
         self._checkpoint("authorize")
         try:
-            self._issued = self._call(self._services.authorize, self._scope, released)
-            issued = self._issued
+            issued = self._call(self._services.authorize, self._scope, released)
+            self._issued = self._issued_original = issued
             _require(type(issued) is _Issued and issued.scope is self._scope and issued.released is released
                      and type(issued.context) is _JustIssued and type(issued.grant) is PreparedRouteGrant
                      and type(issued.approval) is PreparedSelectionApproval and _opaque_id(issued.transfer_id))
@@ -436,6 +455,7 @@ class _InitialCutover(_Redacted):
                                                        self._scope.prompt_sha256, issued.transfer_id, target)
             request._validate_submission(submission, approved)
             context = issued.context
+            self._check_issued_turn(context)
             delivery._authority(context.expected)
             pins = _BeforeHandoff(
                 self._job, self._first_pins, approved, self._prepared, target, issued.transfer_id, issued.grant,
@@ -443,18 +463,37 @@ class _InitialCutover(_Redacted):
                 context.grant_fence, context.canonical_guard, context.fence_current, self._stop, context.clock,
                 context.expected, context.session, context.packet_sha256, context.application_observer,
                 context.native_observer, context.usage_observer, context.disposal_observer, context.association,
-                context.usage_policy, context.observe_submission, context.claude,
+                context.usage_policy, context.observe_submission, context.claude, context.google_turn,
             )
             _require(type(pins) is _BeforeHandoff)
             delivery._validate_route_inputs(pins, context.ports, context.expected)
+            self._issued_context = context
             self._pins = pins
             self._checkpoint("authorize")
         finally:
             issued = approval = private = target = approved = context = pins = None
 
+    def _check_issued_turn(self, context):
+        turn = context.google_turn
+        if self._google_submit is None:
+            _require(turn is None)
+            return
+        _require(type(turn) is delivery._GoogleTurn and turn.submit is self._google_submit)
+        ports = context.ports
+        _require(type(ports) is delivery._Ports)
+        reader = self._services.read_google_submit
+        _require(all(reader is not port for port in (
+            context.clock, context.observe_submission, ports.prepare, ports.accepted_spend,
+            ports.observe_turn, ports.complete,
+        )))
+
     def _check_issued_records(self):
         try:
             issued, pins = self._issued, self._pins
+            _require(type(issued) is _Issued and issued is self._issued_original and issued.scope is self._scope
+                     and issued.released is self._released and issued.grant is pins.grant
+                     and issued.context is self._issued_context and issued.context.google_turn is pins.google_turn)
+            self._check_issued_turn(issued.context)
             grant = pins.grant
             approval = issued.approval
             frozen = pins.approval.approval
@@ -484,7 +523,9 @@ class _InitialCutover(_Redacted):
 
     def _check_issued(self):
         self._check_issued_records()
-        self._current = self._call(self._services.read_authority, self._scope, self._issued)
+        issued = self._issued
+        self._current = self._call(self._services.read_authority, self._scope, issued)
+        _require(self._issued is issued)
         delivery._authority(self._current)
         _require(self._current == self._pins.expected)
         self._grant_call(self._pins.grant.require_prepared, self._pins.ref, self._pins.expected.binding)
@@ -569,8 +610,9 @@ class _InitialCutover(_Redacted):
             _require(self._read_launch(released) is launch)
             self._checkpoint("submit")
             _control(launch)
-            submitted = self._call(self._services.submit, self._scope, ready, self._pins.transfer_id,
-                                   self._started.submission.draft.prompt)
+            prompt = self._started.submission.draft.prompt
+            _require(type(prompt) is bytes and sha256(prompt).hexdigest() == self._scope.prompt_sha256)
+            submitted = self._call(self._services.submit, self._scope, ready, self._pins.transfer_id, prompt)
             self._checkpoint("submit")
             _require(type(submitted) is _SubmittedInput and submitted.scope is self._scope
                      and submitted.ready_worker is ready and _opaque_id(submitted.transfer_id)
@@ -615,11 +657,12 @@ class _InitialCutover(_Redacted):
                      and record.control is launch.control)
             return stream
         finally:
-            launch = ready = submitted = stream = record = None
+            launch = ready = prompt = submitted = stream = record = None
 
     def _run(self):
         try:
             released = self._retire_and_prepare()
+            self._released = released
             self._authorize(released)
             published = self._publish(released)
             launch = self._read_launch(released)
@@ -632,7 +675,7 @@ class _InitialCutover(_Redacted):
                 before.io_deadline, before.outer_guard, before.grant_fence, before.canonical_guard, before.fence_current,
                 before.stop, before.clock, before.expected, before.session, before.packet_sha256,
                 before.application_observer, before.native_observer, before.usage_observer, before.disposal_observer,
-                before.association, before.usage_policy, before.observe_submission, before.claude,
+                before.association, before.usage_policy, before.observe_submission, before.claude, before.google_turn,
             )
             record = self._services.acquisition
             delivery._Socket(record.peer, pins)
