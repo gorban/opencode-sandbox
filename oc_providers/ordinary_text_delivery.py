@@ -1,4 +1,4 @@
-"""Route one fixed Full Google or Claude turn back to the original worker stream."""
+"""Route one bounded Full Google or fixed Claude turn to the original worker stream."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -15,7 +15,7 @@ import time
 from typing import Callable
 
 from oc_claude.text_protocol import _WIRE_BYTES as _CLAUDE_WIRE_BYTES, NativeText, native_packet, render_stock_reply
-from oc_google.text_protocol import MAX_HTTP_BODY, TextReply, response_events
+from oc_google.text_protocol import MAX_ANSWER_BYTES, MAX_HTTP_BODY, TextReply, prompt_packet, response_events
 from oc_openai.session_protocol import (
     MAX_INTERACTIVE_HEADER, ReasoningVault, SessionStreamProjector, encode_chunk, sse_response_headers,
 )
@@ -95,6 +95,25 @@ class _Authority(_Redacted):
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _GoogleSubmit(_Redacted):
+    first_pins: dispatch._FirstWritePins
+    prompt_sha256: str
+    revision: int
+    render_generation: int
+    submitted_at: _BootMoment
+    submit_approval_id: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _GoogleTurn(_Redacted):
+    submit: _GoogleSubmit
+    expected: _Authority
+    packet_sha256: str
+    session: str
+    lease: dispatch._SuccessorLease | None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _ClaudeNative(_Redacted):
     """Claude evidence the protected owner holds apart from the prepare port."""
 
@@ -146,6 +165,7 @@ class _Pins(_Redacted):
     usage_policy: result._UsagePolicy
     observe_submission: Callable
     claude: _ClaudeNative | None
+    google_turn: _GoogleTurn | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -209,7 +229,7 @@ class _Charge(_Redacted):
 @dataclass(frozen=True, slots=True, repr=False)
 class _Completion(_Redacted):
     application: result._ApplicationTextResult
-    native: result._NativeTextResult
+    native: result._NativeTextResult | result._NativeCapture
     disposal: _Disposal
     charge: _Charge
 
@@ -420,7 +440,72 @@ def _check_ports(pins, ports):
     _require(callable(observer) and all(observer is not port for port in existing))
 
 
-def _validate_route_inputs(pins, ports, current, *, expected_lease=None) -> _Profile:
+def _check_google_submit(submit, first_pins, submission):
+    _require(type(submit) is _GoogleSubmit and submit.first_pins is first_pins)
+    _require(_opaque_id(submit.submit_approval_id) and _digest(submit.prompt_sha256))
+    draft = submission.draft
+    _require(type(submit.revision) is int and submit.revision == draft.revision
+             and type(submit.render_generation) is int and submit.render_generation == submission.render_generation
+             and _valid_moment(submit.submitted_at) and submit.submitted_at == submission.submitted_at
+             and submit.prompt_sha256 == sha256(draft.prompt).hexdigest()
+             and draft.prompt != _PROMPT)
+
+
+def _check_prompt(pins, submission, lease):
+    google_turn = getattr(pins, "google_turn", None)
+    if google_turn is None:
+        _require(submission.draft.prompt == _PROMPT)
+        return
+    binding = pins.expected.binding
+    _require(binding.registration.provider == "google" and binding.auth_mode == "subscription"
+             and pins.first_pins.selection.context.placement.ui_mode is DiscoveryUiMode.FULL and pins.claude is None)
+    _require(type(google_turn) is _GoogleTurn and google_turn.expected is pins.expected
+             and google_turn.lease is lease and _opaque_id(pins.session) and _opaque_id(google_turn.session)
+             and google_turn.session == pins.session and _digest(google_turn.packet_sha256)
+             and google_turn.packet_sha256 == pins.packet_sha256)
+    _check_google_submit(google_turn.submit, pins.first_pins, submission)
+    _require(sha256(prompt_packet(pins.session, _literal(submission.draft.prompt))).hexdigest() == pins.packet_sha256)
+
+
+def _check_worker_approval(pins, state):
+    approved = pins.approval.approval
+    request._validate_approval(approved, state.pins.selection)
+    request._validate_plan(approved.plan, state.pins.selection)
+    _require(approved.binding == pins.expected.binding and approved.request_id == pins.prepared.request_id
+             and approved.event_id == pins.prepared.event_id)
+
+
+def _check_ready_records(pins, ready):
+    _require(ready.prepared is pins.prepared and ready.grant is pins.grant and ready.ref is pins.ref)
+    _require(type(ready.approved) is ApprovedFirstWorkerTurn and ready.approved == pins.approval)
+
+
+def _check_job_submission(pins, allowed_states, replacement=None):
+    job = pins.dispatch
+    job._returned()
+    state = job._state
+    _require(type(state) in allowed_states and state.pins is pins.first_pins
+             and job._active is False and job._violations == 0)
+    submission = state.submission
+    _require(type(submission) is composer._Submission and submission.selection == state.pins.selection)
+    request._validate_submission(submission, pins.approval)
+    is_started = type(state) in (dispatch._Started, dispatch._ReplacementStarted)
+    if is_started:
+        dispatch._validate_consumed(submission, state.pins, state.collected, state.held)
+    if getattr(pins, "google_turn", None) is not None:
+        _check_worker_approval(pins, state)
+        if not is_started:
+            _check_ready_records(pins, state)
+    lease = None
+    if replacement is not None:
+        lease = replacement.lease
+        _require(state.provenance is replacement.provenance and state.provenance.release is lease.release)
+    _check_prompt(pins, submission, lease)
+    _require(job._state is state and job._active is False and job._violations == 0)
+    return state
+
+
+def _validate_route_inputs(pins, ports, current, *, replacement=None) -> _Profile:
     if type(pins) is not _Pins:
         from .ordinary_initial_cutover import _BeforeHandoff
 
@@ -430,6 +515,13 @@ def _validate_route_inputs(pins, ports, current, *, expected_lease=None) -> _Pro
     _authority(current)
     _require(current == pins.expected)
     _check_route(pins)
+    if replacement is not None:
+        allowed_states = dispatch._ReplacementStarted, dispatch._ReplacementReady
+    elif type(pins) is _Pins:
+        allowed_states = dispatch._Started, dispatch._Ready
+    else:
+        allowed_states = (dispatch._Started,)
+    _check_job_submission(pins, allowed_states, replacement)
     profile = _profile(pins)
     _check_policy(pins.usage_policy, profile.require_total)
     _check_ports(pins, ports)
@@ -437,20 +529,21 @@ def _validate_route_inputs(pins, ports, current, *, expected_lease=None) -> _Pro
     _require(pins.grant_deadline == current.grant_deadline)
     locks = pins.outer_guard, pins.grant_fence, pins.canonical_guard
     _require(all(type(lock) is _LOCK for lock in locks) and len(set(locks)) == 3)
-    _check_fence(pins, current, expected_lease)
-    _check_cell(pins.fence_current.cell, current, expected_lease)
+    lease = None if replacement is None else replacement.lease
+    _check_fence(pins, current, lease)
+    _check_cell(pins.fence_current.cell, current, lease)
     observers = pins.application_observer, pins.native_observer, pins.usage_observer, pins.disposal_observer
     _require(all(_opaque_id(key) for key in (*observers, pins.session, pins.association)))
     _require(pins.native_observer not in (pins.application_observer, pins.usage_observer))
     return profile
 
 
-def _validate_pins(pins, ports, current, *, expected_lease=None) -> _Profile:
+def _validate_pins(pins, ports, current, *, replacement=None) -> _Profile:
     _require(type(pins) is _Pins)
-    if expected_lease is None:
+    if replacement is None:
         profile = _validate_route_inputs(pins, ports, current)
     else:
-        profile = _validate_route_inputs(pins, ports, current, expected_lease=expected_lease)
+        profile = _validate_route_inputs(pins, ports, current, replacement=replacement)
     _check_handoff(pins)
     return profile
 
@@ -521,23 +614,10 @@ def _check_replacement(pins, ports, replacement):
 
 def _check_ready(pins, *, replacement=None):
     # The dispatcher also verifies submission and route in its capture transition.
-    job = pins.dispatch
-    job._returned()
-    ready = job._state
     ready_type = dispatch._Ready if replacement is None else dispatch._ReplacementReady
-    _require(job._active is False and type(ready) is ready_type)
-    if replacement is not None:
-        _require(ready.provenance is replacement.provenance)
-    _require(ready.pins is pins.first_pins and ready.prepared is pins.prepared
-             and ready.grant is pins.grant and ready.ref is pins.ref)
-    _require(type(ready.submission) is composer._Submission and type(ready.approved) is ApprovedFirstWorkerTurn)
-    request._validate_submission(ready.submission, pins.approval)
-    _require(ready.submission.draft.prompt == _PROMPT and ready.submission.selection == ready.pins.selection)
-    approved = pins.approval.approval
-    request._validate_approval(approved, ready.pins.selection)
-    request._validate_plan(approved.plan, ready.pins.selection)
-    _require(ready.approved == pins.approval and approved.binding == pins.expected.binding
-             and approved.request_id == pins.prepared.request_id and approved.event_id == pins.prepared.event_id)
+    ready = _check_job_submission(pins, (ready_type,), replacement)
+    _check_ready_records(pins, ready)
+    _check_worker_approval(pins, ready)
     return ready
 
 
@@ -686,22 +766,31 @@ class _Socket:
         return self._peer.send(data, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
 
 
-def _render_google(model, matched):
-    usage = matched.usage
-    reply = TextReply("ok", usage.input_count, usage.output_count)
-    projector = SessionStreamProjector(model=model, local_response_id="resp_local_1", vault=ReasoningVault())
-    frames = [sse_response_headers()]
-    for event in response_events(reply, model):
-        frames.extend(map(encode_chunk, projector.feed(event)))
-    frames.extend(map(encode_chunk, projector.finalize()))
-    _require(projector.completed_assistant_text == reply.text and projector.streamed_assistant_text == reply.text
-             and projector.tool_calls == 0 and projector.usage == (
-                 usage.input_count, usage.output_count, usage.total_count,
-             ))
-    frames.append(b"0\r\n\r\n")
-    wire = b"".join(frames)
-    _require(len(wire) <= _REPLY_LIMIT)
-    return wire
+def _check_reply_bytes(reply, matched):
+    _require(type(reply) is bytes and 1 <= len(reply) <= MAX_ANSWER_BYTES
+             and len(reply) == matched.text_size and sha256(reply).hexdigest() == matched.text_sha256)
+
+
+def _render_google(model, matched, reply_bytes):
+    try:
+        _check_reply_bytes(reply_bytes, matched)
+        usage = matched.usage
+        reply = TextReply(reply_bytes.decode("utf-8", errors="strict"), usage.input_count, usage.output_count)
+        projector = SessionStreamProjector(model=model, local_response_id="resp_local_1", vault=ReasoningVault())
+        frames = [sse_response_headers()]
+        for event in response_events(reply, model):
+            frames.extend(map(encode_chunk, projector.feed(event)))
+        frames.extend(map(encode_chunk, projector.finalize()))
+        _require(projector.completed_assistant_text == reply.text and projector.streamed_assistant_text == reply.text
+                 and projector.tool_calls == 0 and projector.usage == (
+                     usage.input_count, usage.output_count, usage.total_count,
+                 ))
+        frames.append(b"0\r\n\r\n")
+        wire = b"".join(frames)
+        _require(len(wire) <= _REPLY_LIMIT)
+        return wire
+    finally:
+        reply_bytes = reply = projector = frames = event = wire = None
 
 
 def _render_claude(model, matched):
@@ -717,10 +806,13 @@ def _render_claude(model, matched):
     return wire
 
 
-def _render(profile, model, matched):
-    if profile.renderer is _Renderer.CLAUDE:
-        return _render_claude(model, matched)
-    return _render_google(model, matched)
+def _render(profile, model, matched, reply_bytes):
+    try:
+        if profile.renderer is _Renderer.CLAUDE:
+            return _render_claude(model, matched)
+        return _render_google(model, matched, reply_bytes)
+    finally:
+        reply_bytes = None
 
 
 def _verify_accepted(receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend) -> None:
@@ -736,8 +828,9 @@ def _verify_accepted(receipt: dispatch._FirstWriteReceipt, accepted: turn._Accep
     ))
 
 
-def _terminal(completion: _Completion) -> turn._Terminal:
-    _require(type(completion) is _Completion)
+def _terminal(completion: _Completion, pins: _Pins) -> turn._Terminal:
+    native_type = result._NativeTextResult if pins.google_turn is None else result._NativeCapture
+    _require(type(completion) is _Completion and type(completion.native) is native_type)
     application = completion.application
     _require(type(application) is result._ApplicationTextResult)
     observed = application.observed
@@ -760,30 +853,34 @@ def _verify_settlement(settlement: _Settlement, receipt: dispatch._FirstWriteRec
               receipt.original_worker_transfer_commitment) == (accepted, terminal, transfer, transfer))
 
 
-def _verify_fixed_reply(pins: _Pins, profile: _Profile, receipt: dispatch._FirstWriteReceipt,
-                        accepted: turn._AcceptedSpend, completion: _Completion, transfer: str,
-                        now: _BootMoment, *, replacement: _ReplacementProof | None = None,
-                        ) -> result._MatchedTextResult:
-    origin = result._HeldTextResultOrigin(
-        receipt, receipt.recorded_reservation, accepted, transfer, pins.first_pins.cutoff,
-        pins.application_observer, pins.association, pins.native_observer, pins.session,
-        profile.correlation, pins.usage_policy, pins.packet_sha256,
-    )
-    if replacement is None:
-        matched = result._match_initial_text_result(origin, completion.application, completion.native, now)
-    else:
+def _match_reply(origin, application, native, now, replacement):
+    try:
+        if replacement is None:
+            return result._match_initial_text_result(origin, application, native, now)
         _require(type(replacement) is _ReplacementProof)
-        matched = result._match_replacement_text_result(
-            origin, completion.application, completion.native, now,
-            replacement.written, replacement.permit, replacement.pins.provenance,
+        return result._match_replacement_text_result(
+            origin, application, native, now, replacement.written, replacement.permit, replacement.pins.provenance,
         )
-    _require((completion.application.observed.text, completion.native.observed.text,
-              matched.text_size, matched.text_sha256) == (_OK, _OK, len(_OK), sha256(_OK).hexdigest()))
-    if not profile.require_total:
-        # The shared matcher accepts a supplied matching total; Claude's native result never has one.
-        _require(completion.application.observed.usage.total_count is None
-                 and completion.native.observed.usage.total_count is None)
-    return matched
+    finally:
+        application = native = None
+
+
+def _reply_bytes(pins, profile, completion, matched):
+    try:
+        app, native = completion.application.observed, completion.native.observed
+        if pins.google_turn is None:
+            _require(app.text == native.text == _OK)
+        else:
+            _require(type(matched.usage.total_count) is int and matched.usage.total_count <= 2**31)
+        _check_reply_bytes(app.text, matched)
+        _require(type(native.text) is bytes and native.text == app.text
+                 and app.usage == native.usage == matched.usage)
+        if not profile.require_total:
+            # The shared matcher accepts a supplied matching total; Claude's native result never has one.
+            _require(matched.usage.total_count is None)
+        return app.text
+    finally:
+        completion = app = native = None
 
 
 def _verify_disposal(pins: _Pins, receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend,
@@ -942,23 +1039,39 @@ def _verify_completion(pins: _Pins, profile: _Profile, receipt: dispatch._FirstW
                        terminal: turn._Terminal, settlement: _Settlement, completion: _Completion,
                        window: charge._PublicationWindow, preconfirm: _BootMoment, now: _BootMoment,
                        intent: reserve.ReservationIntent, transfer: str, *,
-                       replacement: _ReplacementProof | None = None) -> tuple[result._MatchedTextResult, _Sealed]:
-    _require(_terminal(completion) == terminal)
-    _verify_settlement(settlement, receipt, accepted, terminal, transfer)
-    matched = _verify_fixed_reply(
-        pins, profile, receipt, accepted, completion, transfer, now, replacement=replacement,
-    )
-    switch_cutoff = None if replacement is None else replacement.pins.provenance.switch_pins.cutoff
-    _verify_disposal(pins, receipt, accepted, terminal, completion, preconfirm, switch_cutoff=switch_cutoff)
-    measured = completion.charge
-    computed = _build_charge(pins, receipt, intent, terminal, matched.usage, measured)
-    _verify_lease(pins, settlement, now, switch_cutoff=switch_cutoff)
-    run = _confirmed_run(window, receipt, settlement)
-    transition = _verify_publication(measured, settlement, run, computed, terminal)
-    _verify_pair(measured, settlement, transition, computed)
-    if replacement is not None:
-        _verify_replacement_publication(replacement.pins, intent, measured, run, transition)
-    return matched, _Sealed(run, transition, computed, run.committed)
+                       replacement: _ReplacementProof | None = None,
+                       ) -> tuple[result._MatchedTextResult, _Sealed, bytes]:
+    try:
+        _require(_terminal(completion, pins) == terminal)
+        _verify_settlement(settlement, receipt, accepted, terminal, transfer)
+        origin = result._HeldTextResultOrigin(
+            receipt, receipt.recorded_reservation, accepted, transfer, pins.first_pins.cutoff,
+            pins.application_observer, pins.association, pins.native_observer, pins.session,
+            profile.correlation, pins.usage_policy, pins.packet_sha256,
+        )
+        if replacement is not None:
+            _require(type(replacement) is _ReplacementProof)
+        switch_cutoff = None if replacement is None else replacement.pins.provenance.switch_pins.cutoff
+        if pins.google_turn is not None:
+            if switch_cutoff is None:
+                native = result._decode_initial_google_native(origin, completion.native, now)
+            else:
+                native = result._decode_replacement_google_native(origin, completion.native, now, switch_cutoff)
+            completion = replace(completion, native=native)
+        matched = _match_reply(origin, completion.application, completion.native, now, replacement)
+        reply = _reply_bytes(pins, profile, completion, matched)
+        _verify_disposal(pins, receipt, accepted, terminal, completion, preconfirm, switch_cutoff=switch_cutoff)
+        measured = completion.charge
+        computed = _build_charge(pins, receipt, intent, terminal, matched.usage, measured)
+        _verify_lease(pins, settlement, now, switch_cutoff=switch_cutoff)
+        run = _confirmed_run(window, receipt, settlement)
+        transition = _verify_publication(measured, settlement, run, computed, terminal)
+        _verify_pair(measured, settlement, transition, computed)
+        if replacement is not None:
+            _verify_replacement_publication(replacement.pins, intent, measured, run, transition)
+        return matched, _Sealed(run, transition, computed, run.committed), reply
+    finally:
+        completion = native = reply = None
 
 
 def _verify_live(live: charge._Live, settlement: _Settlement, before: _BootMoment, after: _BootMoment,
@@ -1002,7 +1115,7 @@ class _WorkerDelivery:
                 _require(type(replacement) is _ReplacementDeliveryPins
                          and type(replacement.lease) is dispatch._SuccessorLease)
                 lease = replacement.lease
-                profile = _validate_pins(pins, ports, current, expected_lease=lease)
+                profile = _validate_pins(pins, ports, current, replacement=replacement)
                 _check_replacement(pins, ports, replacement)
                 switch_cutoff = replacement.provenance.switch_pins.cutoff
                 _require(pins.fence_current.cell.state.active is True and not pins.stop.is_set())
@@ -1367,45 +1480,48 @@ class _WorkerDelivery:
     def _complete(
         self, receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend,
         prepared: _Prepared, transfer: str,
-    ) -> tuple[result._MatchedTextResult, _Settlement]:
+    ) -> tuple[result._MatchedTextResult, _Settlement, bytes]:
         self._checkpoint()
         if self._replacement is not None:
             with self._guards():
                 self._pull_switch()
         # This call stack alone creates and seals the window, so no completion return can stand in for it.
         window = charge._PublicationWindow(receipt)
-        self._completing = True
         try:
-            completion = self._ports.complete(receipt, window)
+            self._completing = True
+            try:
+                completion = self._ports.complete(receipt, window)
+            finally:
+                if self._same_actor():
+                    self._completing = False
+                    window.close()
+            self._checkpoint()
+            terminal = _terminal(completion, self._pins)
+            with self._guards():
+                self._current()
+                settlement = self._state.settlement
+                preconfirm = self._checkpoint()
+                self._view.confirm_terminal(accepted.key, terminal)
+                self._current()
+                if self._replacement is not None:
+                    self._pull_switch()
+            now = self._checkpoint()
+            proof = None if self._replacement is None else _ReplacementProof(
+                self._replacement, self._written, self._permit,
+            )
+            matched, sealed, reply = _verify_completion(
+                self._pins, self._profile, receipt, accepted, terminal, settlement, completion, window,
+                preconfirm, now, prepared.held.intent, transfer, replacement=proof,
+            )
+            with self._guards():
+                self._current()
+                if self._replacement is not None:
+                    self._pull_switch()
+                _require(self._state.settlement is settlement and self._sealed is None)
+                self._sealed = sealed
+            return matched, settlement, reply
         finally:
-            if self._same_actor():
-                self._completing = False
-                window.close()
-        self._checkpoint()
-        terminal = _terminal(completion)
-        with self._guards():
-            self._current()
-            settlement = self._state.settlement
-            preconfirm = self._checkpoint()
-            self._view.confirm_terminal(accepted.key, terminal)
-            self._current()
-            if self._replacement is not None:
-                self._pull_switch()
-        now = self._checkpoint()
-        proof = None if self._replacement is None else _ReplacementProof(
-            self._replacement, self._written, self._permit,
-        )
-        matched, sealed = _verify_completion(
-            self._pins, self._profile, receipt, accepted, terminal, settlement, completion, window,
-            preconfirm, now, prepared.held.intent, transfer, replacement=proof,
-        )
-        with self._guards():
-            self._current()
-            if self._replacement is not None:
-                self._pull_switch()
-            _require(self._state.settlement is settlement and self._sealed is None)
-            self._sealed = sealed
-        return matched, settlement
+            completion = reply = None
 
     def _pull(self, settlement: _Settlement) -> None:
         """Read current authority and durable accounting once, under both guards, before the next effect."""
@@ -1490,41 +1606,47 @@ class _WorkerDelivery:
     def _send_slice(
         self, stream: _Socket, settlement: _Settlement, remaining: bytes,
     ) -> int:
-        with self._guards():
-            self._check_submission(stream, settlement, consumed=True)
-            self._state = replace(self._state, disposition=_Disposition.POSSIBLE_PREFIX)
-            try:
-                count = stream.send(remaining)
-            except BlockingIOError:
-                return 0
-            self._check_actor()
-            _require(type(count) is int and 0 < count <= len(remaining))
-            return count
+        try:
+            with self._guards():
+                self._check_submission(stream, settlement, consumed=True)
+                self._state = replace(self._state, disposition=_Disposition.POSSIBLE_PREFIX)
+                try:
+                    count = stream.send(remaining)
+                except BlockingIOError:
+                    return 0
+                self._check_actor()
+                _require(type(count) is int and 0 < count <= len(remaining))
+                return count
+        finally:
+            remaining = None
 
     def _submit_original(self, stream: _Socket, wire: bytes, settlement: _Settlement) -> _Submitted:
-        with self._guards():
-            self._check_submission(stream, settlement, consumed=False)
-            self._state = replace(self._state, consumed=True)
+        try:
+            with self._guards():
+                self._check_submission(stream, settlement, consumed=False)
+                self._state = replace(self._state, consumed=True)
 
-        expected = sha256(wire).hexdigest()
-        sent = sha256()
-        offset = 0
-        while offset < len(wire):
-            self._checkpoint()
-            stream.wait_write(self._checkpoint)
-            count = self._send_slice(stream, settlement, wire[offset:])
-            sent.update(wire[offset:offset + count])
-            offset += count
-        with self._guards():
-            self._check_submission(stream, settlement, consumed=True, final=True)
-            _require(offset == len(wire) and sent.hexdigest() == expected)
-            submitted = _Submitted(
-                self._pins.expected.operation, settlement.transfer_commitment,
-                self._sealed.run.evidence.witness_commit, self._pins.cookie, self._pins.peer_port,
-                offset, expected,
-            )
-            self._state = replace(self._state, disposition=_Disposition.SUBMITTED)
-            return submitted
+            expected = sha256(wire).hexdigest()
+            sent = sha256()
+            offset = 0
+            while offset < len(wire):
+                self._checkpoint()
+                stream.wait_write(self._checkpoint)
+                count = self._send_slice(stream, settlement, wire[offset:])
+                sent.update(wire[offset:offset + count])
+                offset += count
+            with self._guards():
+                self._check_submission(stream, settlement, consumed=True, final=True)
+                _require(offset == len(wire) and sent.hexdigest() == expected)
+                submitted = _Submitted(
+                    self._pins.expected.operation, settlement.transfer_commitment,
+                    self._sealed.run.evidence.witness_commit, self._pins.cookie, self._pins.peer_port,
+                    offset, expected,
+                )
+                self._state = replace(self._state, disposition=_Disposition.SUBMITTED)
+                return submitted
+        finally:
+            wire = None
 
     def _run(self, peer) -> _Submitted:
         pins = self._pins
@@ -1548,9 +1670,12 @@ class _WorkerDelivery:
             receipt, accepted = self._write(stream, ready, frame, prepared)
         else:
             receipt, accepted = self._write(stream, ready, frame, prepared, permit=permit)
-        matched, settlement = self._complete(receipt, accepted, prepared, transfer)
-        wire = _render(self._profile, pins.expected.binding.model, matched)
-        return self._submit_original(stream, wire, settlement)
+        try:
+            matched, settlement, reply = self._complete(receipt, accepted, prepared, transfer)
+            wire = _render(self._profile, pins.expected.binding.model, matched, reply)
+            return self._submit_original(stream, wire, settlement)
+        finally:
+            reply = wire = None
 
     def run(self, peer) -> _Submitted:
         self._begin()
@@ -1687,9 +1812,7 @@ def _validate_loan(job, started, loan):
     _require(type(pins) is _Pins and pins.dispatch is job and pins.first_pins is started.pins)
     # Check the original complete and observation ports before wrapping either.
     _validate_pins(pins, loan.ports, loan.current)
-    request._validate_submission(started.submission, pins.approval)
-    job._returned()
-    _require(job._state is started and not job._active and job._violations == 0)
+    _require(_check_job_submission(pins, (dispatch._Started,)) is started)
     _require(not pins.stop.is_set())
     # Construction commits us to guarded cleanup. A busy loan still belongs
     # entirely to the parent and must not be acquired, stopped or invalidated.
