@@ -2,7 +2,7 @@
 
 Run from the repository root:
 
-    python3 -B -m unittest docs/prds/spikes/i4fc/sandbox-boundary/test_probe.py
+    python3 -B -m unittest docs/prds/spikes/i4f/i4fc/sandbox-boundary/test_probe.py
 
 Nothing here touches the real /proc, the real home, a real socket or a real kernel-state syscall. Fake
 trees live in a temp directory, the syscall layer is replaced (and RealSys is driven through a fake

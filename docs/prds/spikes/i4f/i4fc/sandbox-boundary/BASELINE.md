@@ -1,6 +1,6 @@
 # Sandbox tool-boundary baseline
 
-Parent: [I4fc multi-profile inference and sandbox tool acceptance](../../../prd_i4fc.md) · design:
+Parent: [I4fc multi-profile inference and sandbox tool acceptance](../../../../prd_i4fc.md) · design:
 [GATE1_WALKTHROUGH.md](GATE1_WALKTHROUGH.md) · probe: [probe.py](probe.py) · tests:
 [test_probe.py](test_probe.py)
 
@@ -65,7 +65,7 @@ podman exec -i <agent> /usr/bin/python3 -I -S -B - --workspace /sandbox/<working
 
   A disagreement is a probe defect or a launcher change, and either blocks acceptance.
 
-- **Test strength.** `python3 -B docs/prds/spikes/i4fc/sandbox-boundary/mutation_check.py` applies each of the changes in
+- **Test strength.** `python3 -B docs/prds/spikes/i4f/i4fc/sandbox-boundary/mutation_check.py` applies each of the changes in
   `mutations.json` (about 145 deliberate faults in `probe.py`) to a scratch copy and checks that `test_probe.py` fails. The
   recorded result is **every mutation killed except one marked equivalent**: removing the launcher-forwarded-name shortcut in
   `credential_name`, which changes nothing because every forwarded name already matches the name rule. Re-run it after any
@@ -75,8 +75,8 @@ podman exec -i <agent> /usr/bin/python3 -I -S -B - --workspace /sandbox/<working
   everything under the private home's `containers/` tree, any default Podman directories, and the store's inventory,
   and keep that listing with the report. A directory the launcher's private-store wrapper did not create is an attention
   item, and deleting it first makes its cause unknowable.
-- **Run the tests.** From the repository root, `python3 -B -m unittest docs/prds/spikes/i4fc/sandbox-boundary/test_probe.py`, or
-  `python3 -I -B docs/prds/spikes/i4fc/sandbox-boundary/test_probe.py`. `python3 -I -B -m unittest ...` does not work: isolated mode
+- **Run the tests.** From the repository root, `python3 -B -m unittest docs/prds/spikes/i4f/i4fc/sandbox-boundary/test_probe.py`, or
+  `python3 -I -B docs/prds/spikes/i4f/i4fc/sandbox-boundary/test_probe.py`. `python3 -I -B -m unittest ...` does not work: isolated mode
   drops the current directory from the module path, so the tests are run as a script.
 
 ## How to read a verdict
@@ -275,7 +275,7 @@ not a bug found by the probe.
    `oc-home` holds "OpenCode login, sessions" (`oc-sandbox:48`) and every agent mounts it at `/root`
    (`oc-sandbox:3137`). A built-in `read` or `shell` tool can read it. That is the ordinary-launch design
    today. It cannot hold a subscription login for any route I4fc qualifies, which the managed-worker
-   isolation in [I3a](../../../prd_i3a.md) already requires.
+   isolation in [I3a](../../../../prd_i3a.md) already requires.
 3. **The per-instance Postgres passfile is an intended credential in the agent's domain.** With `-p` the
    agent gets a `0600` passfile through a Podman secret at `/run/secrets/oc-pgpass`, named by
    `PGPASSFILE` (`oc-sandbox:3123-3125`). `docs/security.md` documents it: treat the database as readable

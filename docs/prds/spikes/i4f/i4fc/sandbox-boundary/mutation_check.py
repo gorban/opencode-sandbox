@@ -6,7 +6,7 @@ and test_probe.py into a scratch directory, applies one change, runs the tests t
 they failed (the mutation is "killed") or still passed (it "survived"). A pattern that no longer matches
 the source is reported as stale. Standard library only; nothing outside the scratch directory is touched.
 
-    python3 -B docs/prds/spikes/i4fc/sandbox-boundary/mutation_check.py [--jobs N] [--timeout SECONDS]
+    python3 -B docs/prds/spikes/i4f/i4fc/sandbox-boundary/mutation_check.py [--jobs N] [--timeout SECONDS]
 
 The exit status is 0 when every mutation not marked `"equivalent": true` is killed and none is stale.
 """

@@ -1,14 +1,14 @@
 # Gate 1 walkthrough: built-in tools with full control inside a bounded sandbox
 
-Parent: [I4fc multi-profile inference and sandbox tool acceptance](../../../prd_i4fc.md) · measurement:
-[BASELINE.md](BASELINE.md), [probe.py](probe.py) · related: [I3a managed-worker isolation](../../../prd_i3a.md),
-[M1 request, tool and fallback controls](../../../prd_m1.md),
-[tool coverage walkthrough](../../i4f/stock-tool-coverage/WALKTHROUGH.md),
-[stock tool admission](../../i4f/stock-tool-admission/WALKTHROUGH.md) · repository
-[AGENTS.md](../../../../../AGENTS.md)
+Parent: [I4fc multi-profile inference and sandbox tool acceptance](../../../../prd_i4fc.md) · measurement:
+[BASELINE.md](BASELINE.md), [probe.py](probe.py) · related: [I3a managed-worker isolation](../../../../prd_i3a.md),
+[M1 request, tool and fallback controls](../../../../prd_m1.md),
+[tool coverage walkthrough](../../stock-tool-coverage/WALKTHROUGH.md),
+[stock tool admission](../../stock-tool-admission/WALKTHROUGH.md) · repository
+[AGENTS.md](../../../../../../AGENTS.md)
 
 This is the pre-implementation design for the tool half of I4fc, written to the
-[implementation review gates](../../../README.md#implementation-review-gates). It needs a security review
+[implementation review gates](../../../../README.md#implementation-review-gates). It needs a security review
 and a general PR-style review before any code is written. No production code, `oc-sandbox`, `oc-bridge.py`
 or test file changes in this spike. Human review of the grouping stays open.
 
@@ -29,7 +29,7 @@ agent never reaches the host's credentials or state.
 | **Intended credentials inside the domain** | Two credentials are given to the agent on purpose and are therefore reachable by its tools. The **per-instance Postgres passfile** (`-p`) is mounted as a `0600` secret at `/run/secrets/oc-pgpass` and named by `PGPASSFILE` (`oc-sandbox:3123-3125`); `docs/security.md` says to treat the database as readable and writable by the agent and never to load real data into it. The **forwarded API keys** (`FWD_ENV`, `oc-sandbox:3122`) are scoped keys the user chose to export. Neither is a host credential, and the probe lists both by name so that any other secret stands out (`run_secrets`, `environment_credentials`). See §4.2 and §4.7. |
 | **Other instances' state (managed workers only)** | Off limits for a managed worker: no other job's scratch, relay or credentials, and no other profile's broker. In an ordinary launch it is not a boundary; see the next row. |
 | **Ordinary launches: one trust domain** | Every agent that shares `~/opencode-sandbox` shares one SELinux level, the same files and the `oc-home` volume (`docs/security.md`, `oc-sandbox:1922-1927`, `oc-sandbox:3136-3137`). Within an ordinary launch a tool can read and write what another instance wrote. This is the documented design and this walkthrough does not claim otherwise. It also means OpenCode's own login in `oc-home` is readable by its tools. |
-| **Managed workers: per-job isolation** | Per-job isolation of workspaces, scratch, credentials and relays applies to **managed workers** only, under [I3a](../../../prd_i3a.md). The tool qualification for a subscription route happens in that setting, so the baseline must be measured there too (BASELINE, "Managed workers"). |
+| **Managed workers: per-job isolation** | Per-job isolation of workspaces, scratch, credentials and relays applies to **managed workers** only, under [I3a](../../../../prd_i3a.md). The tool qualification for a subscription route happens in that setting, so the baseline must be measured there too (BASELINE, "Managed workers"). |
 | **Off limits: the kernel attack surface** | No relaxation of the documented container hardening: all capabilities dropped (`oc-sandbox:3134`), `no-new-privileges`, SELinux `container_t` with the MCS level, Podman's default seccomp profile, default masked and read-only `/proc` and `/sys`, rootless user namespace, no `--device`, no `--privileged`, no `--pid=host`, no `--userns` loosening, no added mounts. A tool is not enabled by loosening any of these. §4.4 decides whether to tighten the seccomp profile beyond the default. The probe's kernel group is the measurement. |
 | **Outside the qualified scope** | Docker-in-docker (`-D`). The sidecar runs unconfined (`label=disable`), with default capabilities, `/dev/fuse` and `/dev/net/tun` (`oc-sandbox:2791`), and the agent drives it through a `0666` socket (`oc-sandbox:2797`). An instance started with `-D` gets no qualified-tool status, and the picker or launch output says so. |
 | **Host integrations** | Which host-side integrations a qualified profile or managed worker gets is listed in §3.4. The host bridge (the `.bridge` spool under `/sandbox` and the host's `oc-bridge` timer, described in `docs/security.md`) is one of them; whether qualified profiles and managed workers mount and drain it is decided in §4.6. |
@@ -42,12 +42,12 @@ host credentials above must be unreachable rather than merely unlisted.
 ## 2. Tool inventory, pinned stock OpenCode 2.3.0, per model family
 
 Pin: base image `ghcr.io/anomalyco/opencode:2.3.0@sha256:998e3e18...` (`oc-sandbox:1995`), the stock
-binary SHA-256 recorded in the [tool coverage walkthrough](../../i4f/stock-tool-coverage/WALKTHROUGH.md)
+binary SHA-256 recorded in the [tool coverage walkthrough](../../stock-tool-coverage/WALKTHROUGH.md)
 (`9e0cb0e0...`), and the `opencode v2.3.0` version string the managed canary expects
 (`oc_openai/canary_runtime.py:34`).
 
 **Sources.** The repository's synthetic capture declares **eleven** wire names, but for one synthetic GPT
-row only, and the [coverage walkthrough](../../i4f/stock-tool-coverage/WALKTHROUGH.md) says other model
+row only, and the [coverage walkthrough](../../stock-tool-coverage/WALKTHROUGH.md) says other model
 rows need independent inventories. This section therefore adds the upstream source at tag `v2.3.0` of
 `anomalyco/opencode` (commit `a6b15d33`), read with `gh api`: `packages/core/src/tool/plugin/*.ts`,
 `packages/core/src/codemode/*`, `packages/core/src/tool/AGENTS.md`, `packages/plugin-browser/src/tools.ts`, and
@@ -150,8 +150,8 @@ boundary.
 |---|---|
 | Host paths and credentials unreachable | What the container is given: the mount and environment list of the agent's `podman create` (`oc-sandbox:3133-3140`). Measured by the probe's host-protected checks. |
 | Kernel surface | Capabilities, `no-new-privileges`, seccomp, SELinux, the user namespace, default masked paths. Measured by the probe's kernel checks. |
-| Which tools a provider route may use | The route-side tool policy ([M1](../../../prd_m1.md)): the relay projects only admitted declarations to the model, and refuses a call it did not project. OpenCode's own config is advisory. Meta-tools are not admissible (§2). |
-| Other jobs' state | Managed-worker isolation ([I3a](../../../prd_i3a.md)). Not enforced between ordinary instances. |
+| Which tools a provider route may use | The route-side tool policy ([M1](../../../../prd_m1.md)): the relay projects only admitted declarations to the model, and refuses a call it did not project. OpenCode's own config is advisory. Meta-tools are not admissible (§2). |
+| Other jobs' state | Managed-worker isolation ([I3a](../../../../prd_i3a.md)). Not enforced between ordinary instances. |
 | Bounded runtime | `--pids-limit=512`, `--memory`, `--rm`, and the job's cancel and owner-loss path. |
 
 ### 3.2 Normal flow (pseudocode)
@@ -234,7 +234,7 @@ a smaller option is acceptable for scope.
 
 ### 4.1 Where tool enablement is enforced (decided for Gate 1)
 
-**Decided: a route-side allowlist at the relay is the boundary** ([M1](../../../prd_m1.md) and the reviewed
+**Decided: a route-side allowlist at the relay is the boundary** ([M1](../../../../prd_m1.md) and the reviewed
 admission design), with exact name, class, digest and model family, and with meta-tools refused. An
 image-baked OpenCode config that disables tools is not a boundary, since the agent can write the
 configuration it reads. It is kept as a UX aid only, so that the launch output and the picker match what
@@ -315,7 +315,7 @@ secret, and any additional secret is a finding.
 
 ## 5. Tests a later implementation must add
 
-Per [AGENTS.md](../../../../../AGENTS.md): the gates before commit apply, and every review finding gets a regression test that
+Per [AGENTS.md](../../../../../../AGENTS.md): the gates before commit apply, and every review finding gets a regression test that
 fails on the previous commit and passes on the new one. Tests that could touch `-d`, `-a`, Podman or
 systemd use the stubs in `tests/security.sh`.
 
