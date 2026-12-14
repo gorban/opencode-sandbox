@@ -28,11 +28,12 @@ from . import ordinary_composer as composer
 from . import ordinary_exposure_reservation as reserve
 from . import ordinary_first_dispatch as dispatch
 from . import ordinary_first_request as request
+from . import ordinary_generation_switch as switch
 from . import ordinary_text_result as result
 from .catalog import DiscoveryInstance, DiscoveryUiMode
 from .contracts import ProviderIntegrityError
 from .exposure_accounting import PoolBinding, _valid_binding
-from .ordinary_composer import _BootMoment, _literal, _time_in_scope, _valid_moment
+from .ordinary_composer import _BootMoment, _literal, _valid_moment
 from .ordinary_first_request import ApprovedFirstWorkerTurn, FirstWorkerTextTarget, ObservedFirstWorkerRequest
 from .ordinary_selected_route import _bind_picker_proposal
 from .prepared_route import PreparedRouteBinding, PreparedRouteGrant, PreparedRouteGrantRef, _digest, _opaque_id
@@ -254,6 +255,51 @@ class _Ports(_Redacted):
     complete: Callable
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _PriorConsumed(_Redacted):
+    binding: PreparedRouteBinding
+    submitted: _Submitted
+    foreground: str
+    workspace: str
+    session: str
+    association: str
+    consumed_at: _BootMoment
+    consumed: bool
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _SwitchReadback(_Redacted):
+    ordinal: int
+    permit: dispatch._SuccessorPermit
+    provenance: dispatch._ReplacementProvenance
+    prepared: dispatch._PreparedObservation
+    prior: _PriorConsumed
+    scopes: switch._ScopeProof
+    moment: _BootMoment
+    foreground_current: bool
+    custody_current: bool
+    continuous: bool
+    stopped: bool
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ReplacementDeliveryPins(_Redacted):
+    provenance: dispatch._ReplacementProvenance
+    lease: dispatch._SuccessorLease
+    prior: _PriorConsumed
+    retained_submission: _Submitted
+    obtain_permit: Callable[[dispatch._SuccessorLease], dispatch._SuccessorPermit]
+    write_current: dispatch._SuccessorCurrent
+    read_switch: Callable[[int], _SwitchReadback]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ReplacementProof(_Redacted):
+    pins: _ReplacementDeliveryPins
+    written: dispatch._SuccessorWriteReceipt
+    permit: dispatch._SuccessorPermit
+
+
 def _authority(value):
     _require(type(value) is _Authority and value.authorized is True)
     _require(all(_opaque_id(part) for part in (
@@ -339,14 +385,31 @@ def _profile(pins) -> _Profile:
     )
 
 
-def _check_fence(pins, current):
-    fence = pins.fence_current
+def _check_scope_identity(operation, binding, expected):
+    _require(_digest(operation) and type(binding) is PreparedRouteBinding)
+    PreparedRouteBinding.__post_init__(binding)
+    _require(operation == expected.operation and binding == expected.binding)
+
+
+def _check_fence(pins, current, expected_lease=None):
+    fence, grant = pins.fence_current, pins.grant
     _require(type(pins.stop) is threading.Event and type(fence) is dispatch._FenceFirstWriteCurrent)
-    _require(fence.stop is pins.stop and fence.pid == os.getpid() and fence.thread is threading.current_thread())
-    _require(_digest(fence.operation) and type(fence.binding) is PreparedRouteBinding)
-    _require(fence.operation == current.operation and fence.binding == current.binding)
-    cell = fence.cell
-    _require(type(cell) is dispatch._FirstWriteScopeCell and type(cell.state) is dispatch._FirstWriteScopeState)
+    _require(fence.stop is pins.stop and type(fence.pid) is int and fence.pid == os.getpid()
+             and fence.thread is threading.current_thread())
+    _require(grant._current_binding is fence and grant._pending_stop is pins.stop
+             and grant.reference is pins.ref and grant._fence is pins.grant_fence)
+    _require((expected_lease is None or type(expected_lease) is dispatch._SuccessorLease)
+             and fence.lease is expected_lease)
+    _check_scope_identity(fence.operation, fence.binding, current)
+
+
+def _check_cell(cell, current, expected_lease):
+    _require(type(cell) is dispatch._FirstWriteScopeCell)
+    state = cell.state
+    _require(type(state) is dispatch._FirstWriteScopeState and state.lease is expected_lease
+             and type(state.active) is bool)
+    _check_scope_identity(state.operation, state.binding, current)
+    return state
 
 
 def _check_ports(pins, ports):
@@ -357,7 +420,7 @@ def _check_ports(pins, ports):
     _require(callable(observer) and all(observer is not port for port in existing))
 
 
-def _validate_route_inputs(pins, ports, current) -> _Profile:
+def _validate_route_inputs(pins, ports, current, *, expected_lease=None) -> _Profile:
     if type(pins) is not _Pins:
         from .ordinary_initial_cutover import _BeforeHandoff
 
@@ -374,29 +437,100 @@ def _validate_route_inputs(pins, ports, current) -> _Profile:
     _require(pins.grant_deadline == current.grant_deadline)
     locks = pins.outer_guard, pins.grant_fence, pins.canonical_guard
     _require(all(type(lock) is _LOCK for lock in locks) and len(set(locks)) == 3)
-    _check_fence(pins, current)
+    _check_fence(pins, current, expected_lease)
+    _check_cell(pins.fence_current.cell, current, expected_lease)
     observers = pins.application_observer, pins.native_observer, pins.usage_observer, pins.disposal_observer
     _require(all(_opaque_id(key) for key in (*observers, pins.session, pins.association)))
     _require(pins.native_observer not in (pins.application_observer, pins.usage_observer))
     return profile
 
 
-def _validate_pins(pins, ports, current) -> _Profile:
+def _validate_pins(pins, ports, current, *, expected_lease=None) -> _Profile:
     _require(type(pins) is _Pins)
-    profile = _validate_route_inputs(pins, ports, current)
+    if expected_lease is None:
+        profile = _validate_route_inputs(pins, ports, current)
+    else:
+        profile = _validate_route_inputs(pins, ports, current, expected_lease=expected_lease)
     _check_handoff(pins)
     return profile
 
 
-def _check_ready(pins):
-    # Inspect only the dispatcher's original pre-capture state. Its own
-    # capture transition still checks the submission and route.
+def _replacement_ports(replacement: _ReplacementDeliveryPins):
+    return replacement.obtain_permit, replacement.write_current, replacement.read_switch
+
+
+def _check_prior(pins, replacement):
+    prior, provenance = replacement.prior, replacement.provenance
+    _require(type(prior) is _PriorConsumed and type(prior.submitted) is _Submitted
+             and prior.submitted is replacement.retained_submission and prior.consumed is True)
+    submitted = prior.submitted
+    digests = (submitted.operation, submitted.transfer_commitment, submitted.witness_commit, submitted.sha256)
+    _require(all(_digest(value) for value in digests) and len(set(digests)) == len(digests))
+    _require(type(submitted.cookie) is int and 0 < submitted.cookie < 2**64 and submitted.cookie != pins.cookie
+             and type(submitted.peer_port) is int and 1 <= submitted.peer_port <= 65535
+             and type(submitted.byte_count) is int and 1 <= submitted.byte_count <= 1048576)
+    expected = pins.expected
+    _require(set(digests).isdisjoint((
+        expected.operation, expected.endpoint_commitment, dispatch._grant_commitment(pins.ref), pins.packet_sha256,
+    )))
+    _require(all(_opaque_id(value) for value in (prior.foreground, prior.workspace, prior.session, prior.association))
+             and (prior.foreground, prior.workspace) == (provenance.foreground, provenance.workspace)
+             and prior.session != pins.session and prior.association != pins.association)
+    old_binding, new_binding = prior.binding, expected.binding
+    dispatch._check_write_binding(old_binding)
+    dispatch._replacement_binding_projections(old_binding)
+    old, new = old_binding.registration, new_binding.registration
+    parked = provenance.switch_pins.parked
+    _require(old.provider in ("google", "claude") and old_binding.auth_mode == "subscription"
+             and (old_binding.worker_incarnation, old_binding.placement_digest)
+             == (parked.process, parked.placement_digest)
+             and (old.provider, old.label) != (new.provider, new.label)
+             and (old.provider != new.provider or old.registration_id != new.registration_id)
+             and old.selection_epoch != new.selection_epoch
+             and old_binding.worker_incarnation != new_binding.worker_incarnation
+             and old_binding.turn != new_binding.turn
+             and old_binding.placement_digest != new_binding.placement_digest)
+    if old.provider == "claude":
+        _require(_claude_id(prior.session))
+    if new.provider == "claude":
+        _require(pins.claude.challenge != prior.session)
+    cutoff, switch_cutoff = pins.first_pins.cutoff, provenance.switch_pins.cutoff
+    _require(result._scoped_time(prior.consumed_at, cutoff, switch_cutoff)
+             < result._scoped_time(provenance.switch_started_at, cutoff, switch_cutoff))
+
+
+def _check_replacement(pins, ports, replacement):
+    provenance, lease = replacement.provenance, replacement.lease
+    result._validate_replacement_lineage(
+        provenance, lease, pins.first_pins.cutoff, selection=pins.first_pins.selection,
+    )
+    expected = pins.expected
+    release = provenance.release
+    _require(provenance.workspace == pins.first_pins.workspace
+             and (lease.owner_instance, lease.attempt, lease.operation)
+             == (expected.owner_instance, expected.attempt, expected.operation)
+             and release.successor.binding == expected.binding
+             and expected.credential_generation == expected.binding.registration.generation)
+    _check_prior(pins, replacement)
+    new = _replacement_ports(replacement)
+    existing = (ports.prepare, ports.accepted_spend, ports.observe_turn, ports.complete,
+                pins.observe_submission, pins.clock, pins.dispatch._require_current)
+    _require(all(callable(port) for port in new) and len({id(port) for port in new}) == len(new)
+             and all(port is not other for port in new for other in existing))
+
+
+def _check_ready(pins, *, replacement=None):
+    # The dispatcher also verifies submission and route in its capture transition.
     job = pins.dispatch
     job._returned()
     ready = job._state
-    _require(not job._active and type(ready) is dispatch._Ready)
+    ready_type = dispatch._Ready if replacement is None else dispatch._ReplacementReady
+    _require(job._active is False and type(ready) is ready_type)
+    if replacement is not None:
+        _require(ready.provenance is replacement.provenance)
     _require(ready.pins is pins.first_pins and ready.prepared is pins.prepared
              and ready.grant is pins.grant and ready.ref is pins.ref)
+    _require(type(ready.submission) is composer._Submission and type(ready.approved) is ApprovedFirstWorkerTurn)
     request._validate_submission(ready.submission, pins.approval)
     _require(ready.submission.draft.prompt == _PROMPT and ready.submission.selection == ready.pins.selection)
     approved = pins.approval.approval
@@ -407,12 +541,17 @@ def _check_ready(pins):
     return ready
 
 
-def _transfer(pins, raw):
+def _transfer(pins, raw, *, replacement=None):
     job = pins.handoff
-    return reserve._commitment("ordinary-initial-worker-stream-v1", [
+    fields = [
         job.scoped_id, job.worker_incarnation, job.relay_incarnation,
         pins.prepared.request_id, pins.prepared.event_id, pins.transfer_id,
         pins.target.port, job.listening_port, pins.cookie, pins.peer_port, sha256(raw).hexdigest(),
+    ]
+    if replacement is None:
+        return reserve._commitment("ordinary-initial-worker-stream-v1", fields)
+    return reserve._commitment("ordinary-replacement-worker-stream-v1", [
+        replacement.lease.handoff_id, replacement.provenance.transaction, *fields,
     ])
 
 
@@ -623,13 +762,21 @@ def _verify_settlement(settlement: _Settlement, receipt: dispatch._FirstWriteRec
 
 def _verify_fixed_reply(pins: _Pins, profile: _Profile, receipt: dispatch._FirstWriteReceipt,
                         accepted: turn._AcceptedSpend, completion: _Completion, transfer: str,
-                        now: _BootMoment) -> result._MatchedTextResult:
+                        now: _BootMoment, *, replacement: _ReplacementProof | None = None,
+                        ) -> result._MatchedTextResult:
     origin = result._HeldTextResultOrigin(
         receipt, receipt.recorded_reservation, accepted, transfer, pins.first_pins.cutoff,
         pins.application_observer, pins.association, pins.native_observer, pins.session,
         profile.correlation, pins.usage_policy, pins.packet_sha256,
     )
-    matched = result._match_initial_text_result(origin, completion.application, completion.native, now)
+    if replacement is None:
+        matched = result._match_initial_text_result(origin, completion.application, completion.native, now)
+    else:
+        _require(type(replacement) is _ReplacementProof)
+        matched = result._match_replacement_text_result(
+            origin, completion.application, completion.native, now,
+            replacement.written, replacement.permit, replacement.pins.provenance,
+        )
     _require((completion.application.observed.text, completion.native.observed.text,
               matched.text_size, matched.text_sha256) == (_OK, _OK, len(_OK), sha256(_OK).hexdigest()))
     if not profile.require_total:
@@ -640,7 +787,8 @@ def _verify_fixed_reply(pins: _Pins, profile: _Profile, receipt: dispatch._First
 
 
 def _verify_disposal(pins: _Pins, receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend,
-                     terminal: turn._Terminal, completion: _Completion, preconfirm: _BootMoment) -> None:
+                     terminal: turn._Terminal, completion: _Completion, preconfirm: _BootMoment,
+                     *, switch_cutoff=None) -> None:
     disposal = completion.disposal
     _require(type(disposal) is _Disposal)
     turn._validate_accepted(disposal.accepted)
@@ -657,11 +805,10 @@ def _verify_disposal(pins: _Pins, receipt: dispatch._FirstWriteReceipt, accepted
     _require(type(disposal.sibling_request_count) is int)
     _require(disposal.sibling_request_count == 0)
     cutoff = pins.first_pins.cutoff
-    disposed = _time_in_scope(disposal.observed_at, cutoff)
-    completed = max(_time_in_scope(completion.application.observed.observed_at, cutoff),
-                    _time_in_scope(completion.native.observed.observed_at, cutoff))
-    _require(completed <= disposed)
-    _require(disposed <= _time_in_scope(preconfirm, cutoff))
+    disposed = result._scoped_time(disposal.observed_at, cutoff, switch_cutoff)
+    completed = max(result._scoped_time(completion.application.observed.observed_at, cutoff, switch_cutoff),
+                    result._scoped_time(completion.native.observed.observed_at, cutoff, switch_cutoff))
+    _require(completed <= disposed <= result._scoped_time(preconfirm, cutoff, switch_cutoff))
 
 
 def _build_charge(pins: _Pins, receipt: dispatch._FirstWriteReceipt, intent: reserve.ReservationIntent,
@@ -738,7 +885,7 @@ def _verify_publication(measured: _Charge, settlement: _Settlement, run: charge.
     return transition
 
 
-def _verify_lease(pins: _Pins, settlement: _Settlement, now: _BootMoment) -> None:
+def _verify_lease(pins: _Pins, settlement: _Settlement, now: _BootMoment, *, switch_cutoff=None) -> None:
     lease, fds = settlement.lease, settlement.fds
     _require(type(lease) is charge._Lease)
     _require(type(lease.pid) is int)
@@ -750,7 +897,7 @@ def _verify_lease(pins: _Pins, settlement: _Settlement, now: _BootMoment) -> Non
     _require(lease.owner_uid >= 0)
     _require(_valid_moment(lease.cutoff))
     _require(lease.cutoff == pins.first_pins.cutoff)
-    _time_in_scope(now, lease.cutoff)
+    result._scoped_time(now, lease.cutoff, switch_cutoff)
     _require(type(fds) is charge._Descriptors)
     handles = (fds.directory, fds.lock, fds.old, fds.new)
     _require(all(type(fd) is int for fd in handles))
@@ -778,37 +925,58 @@ def _verify_pair(measured: _Charge, settlement: _Settlement, transition: charge.
     _require(sha256(pair.new_bytes).hexdigest() == computed.base_sha256 == settlement.active_sha256)
 
 
+def _verify_replacement_publication(replacement, intent, measured, run, transition):
+    prior, recorded = replacement.lease.prior_pool, transition.receipt.recorded_reservation.pool
+    base = measured.held_charge.witness.proposal.base.pool
+    witness = replacement.prior.submitted.witness_commit
+    _require(prior == intent.pool == base and recorded == measured.held_charge.witness.proposal.pool
+             and recorded == transition.before)
+    after = transition.after
+    _require((after.scope, after.units, after.window, after.epoch, after.revision)
+             == (prior.scope, prior.units, prior.window, prior.epoch, prior.revision + 2))
+    _require(witness != run.initial.commit_id and all(witness != step.commit for step in run.committed.history))
+
+
 def _verify_completion(pins: _Pins, profile: _Profile, receipt: dispatch._FirstWriteReceipt,
                        accepted: turn._AcceptedSpend,
                        terminal: turn._Terminal, settlement: _Settlement, completion: _Completion,
                        window: charge._PublicationWindow, preconfirm: _BootMoment, now: _BootMoment,
-                       intent: reserve.ReservationIntent, transfer: str) -> tuple[result._MatchedTextResult, _Sealed]:
+                       intent: reserve.ReservationIntent, transfer: str, *,
+                       replacement: _ReplacementProof | None = None) -> tuple[result._MatchedTextResult, _Sealed]:
     _require(_terminal(completion) == terminal)
     _verify_settlement(settlement, receipt, accepted, terminal, transfer)
-    matched = _verify_fixed_reply(pins, profile, receipt, accepted, completion, transfer, now)
-    _verify_disposal(pins, receipt, accepted, terminal, completion, preconfirm)
+    matched = _verify_fixed_reply(
+        pins, profile, receipt, accepted, completion, transfer, now, replacement=replacement,
+    )
+    switch_cutoff = None if replacement is None else replacement.pins.provenance.switch_pins.cutoff
+    _verify_disposal(pins, receipt, accepted, terminal, completion, preconfirm, switch_cutoff=switch_cutoff)
     measured = completion.charge
     computed = _build_charge(pins, receipt, intent, terminal, matched.usage, measured)
-    _verify_lease(pins, settlement, now)
+    _verify_lease(pins, settlement, now, switch_cutoff=switch_cutoff)
     run = _confirmed_run(window, receipt, settlement)
     transition = _verify_publication(measured, settlement, run, computed, terminal)
     _verify_pair(measured, settlement, transition, computed)
+    if replacement is not None:
+        _verify_replacement_publication(replacement.pins, intent, measured, run, transition)
     return matched, _Sealed(run, transition, computed, run.committed)
 
 
-def _verify_live(live: charge._Live, settlement: _Settlement, before: _BootMoment, after: _BootMoment) -> None:
+def _verify_live(live: charge._Live, settlement: _Settlement, before: _BootMoment, after: _BootMoment,
+                 *, switch_cutoff=None) -> None:
     _require(type(live) is charge._Live and live.current is True and live.lease is settlement.lease)
     cutoff = settlement.lease.cutoff
-    moment = _time_in_scope(live.moment, cutoff)
-    _require(_time_in_scope(before, cutoff) <= moment <= _time_in_scope(after, cutoff))
+    moment = result._scoped_time(live.moment, cutoff, switch_cutoff)
+    _require(result._scoped_time(before, cutoff, switch_cutoff)
+             <= moment <= result._scoped_time(after, cutoff, switch_cutoff))
 
 
 def _verify_observation(observed: _SubmissionObservation, ordinal: int, authority: _Authority,
-                        settlement: _Settlement, sealed: _Sealed, before: _BootMoment, after: _BootMoment) -> None:
+                        settlement: _Settlement, sealed: _Sealed, before: _BootMoment, after: _BootMoment,
+                        *, switch_cutoff=None) -> None:
     """Compare one independent owner readback with the sealed publication, typing every value first."""
     _require(type(observed) is _SubmissionObservation)
     _require(type(observed.ordinal) is int and observed.ordinal == ordinal)
-    _verify_live(observed.live, settlement, before, after)
+    _verify_live(observed.live, settlement, before, after, switch_cutoff=switch_cutoff)
     _authority(observed.authority)
     _require(observed.authority == authority)
     _require(_digest(observed.transfer) and observed.transfer == settlement.transfer_commitment)
@@ -822,27 +990,36 @@ def _verify_observation(observed: _SubmissionObservation, ordinal: int, authorit
     _require(_digest(observed.active_sha256) and observed.active_sha256 == settlement.active_sha256)
 
 
-class _InitialWorkerDelivery:
-    """Retain the original attempt's one delivery claim and disposition."""
+class _WorkerDelivery:
+    """Shared one-use submission, accounting checks and custody retirement."""
 
-    def __init__(self, pins: _Pins, ports: _Ports, current: _Authority) -> None:
+    def _initialize(self, pins, ports, current, *, replacement=None) -> None:
         try:
-            profile = _validate_pins(pins, ports, current)
+            if replacement is None:
+                profile = _validate_pins(pins, ports, current)
+                lease = switch_cutoff = None
+            else:
+                _require(type(replacement) is _ReplacementDeliveryPins
+                         and type(replacement.lease) is dispatch._SuccessorLease)
+                lease = replacement.lease
+                profile = _validate_pins(pins, ports, current, expected_lease=lease)
+                _check_replacement(pins, ports, replacement)
+                switch_cutoff = replacement.provenance.switch_pins.cutoff
+                _require(pins.fence_current.cell.state.active is True and not pins.stop.is_set())
         except Exception:
             # Shared validators raise their own refusal types; construction reports one refusal.
             raise ProviderIntegrityError(_REFUSAL) from None
         self._pins, self._ports, self._profile = pins, ports, profile
+        self._replacement, self._lease, self._switch_cutoff = replacement, lease, switch_cutoff
+        self._cell = pins.fence_current.cell
         self._state = _State(current, None, False, False, False, _Disposition.UNAVAILABLE)
         self._pid, self._thread = os.getpid(), threading.current_thread()
         self._used = self._running = self._poisoned = False
         self._locked = self._sampling = self._completing = self._observing = False
         self._last_sample = 0
-        self._ordinal = 0
-        self._view = None
-        self._sealed = None
-
-    def __repr__(self) -> str:
-        return "_InitialWorkerDelivery(<redacted>)"
+        self._ordinal = self._switch_ordinal = 0
+        self._view = self._sealed = None
+        self._permit = self._written = self._ready_current = None
 
     def _same_actor(self) -> bool:
         return os.getpid() == self._pid and threading.current_thread() is self._thread
@@ -872,11 +1049,14 @@ class _InitialWorkerDelivery:
             if self._same_actor():
                 self._sampling = False
         self._check_live()
-        sample = _time_in_scope(moment, self._pins.first_pins.cutoff)
+        sample = self._scoped_time(moment)
         _require(self._last_sample <= sample)
         self._last_sample = sample
         self._require_before_deadline()
         return moment
+
+    def _scoped_time(self, moment: _BootMoment) -> int:
+        return result._scoped_time(moment, self._pins.first_pins.cutoff, self._switch_cutoff)
 
     def _require_before_deadline(self) -> None:
         _require(time.monotonic() < min(self._pins.grant_deadline, self._pins.io_deadline))
@@ -921,12 +1101,19 @@ class _InitialWorkerDelivery:
             if self._same_actor():
                 self._locked = False
 
+    def _scope_state(self) -> dispatch._FirstWriteScopeState:
+        pins = self._pins
+        _check_fence(pins, pins.expected, self._lease)
+        _require(pins.fence_current.cell is self._cell)
+        return _check_cell(self._cell, pins.expected, self._lease)
+
     def _current(self) -> None:
         self._checkpoint()
-        state = self._state
+        state, pins = self._state, self._pins
         _require(state.claimed and not state.retired)
-        _require(state.authority == self._pins.expected)
-        _require(self._pins.fence_current() == self._pins.expected.binding)
+        _require(state.authority == pins.expected)
+        _require(self._scope_state().active is True)
+        _require(pins.fence_current() == pins.expected.binding)
 
     def _claim(self) -> None:
         with self._guards():
@@ -947,11 +1134,13 @@ class _InitialWorkerDelivery:
         # Retire the local state first, so a corrupt scope cell cannot leave this delivery usable.
         self._state = replace(self._state, retired=True, settlement=None)
         self._sealed = None
-        scope = self._pins.fence_current.cell
-        if type(scope) is not dispatch._FirstWriteScopeCell or type(scope.state) is not dispatch._FirstWriteScopeState:
+        try:
+            state = self._scope_state()
+        except BaseException:
             self._poison()
-            _require(False)
-        scope.state = replace(scope.state, active=False)
+            raise
+        if state.active:
+            self._cell.state = replace(state, active=False)
 
     def _invalidate(self) -> None:
         self._check_actor()
@@ -989,15 +1178,25 @@ class _InitialWorkerDelivery:
         self._used = self._running = True
 
     def _close_dispatch(self) -> None:
-        pins = self._pins
-        state = pins.dispatch._state
-        if type(state) not in (dispatch._Ready, dispatch._Sealed):
+        pins, replacement = self._pins, self._replacement
+        job, state = pins.dispatch, pins.dispatch._state
+        family = ((dispatch._Ready, dispatch._Sealed) if replacement is None
+                  else (dispatch._ReplacementReady, dispatch._ReplacementWriteSeal))
+        if type(state) not in family:
             return
-        _require(pins.dispatch._same_owner() and pins.dispatch._active is False)
-        _require(state.pins is pins.first_pins and state.grant is pins.grant and state.ref is pins.ref)
         with self._guards(grant=False, retiring=True):
             self._require_inner_free()
-            pins.dispatch.close()
+            _require(job._state is state and job._same_owner() and job._active is False)
+            _require(state.pins is pins.first_pins and state.grant is pins.grant and state.ref is pins.ref)
+            self._scope_state()
+            if replacement is not None:
+                _require(state.prepared is pins.prepared and state.provenance is replacement.provenance)
+                if type(state) is dispatch._ReplacementWriteSeal:
+                    _require(self._permit is not None and state.permit is self._permit
+                             and state.write_current is replacement.write_current)
+                else:
+                    self._check_ready_current(state)
+            job.close()
 
     def _finish(self) -> None:
         try:
@@ -1012,6 +1211,43 @@ class _InitialWorkerDelivery:
                 # and disposition stay; no deposit or sealed run remains usable.
                 self._invalidate_locked()
 
+    def _check_ready_current(self, ready: dispatch._ReplacementReady) -> None:
+        _require(self._ready_current is None or ready.current is self._ready_current)
+        _require(callable(ready.current) and all(
+            port is not ready.current
+            for port in (*_replacement_ports(self._replacement), self._pins.observe_submission)
+        ))
+
+    def _obtain_permit(self, stream, ready, transfer) -> dispatch._SuccessorPermit:
+        pins, replacement = self._pins, self._replacement
+        prior, lease = replacement.prior, replacement.lease
+        _require(transfer != prior.submitted.transfer_commitment and self._permit is None)
+        self._current()
+        stream.check()
+        _require(_check_ready(pins, replacement=replacement) is ready and not pins.outer_guard.locked())
+        self._check_ready_current(ready)
+        self._require_inner_free()
+        permit = replacement.obtain_permit(lease)
+        self._current()
+        stream.check()
+        _require(_check_ready(pins, replacement=replacement) is ready and self._permit is None)
+        self._check_ready_current(ready)
+        _require(type(permit) is dispatch._SuccessorPermit and permit.lease is lease)
+        result._validate_replacement_permit(permit, pins.expected.binding, replacement.provenance.release)
+        _require(permit.prior_binding == prior.binding
+                 and (permit.prior_operation, permit.prior_transfer_commitment, permit.prior_native_session)
+                 == (prior.submitted.operation, prior.submitted.transfer_commitment, prior.session))
+        challenge = None if pins.claude is None else pins.claude.challenge
+        _require(_digest(pins.prepared.empty_generation_sha256))
+        _require((permit.transfer_commitment, permit.transfer_id, permit.native_session, permit.native_challenge,
+                  permit.holder, permit.credential_generation, permit.endpoint_commitment, permit.grant_commitment,
+                  permit.empty_generation_sha256)
+                 == (transfer, pins.transfer_id, pins.session, challenge, pins.expected.holder,
+                     pins.expected.credential_generation, pins.expected.endpoint_commitment,
+                     dispatch._grant_commitment(pins.ref), pins.prepared.empty_generation_sha256))
+        self._permit = permit
+        return permit
+
     def _prepare(self, stream: _Socket, frame: bytes, transfer: str) -> _Prepared:
         self._checkpoint()
         stream.check()
@@ -1019,6 +1255,12 @@ class _InitialWorkerDelivery:
         prepared = self._ports.prepare(sha256(frame).hexdigest(), transfer)
         self._checkpoint()
         _check_prepared(self._pins, self._profile, prepared, transfer)
+        if self._replacement is not None:
+            held = prepared.held
+            _require(type(held.intent) is reserve.ReservationIntent and _valid_binding(held.prior_pool)
+                     and _valid_binding(held.intent.pool) and held.prior_pool == self._lease.prior_pool
+                     and held.intent.pool == held.prior_pool)
+            stream.check()
         return prepared
 
     def _observe(self, key: turn._TurnKey, ordinal: int) -> turn._TurnObservation:
@@ -1027,23 +1269,79 @@ class _InitialWorkerDelivery:
         self._current()
         return observed
 
+    def _capture(self, ready, frame: bytes, prepared: _Prepared, permit) -> None:
+        pins, replacement = self._pins, self._replacement
+        if replacement is None:
+            pins.dispatch.capture(
+                frame, observed=prepared.observed, body_readback=prepared.held.body_readback,
+                native_prompt=prepared.native_prompt,
+            )
+            return
+        _require(_check_ready(pins, replacement=replacement) is ready
+                 and type(permit) is dispatch._SuccessorPermit and self._permit is permit)
+        self._check_ready_current(ready)
+        _require(self._scope_state().active is True)
+        pins.dispatch.capture_for_replacement_write(
+            frame, observed=prepared.observed, body_readback=prepared.held.body_readback,
+            native_prompt=prepared.native_prompt, permit=permit, write_current=replacement.write_current,
+            not_before=self._last_sample,
+        )
+        # The next delivery checkpoint must also follow the final capture read.
+        sealed = pins.dispatch._state
+        _require(type(sealed) is dispatch._ReplacementWriteSeal and type(sealed.sample) is int
+                 and self._last_sample <= sealed.sample < pins.first_pins.cutoff.nanoseconds
+                 and sealed.sample < self._switch_cutoff.nanoseconds)
+        self._last_sample = sealed.sample
+
+    def _replacement_write(
+        self, prepared: _Prepared, permit: dispatch._SuccessorPermit,
+    ) -> dispatch._FirstWriteReceipt:
+        pins, replacement = self._pins, self._replacement
+        job, state = pins.dispatch, pins.dispatch._state
+        _require(type(state) is dispatch._ReplacementWriteSeal
+                 and state.pins is pins.first_pins and state.prepared is pins.prepared
+                 and state.grant is pins.grant and state.ref is pins.ref
+                 and self._permit is permit and state.permit is permit and state.provenance is replacement.provenance
+                 and state.write_current is replacement.write_current)
+        _require(self._scope_state().active is True)
+        held = prepared.held
+        written = job.write_replacement(
+            held, prepared.offer, prepared.observed_application, not_before=self._last_sample,
+        )
+        self._check_live()
+        _require(type(written) is dispatch._SuccessorWriteReceipt
+                 and written.permit is permit and self._permit is permit
+                 and written.provenance is replacement.provenance)
+        receipt = written.receipt
+        charge._validate_receipt(receipt)
+        _require(receipt.binding == pins.expected.binding
+                 and receipt.provider_application_sha256 == held.provider_application_request_sha256
+                 and receipt.durable_spend_receipt != replacement.prior.submitted.witness_commit)
+        result._validate_replacement_return(receipt, permit, self._profile.correlation, pins.packet_sha256)
+        accepted_at = self._scoped_time(receipt.accepted_at)
+        _require(self._last_sample <= accepted_at)
+        self._last_sample = accepted_at
+        self._written = written
+        return receipt
+
     def _write(
-        self, stream: _Socket, ready: dispatch._Ready, frame: bytes, prepared: _Prepared,
+        self, stream: _Socket, ready: dispatch._Ready | dispatch._ReplacementReady, frame: bytes,
+        prepared: _Prepared, *, permit: dispatch._SuccessorPermit | None = None,
     ) -> tuple[dispatch._FirstWriteReceipt, turn._AcceptedSpend]:
         pins = self._pins
         with self._guards(grant=False):
             self._current()
             stream.check()
-            _require(_check_ready(pins) is ready)
+            _require(_check_ready(pins, replacement=self._replacement) is ready)
             self._before_writer()
-            pins.dispatch.capture(
-                frame, observed=prepared.observed, body_readback=prepared.held.body_readback,
-                native_prompt=prepared.native_prompt,
-            )
+            self._capture(ready, frame, prepared, permit)
             self._current()
             stream.check()
             self._before_writer()
-            receipt = pins.dispatch.write_first(prepared.held, prepared.offer, prepared.observed_application)
+            if self._replacement is None:
+                receipt = pins.dispatch.write_first(prepared.held, prepared.offer, prepared.observed_application)
+            else:
+                receipt = self._replacement_write(prepared, permit)
             self._check_live()
             with self._own_lock(pins.grant_fence):
                 self._current()
@@ -1071,6 +1369,9 @@ class _InitialWorkerDelivery:
         prepared: _Prepared, transfer: str,
     ) -> tuple[result._MatchedTextResult, _Settlement]:
         self._checkpoint()
+        if self._replacement is not None:
+            with self._guards():
+                self._pull_switch()
         # This call stack alone creates and seals the window, so no completion return can stand in for it.
         window = charge._PublicationWindow(receipt)
         self._completing = True
@@ -1088,13 +1389,20 @@ class _InitialWorkerDelivery:
             preconfirm = self._checkpoint()
             self._view.confirm_terminal(accepted.key, terminal)
             self._current()
+            if self._replacement is not None:
+                self._pull_switch()
         now = self._checkpoint()
+        proof = None if self._replacement is None else _ReplacementProof(
+            self._replacement, self._written, self._permit,
+        )
         matched, sealed = _verify_completion(
             self._pins, self._profile, receipt, accepted, terminal, settlement, completion, window,
-            preconfirm, now, prepared.held.intent, transfer,
+            preconfirm, now, prepared.held.intent, transfer, replacement=proof,
         )
         with self._guards():
             self._current()
+            if self._replacement is not None:
+                self._pull_switch()
             _require(self._state.settlement is settlement and self._sealed is None)
             self._sealed = sealed
         return matched, settlement
@@ -1117,9 +1425,49 @@ class _InitialWorkerDelivery:
             _require(self._sealed is sealed)
             authority = self._state.authority
             _require(authority == self._pins.expected)
-            _verify_observation(observed, ordinal, authority, settlement, sealed, before, after)
+            _verify_observation(
+                observed, ordinal, authority, settlement, sealed, before, after, switch_cutoff=self._switch_cutoff,
+            )
         except BaseException:
             # A missing, stale, malformed or throwing read ends delivery like a failed guard.
+            if self._same_actor():
+                self._poison()
+            raise
+
+    def _pull_switch(self) -> None:
+        """Read the replacement's independent protected authority under both guards."""
+        pins, replacement, permit = self._pins, self._replacement, self._permit
+        sealed, written = self._sealed, self._written
+        try:
+            _require(type(permit) is dispatch._SuccessorPermit and permit.lease is self._lease
+                     and type(written) is dispatch._SuccessorWriteReceipt and written.permit is permit
+                     and written.provenance is replacement.provenance)
+            self._switch_ordinal += 1
+            ordinal = self._switch_ordinal
+            self._current()
+            before = self._checkpoint()
+            self._observing = True
+            try:
+                observed = replacement.read_switch(ordinal)
+            finally:
+                if self._same_actor():
+                    self._observing = False
+            after = self._checkpoint()
+            self._current()
+            _require(self._sealed is sealed and self._permit is permit and self._written is written)
+            _require(type(observed) is _SwitchReadback and type(observed.ordinal) is int
+                     and observed.ordinal == ordinal > 0 and observed.permit is permit
+                     and observed.provenance is replacement.provenance and observed.prepared is pins.prepared
+                     and observed.prior is replacement.prior)
+            _require(observed.foreground_current is True and observed.custody_current is True
+                     and observed.continuous is True and observed.stopped is False)
+            release = replacement.provenance.release
+            switch._check_scope(observed.scopes, release.successor, release.pins.hold_authority)
+            _require(observed.scopes.epoch == release.scopes.epoch
+                     and observed.scopes.canonical_scopes == release.scopes.canonical_scopes
+                     and self._lease.canonical_scope in observed.scopes.canonical_scopes)
+            _require(self._scoped_time(before) <= self._scoped_time(observed.moment) <= self._scoped_time(after))
+        except BaseException:
             if self._same_actor():
                 self._poison()
             raise
@@ -1132,6 +1480,8 @@ class _InitialWorkerDelivery:
         _require(state.consumed is consumed and state.settlement is settlement)
         stream.check(final=final)
         self._pull(settlement)
+        if self._replacement is not None:
+            self._pull_switch()
         self._current()
         state = self._state
         _require(state.consumed is consumed and state.settlement is settlement)
@@ -1178,16 +1528,26 @@ class _InitialWorkerDelivery:
 
     def _run(self, peer) -> _Submitted:
         pins = self._pins
-        ready = _check_ready(pins)
+        replacement = self._replacement
+        ready = _check_ready(pins, replacement=replacement)
         self._last_sample = ready.sample
+        if replacement is not None:
+            _require(number(ready.sample) and ready.sample < pins.first_pins.cutoff.nanoseconds)
+            _require(self._scope_state().active is True)
+            self._check_ready_current(ready)
+            self._ready_current = ready.current
         self._claim()
         self._checkpoint()
         stream = _Socket(peer, pins, self._profile.frame_limit)
         frame = stream.read(self._checkpoint)
         self._checkpoint()
-        transfer = _transfer(pins, frame)
+        transfer = _transfer(pins, frame, replacement=replacement)
+        permit = None if replacement is None else self._obtain_permit(stream, ready, transfer)
         prepared = self._prepare(stream, frame, transfer)
-        receipt, accepted = self._write(stream, ready, frame, prepared)
+        if replacement is None:
+            receipt, accepted = self._write(stream, ready, frame, prepared)
+        else:
+            receipt, accepted = self._write(stream, ready, frame, prepared, permit=permit)
         matched, settlement = self._complete(receipt, accepted, prepared, transfer)
         wire = _render(self._profile, pins.expected.binding.model, matched)
         return self._submit_original(stream, wire, settlement)
@@ -1224,6 +1584,29 @@ class _InitialWorkerDelivery:
                 raise
         finally:
             self._running = False
+
+
+class _InitialWorkerDelivery(_WorkerDelivery):
+    """Retain the original attempt's one delivery claim and disposition."""
+
+    def __init__(self, pins: _Pins, ports: _Ports, current: _Authority) -> None:
+        self._initialize(pins, ports, current)
+
+    def __repr__(self) -> str:
+        return "_InitialWorkerDelivery(<redacted>)"
+
+
+class _ReplacementWorkerDelivery(_WorkerDelivery):
+    """Deliver the fixed reply only to the separately approved replacement worker."""
+
+    def __init__(
+        self, pins: _Pins, ports: _Ports, current: _Authority, replacement: _ReplacementDeliveryPins,
+    ) -> None:
+        _require(type(replacement) is _ReplacementDeliveryPins)
+        self._initialize(pins, ports, current, replacement=replacement)
+
+    def __repr__(self) -> str:
+        return "_ReplacementWorkerDelivery(<redacted>)"
 
 
 @dataclass(frozen=True, slots=True, repr=False)

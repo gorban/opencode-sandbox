@@ -1870,10 +1870,11 @@ class _FirstDispatch:
 
     def _check_replacement_capture(
         self, ready: _ReplacementReady, verified: VerifiedFirstWorkerRequest,
-        body: _ReplacementBodyReadback | None, policy_length: int,
+        body: _ReplacementBodyReadback | None, policy_length: int, *, not_before: int = 0,
     ) -> int:
         sample = self._replacement_current(
-            ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared, floor=ready.sample,
+            ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared,
+            floor=max(ready.sample, not_before),
         )
         binding = (verified.binding if body is None else _require_replacement_body_binding(
             verified, ready.approved, body, policy_length,
@@ -1892,8 +1893,10 @@ class _FirstDispatch:
     def capture_for_replacement_write(
         self, raw: bytes, *, observed: ObservedFirstWorkerRequest, body_readback: _OriginalWorkerBodyReadback,
         native_prompt: _NativePrompt, permit: _SuccessorPermit, write_current: _SuccessorCurrent,
+        not_before: int = 0,
     ) -> None:
         with self._operation():
+            _require(type(not_before) is int and not_before >= 0)
             ready = self._state
             _require(type(ready) is _ReplacementReady and callable(write_current)
                      and write_current is not self._require_current and write_current is not ready.current)
@@ -1913,7 +1916,7 @@ class _FirstDispatch:
                      == (permit.native_session, permit.native_challenge))
             fence = ready.grant._current_binding
             _check_successor_fence(ready.grant, fence, permit.lease, verified.binding)
-            sample = self._check_replacement_capture(ready, verified, body, policy_length)
+            sample = self._check_replacement_capture(ready, verified, body, policy_length, not_before=not_before)
             _check_successor_fence(ready.grant, fence, permit.lease, verified.binding)
             self._returned()
             self._state = _ReplacementWriteSeal(
@@ -1937,8 +1940,9 @@ class _FirstDispatch:
             packet = offer = observed = None
 
     def write_replacement(self, held: _HeldFirstWrite, offer: _FirstWriteOffer,
-                          observed: _ObservedApplication, /) -> _SuccessorWriteReceipt:
+                          observed: _ObservedApplication, /, *, not_before: int = 0) -> _SuccessorWriteReceipt:
         self._entry(writing=True)
+        _require(type(not_before) is int and not_before >= 0)
         sealed = self._state
         _require(type(sealed) is _ReplacementWriteSeal)
         try:
@@ -1947,7 +1951,7 @@ class _FirstDispatch:
         except (ProviderIntegrityError, AttributeError, RecursionError, TypeError, ValueError):
             raise ProviderIntegrityError(_REFUSAL) from None
         try:
-            return cast(_SuccessorWriteReceipt, self._dispatch_write(sealed, held, packet))
+            return cast(_SuccessorWriteReceipt, self._dispatch_write(sealed, held, packet, not_before=not_before))
         finally:
             packet = offer = observed = None
 
@@ -1991,8 +1995,8 @@ class _FirstDispatch:
         return receipt
 
     def _dispatch_write(self, sealed: _Sealed | _ReplacementWriteSeal, pins: _HeldFirstWrite,
-                        packet: bytes) -> _FirstWriteReceipt | _SuccessorWriteReceipt:
-        attempt = _Attempting(sealed, pins, packet, sealed.sample, self._violations)
+                        packet: bytes, *, not_before: int = 0) -> _FirstWriteReceipt | _SuccessorWriteReceipt:
+        attempt = _Attempting(sealed, pins, packet, max(sealed.sample, not_before), self._violations)
         self._active = True
         self._state = attempt
         try:
