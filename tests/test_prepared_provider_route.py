@@ -16403,6 +16403,143 @@ class OrdinaryFixedNativeReplyTests(_FullTextReturnFixture, _FirstWriteFixture, 
                     decode.assert_called_once()
 
 
+
+class OrdinaryGoogleNativeReplyTests(_FullTextReturnFixture, _FirstWriteFixture, unittest.TestCase):
+    make_text_result = OrdinaryFirstProviderWriteTests.make_text_result
+    decode_text_result = OrdinaryFirstProviderWriteTests.decode_text_result
+    fixture = OrdinaryFixedNativeReplyTests.fixture
+    with_return_commitment = staticmethod(OrdinaryFixedNativeReplyTests.with_return_commitment)
+    def assert_refused(self, project, *args, **kwargs):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_result_refused$") as caught:
+            project(*args, **kwargs)
+        self.assertIsNone(caught.exception.__context__)
+        self.assertIsNone(caught.exception.__cause__)
+
+    def assert_predecode_refused(self, project, *args, **kwargs):
+        with (patch.object(text_result.google_text, "collect_reply") as google,
+              patch.object(text_result.claude_text, "read_native_turn") as claude):
+            self.assert_refused(project, *args, **kwargs)
+        google.assert_not_called()
+        claude.assert_not_called()
+
+    def answer(self, chunks, *, replacement=False):
+        origin, captured, now, frames = self.fixture("google", replacement=replacement)
+        template = json.loads(frames[0])
+        updates = []
+        for chunk in chunks:
+            frame = json.loads(json.dumps(template))
+            frame["params"]["update"]["content"]["text"] = chunk
+            updates.append(json.dumps(frame, ensure_ascii=True).encode() + b"\n")
+        wire = b"".join(updates) + frames[-1]
+        return origin, replace(captured, transcript=wire), now, frames[-1]
+
+    @staticmethod
+    def project(origin, captured, now, *, replacement=False):
+        if replacement:
+            cutoff = replace(origin.cutoff, nanoseconds=origin.cutoff.nanoseconds + 1)
+            return text_result._decode_replacement_google_native(origin, captured, now, cutoff)
+        return text_result._decode_initial_google_native(origin, captured, now)
+
+    def test_distinct_multidelta_answers_preserve_exact_bytes_usage_and_terminal(self):
+        for replacement in (False, True):
+            for chunks in (("The tide ", "is silver."), ("café ", "海🌍"), ("o", "k")):
+                with self.subTest(replacement=replacement, chunks=chunks):
+                    origin, captured, now, terminal = self.answer(chunks, replacement=replacement)
+                    with patch.object(text_result.google_text, "collect_reply", wraps=collect_reply) as decode:
+                        native = self.project(origin, captured, now, replacement=replacement)
+                    decode.assert_called_once()
+                    self.assertEqual(native.observed.text, "".join(chunks).encode())
+                    self.assertEqual(native.observed.usage, text_result._TextUsage("tokens", 2, 1, 3))
+                    self.assertEqual(native.observed.scope, captured.scope)
+                    self.assertEqual(native.observed.terminal.transcript_sha256,
+                                     sha256(captured.transcript).hexdigest())
+                    self.assertEqual(native.observed.terminal.terminal_sha256, sha256(terminal).hexdigest())
+                    fixed = (text_result._decode_replacement_fixed_native if replacement
+                             else text_result._decode_initial_fixed_native)
+                    args = (origin, captured, now)
+                    if replacement:
+                        args += (replace(origin.cutoff, nanoseconds=origin.cutoff.nanoseconds + 1),)
+                    if chunks == ("o", "k"):
+                        self.assertEqual(fixed(*args), native)
+                    else:
+                        self.assert_refused(fixed, *args)
+
+    def test_google_entry_points_refuse_claude_before_either_decoder(self):
+        for replacement in (False, True):
+            origin, captured, now, _ = self.fixture("claude", replacement=replacement)
+            with self.subTest(replacement=replacement):
+                self.assert_predecode_refused(self.project, origin, captured, now, replacement=replacement)
+
+    def test_independent_application_match_requires_identical_bytes_and_usage(self):
+        origin, captured, now, _ = self.answer(("café", "海"))
+        native = self.project(origin, captured, now)
+        app_wire = b'{"answer":"caf\\u00e9\\u6d77","input":2,"output":1}'
+        app_digest = sha256(app_wire).hexdigest()
+        app = json.loads(app_wire)
+        application = text_result._ApplicationTextResult(
+            origin.response_association, text_result._ObservedTextResult(
+                captured.scope, origin.application_observer,
+                text_result._TerminalResult("application-terminal", app_digest, app_digest),
+                replace(now, nanoseconds=now.nanoseconds - 20), True, 1, 0, 0, 0, 0, 0,
+                app["answer"].encode(), text_result._TextUsage("tokens", app["input"], app["output"], 3),
+            ),
+        )
+        matched = text_result._match_initial_text_result(origin, application, native, now)
+        self.assertEqual((matched.text_size, matched.text_sha256),
+                         (len("café海".encode()), sha256("café海".encode()).hexdigest()))
+        for change in ({"text": "cafe\u0301海".encode()}, {"text": b"other"},
+                       {"usage": replace(application.observed.usage, input_count=3, total_count=4)}):
+            with self.subTest(change=change):
+                changed = replace(application, observed=replace(application.observed, **change))
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_result_refused$"):
+                    text_result._match_initial_text_result(origin, changed, native, now)
+
+    def test_byte_and_frame_limits_and_invalid_text(self):
+        for size in (1, 4096):
+            origin, captured, now, _ = self.answer(("a" * size,))
+            self.assertEqual(len(self.project(origin, captured, now).observed.text), size)
+        origin, captured, now, _ = self.answer(tuple("a" for _ in range(16)))
+        self.assertEqual(self.project(origin, captured, now).observed.text, b"a" * 16)
+        for chunks in (("a" * 4097,), (" ", "\t"), ("\0",), ("\ud800",), ("bad\x1btext",),
+                       tuple("a" for _ in range(17))):
+            with self.subTest(chunks=repr(chunks)[:45]):
+                origin, captured, now, _ = self.answer(chunks)
+                self.assert_refused(self.project, origin, captured, now)
+
+    def test_capture_and_clock_refusals_precede_decoding(self):
+        origin, captured, now, _ = self.answer(("bounded answer",))
+        for key, value in (("observer", "wrong"), ("holder_session", "wrong"),
+                           ("native_packet_sha256", "f" * 64), ("prompt_correlation", "4"),
+                           ("complete", False), ("inference_count", 2),
+                           ("scope", replace(captured.scope, worker_transfer_commitment="f" * 64))):
+            with self.subTest(key=key):
+                self.assert_predecode_refused(self.project, origin, replace(captured, **{key: value}), now)
+        for key in ("tool_callbacks", "tool_attempts", "tool_executions",
+                    "tool_declarations", "tool_external_effects"):
+            with self.subTest(key=key):
+                self.assert_predecode_refused(self.project, origin, replace(captured, **{key: 1}), now)
+        for moment in (replace(now, nanoseconds=captured.observed_at.nanoseconds - 1),
+                       replace(now, boot_id="different"), origin.cutoff):
+            self.assert_predecode_refused(self.project, origin, captured, moment)
+        for replacement in (False, True):
+            wrong_domain = self.with_return_commitment(origin, replacement=not replacement)
+            self.assert_predecode_refused(self.project, wrong_domain, captured, now, replacement=replacement)
+
+    def test_malformed_protocol_and_interruption(self):
+        origin, captured, now, terminal = self.answer(("bounded", " text"))
+        for wire in (captured.transcript[:-1], b"bad\n" + terminal,
+                     captured.transcript.replace(b'"id":3', b'"id":4'),
+                     captured.transcript.replace(captured.holder_session.encode(), b"other-session"),
+                     captured.transcript + terminal):
+            with self.subTest(wire=wire[:40]):
+                self.assert_refused(self.project, origin, replace(captured, transcript=wire), now)
+        for interrupt in (KeyboardInterrupt(), SystemExit()):
+            with patch.object(text_result.google_text, "collect_reply", side_effect=interrupt):
+                with self.assertRaises(type(interrupt)) as raised:
+                    self.project(origin, captured, now)
+                self.assertIs(raised.exception, interrupt)
+
+
 class OrdinaryFixedNativeProjectionDeliveryTests(_ReplacementDeliveryFixture, unittest.TestCase):
     native_answer = None
     active_replacement_fixture = None
