@@ -6432,7 +6432,7 @@ def mirror_stdlib_problems(head):
         return ['%s must be a regular file (mode 100644)' % MIRROR_CODE_ENTRY]
     try:
         tree = ast.parse(head.read(entry, MAX_BLOB).decode('utf-8'))
-    except (UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError):  # ValueError includes UnicodeDecodeError
         return ['%s cannot be parsed as UTF-8 Python' % MIRROR_CODE_ENTRY]
     return ['%s %s' % (MIRROR_CODE_ENTRY, msg)
             for node in ast.walk(tree) for msg in _mirror_node_problems(node)]

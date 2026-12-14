@@ -266,6 +266,28 @@ class MirrorCodePinsTests(unittest.TestCase):
                          if isinstance(node, ast.Constant) and isinstance(node.value, str))
         self.assertEqual(counts[gate.CANCEL_IN_PROGRESS], 1)
 
+    def test_mirror_stdlib_problems_has_no_redundant_exception_subclasses(self):
+        tree = ast.parse((ROOT / gate.TOOLS_GATE_PY).read_text(encoding='utf-8'))
+        func = next(n for n in tree.body
+                    if isinstance(n, ast.FunctionDef) and n.name == 'mirror_stdlib_problems')
+        exc_types = {
+            'UnicodeDecodeError': UnicodeDecodeError,
+            'SyntaxError': SyntaxError,
+            'ValueError': ValueError,
+            'RecursionError': RecursionError,
+        }
+        redundant = []
+        for node in ast.walk(func):
+            if isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Tuple):
+                caught = [exc_types[e.id] for e in node.type.elts
+                          if isinstance(e, ast.Name) and e.id in exc_types]
+                redundant.extend(
+                    (c1.__name__, c2.__name__)
+                    for i, c1 in enumerate(caught) for j, c2 in enumerate(caught)
+                    if i != j and issubclass(c1, c2)
+                )
+        self.assertEqual(redundant, [])
+
 
 if __name__ == '__main__':
     unittest.main()
