@@ -1,20 +1,28 @@
 """Exercise the reader with real protected files and simulated local authorities."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import socket
 import tempfile
-from threading import Event
+from threading import Event, Lock
 import time
+from types import SimpleNamespace
 from typing import cast
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oc_providers import ordinary_discovery_config as discovery_config
+from oc_providers import ordinary_installed_acquisition as acquisition
+from oc_providers import ordinary_installed_client as installed_client
+from oc_providers import ordinary_parent_entry as parent_entry
+from oc_providers.ordinary_entry_codec import encode_ordinary_launch_intent, parse_ordinary_launch_args
 from oc_providers.catalog import (
     DiscoveryBilling, DiscoveryCatalog, DiscoveryExclusion, DiscoveryExclusionReason, DiscoveryRow, DiscoveryPlacement, DiscoveryReadiness, DiscoverySuggestionStatus,
     DiscoveryTarget, DiscoveryUiMode, LaunchRefusedError,
@@ -34,6 +42,7 @@ from oc_providers.standing_policy_records import (
     Billing, BillingConsent, ChargeTerms, ConfigObservation, ConfigSeal, CredentialIdentity,
     ExposureLimits, ExposureObservation, PolicyError, Registration, RouteRule, canonical, digest,
 )
+from tests import test_prepared_provider_route as fixture
 from tests.test_standing_policy import Assent, FakeContinuity, FakeObservations, no_op
 
 PLACEMENT = DiscoveryPlacement(DiscoveryUiMode.FULL, "isolated-worker")
@@ -1096,3 +1105,793 @@ class OrdinaryDiscoveryReaderTests(unittest.TestCase):
                 self.assertEqual(self.build_stock_config(), result)
             with patch.object(discovery_config, "_MAX_BYTES", len(result.config_bytes) - 1):
                 self.assert_config_refusal(STOCK_CATALOG_INVALID)
+
+
+def matched_command(now, argv=()):
+    return acquisition._MatchedCommand(
+        issuer_identity_sha256="22" * 32, issuer_generation=13, event_ordinal=8,
+        operator_id="operator", session_id="session", seat_id="seat-fixture",
+        foreground_generation="foreground-fixture", boot_id="boot-fixture", resume_epoch="resume-fixture",
+        currentness_epoch="current", workspace_id="workspace-fixture",
+        workspace_sha256="55" * 32, effective_policy_sha256="11" * 32, continuity_sha256="66" * 32,
+        render_sha256="77" * 32, input_epoch_sha256="88" * 32,
+        peer_sha256="99" * 32, connection_sha256="aa" * 32,
+        intent_record=encode_ordinary_launch_intent(parse_ordinary_launch_args(argv)),
+        submitted_ns=now, authority_expiry_ns=now + 300_000_000_000, matched_ns=now,
+    )
+
+
+class IssuerLedger:
+    """Simulate only the protected outside owners. No durable or physical evidence."""
+
+    def __init__(self, test, expected, raw):
+        self.test = test
+        self.expected = expected
+        self.raw = raw
+        self.audit = []
+        self.fence = Lock()
+        self.live = True
+        self.spent = False
+        self.binding = None
+        self.pair = None
+        self.failed = None
+
+    def current(self, observed):
+        return self.live and self.expected is observed
+
+    def consume(self, observed, raw, action, cutoff):
+        with self.fence:
+            if self.spent or not self.current(observed) or self.raw != raw:
+                return False
+            self.audit.append("consume")
+            self.spent = True
+            self.action = action
+            return True
+
+    def allocate(self, observed, cutoff):
+        with self.fence:
+            self.test.assertTrue(self.spent and self.current(observed))
+            self.test.assertIsNone(self.pair)
+            self.audit.append("allocate")
+            self.reservation = "attempt-fixture"
+            return self.reservation
+
+    def adopt(self, pair):
+        self.test.assertTrue(self.fence.locked())
+        self.test.assertIsNone(self.pair)
+        self.test.assertEqual(pair.attempt_id, self.reservation)
+        self.audit.append("adopt")
+        self.pair = pair
+        self.test.addCleanup(lambda: pair.retained.close())
+        self.test.addCleanup(self.cleanup_client)
+        return self.live
+
+    def cleanup_client(self):
+        if self.pair.client.fileno() != -1:
+            self.pair.client.close()
+
+    def authorize(self, binding, pair):
+        self.test.assertTrue(self.fence.locked())
+        self.audit.append("authorize")
+        self.binding = binding
+        return self.live and self.action == binding.frontend_action_sha256 and pair is self.pair
+
+    def publish(self, binding, pair):
+        self.test.assertTrue(self.fence.locked())
+        self.audit.append("publish")
+        return self.live and self.binding is binding and pair is self.pair
+
+    def abort(self, state, pending):
+        self.test.assertFalse(self.fence.locked())
+        self.pending = pending
+        self.failed = state
+        self.audit.append("abort")
+        self.live = False
+
+
+class IssuerTests(unittest.TestCase):
+    endpoint = fixture.OrdinaryInstalledAcquisitionControlTests.endpoint
+    packet = fixture.OrdinaryInstalledAcquisitionControlTests.packet
+    _filesystem_pin = fixture.OrdinaryInstalledAcquisitionControlTests._filesystem_pin
+    _self_issuer_policy = fixture.OrdinaryInstalledAcquisitionControlTests._self_issuer_policy
+    observe_live_terminal = fixture.OrdinaryInstalledAcquisitionControlTests.observe_live_terminal
+
+    def setUp(self):
+        fixture.OrdinaryInstalledAcquisitionControlTests.setUp(self)
+        self.control, self.remote = fixture.OrdinaryEntryClientTests.pair(self)
+        self.pin = acquisition._DescriptorPin.capture(self.control.fileno())
+        self.action = matched_command(acquisition._boottime())
+        self.ledger = IssuerLedger(self, self.action, self.request)
+
+    def continuation(self):
+        return acquisition._IssuerContinuation(
+            self.action, self.control, self.pin, self.ledger, self.ledger.fence,
+        )
+
+    def issuer_binding(self):
+        return acquisition._IssuerBootstrapBinding(
+            request_wire=self.request, request_nonce="11" * 32, approval=self.approval,
+            expected_attempt_id=self.approval.attempt_id,
+            workspace_id="workspace-fixture", seat_id="seat-fixture", foreground_generation="foreground-fixture",
+            boot_id="boot-fixture", resume_epoch="resume-fixture", currentness_epoch="currentness-fixture",
+            issuer_identity_sha256="33" * 32, frontend_action_sha256="44" * 32,
+            workspace_sha256="55" * 32, continuity_sha256="66" * 32,
+            grant_sha256="e017357409614e2597f5269be5f163e9d603332bb25028a6fb30c56b9548770f",
+            state_sequence=4, lease_deadline_boottime_ns=900, issued_boottime_ns=80, cutoff_boottime_ns=950,
+        )
+
+    def issuer_matches(self, binding, *, request=None, grant=None, observed=90):
+        return acquisition._issuer_bootstrap_matches(
+            binding, self.request if request is None else request,
+            self.grant_wire if grant is None else grant, observed,
+        )
+
+    def test_retained_bare_bootstrap_is_a_repeatable_comparison(self):
+        binding = self.issuer_binding()
+        self.assertNotIn(binding.expected_attempt_id, repr(binding))
+        self.assertNotIn(binding.grant_sha256, repr(binding))
+        with patch.object(acquisition, "_boottime", side_effect=AssertionError):
+            for _ in range(2):
+                self.assertIs(self.issuer_matches(binding), True)
+        with patch.object(acquisition, "_invocation_fields_digest", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.issuer_matches(binding)
+        with patch.object(acquisition, "_invocation_fields_digest", side_effect=AttributeError):
+            with self.assertRaises(AttributeError):
+                self.issuer_matches(binding)
+
+    def test_issuer_compares_each_recommitted_grant_field(self):
+        binding = self.issuer_binding()
+        alternate = encode_ordinary_launch_intent(parse_ordinary_launch_args(("--mini",))).decode("ascii")
+        for name, original in self.grant_fields.items():
+            if name == "version":
+                continue
+            with self.subTest(field=name):
+                if name == "intent_record":
+                    value = alternate
+                elif type(original) is int:
+                    value = original + 1
+                elif name.endswith("_sha256") or name == "request_nonce":
+                    value = "da" * 32
+                else:
+                    value = "alternate"
+                wire = self.packet(acquisition._BOOTSTRAP_GRANT, self.grant_fields | {name: value})
+                rebound = replace(binding, grant_sha256=json.loads(wire)[acquisition._BOOTSTRAP_GRANT.commitment])
+                self.assertIs(self.issuer_matches(rebound, grant=wire), False)
+
+    def test_issuer_requires_original_request_and_approved_intent(self):
+        binding = self.issuer_binding()
+        narrowed = parse_ordinary_launch_args(("--mini",))
+        other = replace(self.approval, intent=narrowed)
+        self.assertFalse(self.issuer_matches(replace(binding, approval=other)))
+        nonce = "ba" * 32
+        request = self.packet(acquisition._BOOTSTRAP_REQUEST, {
+            "version": 1, "request_nonce": nonce, "intent_record": self.intent_bytes.decode("ascii"),
+        })
+        wire = self.packet(acquisition._BOOTSTRAP_GRANT, {
+            **self.grant_fields, "request_nonce": nonce, "request_sha256": json.loads(request)["request_sha256"],
+        })
+        rebound = replace(binding, grant_sha256=json.loads(wire)[acquisition._BOOTSTRAP_GRANT.commitment])
+        self.assertFalse(self.issuer_matches(rebound, request=request, grant=wire))
+        rebound = replace(rebound, request_wire=request)
+        self.assertFalse(self.issuer_matches(rebound, request=request, grant=wire))
+        self.assertTrue(self.issuer_matches(replace(rebound, request_nonce=nonce), request=request, grant=wire))
+        wrong_domain = replace(binding, grant_sha256=sha256(self.grant_wire).hexdigest())
+        self.assertFalse(self.issuer_matches(wrong_domain))
+        self.assertFalse(self.issuer_matches(replace(binding, approval=replace(self.approval, attempt_id="other"))))
+
+    def test_issuer_only_accepts_exact_records(self):
+        binding = self.issuer_binding()
+        for invalid in (
+            None, object.__new__(type(binding)), replace(binding, request_wire=bytearray(self.request)),
+            replace(binding, approval=object.__new__(type(self.approval))), replace(binding, approval=None),
+            replace(binding, approval=replace(self.approval, intent=object.__new__(type(self.approval.intent)))),
+            replace(binding, approval=replace(self.approval, attempt_id=None)),
+            replace(binding, approval=replace(self.approval, device=True)),
+            replace(binding, approval=replace(self.approval, inode=0)),
+            replace(binding, request_nonce=None), replace(binding, state_sequence=True),
+            replace(binding, workspace_id=type("Alias", (str,), {})(binding.workspace_id)),
+        ):
+            self.assertIs(self.issuer_matches(invalid), False)
+        for raw in (self.request, self.grant_wire):
+            for invalid in (
+                bytearray(raw), raw + b" ", b"x" * 4097, b'{"version":1,' + raw[1:], raw[:-1] + b',"extra":1}',
+                raw.replace(b'"version":1', b'"version":true', 1), raw.replace(b'default', b'unknown'),
+                json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":")).encode("ascii"),
+            ):
+                kwargs = {"request": invalid} if raw is self.request else {"grant": invalid}
+                self.assertIs(self.issuer_matches(binding, **kwargs), False)
+
+    def test_issuer_checks_every_clock_bound(self):
+        binding = self.issuer_binding()
+        for invalid in (True, 0, -1, acquisition._U64_MAX + 1):
+            for name in ("issued_boottime_ns", "cutoff_boottime_ns", "lease_deadline_boottime_ns"):
+                self.assertFalse(self.issuer_matches(replace(binding, **{name: invalid})))
+            approval = replace(self.approval, deadline_boottime_ns=invalid)
+            self.assertFalse(self.issuer_matches(replace(binding, approval=approval)))
+            self.assertFalse(self.issuer_matches(binding, observed=invalid))
+        self.assertFalse(self.issuer_matches(binding, observed=79))
+        self.assertTrue(self.issuer_matches(binding, observed=80))
+        self.assertTrue(self.issuer_matches(binding, observed=899))
+        self.assertFalse(self.issuer_matches(binding, observed=900))
+        self.assertFalse(self.issuer_matches(replace(binding, cutoff_boottime_ns=90)))
+        self.assertTrue(self.issuer_matches(replace(binding, cutoff_boottime_ns=91)))
+        for lease, expected in ((1000, True), (1001, False)):
+            wire = self.packet(acquisition._BOOTSTRAP_GRANT, self.grant_fields | {"lease_deadline_boottime_ns": lease})
+            retained = replace(
+                binding, lease_deadline_boottime_ns=lease,
+                grant_sha256=json.loads(wire)[acquisition._BOOTSTRAP_GRANT.commitment],
+            )
+            self.assertIs(self.issuer_matches(retained, grant=wire), expected)
+
+    def test_issuer_checks_sequence_headroom_and_device_zero(self):
+        for sequence, expected in ((acquisition._U64_MAX - 2, True), (acquisition._U64_MAX - 1, False)):
+            wire = self.packet(acquisition._BOOTSTRAP_GRANT, {
+                **self.grant_fields, "state_sequence": sequence, "data_socket_device": 0,
+            })
+            binding = replace(
+                self.issuer_binding(), state_sequence=sequence,
+                grant_sha256=json.loads(wire)[acquisition._BOOTSTRAP_GRANT.commitment],
+                approval=replace(self.approval, device=0),
+            )
+            self.assertIs(self.issuer_matches(binding, grant=wire), expected)
+            bad_device = replace(binding.approval, device=False)
+            self.assertFalse(self.issuer_matches(replace(binding, approval=bad_device), grant=wire))
+
+    def test_installed_driver_takes_the_issuer_grant(self):
+        policy = self._self_issuer_policy(acquisition._ControlNative())
+        receipt = Mock(side_effect=lambda _: acquisition._NativePeerPidfdReceipt(
+            acquisition._PidfdState.INSTALLED, os.pidfd_open(os.getpid()), 4,
+        ))
+        bootstrap = acquisition._InstalledAcquisition(policy, receipt)
+        def issue():
+            self.control.settimeout(2)
+            raw = self.control.recv(1025)
+            self.control.setblocking(False)
+            self.ledger.raw = raw
+            self.continuation().run(raw)
+            binding = self.ledger.binding
+            peer = self.ledger.pair.retained
+            self.assertEqual(self.ledger.pair.client.fileno(), -1)
+            self.control.settimeout(2)
+            peer.settimeout(2)
+            self.receipt = parent_entry._EntryTransferReceipt(
+                binding.expected_attempt_id, binding.approval.approval_sha256,
+            )
+            self.authorize_transfer(peer, binding)
+
+        with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+            acquisition, "_connect_protected_issuer", return_value=self.remote,
+        ), ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(issue)
+            handoff = bootstrap.acquire(())
+            try:
+                scope = handoff.entry_scope()
+                self.assertEqual(scope.approval, self.ledger.binding.approval)
+                owner = SimpleNamespace(
+                    require_current=handoff.currentness.require_current,
+                    confirm_transfer=handoff.currentness.confirm_transfer,
+                    observe_terminal=Mock(side_effect=lambda *a, **k: self.observe_live_terminal(scope, *a, **k)),
+                    confirm_terminal=Mock(return_value=None),
+                )
+                driver = installed_client._InstalledOrdinaryClient(scope, owner)
+                self.assertIs(driver.run(()), installed_client._InstalledOutcome.COMPLETED)
+                pending.result(timeout=3)
+                self.assertEqual(self.ledger.audit, ["consume", "allocate", "adopt", "authorize", "publish"])
+                self.assertEqual(self.ledger.pair.retained.recv(1), b"")
+                owner.confirm_terminal.assert_called_once()
+            finally:
+                self.assertTrue(handoff.currentness.close())
+
+    def authorize_transfer(self, data_peer, binding):
+        issuer = self.control
+        request = json.loads(self.ledger.raw)
+        grant = {
+            "request_nonce": binding.request_nonce, "request_sha256": request["request_sha256"],
+            "grant_sha256": binding.grant_sha256, "attempt_id": binding.expected_attempt_id,
+            "approval_sha256": binding.approval.approval_sha256,
+            "issuer_identity_sha256": binding.issuer_identity_sha256, "currentness_epoch": binding.currentness_epoch,
+            "resume_epoch": binding.resume_epoch, "data_socket_device": binding.approval.device,
+            "data_socket_inode": binding.approval.inode, "intent_record": request["intent_record"],
+            "invocation_sha256": installed_client._invocation_fields_digest(
+                self.intent_bytes, binding.expected_attempt_id, binding.approval.approval_sha256,
+                (binding.workspace_id, binding.seat_id, binding.foreground_generation, binding.boot_id, binding.resume_epoch),
+            ),
+            "lease_deadline_boottime_ns": binding.lease_deadline_boottime_ns,
+        }
+        pre = acquisition._decode_wire(acquisition._PRE_CHALLENGE, issuer.recv(2049))
+        self.assertIsNotNone(pre)
+        lineage = {key: grant[key] for key in acquisition._LINEAGE}
+        evaluated = acquisition._boottime()
+        current = {
+            "version": 1, "kind": "current", "phase": "pre_transfer", **lineage,
+            "challenge_nonce": pre["challenge_nonce"], "state_sequence": 2, "evaluated_boottime_ns": evaluated,
+            "lease_deadline_boottime_ns": grant["lease_deadline_boottime_ns"], "send_fence_id": "fence-fixture",
+        }
+        current["send_fence_sha256"] = acquisition._expected_fence(grant, current)
+        issuer.sendall(self.packet(acquisition._CURRENT, current))
+        accepted = data_peer.recv(129)
+        consumed_at = acquisition._boottime()
+        self.assertEqual(accepted, self.intent_bytes)
+        post = acquisition._decode_wire(acquisition._POST_CHALLENGE, issuer.recv(2049))
+        self.assertIsNotNone(post)
+        self.assertEqual(post["consumed_send_fence_sha256"], current["send_fence_sha256"])
+        self.assertEqual(post["transfer_receipt_sha256"], acquisition._transfer_commitment(grant, current, self.receipt))
+        info = os.fstat(data_peer.fileno())
+        issuer.sendall(self.packet(acquisition._CONSUMED, {
+            "version": 1, "kind": "consumed", "phase": "post_transfer", **lineage,
+            "challenge_nonce": post["challenge_nonce"], "state_sequence": 3,
+            "evaluated_boottime_ns": acquisition._boottime(), "lease_deadline_boottime_ns": current["lease_deadline_boottime_ns"],
+            "consumed_send_fence_sha256": current["send_fence_sha256"], "consumed_at_boottime_ns": consumed_at,
+            "client_endpoint_device": grant["data_socket_device"], "client_endpoint_inode": grant["data_socket_inode"],
+            "issuer_data_peer_device": info.st_dev, "issuer_data_peer_inode": info.st_ino,
+            "accepted_request_sha256": sha256(accepted).hexdigest(), "transfer_receipt_sha256": post["transfer_receipt_sha256"],
+        }))
+
+    def test_distinct_binary_commitments(self):
+        action = matched_command(1)
+        record = json.loads(self.request)
+        digest = action.bind(self.request, record)
+        self.assertEqual(digest, "e74618892e25f1593d85ca8abcd4a9d376d568a838a4c86aafc2963699a285ac")
+        pair = acquisition._IssuerPair(
+            "attempt-fixture", self.control, self.remote, replace(self.pin, device=3, inode=71), self.pin,
+        )
+        self.assertEqual(pair.approve(action, digest).approval_sha256,
+                         "9ee72ef38fd5bd6f23b787a4b6b672b95d1e86f391156921c08f26d54aebe1de")
+        for field in fields(action):
+            name = field.name
+            if name in ("matched_ns", "intent_record"):
+                continue
+            value = getattr(action, name)
+            if type(value) is int:
+                changed = value + 1
+            else:
+                changed = "cc" * 32 if name.endswith("_sha256") else value + "x"
+            with self.subTest(name=name):
+                other = replace(action, **{name: changed})
+                self.assertNotEqual(other.bind(self.request, record), digest)
+        for name in ("request_nonce", "request_sha256"):
+            self.assertNotEqual(action.bind(self.request, {**record, name: "00" * 32}), digest)
+        self.assertNotEqual(action.bind(self.request + b" ", record), digest)
+
+    def test_no_authority_from_wire(self):
+        for argv in (("--no-mini",), ("--mini",), ("--provider", "google")):
+            with self.subTest(argv=argv):
+                raw = acquisition._bootstrap_request(argv)
+                self.ledger.raw = raw
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                    self.continuation().run(raw)
+        for raw in (b"", b"x" * 1025, self.request + self.request, self.request, acquisition._bootstrap_request(())):
+            self.ledger.raw = b""
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                self.continuation().run(raw)
+        self.assertIsNone(self.ledger.pair)
+        self.assertNotIn("consume", self.ledger.audit)
+
+    def test_attempt_spent_and_no_unrelated_data_before_adoption(self):
+        owner = self.continuation()
+        owner.run(self.request)
+        self.assertEqual(self.ledger.binding.state_sequence, 1)
+        self.assertEqual(self.ledger.binding.approval.deadline_boottime_ns, self.action.submitted_ns + 285_000_000_000)
+        self.assertEqual(self.ledger.binding.lease_deadline_boottime_ns,
+                         self.ledger.binding.issued_boottime_ns + 2_000_000_000)
+        self.assertNotIn(self.action.workspace_id, repr(self.action))
+        with self.assertRaises(BlockingIOError):
+            self.ledger.pair.retained.recv(1)
+        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            owner.run(self.request)
+        self.assertEqual(self.ledger.audit, ["consume", "allocate", "adopt", "authorize", "publish"])
+
+    def test_before_consume_rejections(self):
+        now = self.action.submitted_ns
+        for changes in (
+            dict(issuer_generation=True), dict(event_ordinal=0), dict(operator_id=""), dict(peer_sha256="x"),
+            dict(matched_ns=now - 1), dict(authority_expiry_ns=now), dict(submitted_ns=2**64 - 2),
+        ):
+            with self.subTest(changes=changes):
+                self.action = replace(matched_command(now), **changes)
+                self.ledger = IssuerLedger(self, self.action, self.request)
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                    self.continuation().run(self.request)
+                self.assertEqual(self.ledger.audit, ["abort"])
+
+    def test_strict_time_at_each_effect(self):
+        for index, limit in ((0, 250_000_000), (1, 5_000_000_000), (2, 5_000_000_000),
+                             (3, 5_000_000_000), (4, 2_000_000_000), (5, 2_000_000_000),
+                             (6, 2_000_000_000), (7, 2_000_000_000), (2, -1)):
+            now = self.action.submitted_ns
+            self.ledger = IssuerLedger(self, self.action, self.request)
+            with self.subTest(index=index, limit=limit), patch.object(
+                acquisition, "_boottime", side_effect=[now] * index + [now + limit],
+            ), self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                self.continuation().run(self.request)
+            self.assertEqual(self.ledger.failed.name, "SENT" if index == 7 else "UNSENT")
+            self.assertNotIn("publish", self.ledger.audit)
+
+    def test_expiry_clamps_all_terms(self):
+        expiry = self.action.submitted_ns + 1_000_000_000
+        self.action = replace(self.action, authority_expiry_ns=expiry)
+        self.ledger.expected = self.action
+        self.continuation().run(self.request)
+        bound = self.ledger.binding
+        self.assertEqual(bound.approval.deadline_boottime_ns, expiry)
+        self.assertEqual(bound.lease_deadline_boottime_ns, expiry)
+        self.assertEqual(bound.cutoff_boottime_ns, expiry)
+
+    def test_crossed_registration_and_competing_owner(self):
+        for key in ("peer_sha256", "render_sha256", "currentness_epoch", "effective_policy_sha256"):
+            with self.subTest(key=key):
+                self.ledger = IssuerLedger(self, replace(self.action, **{key: "00" * 32}), self.request)
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                    self.continuation().run(self.request)
+                self.assertEqual(self.ledger.audit, ["abort"])
+        self.ledger = IssuerLedger(self, self.action, self.request)
+        owner = self.continuation()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(owner.run, self.request)
+            self.assertIsInstance(future.exception(timeout=2), installed_client.OrdinaryInstalledClientRefused)
+        self.assertFalse(self.ledger.audit)
+        owner.run(self.request)
+        self.assertEqual(self.ledger.audit.count("publish"), 1)
+
+    def test_reentrant_consumer_cannot_publish(self):
+        owner = self.continuation()
+        consume = self.ledger.consume
+
+        def nested(*args):
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                owner.run(self.request)
+            return consume(*args)
+
+        with patch.object(self.ledger, "consume", side_effect=nested), self.assertRaises(
+            installed_client.OrdinaryInstalledClientRefused,
+        ):
+            owner.run(self.request)
+        self.assertEqual(self.ledger.audit, ["consume", "abort"])
+
+    def test_interrupt_at_each_effect_preserves_first_failure(self):
+        for step in ("current", "consume", "allocate", "adopt", "authorize", "publish"):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+            first = KeyboardInterrupt()
+            owner = self.continuation()
+            with self.subTest(step=step), patch.object(self.ledger, step, side_effect=first), patch.object(
+                self.ledger, "abort", side_effect=SystemExit(),
+            ) as abort, self.assertRaises(KeyboardInterrupt) as raised:
+                owner.run(self.request)
+            self.assertIs(raised.exception, first)
+            expected = {"adopt": "PAIR_UNCERTAIN", "publish": "PUBLISH_UNCERTAIN"}
+            self.assertEqual(abort.call_args.args[0].name, expected.get(step, "UNSENT"))
+            if step == "adopt":
+                for endpoint in abort.call_args.args[1]:
+                    endpoint.close()
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                owner.run(self.request)
+
+    def test_send_uncertainty_never_retried(self):
+        for outcome in (0, -1, InterruptedError(), KeyboardInterrupt()):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+            send = Mock(side_effect=[outcome])
+            owner = self.continuation()
+            with self.subTest(outcome=outcome), patch.object(acquisition, "_prepare_issuer_grant", return_value=send):
+                with self.assertRaises((installed_client.OrdinaryInstalledClientRefused, InterruptedError, KeyboardInterrupt)):
+                    owner.run(self.request)
+                self.assertEqual(self.ledger.failed.name, "UNCERTAIN")
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                    owner.run(self.request)
+                send.assert_called_once_with()
+                self.assertNotIn("publish", self.ledger.audit)
+
+    def test_revoke_during_send_keeps_data_gate_shut(self):
+        original = acquisition._prepare_issuer_grant
+
+        def interpose(*args):
+            send = original(*args)
+
+            def revoke():
+                self.assertFalse(self.ledger.fence.locked())
+                self.ledger.live = False
+                return send()
+
+            return revoke
+
+        with patch.object(acquisition, "_prepare_issuer_grant", side_effect=interpose), self.assertRaises(
+            installed_client.OrdinaryInstalledClientRefused,
+        ):
+            self.continuation().run(self.request)
+        self.assertEqual(self.ledger.failed.name, "SENT")
+        self.assertNotIn("publish", self.ledger.audit)
+        self.assertEqual(self.ledger.pair.client.fileno(), -1)
+
+    def test_immediate_fd_reuse_is_unrelated(self):
+        close = socket.socket.close
+        reused = []
+
+        def reuse(endpoint):
+            number = endpoint.fileno()
+            close(endpoint)
+            if endpoint is self.ledger.pair.client:
+                other = os.open(os.devnull, os.O_RDONLY)
+                self.addCleanup(os.close, other)
+                self.assertEqual(number, other)
+                reused.append(other)
+
+        with patch.object(socket.socket, "close", reuse):
+            self.continuation().run(self.request)
+        self.assertEqual(self.ledger.audit[-1], "publish")
+        self.assertEqual(len(reused), 1)
+        self.assertEqual(os.read(reused[0], 1), b"")
+
+    def test_close_uncertainty_retains_hold(self):
+        close = socket.socket.close
+        for error in (OSError(), KeyboardInterrupt()):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+            calls = []
+
+            def fault(endpoint):
+                calls.append(endpoint)
+                close(endpoint)
+                raise error
+
+            with self.subTest(error=error), patch.object(socket.socket, "close", fault), self.assertRaises(
+                KeyboardInterrupt if isinstance(error, KeyboardInterrupt) else installed_client.OrdinaryInstalledClientRefused,
+            ):
+                self.continuation().run(self.request)
+            self.assertEqual(calls, [self.ledger.pair.client])
+            self.assertEqual(self.ledger.failed.name, "SENT_CUSTODY_UNCERTAIN")
+            self.assertNotIn("publish", self.ledger.audit)
+
+    def test_endpoint_confusion_stops_before_send(self):
+        capture = acquisition._IssuerPair.capture
+        for crossed in ("client_pin", "retained_pin"):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+
+            def wrong_pair(*args):
+                return replace(capture(*args), **{crossed: self.pin})
+
+            with self.subTest(pin=crossed), patch.object(
+                acquisition._IssuerPair, "capture", side_effect=wrong_pair,
+            ), self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                self.continuation().run(self.request)
+            self.assertEqual(self.ledger.audit, ["consume", "allocate", "abort"])
+            self.assertIsNone(self.ledger.pending)
+
+    def test_recomputed_grant_terms_before_send(self):
+        issue = acquisition._issue_bootstrap
+        for changed in ("lease_deadline_boottime_ns", "issued_boottime_ns", "cutoff_boottime_ns", "state_sequence",
+                        "grant_sha256", "frontend_action_sha256"):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+
+            def tamper(*args):
+                binding, wire = issue(*args)
+                value = getattr(binding, changed)
+                return replace(binding, **{changed: value + 1 if type(value) is int else "dd" * 32}), wire
+
+            with self.subTest(changed=changed), patch.object(
+                acquisition, "_issue_bootstrap", side_effect=tamper,
+            ), self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                self.continuation().run(self.request)
+            self.assertEqual(self.ledger.audit, ["consume", "allocate", "adopt", "abort"])
+
+    def test_canonical_modes_and_narrowing(self):
+        grants = set()
+        for argv in ((), ("--no-mini",), ("--mini",), ("--provider", "google")):
+            self.action = matched_command(acquisition._boottime(), argv)
+            raw = acquisition._bootstrap_request(argv)
+            self.ledger = IssuerLedger(self, self.action, raw)
+            self.continuation().run(raw)
+            grants.add(self.ledger.binding.frontend_action_sha256)
+            self.assertEqual(self.ledger.binding.approval.intent, parse_ordinary_launch_args(argv))
+        self.assertEqual(len(grants), 4)
+
+    def test_replay_loses_atomic_consume(self):
+        self.ledger.spent = True
+        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            self.continuation().run(self.request)
+        self.assertEqual(self.ledger.audit, ["abort"])
+
+    def test_privately_held_readback_differs(self):
+        self.ledger.raw = acquisition._bootstrap_request(())
+        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            self.continuation().run(self.request)
+        self.assertFalse(self.ledger.spent)
+
+    def test_wrong_control_socket_is_inert(self):
+        self.pin = acquisition._DescriptorPin.capture(self.remote.fileno())
+        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            self.continuation().run(self.request)
+        self.assertEqual(self.ledger.audit, ["abort"])
+
+    def test_only_complete_ledger_and_native_fence(self):
+        for name in ("adopt", "consume", "abort", "publish", "current", "authorize", "allocate", "fence"):
+            with self.subTest(name=name), patch.object(self.ledger, name, None), self.assertRaises(
+                installed_client.OrdinaryInstalledClientRefused,
+            ):
+                self.continuation()
+        for attr in ("action", "pin"):
+            empty = object.__new__(type(getattr(self, attr)))
+            with patch.object(self, attr, empty), self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                self.continuation()
+        self.assertFalse(self.ledger.audit)
+
+    def test_full_horizon_checked_before_consume(self):
+        expired = replace(self.action, authority_expiry_ns=self.action.submitted_ns)
+        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            expired.deadline(5_000_000_000)
+        now = 2**64 - 100_000_000_000
+        self.action = replace(self.action, submitted_ns=now, matched_ns=now, authority_expiry_ns=2**64 - 1)
+        self.ledger.expected = self.action
+        with patch.object(acquisition, "_boottime", return_value=now), self.assertRaises(
+            installed_client.OrdinaryInstalledClientRefused,
+        ):
+            self.continuation().run(self.request)
+        self.assertEqual(self.ledger.audit, ["abort"])
+
+    def test_only_an_attempt_id_enters_pair_creation(self):
+        for invalid in (None, "", (self.control, self.remote), True):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+            with self.subTest(value=invalid), patch.object(self.ledger, "allocate", return_value=invalid), patch.object(
+                socket, "socketpair",
+            ) as create, self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                self.continuation().run(self.request)
+            create.assert_not_called()
+            self.assertIsNone(self.ledger.pair)
+
+    def test_local_close_must_actually_detach(self):
+        with patch.object(socket.socket, "close", autospec=True) as close, self.assertRaises(
+            installed_client.OrdinaryInstalledClientRefused,
+        ):
+            self.continuation().run(self.request)
+        close.assert_called_once_with(self.ledger.pair.client)
+        self.assertGreaterEqual(self.ledger.pair.client.fileno(), 3)
+        self.assertEqual(self.ledger.failed.name, "SENT_CUSTODY_UNCERTAIN")
+        self.assertNotIn("publish", self.ledger.audit)
+
+    def test_pre_adoption_cleanup_attempts_both_ends_once(self):
+        close = socket.socket.close
+        calls = []
+
+        def interrupted(endpoint):
+            calls.append(endpoint)
+            close(endpoint)
+            if len(calls) == 1:
+                raise KeyboardInterrupt()
+
+        with patch.object(acquisition._IssuerPair, "capture", side_effect=OSError("private")), patch.object(
+            socket.socket, "close", interrupted,
+        ), self.assertRaises(installed_client.OrdinaryInstalledClientRefused) as raised:
+            self.continuation().run(self.request)
+        self.assertNotIn("private", str(raised.exception))
+        self.assertEqual(self.ledger.failed.name, "PAIR_UNCERTAIN")
+        self.assertEqual(tuple(calls), self.ledger.pending)
+        self.assertEqual([endpoint.fileno() for endpoint in calls], [-1, -1])
+        self.assertIsNone(self.ledger.pair)
+
+    def test_unknown_adoption_never_closes_a_possible_ledger_handle(self):
+        for result in (False, 1, None):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+            adopt = self.ledger.adopt
+
+            def uncertain(pair):
+                adopt(pair)
+                return result
+
+            with self.subTest(result=result), patch.object(self.ledger, "adopt", side_effect=uncertain), self.assertRaises(
+                installed_client.OrdinaryInstalledClientRefused,
+            ):
+                self.continuation().run(self.request)
+            self.assertEqual(self.ledger.failed.name, "PAIR_UNCERTAIN")
+            self.assertEqual(self.ledger.pending, (self.ledger.pair.client, self.ledger.pair.retained))
+            self.assertTrue(all(sock.fileno() >= 3 for sock in self.ledger.pending))
+            self.assertNotIn("authorize", self.ledger.audit)
+
+    def test_pair_requires_quiet_live_local_ends(self):
+        for case in ("client", "retained", "shutdown", "closed", "credentials"):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+            adopt = self.ledger.adopt
+
+            def changed(pair):
+                adopt(pair)
+                if case == "shutdown":
+                    pair.client.shutdown(socket.SHUT_WR)
+                elif case == "closed":
+                    pair.retained.close()
+                elif case == "credentials":
+                    self.enterContext(patch.object(os, "getuid", return_value=os.getuid() + 1))
+                else:
+                    getattr(pair, case).send(b"x")
+                return True
+
+            with self.subTest(case=case), patch.object(self.ledger, "adopt", side_effect=changed), self.assertRaises(
+                installed_client.OrdinaryInstalledClientRefused,
+            ):
+                self.continuation().run(self.request)
+            self.assertEqual(self.ledger.audit, ["consume", "allocate", "adopt", "abort"])
+
+    def test_staged_sender_rejects_bad_frames_and_native_slots(self):
+        send = acquisition._prepare_issuer_grant
+        for control, wire, data in ((2, self.grant_wire, 4), (3, self.grant_wire, 3), (3, self.grant_wire, False),
+                                    (3, self.grant_wire + b" ", 4), (3, bytes(4097), 4)):
+            with self.subTest(control=control, data=data), self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                send(control, wire, data)
+        with patch.object(socket, "CMSG_SPACE", return_value=32), self.assertRaises(
+            installed_client.OrdinaryInstalledClientRefused,
+        ):
+            self.continuation().run(self.request)
+        self.assertEqual(self.ledger.audit, ["consume", "allocate", "abort"])
+
+    def test_publish_ambiguity_or_reentry_preserves_known_delivery(self):
+        for result in (False, None, 1, True):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+            owner = self.continuation()
+            publish = self.ledger.publish
+
+            def callback(binding, pair):
+                publish(binding, pair)
+                if result is True:
+                    with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                        owner.run(self.request)
+                return result
+
+            with self.subTest(result=result), patch.object(self.ledger, "publish", side_effect=callback), self.assertRaises(
+                installed_client.OrdinaryInstalledClientRefused,
+            ):
+                owner.run(self.request)
+            self.assertEqual(self.ledger.failed.name, "PUBLISHED" if result is True else "PUBLISH_UNCERTAIN")
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                owner.run(self.request)
+            self.assertEqual(self.ledger.audit.count("publish"), 1)
+
+    def test_known_send_stopped_before_publication(self):
+        policy = self._self_issuer_policy(acquisition._ControlNative())
+        receipt = Mock(side_effect=lambda _: acquisition._NativePeerPidfdReceipt(
+            acquisition._PidfdState.INSTALLED, os.pidfd_open(os.getpid()), 4,
+        ))
+        bootstrap = acquisition._InstalledAcquisition(policy, receipt)
+        acquired = Event()
+        prepare = acquisition._prepare_issuer_grant
+
+        def issue():
+            self.control.settimeout(2)
+            raw = self.control.recv(1025)
+            self.control.setblocking(False)
+            self.ledger.raw = raw
+            grant = {}
+
+            def stage(control, wire, client):
+                grant.update(json.loads(wire))
+                send = prepare(control, wire, client)
+
+                def revoke():
+                    self.ledger.live = False
+                    return send()
+
+                return revoke
+
+            with patch.object(acquisition, "_prepare_issuer_grant", side_effect=stage), self.assertRaises(
+                installed_client.OrdinaryInstalledClientRefused,
+            ):
+                self.continuation().run(raw)
+            self.assertEqual(self.ledger.failed.name, "SENT")
+            self.assertNotIn("publish", self.ledger.audit)
+            self.assertTrue(acquired.wait(2))
+            self.control.sendall(self.packet(acquisition._STOP, {
+                "version": 1, "kind": "stop", "phase": "async_stop",
+                **{key: grant[key] for key in acquisition._LINEAGE},
+                "state_sequence": 2, "stopped_boottime_ns": acquisition._boottime(),
+                "reason_code": "approval_revoked", "retired_send_fence_sha256": acquisition._NO_FENCE,
+            }))
+
+        with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+            acquisition, "_connect_protected_issuer", return_value=self.remote,
+        ), ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(issue)
+            handoff = bootstrap.acquire(())
+            try:
+                acquired.set()
+                pending.result(timeout=3)
+                self.assertTrue(handoff.stop.wait(1))
+                self.assertIs(handoff.currentness._state.phase, acquisition._ControlPhase.STOPPED)
+            finally:
+                self.assertTrue(handoff.currentness.close_parent(handoff.connection, handoff.approval, None, False))
+                self.assertTrue(handoff.currentness.close())
+            self.assertIsNone(acquisition._PROCESS_OWNED)
