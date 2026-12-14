@@ -293,6 +293,13 @@ class _ReplacementDeliveryPins(_Redacted):
     read_switch: Callable[[int], _SwitchReadback]
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _ReplacementProof(_Redacted):
+    pins: _ReplacementDeliveryPins
+    written: dispatch._SuccessorWriteReceipt
+    permit: dispatch._SuccessorPermit
+
+
 def _authority(value):
     _require(type(value) is _Authority and value.authorized is True)
     _require(all(_opaque_id(part) for part in (
@@ -755,7 +762,7 @@ def _verify_settlement(settlement: _Settlement, receipt: dispatch._FirstWriteRec
 
 def _verify_fixed_reply(pins: _Pins, profile: _Profile, receipt: dispatch._FirstWriteReceipt,
                         accepted: turn._AcceptedSpend, completion: _Completion, transfer: str,
-                        now: _BootMoment, *, replacement=None, written=None, permit=None,
+                        now: _BootMoment, *, replacement: _ReplacementProof | None = None,
                         ) -> result._MatchedTextResult:
     origin = result._HeldTextResultOrigin(
         receipt, receipt.recorded_reservation, accepted, transfer, pins.first_pins.cutoff,
@@ -765,8 +772,10 @@ def _verify_fixed_reply(pins: _Pins, profile: _Profile, receipt: dispatch._First
     if replacement is None:
         matched = result._match_initial_text_result(origin, completion.application, completion.native, now)
     else:
+        _require(type(replacement) is _ReplacementProof)
         matched = result._match_replacement_text_result(
-            origin, completion.application, completion.native, now, written, permit, replacement.provenance,
+            origin, completion.application, completion.native, now,
+            replacement.written, replacement.permit, replacement.pins.provenance,
         )
     _require((completion.application.observed.text, completion.native.observed.text,
               matched.text_size, matched.text_sha256) == (_OK, _OK, len(_OK), sha256(_OK).hexdigest()))
@@ -932,15 +941,14 @@ def _verify_completion(pins: _Pins, profile: _Profile, receipt: dispatch._FirstW
                        accepted: turn._AcceptedSpend,
                        terminal: turn._Terminal, settlement: _Settlement, completion: _Completion,
                        window: charge._PublicationWindow, preconfirm: _BootMoment, now: _BootMoment,
-                       intent: reserve.ReservationIntent, transfer: str, *, replacement=None,
-                       written=None, permit=None) -> tuple[result._MatchedTextResult, _Sealed]:
+                       intent: reserve.ReservationIntent, transfer: str, *,
+                       replacement: _ReplacementProof | None = None) -> tuple[result._MatchedTextResult, _Sealed]:
     _require(_terminal(completion) == terminal)
     _verify_settlement(settlement, receipt, accepted, terminal, transfer)
     matched = _verify_fixed_reply(
-        pins, profile, receipt, accepted, completion, transfer, now,
-        replacement=replacement, written=written, permit=permit,
+        pins, profile, receipt, accepted, completion, transfer, now, replacement=replacement,
     )
-    switch_cutoff = None if replacement is None else replacement.provenance.switch_pins.cutoff
+    switch_cutoff = None if replacement is None else replacement.pins.provenance.switch_pins.cutoff
     _verify_disposal(pins, receipt, accepted, terminal, completion, preconfirm, switch_cutoff=switch_cutoff)
     measured = completion.charge
     computed = _build_charge(pins, receipt, intent, terminal, matched.usage, measured)
@@ -949,7 +957,7 @@ def _verify_completion(pins: _Pins, profile: _Profile, receipt: dispatch._FirstW
     transition = _verify_publication(measured, settlement, run, computed, terminal)
     _verify_pair(measured, settlement, transition, computed)
     if replacement is not None:
-        _verify_replacement_publication(replacement, intent, measured, run, transition)
+        _verify_replacement_publication(replacement.pins, intent, measured, run, transition)
     return matched, _Sealed(run, transition, computed, run.committed)
 
 
@@ -1384,12 +1392,12 @@ class _WorkerDelivery:
             if self._replacement is not None:
                 self._pull_switch()
         now = self._checkpoint()
-        replacement_checks = {} if self._replacement is None else {
-            "replacement": self._replacement, "written": self._written, "permit": self._permit,
-        }
+        proof = None if self._replacement is None else _ReplacementProof(
+            self._replacement, self._written, self._permit,
+        )
         matched, sealed = _verify_completion(
             self._pins, self._profile, receipt, accepted, terminal, settlement, completion, window,
-            preconfirm, now, prepared.held.intent, transfer, **replacement_checks,
+            preconfirm, now, prepared.held.intent, transfer, replacement=proof,
         )
         with self._guards():
             self._current()
