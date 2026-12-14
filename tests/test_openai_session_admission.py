@@ -1,10 +1,11 @@
 """Portable coverage for the private managed launch handoff. No Podman or provider traffic."""
 
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
-from dataclasses import replace
+from dataclasses import fields, replace
 import dis
 import fcntl
 from functools import partial
+from hashlib import sha256
 import io
 import json
 import os
@@ -32,8 +33,10 @@ from oc_openai import session_broker as broker
 from oc_openai.cli import StreamTerminal
 from oc_openai.managed import runtime
 from oc_openai.session_adapter import OpenAISessionAdapter
+from oc_providers import ordinary_composer as composer
+from oc_providers import ordinary_selected_route as selected_route
 from oc_providers.catalog import (
-    DiscoveryExclusionReason, DiscoveryReadiness, DiscoverySuggestionStatus, DiscoveryUiMode,
+    DiscoveryBilling, DiscoveryExclusionReason, DiscoveryReadiness, DiscoverySuggestionStatus, DiscoveryUiMode,
     LaunchRefusedError, ResolvedLaunchPlan,
     plan_interactive_launch, revalidate_interactive_launch,
 )
@@ -55,6 +58,7 @@ from oc_providers.ordinary_discovery_reader import ProfileReadback
 from oc_providers.prepared_route import PreparedRouteBinding, PreparedRouteGrant
 from oc_providers.registry import UnqualifiedProviderAdapter
 from tests import test_ordinary_discovery_reader as discovery_fixture
+from tests.test_prepared_provider_route import _ComposerCase
 
 
 def _test_slot_handle(
@@ -1784,6 +1788,194 @@ class OrdinaryAdmissionTests(unittest.TestCase):
             for target, model in ((google, discovery_fixture.MODEL), (claude, discovery_fixture.MODEL),
                                   (openai, discovery_fixture.MODEL), (openai, "Model-common"))
         )
+
+    def _discover_full_picker_profiles(self):
+        google_work = replace(discovery_fixture.GOOGLE, label="work")
+        config = discovery_fixture.CONFIG + b"""
+[providers.google.work]
+enabled = true
+auth_mode = "subscription"
+"""
+        fixture = self._protected_fixture(config=config)
+        fixture.approve(fixture.make_rule(google_work))
+        self.intent.update(sandbox=str(fixture.sandbox), lifecycle_dir=str(fixture.root / "unused-state"))
+        binding = self._binding(fixture=fixture)
+        self.assertEqual(binding.placement.ui_mode, DiscoveryUiMode.FULL)
+        self.assertEqual(self.intent["provider_filter"], "")
+        reservation, owner = self._concrete_owner(binding)
+        status, collected = self._run_with_concrete_cleanup_check(reservation, owner)
+        self.assertEqual(status, 0)
+        self.assertEqual(fixture.local.values("open"), [binding.placement])
+        self.assertEqual(fixture.local.calls[-2:], [("verify", None), ("exit", None)])
+        self.assertEqual(self._run(owner, concrete=True, expected_reads=0), (1, None))
+        return collected, binding
+
+    def _assert_picker_refusals(self, collected, held, proposal, approved, proposal_epoch):
+        context = held.context
+        copied_catalog = replace(held, catalog=replace(held.catalog))
+        malformed_row = replace(approved.row, credit="invalid")
+        variants = {
+            "withheld approval": {"approved": None},
+            "missing proposal": {"proposal": None},
+            "copied source": {"collected": replace(collected)},
+            "copied catalog": {"held": copied_catalog, "approved": replace(approved, held=copied_catalog)},
+            "copied approval display": {"approved": replace(approved, held=replace(held))},
+            "copied approval row": {"approved": replace(approved, row=replace(approved.row))},
+            "malformed approval row": {"approved": replace(approved, row=malformed_row)},
+            "missing approval fields": {"approved": object.__new__(selected_route._ApprovedPick)},
+            "missing proposal fields": {"proposal": object.__new__(selected_route._PickerProposal)},
+            "stale owner generation": {"proposal_epoch": "picker-generation-next"},
+            "other approved generation": {"approved": replace(approved, proposal_epoch="other-generation")},
+            "other approved event": {"approved": replace(approved, event_id="other-event")},
+            "sibling Google account": {"proposal": replace(proposal, scoped_provider_id="google--personal")},
+            "same label on Claude": {"proposal": replace(proposal, scoped_provider_id="claude--work")},
+            "excluded scope": {"proposal": replace(proposal, scoped_provider_id="openai--work")},
+            "unknown scope": {"proposal": replace(proposal, scoped_provider_id="google--unknown")},
+            "malformed scope": {"proposal": replace(proposal, scoped_provider_id="google/work")},
+            "oversized scope": {"proposal": replace(proposal, scoped_provider_id="google--" + "a" * 41)},
+            "case-changed scope": {"proposal": replace(proposal, scoped_provider_id="Google--work")},
+            "case-changed model": {"proposal": replace(proposal, model="Model-common")},
+            "malformed model": {"proposal": replace(proposal, model="invalid/model")},
+            "stale proposed generation": {"proposal": replace(proposal, proposal_epoch="older-generation")},
+            "crossed proposed event": {"proposal": replace(proposal, event_id="crossed-event")},
+            "malformed event": {"proposal": replace(proposal, event_id=[])},
+            "malformed context": {"proposal": replace(proposal, context=())},
+        }
+        for field, value in (
+            ("request_id", "other-request"), ("display_digest", "a" * 64), ("placement_digest", "b" * 64),
+            ("placement", replace(context.placement, ui_mode=DiscoveryUiMode.MINI)),
+            ("placement", replace(context.placement, topology="other-worker")),
+        ):
+            variants[f"crossed {field} {value}"] = {
+                "proposal": replace(proposal, context=replace(context, **{field: value})),
+            }
+        mini_context = replace(context, placement=replace(context.placement, ui_mode=DiscoveryUiMode.MINI))
+        mini_held = replace(held, context=mini_context)
+        variants["coherent Mini"] = dict(held=mini_held, approved=replace(approved, held=mini_held),
+                                        proposal=replace(proposal, context=mini_context))
+        malformed_context = replace(context, display_digest=[])
+        malformed_held = replace(held, context=malformed_context)
+        variants["coherent malformed context"] = dict(held=malformed_held,
+                                                      approved=replace(approved, held=malformed_held),
+                                                      proposal=replace(proposal, context=malformed_context))
+        arguments = dict(collected=collected, held=held, proposal=proposal, approved=approved,
+                         proposal_epoch=proposal_epoch)
+        for label, changes in variants.items():
+            with self.subTest(refusal=label):
+                with self.assertRaises(ProviderIntegrityError) as caught:
+                    selected_route._bind_picker_proposal(**(arguments | changes))
+                self.assertEqual(caught.exception.code, "ordinary_picker_refused")
+                self.assertEqual(str(caught.exception), "ordinary_picker_refused")
+                self.assertTrue(caught.exception.__suppress_context__)
+        interruption = KeyboardInterrupt()
+        with patch.object(selected_route, "_resolve_ordinary_row", side_effect=interruption):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                selected_route._bind_picker_proposal(**arguments)
+            self.assertIs(caught.exception, interruption)
+
+    def _open_picker_composer(self, collected, held, selection, proposal_epoch):
+        case = _ComposerCase(collected, held, selection)
+        case.pins = replace(case.pins, proposal_epoch=proposal_epoch)
+        case.opening = replace(case.opening, observation=replace(case.opening.observation, pins=case.pins))
+        copied_selection = replace(selection)
+        copied_opening = replace(case.opening, observation=replace(case.opening.observation, selection=copied_selection))
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_composer_refused$"):
+            case.open(opening=copied_opening)
+        self.assertEqual(case.consume_calls, 0)
+        case.arm()
+        self.assertEqual(case.consume_calls, 1)
+        return case
+
+    def _match_full_picker_choices(self, held, proposal_epoch, choices):
+        selected = {}
+        for scope, target, event_id in choices:
+            with self.subTest(scope=scope):
+                row = next(row for row in held.catalog.rows if row.target == target)
+                approved = selected_route._ApprovedPick(held, row, proposal_epoch, event_id)
+                expected = selected_route.OrdinarySelection(held.context, event_id, row.target)
+                proposal = selected_route._PickerProposal(scope, "model-common", proposal_epoch, event_id,
+                                                          replace(held.context))
+                selection = selected_route._bind_picker_proposal(
+                    held.collected, held=held, proposal=proposal, approved=approved, proposal_epoch=proposal_epoch,
+                )
+                self.assertEqual(selection, expected)
+                self.assertIs(selection.target, row.target)
+                self.assertIs(selection.context, held.context)
+                self.assertEqual(f"{selection.target.kind}--{selection.target.label}", scope)
+                self.assertEqual(repr(proposal), "_PickerProposal(<redacted>)")
+                self.assertEqual(repr(approved), "_ApprovedPick(<redacted>)")
+                selected[scope] = selection, proposal, approved
+        return selected
+
+    def _assert_full_picker_composer(self, held, proposal_epoch, selection, row, other_selection):
+        case = self._open_picker_composer(held.collected, held, selection, proposal_epoch)
+        self.assertIs(case.display.selection, selection)
+        self.assertIs(case.display.row, row)
+        prompt = "  show café  ".encode()
+        case.replace_prompt(prompt)
+        case.session.enter(case.owner, case.enter_event())
+        submission = case.session.take_submission(case.owner)
+        self.assertIs(submission.selection, selection)
+        self.assertIs(submission.row, row)
+        self.assertIs(submission.pins, case.pins)
+        self.assertEqual(submission.pins.proposal_epoch, proposal_epoch)
+        self.assertIs(row.credit, DiscoveryBilling.NO_CHARGE)
+        self.assertIs(row.overage, DiscoveryBilling.NO_CHARGE)
+        self.assertEqual(submission.draft.prompt, prompt)
+        self.assertEqual(submission.draft.digest, sha256(prompt).hexdigest())
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_composer_refused$"):
+            case.session.take_submission(case.owner)
+
+        lost = self._open_picker_composer(held.collected, held, other_selection, proposal_epoch)
+        lost.replace_prompt(prompt)
+        event = lost.enter_event()
+        with patch.object(lost.owner, "_require_current", side_effect=ValueError("seat changed")) as current:
+            with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_composer_refused$"):
+                lost.session.enter(lost.owner, event)
+            current.assert_called_once_with(lost.selection, lost.pins)
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_composer_refused$"):
+            lost.session.take_submission(lost.owner)
+
+    def test_full_picker_joins_scoped_proposal_to_independent_approval_before_composer(self):
+        collected, binding = self._discover_full_picker_profiles()
+        google_work = replace(discovery_fixture.GOOGLE, label="work", model=discovery_fixture.MODEL)
+        google_personal, claude_work, openai_personal, openai_variant = self._eligible_provider_rows()
+        stock = self._assert_inert_provider_config(collected, (
+            google_work, google_personal, claude_work, openai_personal, openai_variant,
+        ))
+        self.assertIn(("openai", "work", DiscoveryExclusionReason.UNQUALIFIED),
+                      {(row.kind, row.label, row.reason) for row in collected.catalog.exclusions})
+        self.assertIs(collected.catalog.suggestion_status, DiscoverySuggestionStatus.SELECTED)
+        self.assertEqual(collected.catalog.suggestion, claude_work)
+        self.assertEqual(stock["model"], "claude--work/model-common")
+
+        context = selected_route.OrdinarySelectionContext(
+            "request-full-picker", sha256(collected.config_bytes).hexdigest(), binding.placement, "e" * 64,
+        )
+        held = selected_route.HeldOrdinaryDiscovery(context, collected, collected.catalog)
+        proposal_epoch = "frontend-proposal-epoch"
+        self.assertEqual(tuple(field.name for field in fields(selected_route._PickerProposal)),
+                         ("scoped_provider_id", "model", "proposal_epoch", "event_id", "context"))
+        self.assertEqual(tuple(field.name for field in fields(selected_route._ApprovedPick)),
+                         ("held", "row", "proposal_epoch", "event_id"))
+        choices = (
+            ("google--work", google_work, "owner-google-work"),
+            ("google--personal", google_personal, "owner-google-personal"),
+            ("claude--work", claude_work, "owner-claude-work"),
+            ("openai--personal", openai_personal, "owner-openai-personal"),
+        )
+        with (
+            patch.object(selected_route, "project_prepared_route", side_effect=AssertionError("projection")) as project,
+            patch.object(PreparedRouteGrant, "__init__", side_effect=AssertionError("grant")) as grant,
+        ):
+            selected = self._match_full_picker_choices(held, proposal_epoch, choices)
+            selection, proposal, approved = selected["google--work"]
+            with patch.object(composer, "_open_composer", side_effect=AssertionError("premature opening")) as opened:
+                self._assert_picker_refusals(collected, held, proposal, approved, proposal_epoch)
+                opened.assert_not_called()
+            self._assert_full_picker_composer(held, proposal_epoch, selection, approved.row, selected["claude--work"][0])
+            project.assert_not_called()
+            grant.assert_not_called()
 
     def test_concrete_full_and_mini_discovery_keep_the_exact_gemini_or_claude_row(self):
         eligible = self._eligible_provider_rows()
