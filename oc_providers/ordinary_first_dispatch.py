@@ -16,6 +16,7 @@ from typing import Callable, Literal, Protocol, cast
 from oc_claude.text_protocol import native_packet
 from oc_google.text_protocol import PROMPT_ID, prompt_packet
 
+from .catalog import DiscoveryUiMode
 from .contracts import (
     AUTH_MODES, PROVIDERS, ActiveBinding, ProviderIntegrityError, is_valid_instance_label, is_valid_model_slug,
 )
@@ -25,7 +26,7 @@ from .ordinary_composer import (
 )
 from .ordinary_discovery_config import StockDiscoveryConfig
 from . import ordinary_exposure_reservation as _reservation
-from .exposure_accounting import PoolBinding
+from .exposure_accounting import PoolBinding, _valid_binding
 from . import ordinary_generation_switch as _switch
 from .ordinary_first_request import (
     ApprovedFirstWorkerTurn, FirstWorkerTextTarget, ObservedFirstWorkerRequest,
@@ -160,6 +161,67 @@ class _ReplacementCurrent(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _SuccessorLease:
+    release: _switch._Release
+    handoff_id: str
+    owner_instance: str
+    attempt: str
+    operation: str
+    prior_pool: PoolBinding
+    canonical_scope: str
+
+    def __repr__(self) -> str:
+        return "_SuccessorLease(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _SuccessorPermit:
+    lease: _SuccessorLease
+    prior_binding: PreparedRouteBinding
+    prior_operation: str
+    prior_transfer_commitment: str
+    prior_native_session: str
+    holder: str
+    native_session: str
+    native_challenge: str | None
+    transfer_id: str
+    transfer_commitment: str
+    grant_commitment: str
+    credential_generation: str
+    endpoint_commitment: str
+    empty_generation_sha256: str
+
+    def __repr__(self) -> str:
+        return "_SuccessorPermit(<redacted>)"
+
+
+_SuccessorPhase = Literal["successor_preflight", "successor_return"]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _SuccessorCurrentReadback:
+    permit: _SuccessorPermit
+    provenance: _ReplacementProvenance
+    prepared: _PreparedObservation
+    phase: _SuccessorPhase
+    moment: _BootMoment
+    scopes: _switch._ScopeProof
+    foreground_current: bool
+    custody_current: bool
+    continuous: bool
+    stopped: bool
+
+    def __repr__(self) -> str:
+        return "_SuccessorCurrentReadback(<redacted>)"
+
+
+class _SuccessorCurrent(Protocol):
+    def __call__(self, permit: _SuccessorPermit, provenance: _ReplacementProvenance,
+                 prepared: _PreparedObservation, phase: _SuccessorPhase, /) -> _SuccessorCurrentReadback:
+        ...
+
+
 class _Status(Enum):
     FRESH = auto()
     CLOSED = auto()
@@ -274,6 +336,24 @@ def _native_return_commitment(
     provider: str, holder: str, attempt: str, operation: str, worker_transfer_commitment: str,
     session: str, correlation: str, packet_sha256: str,
 ) -> str:
+    return _reservation._commitment("ordinary-initial-native-return-v1", _native_return_fields(
+        provider, holder, attempt, operation, worker_transfer_commitment, session, correlation, packet_sha256,
+    ))
+
+
+def _replacement_native_return_commitment(
+    provider: str, holder: str, attempt: str, operation: str, worker_transfer_commitment: str,
+    session: str, correlation: str, packet_sha256: str,
+) -> str:
+    return _reservation._commitment("ordinary-replacement-native-return-v1", _native_return_fields(
+        provider, holder, attempt, operation, worker_transfer_commitment, session, correlation, packet_sha256,
+    ))
+
+
+def _native_return_fields(
+    provider: str, holder: str, attempt: str, operation: str, worker_transfer_commitment: str,
+    session: str, correlation: str, packet_sha256: str,
+) -> list[str]:
     _require(type(provider) is str and provider in ("google", "claude"))
     _require(all(_opaque_id(value) for value in (holder, attempt, session, correlation)))
     _require(all(_digest(value) for value in (operation, worker_transfer_commitment, packet_sha256)))
@@ -283,12 +363,10 @@ def _native_return_commitment(
         _require(_CLAUDE_NATIVE_ID.fullmatch(session) is not None
                  and _CLAUDE_NATIVE_ID.fullmatch(correlation) is not None
                  and session != correlation)
-    return _reservation._commitment("ordinary-initial-native-return-v1", [
-        provider, holder, attempt, operation, worker_transfer_commitment, session, correlation, packet_sha256,
-    ])
+    return [provider, holder, attempt, operation, worker_transfer_commitment, session, correlation, packet_sha256]
 
 
-def _seal_native_prompt(ready: _Ready, verified: VerifiedFirstWorkerRequest,
+def _seal_native_prompt(ready: "_Ready | _ReplacementReady", verified: VerifiedFirstWorkerRequest,
                         body_readback: _OriginalWorkerBodyReadback | None,
                         native: _NativePrompt | None) -> _NativePromptCommitment | None:
     if native is None:
@@ -313,7 +391,9 @@ def _seal_native_prompt(ready: _Ready, verified: VerifiedFirstWorkerRequest,
         # The writer separately checks its physical PIPE_BUF.
         packet = native_packet(literal, session=native.session, challenge=correlation, pipe_buf=4096)
     packet_sha256 = sha256(packet).hexdigest()
-    native_return_sha256 = _native_return_commitment(
+    domain_commitment = (_native_return_commitment if type(ready) is _Ready
+                         else _replacement_native_return_commitment)
+    native_return_sha256 = domain_commitment(
         provider, native.holder, native.attempt, native.operation, body_readback.worker_transfer_commitment,
         native.session, correlation, packet_sha256,
     )
@@ -403,6 +483,7 @@ class _FirstWriteScopeState:
     active: bool
     operation: str
     binding: PreparedRouteBinding
+    lease: _SuccessorLease | None = None
 
     def __repr__(self) -> str:
         return "_FirstWriteScopeState(<redacted>)"
@@ -424,6 +505,7 @@ class _FenceFirstWriteCurrent:
     thread: object
     stop: Event
     cell: _FirstWriteScopeCell
+    lease: _SuccessorLease | None = None
 
     def __repr__(self) -> str:
         return "_FenceFirstWriteCurrent(<redacted>)"
@@ -434,8 +516,19 @@ class _FenceFirstWriteCurrent:
                  and not Event.is_set(self.stop) and type(self.cell) is _FirstWriteScopeCell)
         state = self.cell.state
         _require(type(state) is _FirstWriteScopeState and state.active is True
-                 and state.operation == self.operation and state.binding == self.binding)
+                 and state.lease is self.lease
+                 and (self.lease is None or type(self.lease) is _SuccessorLease)
+                 and type(state.operation) is str and type(self.operation) is str
+                 and state.operation == self.operation)
+        _check_write_binding(state.binding)
+        _check_write_binding(self.binding)
+        _require(state.binding == self.binding)
         return self.binding
+
+
+def _check_write_binding(binding: PreparedRouteBinding) -> None:
+    _require(type(binding) is PreparedRouteBinding)
+    PreparedRouteBinding.__post_init__(binding)
 
 
 class _ApplicationScope(Enum):
@@ -663,6 +756,16 @@ class _FirstWriteReceipt:
         return "_FirstWriteReceipt(<redacted>)"
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _SuccessorWriteReceipt:
+    receipt: _FirstWriteReceipt
+    permit: _SuccessorPermit
+    provenance: _ReplacementProvenance
+
+    def __repr__(self) -> str:
+        return "_SuccessorWriteReceipt(<redacted>)"
+
+
 class _LoanCustody(Enum):
     UNACQUIRED = auto()
     LIVE = auto()
@@ -672,7 +775,7 @@ class _LoanCustody(Enum):
 
 @dataclass(slots=True, repr=False)
 class _Attempting:
-    sealed: _Sealed
+    sealed: "_Sealed | _ReplacementWriteSeal"
     held: _HeldFirstWrite
     packet: bytes | None
     last_sample: int
@@ -753,7 +856,9 @@ def _write_fences_available(held: _HeldFirstWrite) -> bool:
     )
 
 
-def _validate_native_handoffs(sealed: _Sealed, handoffs: tuple[str, ...]) -> _NativePromptCommitment:
+def _validate_native_handoffs(
+    sealed: "_Sealed | _ReplacementWriteSeal", handoffs: tuple[str, ...],
+) -> _NativePromptCommitment:
     provider = sealed.verified.binding.registration.provider
     commitment = sealed.native_prompt
     _require(type(commitment) is _NativePromptCommitment and _digest(commitment.packet_sha256)
@@ -765,8 +870,15 @@ def _validate_native_handoffs(sealed: _Sealed, handoffs: tuple[str, ...]) -> _Na
     return commitment
 
 
-def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
-    _require(type(held) is _HeldFirstWrite and type(sealed.body_readback) is _OriginalWorkerBodyReadback)
+def _validate_first_write_scope(sealed: "_Sealed | _ReplacementWriteSeal", held: _HeldFirstWrite) -> None:
+    _require(type(held) is _HeldFirstWrite)
+    lease = None
+    if type(sealed) is _Sealed:
+        _require(type(sealed.body_readback) is _OriginalWorkerBodyReadback
+                 and held.body_readback is sealed.body_readback)
+    else:
+        _validate_successor_write_scope(sealed, held)
+        lease = sealed.permit.lease
     commitment = _validate_native_handoffs(sealed, held.local_handoffs)
     verified = sealed.verified
     _require(_opaque_id(held.holder) and _opaque_id(held.attempt) and _digest(held.operation)
@@ -775,7 +887,6 @@ def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
     _require(held.owner_instance == sealed.pins.owner_instance
              and held.binding == verified.binding and held.request_id == verified.request_id
              and held.event_id == verified.event_id and held.transfer_id == verified.transfer_id
-             and held.body_readback is sealed.body_readback
              and held.grant is sealed.grant and held.ref is sealed.ref
              and held.grant_commitment == _grant_commitment(sealed.ref))
     _require(held.transfer_commitment == sealed.body_readback.worker_transfer_commitment)
@@ -799,6 +910,7 @@ def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
     _require(type(held.grant) is PreparedRouteGrant and held.grant._pending_stop is held.stop
              and held.grant._current_binding is held.fence_current)
     _require(type(held.fence_current) is _FenceFirstWriteCurrent
+             and held.fence_current.lease is lease
              and held.fence_current.pid == getpid()
              and held.fence_current.thread is current_thread()
              and held.fence_current.binding == held.binding
@@ -818,10 +930,21 @@ def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
     _validate_first_write_ports(held)
 
 
-def _validate_first_write_evidence(sealed: _Sealed, held: _HeldFirstWrite,
+def _validate_first_write_evidence(sealed: "_Sealed | _ReplacementWriteSeal", held: _HeldFirstWrite,
                                    offer: _FirstWriteOffer, observed: _ObservedApplication) -> bytes:
     _require(type(offer) is _FirstWriteOffer and type(observed) is _ObservedApplication)
     _validate_native_handoffs(sealed, observed.local_handoffs)
+    if type(sealed) is _ReplacementWriteSeal:
+        _check_write_binding(observed.binding)
+        _require(all(_opaque_id(value) for value in (
+            observed.observation_id, observed.observer_id, observed.owner_instance, observed.request_id,
+            observed.event_id, observed.credential_generation, observed.transfer_id,
+        )))
+        _require(all(_digest(value) for value in (
+            observed.transfer_commitment, observed.grant_commitment, observed.endpoint_commitment,
+            observed.transport_identity, observed.transport_transform, observed.worker_frame_sha256,
+            observed.worker_body_sha256, observed.prompt_sha256, observed.provider_application_request_sha256,
+        )) and type(observed.provider_application_size) is int and type(observed.model) is str)
     _require(_opaque_id(observed.holder) and _opaque_id(observed.attempt) and _digest(observed.operation))
     packet = offer.packet
     _require(type(packet) is bytes and type(offer.declared_size) is int
@@ -906,9 +1029,12 @@ def _validate_acceptance(attempt: _Attempting,
              and attempt.sink_before is not None and attempt.sink_after is not None)
     accepted_at = _time_in_scope(accepted.accepted_at, held.cutoff)
     readback = attempt.sealed.body_readback
+    if type(attempt.sealed) is _Sealed:
+        _require(type(readback) is _OriginalWorkerBodyReadback and readback is held.body_readback)
+    else:
+        _validate_replacement_write_body(attempt.sealed, held)
     _require(attempt.sink_before <= accepted_at <= attempt.sink_after
              and type(attempt.recorded) is _reservation.RecordedReservation
-             and type(readback) is _OriginalWorkerBodyReadback
              and readback.worker_transfer_commitment == held.transfer_commitment)
     commitment = _validate_native_handoffs(attempt.sealed, held.local_handoffs)
     _require((commitment.holder, commitment.attempt, commitment.operation)
@@ -969,6 +1095,25 @@ class _ReplacementSealed:
 
     def __repr__(self) -> str:
         return "_ReplacementSealed(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ReplacementWriteSeal:
+    pins: _FirstWritePins
+    prepared: _PreparedObservation
+    provenance: _ReplacementProvenance
+    verified: VerifiedFirstWorkerRequest
+    sample: int
+    body_readback: _ReplacementBodyReadback
+    policy_length: int
+    native_prompt: _NativePromptCommitment
+    grant: PreparedRouteGrant
+    ref: PreparedRouteGrantRef
+    permit: _SuccessorPermit
+    write_current: _SuccessorCurrent
+
+    def __repr__(self) -> str:
+        return "_ReplacementWriteSeal(<redacted>)"
 
 
 def _capture_replacement_body(
@@ -1032,6 +1177,163 @@ def _require_replacement_body_binding(
     )
     _require(verified_slots == body_readback.binding == approved_slots)
     return verified_binding
+
+
+def _validate_successor_permit(
+    permit: _SuccessorPermit, provenance: _ReplacementProvenance, pins: _FirstWritePins,
+    prepared: _PreparedObservation, verified: VerifiedFirstWorkerRequest, ref: PreparedRouteGrantRef,
+) -> None:
+    _require(type(permit) is _SuccessorPermit and type(permit.lease) is _SuccessorLease)
+    lease = permit.lease
+    release = provenance.release
+    _require(pins.selection.context.placement.ui_mode is DiscoveryUiMode.FULL
+             and lease.release is release and type(release) is _switch._Release)
+    _require(all(_opaque_id(value) for value in (
+        lease.handoff_id, lease.owner_instance, lease.attempt, permit.prior_native_session,
+        permit.holder, permit.native_session, permit.transfer_id, permit.credential_generation,
+    )))
+    _require(all(_digest(value) for value in (
+        lease.operation, lease.canonical_scope, permit.prior_operation, permit.prior_transfer_commitment,
+        permit.transfer_commitment, permit.grant_commitment, permit.endpoint_commitment,
+        permit.empty_generation_sha256,
+    )))
+    _switch._check_scope(release.scopes, release.successor, provenance.switch_pins.hold_authority)
+    _require((lease.handoff_id, lease.owner_instance, lease.attempt)
+             == (provenance.handoff_id, provenance.owner_instance, provenance.attempt)
+             and _valid_binding(lease.prior_pool) and lease.canonical_scope in release.scopes.canonical_scopes)
+    _validate_successor_bindings(permit, verified.binding, release)
+    _require(permit.prior_operation != lease.operation
+             and permit.prior_transfer_commitment != permit.transfer_commitment
+             and permit.prior_native_session != permit.native_session
+             and permit.transfer_id == verified.transfer_id
+             and permit.grant_commitment == _grant_commitment(ref)
+             and permit.empty_generation_sha256 == prepared.empty_generation_sha256
+             and prepared.discovery_retirement_id == release.switcher.release_id
+             and prepared.retirement_receipt_sha256 == release.switcher.receipt_digest)
+    _validate_successor_native_ids(verified.binding.registration.provider, permit)
+
+
+def _validate_successor_bindings(
+    permit: _SuccessorPermit, binding: PreparedRouteBinding, release: _switch._Release,
+) -> None:
+    prior, successor = permit.prior_binding, release.successor.binding
+    _check_write_binding(prior)
+    _check_write_binding(successor)
+    _check_write_binding(binding)
+    _replacement_binding_projections(prior)
+    _, (successor_slots, binding_slots) = _replacement_binding_projections(successor, binding)
+    parked = release.pins.parked
+    old, new = prior.registration, binding.registration
+    _require(successor_slots == binding_slots
+             and old.provider in ("google", "claude") and new.provider in ("google", "claude")
+             and prior.auth_mode == binding.auth_mode == "subscription"
+             and prior.worker_incarnation == parked.process and prior.placement_digest == parked.placement_digest
+             and (old.provider, old.label) != (new.provider, new.label)
+             and (old.provider != new.provider or old.registration_id != new.registration_id)
+             and old.selection_epoch != new.selection_epoch
+             and prior.worker_incarnation != binding.worker_incarnation
+             and prior.turn != binding.turn and prior.placement_digest != binding.placement_digest
+             and permit.credential_generation == new.generation)
+
+
+def _validate_successor_native_ids(provider: str, permit: _SuccessorPermit) -> None:
+    challenge = permit.native_challenge
+    if provider == "google":
+        _require(challenge is None)
+    else:
+        _require(type(challenge) is str and _CLAUDE_NATIVE_ID.fullmatch(challenge) is not None
+                 and _CLAUDE_NATIVE_ID.fullmatch(permit.native_session) is not None
+                 and challenge not in (permit.native_session, permit.prior_native_session))
+
+
+def _validate_replacement_write_body(sealed: _ReplacementWriteSeal, held: _HeldFirstWrite) -> None:
+    snapshot = sealed.body_readback
+    original = held.body_readback
+    _require(type(snapshot) is _ReplacementBodyReadback and type(original) is _OriginalWorkerBodyReadback
+             and type(sealed.policy_length) is int)
+    _, projections = _replacement_binding_projections(
+        sealed.verified.binding, sealed.provenance.release.successor.binding, held.binding, original.binding,
+        policy_length=sealed.policy_length,
+    )
+    _require(all(projection == snapshot.binding for projection in projections)
+             and _digest(held.transfer_commitment)
+             and snapshot.worker_transfer_commitment == held.transfer_commitment)
+    identities = (original.observation_id, original.observer_id, original.advance_request_id,
+                  original.selection_event_id, original.transfer_id)
+    digests = (original.worker_transfer_commitment, original.frame_sha256, original.body_sha256)
+    offsets = (original.body_start, original.body_end)
+    _require(all(_opaque_id(value) for value in identities)
+             and all(_digest(value) for value in digests)
+             and all(type(value) is int for value in offsets)
+             and identities == (snapshot.observation_id, snapshot.observer_id, snapshot.advance_request_id,
+                                snapshot.selection_event_id, snapshot.transfer_id)
+             and digests == (snapshot.worker_transfer_commitment, snapshot.frame_sha256, snapshot.body_sha256)
+             and offsets == (snapshot.body_start, snapshot.body_end))
+
+
+def _validate_successor_write_scope(sealed: _ReplacementWriteSeal, held: _HeldFirstWrite) -> None:
+    permit = sealed.permit
+    _validate_successor_permit(permit, sealed.provenance, sealed.pins, sealed.prepared, sealed.verified, sealed.ref)
+    _validate_replacement_write_body(sealed, held)
+    _require(type(held.intent) is _reservation.ReservationIntent
+             and type(held.fence_current) is _FenceFirstWriteCurrent
+             and _valid_binding(held.prior_pool) and held.prior_pool == permit.lease.prior_pool)
+    _check_write_binding(held.intent.route)
+    _check_write_binding(held.fence_current.binding)
+    _require(all(_opaque_id(value) for value in (
+        held.owner_instance, held.request_id, held.event_id, held.transfer_id, held.credential_generation,
+        held.intent.owner, held.intent.generation, held.intent.cohort,
+    )) and type(held.fence_current.operation) is str and _valid_binding(held.intent.pool)
+             and type(held.intent.reserved_usage) is int)
+    _require(all(_digest(value) for value in (
+        held.grant_commitment, held.endpoint_commitment, held.intent.operation, held.intent.grant_commitment,
+        held.intent.worker_transfer_commitment, held.intent.worker_body_sha256,
+    )))
+    _require((held.credential_generation, held.grant_commitment, held.endpoint_commitment, held.transfer_commitment)
+             == (permit.credential_generation, permit.grant_commitment, permit.endpoint_commitment,
+                 permit.transfer_commitment))
+    _validate_successor_intent(sealed, held)
+
+
+def _validate_successor_intent(sealed: _ReplacementWriteSeal, held: _HeldFirstWrite) -> None:
+    permit, provenance, verified = sealed.permit, sealed.provenance, sealed.verified
+    lease = permit.lease
+    intent, release = held.intent, provenance.release
+    _distinct_digests((
+        permit.prior_operation, permit.prior_transfer_commitment, lease.canonical_scope,
+        intent.submission_commitment, intent.retirement_commitment, intent.custody_commitment,
+        lease.operation, permit.grant_commitment, permit.endpoint_commitment, permit.transfer_commitment,
+        held.provider_application_request_sha256,
+    ))
+    _require(type(intent.attempts) is int and intent.attempts == 1
+             and intent.generation == verified.binding.registration.generation)
+    submitted = _reservation._commitment("ordinary-replacement-submit-v1", [
+        lease.handoff_id, provenance.transaction, provenance.foreground, provenance.workspace, lease.attempt,
+        provenance.switch_pins.input_epoch, sealed.pins.composer_pins.proposal_epoch, verified.request_id,
+        verified.event_id, verified.prompt_sha256, lease.operation,
+    ])
+    retired = _reservation._commitment("ordinary-replacement-retire-v1", [
+        lease.handoff_id, release.parked.release_id, release.parked.receipt_digest,
+        release.switcher.release_id, release.switcher.receipt_digest,
+    ])
+    generation, epoch = release.successor.generation, release.scopes.epoch
+    custody = _reservation._commitment("ordinary-replacement-custody-v1", [
+        lease.handoff_id, generation.generation, generation.custody_digest, verified.binding.worker_incarnation,
+        verified.binding.placement_digest, permit.empty_generation_sha256, permit.grant_commitment,
+        permit.transfer_commitment, permit.endpoint_commitment, epoch.authority, epoch.incarnation,
+        epoch.revision, lease.canonical_scope,
+    ])
+    _require((intent.submission_commitment, intent.retirement_commitment, intent.custody_commitment)
+             == (submitted, retired, custody))
+
+
+def _check_successor_fence(
+    grant: PreparedRouteGrant, fence: _FenceFirstWriteCurrent, lease: _SuccessorLease,
+    binding: PreparedRouteBinding,
+) -> None:
+    _require(type(fence) is _FenceFirstWriteCurrent and grant._current_binding is fence
+             and fence.lease is lease and type(fence.operation) is str and fence.operation == lease.operation
+             and grant._pending_stop is fence.stop and fence() == binding)
 
 
 def _validate_pins(pins: _FirstWritePins) -> None:
@@ -1184,7 +1486,7 @@ class _FirstDispatch:
         self._violations = 0
         self._quarantine: _Quarantine | None = None
         self._state: (_Status | _Started | _Ready | _Sealed | _ReplacementStarted
-                      | _ReplacementReady | _ReplacementSealed | _Attempting) = _Status.FRESH
+                      | _ReplacementReady | _ReplacementSealed | _ReplacementWriteSeal | _Attempting) = _Status.FRESH
 
     def __repr__(self) -> str:
         return "_FirstDispatch(<redacted>)"
@@ -1218,6 +1520,34 @@ class _FirstDispatch:
         _require(timestamp >= attempt.last_sample)
         attempt.last_sample = timestamp
         return timestamp
+
+    def _successor_checkpoint(self, attempt: _Attempting) -> None:
+        sealed = attempt.sealed
+        if type(sealed) is _ReplacementWriteSeal:
+            held = attempt.held
+            _check_successor_fence(held.grant, held.fence_current, sealed.permit.lease, held.binding)
+            self._write_guard(attempt)
+
+    def _successor_write_current(
+        self, attempt: _Attempting, sealed: _ReplacementWriteSeal, phase: _SuccessorPhase, *, floor: int,
+    ) -> int:
+        permit, provenance, prepared = sealed.permit, sealed.provenance, sealed.prepared
+        observed = sealed.write_current(permit, provenance, prepared, phase)
+        self._write_guard(attempt)
+        _require(type(observed) is _SuccessorCurrentReadback
+                 and observed.permit is permit and observed.provenance is provenance
+                 and observed.prepared is prepared and type(observed.phase) is str and observed.phase == phase
+                 and observed.foreground_current is True and observed.custody_current is True
+                 and observed.continuous is True and observed.stopped is False)
+        release = provenance.release
+        _switch._check_scope(observed.scopes, release.successor, provenance.switch_pins.hold_authority)
+        _require(observed.scopes.epoch == release.scopes.epoch
+                 and observed.scopes.canonical_scopes == release.scopes.canonical_scopes
+                 and permit.lease.canonical_scope in observed.scopes.canonical_scopes)
+        sample = _time_in_scope(observed.moment, sealed.pins.cutoff)
+        _time_in_scope(observed.moment, provenance.switch_pins.cutoff)
+        _require(sample >= floor)
+        return sample
 
     def _write_fence_eligible(self, attempt: _Attempting) -> bool:
         held = attempt.held
@@ -1280,6 +1610,7 @@ class _FirstDispatch:
         self._write_phase(attempt, "reservation_entry")
         _require(not attempt.reservation_used and binding == held.binding
                  and digest == held.provider_application_request_sha256)
+        self._successor_checkpoint(attempt)
         attempt.reservation_used = True
         attempt.reservation_may_have_begun = True
         attempt.loan_custody = _LoanCustody.UNKNOWN
@@ -1309,6 +1640,7 @@ class _FirstDispatch:
                 attempt.packet, held.provider_application_request_sha256,
                 held.provider_application_size, held.egress_evidence, held.endpoint_commitment,
             )
+            self._successor_checkpoint(attempt)
             recorded = _reservation.record_possible_send(leaf, held.intent, wire)
             _validate_recorded(held, recorded)
             _require(self._same_owner() and self._active and self._state is attempt)
@@ -1342,7 +1674,10 @@ class _FirstDispatch:
                  and type(attempt.packet) is bytes)
         attempt.sink_used = True
         attempt.sink_before = self._write_clock(attempt)
-        _require(held.grant._current_binding is held.fence_current and held.fence_current() == held.binding)
+        if type(attempt.sealed) is _ReplacementWriteSeal:
+            self._successor_checkpoint(attempt)
+        else:
+            _require(held.grant._current_binding is held.fence_current and held.fence_current() == held.binding)
         attempt.sink_may_have_begun = True
         accepted_count = held.ports.sink(attempt.packet)
         self._write_guard(attempt)
@@ -1388,7 +1723,7 @@ class _FirstDispatch:
         try:
             state = self._state
             self._state = _Status.CLOSED
-            if isinstance(state, (_Ready, _Sealed, _ReplacementReady, _ReplacementSealed)):
+            if isinstance(state, (_Ready, _Sealed, _ReplacementReady, _ReplacementSealed, _ReplacementWriteSeal)):
                 state.grant.retire()
                 self._returned()
         except BaseException as retirement_error:
@@ -1527,27 +1862,64 @@ class _FirstDispatch:
                     replacement_body, policy_length = _capture_replacement_body(
                         raw, verified, ready.approved, body_readback,
                     )
-                sample = self._replacement_current(
-                    ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared,
-                    floor=ready.sample,
-                )
-                binding = (verified.binding if replacement_body is None else _require_replacement_body_binding(
-                    verified, ready.approved, replacement_body, policy_length,
-                ))
-                ready.grant.require_prepared(ready.ref, binding)
-                self._returned()
-                if replacement_body is not None:
-                    _require_replacement_body_binding(verified, ready.approved, replacement_body, policy_length)
-                sample = self._replacement_current(
-                    ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared,
-                    floor=sample,
-                )
-                if replacement_body is not None:
-                    _require_replacement_body_binding(verified, ready.approved, replacement_body, policy_length)
+                sample = self._check_replacement_capture(ready, verified, replacement_body, policy_length)
                 self._state = _ReplacementSealed(
                     ready.pins, ready.prepared, ready.provenance, verified, sample,
                     replacement_body, ready.grant, ready.ref,
                 )
+
+    def _check_replacement_capture(
+        self, ready: _ReplacementReady, verified: VerifiedFirstWorkerRequest,
+        body: _ReplacementBodyReadback | None, policy_length: int,
+    ) -> int:
+        sample = self._replacement_current(
+            ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared, floor=ready.sample,
+        )
+        binding = (verified.binding if body is None else _require_replacement_body_binding(
+            verified, ready.approved, body, policy_length,
+        ))
+        ready.grant.require_prepared(ready.ref, binding)
+        self._returned()
+        if body is not None:
+            _require_replacement_body_binding(verified, ready.approved, body, policy_length)
+        sample = self._replacement_current(
+            ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared, floor=sample,
+        )
+        if body is not None:
+            _require_replacement_body_binding(verified, ready.approved, body, policy_length)
+        return sample
+
+    def capture_for_replacement_write(
+        self, raw: bytes, *, observed: ObservedFirstWorkerRequest, body_readback: _OriginalWorkerBodyReadback,
+        native_prompt: _NativePrompt, permit: _SuccessorPermit, write_current: _SuccessorCurrent,
+    ) -> None:
+        with self._operation():
+            ready = self._state
+            _require(type(ready) is _ReplacementReady and callable(write_current)
+                     and write_current is not self._require_current and write_current is not ready.current)
+            verified = verify_ordinary_first_request(raw, submission=ready.submission,
+                                                     approved=ready.approved, observed=observed)
+            self._returned()
+            body, policy_length = _capture_replacement_body(raw, verified, ready.approved, body_readback)
+            _validate_successor_permit(permit, ready.provenance, ready.pins, ready.prepared, verified, ready.ref)
+            _require(body.worker_transfer_commitment == permit.transfer_commitment
+                     and type(native_prompt) is _NativePrompt)
+            commitment = _seal_native_prompt(ready, verified, body_readback, native_prompt)
+            self._returned()
+            _require(type(commitment) is _NativePromptCommitment
+                     and (commitment.holder, commitment.attempt, commitment.operation)
+                     == (permit.holder, permit.lease.attempt, permit.lease.operation)
+                     and (native_prompt.session, native_prompt.challenge)
+                     == (permit.native_session, permit.native_challenge))
+            fence = ready.grant._current_binding
+            _check_successor_fence(ready.grant, fence, permit.lease, verified.binding)
+            sample = self._check_replacement_capture(ready, verified, body, policy_length)
+            _check_successor_fence(ready.grant, fence, permit.lease, verified.binding)
+            self._returned()
+            self._state = _ReplacementWriteSeal(
+                ready.pins, ready.prepared, ready.provenance, verified, sample, body, policy_length,
+                commitment, ready.grant, ready.ref, permit, write_current,
+            )
 
     def write_first(self, pins: _HeldFirstWrite, offer: _FirstWriteOffer,
                     observed: _ObservedApplication, /) -> _FirstWriteReceipt:
@@ -1559,14 +1931,43 @@ class _FirstDispatch:
             packet = _validate_first_write_evidence(sealed, pins, offer, observed)
         except (AttributeError, RecursionError, TypeError, ValueError):
             raise ProviderIntegrityError(_REFUSAL) from None
+        try:
+            return cast(_FirstWriteReceipt, self._dispatch_write(sealed, pins, packet))
+        finally:
+            packet = offer = observed = None
+
+    def write_replacement(self, held: _HeldFirstWrite, offer: _FirstWriteOffer,
+                          observed: _ObservedApplication, /) -> _SuccessorWriteReceipt:
+        self._entry(writing=True)
+        sealed = self._state
+        _require(type(sealed) is _ReplacementWriteSeal)
+        try:
+            _validate_first_write_scope(sealed, held)
+            packet = _validate_first_write_evidence(sealed, held, offer, observed)
+        except (ProviderIntegrityError, AttributeError, RecursionError, TypeError, ValueError):
+            raise ProviderIntegrityError(_REFUSAL) from None
+        try:
+            return cast(_SuccessorWriteReceipt, self._dispatch_write(sealed, held, packet))
+        finally:
+            packet = offer = observed = None
+
+    def _dispatch_write(self, sealed: _Sealed | _ReplacementWriteSeal, pins: _HeldFirstWrite,
+                        packet: bytes) -> _FirstWriteReceipt | _SuccessorWriteReceipt:
         attempt = _Attempting(sealed, pins, packet, sealed.sample, self._violations)
         self._active = True
         self._state = attempt
         try:
             self._write_phase(attempt, "preflight")
-            attempt.last_sample = self._current(
-                sealed.pins, "write_preflight", sealed.prepared, floor=attempt.last_sample,
-            )
+            if type(sealed) is _ReplacementWriteSeal:
+                self._successor_checkpoint(attempt)
+                attempt.last_sample = self._successor_write_current(
+                    attempt, sealed, "successor_preflight", floor=attempt.last_sample,
+                )
+                self._successor_checkpoint(attempt)
+            else:
+                attempt.last_sample = self._current(
+                    sealed.pins, "write_preflight", sealed.prepared, floor=attempt.last_sample,
+                )
             self._write_guard(attempt)
             self._write_clock(attempt)
             self._write_phase(attempt, "grant_entry")
@@ -1587,15 +1988,23 @@ class _FirstDispatch:
             accepted = pins.ports.observe_acceptance()
             self._write_guard(attempt)
             receipt = _validate_acceptance(attempt, accepted)
-            returned = self._current(
-                sealed.pins, "write_return", sealed.prepared, floor=attempt.sink_after,
-            )
+            if type(sealed) is _ReplacementWriteSeal:
+                returned = self._successor_write_current(
+                    attempt, sealed, "successor_return", floor=attempt.sink_after,
+                )
+            else:
+                returned = self._current(
+                    sealed.pins, "write_return", sealed.prepared, floor=attempt.sink_after,
+                )
             self._write_guard(attempt)
             _require(_time_in_scope(receipt.accepted_at, pins.cutoff) <= returned)
             attempt.last_sample = returned
             self._write_clock(attempt)
+            self._successor_checkpoint(attempt)
+            result_receipt = (_SuccessorWriteReceipt(receipt, sealed.permit, sealed.provenance)
+                              if type(sealed) is _ReplacementWriteSeal else receipt)
             self._state = _Status.CLOSED
-            return receipt
+            return result_receipt
         except BaseException as error:
             if not self._same_owner():
                 if not isinstance(error, Exception):
@@ -1610,8 +2019,6 @@ class _FirstDispatch:
             raise _FirstWriteUncertain() from None
         finally:
             packet = None
-            offer = None
-            observed = None
             if self._same_owner():
                 attempt.packet = None
                 self._active = False

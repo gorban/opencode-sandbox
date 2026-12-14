@@ -2064,17 +2064,17 @@ class _FirstWriteFixture(_FirstWorkerFixture):
             captured_transfer_commitment=captured_transfer_commitment,
         )
 
-    def prepare_write_grant(self, case, operation, *, stop=None):
+    def prepare_write_grant(self, case, operation, *, stop=None, lease=None):
         binding = case.approval.binding
         if stop is None:
             stop = Event()
         grant_fence, outer_guard, canonical_guard = Lock(), Lock(), Lock()
         cell = first_dispatch._FirstWriteScopeCell(
-            first_dispatch._FirstWriteScopeState(True, operation, binding),
+            first_dispatch._FirstWriteScopeState(True, operation, binding, lease),
         )
         checker = first_dispatch._FenceFirstWriteCurrent(
             binding, operation, os.getpid(), current_thread(),
-            stop, cell,
+            stop, cell, lease,
         )
         case.grant_deadline = time.monotonic() + 30
         case.grant = PreparedRouteGrant(
@@ -2084,13 +2084,15 @@ class _FirstWriteFixture(_FirstWorkerFixture):
         return grant_fence, outer_guard, canonical_guard, checker, cell, stop
 
     def write_evidence(self, case, kind, text, guards, operation, transfer_commitment, clock, *,
-                       capture, witness=True, native=True, captured_transfer_commitment=None):
+                       capture, witness=True, native=True, captured_transfer_commitment=None, successor=None):
         approval = case.approval
         grant_fence, outer_guard, canonical_guard, checker, cell, stop = guards
         if transfer_commitment is None:
             transfer_commitment = sha256(b"original transfer-a").hexdigest()
-        body_readback = case.body_witness(
-            transfer_commitment if captured_transfer_commitment is None else captured_transfer_commitment,
+        body_readback = (
+            case.body_witness(transfer_commitment if captured_transfer_commitment is None
+                              else captured_transfer_commitment)
+            if successor is None else case.witness
         )
         if capture:
             case.capture(
@@ -2098,12 +2100,13 @@ class _FirstWriteFixture(_FirstWorkerFixture):
                 native_prompt=case.native_pins(operation) if witness and native else None,
             )
 
-        archive = _ReservationCase(self.enterContext(ExitStack()))
+        archive = _ReservationCase(self.enterContext(ExitStack())) if successor is None else successor.archive
         packet = json.dumps(
             {"provider": kind, "model": "shared", "text": text}, ensure_ascii=False, separators=(",", ":"),
-        ).encode()
+        ).encode() if successor is None else successor.packet
         packet_digest = sha256(packet).hexdigest()
-        grant_commitment = first_dispatch._grant_commitment(case.grant.reference)
+        grant_commitment = (first_dispatch._grant_commitment(case.grant.reference)
+                            if successor is None else successor.permit.grant_commitment)
         intent = replace(
             archive.intent, route=approval.binding, operation=operation, owner=case.pins.owner_instance,
             generation=approval.binding.registration.generation,
@@ -2114,7 +2117,12 @@ class _FirstWriteFixture(_FirstWorkerFixture):
             worker_body_sha256=body_readback.body_sha256,
             worker_transfer_commitment=transfer_commitment,
         )
+        holder, attempt = "holder-a", "attempt-a"
         endpoint = sha256(b"owned endpoint").hexdigest()
+        if successor is not None:
+            intent = replace(intent, **successor.intent_commitments)
+            holder, attempt = successor.permit.holder, successor.lease.attempt
+            endpoint = successor.permit.endpoint_commitment
         transport_identity = sha256(b"owned transport").hexdigest()
         transform = sha256(b"transport transform").hexdigest()
         archive.intent = intent
@@ -2123,7 +2131,7 @@ class _FirstWriteFixture(_FirstWorkerFixture):
         archive.authority = replace(
             archive.authority, intent=intent, wire=archive.approved, cutoff=case.pins.cutoff,
         )
-        tick = 320
+        tick = 320 if successor is None else 496
 
         def fixture_clock():
             nonlocal tick
@@ -2157,7 +2165,7 @@ class _FirstWriteFixture(_FirstWorkerFixture):
                 release_count.append(True)
                 canonical_guard.release()
             def readback():
-                return first_dispatch._LoanRelease("attempt-a", operation, "loan-a", not canonical_guard.locked())
+                return first_dispatch._LoanRelease(attempt, operation, "loan-a", not canonical_guard.locked())
             return first_dispatch._BorrowedLoan(leaf, "loan-a", release, readback)
 
         def sink(buffer):
@@ -2167,7 +2175,7 @@ class _FirstWriteFixture(_FirstWorkerFixture):
 
         def acceptance():
             return first_dispatch._ProviderWriteAcceptance(
-                "acceptance-observer", "acceptance-a", "attempt-a", operation,
+                "acceptance-observer", "acceptance-a", attempt, operation,
                 endpoint, transport_identity, transform, packet_digest, len(packet), accepted_at[0],
             )
 
@@ -2178,7 +2186,7 @@ class _FirstWriteFixture(_FirstWorkerFixture):
             self.assertTrue(outer_guard.locked())
             self.assertEqual(grant_fence.locked(), phase in ("reservation_entry", "known_loan", "sink_entry"))
             if phase == "acceptance":
-                tick = max(tick, 450)
+                tick = max(tick, 450 if successor is None else 550)
 
         native_digest = sha256(self.native_wire(kind, text.encode())).hexdigest()
         handoffs = (native_digest,) if kind == "google" else (
@@ -2189,7 +2197,7 @@ class _FirstWriteFixture(_FirstWorkerFixture):
             sink, acceptance, clock, check_phase,
         )
         held = first_dispatch._HeldFirstWrite(
-            case.pins.owner_instance, "holder-a", "attempt-a", operation,
+            case.pins.owner_instance, holder, attempt, operation,
             approval.binding, approval.request_id, approval.event_id,
             case.observed.transfer_id, transfer_commitment, body_readback,
             case.grant, case.grant.reference, grant_commitment, grant_fence, outer_guard, canonical_guard,
@@ -14562,21 +14570,21 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
         self.assertFalse(case.ledger.grants)
 
 
-class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
+class _SuccessorRetentionFixture(_FirstWorkerFixture):
     def make_successor(self, kind="claude"):
         collected, held, selection, approval = self.make_case(kind)
         replacement = _SwitchCase(collected, held, selection, approval)
         replacement.begin()
         return self.make_replacement(replacement, approval, replacement.finish())
 
-    def make_replacement(self, replacement, approval, release, *, offset=0, original=None):
+    def make_replacement(self, replacement, approval, release, *, offset=0, original=None, grant_factory=None):
         collected = replacement.composer.collected
         held = replacement.composer.held
         selection = replacement.composer.selection
         submission = replacement.consumed.submission
         pins = first_dispatch._FirstWritePins(
             "successor-owner", replacement.pins.workspace, selection, submission.pins,
-            replace(submission.submitted_at, nanoseconds=100 + offset),
+            replace(submission.submitted_at, nanoseconds=100 + offset if grant_factory is None else 650),
         )
         replacement_pins = first_dispatch._ReplacementPins(
             "successor-handoff", release.transaction, replacement.pins.foreground,
@@ -14601,27 +14609,38 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
             approval.prepared_placement_digest, approval.binding.worker_incarnation, "f" * 64,
             release.switcher.custody_released, replace(submission.submitted_at, nanoseconds=60 + offset),
         )
-        grant_current = Mock(return_value=approval.binding)
-        grant = PreparedRouteGrant(
-            approval.binding, fence=Lock(), pending_stop=Event(), current_binding=grant_current,
-            deadline=time.monotonic() + 30,
-        )
-        grant.retire = Mock(wraps=grant.retire)
         if original is None:
             raw = self.wire(self.request_body("private prompt"))
             target = self.make_worker_target()
             transfer_id = "transfer-a"
         else:
             raw, target, transfer_id = original
-        observed = ObservedFirstWorkerRequest(
-            approval.request_id, approval.event_id, approval.binding, transfer_id, sha256(raw).hexdigest(),
-        )
-        return SimpleNamespace(
+        case = SimpleNamespace(
             collected=collected, held=held, selection=selection, approval=approval,
             replacement=replacement, release=release, submission=submission, pins=pins,
             replacement_pins=replacement_pins, claimed=claimed, claim=claim, current=current,
-            dispatch=dispatch, prepared=prepared, grant=grant, target=target, raw=raw, observed=observed,
+            dispatch=dispatch, prepared=prepared, target=target, raw=raw, transfer_id=transfer_id,
+            moment=lambda sample: replace(submission.submitted_at, nanoseconds=sample),
         )
+        if grant_factory is None:
+            case.grant = PreparedRouteGrant(
+                approval.binding, fence=Lock(), pending_stop=Event(),
+                current_binding=Mock(return_value=approval.binding), deadline=time.monotonic() + 30,
+            )
+            case.grant.retire = Mock(wraps=case.grant.retire)
+            case.observed = ObservedFirstWorkerRequest(
+                approval.request_id, approval.event_id, approval.binding, transfer_id, sha256(raw).hexdigest(),
+            )
+        else:
+            unclaimed = [case.claimed]
+
+            def claim(pins, replacement):
+                if pins is case.pins and replacement is case.replacement_pins and unclaimed:
+                    return unclaimed.pop()
+                return None
+
+            case.claim.side_effect = claim
+        return case
 
     def start(self, case, **changes):
         arguments = dict(
@@ -14635,7 +14654,7 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
     def ready(self, case, **changes):
         arguments = dict(
             approval=case.approval, prepared=case.prepared, target=case.target,
-            transfer_id=case.observed.transfer_id, grant=case.grant, ref=case.grant.reference,
+            transfer_id=case.transfer_id, grant=case.grant, ref=case.grant.reference,
         )
         arguments.update(changes)
         return case.dispatch.ready(**arguments)
@@ -14730,7 +14749,7 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         expected.assert_called_once()
         other.assert_not_called()
 
-    def stage_retention(self, vector=None):
+    def stage_retention(self, vector=None, *, grant_factory=None):
         predecessor, successor, frame_digest, commitment = self.retention_vectors[0] if vector is None else vector
         collected, held, selection, approval = self.retention_selection(predecessor, "initial", "b" * 64, "c" * 64)
         composed = _ComposerCase(collected, held, selection)
@@ -14757,7 +14776,8 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         _, _, selection, approval = selected
         switcher = replacement.composer
         switcher.now = replace(switcher.now, nanoseconds=410)
-        switcher.pins = replace(switcher.pins, cutoff=replace(switcher.now, nanoseconds=600))
+        switcher_cutoff = replace(switcher.now, nanoseconds=600 if grant_factory is None else 750)
+        switcher.pins = replace(switcher.pins, cutoff=switcher_cutoff)
         switcher.opening = composer._Opening(composer._Observation(selection, switcher.pins, switcher.now))
         switcher.arm()
         switcher.replace_prompt(b"second inert text")
@@ -14767,7 +14787,7 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         self.assertLess(parked.sample, submission.submitted_at.nanoseconds)
         replacement.now = replace(switcher.now, nanoseconds=420)
         replacement.pins = replace(
-            replacement.pins, cutoff=replace(replacement.now, nanoseconds=500),
+            replacement.pins, cutoff=replace(replacement.now, nanoseconds=500 if grant_factory is None else 700),
             parked=replace(replacement.pins.parked, process=parked.verified.binding.worker_incarnation,
                            placement_digest=parked.verified.binding.placement_digest),
         )
@@ -14803,13 +14823,10 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
                          commitment)
         body_digest = "626c416229dc54c860b8ad1e4cc0344e66112829ec6795766de68e6fb2ba6a9f"
         self.assertEqual(sha256(raw[body_start:]).hexdigest(), body_digest)
-        witness_binding = replace(approval.binding, registration=replace(approval.binding.registration))
-        witness = first_dispatch._OriginalWorkerBodyReadback(
-            f"body-{transfer_id}", "inert-independent-fixture", commitment, "request-switch", "event-switch",
-            transfer_id, witness_binding, frame_digest, body_start, len(raw), body_digest,
+        case = self.make_replacement(
+            replacement, approval, release, offset=400, original=(raw, target, transfer_id),
+            grant_factory=grant_factory,
         )
-        case = self.make_replacement(replacement, approval, release, offset=400, original=(raw, target, transfer_id))
-        case.witness = witness
         case.parked_binding = parked.verified.binding
         kind, label = successor.split("--")
         case.expected_binding = (
@@ -14820,10 +14837,26 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
             f"body-{transfer_id}", "inert-independent-fixture", commitment, "request-switch", "event-switch",
             transfer_id, frame_digest, body_start, len(raw), body_digest,
         )
-        self.addCleanup(case.dispatch.close)
+        if grant_factory is None:
+            self.addCleanup(case.dispatch.close)
+        else:
+            self.addCleanup(self.close_successor_write, case)
         self.start(case)
+        if grant_factory is not None:
+            grant_factory(case)
+            case.grant.retire = Mock(wraps=case.grant.retire)
         self.ready(case)
         ready_state = case.dispatch._state
+        if grant_factory is not None:
+            case.observed = ObservedFirstWorkerRequest(
+                approval.request_id, approval.event_id, approval.binding, transfer_id, sha256(raw).hexdigest(),
+            )
+        witness_binding = replace(approval.binding, registration=replace(approval.binding.registration))
+        witness = first_dispatch._OriginalWorkerBodyReadback(
+            f"body-{transfer_id}", "inert-independent-fixture", commitment, "request-switch", "event-switch",
+            transfer_id, witness_binding, frame_digest, body_start, len(raw), body_digest,
+        )
+        case.witness = witness
         with self.expect_retention_decoder(successor):
             case.verified = verify_ordinary_first_request(
                 raw, submission=ready_state.submission, approved=ready_state.approved, observed=case.observed,
@@ -14866,6 +14899,7 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         case.dispatch.close()
         case.grant.retire.assert_called_once_with()
 
+class OrdinarySuccessorFirstDispatchTests(_SuccessorRetentionFixture, unittest.TestCase):
     def test_r3_retains_valid_witness_for_all_four_exact_directions(self):
         for vector in self.retention_vectors:
             with self.subTest(predecessor=vector[0], successor=vector[1]):
@@ -15672,6 +15706,288 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         self.assertEqual(repr(case.dispatch._state), "_ReplacementReady(<redacted>)")
 
 
+class _SuccessorWriteFixture(_SuccessorRetentionFixture, _FirstWriteFixture):
+    @staticmethod
+    def close_successor_write(case):
+        if case.dispatch._state is not first_dispatch._Status.QUARANTINED:
+            case.dispatch.close()
+
+    @staticmethod
+    def successor_write_readback(permit, provenance, prepared, phase, *, sample=None, **changes):
+        if sample is None:
+            sample = 496 if phase == "successor_preflight" else 550
+        values = dict(
+            permit=permit, provenance=provenance, prepared=prepared, phase=phase,
+            moment=replace(provenance.switch_started_at, nanoseconds=sample),
+            scopes=permit.lease.release.scopes, foreground_current=True, custody_current=True,
+            continuous=True, stopped=False,
+        )
+        values.update(changes)
+        return first_dispatch._SuccessorCurrentReadback(**values)
+
+    @staticmethod
+    def expected_commitment(domain, fields):
+        canonical = json.dumps(fields, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+        return sha256(domain.encode("ascii") + b"\0" + canonical + b"\n").hexdigest()
+
+    def successor_intent(self, case, permit, prompt_digest):
+        release, lease = case.release, permit.lease
+        epoch = release.scopes.epoch
+        pins = case.replacement_pins
+        submission_pins = case.submission.pins
+        return {
+            "submission_commitment": self.expected_commitment("ordinary-replacement-submit-v1", [
+                pins.handoff_id, pins.transaction, pins.foreground, pins.workspace, pins.attempt,
+                submission_pins.input_epoch, submission_pins.proposal_epoch,
+                case.approval.request_id, case.approval.event_id, prompt_digest, lease.operation,
+            ]),
+            "retirement_commitment": self.expected_commitment("ordinary-replacement-retire-v1", [
+                pins.handoff_id, release.parked.release_id, release.parked.receipt_digest,
+                release.switcher.release_id, release.switcher.receipt_digest,
+            ]),
+            "custody_commitment": self.expected_commitment("ordinary-replacement-custody-v1", [
+                pins.handoff_id, release.successor.generation.generation, release.successor.generation.custody_digest,
+                case.approval.binding.worker_incarnation, case.approval.binding.placement_digest,
+                permit.empty_generation_sha256, permit.grant_commitment, permit.transfer_commitment,
+                permit.endpoint_commitment, epoch.authority, epoch.incarnation, epoch.revision, lease.canonical_scope,
+            ]),
+        }
+
+    def make_successor_write(self, vector=None, *, capture=True, change_lease=None):
+        archive = _ReservationCase(self.enterContext(ExitStack()))
+        operation = sha256(b"successor operation").hexdigest()
+
+        def install_grant(case):
+            # Independently owned pool lineage and canonical hold scope are different coordinates.
+            case.lease = first_dispatch._SuccessorLease(
+                case.release, case.replacement_pins.handoff_id, case.pins.owner_instance,
+                case.replacement_pins.attempt, operation, archive.binding, "9" * 64,
+            )
+            if change_lease is not None:
+                case.lease = change_lease(case.lease)
+            case.guards = self.prepare_write_grant(case, operation, lease=case.lease)
+
+        case = self.stage_retention(vector, grant_factory=install_grant)
+        binding = case.approval.binding
+        kind = binding.registration.provider
+        session, challenge = ("session-a", None) if kind == "google" else ("1" * 32, "2" * 32)
+        prior_session = "prior-session" if case.parked_binding.registration.provider == "google" else "3" * 32
+        permit = first_dispatch._SuccessorPermit(
+            case.lease, case.parked_binding, sha256(b"parked operation").hexdigest(),
+            sha256(b"parked original transfer").hexdigest(), prior_session, "successor-holder", session, challenge,
+            case.observed.transfer_id, case.witness.worker_transfer_commitment,
+            sha256(b"ordinary-first-write-grant-v1\0" + case.grant.reference.value.encode("ascii")).hexdigest(),
+            binding.registration.generation, sha256(b"successor owned endpoint").hexdigest(), "f" * 64,
+        )
+        native_prompt = first_dispatch._NativePrompt(
+            binding, case.approval.request_id, case.approval.event_id, permit.transfer_id,
+            permit.holder, case.lease.attempt, operation, session, challenge,
+        )
+
+        def observe_write(permit, provenance, prepared, phase):
+            self.assertTrue(case.guards[1].locked())
+            self.assertFalse(case.guards[0].locked())
+            scopes = case.replacement.ledger.proof(case.release.successor)
+            return self.successor_write_readback(permit, provenance, prepared, phase, scopes=scopes)
+
+        # Both native frames and application packets are fixed inert byte vectors.
+        packet = (b'{"provider":"google","model":"shared","text":"second inert text"}' if kind == "google"
+                  else b'{"model":"shared","messages":[{"role":"user","content":"second inert text"}]}')
+        fixture = SimpleNamespace(
+            case=case, lease=case.lease, permit=permit, native_prompt=native_prompt, write_current=Mock(
+                side_effect=observe_write,
+            ), archive=archive, packet=packet, cell=case.guards[4],
+            intent_commitments=self.successor_intent(case, permit, sha256(b"second inert text").hexdigest()),
+        )
+        _, fixture.held, fixture.offer, fixture.observed, fixture.outer_guard, _, fixture.effects, \
+            fixture.release_count, fixture.phase_calls = self.write_evidence(
+                case, kind, "second inert text", case.guards, operation, permit.transfer_commitment, None,
+                capture=False, successor=fixture,
+            )
+        if capture:
+            self.capture_successor_write(fixture)
+        return fixture
+
+    @staticmethod
+    def capture_successor_write(fixture, **changes):
+        case = fixture.case
+        arguments = dict(
+            observed=case.observed, body_readback=case.witness, native_prompt=fixture.native_prompt,
+            permit=fixture.permit, write_current=fixture.write_current,
+        )
+        arguments.update(changes)
+        return case.dispatch.capture_for_replacement_write(case.raw, **arguments)
+
+
+class OrdinarySuccessorProviderWriteTests(_SuccessorWriteFixture, unittest.TestCase):
+    @staticmethod
+    def result_evidence(fixture, receipt):
+        held = fixture.held
+        key = active_turn._TurnKey(
+            held.binding, held.owner_instance, held.holder, held.attempt, held.grant_commitment,
+            held.endpoint_commitment,
+        )
+        spend = active_turn._AcceptedSpend(
+            key, receipt.durable_spend_receipt, receipt.first_write_receipt,
+            receipt.provider_application_sha256, receipt.accepted_at,
+        )
+        scope = text_result._ResultScope(
+            held.binding, held.owner_instance, held.holder, held.attempt, held.operation, receipt.durable_spend_receipt,
+            receipt.first_write_receipt, receipt.provider_application_sha256, held.transfer_commitment,
+            held.endpoint_commitment,
+        )
+        native = fixture.native_prompt
+        correlation = "3" if native.challenge is None else native.challenge
+        native_digest = held.local_handoffs[-1]
+        policy = text_result._UsagePolicy("synthetic_tokens", 20, 20, True)
+        origin = text_result._HeldTextResultOrigin(
+            receipt, receipt.recorded_reservation, spend, held.transfer_commitment, held.cutoff,
+            "application-reader", "response-association", "native-reader", native.session, correlation,
+            policy, native_digest,
+        )
+
+        def observation(observer, label):
+            frame = sha256(label.encode("ascii")).hexdigest()
+            return text_result._ObservedTextResult(
+                scope, observer, text_result._TerminalResult(label, frame, frame),
+                fixture.case.moment(560), True, 1, 0, 0, 0, 0, 0, b"fixed inert reply",
+                text_result._TextUsage("synthetic_tokens", 3, 2, 5),
+            )
+
+        application = text_result._ApplicationTextResult(
+            origin.response_association, observation(origin.application_observer, "application-terminal"),
+        )
+        native_result = text_result._NativeTextResult(
+            native.session, correlation, observation(origin.native_observer, "native-terminal"), native_digest,
+        )
+        return origin, application, native_result, fixture.case.moment(570)
+
+    def assert_distinct_native_domains(self, fixture, receipt):
+        native = fixture.native_prompt
+        digest = fixture.held.local_handoffs[-1]
+        fields = [
+            native.binding.registration.provider, native.holder, native.attempt, native.operation,
+            fixture.permit.transfer_commitment, native.session, native.challenge or "3", digest,
+        ]
+        initial = self.expected_commitment("ordinary-initial-native-return-v1", fields)
+        expected = self.expected_commitment("ordinary-replacement-native-return-v1", fields)
+        self.assertEqual(receipt.native_return_sha256, expected)
+        self.assertNotEqual(expected, initial)
+        origin, app, holder, moment = self.result_evidence(fixture, receipt)
+        matched = text_result._match_initial_text_result(
+            replace(origin, receipt=replace(receipt, native_return_sha256=initial)), app, holder, moment,
+        )
+        self.assertEqual(matched.receipt.native_return_sha256, initial)
+        with self.assertRaises(ProviderIntegrityError):
+            text_result._match_initial_text_result(origin, app, holder, moment)
+
+    def test_successor_grant_precedes_both_observations_and_their_permit(self):
+        created = []
+
+        def track(record):
+            initialize = record.__init__
+
+            def observed(instance, *args, **kwargs):
+                initialize(instance, *args, **kwargs)
+                created.append(instance)
+
+            return patch.object(record, "__init__", observed)
+
+        with (track(first_dispatch._SuccessorLease), track(PreparedRouteGrant),
+              track(ObservedFirstWorkerRequest), track(first_dispatch._OriginalWorkerBodyReadback),
+              track(first_dispatch._SuccessorPermit)):
+            fixture = self.make_successor_write(capture=False)
+        case = fixture.case
+        creation = {id(record): index for index, record in enumerate(created)}
+        self.assertLess(creation[id(fixture.lease)], creation[id(case.grant)])
+        for observation in (case.observed, case.witness):
+            self.assertLess(creation[id(case.grant)], creation[id(observation)])
+            self.assertLess(creation[id(observation)], creation[id(fixture.permit)])
+
+    def test_successor_writes_only_one_fixed_request_for_each_exact_subscription_pair(self):
+        for vector in self.retention_vectors:
+            with self.subTest(prior=vector[0], successor=vector[1]):
+                fixture = self.make_successor_write(vector)
+                case, archive = fixture.case, fixture.archive
+                seal = case.dispatch._state
+                self.assertIs(type(seal), first_dispatch._ReplacementWriteSeal)
+                self.assertIs(seal.permit, fixture.permit)
+                self.assertIsNot(seal.body_readback, case.witness)
+                self.assertEqual(seal.body_readback.binding, case.expected_binding)
+                self.assertEqual(tuple(getattr(seal.body_readback, slot) for slot in self.witness_slots),
+                                 case.expected_witness)
+                self.assertEqual(repr(seal), "_ReplacementWriteSeal(<redacted>)")
+                self.assertEqual(repr(fixture.lease), "_SuccessorLease(<redacted>)")
+                self.assertEqual(repr(fixture.permit), "_SuccessorPermit(<redacted>)")
+                case.claim.assert_called_once_with(case.pins, case.replacement_pins)
+                self.assertIsNone(case.claim(case.pins, case.replacement_pins))
+                self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+                self.assertEqual(fixture.effects, [])
+                fixture.write_current.assert_not_called()
+                with fixture.outer_guard:
+                    result = case.dispatch.write_replacement(fixture.held, fixture.offer, fixture.observed)
+                self.assertIs(type(result), first_dispatch._SuccessorWriteReceipt)
+                self.assertEqual(repr(result), "_SuccessorWriteReceipt(<redacted>)")
+                self.assertIs(result.permit, fixture.permit)
+                self.assertIs(result.provenance, seal.provenance)
+                receipt = result.receipt
+                self.assertIs(type(receipt), first_dispatch._FirstWriteReceipt)
+                self.assertEqual(receipt.binding, fixture.held.binding)
+                self.assertEqual(receipt.operation, fixture.lease.operation)
+                self.assertEqual(receipt.durable_spend_receipt, archive.witness.head.commit_id)
+                self.assertEqual(receipt.original_worker_transfer_commitment, fixture.permit.transfer_commitment)
+                self.assertEqual(receipt.provider_application_sha256, sha256(fixture.packet).hexdigest())
+                acceptance = fixture.held.ports.observe_acceptance()
+                self.assertEqual(receipt.first_write_receipt,
+                                 first_dispatch._first_write_acceptance_receipt(acceptance))
+                self.assertEqual(receipt.accepted_at, acceptance.accepted_at)
+                self.assertEqual(receipt.recorded_reservation.pool.revision, archive.binding.revision + 1)
+                self.assertEqual(receipt.recorded_reservation.pool.epoch, archive.binding.epoch)
+                self.assertEqual(fixture.effects, [fixture.packet])
+                self.assertEqual(fixture.release_count, [True])
+                self.assertFalse(fixture.held.canonical_guard.locked())
+                self.assertIs(archive.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+                self.assertEqual(archive.witness.phases.count("prepare"), 1)
+                self.assertEqual(archive.witness.phases.count("complete"), 1)
+                journal = archive.witness_file.read_bytes()
+                self.assertTrue(journal.startswith(archive.base))
+                frame_bytes = journal[len(archive.base):]
+                self.assertEqual(len(frame_bytes.splitlines()), 1)
+                frame = json.loads(frame_bytes)
+                self.assertEqual(frame["kind"], "possible_send")
+                self.assertEqual(frame["operation"], fixture.lease.operation)
+                self.assertEqual(frame["attempts"], 1)
+                self.assertEqual(frame["worker_transfer_commitment"], fixture.permit.transfer_commitment)
+                self.assertEqual(frame["provider_application_request_sha256"], receipt.provider_application_sha256)
+                self.assertEqual(sha256(journal).hexdigest(), receipt.recorded_reservation.file_sha256)
+                self.assertEqual(sha256(frame_bytes).hexdigest(), receipt.recorded_reservation.frame_sha256)
+                self.assertEqual(fixture.write_current.call_args_list, [
+                    call(fixture.permit, seal.provenance, seal.prepared, "successor_preflight"),
+                    call(fixture.permit, seal.provenance, seal.prepared, "successor_return"),
+                ])
+                case.dispatch._require_current.assert_not_called()
+                self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+                self.assert_distinct_native_domains(fixture, receipt)
+                with fixture.outer_guard:
+                    self.assert_fixed_refusal(case.dispatch.write_replacement, fixture.held,
+                                              fixture.offer, fixture.observed)
+                self.assertEqual(fixture.effects, [fixture.packet])
+                self.assertEqual(archive.witness_file.read_bytes(), journal)
+
+    def test_closes_unspent_successor_write_seal_without_reading_or_writing(self):
+        fixture = self.make_successor_write()
+        case = fixture.case
+        seal = case.dispatch._state
+        observed = self.successor_write_readback(fixture.permit, seal.provenance, seal.prepared, "successor_preflight")
+        self.assertEqual(repr(observed), "_SuccessorCurrentReadback(<redacted>)")
+        case.dispatch.close()
+        case.dispatch.close()
+        case.grant.retire.assert_called_once_with()
+        fixture.write_current.assert_not_called()
+        self.assertEqual(fixture.effects, [])
+        self.assertEqual(fixture.release_count, [])
+        self.assertEqual(fixture.archive.witness_file.read_bytes(), fixture.archive.base)
+
 
 class OrdinaryInitialCutoverRefusalTests(_InitialCutoverFixture, unittest.TestCase):
     def amend_cutover_result(self, name, alter):
@@ -16279,6 +16595,547 @@ class OrdinaryInitialCutoverRefusalTests(_InitialCutoverFixture, unittest.TestCa
         finally:
             self.parent_close()
         self.assertEqual(peer.fileno(), -1)
+
+
+class OrdinarySuccessorWriteRefusalTests(_SuccessorWriteFixture, unittest.TestCase):
+    @staticmethod
+    def _other_digest(field):
+        return sha256(("unrelated successor fixture " + field).encode()).hexdigest()
+
+    def assert_successor_refused(self, fixture, **changes):
+        owner = fixture.case.dispatch
+        sealed = owner._state
+        args = [changes.get(name, getattr(fixture, name)) for name in ("held", "offer", "observed")]
+        with fixture.outer_guard, self.assertRaisesRegex(
+            ProviderIntegrityError, "^ordinary_first_dispatch_refused$",
+        ) as caught:
+            owner.write_replacement(*args)
+        self.assertIs(type(caught.exception), ProviderIntegrityError)
+        self.assertTrue(caught.exception.__suppress_context__)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertIs(owner._state, sealed)
+        self.assertFalse(fixture.case.grant._spent)
+        fixture.write_current.assert_not_called()
+        self.assertEqual(fixture.phase_calls, [])
+        self.assert_no_successor_effects(fixture)
+        owner.close()
+        self.assertIs(owner._state, first_dispatch._Status.CLOSED)
+        self.assertTrue(fixture.case.grant._spent)
+
+    def assert_no_successor_effects(self, fixture, *, releases=0):
+        self.assertEqual(fixture.effects, [])
+        self.assertEqual(len(fixture.release_count), releases)
+        self.assertEqual(fixture.archive.witness_file.read_bytes(), fixture.archive.base)
+
+    def assert_uncertain_successor(self, fixture, *, held=None, persisted, sent):
+        owner = fixture.case.dispatch
+        with fixture.outer_guard, self.assertRaises(first_dispatch._FirstWriteUncertain):
+            owner.write_replacement(fixture.held if held is None else held,
+                                    fixture.offer, fixture.observed)
+        self.assertIs(owner._state, first_dispatch._Status.QUARANTINED)
+        quarantine = owner._quarantine
+        self.assertTrue(quarantine.reservation_may_have_begun)
+        self.assertIs(quarantine.sink_may_have_begun, sent)
+        self.assertIs(quarantine.loan_custody, first_dispatch._LoanCustody.RELEASED)
+        self.assertEqual(len(fixture.release_count), 1)
+        self.assertEqual(fixture.effects, [fixture.offer.packet] if sent else [])
+        archive = fixture.archive
+        journal = archive.witness_file.read_bytes()
+        if persisted:
+            self.assertIs(archive.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+            self.assertEqual(quarantine.durable_spend_receipt, archive.witness.head.commit_id)
+            self.assertTrue(journal.startswith(archive.base))
+            records = journal[len(archive.base):].splitlines()
+            self.assertEqual(len(records), 1)
+            frame = json.loads(records[0])
+            self.assertEqual(frame["kind"], "possible_send")
+            self.assertEqual(frame["operation"], fixture.lease.operation)
+            self.assertEqual(frame["attempts"], 1)
+            self.assertEqual(frame["worker_transfer_commitment"], fixture.permit.transfer_commitment)
+            self.assertEqual(frame["provider_application_request_sha256"], sha256(fixture.packet).hexdigest())
+        else:
+            self.assertIsNone(quarantine.durable_spend_receipt)
+            self.assertEqual(journal, archive.base)
+
+        def snapshot():
+            return archive.witness_file.read_bytes(), tuple(fixture.effects), tuple(fixture.release_count)
+
+        prefix = snapshot()
+        with fixture.outer_guard, self.assertRaises(first_dispatch._FirstWriteUncertain):
+            owner.write_replacement(fixture.held, fixture.offer, fixture.observed)
+        self.assertEqual(snapshot(), prefix)
+        with self.assertRaises(first_dispatch._FirstWriteUncertain):
+            owner.close()
+        self.assertEqual(snapshot(), prefix)
+
+    def assert_successor_capture_refused(self, fixture, **changes):
+        owner = fixture.case.dispatch
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+            self.capture_successor_write(fixture, **changes)
+        self.assertIs(owner._state, first_dispatch._Status.CLOSED)
+        self.assertTrue(fixture.case.grant._spent)
+        fixture.write_current.assert_not_called()
+        self.assert_no_successor_effects(fixture)
+
+    def test_successor_capture_refuses_independent_witness_native_and_currentness_inputs(self):
+        for name, mutation in (
+            ("body_readback", lambda _: None),
+            ("body_readback", lambda f: replace(
+                f.held.body_readback, worker_transfer_commitment=self._other_digest("body transfer"),
+            )),
+            ("native_prompt", lambda _: None),
+            ("native_prompt", lambda f: replace(f.native_prompt, transfer_id="foreign-transfer")),
+            ("native_prompt", lambda f: replace(f.native_prompt, holder="foreign-holder")),
+            ("native_prompt", lambda f: replace(f.native_prompt, attempt="foreign-attempt")),
+            ("native_prompt", lambda f: replace(f.native_prompt, operation=self._other_digest("native op"))),
+            ("native_prompt", lambda f: replace(f.native_prompt, session="3" * 32)),
+            ("native_prompt", lambda f: replace(f.native_prompt, challenge="3" * 32)),
+            ("write_current", lambda _: None),
+            ("write_current", lambda f: f.case.dispatch._require_current),
+            ("write_current", lambda f: f.case.current),
+            ("observed", lambda f: replace(f.case.observed, request_sha256=self._other_digest("frame"))),
+        ):
+            with self.subTest(field=name, change=mutation):
+                fixture = self.make_successor_write(capture=False)
+                self.assert_successor_capture_refused(fixture, **{name: mutation(fixture)})
+
+    def test_successor_capture_refuses_fresh_witness_for_different_text(self):
+        fixture = self.make_successor_write(capture=False)
+        case = fixture.case
+        raw = case.raw.replace(b"second inert text", b"first  inert text")
+        self.assertNotEqual(raw, case.raw)
+        digest = sha256(raw).hexdigest()
+        case.raw = raw
+        witness = fixture.held.body_readback
+        self.assert_successor_capture_refused(
+            fixture, observed=replace(case.observed, request_sha256=digest),
+            body_readback=replace(witness, frame_sha256=digest,
+                                  body_sha256=sha256(raw[witness.body_start:]).hexdigest()),
+        )
+
+    def test_successor_capture_refuses_independent_lease_and_permit_disagreements(self):
+        for field, change in (
+            ("release", lambda lease: replace(lease.release)),
+            ("handoff_id", lambda _: "foreign-handoff"),
+            ("owner_instance", lambda _: "foreign-owner"),
+            ("attempt", lambda _: "foreign-attempt"),
+            ("operation", lambda _: self._other_digest("lease operation")),
+            ("prior_pool", lambda lease: replace(lease.prior_pool, revision=True)),
+            ("canonical_scope", lambda _: self._other_digest("lease scope")),
+        ):
+            with self.subTest(lease=field):
+                # Install the same lease in the fence so an identity mismatch
+                # cannot mask a missing field check in the permit validator.
+                fixture = self.make_successor_write(
+                    capture=False, change_lease=lambda lease: replace(lease, **{field: change(lease)}),
+                )
+                self.assertIs(fixture.cell.state.lease, fixture.permit.lease)
+                self.assert_successor_capture_refused(fixture)
+
+        for field, change in (
+            ("prior_binding", lambda f: replace(f.permit.prior_binding, worker_incarnation="foreign-worker")),
+            ("prior_operation", lambda f: f.lease.operation),
+            ("prior_transfer_commitment", lambda f: f.permit.transfer_commitment),
+            ("prior_native_session", lambda f: f.permit.native_session),
+            ("native_challenge", lambda f: f.permit.prior_native_session),
+            ("transfer_id", lambda _: "foreign-transfer"),
+            ("grant_commitment", lambda _: self._other_digest("grant")),
+            ("credential_generation", lambda _: "foreign-generation"),
+            ("empty_generation_sha256", lambda _: self._other_digest("empty generation")),
+        ):
+            with self.subTest(permit=field):
+                fixture = self.make_successor_write(capture=False)
+                self.assert_successor_capture_refused(
+                    fixture, permit=replace(fixture.permit, **{field: change(fixture)}),
+                )
+
+    def test_successor_capture_requires_a_distinct_subscription_registration_and_epoch(self):
+        for field in ("label", "registration_id", "selection_epoch"):
+            with self.subTest(same_as_selected=field):
+                fixture = self.make_successor_write(self.retention_vectors[2], capture=False)
+                prior = fixture.permit.prior_binding
+                fresh = fixture.case.approval.binding
+                self.assertEqual(prior.registration.provider, fresh.registration.provider)
+                self.assertEqual(prior.model, fresh.model)
+                self.assertNotEqual(getattr(prior.registration, field), getattr(fresh.registration, field))
+                crossed = replace(prior.registration, **{field: getattr(fresh.registration, field)})
+                permit = replace(fixture.permit, prior_binding=replace(prior, registration=crossed))
+                self.assert_successor_capture_refused(fixture, permit=permit)
+
+    def test_successor_capture_rechecks_lease_after_last_read(self):
+        fixture = self.make_successor_write(capture=False)
+        current = fixture.case.current
+        original = current.side_effect
+
+        def retire_after_last_capture(*args):
+            result = original(*args)
+            if current.call_count == 2:
+                fixture.cell.state = replace(fixture.cell.state, active=False)
+            return result
+
+        current.side_effect = retire_after_last_capture
+        self.assert_successor_capture_refused(fixture)
+        self.assertEqual(current.call_count, 2)
+
+    def test_successor_preflight_and_return_validate_both_clock_scopes(self):
+        fixture = self.make_successor_write()
+        dispatch = fixture.case.dispatch
+        seal = dispatch._state
+        samples = []
+        read = fixture.write_current.side_effect
+
+        def retain_sample(*args):
+            result = read(*args)
+            samples.append(result.moment)
+            return result
+
+        # Dispatch expires first, so a valid switch cannot isolate the second
+        # deadline by expiring it earlier. Observe both checks on each sample.
+        fixture.write_current.side_effect = retain_sample
+        with patch.object(first_dispatch, "_time_in_scope", wraps=first_dispatch._time_in_scope) as check:
+            with fixture.outer_guard:
+                dispatch.write_replacement(fixture.held, fixture.offer, fixture.observed)
+        self.assertEqual(len(samples), 2)
+        for sample in samples:
+            limits = [event.args[1] for event in check.call_args_list if event.args[0] is sample]
+            self.assertIn(seal.pins.cutoff, limits)
+            self.assertIn(seal.provenance.switch_pins.cutoff, limits)
+
+    def test_successor_capture_refuses_equal_distinct_lease_and_inactive_cell(self):
+        for fault in ("permit lease", "cell lease", "inactive cell"):
+            with self.subTest(fault=fault):
+                fixture = self.make_successor_write(capture=False)
+                permit = fixture.permit
+                if fault == "permit lease":
+                    permit = replace(permit, lease=replace(permit.lease))
+                elif fault == "cell lease":
+                    fixture.cell.state = replace(fixture.cell.state, lease=replace(permit.lease))
+                else:
+                    fixture.cell.state = replace(fixture.cell.state, active=False)
+                self.assert_successor_capture_refused(fixture, permit=permit)
+
+    def test_successor_capture_and_writers_are_disjoint_from_legacy_entries(self):
+        fixture = self.make_successor_write()
+        owner = fixture.case.dispatch
+        sealed = owner._state
+        with fixture.outer_guard, self.assertRaisesRegex(
+            ProviderIntegrityError, "^ordinary_first_dispatch_refused$",
+        ):
+            owner.write_first(fixture.held, fixture.offer, fixture.observed)
+        self.assertIs(owner._state, sealed)
+        self.assertFalse(fixture.case.grant._spent)
+        self.assert_no_successor_effects(fixture)
+        owner.close()
+
+        fixture = self.make_successor_write(capture=False)
+        fixture.case.dispatch.capture(
+            fixture.case.raw, observed=fixture.case.observed, body_readback=fixture.held.body_readback,
+        )
+        self.assertIs(type(fixture.case.dispatch._state), first_dispatch._ReplacementSealed)
+        self.assert_successor_refused(fixture)
+
+        fixture = self.make_successor_write(capture=False)
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+            fixture.case.dispatch.capture(
+                fixture.case.raw, observed=fixture.case.observed,
+                body_readback=fixture.held.body_readback, native_prompt=fixture.native_prompt,
+            )
+        self.assertTrue(fixture.case.grant._spent)
+        self.assert_no_successor_effects(fixture)
+
+        fixture = self.make_successor_write(capture=False)
+        fixture.case.dispatch.capture(fixture.case.raw, observed=fixture.case.observed)
+        self.assert_successor_capture_refused(fixture)
+
+        case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+        with outer, self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+            case.dispatch.write_replacement(held, offer, observed)
+        self.assertIs(type(case.dispatch._state), first_dispatch._Sealed)
+        self.assertFalse(case.grant._spent)
+        self.assertEqual((effects, releases, phases), ([], [], []))
+        self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+        case.dispatch.close()
+
+    def test_successor_admission_refuses_each_independent_intent_identity(self):
+        for field, value in (
+            ("submission_commitment", self._other_digest("submission")),
+            ("retirement_commitment", self._other_digest("retirement")),
+            ("custody_commitment", self._other_digest("custody")),
+            ("generation", "foreign-generation"),
+            ("attempts", True),
+            ("attempts", 2),
+        ):
+            with self.subTest(field=field, value=value):
+                fixture = self.make_successor_write()
+                held = fixture.held
+                # Keep the reservation leaf and held context joined to the same modified intent.
+                intent = replace(held.intent, **{field: value})
+                leaf = held.ports.expected_held
+                leaf._authority = replace(leaf._authority, intent=intent)
+                self.assert_successor_refused(fixture, held=replace(held, intent=intent))
+
+    def test_successor_admission_refuses_each_crossed_original_witness_field(self):
+        for field, value in (
+            ("observation_id", "other-observation"),
+            ("observer_id", "other-observer"),
+            ("worker_transfer_commitment", self._other_digest("other transfer")),
+            ("advance_request_id", "other-request"),
+            ("selection_event_id", "other-event"),
+            ("transfer_id", "other-transfer"),
+            ("frame_sha256", self._other_digest("other frame")),
+            ("body_start", True),
+            ("body_end", -1),
+            ("body_sha256", self._other_digest("other body")),
+        ):
+            with self.subTest(field=field):
+                fixture = self.make_successor_write()
+                held = fixture.held
+                self.assert_successor_refused(
+                    fixture, held=replace(held, body_readback=replace(held.body_readback, **{field: value})),
+                )
+        fixture = self.make_successor_write()
+        held = fixture.held
+        binding = replace(held.body_readback.binding, route_policy="unrelated")
+        self.assert_successor_refused(
+            fixture, held=replace(held, body_readback=replace(held.body_readback, binding=binding)),
+        )
+
+    def test_successor_admission_refuses_crossed_application_evidence(self):
+        for component, field, value in (
+            ("held", "credential_generation", "foreign-generation"),
+            ("held", "endpoint_commitment", self._other_digest("other endpoint")),
+            ("held", "grant_commitment", self._other_digest("other grant")),
+            ("held", "transfer_commitment", self._other_digest("other held transfer")),
+            ("observed", "operation", self._other_digest("other operation")),
+            ("observed", "worker_body_sha256", self._other_digest("other observed body")),
+            ("observed", "prior_history_count", 1),
+            ("observed", "extra_provider_request_count", 1),
+            ("observed", "tool_free", False),
+            ("offer", "packet_sha256", self._other_digest("other packet")),
+        ):
+            with self.subTest(component=component, field=field):
+                fixture = self.make_successor_write()
+                changed = replace(getattr(fixture, component), **{field: value})
+                self.assert_successor_refused(fixture, **{component: changed})
+
+    def test_successor_admission_rejects_binding_equality_hooks(self):
+        touches = []
+
+        class ForeignBinding(PreparedRouteBinding):
+            def __eq__(self, other):
+                touches.append(other)
+                return True
+
+        for location in ("observed", "intent", "witness"):
+            with self.subTest(location=location):
+                fixture = self.make_successor_write()
+                held = fixture.held
+                foreign = ForeignBinding(**vars(held.binding))
+                if location == "observed":
+                    self.assert_successor_refused(fixture, observed=replace(fixture.observed, binding=foreign))
+                elif location == "witness":
+                    self.assert_successor_refused(
+                        fixture, held=replace(held, body_readback=replace(held.body_readback, binding=foreign)),
+                    )
+                else:
+                    intent = replace(held.intent, route=foreign)
+                    leaf = held.ports.expected_held
+                    leaf._authority = replace(leaf._authority, intent=intent)
+                    self.assert_successor_refused(fixture, held=replace(held, intent=intent))
+                self.assertEqual(touches, [])
+
+    def test_successor_currentness_refuses_each_independent_preflight_change(self):
+        changes = (
+            ("legacy type", lambda r: first_dispatch._ReplacementReadback(
+                r.provenance, "replacement_capture", r.prepared, r.moment, True, True, False, True,
+            )),
+            ("permit", lambda r: replace(r, permit=replace(r.permit))),
+            ("provenance", lambda r: replace(r, provenance=replace(r.provenance))),
+            ("prepared", lambda r: replace(r, prepared=replace(r.prepared))),
+            ("phase", lambda r: replace(r, phase="successor_return")),
+            ("foreground", lambda r: replace(r, foreground_current=1)),
+            ("custody", lambda r: replace(r, custody_current=False)),
+            ("continuous", lambda r: replace(r, continuous=False)),
+            ("stopped", lambda r: replace(r, stopped=True)),
+            ("successor", lambda r: replace(r, scopes=replace(r.scopes, successor=replace(r.scopes.successor)))),
+            ("eligible", lambda r: replace(r, scopes=replace(r.scopes, eligible=False))),
+            ("overlap only", lambda r: replace(r, scopes=replace(r.scopes, disjoint=False))),
+            ("epoch only", lambda r: replace(r, scopes=replace(
+                r.scopes, epoch=replace(r.scopes.epoch, revision="changed-hold-epoch"),
+            ))),
+            ("scope tuple", lambda r: replace(r, scopes=replace(
+                r.scopes, canonical_scopes=(*r.scopes.canonical_scopes, self._other_digest("extra scope")),
+            ))),
+            ("preflight floor", lambda r: replace(r, moment=replace(r.moment, nanoseconds=1))),
+        )
+        for fault, change in changes:
+            with self.subTest(fault=fault):
+                fixture = self.make_successor_write()
+                original = fixture.write_current.side_effect
+                fixture.write_current.side_effect = lambda *args: change(original(*args))
+                with fixture.outer_guard, self.assertRaises(first_dispatch._FirstWriteRefused):
+                    fixture.case.dispatch.write_replacement(fixture.held, fixture.offer, fixture.observed)
+                fixture.write_current.assert_called_once()
+                self.assertIs(fixture.case.dispatch._state, first_dispatch._Status.CLOSED)
+                self.assertTrue(fixture.case.grant._spent)
+                self.assert_no_successor_effects(fixture)
+
+    def test_successor_fence_refuses_before_and_after_independent_preflight_read(self):
+        for change_after_observation in (False, True):
+            with self.subTest(after_observation=change_after_observation):
+                fixture = self.make_successor_write()
+                held = fixture.held
+                if change_after_observation:
+                    original = fixture.write_current.side_effect
+
+                    def current(*args):
+                        result = original(*args)
+                        fixture.cell.state = replace(fixture.cell.state, lease=replace(fixture.lease))
+                        return result
+
+                    fixture.write_current.side_effect = current
+                else:
+                    check_phase = held.ports.check_phase
+
+                    def phase_changed(phase):
+                        check_phase(phase)
+                        if phase == "preflight":
+                            fixture.cell.state = replace(fixture.cell.state, lease=replace(fixture.lease))
+
+                    held = replace(held, ports=replace(held.ports, check_phase=phase_changed))
+                with fixture.outer_guard, self.assertRaises(first_dispatch._FirstWriteRefused):
+                    fixture.case.dispatch.write_replacement(held, fixture.offer, fixture.observed)
+                self.assertEqual(fixture.write_current.call_count, int(change_after_observation))
+                self.assertIs(fixture.case.dispatch._state, first_dispatch._Status.CLOSED)
+                self.assert_no_successor_effects(fixture)
+
+    def test_successor_fence_rechecks_at_reservation_and_clock_boundaries(self):
+        for fault in ("before loan", "after loan clock", "before sink clock", "after final clock"):
+            with self.subTest(fault=fault):
+                fixture = self.make_successor_write()
+                held = fixture.held
+                phase = held.ports.check_phase
+                clock = held.ports.clock
+
+                def invalidate():
+                    fixture.cell.state = replace(fixture.cell.state, active=False)
+
+                def phase_hook(name):
+                    phase(name)
+                    if name == "reservation_entry" and fault == "before loan":
+                        invalidate()
+
+                def drift_clock():
+                    moment = clock()
+                    latest = fixture.phase_calls[-1]
+                    if ((fault == "after loan clock" and latest == "known_loan")
+                            or (fault == "before sink clock" and latest == "sink_entry")
+                            or (fault == "after final clock" and fixture.write_current.call_count == 2)):
+                        invalidate()
+                    return moment
+
+                held = replace(held, ports=replace(held.ports, check_phase=phase_hook, clock=drift_clock))
+                if fault == "before loan":
+                    with fixture.outer_guard, self.assertRaises(first_dispatch._FirstWriteRefused):
+                        fixture.case.dispatch.write_replacement(held, fixture.offer, fixture.observed)
+                    self.assertIs(fixture.case.dispatch._state, first_dispatch._Status.CLOSED)
+                    self.assert_no_successor_effects(fixture)
+                else:
+                    self.assert_uncertain_successor(
+                        fixture, held=held, persisted=fault != "after loan clock", sent=fault == "after final clock",
+                    )
+                    self.assertFalse(held.canonical_guard.locked())
+
+    def test_successor_return_refusals_keep_single_durable_prefix(self):
+        for fault in ("crossed return", "stop", "return floor", "return expiry", "bad acceptance",
+                      "late witness drift"):
+            with self.subTest(fault=fault):
+                fixture = self.make_successor_write()
+                held = fixture.held
+                original_current = fixture.write_current.side_effect
+                original_acceptance = held.ports.observe_acceptance
+
+                def current(*args):
+                    result = original_current(*args)
+                    if args[-1] != "successor_return":
+                        return result
+                    if fault == "crossed return":
+                        return replace(result, permit=replace(fixture.permit))
+                    if fault == "stop":
+                        held.stop.set()
+                    if fault == "return floor":
+                        return replace(result, moment=replace(result.moment, nanoseconds=1))
+                    if fault == "return expiry":
+                        return replace(result, moment=held.cutoff)
+                    return result
+
+                def acceptance():
+                    result = original_acceptance()
+                    if fault == "late witness drift":
+                        attempt = fixture.case.dispatch._state
+                        attempt.sealed = replace(attempt.sealed, body_readback=replace(
+                            attempt.sealed.body_readback, observer_id="unexpected-observer",
+                        ))
+                    if fault == "bad acceptance":
+                        return replace(result, accepted_count=True)
+                    return result
+
+                fixture.write_current.side_effect = current
+                held = replace(held, ports=replace(held.ports, observe_acceptance=acceptance))
+                self.assert_uncertain_successor(fixture, held=held, persisted=True, sent=True)
+                expected_calls = 1 if fault in ("bad acceptance", "late witness drift") else 2
+                self.assertEqual(fixture.write_current.call_count, expected_calls)
+
+    def test_successor_return_reentry_is_sticky_even_if_callback_swallows_refusal(self):
+        fixture = self.make_successor_write()
+        owner = fixture.case.dispatch
+        original = fixture.write_current.side_effect
+
+        def current(*args):
+            result = original(*args)
+            if args[-1] == "successor_return":
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                    owner.close()
+            return result
+
+        fixture.write_current.side_effect = current
+        self.assert_uncertain_successor(fixture, persisted=True, sent=True)
+        self.assertEqual(owner._violations, 1)
+
+    def test_successor_control_interruption_keeps_first_error_and_attempt_prefix(self):
+        fixture = self.make_successor_write()
+        held = fixture.held
+        primary = KeyboardInterrupt()
+        secondary = SystemExit()
+        acquire = held.ports.acquire_loan
+
+        def interrupted_acquire():
+            loan = acquire()
+
+            def interrupted_release():
+                loan.release()
+                raise secondary
+
+            return replace(loan, release=interrupted_release)
+
+        held = replace(held, ports=replace(held.ports, acquire_loan=interrupted_acquire))
+        with (
+            fixture.outer_guard,
+            patch.object(reservation, "record_possible_send", side_effect=primary) as record,
+            patch.object(fixture.case.grant, "retire") as retire,
+            self.assertRaises(KeyboardInterrupt) as caught,
+        ):
+            fixture.case.dispatch.write_replacement(held, fixture.offer, fixture.observed)
+        self.assertIs(caught.exception, primary)
+        self.assertTrue(caught.exception.__suppress_context__)
+        record.assert_called_once()
+        retire.assert_not_called()
+        self.assertIs(fixture.case.dispatch._state, first_dispatch._Status.QUARANTINED)
+        quarantine = fixture.case.dispatch._quarantine
+        self.assertTrue(quarantine.reservation_may_have_begun)
+        self.assertFalse(quarantine.sink_may_have_begun)
+        self.assertIs(quarantine.loan_custody, first_dispatch._LoanCustody.UNKNOWN)
+        self.assert_no_successor_effects(fixture, releases=1)
 
 
 if __name__ == "__main__":
