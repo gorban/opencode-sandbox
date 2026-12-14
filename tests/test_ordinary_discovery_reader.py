@@ -1,6 +1,7 @@
 """Exercise the reader with real protected files and simulated local authorities."""
 
 from collections import Counter
+from copy import copy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, fields, replace
@@ -19,6 +20,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_providers import ordinary_discovery_config as discovery_config
+from oc_providers import ordinary_initial_authorization as initial_auth
 from oc_providers import ordinary_installed_acquisition as acquisition
 from oc_providers import ordinary_installed_client as installed_client
 from oc_providers import ordinary_parent_entry as parent_entry
@@ -2579,3 +2581,482 @@ class ControllerLedger(IssuerLedger):
         if self.claimed and not self.published:
             self.close_control("ledger")
         return self.step("finish")
+
+
+class InitialAuthorizationTests(fixture._InitialCutoverFixture, unittest.TestCase):
+    """Exercise the retaining parent through fixed diagnostic delivery."""
+
+    def setup_owner(self, kind="google"):
+        args = self.cutover_inputs(kind)
+        self.job = fixture.first_dispatch._FirstDispatch(require_current=self.route_currentness)
+        fixture.text_delivery._compose_initial(
+            self.job, args["collected"], args["held"], args["owner"], args["opening"], args["first_pins"],
+            args["ports"],
+        )
+        self.addCleanup(self.job.close)
+        self.cutover_started = started = self.job._state
+        pins = started.pins
+        self.scope = fixture.initial_cutover._Scope(
+            pins.owner_instance, pins.workspace, pins.selection, pins.composer_pins.proposal_epoch,
+            started.submission.draft.digest,
+        )
+        self.setup_slot(kind, pins)
+
+    def setup_slot(self, kind, pins):
+        self.outer, self.fence, self.canonical = Lock(), Lock(), Lock()
+        self.slot = initial_auth._InitialAuthorization(
+            stop=self.stop, io_deadline=self.deadline, admission_digest=self.services.admission_digest,
+            outer_guard=self.outer, grant_fence=self.fence, canonical_guard=self.canonical,
+        )
+        self.addCleanup(self.retire_slot, self.slot)
+        self.activation = fixture.first_dispatch._FirstWriteScopeState(True, self.operation, self.approval.binding)
+        self.cell = fixture.first_dispatch._FirstWriteScopeCell(self.activation)
+        self.snapshot = fixture.text_delivery._Authority(
+            pins.owner_instance, "holder-a", "attempt-a", self.operation, self.approval.binding,
+            sha256(b"owned endpoint").hexdigest(), self.approval.binding.registration.generation,
+            "approval-revision-a", "policy-revision-a", "token-revision-a", self.deadline, True,
+        )
+        google = kind == "google"
+        native = None if google else fixture.text_delivery._ClaudeNative("2" * 32, self.claude_sdk_sha256)
+        ports = self.cutover_ports
+        self.reader = Mock(side_effect=self.read_owner)
+        self.inputs = initial_auth._Inputs(
+            approval=self.approval, target=self.target, transfer_id=self.transfer_id, expected=replace(self.snapshot),
+            cell=self.cell, session="session-a" if google else "1" * 32,
+            packet_sha256=sha256(self.native_wire(kind, self.prompt.encode())).hexdigest(),
+            application_observer="app-observer", native_observer="native-observer", usage_observer="charge-observer",
+            disposal_observer="disposal-observer", association="fallback-free-response",
+            usage_policy=fixture.text_result._UsagePolicy("tokens", 4, 4, google), claude=native,
+            prepare=ports.prepare, accepted_spend=ports.accepted_spend, observe_turn=ports.observe_turn,
+            complete=ports.complete, observe_submission=self.cutover_submission, clock=self.observe_current_moment,
+            read_before_issue=self.reader,
+        )
+
+    @staticmethod
+    def retire_slot(slot):
+        if slot.grant is not None:
+            slot.grant.retire()
+
+    def read_owner(self, scope, released):
+        if (scope is not self.scope or released is not self.released or self.job._state is not self.cutover_started
+                or released.empty_generation_sha256 != "f" * 64 or self.inputs.transfer_id != self.transfer_id
+                or self.inputs.target != self.target):
+            raise ValueError("owner mismatch")
+        return replace(self.snapshot)
+
+    def bind(self):
+        retired = self.retire_discovery(self.scope)
+        self.released = self.prepare_worker(self.job, self.scope, retired)
+        self.slot.bind(self.job, self.scope, self.released, self.inputs)
+
+    def issue(self):
+        return self.slot(self.job, self.scope, self.released)
+
+    def assert_quiet(self):
+        for op in (self.services.publish, self.services.submit, self.inputs.prepare, self.inputs.accepted_spend,
+                   self.inputs.observe_turn, self.inputs.complete, self.inputs.observe_submission):
+            op.assert_not_called()
+        self.assertEqual(self.effects, [])
+
+    def prepare_bound(self, job, scope, retired):
+        self.scope = scope
+        self.released = self.prepare_worker(job, scope, retired)
+        self.slot.bind(job, scope, self.released, self.inputs)
+        self.assertIsNone(self.slot.grant)
+        return self.released
+
+    def bound_cutover(self, read_current):
+        services = replace(self.services, prepare=self.prepare_bound, authorize=self.slot, read_authority=read_current)
+        started = self.cutover_started
+        return fixture.initial_cutover._InitialCutover(
+            started.pins, started.collected, started.held, services, self.stop, self.deadline,
+        )
+
+    def test_crossed_identity_burns_before_issue_even_with_shared_pins(self):
+        for field in ("job", "scope", "released"):
+            with self.subTest(field=field):
+                self.setup_owner()
+                self.bind()
+                args = dict(job=self.job, scope=self.scope, released=self.released)
+                other = copy(self.job) if field == "job" else replace(args[field])
+                self.assertIsNot(other, args[field])
+                if field == "job":
+                    self.assertIs(other._state, self.cutover_started)
+                args[field] = other
+                with patch.object(self.slot, "_issue", wraps=self.slot._issue) as issue:
+                    with self.assertRaises(ProviderIntegrityError):
+                        self.slot(**args)
+                    issue.assert_not_called()
+                self.assert_burned()
+                self.assertIsNone(self.slot.grant)
+                self.reader.assert_not_called()
+
+    def test_parent_retires_populated_grant_after_lost_return(self):
+        self.setup_owner()
+        consumer = self.bound_cutover(self.services.read_authority)
+        call = consumer._call
+
+        def lose(callback, *args):
+            result = call(callback, *args)
+            if callback is self.slot:
+                self.assertIs(result.grant, self.slot.grant)
+                raise InterruptedError
+            return result
+
+        with patch.object(consumer, "_call", side_effect=lose):
+            with self.assertRaises(ProviderIntegrityError):
+                consumer(self.job)
+        self.assertIs(self.slot._state, initial_auth._State.ISSUED)
+        self.services.read_authority.assert_not_called()
+        self.assert_quiet()
+        self.assertFalse(self.slot.grant._spent)
+        self.retire_slot(self.slot)
+        self.assertTrue(self.slot.grant._spent)
+        with self.assertRaises(ProviderIntegrityError):
+            self.issue()
+
+    def retain_worker(self, scope, issued):
+        self.assertIs(scope, self.scope)
+        self.assertIs(issued.released, self.released)
+        self.assertIs(issued.grant, self.slot.grant)
+        self.issued = issued
+        self.raw = self.wire(self.request_body(), port=self.target.port)
+        started = self.cutover_started
+        case = self.delivery_case = fixture._FirstDispatchCase(
+            self.composed, self.approval, started.submission.submitted_at, self.target, self.raw,
+            dispatch=self.job, pins=started.pins, standalone=False,
+        )
+        case.grant = issued.grant
+        case.grant_deadline = self.snapshot.grant_deadline
+        self.guards = (self.fence, self.outer, self.canonical, issued.context.fence_current, self.cell, self.stop)
+        self.grants.append(case.grant)
+        self.session = self.inputs.session
+        self.correlation = "3" if self.kind == "google" else "2" * 32
+        self.packet = self.inputs.packet_sha256
+        self.cutover_clock = self.inputs.clock
+        self.cutover_authority = self.snapshot
+        self.launch = fixture.initial_cutover._Launch(
+            scope, self.released, self.transfer_id, self.binding, self.receiver, self.control.st_dev, self.control.st_ino,
+            self.key, self.peer, self.namespace, self.approval.binding.placement_digest, self.target, True,
+        )
+
+    def read_after_issue(self, scope, issued):
+        if self.issued is None:
+            self.retain_worker(scope, issued)
+        self.assertIs(issued, self.issued)
+        return self.read_cutover_authority(scope, issued)
+
+    def test_fixed_diagnostic_through_retained_slot_and_original_worker(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                args = self.cutover_inputs(kind)
+                self.setup_slot(kind, args["first_pins"])
+                services = replace(self.services, prepare=self.prepare_bound, authorize=self.slot,
+                                   read_authority=self.read_after_issue)
+                self.cutover = fixture.initial_cutover._InitialCutover(
+                    args["first_pins"], args["collected"], args["held"], services, self.stop, self.deadline,
+                )
+                with self.observe_route() as observed:
+                    result = fixture.text_delivery._run_initial_text_route(**args)
+                    self.relay_task.result(timeout=3)
+                    for method in (observed.take, observed.start, observed.ready, observed.construct,
+                                   observed.run, observed.settle, observed.cleanup, services.submit, services.publish):
+                        method.assert_called_once()
+                    self.assertIs(observed.ready.call_args.args[0], self.slot._bound.job)
+                    self.assertIs(observed.run.call_args.args[1], self.acquisition.peer)
+                self.assertEqual(self.events[:6], ["display", "edit", "show", "enter", "start", "cutover"])
+                self.assertEqual(self.composed.consume_calls, 1)
+                self.assertEqual(self.reader.call_count, 2)
+                self.assertEqual(self.grants, [self.slot.grant])
+                self.assertTrue(self.slot.grant._spent)
+                self.assert_initial_effects()
+                self.assertEqual(self.publication.exchange_count, 1)
+                response = bytearray()
+                while len(response) < result.byte_count:
+                    chunk = self.worker.recv(result.byte_count - len(response))
+                    self.assertTrue(chunk)
+                    response.extend(chunk)
+                self.assert_stock_reply(bytes(response))
+                self.parent_close()
+                self.assertEqual(self.acquisition.peer.fileno(), -1)
+                self.assertEqual(self.worker.recv(1), b"")
+
+    def test_both_providers_issue_one_retained_unspent_grant_at_cutover(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                self.setup_owner(kind)
+
+                def read_current(scope, issued):
+                    self.issued = issued
+                    return self.read_owner(scope, issued.released)
+
+                consumer = self.bound_cutover(read_current)
+                with patch.object(consumer, "_publish", side_effect=InterruptedError) as boundary:
+                    with self.assertRaises(ProviderIntegrityError):
+                        consumer(self.job)
+                boundary.assert_called_once_with(self.released)
+                issued = self.issued
+                self.assertIs(self.slot.grant, issued.grant)
+                self.assertIs(self.slot._state, initial_auth._State.ISSUED)
+                self.assertIs(issued.context.ports.complete, self.cutover_ports.complete)
+                self.assertIs(issued.context.clock, self.inputs.clock)
+                self.assertEqual(self.reader.call_count, 2)
+                self.assertFalse(issued.grant._spent)
+                self.assertEqual(len({id(a.plan.acknowledged_digests) for a in (
+                    issued.approval, self.approval, self.slot._bound.approval,
+                )}), 3)
+                with self.assertRaises(ProviderIntegrityError):
+                    self.issue()
+                self.assert_quiet()
+                self.retire_slot(self.slot)
+                self.assertTrue(issued.grant._spent)
+
+    def test_crossed_packet_refuses_without_minting(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                self.setup_owner(kind)
+                self.inputs = replace(self.inputs, packet_sha256="0" * 64)
+                self.bind()
+                with patch.object(initial_auth, "PreparedRouteGrant") as constructor:
+                    with self.assertRaises(ProviderIntegrityError) as caught:
+                        self.issue()
+                self.assertEqual(caught.exception.args, ("ordinary_initial_authorization_refused",))
+                self.assertIsNone(caught.exception.__context__)
+                self.assertIsNone(caught.exception.__cause__)
+                constructor.assert_not_called()
+                self.reader.assert_not_called()
+                self.assert_quiet()
+
+    def assert_burned(self):
+        self.assertIs(self.slot._state, initial_auth._State.FAILED)
+        with self.assertRaises(ProviderIntegrityError):
+            self.issue()
+        self.assert_quiet()
+
+    def test_crossed_or_unavailable_input_never_creates_a_grant(self):
+        changes = {
+            "event": lambda i: replace(i, approval=replace(i.approval, event_id="other-event")),
+            "placement": lambda i: replace(i, approval=replace(i.approval, prepared_placement_digest="0" * 64)),
+            "transfer": lambda i: replace(i, transfer_id="other-transfer"),
+            "target": lambda i: replace(i, target=replace(i.target, output_limit=0)),
+            "observer": lambda i: replace(i, native_observer=i.application_observer),
+            "lease": lambda i: replace(i, cell=fixture.first_dispatch._FirstWriteScopeCell(
+                replace(self.activation, lease=object()))),
+            "alias": lambda i: replace(i, observe_submission=i.prepare),
+            "expired": lambda i: replace(i, expected=replace(i.expected, grant_deadline=0.0)),
+            "revision": lambda i: replace(i, expected=replace(i.expected, approval_revision="other-revision")),
+            "generation": lambda i: replace(i, expected=replace(i.expected, credential_generation="other")),
+            "usage": lambda i: replace(i, usage_policy=replace(i.usage_policy, require_total=False)),
+            "unavailable": lambda i: replace(i, read_before_issue=Mock(side_effect=RuntimeError("unavailable"))),
+        }
+        for case, change in changes.items():
+            with self.subTest(case=case):
+                self.setup_owner()
+                self.inputs = change(self.inputs)
+                with patch.object(initial_auth, "PreparedRouteGrant") as constructor:
+                    with self.assertRaises(ProviderIntegrityError):
+                        self.bind()
+                        self.issue()
+                    self.assert_burned()
+                    constructor.assert_not_called()
+
+    def test_scope_release_and_started_state_are_identity_bound(self):
+        for case in ("scope", "release", "activation", "job", "ack", "stop", "held", "duplicate"):
+            with self.subTest(case=case):
+                self.setup_owner()
+                self.bind()
+                if case == "scope":
+                    self.scope = replace(self.scope)
+                elif case == "release":
+                    self.released = replace(self.released)
+                elif case == "activation":
+                    self.cell.state = replace(self.activation)
+                elif case == "job":
+                    self.job._state = replace(self.cutover_started)
+                elif case == "ack":
+                    self.approval.plan.acknowledged_digests["extra"] = "c" * 64
+                elif case == "stop":
+                    self.stop.set()
+                elif case == "held":
+                    self.enterContext(self.outer)
+                else:
+                    with self.assertRaises(ProviderIntegrityError):
+                        self.slot.bind(self.job, self.scope, self.released, self.inputs)
+                with self.assertRaises(ProviderIntegrityError):
+                    self.issue()
+                self.reader.assert_not_called()
+                self.assertIsNone(self.slot.grant)
+                self.assert_burned()
+
+    def test_reader_reentry_even_if_caught_and_post_mint_loss(self):
+        for case in ("rebind", "retry", "post", "stop", "ack"):
+            with self.subTest(case=case):
+                self.setup_owner()
+                self.bind()
+
+                def changed(scope, released):
+                    if case == "rebind":
+                        with self.assertRaises(ProviderIntegrityError):
+                            self.slot.bind(self.job, scope, released, self.inputs)
+                    elif case == "retry":
+                        with self.assertRaises(ProviderIntegrityError):
+                            self.issue()
+                    elif case == "post" and self.reader.call_count == 2:
+                        return replace(self.snapshot, authorized=False)
+                    elif case == "stop":
+                        self.stop.set()
+                    elif case == "ack":
+                        self.approval.plan.acknowledged_digests["crossed"] = "c" * 64
+                    return self.read_owner(scope, released)
+
+                self.reader.side_effect = changed
+                with self.assertRaises(ProviderIntegrityError):
+                    self.issue()
+                self.assert_burned()
+                if case == "post":
+                    self.assertFalse(self.slot.grant._spent)
+                    self.retire_slot(self.slot)
+                    self.assertTrue(self.slot.grant._spent)
+                else:
+                    self.assertIsNone(self.slot.grant)
+
+    def test_foreign_attempt_before_and_during_issue_cannot_poison_owner(self):
+        self.setup_owner()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.assertRaises(ProviderIntegrityError):
+                pool.submit(self.slot.bind, self.job, self.scope, None, self.inputs).result(timeout=2)
+            self.bind()
+
+            def foreign(scope, released):
+                with self.assertRaises(ProviderIntegrityError):
+                    pool.submit(self.issue).result(timeout=2)
+                return self.read_owner(scope, released)
+
+            self.reader.side_effect = foreign
+            self.assertIs(self.issue().grant, self.slot.grant)
+        self.assert_quiet()
+
+    def test_constructor_or_prepared_check_interruption_never_loses_custody(self):
+        for method in ("__init__", "require_prepared"):
+            with self.subTest(method=method):
+                self.setup_owner()
+                self.bind()
+                interrupt = KeyboardInterrupt()
+                with patch.object(initial_auth.PreparedRouteGrant, method, side_effect=interrupt):
+                    with self.assertRaises(KeyboardInterrupt) as caught:
+                        self.issue()
+                self.assertIs(caught.exception, interrupt)
+                self.assert_burned()
+                self.assertEqual(self.reader.call_count, 1)
+                if method == "__init__":
+                    self.assertIsNone(self.slot.grant)
+                else:
+                    self.assertFalse(self.fence.locked())
+                    self.retire_slot(self.slot)
+                    self.assertTrue(self.slot.grant._spent)
+
+    def test_shared_and_local_clock_floors(self):
+        for case in ("shared", "local", "reentry"):
+            with self.subTest(case=case):
+                self.setup_owner()
+                if case == "shared":
+                    self.current_floor = 300
+                elif case == "local":
+                    readings = iter((200, 199))
+                    self.inputs = replace(self.inputs, clock=lambda: replace(self.composed.now, nanoseconds=next(readings)))
+                else:
+                    def reentry():
+                        with self.assertRaises(ProviderIntegrityError):
+                            self.issue()
+                        return self.clock()
+                    self.inputs = replace(self.inputs, clock=reentry)
+                self.bind()
+                with self.assertRaises(ProviderIntegrityError):
+                    self.issue()
+                self.assert_burned()
+                self.assertIsNone(self.slot.grant)
+                self.assertEqual(self.reader.call_count, int(case == "local"))
+
+    def test_no_early_call_or_aliased_guards_and_redacted_diagnostics(self):
+        self.setup_owner()
+        with self.assertRaises(ProviderIntegrityError):
+            self.slot(self.job, self.scope, None)
+        with self.assertRaises(ProviderIntegrityError):
+            self.bind()
+        self.assert_burned()
+        with self.assertRaises(ProviderIntegrityError):
+            initial_auth._InitialAuthorization(
+                stop=self.stop, io_deadline=self.deadline, admission_digest=self.services.admission_digest,
+                outer_guard=self.outer, grant_fence=self.outer, canonical_guard=self.canonical,
+            )
+        self.assertEqual(repr(self.slot), "_InitialAuthorization(<redacted>)")
+        self.assertEqual(repr(self.inputs), "_Inputs(<redacted>)")
+        self.setup_owner()
+        self.bind()
+        self.assertEqual(repr(self.slot._bound), "_Bound(<redacted>)")
+
+    def test_crossed_binding_records_refuse_before_issuer_callbacks(self):
+        for case in ("workspace", "epoch", "digest", "selection", "retirement", "worker",
+                     "empty", "release", "admission", "grant-deadline", "different-prompt"):
+            with self.subTest(case=case):
+                self.setup_owner()
+                scope = self.scope
+                retired = self.retire_discovery(scope)
+                released = self.prepare_worker(self.job, scope, retired)
+                if case == "workspace":
+                    scope = replace(scope, workspace="other-workspace")
+                elif case == "epoch":
+                    scope = replace(scope, proposal_epoch="other-proposal")
+                elif case == "digest":
+                    scope = replace(scope, prompt_sha256="1" * 64)
+                elif case == "selection":
+                    scope = replace(scope, selection=replace(scope.selection))
+                elif case == "retirement":
+                    retired = replace(retired, complete=False)
+                elif case == "worker":
+                    released = replace(released, worker_incarnation="other-worker")
+                elif case == "empty":
+                    released = replace(released, empty_generation_sha256="invalid")
+                elif case == "release":
+                    released = replace(released, guard_release_sha256="")
+                elif case == "admission":
+                    self.slot = initial_auth._InitialAuthorization(
+                        stop=self.stop, io_deadline=self.deadline, admission_digest="0" * 64,
+                        outer_guard=self.outer, grant_fence=self.fence, canonical_guard=self.canonical,
+                    )
+                elif case == "grant-deadline":
+                    self.inputs = replace(self.inputs, expected=replace(self.snapshot, grant_deadline=float("nan")))
+                else:
+                    started = self.job._state
+                    prompt = b"a different prompt"
+                    draft = replace(started.submission.draft, prompt=prompt, digest=sha256(prompt).hexdigest())
+                    self.job._state = replace(started, submission=replace(started.submission, draft=draft))
+                    scope = replace(scope, prompt_sha256=draft.digest)
+                self.scope = scope
+                self.released = replace(released, scope=scope, retired=replace(retired, scope=scope))
+                with self.assertRaises(ProviderIntegrityError):
+                    self.slot.bind(self.job, scope, self.released, self.inputs)
+                    self.issue()
+                self.assert_burned()
+                self.assertIsNone(self.slot.grant)
+                self.reader.assert_not_called()
+
+    def test_claude_wrong_challenge_session_or_sdk_never_mints(self):
+        for case in ("challenge", "session", "sdk", "alias"):
+            with self.subTest(case=case):
+                self.setup_owner("claude")
+                native = self.inputs.claude
+                if case == "challenge":
+                    self.inputs = replace(self.inputs, claude=replace(native, challenge="4" * 32))
+                elif case == "session":
+                    self.inputs = replace(self.inputs, session=native.challenge)
+                elif case == "sdk":
+                    self.inputs = replace(self.inputs, claude=replace(native, sdk_sha256="not-a-digest"))
+                else:
+                    self.inputs = replace(self.inputs, claude=replace(native, sdk_sha256=self.inputs.packet_sha256))
+                self.bind()
+                with self.assertRaises(ProviderIntegrityError):
+                    self.issue()
+                self.reader.assert_not_called()
+                self.assertIsNone(self.slot.grant)
+                self.assert_burned()

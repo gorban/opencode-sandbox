@@ -12995,7 +12995,8 @@ class _InitialCutoverFixture(_InitialTextRouteFixture):
             scope, "synthetic-discovery-retirement", "e" * 64, self.clock(), True,
         )
 
-    def prepare_worker(self, scope, retired):
+    def prepare_worker(self, job, scope, retired):
+        self.assertIs(job, self.job)
         self.record_cutover_effect("prepare")
         binding = self.approval.binding
         return initial_cutover._Released(
@@ -13003,7 +13004,8 @@ class _InitialCutoverFixture(_InitialTextRouteFixture):
             "f" * 64, self.clock(), "c" * 64, True,
         )
 
-    def authorize_worker(self, scope, released):
+    def authorize_worker(self, job, scope, released):
+        self.assertIs(job, self.job)
         self.record_cutover_effect("authorize")
         started = self.cutover_started
         self.raw = self.wire(self.request_body(), port=self.target.port)
@@ -13243,8 +13245,8 @@ class OrdinaryGoogleInitialCutoverTests(_InitialCutoverFixture, unittest.TestCas
         self.job, self.cutover_started = self.cutover._job, self.cutover._started
         return super().retire_discovery(scope)
 
-    def authorize_worker(self, scope, released):
-        issued = super().authorize_worker(scope, released)
+    def authorize_worker(self, job, scope, released):
+        issued = super().authorize_worker(job, scope, released)
         context = issued.context
         packet = sha256(self.native_wire("google", self.prompt.encode())).hexdigest()
         turn = text_delivery._GoogleTurn(self.approved_submit, context.expected, packet, context.session, None)

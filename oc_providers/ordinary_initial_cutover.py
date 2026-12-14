@@ -185,8 +185,8 @@ class _Services(_Redacted):
     """Independently retained owner ports, with one BOOTTIME timeline shared with delivery."""
 
     retire: Callable[[_Scope], _Retired]
-    prepare: Callable[[_Scope, _Retired], _Released]
-    authorize: Callable[[_Scope, _Released], _Issued]
+    prepare: Callable[[dispatch._FirstDispatch, _Scope, _Retired], _Released]
+    authorize: Callable[[dispatch._FirstDispatch, _Scope, _Released], _Issued]
     publish: Callable[[_Scope, _Released, PreparedRouteGrantRef, bytes], _Published]
     launch_record: Callable[[_Scope, _Released, str], _Launch]
     attach: Callable[[_Scope, _Published], _ReadyWorker]
@@ -414,7 +414,7 @@ class _InitialCutover(_Redacted):
         _require(before <= retired_at <= after)
 
         before = self._checkpoint("prepare")
-        released = self._call(self._services.prepare, self._scope, retired)
+        released = self._call(self._services.prepare, self._job, self._scope, retired)
         _require(type(released) is _Released and released.scope is self._scope and released.retired is retired
                  and released.guards_released is True and _digest(released.guard_release_sha256)
                  and _digest(released.placement_digest) and _opaque_id(released.worker_incarnation)
@@ -434,7 +434,7 @@ class _InitialCutover(_Redacted):
     def _authorize(self, released):
         self._checkpoint("authorize")
         try:
-            issued = self._call(self._services.authorize, self._scope, released)
+            issued = self._call(self._services.authorize, self._job, self._scope, released)
             self._issued = self._issued_original = issued
             _require(type(issued) is _Issued and issued.scope is self._scope and issued.released is released
                      and type(issued.context) is _JustIssued and type(issued.grant) is PreparedRouteGrant
