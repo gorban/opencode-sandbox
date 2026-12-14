@@ -2637,15 +2637,22 @@ class _IssuerExchange:
             _issuer_check(raw == self._command.intent_record == self._grant["intent_record"].encode("ascii"))
             attempt = self._transfer
             _issuer_check(raw == encode_ordinary_launch_intent(attempt.binding.approval.intent))
-            consumed = self._check()
+            self._check()
             attempt.pair.verify_retained()
-            _issuer_check(consumed > self._current["evaluated_boottime_ns"])
-            self._consumption = {
+            record = {
                 "consumed_send_fence_sha256": self._current["send_fence_sha256"],
-                "consumed_at_boottime_ns": consumed, "accepted_request_sha256": sha256(raw).hexdigest(),
+                "accepted_request_sha256": sha256(raw).hexdigest(),
                 "client_endpoint_device": attempt.client_pin.device, "client_endpoint_inode": attempt.client_pin.inode,
                 "issuer_data_peer_device": attempt.retained_pin.device, "issuer_data_peer_inode": attempt.retained_pin.inode,
             }
+            # STOP can win during peer verification. Commit under both locks
+            # without calling a ledger port or touching either socket.
+            with self._decision:
+                self._live()
+                consumed = self._clock.sample(limit=self._limit)
+                _issuer_check(consumed > self._current["evaluated_boottime_ns"])
+                record["consumed_at_boottime_ns"] = consumed
+                self._consumption = record
 
     def _confirm(self):
         challenge = self._challenge(_POST_CHALLENGE, self._current["evaluated_boottime_ns"])
@@ -2710,7 +2717,8 @@ class _IssuerExchange:
             self._limit = self._lease
             if self._outbox or not delivered:
                 return
-            retired = self._current["send_fence_sha256"] if self._sequence == 2 else _NO_FENCE
+            armed = self._sequence == 2 and self._consumption is None
+            retired = self._current["send_fence_sha256"] if armed else _NO_FENCE
             self._enqueue(_exchange_packet(_STOP, {
                 **self._grant, **dict(_STOP.labels), "reason_code": reason,
                 "state_sequence": self._sequence + 1, "stopped_boottime_ns": self._clock.sample(limit=self._lease),

@@ -3413,6 +3413,97 @@ class ExchangeTests(unittest.TestCase):
             self.deny()
             self.assertEqual(self.writes, ["stop"])
 
+    def after_data_verification(self, action):
+        exchange = self.exchange
+        receive = exchange._receive
+        verify = acquisition._IssuerPair.verify_retained
+        observed = []
+
+        def check(pair):
+            verify(pair)
+            if not observed:
+                self.assertIs(pair, self.stage.pair)
+                self.assertTrue(self.owner.fence.locked())
+                self.assertFalse(exchange._decision.locked())
+                observed.append(pair)
+                action()
+
+        def received():
+            raw = receive()
+            self.enterContext(patch.object(acquisition._IssuerPair, "verify_retained", check))
+            return raw
+
+        self.enterContext(patch.object(exchange, "_receive", received))
+        return observed
+
+    def assert_stopped_fence(self, expected):
+        self.assertEqual(self.writes, ["current", "stop"])
+        raw = self.remote.recv(2049, socket.MSG_DONTWAIT)
+        stopped = json.loads(raw)
+        self.assertEqual(stopped["state_sequence"], 3)
+        self.assertEqual(stopped["retired_send_fence_sha256"], expected)
+        self.client.accept_packet(raw, self.now)
+        self.assertIs(self.client.phase, acquisition._ControlPhase.STOPPED)
+
+    def test_supervisor_stop_wins_at_final_peer_check(self):
+        exchange = self.start()
+        stopped = []
+
+        def stop():
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                worker.submit(exchange.stop).result(timeout=1)
+            stopped.append(exchange._consumption)
+
+        observed = self.after_data_verification(stop)
+        self.deny()
+        self.assertEqual(observed, [self.stage.pair])
+        self.assertEqual(stopped, [None])
+        self.assertIsNone(exchange._consumption)
+        self.assert_stopped_fence(exchange._current["send_fence_sha256"])
+
+    def test_lease_expires_during_final_peer_check(self):
+        exchange = self.start()
+
+        def expire():
+            self.now = self.binding.lease_deadline_boottime_ns
+
+        observed = self.after_data_verification(expire)
+        self.deny()
+        self.assertEqual(observed, [self.stage.pair])
+        self.assertIsNone(exchange._consumption)
+        self.assertEqual(self.writes, ["current"])
+
+    def test_consumption_wins_before_supervisor_stop_at_sequence_two(self):
+        exchange = self.start()
+        confirm = exchange._confirm
+        history = []
+        samples = []
+
+        def sample():
+            samples.append((self.owner.fence.locked(), exchange._decision.locked()))
+            return self.now
+
+        def advance():
+            self.now += 1
+            self.enterContext(patch.object(acquisition, "_boottime", side_effect=sample))
+
+        def stop():
+            history.append(exchange._consumption)
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                worker.submit(exchange.stop).result(timeout=1)
+            confirm()
+
+        observed = self.after_data_verification(advance)
+        with patch.object(exchange, "_confirm", stop):
+            self.deny()
+        self.assertEqual(observed, [self.stage.pair])
+        self.assertIsNotNone(exchange._consumption)
+        self.assertIs(exchange._consumption, history[0])
+        self.assertEqual(exchange._consumption["consumed_send_fence_sha256"], exchange._current["send_fence_sha256"])
+        self.assert_stopped_fence("0" * 64)
+        self.assertEqual(exchange._consumption["consumed_at_boottime_ns"], self.now)
+        self.assertEqual(samples[0], (True, True))
+
     def test_ordered_stop_at_writes_and_ambiguous_send(self):
         for kind in ("current", "consumed"):
             for moment in ("before", "after", "lost", "expired"):
