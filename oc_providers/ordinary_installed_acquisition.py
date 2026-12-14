@@ -1981,6 +1981,7 @@ class _EnrolledController:
         self._clock = _IngressClock(submitted_ns)
         self._creator, self._pid = current_thread(), os.getpid()
         self._used = self._active = self._denied = False
+        self._pending_denial = False
         self._cell, self._submitted, self._fence = cell, submitted_ns, fence
         self._association, self._supervisor, self._ingress, self._ledger = association, supervisor, ingress, ledger
         self._policy = None
@@ -2077,11 +2078,20 @@ class _EnrolledController:
         continuation._inherit_ingress(command, self._clock)
         continuation.run(raw)
 
-    def _deny(self):
+    def _deny(self, *, reentry=False):
         if not self._denied:
             self._denied = True
             self._clock.deny()
+            self._pending_denial = reentry
             _issuer_check(self._ledger.deny(self._cell))
+            self._pending_denial = False
+
+    def _confirm_denial(self, cleanup):
+        # A recursive attempt may lose the sticky denial acknowledgement even during cleanup.
+        if self._pending_denial:
+            self._pending_denial = False
+            with cleanup:
+                _issuer_check(self._ledger.deny(self._cell))
 
     def _finish(self, success):
         cleanup = _IssuerCleanup()
@@ -2089,10 +2099,13 @@ class _EnrolledController:
             if not success:
                 with cleanup:
                     self._deny()
+            self._confirm_denial(cleanup)
             with cleanup:
                 _issuer_check(self._ingress.reconcile(self._cell))
+            self._confirm_denial(cleanup)
             with cleanup:
                 _issuer_check(self._ledger.finish_invocation(self._cell))
+            self._confirm_denial(cleanup)
         finally:
             self._active = False
         return cleanup
@@ -2101,7 +2114,7 @@ class _EnrolledController:
         self._owner()
         if self._used:
             if self._active:
-                self._deny()
+                self._deny(reentry=True)
             raise OrdinaryInstalledClientRefused()
         success = False
         try:

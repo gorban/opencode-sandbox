@@ -2119,6 +2119,53 @@ class ControllerTests(unittest.TestCase):
         controller.run(())
         self.assertTrue(self.owner.published)
 
+    def test_reentry_denial_reconfirms_the_same_cell_once_on_fault(self):
+        for point in ("display", "arm", "reconcile", "finish"):
+            for fault in (False, 1, RuntimeError):
+                controller = self.make()
+                owner = self.owner
+                calls = []
+
+                def reenter():
+                    with self.assertRaises((self.refused, RuntimeError)):
+                        controller.run(())
+
+                def fail_first():
+                    calls.append(owner.live)
+                    reenter()
+                    if len(calls) == 1:
+                        if fault is RuntimeError:
+                            raise RuntimeError
+                        return fault
+                    return True
+
+                owner.effects.update({point: reenter, "deny": fail_first})
+                with self.subTest(point=point, fault=fault), self.assertRaises(self.refused):
+                    controller.run(())
+                self.assertEqual(calls, [True, True])
+                self.assertFalse(owner.live)
+                self.assertEqual(owner.published, point in ("reconcile", "finish"))
+                self.assertEqual(owner.audit.count("finish"), 1)
+                self.assertEqual(owner.audit.count("reconcile"), 1)
+                order = [s for s in owner.audit if s in ("deny", "reconcile", "finish")]
+                first = {"reconcile": 1, "finish": 2}.get(point, 0)
+                self.assertEqual(order[first:first + 2], ["deny", "deny"])
+
+    def test_reentry_denial_confirmation_is_bounded_on_second_failure(self):
+        for retry, expected in ((False, self.refused), (SystemExit, SystemExit)):
+            controller = self.make()
+
+            def reenter():
+                with self.assertRaises(self.refused):
+                    controller.run(())
+
+            self.owner.effects.update(display=reenter, deny=Mock(side_effect=[False, retry]))
+            with self.subTest(retry=retry), self.assertRaises(expected):
+                controller.run(())
+            self.assertEqual(self.owner.audit[-4:], ["deny", "deny", "reconcile", "finish"])
+            self.assertEqual(self.owner.audit.count("deny"), 2)
+            self.assertFalse(self.owner.published)
+
     def test_active_reentry_denies_only_the_winner(self):
         for point in ("display", "arm", "confirm", "reconcile", "finish"):
             controller = self.make()
@@ -2510,10 +2557,13 @@ class ControllerLedger(IssuerLedger):
         return self.published
 
     def deny(self, cell):
-        self.live = False
+        self.test.assertIs(cell, self.cell)
         self.audit.append("deny")
         if "deny" in self.effects:
-            self.effects["deny"]()
+            result = self.effects["deny"]()
+            if result is not None and result is not True:
+                return result
+        self.live = False
         return True
 
     def close_control(self, owner):
