@@ -4,4 +4,4 @@ lockfile_platforms = ["linux-x64"]
 
 [tools]
 # This release has no attestation. Its archive digest is pinned in mise.lock.
-"github:koalaman/shellcheck" = { version = "0.9.0", github_attestations = false }
+"github:koalaman/shellcheck" = { version = "v0.12.0", github_attestations = false }
