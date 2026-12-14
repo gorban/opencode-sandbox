@@ -20,6 +20,7 @@ from typing import Protocol
 
 from .ordinary_entry_codec import (
     OrdinaryEntryRefused,
+    _MAX_WORDS,
     _reject_number,
     _unique_object,
     decode_ordinary_launch_intent,
@@ -1528,10 +1529,19 @@ def _issuer_id(value: str) -> bytes:
     return _issuer_frame(value.encode("ascii"))
 
 
+class _ActionOrigin(Enum):
+    INDEPENDENT = b"oc-sandbox ordinary frontend action v1\0"
+    ENROLLED_DESKTOP = b"oc-sandbox ordinary enrolled desktop action v1\0"
+
+
+_OriginPolicy = tuple[_ActionOrigin, str]
+
+
 @dataclass(frozen=True, slots=True, repr=False, kw_only=True)
 class _MatchedCommand:
     """Private registration after the issuer has matched its supervised peer."""
 
+    origin: _ActionOrigin
     issuer_identity_sha256: str
     issuer_generation: int
     event_ordinal: int
@@ -1562,10 +1572,20 @@ class _MatchedCommand:
         _issuer_check(self.submitted_ns <= _U64_MAX - duration)
         return min(self.submitted_ns + duration, self.authority_expiry_ns)
 
-    def bind(self, raw: bytes, request: dict) -> str:
+    def checked_policy(self, policy: _OriginPolicy) -> _OriginPolicy:
+        _issuer_check(type(policy) is tuple and len(policy) == 2)
+        origin, digest = policy
+        _issuer_check(origin is _ActionOrigin.INDEPENDENT or origin is _ActionOrigin.ENROLLED_DESKTOP)
+        _issuer_check(origin is self.origin)
+        _issuer_check(_digest(digest) and _digest(self.effective_policy_sha256))
+        _issuer_check(digest == self.effective_policy_sha256)
+        return policy
+
+    def bind(self, raw: bytes, request: dict, policy: _OriginPolicy) -> str:
+        origin, _ = self.checked_policy(policy)
         _issuer_check(type(self.intent_record) is bytes and self.intent_record == request["intent_record"].encode("ascii"))
         return sha256(b"".join((
-            b"oc-sandbox ordinary frontend action v1\0",
+            origin.value,
             _issuer_hash(self.issuer_identity_sha256),
             _issuer_integer(self.issuer_generation), _issuer_integer(self.event_ordinal),
             _issuer_id(self.operator_id), _issuer_id(self.session_id), _issuer_id(self.seat_id),
@@ -1633,8 +1653,9 @@ class _IssuerPair:
 
 def _issue_bootstrap(
     command: _MatchedCommand, raw: bytes, request: dict, pair: _IssuerPair, issued: int,
+    policy: _OriginPolicy, action: str,
 ) -> tuple[_IssuerBootstrapBinding, bytes]:
-    action = command.bind(raw, request)
+    _issuer_check(command.bind(raw, request, policy) == action)
     approval = pair.approve(command, action)
     cutoff = command.deadline(_ACQUISITION_NS)
     _issuer_check(issued <= _U64_MAX - _MAX_LEASE_NS)
@@ -1693,6 +1714,9 @@ class _IssuerDisposition(Enum):
 class _IssuerAuthority(Protocol):
     """Protected per-connection ledger. No methods are supplied by the connecting peer.
 
+    For enrolled ingress, consume reads _ActionConfirmation once outside
+    the fence, then verifies that record and samples the shared cursor
+    under the fence immediately before the consume commit.
     consume and allocate each revalidate atomically. The fence serializes
     permission, revocation and adoption. No blocking operation under it.
     abort latches denial, owns STOP and affirmative retirement, and keeps
@@ -1702,6 +1726,8 @@ class _IssuerAuthority(Protocol):
     client object. Reconcile publication against the ledger before STOP.
     """
 
+    # Independently retained. Bounded and nonblocking even while the caller holds the fence.
+    def origin_policy(self) -> _OriginPolicy: ...
     def current(self, command: _MatchedCommand) -> bool: ...
     def consume(self, command: _MatchedCommand, raw: bytes, action: str, cutoff: int) -> bool: ...
     def allocate(self, command: _MatchedCommand, cutoff: int) -> str: ...
@@ -1730,6 +1756,382 @@ class _IssuerCleanup:
         return True
 
 
+_AUTHORITY_METHODS = ("origin_policy", "current", "consume", "allocate", "adopt", "authorize", "publish", "abort")
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _InvocationCell:
+    """Opaque, preassigned identity. Authority remains with the protected ledger."""
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _CreationHandle:
+    """Identity of a retained supervised creation record."""
+
+
+def _record(value, expected):
+    _issuer_check(type(value) is expected)
+    _issuer_check(all(hasattr(value, field.name) for field in dataclass_fields(expected)))
+
+
+@dataclass(frozen=True, slots=True, repr=False, kw_only=True)
+class _InvocationSnapshot:
+    cell: _InvocationCell
+    origin: _ActionOrigin
+    issuer_identity_sha256: str
+    issuer_generation: int
+    event_ordinal: int
+    operator_id: str
+    session_id: str
+    seat_id: str
+    foreground_generation: str
+    boot_id: str
+    resume_epoch: str
+    currentness_epoch: str
+    workspace_id: str
+    workspace_sha256: str
+    effective_policy_sha256: str
+    continuity_sha256: str
+    submitted_ns: int
+    authority_expiry_ns: int
+
+    def validate(self, cell, submitted):
+        _issuer_check(self.cell is cell and self.origin is _ActionOrigin.ENROLLED_DESKTOP)
+        for value in (self.issuer_generation, self.event_ordinal, self.submitted_ns, self.authority_expiry_ns):
+            _issuer_integer(value)
+        _issuer_check(submitted == self.submitted_ns < self.authority_expiry_ns)
+        for value in (self.operator_id, self.session_id, self.seat_id, self.foreground_generation,
+                      self.boot_id, self.resume_epoch, self.currentness_epoch, self.workspace_id):
+            _issuer_id(value)
+        for value in (self.issuer_identity_sha256, self.workspace_sha256,
+                      self.effective_policy_sha256, self.continuity_sha256):
+            _issuer_hash(value)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _InvocationDisplay:
+    snapshot: _InvocationSnapshot
+    intent_record: bytes
+    render_sha256: str
+    input_epoch_sha256: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _InvocationSeal:
+    snapshot: _InvocationSnapshot
+    display: _InvocationDisplay
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _HeldChild:
+    seal: _InvocationSeal
+    creation_handle: _CreationHandle
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RegistrationAck:
+    cell: _InvocationCell
+    issuer_generation: int
+    event_ordinal: int
+    seal: _InvocationSeal
+    child: _HeldChild
+    creation_handle: _CreationHandle
+
+    def verify(self, child):
+        snapshot = child.seal.snapshot
+        _issuer_integer(self.issuer_generation)
+        _issuer_integer(self.event_ordinal)
+        _issuer_check(self.cell is snapshot.cell and self.seal is child.seal and self.child is child)
+        _issuer_check(self.creation_handle is child.creation_handle)
+        _issuer_check(self.issuer_generation == snapshot.issuer_generation and self.event_ordinal == snapshot.event_ordinal)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RegisteredMatch:
+    cell: _InvocationCell
+    child: _HeldChild
+    control: socket.socket
+    pin: _DescriptorPin
+    peer_sha256: str
+    connection_sha256: str
+    matched_ns: int
+
+    def verify(self, child):
+        _issuer_check(self.cell is child.seal.snapshot.cell and self.child is child)
+        _issuer_hash(self.peer_sha256)
+        _issuer_hash(self.connection_sha256)
+        _record(self.pin, _DescriptorPin)
+        _issuer_check(type(self.control) is socket.socket and _pinned_socket(self.control, self.pin))
+
+    def quiet(self, child):
+        self.verify(child)
+        poller = select.poll()
+        poller.register(self.pin.number, select.POLLIN | _POLL_ERROR | select.POLLRDHUP)
+        _issuer_check(not poller.poll(0))
+
+    def command(self, seal):
+        snapshot, display = seal.snapshot, seal.display
+        return _MatchedCommand(
+            origin=snapshot.origin, issuer_identity_sha256=snapshot.issuer_identity_sha256,
+            issuer_generation=snapshot.issuer_generation, event_ordinal=snapshot.event_ordinal,
+            operator_id=snapshot.operator_id, session_id=snapshot.session_id, seat_id=snapshot.seat_id,
+            foreground_generation=snapshot.foreground_generation, boot_id=snapshot.boot_id,
+            resume_epoch=snapshot.resume_epoch, currentness_epoch=snapshot.currentness_epoch,
+            workspace_id=snapshot.workspace_id, workspace_sha256=snapshot.workspace_sha256,
+            effective_policy_sha256=snapshot.effective_policy_sha256, continuity_sha256=snapshot.continuity_sha256,
+            render_sha256=display.render_sha256, input_epoch_sha256=display.input_epoch_sha256,
+            intent_record=display.intent_record, peer_sha256=self.peer_sha256, connection_sha256=self.connection_sha256,
+            submitted_ns=snapshot.submitted_ns, authority_expiry_ns=snapshot.authority_expiry_ns, matched_ns=self.matched_ns,
+        )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ActionConfirmation:
+    seal: _InvocationSeal
+    child: _HeldChild
+    match: _RegisteredMatch
+    raw: bytes
+    request_sha256: str
+    request_nonce: str
+    action: str
+
+    @classmethod
+    def read(cls, association, seal, child, match, raw, action, cursor):
+        """Called once by ledger.consume before it acquires the commit fence."""
+        cursor.sample()
+        proof = association.confirm(seal, child, match, raw, action, cursor.limit)
+        cursor.sample()
+        _record(proof, cls)
+        return proof
+
+    def verify(self, seal, child, match, raw, action):
+        """Ledger-side check under the consume fence, after the private readback."""
+        _record(self, _ActionConfirmation)
+        _issuer_check(self.seal is seal and self.child is child and self.match is match)
+        _issuer_check(type(self.raw) is bytes and self.raw == raw)
+        request = _decode_wire(_BOOTSTRAP_REQUEST, raw)
+        _issuer_check(request is not None and request["intent_record"].encode("ascii") == seal.display.intent_record)
+        _issuer_check(_digest(self.request_sha256) and self.request_sha256 == request["request_sha256"])
+        _issuer_check(_digest(self.request_nonce) and self.request_nonce == request["request_nonce"])
+        _issuer_check(_digest(self.action) and self.action == action)
+        match.quiet(child)
+
+
+_MATCH_WINDOW_NS = 250_000_000
+
+
+class _IngressClock:
+    """A single BOOTTIME floor, including the ledger's consume observations."""
+
+    def __init__(self, submitted):
+        _issuer_integer(submitted)
+        _issuer_check(submitted <= _U64_MAX - 285_000_000_000)
+        self._submitted = self._last = submitted
+        self._limit = submitted + _ACQUISITION_NS
+        self._cutoff = self._matched = None
+        self._consumed = False
+        self._denied = False
+
+    @property
+    def last(self):
+        return self._last
+
+    @property
+    def limit(self):
+        return self._limit
+
+    def deny(self):
+        self._denied = True
+
+    def sample(self, floor=0, limit=_U64_MAX):
+        now = _boottime()
+        _issuer_check(not self._denied and type(now) is int)
+        _issuer_check(max(floor, self._last) <= now < min(limit, self._limit))
+        self._last = now
+        return now
+
+    def constrain(self, expiry):
+        _issuer_integer(expiry)
+        _issuer_check(self._cutoff is None and self._last < expiry)
+        self._cutoff = self._limit = min(self._limit, expiry)
+
+    def matched(self, first):
+        _issuer_integer(first)
+        _issuer_check(self._cutoff is not None and self._matched is None)
+        _issuer_check(self._last <= first < self._limit and first <= _U64_MAX - _MATCH_WINDOW_NS)
+        self._last = self._matched = first
+        self._limit = min(self._limit, first + _MATCH_WINDOW_NS)
+
+    def check_handoff(self, command):
+        _issuer_check(self._submitted == command.submitted_ns and self._matched == command.matched_ns)
+        _issuer_check(self._cutoff == command.deadline(_ACQUISITION_NS) and not self._consumed)
+        _issuer_check(not self._denied and command.matched_ns <= self._last < self._limit)
+
+    def consumed(self, command):
+        self.check_handoff(command)
+        self._consumed = True
+        self._limit = self._cutoff
+
+
+class _EnrolledController:
+    """One protected invocation. External ports retain physical evidence and custody."""
+
+    def __init__(self, association, supervisor, ingress, ledger, fence, cell, submitted_ns):
+        _issuer_check(type(cell) is _InvocationCell and type(fence) is LockType)
+        self._clock = _IngressClock(submitted_ns)
+        self._creator, self._pid = current_thread(), os.getpid()
+        self._used = self._active = self._denied = False
+        self._pending_denial = False
+        self._cell, self._submitted, self._fence = cell, submitted_ns, fence
+        self._association, self._supervisor, self._ingress, self._ledger = association, supervisor, ingress, ledger
+        self._policy = None
+        for port, methods in (
+            (association, ("acknowledge", "confirm")),
+            (supervisor, ("create_held", "release_exec")),
+            (ingress, ("take_registered", "read_once", "reconcile")),
+            (ledger, ("bound", "begin", "cell_current", "deny", "seal", "arm", "match", "attach",
+                      "finish_invocation", *_AUTHORITY_METHODS)),
+        ):
+            _issuer_check(all(callable(getattr(port, method, None)) for method in methods))
+        _issuer_check(ledger.bound(cell, association, supervisor, ingress, fence, submitted_ns))
+
+    def _owner(self):
+        _issuer_check(self._pid == os.getpid() and self._creator is current_thread())
+
+    def _guard(self):
+        self._owner()
+        _issuer_check(self._active and not self._denied)
+        _issuer_check(self._ledger.cell_current(self._cell))
+        policy = self._ledger.origin_policy()
+        _issuer_check(type(policy) is tuple and len(policy) == 2)
+        _issuer_check(policy[0] is _ActionOrigin.ENROLLED_DESKTOP and _digest(policy[1]))
+        _issuer_check(policy == self._policy and not self._denied)
+        self._clock.sample()
+
+    def _call(self, operation, *args):
+        self._guard()
+        result = operation(*args)
+        self._guard()
+        return result
+
+    def _begin(self):
+        with self._fence:
+            self._clock.sample()
+            snapshot = self._ledger.begin(self._cell, self._submitted, self._clock)
+            _record(snapshot, _InvocationSnapshot)
+            snapshot.validate(self._cell, self._submitted)
+            self._clock.constrain(snapshot.authority_expiry_ns)
+            self._policy = (snapshot.origin, snapshot.effective_policy_sha256)
+            self._guard()
+        return snapshot
+
+    def _present(self, argv):
+        snapshot = self._begin()
+        intent = encode_ordinary_launch_intent(parse_ordinary_launch_args(argv))
+        display = self._call(self._association.acknowledge, snapshot, intent, self._clock.limit)
+        _record(display, _InvocationDisplay)
+        _issuer_check(display.snapshot is snapshot)
+        _issuer_check(type(display.intent_record) is bytes and display.intent_record == intent)
+        _issuer_hash(display.render_sha256)
+        _issuer_hash(display.input_epoch_sha256)
+        with self._fence:
+            seal = self._call(self._ledger.seal, self._cell, snapshot, display, intent)
+        _record(seal, _InvocationSeal)
+        _issuer_check(seal.snapshot is snapshot and seal.display is display)
+        return seal
+
+    def _start(self, seal, argv):
+        child = self._call(self._supervisor.create_held, self._cell, seal, argv, self._clock.limit)
+        _record(child, _HeldChild)
+        _issuer_check(child.seal is seal and type(child.creation_handle) is _CreationHandle)
+        with self._fence:
+            ack = self._call(self._ledger.arm, self._cell, child)
+        _record(ack, _RegistrationAck)
+        ack.verify(child)
+        _issuer_check(self._call(self._supervisor.release_exec, child, ack, self._clock.limit))
+        return child
+
+    def _read(self, child):
+        self._guard()
+        match = self._ingress.take_registered(self._cell, child, self._clock.limit)
+        _record(match, _RegisteredMatch)
+        self._clock.matched(match.matched_ns)
+        self._guard()
+        match.verify(child)
+        with self._fence:
+            _issuer_check(self._call(self._ledger.match, self._cell, child, match, self._clock.limit))
+        raw = self._call(self._ingress.read_once, match, self._clock.limit)
+        request = _decode_wire(_BOOTSTRAP_REQUEST, raw)
+        _issuer_check(request is not None and request["intent_record"].encode("ascii") == child.seal.display.intent_record)
+        match.quiet(child)
+        return match, raw
+
+    def _invoke(self, argv):
+        _issuer_check(type(argv) is tuple and len(argv) <= _MAX_WORDS and all(type(word) is str for word in argv))
+        seal = self._present(argv)
+        child = self._start(seal, argv)
+        match, raw = self._read(child)
+        command = match.command(seal)
+        _issuer_check(self._call(self._ledger.attach, self._cell, match, command, raw))
+        continuation = _IssuerContinuation(command, match.control, match.pin, self._ledger, self._fence)
+        self._guard()
+        continuation._inherit_ingress(command, self._clock)
+        continuation.run(raw)
+
+    def _deny(self, *, reentry=False):
+        if not self._denied:
+            self._denied = True
+            self._clock.deny()
+            self._pending_denial = reentry
+            _issuer_check(self._ledger.deny(self._cell))
+            self._pending_denial = False
+
+    def _confirm_denial(self, cleanup):
+        # A recursive attempt may lose the sticky denial acknowledgement even during cleanup.
+        if self._pending_denial:
+            self._pending_denial = False
+            with cleanup:
+                _issuer_check(self._ledger.deny(self._cell))
+
+    def _finish(self, success):
+        cleanup = _IssuerCleanup()
+        try:
+            if not success:
+                with cleanup:
+                    self._deny()
+            self._confirm_denial(cleanup)
+            with cleanup:
+                _issuer_check(self._ingress.reconcile(self._cell))
+            self._confirm_denial(cleanup)
+            with cleanup:
+                _issuer_check(self._ledger.finish_invocation(self._cell))
+            self._confirm_denial(cleanup)
+        finally:
+            self._active = False
+        return cleanup
+
+    def run(self, argv):
+        self._owner()
+        if self._used:
+            if self._active:
+                self._deny(reentry=True)
+            raise OrdinaryInstalledClientRefused()
+        success = False
+        try:
+            self._used = self._active = True
+            self._invoke(argv)
+            success = True
+        except BaseException as primary:
+            if not isinstance(primary, Exception):
+                self._finish(False)
+                raise
+        # Run cleanup outside the ordinary failure handler to avoid leaking its context.
+        cleanup = self._finish(success)
+        if cleanup.interrupted is not None:
+            raise cleanup.interrupted from None
+        _issuer_check(success and not cleanup.failed and not self._denied)
+
+
 class _IssuerContinuation:
     """One matched registration. The ledger owns every reservation through settlement."""
 
@@ -1739,8 +2141,9 @@ class _IssuerContinuation:
         _issuer_check(type(control) is socket.socket and type(fence) is LockType)
         for record in (command, control_pin):
             _issuer_check(all(hasattr(record, field.name) for field in dataclass_fields(record)))
-        for name in ("current", "consume", "allocate", "adopt", "authorize", "publish", "abort"):
+        for name in _AUTHORITY_METHODS:
             _issuer_check(callable(getattr(authority, name, None)))
+        self._policy = command.checked_policy(authority.origin_policy())
         self._pending: tuple[socket.socket, socket.socket] | None = None
         self._command = command
         self._control = control
@@ -1753,8 +2156,19 @@ class _IssuerContinuation:
         self._denied = False
         self._state = _IssuerDisposition.UNSENT
         self._last = command.matched_ns
+        self._ingress_clock: _IngressClock | None = None
+
+    def _inherit_ingress(self, command, cursor):
+        _issuer_check(self._pid == os.getpid() and self._creator is current_thread())
+        _issuer_check(not self._used and self._ingress_clock is None and command is self._command)
+        _issuer_check(type(cursor) is _IngressClock and command.origin is _ActionOrigin.ENROLLED_DESKTOP)
+        cursor.check_handoff(command)
+        self._ingress_clock, self._last = cursor, cursor.last
 
     def _sample(self, limit: int) -> int:
+        if self._ingress_clock is not None:
+            self._last = self._ingress_clock.sample(self._last, limit)
+            return self._last
         now = _boottime()
         _issuer_check(type(now) is int and self._last <= now < limit)
         self._last = now
@@ -1764,27 +2178,35 @@ class _IssuerContinuation:
         _issuer_check(_pinned_socket(self._control, self._pin))
         _issuer_check(not self._denied)
         _issuer_check(self._authority.current(self._command))
+        _issuer_check(self._command.checked_policy(self._authority.origin_policy()) == self._policy)
         _issuer_check(not self._denied)
 
-    def _consume(self, raw: bytes, cutoff: int) -> dict:
+    def _consume(self, raw: bytes, cutoff: int) -> tuple[dict, str]:
         command = self._command
         command.deadline(285_000_000_000)
         _issuer_integer(command.matched_ns)
-        _issuer_check(command.submitted_ns <= command.matched_ns <= _U64_MAX - 250_000_000)
-        self._sample(min(command.matched_ns + 250_000_000, cutoff))
+        _issuer_check(command.submitted_ns <= command.matched_ns <= _U64_MAX - _MATCH_WINDOW_NS)
+        self._sample(min(command.matched_ns + _MATCH_WINDOW_NS, cutoff))
         request = _decode_wire(_BOOTSTRAP_REQUEST, raw)
         _issuer_check(request is not None)
-        action = command.bind(raw, request)
         self._current()
+        action = command.bind(raw, request, self._policy)
         self._sample(cutoff)
         _issuer_check(self._authority.consume(command, raw, action, cutoff))
-        return request
+        if self._ingress_clock is not None:
+            self._ingress_clock.consumed(command)
+        return request, action
 
-    def _verify_terms(self, binding: _IssuerBootstrapBinding, pair: _IssuerPair, raw: bytes, request: dict) -> None:
+    def _verify_terms(
+        self, binding: _IssuerBootstrapBinding, pair: _IssuerPair, raw: bytes, request: dict,
+        policy: _OriginPolicy, action: str,
+    ) -> None:
         command = self._command
         issued = binding.issued_boottime_ns
         cutoff = command.deadline(_ACQUISITION_NS)
-        approval = pair.approve(command, command.bind(raw, request))
+        _issuer_check(command.bind(raw, request, policy) == action)
+        _issuer_check(binding.frontend_action_sha256 == action)
+        approval = pair.approve(command, action)
         _issuer_check(approval == binding.approval and binding.state_sequence == 1)
         _issuer_check(command.matched_ns <= issued <= self._last and binding.cutoff_boottime_ns == cutoff)
         _issuer_check(binding.lease_deadline_boottime_ns == min(
@@ -1804,9 +2226,9 @@ class _IssuerContinuation:
         pair.verify(self._pin)
         return pair
 
-    def _authorize(self, raw: bytes, request: dict, pair: _IssuerPair, cutoff: int):
+    def _authorize(self, raw: bytes, request: dict, pair: _IssuerPair, cutoff: int, action: str):
         self._current()
-        binding, wire = _issue_bootstrap(self._command, raw, request, pair, self._sample(cutoff))
+        binding, wire = _issue_bootstrap(self._command, raw, request, pair, self._sample(cutoff), self._policy, action)
         send = _prepare_issuer_grant(self._pin.number, wire, pair.client_pin.number)
         with self._fence:
             self._current()
@@ -1820,8 +2242,7 @@ class _IssuerContinuation:
             self._state = _IssuerDisposition.UNSENT
             self._current()
             pair.verify(self._pin)
-            self._verify_terms(binding, pair, raw, request)
-            _issuer_check(binding.frontend_action_sha256 == self._command.bind(raw, request))
+            self._verify_terms(binding, pair, raw, request, self._policy, action)
             now = self._sample(binding.lease_deadline_boottime_ns)
             _issuer_check(_issuer_bootstrap_matches(binding, raw, wire, now))
             _issuer_check(self._authority.authorize(binding, pair))
@@ -1875,9 +2296,9 @@ class _IssuerContinuation:
         try:
             self._used = True
             cutoff = self._command.deadline(_ACQUISITION_NS)
-            request = self._consume(raw, cutoff)
+            request, action = self._consume(raw, cutoff)
             pair = self._reserve_pair(cutoff)
-            binding, size, send = self._authorize(raw, request, pair, cutoff)
+            binding, size, send = self._authorize(raw, request, pair, cutoff, action)
             self._send(binding, pair, size, send)
         except BaseException as primary:
             if not isinstance(primary, Exception):

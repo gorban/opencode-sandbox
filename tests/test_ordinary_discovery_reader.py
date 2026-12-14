@@ -1,6 +1,7 @@
 """Exercise the reader with real protected files and simulated local authorities."""
 
 from collections import Counter
+from copy import copy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, fields, replace
@@ -19,6 +20,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_providers import ordinary_discovery_config as discovery_config
+from oc_providers import ordinary_initial_authorization as initial_auth
 from oc_providers import ordinary_installed_acquisition as acquisition
 from oc_providers import ordinary_installed_client as installed_client
 from oc_providers import ordinary_parent_entry as parent_entry
@@ -1109,6 +1111,7 @@ class OrdinaryDiscoveryReaderTests(unittest.TestCase):
 
 def matched_command(now, argv=()):
     return acquisition._MatchedCommand(
+        origin=acquisition._ActionOrigin.INDEPENDENT,
         issuer_identity_sha256="22" * 32, issuer_generation=13, event_ordinal=8,
         operator_id="operator", session_id="session", seat_id="seat-fixture",
         foreground_generation="foreground-fixture", boot_id="boot-fixture", resume_epoch="resume-fixture",
@@ -1127,6 +1130,7 @@ class IssuerLedger:
     def __init__(self, test, expected, raw):
         self.test = test
         self.expected = expected
+        self.policy = (acquisition._ActionOrigin.INDEPENDENT, "11" * 32)
         self.raw = raw
         self.audit = []
         self.fence = Lock()
@@ -1135,6 +1139,9 @@ class IssuerLedger:
         self.binding = None
         self.pair = None
         self.failed = None
+
+    def origin_policy(self):
+        return self.policy
 
     def current(self, observed):
         return self.live and self.expected is observed
@@ -1428,19 +1435,122 @@ class IssuerTests(unittest.TestCase):
             "accepted_request_sha256": sha256(accepted).hexdigest(), "transfer_receipt_sha256": post["transfer_receipt_sha256"],
         }))
 
+    def test_missing_origin_policy_refuses_before_consume(self):
+        with patch.object(self.ledger, "origin_policy", None, create=True), self.assertRaises(
+            installed_client.OrdinaryInstalledClientRefused,
+        ):
+            self.continuation()
+        self.assertFalse(self.ledger.audit)
+
+    def test_origin_policy_must_be_read_again_before_consume(self):
+        owner = self.continuation()
+        with patch.object(self.ledger, "origin_policy", return_value=None, create=True), self.assertRaises(
+            installed_client.OrdinaryInstalledClientRefused,
+        ):
+            owner.run(self.request)
+        self.assertEqual(self.ledger.audit, ["abort"])
+
+    def test_origin_policy_requires_exact_pair_and_registration(self):
+        class TupleAlias(tuple):
+            pass
+
+        class DigestAlias(str):
+            pass
+
+        origin, digest = self.ledger.policy
+        for policy in (
+            None, (), (origin,), (origin, digest, 1), [origin, digest], TupleAlias(self.ledger.policy),
+            ("INDEPENDENT", digest), (origin.value, digest), (None, digest),
+            (origin, DigestAlias(digest)), (origin, "FF" * 32), (origin, digest[:-1]),
+            (origin, "22" * 32), (acquisition._ActionOrigin.ENROLLED_DESKTOP, digest),
+        ):
+            with self.subTest(policy=policy), patch.object(self.ledger, "policy", policy), self.assertRaises(
+                installed_client.OrdinaryInstalledClientRefused,
+            ):
+                self.continuation()
+        for change in ({"origin": None}, {"effective_policy_sha256": DigestAlias(digest)}):
+            with self.subTest(change=change), patch.object(self, "action", replace(self.action, **change)), self.assertRaises(
+                installed_client.OrdinaryInstalledClientRefused,
+            ):
+                self.continuation()
+        self.assertFalse(self.ledger.audit)
+        self.assertTrue(self.pin.live())
+
+    def test_enrolled_action_requires_the_matching_policy_through_publication(self):
+        self.action = replace(self.action, origin=acquisition._ActionOrigin.ENROLLED_DESKTOP)
+        self.ledger = IssuerLedger(self, self.action, self.request)
+        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            self.continuation()
+        self.ledger.policy = (acquisition._ActionOrigin.ENROLLED_DESKTOP, "11" * 32)
+        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            self.action.bind(self.request, json.loads(self.request), (acquisition._ActionOrigin.INDEPENDENT, "11" * 32))
+        self.continuation().run(self.request)
+        self.assertEqual(self.ledger.audit, ["consume", "allocate", "adopt", "authorize", "publish"])
+        self.assertEqual(self.ledger.binding.frontend_action_sha256, self.ledger.action)
+        self.assertEqual(json.loads(self.remote.recv(4096))["frontend_action_sha256"], self.ledger.action)
+
+    def test_policy_change_at_each_checkpoint_stops_without_retry(self):
+        # Before consume, allocation, pair creation, issue, adoption, approval, send and publication.
+        effects = ["consume", "allocate", "adopt", "authorize"]
+        origin, digest = self.ledger.policy
+        for replacement in ((acquisition._ActionOrigin.ENROLLED_DESKTOP, digest), (origin, "33" * 32)):
+            for index, count in enumerate((0, 1, 2, 2, 2, 3, 4, 4)):
+                with self.subTest(replacement=replacement, index=index):
+                    self.ledger = IssuerLedger(self, self.action, self.request)
+                    owner = self.continuation()
+                    reads = [self.ledger.policy] * index + [replacement]
+                    with patch.object(self.ledger, "origin_policy", side_effect=reads) as reader:
+                        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                            owner.run(self.request)
+                        self.assertEqual(reader.call_count, index + 1)
+                    self.assertEqual(self.ledger.audit, effects[:count] + ["abort"])
+                    self.assertEqual(self.ledger.failed.name, "SENT" if index == 7 else "UNSENT")
+                    with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                        owner.run(self.request)
+                    if index == 7:
+                        self.assertTrue(self.remote.recv(4096))
+                    with self.assertRaises(BlockingIOError):
+                        self.remote.recv(1, socket.MSG_DONTWAIT)
+
+    def test_matching_replacements_cannot_repin_registration(self):
+        owner = self.continuation()
+        other = replace(self.action, effective_policy_sha256="aa" * 32)
+        self.ledger.expected = other
+        self.ledger.policy = (acquisition._ActionOrigin.INDEPENDENT, "aa" * 32)
+        with patch.object(owner, "_command", other), self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+            owner.run(self.request)
+        self.assertEqual(self.ledger.audit, ["abort"])
+
+    def test_recomputed_action_must_equal_consumed_action(self):
+        action = self.action.bind(self.request, json.loads(self.request), self.ledger.policy)
+        for reads, effects in ((2, ["consume", "allocate"]), (3, ["consume", "allocate", "adopt"])):
+            self.ledger = IssuerLedger(self, self.action, self.request)
+            with self.subTest(reads=reads), patch.object(
+                acquisition._MatchedCommand, "bind", side_effect=[action] * (reads - 1) + ["aa" * 32],
+            ) as bind, self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                self.continuation().run(self.request)
+            self.assertEqual(bind.call_count, reads)
+            self.assertEqual(self.ledger.audit, effects + ["abort"])
+
     def test_distinct_binary_commitments(self):
         action = matched_command(1)
         record = json.loads(self.request)
-        digest = action.bind(self.request, record)
+        policy = self.ledger.policy
+        digest = action.bind(self.request, record, policy)
         self.assertEqual(digest, "e74618892e25f1593d85ca8abcd4a9d376d568a838a4c86aafc2963699a285ac")
         pair = acquisition._IssuerPair(
             "attempt-fixture", self.control, self.remote, replace(self.pin, device=3, inode=71), self.pin,
         )
         self.assertEqual(pair.approve(action, digest).approval_sha256,
                          "9ee72ef38fd5bd6f23b787a4b6b672b95d1e86f391156921c08f26d54aebe1de")
+        enrolled = replace(action, origin=acquisition._ActionOrigin.ENROLLED_DESKTOP)
+        desktop = enrolled.bind(self.request, record, (acquisition._ActionOrigin.ENROLLED_DESKTOP, policy[1]))
+        self.assertEqual(desktop, "e1c30e4935a3fd0f2d70434f2d576a9e32bfa8182c5a68c1c0566920b182e818")
+        self.assertEqual(pair.approve(enrolled, desktop).approval_sha256,
+                         "14b68da7639699b0bcbabcfe58b68bcf985a50efc9d96ba95e6dd9ea06d95c0b")
         for field in fields(action):
             name = field.name
-            if name in ("matched_ns", "intent_record"):
+            if name in ("matched_ns", "intent_record", "origin"):
                 continue
             value = getattr(action, name)
             if type(value) is int:
@@ -1449,10 +1559,10 @@ class IssuerTests(unittest.TestCase):
                 changed = "cc" * 32 if name.endswith("_sha256") else value + "x"
             with self.subTest(name=name):
                 other = replace(action, **{name: changed})
-                self.assertNotEqual(other.bind(self.request, record), digest)
+                self.assertNotEqual(other.bind(self.request, record, (policy[0], other.effective_policy_sha256)), digest)
         for name in ("request_nonce", "request_sha256"):
-            self.assertNotEqual(action.bind(self.request, {**record, name: "00" * 32}), digest)
-        self.assertNotEqual(action.bind(self.request + b" ", record), digest)
+            self.assertNotEqual(action.bind(self.request, {**record, name: "00" * 32}, policy), digest)
+        self.assertNotEqual(action.bind(self.request + b" ", record, policy), digest)
 
     def test_no_authority_from_wire(self):
         for argv in (("--no-mini",), ("--mini",), ("--provider", "google")):
@@ -1556,7 +1666,7 @@ class IssuerTests(unittest.TestCase):
         self.assertEqual(self.ledger.audit, ["consume", "abort"])
 
     def test_interrupt_at_each_effect_preserves_first_failure(self):
-        for step in ("current", "consume", "allocate", "adopt", "authorize", "publish"):
+        for step in ("origin_policy", "current", "consume", "allocate", "adopt", "authorize", "publish"):
             self.ledger = IssuerLedger(self, self.action, self.request)
             first = KeyboardInterrupt()
             owner = self.continuation()
@@ -1935,3 +2045,1048 @@ class IssuerTests(unittest.TestCase):
                 self.assertTrue(handoff.currentness.close_parent(handoff.connection, handoff.approval, None, False))
                 self.assertTrue(handoff.currentness.close())
             self.assertIsNone(acquisition._PROCESS_OWNED)
+
+
+class ControllerTests(unittest.TestCase):
+    """Only protected port doubles. No real enrollment, exec or service."""
+
+    refused = installed_client.OrdinaryInstalledClientRefused
+    endpoint = IssuerTests.endpoint
+    packet = IssuerTests.packet
+
+    def setUp(self):
+        fixture.OrdinaryInstalledAcquisitionControlTests.setUp(self)
+        self.now = 100
+        self.enterContext(patch.object(acquisition, "_boottime", side_effect=lambda: self.now))
+
+    def make(self):
+        self.now = 100
+        left, right = fixture.OrdinaryEntryClientTests.pair(self)
+        self.remote = right
+        right.send(self.request)
+        self.owner = ControllerLedger(self, left)
+        return self.owner.controller()
+
+    def test_run_one_and_reject_repeat(self):
+        controller = self.make()
+        self.assertIsNone(controller.run(()))
+        grant = acquisition._decode_wire(acquisition._BOOTSTRAP_GRANT, self.remote.recv(4096))
+        ledger = self.owner
+        self.assertEqual(grant["frontend_action_sha256"], ledger.action)
+        self.assertEqual(ledger.binding.cutoff_boottime_ns, 5_000_000_100)
+        self.assertEqual(ledger.expected, replace(matched_command(100), origin=ledger.policy[0]))
+        self.assertEqual(ledger.audit, ["begin", "display", "seal", "create", "arm", "exec", "take",
+                                        "match", "read", "attach", "confirm", "consume", "allocate",
+                                        "adopt", "authorize", "publish", "reconcile", "finish"])
+        with self.assertRaises(self.refused):
+            controller.run(())
+        self.assertEqual(ledger.audit.count("finish"), 1)
+        self.assertTrue(ledger.live)
+
+    def test_expiry_clamped_before_render(self):
+        for now in (109, 110, 111):
+            controller = self.make()
+            self.owner.snapshot = replace(self.owner.snapshot, authority_expiry_ns=110)
+            self.owner.effects["begin"] = lambda n=now: setattr(self, "now", n)
+            with self.subTest(now=now):
+                if now == 109:
+                    controller.run(())
+                    self.assertEqual(self.owner.binding.cutoff_boottime_ns, 110)
+                else:
+                    with self.assertRaises(self.refused):
+                        controller.run(())
+                    self.assertEqual(self.owner.audit, ["begin", "deny", "reconcile", "finish"])
+
+    def test_deny_fault_still_finishes_and_preserves_interruption(self):
+        for primary, denial, raised in (
+            (ValueError, KeyboardInterrupt, KeyboardInterrupt),
+            (KeyboardInterrupt, SystemExit, KeyboardInterrupt),
+            (ValueError, ValueError, self.refused),
+        ):
+            controller = self.make()
+            self.owner.effects.update(begin=Mock(side_effect=primary), deny=Mock(side_effect=denial))
+            with self.subTest(primary=primary, denial=denial), self.assertRaises(raised) as caught:
+                controller.run(())
+            self.assertIsNone(caught.exception.__context__)
+            self.assertEqual(self.owner.audit, ["begin", "deny", "reconcile", "finish"])
+
+
+    def test_foreign_attempt_cannot_preempt_the_owner(self):
+        controller = self.make()
+        with ThreadPoolExecutor(max_workers=1) as pool, self.assertRaises(self.refused):
+            pool.submit(controller.run, ()).result()
+        with patch.object(acquisition.os, "getpid", return_value=-1), self.assertRaises(self.refused):
+            controller.run(())
+        self.assertFalse(self.owner.audit)
+        controller.run(())
+        self.assertTrue(self.owner.published)
+
+    def test_reentry_denial_reconfirms_the_same_cell_once_on_fault(self):
+        for point in ("display", "arm", "reconcile", "finish"):
+            for fault in (False, 1, RuntimeError):
+                controller = self.make()
+                owner = self.owner
+                calls = []
+
+                def reenter():
+                    with self.assertRaises((self.refused, RuntimeError)):
+                        controller.run(())
+
+                def fail_first():
+                    calls.append(owner.live)
+                    reenter()
+                    if len(calls) == 1:
+                        if fault is RuntimeError:
+                            raise RuntimeError
+                        return fault
+                    return True
+
+                owner.effects.update({point: reenter, "deny": fail_first})
+                with self.subTest(point=point, fault=fault), self.assertRaises(self.refused):
+                    controller.run(())
+                self.assertEqual(calls, [True, True])
+                self.assertFalse(owner.live)
+                self.assertEqual(owner.published, point in ("reconcile", "finish"))
+                self.assertEqual(owner.audit.count("finish"), 1)
+                self.assertEqual(owner.audit.count("reconcile"), 1)
+                order = [s for s in owner.audit if s in ("deny", "reconcile", "finish")]
+                first = {"reconcile": 1, "finish": 2}.get(point, 0)
+                self.assertEqual(order[first:first + 2], ["deny", "deny"])
+
+    def test_reentry_denial_confirmation_is_bounded_on_second_failure(self):
+        for retry, expected in ((False, self.refused), (SystemExit, SystemExit)):
+            controller = self.make()
+
+            def reenter():
+                with self.assertRaises(self.refused):
+                    controller.run(())
+
+            self.owner.effects.update(display=reenter, deny=Mock(side_effect=[False, retry]))
+            with self.subTest(retry=retry), self.assertRaises(expected):
+                controller.run(())
+            self.assertEqual(self.owner.audit[-4:], ["deny", "deny", "reconcile", "finish"])
+            self.assertEqual(self.owner.audit.count("deny"), 2)
+            self.assertFalse(self.owner.published)
+
+    def test_active_reentry_denies_only_the_winner(self):
+        for point in ("display", "arm", "confirm", "reconcile", "finish"):
+            controller = self.make()
+
+            def repeat():
+                with self.assertRaises(self.refused):
+                    controller.run(())
+
+            self.owner.effects.update({point: repeat, "deny": repeat})
+            with self.subTest(point=point), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertEqual(self.owner.audit.count("deny"), 1)
+            self.assertEqual(self.owner.audit.count("reconcile"), 1)
+            self.assertEqual(self.owner.audit.count("finish"), 1)
+            self.assertEqual(self.owner.published, point in ("reconcile", "finish"))
+
+    def test_failure_or_interruption_after_each_effect(self):
+        steps = ("begin", "display", "seal", "create", "arm", "exec", "take", "match",
+                 "read", "attach", "confirm", "consume", "reconcile", "finish")
+        for point in steps:
+            for fault, expected in ((RuntimeError, self.refused), (SystemExit, SystemExit)):
+                controller = self.make()
+                self.owner.effects[point] = Mock(side_effect=fault)
+                with self.subTest(point=point, fault=fault), self.assertRaises(expected):
+                    controller.run(())
+                self.assertEqual(self.owner.audit.count("reconcile"), 1)
+                self.assertEqual(self.owner.audit.count("finish"), 1)
+                if point in ("reconcile", "finish"):
+                    self.assertTrue(self.owner.published)
+                    self.assertEqual(self.owner.closed, [])
+                else:
+                    self.assertNotIn("allocate", self.owner.audit)
+                    self.assertEqual(self.owner.closed, ["ledger" if self.owner.claimed else "ingress"])
+                self.assertLessEqual(self.owner.audit.count("abort"), 1)
+
+    def test_lost_return_after_committed_consumption(self):
+        for fault, expected in ((ConnectionAbortedError, self.refused), (KeyboardInterrupt, KeyboardInterrupt)):
+            with self.subTest(fault=fault):
+                controller = self.make()
+                owner = self.owner
+                consume = owner.consume
+
+                def lose_return(*args):
+                    self.assertIs(consume(*args), True)
+                    raise fault
+
+                with (patch.object(owner, "consume", lose_return),
+                      patch.object(owner, "allocate", wraps=owner.allocate) as allocate,
+                      patch.object(owner, "publish", wraps=owner.publish) as publish):
+                    with self.assertRaises(expected):
+                        controller.run(())
+                    self.assertTrue(owner.spent)
+                    audit = owner.audit.copy()
+                    self.assertEqual(audit[-5:], ["consume", "abort", "deny", "reconcile", "finish"])
+                    for step in ("consume", "reconcile", "finish"):
+                        self.assertEqual(audit.count(step), 1)
+                    with self.assertRaises(self.refused):
+                        controller.run(())
+                    self.assertEqual(owner.audit, audit)
+                    self.assertTrue(owner.spent)
+                    self.assertFalse(owner.published)
+                    self.assertEqual(owner.closed, ["ledger"])
+                    allocate.assert_not_called()
+                    publish.assert_not_called()
+
+    def test_no_rollback_at_any_live_sample(self):
+        controller = self.make()
+        with patch.object(acquisition, "_boottime", return_value=100) as clock:
+            controller.run(())
+        for index in range(clock.call_count):
+            controller = self.make()
+            samples = [100] * clock.call_count
+            samples[index] = 99
+            with self.subTest(index=index), patch.object(acquisition, "_boottime", side_effect=samples), self.assertRaises(
+                self.refused,
+            ):
+                controller.run(())
+            self.assertFalse(self.owner.published)
+            self.assertEqual(self.owner.audit[-2:], ["reconcile", "finish"])
+
+    def test_advance_in_attach_survives_handoff(self):
+        controller = self.make()
+        self.owner.effects["attach"] = lambda: setattr(self, "now", 120)
+        original = acquisition._IssuerContinuation.run
+
+        def regress(owner, raw):
+            # A later ledger sample has recovered. Only the first handoff sample regresses.
+            first = [115]
+            with patch.object(acquisition, "_boottime", side_effect=lambda: first.pop() if first else self.now):
+                return original(owner, raw)
+
+        with patch.object(acquisition._IssuerContinuation, "run", regress), self.assertRaises(self.refused):
+            controller.run(())
+        self.assertNotIn("confirm", self.owner.audit)
+
+    def test_advance_in_confirmation_survives_consume(self):
+        controller = self.make()
+        owner = self.owner
+        original = owner.consume
+
+        def regress(*args):
+            result = original(*args)
+            self.now = 110
+            return result
+
+        owner.effects["confirm"] = lambda: setattr(self, "now", 120)
+        with patch.object(owner, "consume", regress), self.assertRaises(self.refused):
+            controller.run(())
+        self.assertTrue(owner.spent)
+        self.assertNotIn("allocate", owner.audit)
+
+    def test_revocation_at_attach_stops_before_construction(self):
+        controller = self.make()
+        self.owner.effects["attach"] = lambda: setattr(self.owner, "live", False)
+        with patch.object(acquisition, "_IssuerContinuation") as continuation, self.assertRaises(self.refused):
+            controller.run(())
+        continuation.assert_not_called()
+        self.assertEqual(self.owner.closed, ["ledger"])
+
+    def test_early_policy_mismatch_before_constructor_consume(self):
+        controller = self.make()
+        real = acquisition._IssuerContinuation
+
+        def substitute(command, *args):
+            return real(replace(command, effective_policy_sha256="00" * 32), *args)
+
+        with patch.object(acquisition, "_IssuerContinuation", side_effect=substitute), self.assertRaises(self.refused):
+            controller.run(())
+        self.assertNotIn("confirm", self.owner.audit)
+        self.assertEqual(self.owner.closed, ["ledger"])
+
+    def test_post_publication_cleanup_refusal_preserves_transfer(self):
+        for operation in ("reconcile", "finish_invocation"):
+            controller = self.make()
+            port = self.owner.ingress if operation == "reconcile" else self.owner
+            original = getattr(port, operation)
+
+            def fail_cleanup(cell):
+                original(cell)
+                return 1
+
+            with patch.object(port, operation, fail_cleanup), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertTrue(self.owner.published)
+            self.assertEqual(self.owner.closed, [])
+            self.assertEqual(self.owner.audit[-2:], ["reconcile", "finish"])
+            self.assertNotIn("abort", self.owner.audit)
+
+    def test_rejected_begin_only_finalizes_its_own_handle(self):
+        controller = self.make()
+        retired = []
+        with patch.object(self.owner, "begin", side_effect=self.refused), patch.object(
+            self.owner, "finish_invocation", side_effect=lambda cell: retired.append(cell) or True,
+        ), self.assertRaises(self.refused):
+            controller.run(())
+        self.assertEqual(retired, [self.owner.cell])
+        self.assertFalse(self.owner.spent)
+
+    def test_publication_return_lost_and_abort_is_not_repeated(self):
+        controller = self.make()
+        publish = self.owner.publish
+
+        def lost(binding, pair):
+            publish(binding, pair)
+            raise RuntimeError
+
+        with patch.object(self.owner, "publish", lost), self.assertRaises(self.refused):
+            controller.run(())
+        self.assertTrue(self.owner.published)
+        self.assertEqual(self.owner.closed, [])
+        self.assertIs(self.owner.failed, acquisition._IssuerDisposition.PUBLISH_UNCERTAIN)
+        self.assertEqual(self.owner.audit[-5:], ["publish", "abort", "deny", "reconcile", "finish"])
+
+    def test_match_cutoff_is_exclusive_through_confirmation(self):
+        for point in ("take", "match", "read", "attach", "confirm"):
+            controller = self.make()
+            self.owner.effects[point] = lambda: setattr(self, "now", 250_000_100)
+            with self.subTest(point=point), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertFalse(self.owner.spent)
+            self.assertNotIn("allocate", self.owner.audit)
+
+    def test_clock_and_handoff_cannot_reopen(self):
+        for invalid in (0, True, acquisition._U64_MAX - 285_000_000_000 + 1):
+            with self.assertRaises(self.refused):
+                acquisition._IngressClock(invalid)
+        clock = acquisition._IngressClock(100)
+        clock.constrain(120)
+        with self.assertRaises(self.refused):
+            clock.constrain(130)
+        with self.assertRaises(self.refused):
+            clock.matched(99)
+        with self.assertRaises(self.refused):
+            clock.consumed(matched_command(100))
+        with self.assertRaises(AttributeError):
+            clock.limit = 121
+        clock.matched(100)
+        with self.assertRaises(self.refused):
+            clock.matched(100)
+        self.assertEqual(clock.limit, 120)
+
+    def test_malformed_start_and_wrong_authority(self):
+        for bad in ([], ("--invalid",), (None,), ("--mini",) * 4):
+            controller = self.make()
+            with self.subTest(argv=bad), self.assertRaises(self.refused):
+                controller.run(bad)
+            self.assertNotIn("display", self.owner.audit)
+            self.assertEqual(self.owner.audit[-2:], ["reconcile", "finish"])
+        for change in (dict(origin=acquisition._ActionOrigin.INDEPENDENT), dict(event_ordinal=True),
+                       dict(submitted_ns=99), dict(authority_expiry_ns=100), dict(workspace_id=""),
+                       dict(continuity_sha256=None), dict(effective_policy_sha256="33" * 32)):
+            controller = self.make()
+            self.owner.snapshot = replace(self.owner.snapshot, **change)
+            with self.subTest(change=change), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertNotIn("display", self.owner.audit)
+        controller = self.make()
+        self.owner.policy = (acquisition._ActionOrigin.INDEPENDENT, "11" * 32)
+        with self.assertRaises(self.refused):
+            controller.run(())
+        self.assertNotIn("display", self.owner.audit)
+
+    def test_missing_and_crossed_producers(self):
+        self.make()
+        ledger = self.owner
+        for port, name in ((ledger, "consume"), (ledger, "cell_current"), (ledger.ingress, "reconcile"),
+                           (ledger.association, "confirm"), (ledger.supervisor, "release_exec")):
+            with patch.object(port, name, None), self.assertRaises(self.refused):
+                ledger.controller()
+        with patch.object(ledger, "bound", return_value=1), self.assertRaises(self.refused):
+            ledger.controller()
+        self.assertFalse(ledger.audit)
+
+    def test_no_reuse_of_child_or_display_ack(self):
+        for change in (lambda ack: replace(ack), lambda ack: replace(ack, cell=acquisition._InvocationCell()),
+                       lambda ack: replace(ack, child=replace(ack.child)), lambda ack: ack.seal.display,
+                       lambda ack: replace(ack, creation_handle=acquisition._CreationHandle())):
+            controller = self.make()
+            arm = self.owner.arm
+            with patch.object(self.owner, "arm", side_effect=lambda *args: change(arm(*args))), self.assertRaises(
+                self.refused,
+            ):
+                controller.run(())
+            self.assertNotIn("exec", self.owner.audit)
+            self.assertNotIn("take", self.owner.audit)
+
+    def test_lost_currentness_or_changed_policy(self):
+        for point in ("display", "seal", "create", "arm", "exec", "read", "attach"):
+            controller = self.make()
+            self.owner.effects[point] = lambda: setattr(self.owner, "policy", None)
+            with self.subTest(point=point), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertEqual(self.owner.audit[-4:], [point, "deny", "reconcile", "finish"])
+        controller = self.make()
+        self.owner.effects["take"] = lambda: setattr(self.owner, "live", False)
+        with self.assertRaises(self.refused):
+            controller.run(())
+        self.assertNotIn("read", self.owner.audit)
+
+    def test_unrelated_or_substituted_match_does_not_read(self):
+        for change in (lambda m: replace(m, child=replace(m.child)), lambda m: replace(m, matched_ns=99),
+                       lambda m: replace(m, pin=replace(m.pin, inode=0)), lambda m: replace(m, peer_sha256=""),
+                       lambda m: replace(m, connection_sha256=None)):
+            controller = self.make()
+            take = self.owner.take
+            with patch.object(self.owner.ingress, "take_registered", side_effect=lambda *args: change(take(*args))), self.assertRaises(
+                self.refused,
+            ):
+                controller.run(())
+            self.assertNotIn("match", self.owner.audit)
+            self.assertNotIn("read", self.owner.audit)
+
+    def test_refuse_bad_packet_or_pending_data(self):
+        other = self.packet(acquisition._BOOTSTRAP_REQUEST, {
+            "version": 1, "request_nonce": "11" * 32,
+            "intent_record": encode_ordinary_launch_intent(parse_ordinary_launch_args(("--mini",))).decode(),
+        })
+        for raw in (other, b"", b"x" * 1025, self.request + b" ", bytearray(self.request)):
+            controller = self.make()
+            self.owner.control.recv(1025)
+            with patch.object(self.owner.ingress, "read_once", return_value=raw), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertNotIn("attach", self.owner.audit)
+        for change in (lambda: self.remote.send(b"x"), lambda: self.remote.close()):
+            controller = self.make()
+            self.owner.effects["read"] = change
+            with self.assertRaises(self.refused):
+                controller.run(())
+            self.assertNotIn("attach", self.owner.audit)
+            self.assertEqual(self.owner.closed, ["ledger"])
+
+    def test_crossed_confirmation_cannot_spend(self):
+        for change in (dict(action="00" * 32), dict(request_nonce="ee" * 32), dict(raw=b"x"),
+                       dict(match=None), dict(request_sha256="dd" * 32)):
+            controller = self.make()
+            confirm = self.owner.confirm
+            with patch.object(self.owner.association, "confirm", side_effect=lambda *args: replace(
+                confirm(*args), **change,
+            )), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertNotIn("consume", self.owner.audit)
+            self.assertEqual(self.owner.audit[-5:], ["confirm", "abort", "deny", "reconcile", "finish"])
+
+
+class ControllerLedger(IssuerLedger):
+    def __init__(self, test, control):
+        self.cell = acquisition._InvocationCell()
+        action = replace(matched_command(test.now), origin=acquisition._ActionOrigin.ENROLLED_DESKTOP)
+        super().__init__(test, action, test.request)
+        self.policy = (action.origin, action.effective_policy_sha256)
+        self.snapshot = acquisition._InvocationSnapshot(cell=self.cell, **{
+            f.name: getattr(action, f.name) for f in fields(acquisition._InvocationSnapshot) if f.name != "cell"
+        })
+        self.control = control
+        self.effects = {}
+        self.claimed = self.published = False
+        self.closed = []
+        self.association = SimpleNamespace(acknowledge=self.display, confirm=self.confirm)
+        self.supervisor = SimpleNamespace(create_held=self.create, release_exec=self.release)
+        self.ingress = SimpleNamespace(take_registered=self.take, read_once=self.read, reconcile=self.reconcile)
+
+    def controller(self):
+        return acquisition._EnrolledController(
+            self.association, self.supervisor, self.ingress, self, self.fence, self.cell, 100,
+        )
+
+    def bound(self, cell, association, supervisor, ingress, fence, submitted):
+        return (cell is self.cell and association is self.association and supervisor is self.supervisor
+                and ingress is self.ingress and fence is self.fence and submitted == 100)
+
+    def step(self, name, result=True):
+        self.test.assertEqual(self.fence.locked(), name in ("begin", "seal", "arm", "match", "consume"))
+        self.audit.append(name)
+        if name in self.effects:
+            self.effects[name]()
+        return result
+
+    def cell_current(self, cell):
+        return cell is self.cell and self.live
+
+    def begin(self, cell, submitted, cursor):
+        self.cursor = cursor
+        self.test.assertIs(cell, self.cell)
+        self.test.assertEqual(submitted, 100)
+        return self.step("begin", self.snapshot)
+
+    def display(self, snapshot, intent, cutoff):
+        self.test.assertIs(snapshot, self.snapshot)
+        self.test.assertEqual(cutoff, min(5_000_000_100, snapshot.authority_expiry_ns))
+        self.receipt = acquisition._InvocationDisplay(snapshot, intent, "77" * 32, "88" * 32)
+        return self.step("display", self.receipt)
+
+    def seal(self, cell, snapshot, display, intent):
+        self.test.assertIs(display, self.receipt)
+        self.sealed = acquisition._InvocationSeal(snapshot, display)
+        return self.step("seal", self.sealed)
+
+    def create(self, cell, seal, argv, cutoff):
+        self.test.assertIs(seal, self.sealed)
+        self.test.assertEqual(argv, ())
+        self.child = acquisition._HeldChild(seal, acquisition._CreationHandle())
+        return self.step("create", self.child)
+
+    def arm(self, cell, child):
+        self.test.assertIs(child, self.child)
+        self.ack = acquisition._RegistrationAck(cell, 13, 8, self.sealed, child, child.creation_handle)
+        return self.step("arm", self.ack)
+
+    def release(self, child, ack, cutoff):
+        if child is not self.child or ack is not self.ack:
+            return False
+        self.ack = None
+        return self.step("exec")
+
+    def take(self, cell, child, cutoff):
+        pin = acquisition._DescriptorPin.capture(self.control.fileno())
+        self.candidate = acquisition._RegisteredMatch(
+            cell, child, self.control, pin, "99" * 32, "aa" * 32, self.test.now,
+        )
+        return self.step("take", self.candidate)
+
+    def match(self, cell, child, match, deadline):
+        self.test.assertIs(match, self.candidate)
+        self.test.assertEqual(deadline, min(self.snapshot.authority_expiry_ns, self.test.now + 250_000_000))
+        self.claimed = True
+        return self.step("match")
+
+    def read(self, match, deadline):
+        self.test.assertTrue(self.claimed)
+        return self.step("read", match.control.recv(1025))
+
+    def attach(self, cell, match, command, raw):
+        self.test.assertEqual(self.raw, raw)
+        self.expected = command
+        return self.step("attach")
+
+    def confirm(self, seal, child, match, raw, action, deadline):
+        request = json.loads(raw)
+        return self.step("confirm", acquisition._ActionConfirmation(
+            seal, child, match, raw, request["request_sha256"], request["request_nonce"], action,
+        ))
+
+    def consume(self, observed, raw, action, cutoff):
+        proof = acquisition._ActionConfirmation.read(
+            self.association, self.sealed, self.child, self.candidate, raw, action, self.cursor,
+        )
+        with self.fence:
+            if self.spent or not self.current(observed):
+                return False
+            proof.verify(self.sealed, self.child, self.candidate, raw, action)
+            self.cursor.sample()
+            self.step("consume")
+            self.spent = True
+            self.action = action
+            return True
+
+    def publish(self, binding, pair):
+        self.published = super().publish(binding, pair)
+        return self.published
+
+    def deny(self, cell):
+        self.test.assertIs(cell, self.cell)
+        self.audit.append("deny")
+        if "deny" in self.effects:
+            result = self.effects["deny"]()
+            if result is not None and result is not True:
+                return result
+        self.live = False
+        return True
+
+    def close_control(self, owner):
+        self.closed.append(owner)
+        self.control.close()
+
+    def reconcile(self, cell):
+        if not self.claimed:
+            self.close_control("ingress")
+        return self.step("reconcile")
+
+    def finish_invocation(self, cell):
+        if self.claimed and not self.published:
+            self.close_control("ledger")
+        return self.step("finish")
+
+
+class InitialAuthorizationTests(fixture._InitialCutoverFixture, unittest.TestCase):
+    """Exercise the retaining parent through fixed diagnostic delivery."""
+
+    def setup_owner(self, kind="google"):
+        args = self.cutover_inputs(kind)
+        self.job = fixture.first_dispatch._FirstDispatch(require_current=self.route_currentness)
+        fixture.text_delivery._compose_initial(
+            self.job, args["collected"], args["held"], args["owner"], args["opening"], args["first_pins"],
+            args["ports"],
+        )
+        self.addCleanup(self.job.close)
+        self.cutover_started = started = self.job._state
+        pins = started.pins
+        self.scope = fixture.initial_cutover._Scope(
+            pins.owner_instance, pins.workspace, pins.selection, pins.composer_pins.proposal_epoch,
+            started.submission.draft.digest,
+        )
+        self.setup_slot(kind, pins)
+
+    def setup_slot(self, kind, pins):
+        self.outer, self.fence, self.canonical = Lock(), Lock(), Lock()
+        self.slot = initial_auth._InitialAuthorization(
+            stop=self.stop, io_deadline=self.deadline, admission_digest=self.services.admission_digest,
+            outer_guard=self.outer, grant_fence=self.fence, canonical_guard=self.canonical,
+        )
+        self.addCleanup(self.retire_slot, self.slot)
+        self.activation = fixture.first_dispatch._FirstWriteScopeState(True, self.operation, self.approval.binding)
+        self.cell = fixture.first_dispatch._FirstWriteScopeCell(self.activation)
+        self.snapshot = fixture.text_delivery._Authority(
+            pins.owner_instance, "holder-a", "attempt-a", self.operation, self.approval.binding,
+            sha256(b"owned endpoint").hexdigest(), self.approval.binding.registration.generation,
+            "approval-revision-a", "policy-revision-a", "token-revision-a", self.deadline, True,
+        )
+        google = kind == "google"
+        native = None if google else fixture.text_delivery._ClaudeNative("2" * 32, self.claude_sdk_sha256)
+        ports = self.cutover_ports
+        self.reader = Mock(side_effect=self.read_owner)
+        self.inputs = initial_auth._Inputs(
+            approval=self.approval, target=self.target, transfer_id=self.transfer_id, expected=replace(self.snapshot),
+            cell=self.cell, session="session-a" if google else "1" * 32,
+            packet_sha256=sha256(self.native_wire(kind, self.prompt.encode())).hexdigest(),
+            application_observer="app-observer", native_observer="native-observer", usage_observer="charge-observer",
+            disposal_observer="disposal-observer", association="fallback-free-response",
+            usage_policy=fixture.text_result._UsagePolicy("tokens", 4, 4, google), claude=native,
+            prepare=ports.prepare, accepted_spend=ports.accepted_spend, observe_turn=ports.observe_turn,
+            complete=ports.complete, observe_submission=self.cutover_submission, clock=self.observe_current_moment,
+            read_before_issue=self.reader,
+        )
+
+    @staticmethod
+    def retire_slot(slot):
+        if slot.grant is not None:
+            slot.grant.retire()
+
+    def read_owner(self, scope, released):
+        if (scope is not self.scope or released is not self.released or self.job._state is not self.cutover_started
+                or released.empty_generation_sha256 != "f" * 64 or self.inputs.transfer_id != self.transfer_id
+                or self.inputs.target != self.target):
+            raise ValueError("owner mismatch")
+        return replace(self.snapshot)
+
+    def bind(self):
+        retired = self.retire_discovery(self.scope)
+        self.released = self.prepare_worker(self.job, self.scope, retired)
+        self.slot.bind(self.job, self.scope, self.released, self.inputs)
+
+    def issue(self):
+        return self.slot(self.job, self.scope, self.released)
+
+    def assert_quiet(self):
+        for op in (self.services.publish, self.services.submit, self.inputs.prepare, self.inputs.accepted_spend,
+                   self.inputs.observe_turn, self.inputs.complete, self.inputs.observe_submission):
+            op.assert_not_called()
+        self.assertEqual(self.effects, [])
+
+    def prepare_bound(self, job, scope, retired):
+        self.scope = scope
+        self.released = self.prepare_worker(job, scope, retired)
+        self.slot.bind(job, scope, self.released, self.inputs)
+        self.assertIsNone(self.slot.grant)
+        return self.released
+
+    def bound_cutover(self, read_current):
+        services = replace(self.services, prepare=self.prepare_bound, authorize=self.slot, read_authority=read_current)
+        started = self.cutover_started
+        return fixture.initial_cutover._InitialCutover(
+            started.pins, started.collected, started.held, services, self.stop, self.deadline,
+        )
+
+    def test_crossed_identity_burns_before_issue_even_with_shared_pins(self):
+        for field in ("job", "scope", "released"):
+            with self.subTest(field=field):
+                self.setup_owner()
+                self.bind()
+                args = dict(job=self.job, scope=self.scope, released=self.released)
+                other = copy(self.job) if field == "job" else replace(args[field])
+                self.assertIsNot(other, args[field])
+                if field == "job":
+                    self.assertIs(other._state, self.cutover_started)
+                args[field] = other
+                with patch.object(self.slot, "_issue", wraps=self.slot._issue) as issue:
+                    with self.assertRaises(ProviderIntegrityError):
+                        self.slot(**args)
+                    issue.assert_not_called()
+                self.assert_burned()
+                self.assertIsNone(self.slot.grant)
+                self.reader.assert_not_called()
+
+    def test_parent_retires_populated_grant_after_lost_return(self):
+        self.setup_owner()
+        consumer = self.bound_cutover(self.services.read_authority)
+        call = consumer._call
+
+        def lose(callback, *args):
+            result = call(callback, *args)
+            if callback is self.slot:
+                self.assertIs(result.grant, self.slot.grant)
+                raise InterruptedError
+            return result
+
+        with patch.object(consumer, "_call", side_effect=lose):
+            with self.assertRaises(ProviderIntegrityError):
+                consumer(self.job)
+        self.assertIs(self.slot._state, initial_auth._State.ISSUED)
+        self.services.read_authority.assert_not_called()
+        self.assert_quiet()
+        self.assertFalse(self.slot.grant._spent)
+        self.retire_slot(self.slot)
+        self.assertTrue(self.slot.grant._spent)
+        with self.assertRaises(ProviderIntegrityError):
+            self.issue()
+
+    def retain_worker(self, scope, issued):
+        self.assertIs(scope, self.scope)
+        self.assertIs(issued.released, self.released)
+        self.assertIs(issued.grant, self.slot.grant)
+        self.issued = issued
+        self.raw = self.wire(self.request_body(), port=self.target.port)
+        started = self.cutover_started
+        case = self.delivery_case = fixture._FirstDispatchCase(
+            self.composed, self.approval, started.submission.submitted_at, self.target, self.raw,
+            dispatch=self.job, pins=started.pins, standalone=False,
+        )
+        case.grant = issued.grant
+        case.grant_deadline = self.snapshot.grant_deadline
+        self.guards = (self.fence, self.outer, self.canonical, issued.context.fence_current, self.cell, self.stop)
+        self.grants.append(case.grant)
+        self.session = self.inputs.session
+        self.correlation = "3" if self.kind == "google" else "2" * 32
+        self.packet = self.inputs.packet_sha256
+        self.cutover_clock = self.inputs.clock
+        self.cutover_authority = self.snapshot
+        self.launch = fixture.initial_cutover._Launch(
+            scope, self.released, self.transfer_id, self.binding, self.receiver, self.control.st_dev, self.control.st_ino,
+            self.key, self.peer, self.namespace, self.approval.binding.placement_digest, self.target, True,
+        )
+
+    def read_after_issue(self, scope, issued):
+        if self.issued is None:
+            self.retain_worker(scope, issued)
+        self.assertIs(issued, self.issued)
+        return self.read_cutover_authority(scope, issued)
+
+    def test_fixed_diagnostic_through_retained_slot_and_original_worker(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                args = self.cutover_inputs(kind)
+                self.setup_slot(kind, args["first_pins"])
+                services = replace(self.services, prepare=self.prepare_bound, authorize=self.slot,
+                                   read_authority=self.read_after_issue)
+                self.cutover = fixture.initial_cutover._InitialCutover(
+                    args["first_pins"], args["collected"], args["held"], services, self.stop, self.deadline,
+                )
+                with self.observe_route() as observed:
+                    result = fixture.text_delivery._run_initial_text_route(**args)
+                    self.relay_task.result(timeout=3)
+                    for method in (observed.take, observed.start, observed.ready, observed.construct,
+                                   observed.run, observed.settle, observed.cleanup, services.submit, services.publish):
+                        method.assert_called_once()
+                    self.assertIs(observed.ready.call_args.args[0], self.slot._bound.job)
+                    self.assertIs(observed.run.call_args.args[1], self.acquisition.peer)
+                self.assertEqual(self.events[:6], ["display", "edit", "show", "enter", "start", "cutover"])
+                self.assertEqual(self.composed.consume_calls, 1)
+                self.assertEqual(self.reader.call_count, 2)
+                self.assertEqual(self.grants, [self.slot.grant])
+                self.assertTrue(self.slot.grant._spent)
+                self.assert_initial_effects()
+                self.assertEqual(self.publication.exchange_count, 1)
+                response = bytearray()
+                while len(response) < result.byte_count:
+                    chunk = self.worker.recv(result.byte_count - len(response))
+                    self.assertTrue(chunk)
+                    response.extend(chunk)
+                self.assert_stock_reply(bytes(response))
+                self.parent_close()
+                self.assertEqual(self.acquisition.peer.fileno(), -1)
+                self.assertEqual(self.worker.recv(1), b"")
+
+    def test_both_providers_issue_one_retained_unspent_grant_at_cutover(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                self.setup_owner(kind)
+
+                def read_current(scope, issued):
+                    self.issued = issued
+                    return self.read_owner(scope, issued.released)
+
+                consumer = self.bound_cutover(read_current)
+                with patch.object(consumer, "_publish", side_effect=InterruptedError) as boundary:
+                    with self.assertRaises(ProviderIntegrityError):
+                        consumer(self.job)
+                boundary.assert_called_once_with(self.released)
+                issued = self.issued
+                self.assertIs(self.slot.grant, issued.grant)
+                self.assertIs(self.slot._state, initial_auth._State.ISSUED)
+                self.assertIs(issued.context.ports.complete, self.cutover_ports.complete)
+                self.assertIs(issued.context.clock, self.inputs.clock)
+                self.assertEqual(self.reader.call_count, 2)
+                self.assertFalse(issued.grant._spent)
+                self.assertEqual(len({id(a.plan.acknowledged_digests) for a in (
+                    issued.approval, self.approval, self.slot._bound.approval,
+                )}), 3)
+                with self.assertRaises(ProviderIntegrityError):
+                    self.issue()
+                self.assert_quiet()
+                self.retire_slot(self.slot)
+                self.assertTrue(issued.grant._spent)
+
+    def test_crossed_packet_refuses_without_minting(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                self.setup_owner(kind)
+                self.inputs = replace(self.inputs, packet_sha256="0" * 64)
+                self.bind()
+                with patch.object(initial_auth, "PreparedRouteGrant") as constructor:
+                    with self.assertRaises(ProviderIntegrityError) as caught:
+                        self.issue()
+                self.assertEqual(caught.exception.args, ("ordinary_initial_authorization_refused",))
+                self.assertIsNone(caught.exception.__context__)
+                self.assertIsNone(caught.exception.__cause__)
+                constructor.assert_not_called()
+                self.reader.assert_not_called()
+                self.assert_quiet()
+
+    def assert_burned(self):
+        self.assertIs(self.slot._state, initial_auth._State.FAILED)
+        with self.assertRaises(ProviderIntegrityError):
+            self.issue()
+        self.assert_quiet()
+
+    def test_crossed_or_unavailable_input_never_creates_a_grant(self):
+        changes = {
+            "event": lambda i: replace(i, approval=replace(i.approval, event_id="other-event")),
+            "placement": lambda i: replace(i, approval=replace(i.approval, prepared_placement_digest="0" * 64)),
+            "transfer": lambda i: replace(i, transfer_id="other-transfer"),
+            "target": lambda i: replace(i, target=replace(i.target, output_limit=0)),
+            "observer": lambda i: replace(i, native_observer=i.application_observer),
+            "lease": lambda i: replace(i, cell=fixture.first_dispatch._FirstWriteScopeCell(
+                replace(self.activation, lease=object()))),
+            "alias": lambda i: replace(i, observe_submission=i.prepare),
+            "expired": lambda i: replace(i, expected=replace(i.expected, grant_deadline=0.0)),
+            "revision": lambda i: replace(i, expected=replace(i.expected, approval_revision="other-revision")),
+            "generation": lambda i: replace(i, expected=replace(i.expected, credential_generation="other")),
+            "usage": lambda i: replace(i, usage_policy=replace(i.usage_policy, require_total=False)),
+            "unavailable": lambda i: replace(i, read_before_issue=Mock(side_effect=RuntimeError("unavailable"))),
+        }
+        for case, change in changes.items():
+            with self.subTest(case=case):
+                self.setup_owner()
+                self.inputs = change(self.inputs)
+                with patch.object(initial_auth, "PreparedRouteGrant") as constructor:
+                    with self.assertRaises(ProviderIntegrityError):
+                        self.bind()
+                        self.issue()
+                    self.assert_burned()
+                    constructor.assert_not_called()
+
+    def test_scope_release_and_started_state_are_identity_bound(self):
+        for case in ("scope", "release", "activation", "job", "ack", "stop", "held", "duplicate"):
+            with self.subTest(case=case):
+                self.setup_owner()
+                self.bind()
+                if case == "scope":
+                    self.scope = replace(self.scope)
+                elif case == "release":
+                    self.released = replace(self.released)
+                elif case == "activation":
+                    self.cell.state = replace(self.activation)
+                elif case == "job":
+                    self.job._state = replace(self.cutover_started)
+                elif case == "ack":
+                    self.approval.plan.acknowledged_digests["extra"] = "c" * 64
+                elif case == "stop":
+                    self.stop.set()
+                elif case == "held":
+                    self.enterContext(self.outer)
+                else:
+                    with self.assertRaises(ProviderIntegrityError):
+                        self.slot.bind(self.job, self.scope, self.released, self.inputs)
+                with self.assertRaises(ProviderIntegrityError):
+                    self.issue()
+                self.reader.assert_not_called()
+                self.assertIsNone(self.slot.grant)
+                self.assert_burned()
+
+    def test_reader_reentry_even_if_caught_and_post_mint_loss(self):
+        for case in ("rebind", "retry", "post", "stop", "ack"):
+            with self.subTest(case=case):
+                self.setup_owner()
+                self.bind()
+
+                def changed(scope, released):
+                    if case == "rebind":
+                        with self.assertRaises(ProviderIntegrityError):
+                            self.slot.bind(self.job, scope, released, self.inputs)
+                    elif case == "retry":
+                        with self.assertRaises(ProviderIntegrityError):
+                            self.issue()
+                    elif case == "post" and self.reader.call_count == 2:
+                        return replace(self.snapshot, authorized=False)
+                    elif case == "stop":
+                        self.stop.set()
+                    elif case == "ack":
+                        self.approval.plan.acknowledged_digests["crossed"] = "c" * 64
+                    return self.read_owner(scope, released)
+
+                self.reader.side_effect = changed
+                with self.assertRaises(ProviderIntegrityError):
+                    self.issue()
+                self.assert_burned()
+                if case == "post":
+                    self.assertFalse(self.slot.grant._spent)
+                    self.retire_slot(self.slot)
+                    self.assertTrue(self.slot.grant._spent)
+                else:
+                    self.assertIsNone(self.slot.grant)
+
+    def test_foreign_attempt_before_and_during_issue_cannot_poison_owner(self):
+        self.setup_owner()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.assertRaises(ProviderIntegrityError):
+                pool.submit(self.slot.bind, self.job, self.scope, None, self.inputs).result(timeout=2)
+            self.bind()
+
+            def foreign(scope, released):
+                with self.assertRaises(ProviderIntegrityError):
+                    pool.submit(self.issue).result(timeout=2)
+                return self.read_owner(scope, released)
+
+            self.reader.side_effect = foreign
+            self.assertIs(self.issue().grant, self.slot.grant)
+        self.assert_quiet()
+
+    def test_constructor_or_prepared_check_interruption_never_loses_custody(self):
+        for method in ("__init__", "require_prepared"):
+            with self.subTest(method=method):
+                self.setup_owner()
+                self.bind()
+                interrupt = KeyboardInterrupt()
+                with patch.object(initial_auth.PreparedRouteGrant, method, side_effect=interrupt):
+                    with self.assertRaises(KeyboardInterrupt) as caught:
+                        self.issue()
+                self.assertIs(caught.exception, interrupt)
+                self.assert_burned()
+                self.assertEqual(self.reader.call_count, 1)
+                if method == "__init__":
+                    self.assertIsNone(self.slot.grant)
+                else:
+                    self.assertFalse(self.fence.locked())
+                    self.retire_slot(self.slot)
+                    self.assertTrue(self.slot.grant._spent)
+
+    def test_shared_and_local_clock_floors(self):
+        for case in ("shared", "local", "reentry"):
+            with self.subTest(case=case):
+                self.setup_owner()
+                if case == "shared":
+                    self.current_floor = 300
+                elif case == "local":
+                    readings = iter((200, 199))
+                    self.inputs = replace(self.inputs, clock=lambda: replace(self.composed.now, nanoseconds=next(readings)))
+                else:
+                    def reentry():
+                        with self.assertRaises(ProviderIntegrityError):
+                            self.issue()
+                        return self.clock()
+                    self.inputs = replace(self.inputs, clock=reentry)
+                self.bind()
+                with self.assertRaises(ProviderIntegrityError):
+                    self.issue()
+                self.assert_burned()
+                self.assertIsNone(self.slot.grant)
+                self.assertEqual(self.reader.call_count, int(case == "local"))
+
+    def test_no_early_call_or_aliased_guards_and_redacted_diagnostics(self):
+        self.setup_owner()
+        with self.assertRaises(ProviderIntegrityError):
+            self.slot(self.job, self.scope, None)
+        with self.assertRaises(ProviderIntegrityError):
+            self.bind()
+        self.assert_burned()
+        with self.assertRaises(ProviderIntegrityError):
+            initial_auth._InitialAuthorization(
+                stop=self.stop, io_deadline=self.deadline, admission_digest=self.services.admission_digest,
+                outer_guard=self.outer, grant_fence=self.outer, canonical_guard=self.canonical,
+            )
+        self.assertEqual(repr(self.slot), "_InitialAuthorization(<redacted>)")
+        self.assertEqual(repr(self.inputs), "_Inputs(<redacted>)")
+        self.setup_owner()
+        self.bind()
+        self.assertEqual(repr(self.slot._bound), "_Bound(<redacted>)")
+
+    def test_crossed_binding_records_refuse_before_issuer_callbacks(self):
+        for case in ("workspace", "epoch", "digest", "selection", "retirement", "worker",
+                     "empty", "release", "admission", "grant-deadline", "different-prompt"):
+            with self.subTest(case=case):
+                self.setup_owner()
+                scope = self.scope
+                retired = self.retire_discovery(scope)
+                released = self.prepare_worker(self.job, scope, retired)
+                if case == "workspace":
+                    scope = replace(scope, workspace="other-workspace")
+                elif case == "epoch":
+                    scope = replace(scope, proposal_epoch="other-proposal")
+                elif case == "digest":
+                    scope = replace(scope, prompt_sha256="1" * 64)
+                elif case == "selection":
+                    scope = replace(scope, selection=replace(scope.selection))
+                elif case == "retirement":
+                    retired = replace(retired, complete=False)
+                elif case == "worker":
+                    released = replace(released, worker_incarnation="other-worker")
+                elif case == "empty":
+                    released = replace(released, empty_generation_sha256="invalid")
+                elif case == "release":
+                    released = replace(released, guard_release_sha256="")
+                elif case == "admission":
+                    self.slot = initial_auth._InitialAuthorization(
+                        stop=self.stop, io_deadline=self.deadline, admission_digest="0" * 64,
+                        outer_guard=self.outer, grant_fence=self.fence, canonical_guard=self.canonical,
+                    )
+                elif case == "grant-deadline":
+                    self.inputs = replace(self.inputs, expected=replace(self.snapshot, grant_deadline=float("nan")))
+                else:
+                    started = self.job._state
+                    prompt = b"a different prompt"
+                    draft = replace(started.submission.draft, prompt=prompt, digest=sha256(prompt).hexdigest())
+                    self.job._state = replace(started, submission=replace(started.submission, draft=draft))
+                    scope = replace(scope, prompt_sha256=draft.digest)
+                self.scope = scope
+                self.released = replace(released, scope=scope, retired=replace(retired, scope=scope))
+                with self.assertRaises(ProviderIntegrityError):
+                    self.slot.bind(self.job, scope, self.released, self.inputs)
+                    self.issue()
+                self.assert_burned()
+                self.assertIsNone(self.slot.grant)
+                self.reader.assert_not_called()
+
+    def test_claude_wrong_challenge_session_or_sdk_never_mints(self):
+        for case in ("challenge", "session", "sdk", "alias"):
+            with self.subTest(case=case):
+                self.setup_owner("claude")
+                native = self.inputs.claude
+                if case == "challenge":
+                    self.inputs = replace(self.inputs, claude=replace(native, challenge="4" * 32))
+                elif case == "session":
+                    self.inputs = replace(self.inputs, session=native.challenge)
+                elif case == "sdk":
+                    self.inputs = replace(self.inputs, claude=replace(native, sdk_sha256="not-a-digest"))
+                else:
+                    self.inputs = replace(self.inputs, claude=replace(native, sdk_sha256=self.inputs.packet_sha256))
+                self.bind()
+                with self.assertRaises(ProviderIntegrityError):
+                    self.issue()
+                self.reader.assert_not_called()
+                self.assertIsNone(self.slot.grant)
+                self.assert_burned()
