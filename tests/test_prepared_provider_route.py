@@ -15715,6 +15715,126 @@ class OrdinaryInitialCutoverRefusalTests(_InitialCutoverFixture, unittest.TestCa
                 finally:
                     self.parent_close()
 
+    def check_before_publication(self, arguments, stages, *, spent=False):
+        self.assert_cutover_refusal(arguments)
+        self.assertEqual(self.cutover_stages, stages)
+        self.services.publish.assert_not_called()
+        self.services.launch_record.assert_not_called()
+        self.services.attach.assert_not_called()
+        self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.EMPTY)
+        self.assertIsNone(self.acquisition.peer)
+        self.assertEqual(os.fstat(self.receiver.fileno()).st_ino, self.control.st_ino)
+        self.assertEqual(len(self.grants), int("authorize" in stages))
+        for grant in self.grants:
+            self.assertIs(grant._spent, spent)
+
+    def test_preparation_requires_fresh_generation_placement_workspace_and_epoch(self):
+        for fault in ("generation", "incumbent", "workspace", "epoch"):
+            with self.subTest(fault=fault):
+                arguments = self.cutover_inputs()
+                changed = []
+
+                def cross(receipt, fault=fault):
+                    scope = receipt.scope
+                    if fault == "generation":
+                        result = replace(receipt, empty_generation_sha256=None)
+                    elif fault == "incumbent":
+                        result = replace(receipt, placement_digest=scope.selection.context.placement_digest)
+                    elif fault == "workspace":
+                        result = replace(receipt, scope=replace(scope, workspace="other-workspace"))
+                    else:
+                        result = replace(receipt, scope=replace(scope, proposal_epoch="stale-epoch"))
+                    changed.append(result != receipt)
+                    return result
+
+                self.amend_cutover_result("prepare", cross)
+                try:
+                    self.check_before_publication(arguments, ["retire", "prepare"])
+                    self.assertEqual(changed, [True])
+                    self.services.authorize.assert_not_called()
+                finally:
+                    self.parent_close()
+                self.assertEqual(self.receiver.fileno(), -1)
+
+    def test_wrong_approval_fence_or_spent_grant_stops_before_projection(self):
+        retire = PreparedRouteGrant.retire
+        for fault in ("approval", "fence", "spent"):
+            with self.subTest(fault=fault):
+                arguments = self.cutover_inputs()
+                changed = []
+
+                def cross(issued, fault=fault):
+                    if fault == "approval":
+                        approval = replace(issued.approval, event_id="different-event")
+                        result = replace(issued, approval=approval)
+                    elif fault == "fence":
+                        result = replace(issued, context=replace(issued.context, grant_fence=Lock()))
+                    else:
+                        retire(issued.grant)
+                        result = issued
+                    changed.append(result is not issued or issued.grant._spent)
+                    return result
+
+                self.amend_cutover_result("authorize", cross)
+                with patch.object(PreparedRouteGrant, "project_launch", autospec=True) as project:
+                    try:
+                        self.check_before_publication(
+                            arguments, ["retire", "prepare", "authorize"], spent=fault == "spent",
+                        )
+                        self.assertEqual(changed, [True])
+                        project.assert_not_called()
+                    finally:
+                        self.parent_close()
+                self.assertTrue(self.grants[0]._spent)
+                self.assertEqual(self.receiver.fileno(), -1)
+
+    def test_producer_rejects_regressing_clock_before_authorization(self):
+        arguments = self.cutover_inputs()
+        current = self.services.current.side_effect
+        samples = []
+
+        def regress(scope, stage, prepared):
+            sample = current(scope, stage, prepared)
+            if stage == "authorize":
+                sample = replace(sample, nanoseconds=samples[-1] - 1)
+            samples.append(sample.nanoseconds)
+            return sample
+
+        self.services.current.side_effect = regress
+        try:
+            self.check_before_publication(arguments, ["retire", "prepare"])
+            self.assertLess(samples[-1], samples[-2])
+            self.services.authorize.assert_not_called()
+        finally:
+            self.parent_close()
+        self.assertEqual(self.receiver.fileno(), -1)
+
+    def test_extra_projected_model_refuses_before_config_build(self):
+        arguments = self.cutover_inputs()
+        project = PreparedRouteGrant.project_launch
+        models = []
+
+        def extra(grant, plan):
+            projection = project(grant, plan)
+            worker = projection.worker_plan
+            (entry,) = worker.admitted
+            expanded = replace(entry, models=(*entry.models, "extra-model"))
+            result = replace(projection, worker_plan=replace(worker, admitted=(expanded,)))
+            models.extend(expanded.models)
+            return result
+
+        with patch.object(PreparedRouteGrant, "project_launch", autospec=True, side_effect=extra), patch.object(
+            initial_cutover, "build_prepared_worker_config", autospec=True,
+        ) as build:
+            try:
+                self.check_before_publication(arguments, ["retire", "prepare", "authorize"])
+                self.assertEqual(models, [self.approval.binding.model, "extra-model"])
+                build.assert_not_called()
+            finally:
+                self.parent_close()
+        self.assertTrue(self.grants[0]._spent)
+        self.assertEqual(self.receiver.fileno(), -1)
+
     def test_config_digest_is_independent_of_a_consistent_grant_and_approval(self):
         admission_digest = "0" * 64
         arguments = self.cutover_inputs(admission_digest=admission_digest)
