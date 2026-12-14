@@ -36,6 +36,7 @@ from oc_providers import ordinary_exposure_reservation as reservation
 from oc_providers import ordinary_first_dispatch as first_dispatch
 from oc_providers import ordinary_first_read_capture as first_read
 from oc_providers import ordinary_gemini_tool_ingress as gemini_ingress
+from oc_providers import ordinary_initial_cutover as initial_cutover
 from oc_providers import ordinary_first_request, ordinary_text_result as text_result, prepared_route, worker_handoff
 from oc_providers import ordinary_text_delivery as text_delivery
 from oc_providers.catalog import (
@@ -1157,7 +1158,7 @@ class _FiniteGrantFence:
 
 
 class _FirstDispatchCase:
-    def __init__(self, composed, approval, submitted, target, raw, *, dispatch=None, pins=None):
+    def __init__(self, composed, approval, submitted, target, raw, *, dispatch=None, pins=None, standalone=True):
         self.composed = composed
         self.approval = approval
         self.submitted = submitted
@@ -1175,15 +1176,16 @@ class _FirstDispatchCase:
         self.samples = {"start": self.moment(100), "ready": self.moment(260), "capture": self.moment(300)}
         self.current = Mock(side_effect=lambda _pins, phase, _prepared: self.samples[phase])
         self.dispatch = dispatch or first_dispatch._FirstDispatch(require_current=self.current)
-        self.fence = _FiniteGrantFence()
-        self.stop = Event()
-        self.grant_current = Mock(return_value=approval.binding)
-        self.grant_deadline = prepared_route.time.monotonic() + 30
-        self.grant = PreparedRouteGrant(
-            approval.binding, fence=self.fence, pending_stop=self.stop,
-            current_binding=self.grant_current, deadline=self.grant_deadline,
-        )
-        self.grant.retire = Mock(wraps=self.grant.retire)
+        if standalone:
+            self.fence = _FiniteGrantFence()
+            self.stop = Event()
+            self.grant_current = Mock(return_value=approval.binding)
+            self.grant_deadline = prepared_route.time.monotonic() + 30
+            self.grant = PreparedRouteGrant(
+                approval.binding, fence=self.fence, pending_stop=self.stop,
+                current_binding=self.grant_current, deadline=self.grant_deadline,
+            )
+            self.grant.retire = Mock(wraps=self.grant.retire)
         self.observed = ObservedFirstWorkerRequest(
             approval.request_id, approval.event_id, approval.binding, "transfer-a", sha256(raw).hexdigest(),
         )
@@ -2062,9 +2064,10 @@ class _FirstWriteFixture(_FirstWorkerFixture):
             captured_transfer_commitment=captured_transfer_commitment,
         )
 
-    def prepare_write_grant(self, case, operation):
+    def prepare_write_grant(self, case, operation, *, stop=None):
         binding = case.approval.binding
-        stop = Event()
+        if stop is None:
+            stop = Event()
         grant_fence, outer_guard, canonical_guard = Lock(), Lock(), Lock()
         cell = first_dispatch._FirstWriteScopeCell(
             first_dispatch._FirstWriteScopeState(True, operation, binding),
@@ -11355,14 +11358,11 @@ class _InitialWorkerDeliveryFixture(_FullTextReturnFixture, _HandoffFixture, _Fi
 
     def delivery_material(self, fixture, cookie, peer_port, complete):
         case, held, offer, observed, outer, self.archive, self.effects, self.releases, _ = fixture
-        self.delivery_case = case
+        self.bind_prepared_delivery(case, held, offer, observed)
         kind = self.kind
         google = kind == "google"
         approval, operation, target = case.approval, self.operation, case.target
-        digest = sha256(case.raw).hexdigest()
-        self.held = held
         self.packet = sha256(self.native_wire(kind, self.prompt.encode())).hexdigest()
-        native = case.native_pins(operation)
         # Independently held literals, not values read back from the prepared records.
         self.session, self.correlation = ("session-a", "3") if google else ("1" * 32, "2" * 32)
         claude = None if google else text_delivery._ClaudeNative(self.correlation, self.claude_sdk_sha256)
@@ -11387,17 +11387,22 @@ class _InitialWorkerDeliveryFixture(_FullTextReturnFixture, _HandoffFixture, _Fi
             text_result._UsagePolicy("tokens", 4, 4, google), self.submission_read, claude,
         )
 
+        self.delivery_ports = text_delivery._Ports(
+            Mock(side_effect=self.prepare_delivery), Mock(side_effect=self.accepted_spend),
+            Mock(side_effect=self.observe_turn), Mock(side_effect=complete),
+        )
+
+    def bind_prepared_delivery(self, case, held, offer, observed):
+        self.delivery_case, self.held = case, held
+        self.expected_delivery_guard = held.outer_guard
+        self.expected_delivery_input = sha256(case.raw).hexdigest(), self.transfer
+        native = case.native_pins(self.operation)
         self.delivery_prepared = text_delivery._Prepared(case.observed, native, held, offer, observed)
 
-        def prepare(frame_digest, transfer):
-            self.assertFalse(outer.locked())
-            self.assertEqual((frame_digest, transfer), (digest, self.transfer))
-            return self.delivery_prepared
-
-        self.delivery_ports = text_delivery._Ports(
-            Mock(side_effect=prepare), Mock(side_effect=self.accepted_spend), Mock(side_effect=self.observe_turn),
-            Mock(side_effect=complete),
-        )
+    def prepare_delivery(self, frame_digest, transfer):
+        self.assertFalse(self.expected_delivery_guard.locked())
+        self.assertEqual((frame_digest, transfer), self.expected_delivery_input)
+        return self.delivery_prepared
 
     def borrow_worker(self, request, shutdown, approval):
         self.binding = replace(self.binding, scoped_id=approval.binding.scoped_id,
@@ -12697,7 +12702,7 @@ class OrdinaryInitialClaudeDeliveryTests(OrdinaryInitialWorkerDeliveryTests):
                 self.assert_initial_effects()
 
 
-class OrdinaryInitialTextRouteTests(_InitialWorkerDeliveryFixture, unittest.TestCase):
+class _InitialTextRouteFixture(_InitialWorkerDeliveryFixture):
     def route_inputs(self, kind="google"):
         collected, held, selection, self.approval = self.make_case(kind)
         composed = self.composed = _ComposerCase(collected, held, selection)
@@ -12841,6 +12846,324 @@ class OrdinaryInitialTextRouteTests(_InitialWorkerDeliveryFixture, unittest.Test
         self.assertGreaterEqual(self.delivery_peer.fileno(), 0)
         self.assertEqual(select.select([self.worker], [], [], 0)[0], [])
 
+
+class _InitialCutoverFixture(_InitialTextRouteFixture):
+    def cutover_inputs(self, kind="google", *, admission_digest="a" * 64):
+        args = self.route_inputs(kind)
+        self.cutover_stages = []
+        self.effects = []
+        self.committed = self.receipt = self.recovery = None
+        self.publish_attempt = lambda window, attempt: window.publish(attempt)
+        self.submission_ordinals = []
+        self.grants = []
+        self.stop = Event()
+        self.acquisition = initial_cutover._Acquisition()
+        self.issued = self.launch = self.relay_task = self.prepared = None
+        self.ready_sample = None
+        self.tick = self.current_floor = 99
+        self.deadline = time.monotonic() + 10
+        self.operation = sha256(b"fixture Full fixed-ok operation").hexdigest()
+        self.transfer_id = "transfer-a"
+        approval = self.approval
+        self.listener = self.reserve_listener()
+        port = self.listener.getsockname()[1]
+        self.target = replace(self.make_worker_target(), port=port)
+        self.binding = WorkerHandoffBinding(
+            approval.binding.scoped_id, approval.binding.worker_incarnation, "relay-a", port,
+        )
+        self.receiver, self.relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(self.receiver.close)
+        self.addCleanup(self.relay.close)
+        self.key = b"f" * 32
+        self.peer = (os.getpid(), os.getuid(), os.getgid())
+        self.control = os.fstat(self.receiver.fileno())
+        self.namespace = sha256(b"synthetic worker namespace").hexdigest()
+        self.cutover_adapter = Mock(spec=_ConfigAdapter, wraps=_ConfigAdapter())
+        self.cutover_clock = self.clock
+        self.cutover_ports = text_delivery._Ports(
+            Mock(side_effect=self.prepare_cutover_delivery),
+            Mock(side_effect=self.accepted_spend), Mock(side_effect=self.observe_turn),
+            Mock(side_effect=self.complete_route_pair),
+        )
+        self.cutover_submission = Mock(side_effect=self.observe_submission)
+        self.services = initial_cutover._Services(
+            retire=Mock(side_effect=self.retire_discovery), prepare=Mock(side_effect=self.prepare_worker),
+            authorize=Mock(side_effect=self.authorize_worker), publish=Mock(side_effect=self.publish_worker),
+            launch_record=Mock(side_effect=self.lookup_launch), attach=Mock(side_effect=self.attach_worker),
+            submit=Mock(side_effect=self.submit_worker), observe_stream=Mock(side_effect=self.observe_worker),
+            current=Mock(side_effect=self.cutover_current), read_authority=Mock(side_effect=self.read_cutover_authority),
+            adapters={kind: self.cutover_adapter}, acquisition=self.acquisition, admission_digest=admission_digest,
+        )
+        self.cutover = initial_cutover._InitialCutover(
+            args["first_pins"], args["collected"], args["held"], self.services, self.stop, self.deadline,
+        )
+        self.addCleanup(self.close_grant_and_peer, self.grants, self.acquisition)
+        return args
+
+    def reserve_listener(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        for port in range(RELAY_PORT_MIN, RELAY_PORT_MAX + 1):
+            try:
+                listener.bind(("127.0.0.1", port))
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+            else:
+                listener.settimeout(2)
+                return listener
+        self.fail("No free approved loopback port for the disposable listener")
+
+    def observe_current_moment(self, sample=None):
+        moment = self.clock() if sample is None else replace(self.composed.now, nanoseconds=sample)
+        if moment.nanoseconds < self.current_floor:
+            raise ValueError("fixture BOOTTIME regression")
+        self.current_floor = moment.nanoseconds
+        return moment
+
+    def route_current(self, pins, phase, prepared):
+        if phase == "start":
+            self.assertIsNone(prepared)
+        else:
+            self.assertIs(prepared, self.prepared)
+        self.events.append(phase)
+        return self.observe_current_moment(self.ready_sample if phase == "ready" else None)
+
+    def cutover_current(self, scope, stage, prepared):
+        self.assertIs(scope.selection, self.composed.selection)
+        if prepared is not None:
+            if self.prepared is None:
+                self.prepared = prepared
+            self.assertIs(prepared, self.prepared)
+        self.events.append(stage + "-current")
+        return self.observe_current_moment()
+
+    def cutover_route(self, job):
+        self.events.append("cutover")
+        self.job = job
+        self.cutover_started = job._state
+        return self.cutover(job)
+
+    def record_cutover_effect(self, stage):
+        self.cutover_stages.append(stage)
+        self.events.append(stage)
+        self.assertIs(type(self.cutover_started), first_dispatch._Started)
+        self.assertIs(self.job._state, self.cutover_started)
+        self.assertTrue(all(not grant._spent for grant in self.grants))
+        self.assertEqual(self.effects, [])
+        self.assertIsNone(self.committed)
+
+    def retire_discovery(self, scope):
+        self.record_cutover_effect("retire")
+        return initial_cutover._Retired(
+            scope, "synthetic-discovery-retirement", "e" * 64, self.clock(), True,
+        )
+
+    def prepare_worker(self, scope, retired):
+        self.record_cutover_effect("prepare")
+        binding = self.approval.binding
+        return initial_cutover._Released(
+            scope, retired, binding.placement_digest, binding.worker_incarnation,
+            "f" * 64, self.clock(), "c" * 64, True,
+        )
+
+    def authorize_worker(self, scope, released):
+        self.record_cutover_effect("authorize")
+        started = self.cutover_started
+        self.raw = self.wire(self.request_body(), port=self.target.port)
+        case = self.delivery_case = _FirstDispatchCase(
+            self.composed, self.approval, started.submission.submitted_at, self.target, self.raw,
+            dispatch=self.job, pins=started.pins, standalone=False,
+        )
+        self.guards = self.prepare_write_grant(case, self.operation, stop=self.stop)
+        grant_fence, outer_guard, canonical_guard, checker, _, _ = self.guards
+        self.grants.append(case.grant)
+        google = self.kind == "google"
+        self.session, self.correlation = ("session-a", "3") if google else ("1" * 32, "2" * 32)
+        native = None if google else text_delivery._ClaudeNative(self.correlation, self.claude_sdk_sha256)
+        self.packet = sha256(self.native_wire(self.kind, self.prompt.encode())).hexdigest()
+        self.cutover_authority = text_delivery._Authority(
+            scope.owner_instance, "holder-a", "attempt-a", self.operation, self.approval.binding,
+            sha256(b"owned endpoint").hexdigest(), self.approval.binding.registration.generation,
+            "approval-revision-a", "policy-revision-a", "token-revision-a", case.grant_deadline, True,
+        )
+        context = initial_cutover._JustIssued(
+            self.cutover_authority, outer_guard, grant_fence, canonical_guard, checker, self.session, self.packet,
+            "app-observer", "native-observer", "charge-observer", "disposal-observer", "fallback-free-response",
+            text_result._UsagePolicy("tokens", 4, 4, google), self.cutover_submission, self.cutover_clock,
+            native, self.cutover_ports,
+        )
+        self.issued = initial_cutover._Issued(
+            scope, released, self.approval, case.grant, self.target, self.transfer_id, context,
+        )
+        self.launch = initial_cutover._Launch(
+            scope, released, self.transfer_id, self.binding, self.receiver, self.control.st_dev, self.control.st_ino,
+            self.key, self.peer, self.namespace, self.approval.binding.placement_digest, self.target, True,
+        )
+        return self.issued
+
+    def read_cutover_authority(self, scope, issued):
+        self.assertIs(scope, self.issued.scope)
+        return replace(self.cutover_authority)
+
+    def publish_worker(self, scope, released, ref, raw):
+        self.record_cutover_effect("publish")
+        self.published_config = raw
+        return initial_cutover._Published(scope, released, ref, sha256(self.published_config).hexdigest(), True)
+
+    def lookup_launch(self, scope, released, transfer_id):
+        self.record_cutover_effect("launch_record")
+        self.assertIs(scope, self.launch.scope)
+        self.assertIs(released, self.launch.released)
+        self.assertEqual(transfer_id, self.transfer_id)
+        return self.launch
+
+    def attach_worker(self, scope, published):
+        self.record_cutover_effect("attach")
+        self.listener.listen(1)
+        return initial_cutover._ReadyWorker(
+            scope, published, self.binding, self.control.st_dev, self.control.st_ino,
+            self.peer, self.namespace, self.approval.binding.placement_digest, True,
+        )
+
+    def submit_worker(self, scope, ready_worker, transfer_id, prompt):
+        self.record_cutover_effect("submit")
+        self.assertEqual(prompt, self.prompt.encode())
+        self.worker = socket.create_connection(self.listener.getsockname(), timeout=2)
+        self.addCleanup(self.worker.close)
+        self.worker.sendall(self.wire(self.request_body(prompt.decode()), port=self.target.port))
+        self.worker.shutdown(socket.SHUT_WR)
+        return initial_cutover._SubmittedInput(scope, ready_worker, transfer_id, sha256(prompt).hexdigest(), True)
+
+    def observe_worker(self, scope, handoff, transfer_id):
+        self.record_cutover_effect("observe_stream")
+        self.relay_accepted, _ = self.listener.accept()
+        self.addCleanup(self.relay_accepted.close)
+        self.stream_cookie, self.stream_port = _tcp_identity(self.relay_accepted, self.binding.listening_port)
+        self.submission_transfer = reservation._commitment("ordinary-initial-worker-stream-v1", [
+            self.binding.scoped_id, self.binding.worker_incarnation, self.binding.relay_incarnation,
+            self.approval.request_id, self.approval.event_id, self.transfer_id, self.target.port,
+            self.binding.listening_port, self.stream_cookie, self.stream_port, sha256(self.raw).hexdigest(),
+        ])
+        self.transfer = self.submission_transfer
+        pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        self.relay_task = pool.submit(
+            send_original_worker, self.relay, self.relay_accepted, self.binding, self.key,
+            deadline=min(time.monotonic() + 2, self.deadline),
+        )
+        return initial_cutover._Stream(scope, handoff, transfer_id, self.stream_port, self.stream_cookie)
+
+    def prepare_cutover_delivery(self, frame_digest, transfer):
+        case, held, offer, observed, _, self.archive, self.effects, self.releases, _ = self.write_evidence(
+            self.delivery_case, self.kind, self.prompt, self.guards, self.operation, self.transfer, self.cutover_clock,
+            capture=False,
+        )
+        self.bind_prepared_delivery(case, held, offer, observed)
+        self.submission_authority = replace(self.cutover_authority)
+        return self.prepare_delivery(frame_digest, transfer)
+
+    def parent_close(self):
+        self.listener.close()
+        self.receiver.close()
+        try:
+            if self.relay_task is not None:
+                self.relay_task.result(timeout=3)
+        except (WorkerHandoffError, ConnectionResetError):
+            pass  # The parent may abandon the relay before the receive challenge.
+        finally:
+            self.relay.close()
+            self.close_grant_and_peer(self.grants, self.acquisition)
+
+    @staticmethod
+    def close_grant_and_peer(grants, acquisition):
+        try:
+            for grant in grants:
+                if not grant._spent:
+                    grant.retire()
+        finally:
+            if acquisition.peer is not None:
+                acquisition.peer.close()
+
+
+class OrdinaryInitialCutoverTests(_InitialCutoverFixture, unittest.TestCase):
+    def test_google_uses_the_real_cutover_to_deliver_on_its_original_worker(self):
+        self.assert_complete_cutover("google")
+
+    def test_claude_uses_the_real_cutover_to_deliver_on_its_original_worker(self):
+        self.assert_complete_cutover("claude")
+
+    def assert_complete_cutover(self, kind):
+        args = self.cutover_inputs(kind)
+        self.assertEqual(
+            [(row.target.kind, row.target.model) for row in args["collected"].catalog.rows],
+            [("google", "shared"), ("claude", "shared")],
+        )
+        self.assertNotEqual(args["collected"].catalog.suggestion.kind, kind)
+        with self.observe_route() as observed, ExitStack() as stack:
+            for name in ("__init__", "project_launch", "for_open_slot", "dispatch_once"):
+                method = getattr(PreparedRouteGrant, name)
+                stack.enter_context(patch.object(PreparedRouteGrant, name, autospec=True, side_effect=method))
+            result = text_delivery._run_initial_text_route(**args)
+            self.relay_task.result(timeout=3)
+            for method in (PreparedRouteGrant.__init__, PreparedRouteGrant.project_launch,
+                           PreparedRouteGrant.dispatch_once, observed.take, observed.start, observed.ready,
+                           observed.construct, observed.run, observed.settle, observed.cleanup):
+                method.assert_called_once()
+            self.assertEqual(PreparedRouteGrant.for_open_slot.call_count, 2)
+            observed.retire.assert_not_called()
+            self.assertIs(observed.ready.call_args.args[0], self.job)
+            self.assertIs(observed.run.call_args.args[1], self.acquisition.peer)
+        for held in (self.cutover, self.services, self.acquisition, self.launch, self.issued):
+            self.assertEqual(repr(held), "InitialCutover(<redacted>)")
+        self.assertEqual(self.cutover_stages, [
+            "retire", "prepare", "authorize", "publish", "launch_record", "attach", "launch_record",
+            "submit", "observe_stream", "launch_record",
+        ])
+        self.assertEqual(self.events[:6], ["display", "edit", "show", "enter", "start", "cutover"])
+        self.assertLess(self.events.index("return-current"), self.events.index("ready"))
+        self.assertEqual(self.composed.consume_calls, 1)
+        self.assertEqual(len(self.grants), 1)
+        self.assertTrue(self.grants[0]._spent)
+        self.cutover_adapter.provider_config_entry.assert_called_once()
+        config = json.loads(self.published_config)
+        scoped_id = self.approval.binding.scoped_id
+        self.assertEqual(config["model"], scoped_id + "/shared")
+        self.assertEqual(list(config["providers"]), [scoped_id])
+        selected = config["providers"][scoped_id]
+        self.assertEqual(list(selected["models"]), ["shared"])
+        self.assertEqual(selected["models"]["shared"]["capabilities"],
+                         {"tools": False, "input": ["text"], "output": ["text"]})
+        self.assertEqual(selected["settings"], {
+            "baseURL": f"http://127.0.0.1:{self.target.port}/v1", "apiKey": self.target.worker_token,
+        })
+        self.assertEqual((config["snapshots"], config["plugins"], "mcp" in config),
+                         (False, ["-opencode.tool.*"], False))
+        self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.HELD)
+        self.assertEqual(self.relay_accepted.fileno(), -1)
+        stream = self.acquisition.peer
+        self.assertEqual(_tcp_identity(stream, self.target.port), (self.stream_cookie, self.stream_port))
+        response = bytearray()
+        while len(response) < result.byte_count:
+            chunk = self.worker.recv(result.byte_count - len(response))
+            self.assertTrue(chunk)
+            response.extend(chunk)
+        self.assert_stock_reply(bytes(response))
+        self.assertEqual(select.select([self.worker], [], [], 0)[0], [])
+        self.assertEqual(result, text_delivery._Submitted(
+            self.held.operation, self.transfer, self.committed.history[-1].commit,
+            self.stream_cookie, self.stream_port, len(response), sha256(response).hexdigest(),
+        ))
+        self.assertEqual(json.loads(self.effects[0]), {"provider": kind, "model": "shared", "text": self.prompt})
+        self.assert_initial_effects()
+        self.assertEqual(self.publication.exchange_count, 1)
+        self.assertEqual(self.submission_ordinals, [1, 2, 3])
+        self.assertFalse(self.held.scope_cell.state.active)
+        self.parent_close()
+        self.assertEqual(stream.fileno(), -1)
+        self.assertEqual(self.worker.recv(1), b"")
+
+
+class OrdinaryInitialTextRouteTests(_InitialTextRouteFixture, unittest.TestCase):
     def test_unfiltered_full_picks_each_subscription_and_replies_on_the_original_socket(self):
         for kind in ("google", "claude"):
             with self.subTest(kind=kind):
@@ -15348,6 +15671,494 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         self.ready(case)
         self.assertEqual(repr(case.dispatch._state), "_ReplacementReady(<redacted>)")
 
+
+
+class OrdinaryInitialCutoverRefusalTests(_InitialCutoverFixture, unittest.TestCase):
+    def amend_cutover_result(self, name, alter):
+        port = getattr(self.services, name)
+        effect = port.side_effect
+        port.side_effect = lambda *args: alter(effect(*args))
+
+    def assert_cutover_refusal(self, arguments, *, submitted=False):
+        with self.observe_route() as observed:
+            self.assert_route_refused(arguments)
+            observed.ready.assert_not_called()
+            observed.run.assert_not_called()
+            observed.settle.assert_not_called()
+            observed.retire.assert_not_called()
+        self.assertEqual(self.services.submit.call_count, int(submitted))
+        self.assertLessEqual(self.services.authorize.call_count, 1)
+        self.assertEqual(self.effects, [])
+
+    def test_independent_cutover_receipts_refuse_before_the_next_effect(self):
+        for port, next_port, changes in (
+            ("retire", "prepare", {"complete": False}),
+            ("retire", "prepare", {"scope": None}),
+            ("prepare", "authorize", {"guards_released": False}),
+            ("prepare", "authorize", {"retired": None}),
+            ("publish", "launch_record", {"installed_sha256": "0" * 64}),
+            ("publish", "launch_record", {"readback_verified": False}),
+            ("attach", "submit", {"control_ino": 0}),
+            ("attach", "submit", {"namespace": "0" * 64}),
+            ("attach", "submit", {"placement_digest": "0" * 64}),
+            ("attach", "submit", {"relay_credentials": (1, 2, 3)}),
+            ("submit", "observe_stream", {"transfer_id": "crossed-transfer"}),
+            ("submit", "observe_stream", {"prompt_sha256": "0" * 64}),
+        ):
+            with self.subTest(stage=port, change=tuple(changes)):
+                arguments = self.cutover_inputs()
+                self.amend_cutover_result(port, lambda receipt: replace(receipt, **changes))
+                try:
+                    self.assert_cutover_refusal(arguments, submitted=port == "submit")
+                    getattr(self.services, next_port).assert_not_called()
+                    self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.EMPTY)
+                finally:
+                    self.parent_close()
+
+    def test_config_digest_is_independent_of_a_consistent_grant_and_approval(self):
+        admission_digest = "0" * 64
+        arguments = self.cutover_inputs(admission_digest=admission_digest)
+        check = PreparedRouteGrant.require_config_digest
+        with patch.object(PreparedRouteGrant, "require_config_digest", autospec=True, side_effect=check) as call:
+            try:
+                self.assert_cutover_refusal(arguments)
+                grant = self.grants[0]
+                self.assertNotEqual(grant._binding.config_digest, admission_digest)
+                call.assert_called_once_with(grant, admission_digest)
+                self.services.publish.assert_not_called()
+            finally:
+                self.parent_close()
+
+    def test_launch_and_kernel_identity_must_agree_before_submission(self):
+        for fault in ("target", "installation", "socket", "credentials", "queued", "fresh record"):
+            with self.subTest(fault=fault):
+                arguments = self.cutover_inputs()
+                queued = []
+                if fault == "target":
+                    self.amend_cutover_result("launch_record", lambda record: replace(
+                        record, target=replace(record.target, worker_token="other-token"),
+                    ))
+                elif fault == "installation":
+                    self.amend_cutover_result("launch_record", lambda record: replace(
+                        record, installation_verified=False,
+                    ))
+                elif fault == "socket":
+                    self.amend_cutover_result("launch_record", lambda record: replace(record, control=self.relay))
+                elif fault == "credentials":
+                    self.amend_cutover_result("launch_record", lambda record: replace(
+                        record, relay_credentials=(record.relay_credentials[0] + 1, *record.relay_credentials[1:]),
+                    ))
+                elif fault == "queued":
+                    attach = self.services.attach.side_effect
+
+                    def queue_before_submit(*args):
+                        result = attach(*args)
+                        queued.append(self.relay.send(b"unexpected"))
+                        return result
+
+                    self.services.attach.side_effect = queue_before_submit
+                else:
+                    launch = self.services.launch_record.side_effect
+
+                    def replace_on_second_read(*args):
+                        result = launch(*args)
+                        return replace(result) if self.services.launch_record.call_count > 1 else result
+
+                    self.services.launch_record.side_effect = replace_on_second_read
+                try:
+                    self.assert_cutover_refusal(arguments)
+                    if fault in ("queued", "fresh record"):
+                        self.services.attach.assert_called_once()
+                    else:
+                        self.services.attach.assert_not_called()
+                    self.assertEqual(queued, [10] if fault == "queued" else [])
+                    self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.EMPTY)
+                finally:
+                    self.parent_close()
+
+    def test_nonfinite_generated_configuration_refuses_before_publish(self):
+        arguments = self.cutover_inputs()
+        build = initial_cutover.build_prepared_worker_config
+
+        def nonfinite(*args, **kwargs):
+            return {**build(*args, **kwargs), "unavailable": float("nan")}
+
+        with patch.object(initial_cutover, "build_prepared_worker_config", side_effect=nonfinite):
+            try:
+                self.assert_cutover_refusal(arguments)
+                self.services.publish.assert_not_called()
+            finally:
+                self.parent_close()
+
+    def test_foreign_projected_handle_refuses_without_comparing_opaque_values(self):
+        class OpaqueHandle:
+            def __eq__(self, other):
+                self.equal = True
+                return True
+
+        arguments = self.cutover_inputs()
+        foreign = OpaqueHandle()
+        foreign.equal = False
+        project = PreparedRouteGrant.project_launch
+
+        def crossed(grant, plan):
+            projection = project(grant, plan)
+            worker_plan = projection.worker_plan
+            (entry,) = worker_plan.admitted
+            return replace(projection, worker_plan=replace(worker_plan, admitted=(replace(entry, handle=foreign),)))
+
+        with patch.object(PreparedRouteGrant, "project_launch", autospec=True, side_effect=crossed) as call:
+            try:
+                self.assert_cutover_refusal(arguments)
+                call.assert_called_once()
+                self.assertFalse(foreign.equal)
+                self.services.publish.assert_not_called()
+            finally:
+                self.parent_close()
+
+    def test_caught_reentry_poison_and_late_stop_prevent_input(self):
+        for fault in ("recursion", "stop"):
+            with self.subTest(fault=fault):
+                arguments = self.cutover_inputs()
+                refusals = []
+
+                def disrupt(receipt):
+                    if fault == "recursion":
+                        try:
+                            self.cutover(self.job)
+                        except ProviderIntegrityError as error:
+                            refusals.append(str(error))
+                    else:
+                        self.stop.set()
+                    return receipt
+
+                self.amend_cutover_result("attach", disrupt)
+                try:
+                    self.assert_cutover_refusal(arguments)
+                    self.services.attach.assert_called_once()
+                    self.assertEqual(refusals, ["ordinary_initial_cutover_refused"] if fault == "recursion" else [])
+                    with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_initial_cutover_refused$"):
+                        self.cutover(self.job)
+                    self.services.authorize.assert_called_once()
+                finally:
+                    self.parent_close()
+
+    def test_stream_transfer_is_checked_before_an_acquisition_is_armed(self):
+        for changes in ({"transfer_id": "crossed-transfer"}, {"peer_port": True}, {"cookie": 0}):
+            with self.subTest(change=tuple(changes)):
+                arguments = self.cutover_inputs()
+                self.amend_cutover_result("observe_stream", lambda stream: replace(stream, **changes))
+                with patch.object(worker_handoff, "receive_original_worker", autospec=True) as receive:
+                    try:
+                        self.assert_cutover_refusal(arguments, submitted=True)
+                        self.services.observe_stream.assert_called_once()
+                        receive.assert_not_called()
+                        self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.EMPTY)
+                        self.assertIsNone(self.acquisition.peer)
+                    finally:
+                        self.parent_close()
+
+    def test_interrupted_receive_leaves_parent_owned_receiving_state(self):
+        arguments = self.cutover_inputs()
+        interrupted = KeyboardInterrupt("synthetic interrupted return")
+
+        def interrupt(control, binding, key, *, relay_credentials, deadline):
+            acquisition = self.acquisition
+            self.assertIs(acquisition.state, initial_cutover._AcquisitionState.RECEIVING)
+            self.assertIs(acquisition.control, control)
+            self.assertIs(acquisition.handoff, binding)
+            self.assertIsNone(acquisition.peer)
+            self.assertEqual(key, self.launch.key)
+            self.assertEqual(relay_credentials, self.launch.relay_credentials)
+            now = time.monotonic()
+            self.assertLess(now, deadline)
+            self.assertLessEqual(deadline, now + 1.0)
+            self.assertLessEqual(deadline, self.grants[0]._deadline)
+            raise interrupted
+
+        with (patch.object(worker_handoff, "receive_original_worker", autospec=True, side_effect=interrupt) as receive,
+              self.observe_route() as observed):
+            try:
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    text_delivery._run_initial_text_route(**arguments)
+                self.assertIs(caught.exception, interrupted)
+                receive.assert_called_once()
+                observed.retire.assert_not_called()
+                observed.ready.assert_not_called()
+                observed.run.assert_not_called()
+                self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.RECEIVING)
+                self.assertIsNone(self.acquisition.peer)
+                self.assertGreaterEqual(self.receiver.fileno(), 0)
+                self.assertEqual(self.effects, [])
+            finally:
+                self.parent_close()
+            self.assertEqual(self.receiver.fileno(), -1)
+            observed.retire.assert_called_once_with(self.grants[0])
+
+    def test_kernel_peer_identity_mismatch_stays_held_until_parent_disposes(self):
+        for field in ("peer_port", "cookie"):
+            with self.subTest(field=field):
+                arguments = self.cutover_inputs()
+
+                def cross(stream):
+                    actual = getattr(stream, field)
+                    return replace(stream, **{field: 1 if actual != 1 else 2})
+
+                self.amend_cutover_result("observe_stream", cross)
+                try:
+                    self.assert_cutover_refusal(arguments, submitted=True)
+                    self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.HELD)
+                    peer = self.acquisition.peer
+                    self.assertIs(type(peer), socket.socket)
+                    self.assertGreaterEqual(peer.fileno(), 0)
+                    self.assertFalse(self.grants[0]._spent)
+                finally:
+                    self.parent_close()
+                self.assertEqual(peer.fileno(), -1)
+                self.assertTrue(self.grants[0]._spent)
+
+    def test_ready_cannot_regress_from_cutover_to_a_sample_after_prepare(self):
+        arguments = self.cutover_inputs()
+
+        def regress(receipt):
+            self.ready_sample = receipt.prepared_at.nanoseconds + 1
+            return receipt
+
+        self.amend_cutover_result("prepare", regress)
+        with self.observe_route() as observed:
+            try:
+                self.assert_route_refused(arguments)
+                observed.ready.assert_called_once()
+                observed.run.assert_not_called()
+                self.assertEqual(self.effects, [])
+                self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.HELD)
+            finally:
+                self.parent_close()
+
+    def test_lost_effect_return_never_advances_or_retries_the_stage(self):
+        for port, next_port in (
+            ("retire", "prepare"),
+            ("prepare", "authorize"),
+            ("authorize", "publish"),
+            ("publish", "launch_record"),
+            ("launch_record", "attach"),
+            ("attach", "submit"),
+            ("submit", "observe_stream"),
+        ):
+            with self.subTest(stage=port):
+                arguments = self.cutover_inputs()
+
+                def lost_return(_receipt):
+                    raise ValueError("synthetic private callback failure")
+
+                self.amend_cutover_result(port, lost_return)
+                try:
+                    self.assert_cutover_refusal(arguments, submitted=port == "submit")
+                    getattr(self.services, port).assert_called_once()
+                    getattr(self.services, next_port).assert_not_called()
+                    self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.EMPTY)
+                    with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_initial_cutover_refused$"):
+                        self.cutover(self.job)
+                    getattr(self.services, port).assert_called_once()
+                finally:
+                    self.parent_close()
+
+    def test_lost_stream_observation_retires_the_sender_without_taking_the_peer(self):
+        arguments = self.cutover_inputs()
+        observed = []
+
+        def lose_stream(stream):
+            observed.append(stream)
+            raise ValueError("lost stream observation")
+
+        self.amend_cutover_result("observe_stream", lose_stream)
+        with patch.object(worker_handoff, "receive_original_worker", autospec=True) as receive:
+            try:
+                self.assert_cutover_refusal(arguments, submitted=True)
+                self.services.observe_stream.assert_called_once()
+                self.assertEqual(len(observed), 1)
+                self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.EMPTY)
+                self.assertIsNone(self.acquisition.peer)
+                receive.assert_not_called()
+            finally:
+                self.parent_close()
+        self.assertTrue(self.relay_task.done())
+        self.assertEqual(self.relay_accepted.fileno(), -1)
+        self.assertEqual(self.receiver.fileno(), -1)
+
+    def test_authority_changed_during_publication_prevents_launch_and_submission(self):
+        arguments = self.cutover_inputs()
+        publish = self.services.publish.side_effect
+        authority = self.services.read_authority.side_effect
+
+        def publish_then_cross(*args):
+            result = publish(*args)
+            self.services.read_authority.side_effect = lambda *args: replace(
+                authority(*args), owner_instance="foreign-owner",
+            )
+            return result
+
+        self.services.publish.side_effect = publish_then_cross
+        try:
+            self.assert_cutover_refusal(arguments)
+            self.services.publish.assert_called_once()
+            self.services.launch_record.assert_not_called()
+        finally:
+            self.parent_close()
+
+    def test_second_kernel_control_check_refuses_queued_data_after_input(self):
+        arguments = self.cutover_inputs()
+        queued = []
+
+        def queue_before_receive(stream):
+            queued.append(self.relay.send(b"late"))
+            return stream
+
+        self.amend_cutover_result("observe_stream", queue_before_receive)
+        with patch.object(worker_handoff, "receive_original_worker", autospec=True) as receive:
+            try:
+                self.assert_cutover_refusal(arguments, submitted=True)
+                self.services.observe_stream.assert_called_once()
+                self.assertEqual(queued, [4])
+                receive.assert_not_called()
+                self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.EMPTY)
+            finally:
+                self.parent_close()
+
+    def test_stop_on_peer_return_leaves_a_known_peer_for_parent_disposal(self):
+        arguments = self.cutover_inputs()
+        receive_original = worker_handoff.receive_original_worker
+
+        def settle_then_stop(*args, **kwargs):
+            peer = receive_original(*args, **kwargs)
+            self.stop.set()
+            return peer
+
+        with patch.object(worker_handoff, "receive_original_worker", autospec=True, side_effect=settle_then_stop):
+            try:
+                self.assert_cutover_refusal(arguments, submitted=True)
+                self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.HELD)
+                peer = self.acquisition.peer
+                self.assertGreaterEqual(peer.fileno(), 0)
+            finally:
+                self.parent_close()
+        self.assertEqual(peer.fileno(), -1)
+
+    def test_shared_validator_refuses_pins_subclasses_on_both_paths(self):
+        arguments = self.cutover_inputs()
+        validate = text_delivery._validate_route_inputs
+        observed_types = set()
+
+        def validate_with_subclass_control(pins, ports, current):
+            profile = validate(pins, ports, current)
+            if type(pins) not in observed_types:
+                class Lookalike(type(pins)):
+                    pass
+
+                values = {name: getattr(pins, name) for name in pins.__dataclass_fields__}
+                with self.assertRaises(ProviderIntegrityError):
+                    validate(Lookalike(**values), ports, current)
+                observed_types.add(type(pins))
+            return profile
+
+        with patch.object(text_delivery, "_validate_route_inputs", side_effect=validate_with_subclass_control):
+            try:
+                text_delivery._run_initial_text_route(**arguments)
+            finally:
+                self.parent_close()
+        self.assertEqual(observed_types, {text_delivery._Pins, initial_cutover._BeforeHandoff})
+
+    def test_foreign_thread_does_not_claim_the_parent_transaction(self):
+        arguments = self.cutover_inputs()
+        original = self.services.retire.side_effect
+        self.services.retire.side_effect = lambda scope: replace(original(scope), complete=False)
+        refusals = []
+
+        def attempt():
+            try:
+                self.cutover(None)
+            except ProviderIntegrityError as error:
+                refusals.append(str(error))
+
+        try:
+            thread = Thread(target=attempt, daemon=True)
+            thread.start()
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(refusals, ["ordinary_initial_cutover_refused"])
+            self.services.retire.assert_not_called()
+            self.assert_cutover_refusal(arguments)
+            self.services.retire.assert_called_once()
+        finally:
+            self.parent_close()
+
+    def test_post_build_plan_drift_refuses_before_publish(self):
+        arguments = self.cutover_inputs()
+        real_build = initial_cutover.build_prepared_worker_config
+
+        def change_after_build(projection, *args, **kwargs):
+            payload = real_build(projection, *args, **kwargs)
+            projection.worker_plan.acknowledged_digests["crossed-scope"] = "0" * 64
+            return payload
+
+        with patch.object(initial_cutover, "build_prepared_worker_config", side_effect=change_after_build) as build:
+            try:
+                self.assert_cutover_refusal(arguments)
+                build.assert_called_once()
+                self.services.publish.assert_not_called()
+            finally:
+                self.parent_close()
+
+    def test_interrupt_after_assignment_retains_peer_and_clears_transient_references(self):
+        arguments = self.cutover_inputs()
+        current = self.services.current.side_effect
+        interrupted = KeyboardInterrupt("synthetic interruption after assignment")
+
+        def interrupt_final_receive(scope, stage, prepared):
+            if stage == "receive" and self.acquisition.state is initial_cutover._AcquisitionState.HELD:
+                raise interrupted
+            return current(scope, stage, prepared)
+
+        self.services.current.side_effect = interrupt_final_receive
+        try:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                text_delivery._run_initial_text_route(**arguments)
+            self.assertIs(caught.exception, interrupted)
+            self.assertEqual(self.effects, [])
+            self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.HELD)
+            peer = self.acquisition.peer
+            self.assertGreaterEqual(peer.fileno(), 0)
+            self.assertIsNone(self.cutover._issued)
+            self.assertIsNone(self.cutover._pins)
+            self.assertIsNone(self.cutover._projection)
+            self.assertIsNone(self.cutover._current)
+        finally:
+            self.parent_close()
+        self.assertEqual(peer.fileno(), -1)
+
+    def test_interrupt_between_peer_assignment_and_held_leaves_known_receiving_peer(self):
+        arguments = self.cutover_inputs()
+        assign = initial_cutover._Acquisition.__setattr__
+        interrupted = KeyboardInterrupt("synthetic interruption during assignment")
+
+        def interrupted_assignment(acquisition, name, value):
+            assign(acquisition, name, value)
+            if name == "peer" and type(value) is socket.socket:
+                raise interrupted
+
+        try:
+            with patch.object(initial_cutover._Acquisition, "__setattr__", interrupted_assignment):
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    text_delivery._run_initial_text_route(**arguments)
+            self.assertIs(caught.exception, interrupted)
+            self.assertEqual(self.effects, [])
+            self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.RECEIVING)
+            peer = self.acquisition.peer
+            self.assertIs(type(peer), socket.socket)
+            self.assertGreaterEqual(peer.fileno(), 0)
+        finally:
+            self.parent_close()
+        self.assertEqual(peer.fileno(), -1)
 
 
 if __name__ == "__main__":

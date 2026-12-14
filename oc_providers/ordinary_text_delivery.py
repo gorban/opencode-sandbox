@@ -357,15 +357,18 @@ def _check_ports(pins, ports):
     _require(callable(observer) and all(observer is not port for port in existing))
 
 
-def _validate_pins(pins, ports, current) -> _Profile:
-    _require(type(pins) is _Pins and type(ports) is _Ports and type(pins.dispatch) is dispatch._FirstDispatch)
+def _validate_route_inputs(pins, ports, current) -> _Profile:
+    if type(pins) is not _Pins:
+        from .ordinary_initial_cutover import _BeforeHandoff
+
+        _require(type(pins) is _BeforeHandoff)
+    _require(type(ports) is _Ports and type(pins.dispatch) is dispatch._FirstDispatch)
     _authority(pins.expected)
     _authority(current)
     _require(current == pins.expected)
     _check_route(pins)
     profile = _profile(pins)
     _check_policy(pins.usage_policy, profile.require_total)
-    _check_handoff(pins)
     _check_ports(pins, ports)
     _require(all(type(v) is float and math.isfinite(v) for v in (pins.io_deadline, pins.grant_deadline)))
     _require(pins.grant_deadline == current.grant_deadline)
@@ -375,6 +378,13 @@ def _validate_pins(pins, ports, current) -> _Profile:
     observers = pins.application_observer, pins.native_observer, pins.usage_observer, pins.disposal_observer
     _require(all(_opaque_id(key) for key in (*observers, pins.session, pins.association)))
     _require(pins.native_observer not in (pins.application_observer, pins.usage_observer))
+    return profile
+
+
+def _validate_pins(pins, ports, current) -> _Profile:
+    _require(type(pins) is _Pins)
+    profile = _validate_route_inputs(pins, ports, current)
+    _check_handoff(pins)
     return profile
 
 
