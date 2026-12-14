@@ -13277,6 +13277,7 @@ class OrdinaryGoogleInitialCutoverTests(_InitialCutoverFixture, unittest.TestCas
         self.cutover_ports.complete.assert_not_called()
         self.assertIsNone(self.cutover._google_submit)
         self.assertIsNone(self.cutover._released)
+        self.assertIsNone(self.cutover._issued_original)
         self.assertIsNone(self.cutover._issued_context)
 
     def test_two_independent_literals_deliver_the_actual_reply_on_the_original_worker(self):
@@ -13304,6 +13305,7 @@ class OrdinaryGoogleInitialCutoverTests(_InitialCutoverFixture, unittest.TestCas
                                          self.receipt, "session-a", "3", self.packet))
                     self.assertTrue(all(call.args == () and call.kwargs == {} for call in self.reader.call_args_list))
                     self.assertIs(self.issued.context.google_turn.submit, self.approved_submit)
+                    self.assertIsNone(self.cutover._issued_original)
                     self.assertEqual(json.loads(self.effects[0])["text"], literal)
                     self.assert_initial_effects()
                     self.assertEqual(self.publication.exchange_count, 1)
@@ -13546,15 +13548,18 @@ class OrdinaryGoogleInitialCutoverTests(_InitialCutoverFixture, unittest.TestCas
                     self.parent_close()
 
     def test_held_issuance_identity_is_checked_again_after_authorization(self):
-        for field in ("scope", "released", "context", "google_turn"):
+        for field in ("issued", "scope", "released", "context", "google_turn"):
             with self.subTest(field=field):
                 args = self.google_inputs()
                 current = self.services.current.side_effect
 
                 def crossed(scope, stage, prepared):
                     if stage == "project":
-                        record = self.issued.context if field == "google_turn" else self.issued
-                        object.__setattr__(record, field, replace(getattr(record, field)))
+                        if field == "issued":
+                            self.cutover._issued = replace(self.issued)
+                        else:
+                            record = self.issued.context if field == "google_turn" else self.issued
+                            object.__setattr__(record, field, replace(getattr(record, field)))
                     return current(scope, stage, prepared)
 
                 self.services.current.side_effect = crossed

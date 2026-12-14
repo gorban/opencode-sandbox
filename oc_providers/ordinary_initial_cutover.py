@@ -320,7 +320,7 @@ class _InitialCutover(_Redacted):
         self._used = self._active = self._violated = False
         self._job = self._started = self._scope = self._prepared = None
         self._issued = self._pins = self._projection = self._expected_projection = self._current = None
-        self._released = self._issued_context = self._google_submit = None
+        self._released = self._issued_original = self._issued_context = self._google_submit = None
         self._acknowledged = None
 
     def _same_owner(self):
@@ -355,7 +355,7 @@ class _InitialCutover(_Redacted):
             self._active = False
             self._job = self._started = self._scope = self._prepared = None
             self._issued = self._pins = self._projection = self._expected_projection = self._current = None
-            self._released = self._issued_context = self._google_submit = None
+            self._released = self._issued_original = self._issued_context = self._google_submit = None
             self._acknowledged = None
         raise ProviderIntegrityError(_REFUSAL) from None
 
@@ -434,8 +434,8 @@ class _InitialCutover(_Redacted):
     def _authorize(self, released):
         self._checkpoint("authorize")
         try:
-            self._issued = self._call(self._services.authorize, self._scope, released)
-            issued = self._issued
+            issued = self._call(self._services.authorize, self._scope, released)
+            self._issued = self._issued_original = issued
             _require(type(issued) is _Issued and issued.scope is self._scope and issued.released is released
                      and type(issued.context) is _JustIssued and type(issued.grant) is PreparedRouteGrant
                      and type(issued.approval) is PreparedSelectionApproval and _opaque_id(issued.transfer_id))
@@ -490,7 +490,7 @@ class _InitialCutover(_Redacted):
     def _check_issued_records(self):
         try:
             issued, pins = self._issued, self._pins
-            _require(type(issued) is _Issued and issued.scope is self._scope
+            _require(type(issued) is _Issued and issued is self._issued_original and issued.scope is self._scope
                      and issued.released is self._released and issued.grant is pins.grant
                      and issued.context is self._issued_context and issued.context.google_turn is pins.google_turn)
             self._check_issued_turn(issued.context)
