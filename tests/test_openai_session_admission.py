@@ -1936,7 +1936,7 @@ auth_mode = "subscription"
         with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_composer_refused$"):
             lost.session.take_submission(lost.owner)
 
-    def test_full_picker_joins_scoped_proposal_to_independent_approval_before_composer(self):
+    def test_full_picker_binds_scoped_proposal_to_provisional_gesture_before_composer_confirmation(self):
         collected, binding = self._discover_full_picker_profiles()
         google_work = replace(discovery_fixture.GOOGLE, label="work", model=discovery_fixture.MODEL)
         google_personal, claude_work, openai_personal, openai_variant = self._eligible_provider_rows()

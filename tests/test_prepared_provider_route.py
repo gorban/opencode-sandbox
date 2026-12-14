@@ -1562,6 +1562,9 @@ class OrdinaryFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
             ("revision", lambda value: replace(value, draft=replace(value.draft, revision=True))),
             ("digest", lambda value: replace(value, draft=replace(value.draft, digest="c" * 64))),
             ("row", lambda value: replace(value, row=replace(value.row, credit=DiscoveryBilling.KNOWN_CHARGE))),
+            ("route-other", lambda value: replace(value, route_sha256="d" * 64)),
+            ("route-malformed", lambda value: replace(value, route_sha256="not-a-digest")),
+            ("route-none", lambda value: replace(value, route_sha256=None)),
         )
         for label, alter in alterations:
             with self.subTest(label=label):

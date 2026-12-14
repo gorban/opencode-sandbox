@@ -85,6 +85,8 @@ class _PickerProposal:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _GesturePick:
+    """Provisional picker gesture; only the composer's final Enter confirms the route."""
+
     held: HeldOrdinaryDiscovery
     row: DiscoveryRow
     proposal_epoch: str
