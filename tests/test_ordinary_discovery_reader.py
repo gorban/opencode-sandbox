@@ -4222,6 +4222,68 @@ class InstalledBridgeTests(unittest.TestCase):
         self.bridge._check_control()
         self.assertEqual(inspection.acquire.call_count, 2)
 
+    def test_terminal_settlement_entry_below_the_confirmed_observation_is_rejected(self):
+        # R11: the entry is checked against the bound kept so far, so a recovered clock cannot mask it.
+        self.confirmed()
+        self.clock(1299, 1450, 1450, 1450, 1450, 1450)
+        outcome = self.settle_outcome()
+        self.assertIsInstance(outcome, self.terminal_error)
+        self.assertEqual(self.monitor.join.call_args.args[0], 0)
+        self.unbind.assert_called_once_with(1600)  # The frozen cutoff still bounds disposal
+
+    def test_terminal_settlement_entry_equal_to_the_confirmed_observation_is_accepted(self):
+        self.confirmed()
+        self.clock(1300, 1450, 1450, 1450, 1450, 1450)
+        outcome = self.settle_outcome()
+        self.assertEqual(outcome.final_ns, 1450)
+        self.assertTrue(outcome.orderly_ack)
+
+    def test_confirmation_below_the_preceding_inspection_sample_is_not_committed(self):
+        # R11: retained 1150, caller floor 1200, inspection 1350, then a confirmation sample of 1300.
+        result = self.observed()
+        self.clock(1350, 1300)
+        with self.assertRaises(self.refused):
+            self.bridge.confirm_terminal(result, observed_floor_ns=1200)
+        self.assertIsNone(self.bridge._foreground.terminal)
+
+    def test_confirmation_equal_to_the_preceding_inspection_sample_is_committed(self):
+        result = self.observed()
+        self.clock(1300, 1300)
+        terminal = self.bridge.confirm_terminal(result, observed_floor_ns=1200)
+        self.assertEqual((terminal.confirmed_ns, terminal.cleanup_cutoff_ns), (1300, 1600))
+
+    def test_foreground_sample_below_an_accepted_inspection_sample_is_refused(self):
+        # The inspection sample is an observation for every later foreground step: reserve, accept, adopt, observe.
+        self.activate()
+        mark = self.state._observed_at + 10
+        self.clock(mark, mark - 1)
+        self.bridge._check_control()
+        self.assertEqual(self.state._observed_at, mark)
+        with self.bridge._condition, self.assertRaises(self.refused):
+            self.bridge._foreground.sample()
+
+    def awaited(self, sample):
+        # One condition wait at most: the replaced wait records its timeout, then stops the loop.
+        self.activate()
+        mark = self.state._observed_at
+        self.clock(mark + sample)
+        waits = []
+
+        def wait(timeout):
+            waits.append(timeout)
+            self.state.stop.set()
+
+        self.bridge._condition.wait = wait
+        with self.bridge._condition:
+            self.assertFalse(self.bridge._await(lambda: False, mark + 1_500_000))
+        return waits
+
+    def test_condition_wait_from_a_regressed_sample_waits_for_nothing(self):
+        self.assertEqual(self.awaited(-100), [])  # Not 1.6 ms from a sample before the retained observation
+
+    def test_condition_wait_from_a_current_sample_keeps_its_wait(self):
+        self.assertEqual(self.awaited(0), [0.002])  # 1.5 ms of fixture time, rounded up to the poll unit
+
     def test_crossed_finalizer_refuses(self):
         result = self.observed()
         self.owner.terminal_seal.return_value = replace(self.seal, finalizer=object())
@@ -4995,6 +5057,69 @@ class InstalledBridgeTests(unittest.TestCase):
             except self.refused as error:
                 return error
 
+    def regressed_quiet_step(self, final_ms):
+        # R11: the read starts at +700 ms and its checks see +700 ms; then the poll is sized from `final_ms`.
+        ms, base = 1_000_000, self.BASE
+        self.assertIsInstance(self.scaled_adoption(base + 599_999_999), acquisition._ForegroundAdoption)
+        self.clock(base + 700 * ms, base + 700 * ms, base + 700 * ms, base + final_ms * ms)
+        self.native.poll_once.reset_mock()
+        self.native.poll_once.return_value = (0, 0, 0)
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            try:
+                return self.bridge._monitor_step()
+            except self.refused as error:
+                return error
+
+    def test_quiet_poll_sized_from_a_regressed_final_sample_never_polls(self):
+        for final in (600, 0):
+            with self.subTest(final=final):
+                self.setUp()
+                result = self.regressed_quiet_step(final)
+                self.native.poll_once.assert_not_called()  # Not a 300 or 900 ms poll in a 250 ms read
+                self.assertIsNot(result, True)
+                self.doCleanups()
+
+    def test_quiet_read_starting_before_the_retained_observation_never_polls(self):
+        self.assertIsInstance(self.scaled_adoption(self.BASE + 599_999_999), acquisition._ForegroundAdoption)
+        observed = self.state._observed_at
+        self.clock(observed - 1, observed + 100_000_000)  # Only the read's start regresses
+        self.native.poll_once.reset_mock(side_effect=True)
+        self.native.poll_once.return_value = (0, 0, 0)
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            try:
+                outcome = self.bridge._monitor_step()
+            except self.refused as error:
+                outcome = error
+        self.assertIs(outcome, False)  # Ends as an expiry would, before any later check or poll
+        self.native.poll_once.assert_not_called()
+        self.assertIsNone(self.bridge._read_end)
+
+    def sized_then_answered(self, post_ms):
+        # R12: the read starts at +700 ms, its final sizing sample is +800 ms (a 120 ms poll), then the quiet answer.
+        ms, base = 1_000_000, self.BASE
+        self.assertIsInstance(self.scaled_adoption(base + 599_999_999), acquisition._ForegroundAdoption)
+        self.clock(*(base + sample * ms for sample in (700, 700, 700, 800, post_ms)))
+        self.native.poll_once.reset_mock(side_effect=True)
+        self.native.poll_once.return_value = (0, 0, 0)
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            try:
+                outcome = self.bridge._monitor_step()
+            except self.refused as error:
+                outcome = error
+        self.assertEqual(self.native.poll_once.call_args.args[1], 120)
+        return outcome
+
+    def test_quiet_answer_before_the_accepted_sizing_sample_is_refused(self):
+        self.assertIsInstance(self.sized_then_answered(750), self.refused)
+        self.assertEqual(self.state._observed_at, self.BASE + 800_000_000)  # The sizing sample was retained
+
+    def test_quiet_answer_after_the_accepted_sizing_sample_is_healthy(self):
+        self.assertIs(self.sized_then_answered(801), True)
+
+    def test_quiet_poll_sized_from_an_equal_final_sample_keeps_its_reserve(self):
+        self.regressed_quiet_step(700)
+        self.assertEqual(self.native.poll_once.call_args.args[1], 200)
+
     def test_active_quiet_read_end_bounds_post_poll_observations(self):
         # A 250 ms read polls 200 ms: the reserve is local. The original read end stays the strict bound.
         for delay, accepted in ((200_000_000, True), (249_999_999, True), (250_000_000, False), (350_000_000, False)):
@@ -5276,6 +5401,66 @@ class InstalledBridgeTests(unittest.TestCase):
         self.assertFalse(self.bridge.normally_retired(self.resources.data))
         self.assertFalse(self.custody.quarantined)
 
+    def regressed_data_close(self, *samples):
+        # R11: abnormal cleanup enters at 590 ms, 10 ms before the retained 600 ms callback cutoff.
+        approval, _ = self.confirmed_at_590()
+        waits = self.slow_inspection(0)
+        self.clock(*(self.base + sample for sample in samples))
+        closed = self.bridge.close_parent(self.resources.data, approval, None, False)
+        return closed, waits
+
+    def test_data_close_wait_from_a_sample_before_its_entry_waits_for_nothing(self):
+        closed, waits = self.regressed_data_close(590_000_000, 200_000_000)
+        self.assertEqual(waits, [])  # Not 400 ms measured from a sample before the entry
+        self.assertFalse(closed)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_data_close_eligibility_from_a_sample_before_the_wait_is_lost(self):
+        closed, waits = self.regressed_data_close(590_000_000, 590_000_000, 200_000_000)
+        self.assertEqual(waits, [0.01])
+        self.assertFalse(closed)  # The close is not attempted on a regressed clock
+        self.assertTrue(self.custody.quarantined)
+
+    def normal_data_close(self, credit):
+        # Entry, currentness, wait, inspected close, socket close and currentness at 590 ms; then the credit sample,
+        # and a recovered 595 ms for the later check.
+        approval, _ = self.confirmed_at_590()
+        ms = 1_000_000
+        self.clock(*(self.base + sample * ms for sample in (590,) * 6 + (credit, 595)))
+        self.assertTrue(self.bridge.close_parent(self.resources.data, approval, self.receipt, True))
+        return self.bridge.normally_retired(self.resources.data)
+
+    def test_normal_retirement_credit_from_a_regressed_sample_is_withheld(self):
+        self.assertFalse(self.normal_data_close(200))  # Not credited from a sample before the close
+        self.assertEqual(self.closed, [41, 42])  # The close itself is still safe local disposal
+
+    def retained_data_close(self, inspected, later):
+        # R12: entry, currentness and wait at 590 ms; the inspected eligibility sample; then the peer decision,
+        # currentness and credit at `later`, and 595 ms for the check after the close.
+        approval, _ = self.confirmed_at_590()
+        ms = 1_000_000
+        self.clock(*(self.base + sample * ms for sample in (590, 590, 590, inspected, later, later, later, 595)))
+        self.assertTrue(self.bridge.close_parent(self.resources.data, approval, self.receipt, True))
+        return self.bridge.normally_retired(self.resources.data)
+
+    def test_data_close_decisions_after_an_accepted_eligibility_sample_never_regress(self):
+        self.assertFalse(self.retained_data_close(595, 591))  # No credit from 591 after accepting 595
+        self.assertEqual(self.closed, [41])  # The socket close alone, as for a late decision; never the peer from 591
+        self.assertFalse(self.custody.quarantined)
+
+    def test_data_close_decisions_equal_to_the_eligibility_sample_keep_the_credit(self):
+        self.assertTrue(self.retained_data_close(595, 595))
+        self.assertEqual(self.closed, [41, 42])
+
+    def test_normal_retirement_credit_from_an_equal_sample_is_kept(self):
+        self.assertTrue(self.normal_data_close(590))
+
+    def test_data_close_wait_from_an_equal_sample_keeps_its_window(self):
+        closed, waits = self.regressed_data_close(590_000_000)
+        self.assertEqual(waits, [0.01])
+        self.assertTrue(closed)
+        self.assertEqual(self.closed, [41])
+
     def test_contended_limit_snapshot_never_extends_the_inspection_wait(self):
         # Abnormal cleanup at 590 ms: another thread holds the condition for 100 ms as the creator starts cleanup. The
         # inspection wait is measured from after that wait, so nothing is left of the retained 600 ms cutoff.
@@ -5487,6 +5672,24 @@ class InstalledBridgeTests(unittest.TestCase):
         self.assertEqual(timeout, 0.48)
         self.unbind.assert_called_once_with(self.base + 600_000_000)
         self.assertEqual(result.final_ns, self.base + 130_000_000)
+
+    def test_standalone_settlement_entry_below_the_retained_observation_grants_no_wait(self):
+        bridge, monitor = self.guarded_standalone()
+        observed = self.state._observed_at
+        self.clock(observed - 1, observed, observed, observed + 1_000_000)
+        result = bridge.settle_entry()
+        self.assertEqual(monitor.join.call_args.args[0], 0)  # Not 0.5 s from an entry before the observation
+        self.assertIsNone(result.final_ns)
+        self.assertEqual(self.closed, [41, 42, 43, 44, 45])
+        self.assertFalse(self.custody.quarantined)
+
+    def test_standalone_settlement_entry_equal_to_the_retained_observation_keeps_its_window(self):
+        bridge, monitor = self.guarded_standalone()
+        observed = self.state._observed_at
+        self.clock(observed, observed, observed, observed + 1_000_000)
+        result = bridge.settle_entry()
+        self.assertEqual(monitor.join.call_args.args[0], 0.5)
+        self.assertEqual(result.final_ns, observed + 1_000_000)
 
     def test_standalone_close_third_sample_regression_grants_no_wait(self):
         bridge, monitor = self.standalone()

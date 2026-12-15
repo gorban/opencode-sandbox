@@ -3385,7 +3385,8 @@ class _RemoteEntryCurrentness:
         try:
             # The local cleanup window starts once, here, before any eligibility or condition work can block: waiting
             # for the condition consumes it and never restarts it.
-            end = _boottime() + _CALLBACK_NS
+            entry = _boottime()
+            end = entry + _CALLBACK_NS
             eligible = normal_receipt is not None and self._normal_close_current(normal_receipt)
             with self._condition:
                 if normal_receipt is None:
@@ -3394,7 +3395,11 @@ class _RemoteEntryCurrentness:
                 # close window stays: a late close is still safe disposal, only never a normal retirement.
                 limit = self._pre_adoption_limit() if self._foreground is None else self._state._lease_deadline()
             # A fresh clock after the condition wait: what is left of the original window, never a stale remainder.
-            timeout = max(0, min(end, limit) - _boottime()) / 1_000_000_000
+            # R11: a sample before the entry or the retained observation sizes no wait; it is a lost window.
+            now = self._observed_sample(entry)
+            if now is None:
+                return self._lose_data_custody()
+            timeout = max(0, min(end, limit) - now) / 1_000_000_000
             if not self._inspection.acquire(timeout=timeout):
                 return self._lose_data_custody()
             try:
@@ -3402,30 +3407,41 @@ class _RemoteEntryCurrentness:
                     return False
                 # Only the clock is read under inspection: the condition was snapshotted before and is rechecked after
                 # release, so no wait or callback can hold inspection and make this cutoff check stale.
-                closed = self._inspected_close(eligible, end, limit)
+                closed, now = self._inspected_close(eligible, end, limit, now)
             finally:
                 self._inspection.release()
-            if eligible and closed and self._normal_close_current(normal_receipt) and _boottime() < limit:
-                self._normal_retirement = True
-                self._retired_receipt = normal_receipt
+            self._credit_normal_close(eligible, closed, normal_receipt, now, limit)
             if not closed:
                 return self._lose_data_custody()
             return closed
         except BaseException as interruption:
-            if self._is_creator():
-                # R9: recorded at catch time, before the disposal below can wait on the condition while the reader
-                # records a later interruption. Ordinary Exceptions are not recorded.
-                self._note_first(interruption)
-            with suppress(BaseException):
-                if self._is_creator():
-                    self._lose_data_custody()
-            if self._is_creator() and not isinstance(interruption, Exception):
-                _raise_first_interruption(self._first_interruption)
+            self._close_data_interrupted(interruption)
             interruption.__suppress_context__ = True
             raise
         finally:
             if self._is_creator():
                 self._retiring_data = False
+
+    def _close_data_interrupted(self, interruption):
+        # Called only from _close_data's handler, while `interruption` is the exception being handled.
+        if self._is_creator():
+            # R9: recorded at catch time, before the disposal below can wait on the condition while the reader
+            # records a later interruption. Ordinary Exceptions are not recorded.
+            self._note_first(interruption)
+        with suppress(BaseException):
+            if self._is_creator():
+                self._lose_data_custody()
+        if self._is_creator() and not isinstance(interruption, Exception):
+            _raise_first_interruption(self._first_interruption)
+
+    def _credit_normal_close(self, eligible, closed, receipt, now, limit):
+        # The time check follows the currentness check and its condition wait. R11: never from a regressed sample.
+        # R12: each decision is at or after the last accepted sample of this close; a lost one credits nothing.
+        if eligible and closed and now is not None and self._normal_close_current(receipt, now):
+            later = self._observed_sample(now)
+            if later is not None and later < limit:
+                self._normal_retirement = True
+                self._retired_receipt = receipt
 
     def _freeze_cleanup(self, end):
         with self._condition:
@@ -3433,23 +3449,26 @@ class _RemoteEntryCurrentness:
             self._cleanup_end = min(self._cleanup_end or end, _positive_ns(end))
             return self._cleanup_end
 
-    def _inspected_close(self, eligible, end, limit):
-        # Publish unsafe custody before the reader can take another descriptor snapshot.
+    def _inspected_close(self, eligible, end, limit, floor=0):
+        # Publish unsafe custody before the reader can take another descriptor snapshot. R12: returns the last accepted
+        # sample with the outcome (None once one regressed); it stays local, so inspection never waits to publish it.
         closed = False
         try:
-            if _remaining_poll_ms(_boottime(), end) is not None:
-                closed = self._finish_data_close(eligible, limit)
-            return closed
+            floor = self._observed_sample(floor)
+            if _remaining_poll_ms(floor, end) is not None:
+                closed, floor = self._finish_data_close(eligible, limit, floor)
+            return closed, floor
         finally:
             if not closed and self._is_creator() and self._data_disposition is not _DataDisposition.VOID:
                 self._data_disposition = _DataDisposition.UNKNOWN
                 self._custody.quarantine()
 
-    def _normal_close_current(self, receipt: _EntryTransferReceipt) -> bool:
+    def _normal_close_current(self, receipt: _EntryTransferReceipt, floor=0) -> bool:
         with self._condition:
+            now = _boottime()
             return (
                 self._state.phase is _ControlPhase.CONFIRMED and self._state._confirmed_reported
-                and receipt is self._state._receipt and self._state._live(_boottime())
+                and receipt is self._state._receipt and type(now) is int and now >= floor and self._state._live(now)
             )
 
     def _close_data_socket(self) -> bool:
@@ -3472,12 +3491,17 @@ class _RemoteEntryCurrentness:
         self._data_disposition = _DataDisposition.VOID
         return True
 
-    def _finish_data_close(self, eligible: bool, limit: int) -> bool:
+    def _finish_data_close(self, eligible: bool, limit: int, floor: int) -> tuple[bool, int | None]:
         if self._custody.quarantined or not self._close_data_socket():
-            return False
+            return False, floor
+        if not eligible:
+            return True, floor
         # A late peer retirement is never performed from the earlier eligibility snapshot: past the retained limit the
-        # socket close alone is the safe local disposal.
-        return not eligible or _boottime() >= limit or self._close_data_peer()
+        # socket close alone is the safe local disposal. R12: so is a decision sample before the accepted one.
+        now = self._observed_sample(floor)
+        if now is None or now >= limit:
+            return True, now
+        return self._close_data_peer(), now
 
     def _protected_numbers(self) -> frozenset[int]:
         resources = self._resources
@@ -3519,7 +3543,8 @@ class _RemoteEntryCurrentness:
 
     def _await(self, finished, deadline: int) -> bool:
         while not self._state.stop.is_set():
-            remaining = _remaining_poll_ms(_boottime(), deadline)
+            # R11: creator-only, under the condition: a regressed sample ends the wait instead of lengthening it.
+            remaining = _remaining_poll_ms(self._creator_observation(), deadline)
             if remaining is None:
                 return False
             if finished():
@@ -3560,17 +3585,10 @@ class _RemoteEntryCurrentness:
         return limit
 
     def _monitor_step(self) -> bool:
-        with self._condition:
-            if self._state.stop.is_set() and not self._closing:
-                return False
-            deadline = self._monitor_deadline()
-            read_end = None
-            if self._foreground is not None and not self._closing:
-                # The quiet read starts before the first observation that can block, so no check extends it.
-                deadline = read_end = _bounded_end(_boottime(), self._foreground.quiet, deadline)
-            self._read_end = read_end
-            if _remaining_poll_ms(_boottime(), deadline) is None:
-                return False  # Already expired: no observation, and no wait.
+        window = self._monitor_window()
+        if window is None:
+            return False
+        floor, deadline, read_end = window
         if not self._monitor_pins_live():
             return False
         if self._binding is not None and not self._closing:
@@ -3579,19 +3597,47 @@ class _RemoteEntryCurrentness:
             with self._condition:
                 if self._state.stop.is_set():
                     return False
-                self._foreground.sample(read_end)  # Pre-poll checks that reach the read end are late.
-        timeout_ms = _remaining_poll_ms(_boottime(), deadline)
-        if timeout_ms is None:
-            return False
+                # Pre-poll checks that reach the read end are late.
+                _issuer_check(self._foreground.sample(read_end) >= floor)
+        # R11: one final sample sizes both the timeout and the reserve window. R12: taken under the condition and
+        # retained as the observation, so no decision after the poll can accept an earlier time.
+        with self._condition:
+            now = self._observed_sample(floor)
+            timeout_ms = _remaining_poll_ms(now, deadline)
+            if timeout_ms is None:
+                return False
+            self._state._observed_at = now
         if read_end is not None:
             # The read's end stays the strict post-poll bound; poll a local reserve inside what remains of it so
             # that a healthy timeout returns before it: 20% of the remaining window, at most 50 ms, floored to ms.
-            window = read_end - _boottime()
+            window = read_end - now
             timeout_ms = max(0, window - min(window // 5, _QUIET_RESERVE_NS)) // _NS_PER_MS
         ready = self._native.poll_once(self._watch(), timeout_ms)
         if ready is None or not self._monitor_pins_live():
             return False
         return self._handle_ready(ready)
+
+    def _monitor_window(self) -> tuple[int, int, int | None] | None:
+        # The step's opening, under one condition hold: its floor, deadline and quiet read end, or None to end the step.
+        with self._condition:
+            if self._state.stop.is_set() and not self._closing:
+                return None
+            deadline = self._monitor_deadline()
+            read_end = None
+            # R11: each sample sizing this step's wait is at or after the retained observation and the step's earlier
+            # samples. A regressed one ends the step as an expiry would: no observation, and no wait.
+            floor = 0
+            if self._foreground is not None and not self._closing:
+                # The quiet read starts before the first observation that can block, so no check extends it.
+                floor = self._observed_sample()
+                if floor is None:
+                    return None
+                deadline = read_end = _bounded_end(floor, self._foreground.quiet, deadline)
+            self._read_end = read_end
+            floor = self._observed_sample(floor)
+            if _remaining_poll_ms(floor, deadline) is None:
+                return None  # Already expired: no observation, and no wait.
+            return floor, deadline, read_end
 
     def _handle_ready(self, ready: tuple[int, ...]) -> bool:
         control, peer, wake = ready
@@ -3672,10 +3718,13 @@ class _RemoteEntryCurrentness:
             raise
         finally:
             if self._is_monitor():
-                with self._condition:
-                    if not self._closing or (self._orderly and not self._ack):
-                        self._refuse()
-                    self._condition.notify_all()
+                self._monitor_exit()
+
+    def _monitor_exit(self) -> None:
+        with self._condition:
+            if not self._closing or (self._orderly and not self._ack):
+                self._refuse()
+            self._condition.notify_all()
 
     def _begin_challenge(self, approval: _EntryApproval, receipt: _EntryTransferReceipt | None) -> bytes | None:
         nonce = os.getrandom(32, 0)
@@ -3835,8 +3884,8 @@ class _RemoteEntryCurrentness:
         self._live_binding()
         with self._condition:
             deadline = self._monitor_deadline()
-        floor = self._clock_bound()  # R10: a regressed sample cannot lengthen the inspection wait
-        remaining = _positive_ns(deadline) - _positive_ns(self._clock_accept(floor, _boottime()))
+            # R10: a regressed sample cannot lengthen the inspection wait. R11: an accepted one is an observation.
+            remaining = _positive_ns(deadline) - _positive_ns(self._creator_observation())
         _issuer_check(remaining > 0 and self._inspection.acquire(timeout=min(remaining, _CALLBACK_NS) / 1e9))
         try:
             self._require_creator()
@@ -3933,6 +3982,19 @@ class _RemoteEntryCurrentness:
         self._notify_phase()
         return adoption
 
+    def _closing_ready(self, control, wake):
+        # Called only from _installed_ready, under the condition, once shutdown has begun.
+        # A record this step validated and staged is the TERMINAL the creator confirmed before shutdown
+        # began (a later record cannot stage over it); it still owes the orderly acknowledgement.
+        phase = self._foreground
+        confirmed = bool(control) and phase is not None and phase.terminal is not None
+        if wake and self._orderly and (confirmed or not control):
+            phase.sample()
+            self._ack = True
+            return False
+        # A quiet poll that began before shutdown keeps waiting, within the close cutoff, for the wake.
+        return self._orderly and (confirmed or not (wake or control))
+
     def _installed_ready(self, control, peer, wake):
         binding = self._binding
         if wake and (wake != select.POLLIN or not self._resources.wake.live()
@@ -3951,16 +4013,7 @@ class _RemoteEntryCurrentness:
             if cancelled or self._state.stop.is_set():
                 return False
             if self._closing:
-                # A record this step validated and staged is the TERMINAL the creator confirmed before shutdown
-                # began (a later record cannot stage over it); it still owes the orderly acknowledgement.
-                phase = self._foreground
-                confirmed = bool(control) and phase is not None and phase.terminal is not None
-                if wake and self._orderly and (confirmed or not control):
-                    phase.sample()
-                    self._ack = True
-                    return False
-                # A quiet poll that began before shutdown keeps waiting, within the close cutoff, for the wake.
-                return self._orderly and (confirmed or not (wake or control))
+                return self._closing_ready(control, wake)
             if wake:
                 _issuer_check(self._phase_wake > 0)
                 self._phase_wake -= 1
@@ -3986,17 +4039,16 @@ class _RemoteEntryCurrentness:
         # consumes it and never restarts it. The monitor advances the observation under the condition, so the
         # monotonic check takes a fresh sample under it too.
         # R10: both samples become the clock's lower bound for the join and final samples. The frozen terminal
-        # cutoff takes no fresh sample, so its entry sample is the bound.
-        self._clock_floor = None
+        # cutoff takes no fresh sample, so its entry sample is the bound. R11: the entry was already checked against
+        # the bound kept so far, and a bound lost before or at entry stays lost: neither is reset here.
         with self._condition:
             phase = self._foreground
             if phase is not None and phase.terminal is not None:
-                if type(start) is int and 0 < start <= _U64_MAX:
-                    self._clock_floor = start
                 return phase.terminal.cleanup_cutoff_ns
+            floor = self._clock_bound()
             now = _positive_ns(_boottime())
             _issuer_check(_positive_ns(start) <= now and now >= self._state._observed_at)
-            self._clock_floor = now
+            self._clock_accept(floor, now)
             if phase is not None:
                 return _bounded_end(start, phase.cleanup, phase.deadline())
             limit = self._monitor_deadline()
@@ -4014,6 +4066,29 @@ class _RemoteEntryCurrentness:
         if floor is None or type(now) is not int or not 0 < floor <= now <= _U64_MAX:
             return None
         self._clock_floor = now
+        return now
+
+    def _entry_sample(self):
+        # R11: a cleanup entry is checked against the bound kept so far. A regressed entry keeps its own (shorter)
+        # window and disposal, but loses the bound, so it grants no join wait and no final sample.
+        floor = self._clock_bound()
+        start = _boottime()
+        self._clock_accept(floor, start)
+        return start
+
+    def _observed_sample(self, floor=0):
+        # R11: for wait sizing on any thread: the retained observation is read before the sample, so an
+        # observation published after it cannot race it. A regressed or invalid sample is None and sizes no wait.
+        floor = max(floor, self._state._observed_at)
+        now = _boottime()
+        return now if type(now) is int and 0 < floor <= now <= _U64_MAX else None
+
+    def _creator_observation(self):
+        # R11, creator under the condition: an accepted sample is published as the retained observation, so every
+        # later foreground step (reserve, accept, adopt, observe, confirm) is bounded by it too.
+        now = self._clock_accept(self._clock_bound(), _boottime())
+        if now is not None:
+            self._state._observed_at = now
         return now
 
     def _boundary(self):
@@ -4100,7 +4175,7 @@ class _RemoteEntryCurrentness:
         try:
             start = 0
             with checks:
-                start = _boottime()
+                start = self._entry_sample()
             with self._condition:
                 busy = self._settling or self._closing or self._active or self._retiring_data
                 if busy:
@@ -4116,9 +4191,7 @@ class _RemoteEntryCurrentness:
             return result
         except BaseException as error:
             if self._is_creator() and not busy:
-                self._settling = True  # Creator-only: an interrupted entry is never retried with a fresh window.
-                if not self._closed:
-                    self._custody.quarantine()
+                self._hold_interrupted_entry()
             if self._is_creator() and not isinstance(error, Exception):
                 self._note_first(error)
                 _raise_first_interruption(self._first_interruption, error)
@@ -4126,6 +4199,11 @@ class _RemoteEntryCurrentness:
             if isinstance(error, (OrdinaryInstalledClientCloseUncertain, OrdinaryInstalledClientTerminalUncertain)):
                 raise
             raise OrdinaryInstalledClientCloseUncertain() from None
+
+    def _hold_interrupted_entry(self):
+        self._settling = True  # Creator-only: an interrupted entry is never retried with a fresh window.
+        if not self._closed:
+            self._custody.quarantine()
 
     def _settle(self, start, checks):
         # An interruption handed off before settlement precedes anything settlement catches.
@@ -4236,7 +4314,7 @@ class _RemoteEntryCurrentness:
         sample = _IssuerCleanup(self._note_first)
         start = 0
         with sample:
-            start = _boottime()
+            start = self._entry_sample()
         try:
             closed = self._close(start)
         except Exception:
@@ -4283,9 +4361,7 @@ class _RemoteEntryCurrentness:
                 _release_process_owner(self)
         except BaseException as interruption:
             if self._is_creator():
-                self._settling = True  # Creator-only: an interrupted entry is never retried with a fresh window.
-                if not self._closed:
-                    self._custody.quarantine()
+                self._hold_interrupted_entry()
                 self._note_first(interruption)
                 if not isinstance(interruption, Exception):
                     _raise_first_interruption(self._first_interruption)
@@ -4522,6 +4598,19 @@ class _InstalledAcquisition:
             self._active = True
             return owned
 
+    def _check_candidate(self, owned, candidate) -> None:
+        _issuer_check(self._is_creator() and type(candidate) is _BootstrapHandoff and not self._custody.quarantined)
+        _issuer_check(type(owned.bridge) is _RemoteEntryCurrentness and candidate.currentness is owned.bridge)
+        _issuer_check(owned.bridge._binding is self._binding and owned.bridge._custody is self._custody)
+
+    def _retire_unreturned(self, owned) -> BaseException | None:
+        # The failure, if any, is returned as acquire's cleanup error rather than raised.
+        try:
+            owned.retire(self._custody)
+        except BaseException as error:
+            return error
+        return None
+
     def acquire(self, argv: tuple[str, ...], /) -> _BootstrapHandoff:
         owned = self._claim()
         primary = cleanup = handoff = None
@@ -4530,9 +4619,7 @@ class _InstalledAcquisition:
                 _issuer_check(argv is self._binding.words and self._binding.owner.expectation is self._expectation)
                 self._binding.current()
             candidate = self._assemble(argv, owned)
-            _issuer_check(self._is_creator() and type(candidate) is _BootstrapHandoff and not self._custody.quarantined)
-            _issuer_check(type(owned.bridge) is _RemoteEntryCurrentness and candidate.currentness is owned.bridge)
-            _issuer_check(owned.bridge._binding is self._binding and owned.bridge._custody is self._custody)
+            self._check_candidate(owned, candidate)
             self._checkpoint(owned.deadline)
             owned.bridge._returned = True
             handoff = candidate
@@ -4543,10 +4630,7 @@ class _InstalledAcquisition:
         finally:
             if self._is_creator():
                 if handoff is None:
-                    try:
-                        owned.retire(self._custody)
-                    except BaseException as error:
-                        cleanup = error
+                    cleanup = self._retire_unreturned(owned)
                 self._active = False
         # R5: a failed acquire reports its bridge's chronological first interruption ahead of the primary failure.
         record = (owned.bridge._first_interruption if handoff is None and self._is_creator()
