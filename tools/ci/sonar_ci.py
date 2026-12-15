@@ -556,6 +556,16 @@ def revision_for(run, base, number):
     return revision
 
 
+def _tag_pr_read(endpoint, number, repository_id):
+    row = cloud.github(endpoint)
+    if endpoint == f'pulls/{number}':
+        head = row.get('head') if type(row) is dict else None
+        source = head.get('repo') if type(head) is dict else None
+        if type(source) is not dict or _tag_id(source.get('id')) != repository_id:
+            fail('The tagged pull request source repository ID differs from its producer')
+    return row
+
+
 def tagged_revision(run, base, number):
     origin = _tag_producer_origin(run)
     context = tagged_context(os.environ.get('GITHUB_SHA'), producer_id=run['id'])
@@ -572,7 +582,8 @@ def tagged_revision(run, base, number):
         return revision
     if type(number) is not int or number < 1:
         fail('A tagged pull request producer must name its pull request')
-    revision = checkout.resolve(cloud.github, fresh['head_sha'], base, number, pr_base_current=False)
+    revision = checkout.resolve(lambda endpoint: _tag_pr_read(endpoint, number, origin[3]),
+                                fresh['head_sha'], base, number, pr_base_current=False)
     if (revision.repository != fresh['head_repository']['full_name']
             or revision.branch != fresh['head_branch']):
         fail('The tagged pull request head repository or branch differs from its producer')

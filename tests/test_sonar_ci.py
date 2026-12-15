@@ -3574,7 +3574,10 @@ class TaggedCallerTest(unittest.TestCase):
         self.assertEqual(self.revision(push, number=None, resolved=MAIN_REVISION)[0], MAIN_REVISION)
         result, resolve = self.revision(producer_run())
         self.assertEqual(result, PR_REVISION)
-        resolve.assert_called_once_with(cloud.github, HEAD, MAIN, 7, pr_base_current=False)
+        resolve.assert_called_once()
+        self.assertTrue(callable(resolve.call_args.args[0]))
+        self.assertEqual(resolve.call_args.args[1:], (HEAD, MAIN, 7))
+        self.assertEqual(resolve.call_args.kwargs, {'pr_base_current': False})
         cases = (
             (push, {'number': 7}),
             (producer_run(event='push', head_sha=MAIN, head_branch='other'), {'number': None}),
@@ -3856,6 +3859,86 @@ class TaggedCallerTest(unittest.TestCase):
             ports.confirm.assert_called_once()
             revision = ports.properties.call_args.args[0]
             self.assertEqual((revision.repository, revision.branch, revision.head), (FORK, 'fix/core', HEAD))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_resolved_pr_source_id_must_match_before_scanning(self):
+        for label, value in (('missing', None), ('boolean', True), ('zero', 0),
+                             ('string', str(FORK_ID)), ('different', FORK_ID + 1)):
+            with self.subTest(source_id=label), self.verified_pr_scan() as (root, phase, opts, ports):
+                original_api = cloud.github.side_effect
+                producer = copy.deepcopy(phase.producer)
+                altered = []
+
+                def read(endpoint):
+                    row = original_api(endpoint)
+                    if endpoint == 'pulls/7':
+                        if label == 'missing':
+                            del row['head']['repo']['id']
+                        else:
+                            row['head']['repo']['id'] = value
+                        altered.append(endpoint)
+                    return row
+
+                with patch.object(cloud, 'github', side_effect=read):
+                    with self.assertRaises(PublishError):
+                        ci.scan(opts)
+                self.assertTrue(altered)
+                self.assertEqual(phase.producer, producer)
+                ports.native.assert_not_called()
+                ports.scanner.assert_not_called()
+                ports.confirm.assert_not_called()
+                self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_malformed_tagged_pr_metadata_refuses_before_scanning(self):
+        for row in (None, {'head': None}, {'head': {'repo': None}}):
+            with self.subTest(metadata=row), self.verified_pr_scan() as (root, _phase, opts, ports):
+                original_api = cloud.github.side_effect
+                altered = []
+
+                def read(endpoint):
+                    if endpoint == 'pulls/7':
+                        altered.append(endpoint)
+                        return row
+                    return original_api(endpoint)
+
+                with patch.object(cloud, 'github', side_effect=read):
+                    with self.assertRaises(PublishError):
+                        ci.scan(opts)
+                self.assertTrue(altered)
+                ports.native.assert_not_called()
+                ports.scanner.assert_not_called()
+                ports.confirm.assert_not_called()
+                self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_resolved_pr_source_id_cannot_change_at_final_admission(self):
+        with self.verified_pr_scan() as (root, phase, opts, ports):
+            original_api = cloud.github.side_effect
+            producer = copy.deepcopy(phase.producer)
+            confirmed = [False]
+            altered = []
+
+            def confirm(*_args, **_kwargs):
+                confirmed[0] = True
+                return {'gate': 'OK'}
+
+            def read(endpoint):
+                row = original_api(endpoint)
+                if confirmed[0] and endpoint == 'pulls/7':
+                    row['head']['repo']['id'] = FORK_ID + 1
+                    altered.append(endpoint)
+                return row
+
+            ports.confirm.side_effect = confirm
+            with patch.object(cloud, 'github', side_effect=read):
+                with self.assertRaises(PublishError):
+                    ci.scan(opts)
+            self.assertTrue(altered)
+            self.assertEqual(phase.producer, producer)
+            ports.scanner.assert_called_once()
+            ports.confirm.assert_called_once()
+            self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
 
     def phase_origin_drift_after_native_check(self, changed):
         with self.verified_pr_scan() as (root, phase, opts, ports):
