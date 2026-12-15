@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 import base64
+import copy
 import io
 import json
 import os
@@ -17,6 +18,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+import copy as CE_BASE_copy
+import datetime as CE_BASE_datetime
+import tempfile as CE_BASE_tempfile
+from pathlib import Path as CE_BASE_Path
+from types import SimpleNamespace as CE_BASE_Namespace
+import unittest as CE_BASE_unittest
+from unittest.mock import patch as CE_BASE_patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
@@ -32,6 +40,10 @@ import sonar_r5_source as held_source
 import sonar_r5_stage as native_stage
 from sonar_exec import PublishError
 import sonar_http as http
+import sonar_ci as CE_BASE_ci
+import sonar_cloud as CE_BASE_cloud
+import sonar_checkout as CE_BASE_checkout
+
 
 
 SCANNER_TOKEN = 'synthetic-scanner-credential-12345'
@@ -1968,13 +1980,13 @@ class BaselineTest(unittest.TestCase):
         value.update(changes)
         return value
 
-    def verify(self, record, latest=('A' * 12, MAIN)):
-        with actions_env() as root:
-            directory = validated(root)
+    def verify(self, record, latest=('A' * 12, MAIN), *, trusted_sha=MAIN, receipt_base=MAIN):
+        with actions_env(sha=trusted_sha) as root:
+            directory = validated(root, base=receipt_base)
             work = root / 'work'
             work.mkdir()
             ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'base': MAIN,
-                                                'identity': {'trusted': MAIN}, 'policy': {'gate': 1},
+                                                'identity': {'trusted': trusted_sha}, 'policy': {'gate': 1},
                                                 'baseline_run': 9, 'baseline': None})
             (root / 'baseline').mkdir()
             ci.write_json(root / 'baseline/baseline.json', record)
@@ -2605,7 +2617,7 @@ class TrustedMeasurementTest(unittest.TestCase):
         work.mkdir()
         ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'base': MAIN, 'identity': {}, 'policy': {'gate': 1},
                                             'baseline_run': 9, 'baseline': 'A' * 12})
-        return SimpleNamespace(input=directory, work=work, output=root / 'baseline-out')
+        return SimpleNamespace(trusted=REPO, input=directory, work=work, output=root / 'baseline-out')
 
     @contextmanager
     def store(self, *_args):
@@ -2635,10 +2647,10 @@ class TrustedMeasurementTest(unittest.TestCase):
         args = confirm.call_args.args
         self.assertEqual((args[4], args[5], args[6]), ({'oc_controller.py'}, 5, 2))
 
-    def scan_with_gate(self, gate, main, generic=None):
+    def scan_with_gate(self, gate, main, generic=None, *, trusted_sha=MAIN):
         with actions_env(producer_run(event='push', head_sha=MAIN, head_branch='main',
                                       head_repository={'full_name': checkout.REPOSITORY})
-                         if main else None) as root:
+                         if main else None, sha=trusted_sha) as root:
             os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
             opts = self.scan_setup(root)
             counts = {'oc_controller.py': CORE_COUNTS}
@@ -3039,13 +3051,6 @@ class CEScanCredentialLifetimeTest(unittest.TestCase):
                 else:
                     self.fail('Invalid credential reached scan')
                 self.assertNotIn('SONAR_TOKEN', os.environ)
-
-
-if __name__ == '__main__':
-    unittest.main()
-
-
-import copy
 
 
 class TaggedCodeOriginHelperTest(unittest.TestCase):
@@ -3478,6 +3483,8 @@ class TaggedCallerTest(unittest.TestCase):
                 patch.object(ci, 'tagged_mode', return_value=True), \
                 patch.object(ci, 'tagged_context', return_value=(self.CODE, MAIN, 9, 'time')), \
                 patch.object(ci, 'tagged_producer', return_value=(fresh, ('bound',))), \
+                patch.object(ci, '_tag_main', return_value=MAIN), \
+                patch.object(cloud, 'now', return_value=cloud.stamp('2026-12-15T12:40:00Z')), \
                 patch.object(checkout, 'resolve', return_value=resolved) as resolve:
             result = ci.revision_for(original or fresh, base, number)
             return result, resolve
@@ -3502,6 +3509,190 @@ class TaggedCallerTest(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(PublishError):
                 self.revision(fresh, **options)
 
+    @contextmanager
+    def trusted_origin(self, actual=None):
+        """A Git observation double; real bind_main still checks it against the workflow origin."""
+        def context(code, issuer_id=None):
+            self.assertEqual(code, self.CODE)
+            return code, MAIN, 9 if issuer_id is None else issuer_id, '2026-12-15T12:00:00Z'
+
+        with patch.object(ci.subprocess, 'run', return_value=SimpleNamespace(
+                stdout=(self.CODE if actual is None else actual) + '\n')) as git, \
+                patch.object(ci, 'tagged_context', side_effect=context):
+            yield git
+
+    def baseline_bound_phase(self, *, actual=None, receipt_base=MAIN):
+        fixture = BaselineTest()
+        with self.trusted_origin(actual), patch.object(ci, 'tagged_mode', return_value=True), \
+                patch.object(ci, 'workflow_run', return_value=producer_run()), \
+                patch.object(ci, 'tagged_baseline_evidence', return_value=({}, ('binding',))), \
+                patch.object(ci, 'tagged_baseline_scope'), \
+                patch.object(ci, '_tag_main', return_value=MAIN), \
+                patch.object(cloud, 'now', return_value=cloud.stamp('2026-12-15T12:40:00Z')):
+            return fixture.verify(fixture.record(identity={'trusted': self.CODE}),
+                                  trusted_sha=self.CODE, receipt_base=receipt_base)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_baseline_authenticates_its_actual_trusted_checkout(self):
+        state, _metrics = self.baseline_bound_phase()
+        self.assertEqual(state['baseline'], 'A' * 12)
+        with self.assertRaises(PublishError):
+            self.baseline_bound_phase(actual=OLD)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_baseline_refuses_receipt_base_drift(self):
+        with self.assertRaises(PublishError):
+            self.baseline_bound_phase(receipt_base=OLD)
+
+    @contextmanager
+    def bound_scan(self, *, actual=None, receipt_base=MAIN, baseline_run=9):
+        fixture = TrustedMeasurementTest()
+        with actions_env(sha=self.CODE) as root:
+            opts = fixture.scan_setup(root)
+            state_path = opts.work / 'state.json'
+            state = json.loads(state_path.read_text())
+            state.update(identity={'trusted': self.CODE}, baseline_run=baseline_run)
+            ci.write_json(state_path, state)
+            record_path = opts.input / 'receipt.json'
+            record = json.loads(record_path.read_text())
+            record['base'] = receipt_base
+            ci.write_json(record_path, record)
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
+            with self.trusted_origin(actual) as git, patch.object(ci, 'tagged_mode', return_value=True), \
+                    patch.object(ci, 'workflow_run', return_value=producer_run()), \
+                    patch.object(ci, 'tagged_scan_baseline', return_value=None), \
+                    patch.object(ci, 'admitted'), patch.object(ci, '_tag_main', return_value=MAIN), \
+                    patch.object(ci, 'scanner_properties', return_value=[]), \
+                    patch.object(ci.sandbox, 'private_store', fixture.store), \
+                    patch.object(ci.sandbox, 'scanner', return_value=['OK', 'T' * 12]) as scanner, \
+                    patch.object(cloud, 'native_check_id', return_value=5), \
+                    patch.object(cloud, 'now', return_value=cloud.stamp('2026-12-15T12:40:00Z')), \
+                    patch.object(cloud, 'confirm', return_value={'gate': 'OK'}) as confirm, \
+                    patch('sys.stdout', new_callable=io.StringIO) as stdout:
+                yield opts, root, git, scanner, confirm, stdout
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_scan_authenticates_its_actual_trusted_checkout(self):
+        with self.bound_scan() as (opts, _root, git, scanner, confirm, _stdout):
+            self.assertEqual(ci.scan(opts), 0)
+            git.assert_called_once_with(
+                ['/usr/bin/git', '-C', str(opts.trusted), 'rev-parse', '--verify', 'HEAD^{commit}'],
+                capture_output=True, text=True, check=True, timeout=30)
+            scanner.assert_called_once()
+            confirm.assert_called_once()
+        with self.bound_scan(actual=OLD) as (opts, root, _git, scanner, confirm, stdout):
+            with self.assertRaises(PublishError):
+                ci.scan(opts)
+            scanner.assert_not_called()
+            confirm.assert_not_called()
+            self.assertEqual((outputs(root), stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_scan_refuses_receipt_base_drift(self):
+        with self.bound_scan(receipt_base=OLD) as (opts, root, _git, scanner, confirm, stdout):
+            with self.assertRaises(PublishError):
+                ci.scan(opts)
+            scanner.assert_not_called()
+            confirm.assert_not_called()
+            self.assertEqual((outputs(root), stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_scan_requires_the_baseline_issuer_as_well_as_analysis(self):
+        with self.bound_scan(baseline_run=None) as (opts, root, _git, scanner, confirm, stdout):
+            with self.assertRaises(PublishError):
+                ci.scan(opts)
+            scanner.assert_not_called()
+            confirm.assert_not_called()
+            self.assertEqual((outputs(root), stdout.getvalue()), ({}, ''))
+
+    def test_equal_sha_different_pr_branch_refuses_the_producer_binding(self):
+        other_ref = checkout.Revision(HEAD, MAIN, 7, 'fix/other', FORK)
+        with self.assertRaises(PublishError):
+            self.revision(producer_run(), resolved=other_ref)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_prepare_refuses_main_drift_before_baseline_lookup(self):
+        with actions_env() as root, patch.object(ci, 'tagged_mode', return_value=True), \
+                patch.object(ci, 'workflow_run', return_value=producer_run()), \
+                patch.object(ci, 'bind_main', return_value=MAIN), \
+                patch.object(ci, '_tag_main', return_value=NEWER), \
+                patch.object(cloud, 'now', return_value=cloud.stamp('2026-12-15T12:40:00Z')), \
+                patch.object(checkout, 'main_at_or_after', return_value=NEWER), \
+                patch.object(ci, 'revision_for', side_effect=lambda _run, base, _number:
+                             checkout.Revision(HEAD, base, 7, 'fix/core', FORK)), \
+                patch.object(checkout, 'checkout', return_value=(root, {}, OLD)) as fetched, \
+                patch.object(ci, 'prepared_identity', return_value={'trusted': self.CODE}), \
+                patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                patch.object(ci, 'find_baseline', return_value=9) as found:
+            directory = validated(root)
+            with self.assertRaises(PublishError):
+                ci.prepare(SimpleNamespace(trusted=Path('trusted'), input=directory, work=root / 'work'))
+            found.assert_not_called()
+            self.assertEqual(fetched.call_args.args[1].base, MAIN)
+            self.assertFalse((root / 'work/state.json').exists())
+            self.assertEqual(outputs(root), {})
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_ordinary_prepare_keeps_descendant_main_late_binding(self):
+        with patch.object(ci, 'tagged_mode', return_value=False):
+            state, out, _tip, _resolved, fetched, found = LateBindingTest().prepare()
+        self.assertEqual(fetched.call_args.args[1].base, NEWER)
+        found.assert_called_once_with(NEWER)
+        self.assertEqual((state['base'], out['main']), (NEWER, NEWER))
+
+    def scan_crossing_deadline(self, crossing):
+        """The final latest-main API response consumes the last second, without live APIs."""
+        fixture = TrustedMeasurementTest()
+        clock = [cloud.stamp('2026-12-16T23:59:59Z')]
+        reads = []
+
+        def latest(**_kwargs):
+            reads.append(None)
+            if len(reads) == crossing:
+                clock[0] = cloud.stamp(ci.BOOTSTRAP_DEADLINE)
+            return 'A' * 12, MAIN, None
+
+        push = producer_run(event='push', head_sha=MAIN, head_branch='main',
+                            head_repository={'full_name': checkout.REPOSITORY})
+        with actions_env(push, sha=self.CODE) as root:
+            opts = fixture.scan_setup(root)
+            ci.write_json(opts.input / 'receipt.json', receipt(
+                event='push', head=MAIN, pr=None, branch='main', repository=checkout.REPOSITORY,
+                merge_base=MAIN, new_coverable=None,
+                report_sha256=sha256((opts.input / 'report.xml').read_bytes()).hexdigest()))
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
+            with self.trusted_origin(), patch.object(ci, 'tagged_mode', return_value=True), \
+                    patch.object(ci, 'workflow_run', return_value=push), \
+                    patch.object(ci, 'revision_for', return_value=MAIN_REVISION), \
+                    patch.object(ci, '_tag_main', return_value=MAIN), \
+                    patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                    patch.object(ci, 'tagged_scan_baseline', return_value=None), \
+                    patch.object(ci, 'scanner_properties', return_value=[]), \
+                    patch.object(ci.sandbox, 'private_store', fixture.store), \
+                    patch.object(ci.sandbox, 'scanner', return_value=['OK', 'T' * 12]) as scanner, \
+                    patch.object(cloud, 'latest_main', side_effect=latest), \
+                    patch.object(cloud, 'now', side_effect=lambda: clock[0]), \
+                    patch.object(cloud, 'confirm', return_value={
+                        'gate': 'OK', 'task': 'T' * 12, 'analysis': 'A' * 12, 'date': 'now',
+                        'measures': {'oc_controller.py': CORE_COUNTS}}) as confirm, \
+                    patch('sys.stdout', new_callable=io.StringIO) as stdout:
+                with self.assertRaisesRegex(PublishError, 'expired'):
+                    ci.scan(opts)
+            self.assertEqual(len(reads), crossing)
+            self.assertEqual(scanner.call_count, crossing - 1)
+            self.assertEqual(confirm.call_count, crossing - 1)
+            self.assertEqual(outputs(root), {})
+            self.assertFalse((opts.output / 'baseline.json').exists())
+            self.assertEqual(stdout.getvalue(), '')
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_deadline_crossed_by_prescan_read_never_enters_scanner(self):
+        self.scan_crossing_deadline(1)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_deadline_crossed_by_postscan_read_never_writes_success(self):
+        self.scan_crossing_deadline(2)
+
     def test_tagged_baseline_discovery_never_enters_the_normal_poll(self):
         with patch.dict(os.environ, {'GITHUB_SHA': self.CODE}), \
                 patch.object(ci, 'tagged_mode', return_value=True), \
@@ -3522,8 +3713,12 @@ class TaggedCallerTest(unittest.TestCase):
         with patch.object(ci, 'tagged_mode', return_value=True), \
                 patch.object(ci, 'workflow_run', return_value=producer_run()), \
                 patch.object(ci, 'tagged_baseline_evidence', return_value=({}, ('binding',))) as evidence, \
-                patch.object(ci, 'tagged_baseline_scope') as scope:
-            state, metrics = fixture.verify(fixture.record())
+                patch.object(ci, 'tagged_baseline_scope') as scope, \
+                patch.object(ci, '_tag_main', return_value=MAIN), \
+                patch.object(cloud, 'now', return_value=cloud.stamp('2026-12-15T12:40:00Z')):
+            with self.trusted_origin():
+                state, metrics = fixture.verify(fixture.record(identity={'trusted': self.CODE}),
+                                                trusted_sha=self.CODE)
             self.assertEqual(state['baseline'], 'A' * 12)
             self.assertEqual(metrics.call_count, 1)
             self.assertEqual(evidence.call_count, 1)
@@ -3555,10 +3750,14 @@ class TaggedCallerTest(unittest.TestCase):
     def test_tagged_main_red_gate_does_not_write_a_baseline(self):
         fixture = TrustedMeasurementTest()
         with patch.object(ci, 'tagged_mode', return_value=True), \
-                patch.object(ci, 'tagged_scan_baseline', return_value=None):
+                patch.object(ci, 'tagged_scan_baseline', return_value=None), \
+                patch.object(ci, '_tag_main', return_value=MAIN), \
+                patch.object(cloud, 'now', return_value=cloud.stamp('2026-12-15T12:40:00Z')):
             with self.assertRaisesRegex(PublishError, 'quality gate did not pass'):
-                fixture.scan_with_gate('ERROR', main=True)
-            status, out, kept, _ = fixture.scan_with_gate('OK', main=True)
+                with self.trusted_origin():
+                    fixture.scan_with_gate('ERROR', main=True, trusted_sha=self.CODE)
+            with self.trusted_origin():
+                status, out, kept, _ = fixture.scan_with_gate('OK', main=True, trusted_sha=self.CODE)
             self.assertEqual((status, out, kept['main']), (0, {'baseline': 'written'}, MAIN))
 
     def test_tagged_skip_never_emits_a_retry_or_success(self):
@@ -3568,17 +3767,6 @@ class TaggedCallerTest(unittest.TestCase):
                 ci.main(['prepare', '--input', 'in', '--work', 'w'])
             self.assertEqual(outputs(root), {})
 
-import copy as CE_BASE_copy
-import datetime as CE_BASE_datetime
-import tempfile as CE_BASE_tempfile
-from pathlib import Path as CE_BASE_Path
-from types import SimpleNamespace as CE_BASE_Namespace
-import unittest as CE_BASE_unittest
-from unittest.mock import patch as CE_BASE_patch
-
-import sonar_ci as CE_BASE_ci
-import sonar_cloud as CE_BASE_cloud
-import sonar_checkout as CE_BASE_checkout
 
 
 CE_BASE_CODE = 'f' * 40
@@ -3803,7 +3991,7 @@ class CETaggedBaselineTest(CE_BASE_unittest.TestCase):
         with CE_BASE_patch.object(CE_BASE_ci, 'scratch', return_value=self.fixture.root / 'main-scratch') as scratch, \
                 CE_BASE_patch.object(CE_BASE_checkout, 'checkout', return_value=(tree, {}, CE_BASE_MAIN)) as checkout, \
                 CE_BASE_patch.object(CE_BASE_ci, 'baseline_measures') as measures:
-            CE_BASE_ci.tagged_baseline_scope(self.fixture.opts, self.fixture.state, self.fixture.record)
+            CE_BASE_ci.tagged_baseline_scope(self.fixture.state, self.fixture.record)
         scratch.assert_called_once_with('sonar-baseline-source')
         checkout.assert_called_once_with(self.fixture.root / 'main-scratch',
                 CE_BASE_checkout.Revision(CE_BASE_MAIN, CE_BASE_MAIN), base_moved_ok=False)
@@ -3817,7 +4005,7 @@ class CETaggedBaselineTest(CE_BASE_unittest.TestCase):
         with CE_BASE_patch.object(CE_BASE_ci, 'scratch', return_value=self.fixture.root / 'main-scratch'), \
                 CE_BASE_patch.object(CE_BASE_checkout, 'checkout', return_value=(self.fixture.root, {}, CE_BASE_OTHER)):
             with self.assertRaises(CE_BASE_ci.PublishError):
-                CE_BASE_ci.tagged_baseline_scope(self.fixture.opts, self.fixture.state, self.fixture.record)
+                CE_BASE_ci.tagged_baseline_scope(self.fixture.state, self.fixture.record)
 
 
     def test_artifact_pair_without_named_main_baseline_is_ineligible(self):
@@ -3895,3 +4083,7 @@ class TaggedWorkflowContractTest(unittest.TestCase):
                          "${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}")
         self.assertEqual(uploads[1]['with']['name'], 'sonar-baseline-${{ steps.prepare.outputs.main }}')
         self.assertIn('refs/tags/' + ci.BOOTSTRAP_TAG, uploads[1]['if'])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -287,6 +287,15 @@ def _tag_main():
     return _tag_sha(main['object'].get('sha'))
 
 
+def tagged_checkpoint(base=None):
+    """Close a tagged phase boundary after its work, checking time after any ref read."""
+    if not tagged_mode():
+        return
+    if base is not None and _tag_main() != base:
+        fail('The tagged main changed during preparation or publication')
+    _tag_window()
+
+
 def tagged_context(trusted_head, issuer_id=None):
     """Return (P*, current M, ORIGINAL B id, ORIGINAL B created_at), never a local allocation grant.
 
@@ -314,7 +323,9 @@ def tagged_context(trusted_head, issuer_id=None):
         if issuer['id'] != issuer_id or _tag_stamp(issuer['created_at']) > _tag_stamp(current['created_at']):
             fail('Bootstrap original issuer differs')
         _tag_workflow(issuer)
-    return code, _tag_main(), issuer['id'], issuer['created_at']
+    main = _tag_main()
+    _tag_window()
+    return code, main, issuer['id'], issuer['created_at']
 
 
 def _tag_producer_row(run, number):
@@ -411,6 +422,7 @@ def tagged_producer(context, producer_id, expected=None):
     if expected is not None and (type(expected) is not tuple or expected != witness
                                  or any(type(a) is not type(b) for a, b in zip(expected, witness))):
         fail('Bootstrap original request witness changed')
+    _tag_window()
     return run, witness
 
 
@@ -439,6 +451,7 @@ def workflow_run():
             or not SHA.fullmatch(run['head_sha']) or not isinstance(run['id'], int)
             or run['repository']['full_name'] != checkout.REPOSITORY):
         fail('The triggering run is not a successful producer run in this repository')
+    tagged_checkpoint()
     return run
 
 
@@ -492,12 +505,16 @@ def tagged_revision(run, base, number):
     if fresh['event'] == 'push':
         if number is not None or fresh['head_branch'] != 'main' or fresh['head_sha'] != base:
             fail('A tagged push must name the exact current main')
-        return checkout.resolve(cloud.github, base, base)
+        revision = checkout.resolve(cloud.github, base, base)
+        tagged_checkpoint(base)
+        return revision
     if type(number) is not int or number < 1:
         fail('A tagged pull request producer must name its pull request')
     revision = checkout.resolve(cloud.github, fresh['head_sha'], base, number, pr_base_current=False)
-    if revision.repository != fresh['head_repository']['full_name']:
-        fail('The tagged pull request head repository differs from its producer')
+    if (revision.repository != fresh['head_repository']['full_name']
+            or revision.branch != fresh['head_branch']):
+        fail('The tagged pull request head repository or branch differs from its producer')
+    tagged_checkpoint(base)
     return revision
 
 
@@ -542,11 +559,12 @@ def validate(opts):
     if meta['event'] != run['event'] or meta['head_sha'] != run['head_sha']:
         fail('Request metadata does not match the producer run')
     revision = revision_for(run, base, meta['pr'])
-    repo, env, merge_base = checkout.checkout(scratch('sonar-validate'), revision, base_moved_ok=True)
+    repo, env, merge_base = checkout.checkout(scratch('sonar-validate'), revision, base_moved_ok=not tagged_mode())
     if (repo / PROPERTIES).exists():
         fail('The analyzed tree has its own sonar-project.properties')
     assets = coverage.checkout_generic_assets(opts.trusted) if coverage.GENERIC_COHORTS else None
     config = SETTINGS.read_bytes() if assets is not None else None
+    tagged_checkpoint(base)
     report = measure(repo, assets=assets, trusted_settings=config) if config is not None else measure(repo, assets=assets)
     opts.output.mkdir(mode=0o700)
     (opts.output / REPORT).write_bytes(report.xml)
@@ -565,9 +583,12 @@ def validate(opts):
     }
     if assets is not None:
         receipt['coverage_inputs'] = {'assets': dict(assets.digests), 'settings': sha256(config).hexdigest()}
+    tagged_checkpoint(base)
     write_json(opts.output / RECEIPT, receipt)
+    tagged_checkpoint()
     output('target', revision.number or 'main')
     output('head', revision.head)
+    tagged_checkpoint()
     print(f'Measured the {run["event"]} revision {revision.head} against main {base}.')
 
 
@@ -638,6 +659,16 @@ def prepared_identity(base):
 
 def state_keys():
     return STATE_KEYS | {'staged_scanner'} if coverage.GENERIC_COHORTS else STATE_KEYS
+
+
+def tagged_state(opts, receipt, state, *, require_baseline=False):
+    """Authenticate the real checkout and the same measured main at a later tagged phase."""
+    if not tagged_mode():
+        return
+    if receipt['base'] != state['base'] or bind_main(opts.trusted) != state['base']:
+        fail('The tagged state or trusted checkout differs from the validated main')
+    if require_baseline and receipt['pr'] is not None and not state['baseline_run']:
+        fail('The tagged pull request has no baseline issuer')
 
 
 def active_scanner_hashes(receipt):
@@ -785,7 +816,7 @@ def tagged_baseline_evidence(opts, state, record):
     return receipt, (binding, artifacts[0], artifacts[1], sha256(json_bytes(receipt)).hexdigest())
 
 
-def tagged_baseline_scope(opts, state, record):
+def tagged_baseline_scope(state, record):
     """Baseline phase only: inventory actual M once under the existing trusted harness."""
     code, base = state['identity']['trusted'], state['base']
     _tagged_baseline_context(code, base, state['baseline_run'])
@@ -844,34 +875,39 @@ def find_baseline(base, wait=BASELINE_WAIT):
 
 
 def prepare(opts):
-    """Bind the scan to a main. A PR binds to the newest main now, not the one validate saw.
+    """Bind an ordinary PR to the newest main; tagged recovery keeps its validated main.
 
     A PR's coverage does not depend on main, and its new lines are counted from its merge base,
     so the scan can use any main that contains the validated one and keeps that merge base. That
     main's own run must have published its baseline (`baseline` checks it was made by the same
-    harness). A main run analyzes exactly its own commit.
+    harness). A main run analyzes exactly its own commit. Tagged recovery refuses movement.
     """
     run = workflow_run()
     receipt = load_receipt(opts.input, run)
     bound = bind_main(opts.trusted)
     if receipt['base'] != bound:
         fail('The receipt was validated against another main')
-    base = bound if receipt['pr'] is None else checkout.main_at_or_after(cloud.github, bound)
+    tagged = tagged_mode()
+    base = bound if tagged or receipt['pr'] is None else checkout.main_at_or_after(cloud.github, bound)
     revision = receipt_revision(receipt, base)
     if revision_for(run, base, receipt['pr']) != revision:
         fail('GitHub no longer matches the validated revision')
     opts.work.mkdir(mode=0o700)
-    _, _, merge_base = checkout.checkout(opts.work, revision, base_moved_ok=True)
+    _, _, merge_base = checkout.checkout(opts.work, revision, base_moved_ok=not tagged)
     if merge_base != receipt['merge_base']:
         raise Skip('Main moved into the pull request merge base; a retry measures it again', retry=True)
+    tagged_checkpoint(base)
     state = {'schema': 1, 'run_id': run['id'], 'base': base, 'identity': prepared_identity(base),
              'policy': current_policy(), 'baseline_run': find_baseline(base) if revision.number else None,
              'baseline': None}
     if coverage.GENERIC_COHORTS:
         state['staged_scanner'] = stage_active_scanner(opts.work, opts.input, receipt)
+    tagged_checkpoint(base)
     write_json(opts.work / STATE, state)
+    tagged_checkpoint()
     output('main', base)
     output('baseline-run', state['baseline_run'] or '')
+    tagged_checkpoint()
 
 
 def baseline(opts):
@@ -879,6 +915,7 @@ def baseline(opts):
     run = workflow_run()
     receipt = load_receipt(opts.input, run)
     state = read_json(opts.work / STATE, RECEIPT_LIMIT, state_keys())
+    tagged_state(opts, receipt, state)
     if state['run_id'] != run['id'] or receipt['pr'] is None or state['baseline_run'] is None:
         fail('No pull request baseline is expected for this run')
     exact_files(opts.baseline, (BASELINE,))
@@ -896,14 +933,16 @@ def baseline(opts):
         fail('The main baseline was not published by this trusted code and policy')
     if tagged_mode():
         tagged_baseline_evidence(opts, state, record)
-        tagged_baseline_scope(opts, state, record)
+        tagged_baseline_scope(state, record)
     else:
         baseline_measures(opts.trusted, base == receipt['base'], record['measures'])
     published_is_bound(base, record['analysis'])
     cloud.verify_metrics(checkout.Revision(base, base), record['measures'], set(record['measures']))
     published_is_bound(base, record['analysis'])
+    tagged_checkpoint(base)
     state['baseline'] = record['analysis']
     write_json(opts.work / STATE, state)
+    tagged_checkpoint()
 
 
 def baseline_measures(trusted, same_tree, measures):
@@ -1014,6 +1053,7 @@ def scan(opts):
             staged = prepared_scanner(state)
             receipt = receipt_metadata(opts.input, run, digest=staged['receipt'])
             inputs = opts.work / 'inputs'
+        tagged_state(opts, receipt, state, require_baseline=True)
         revision = receipt_revision(receipt, state['base'])
         if state['run_id'] != run['id'] or (revision.number and not state['baseline']):
             fail('This run has no verified main baseline')
@@ -1030,22 +1070,28 @@ def scan(opts):
             since = cloud.now()
             if generic and sandbox.scanner_inputs(inputs, active_scanner_hashes(receipt)) != staged['inputs']:
                 fail('The prepared scanner input identities changed')
-            result = sandbox.scanner(store, opts.work / 'source', inputs, scanner_properties(revision), token)
+            properties = scanner_properties(revision)
+            tagged_checkpoint(revision.base)
+            result = sandbox.scanner(store, opts.work / 'source', inputs, properties, token)
+        tagged_checkpoint()
         outcome = cloud.confirm(revision, result, since, receipt['counts'], set(receipt['required']),
                                 previous, receipt['new_coverable'], ce_credential=token)
     finally:
         del token
     admitted(run, receipt, state, revision)
     require_tagged_baseline(opts, state, baseline_binding)
+    tagged_checkpoint(revision.base)
     print(json.dumps({'head': revision.head, 'base': revision.base, 'pr': revision.number,
                       'result': outcome}, sort_keys=True))
     if revision.number is None:
         require_tagged_main_gate(outcome)
         opts.output.mkdir(mode=0o700)
+        tagged_checkpoint()
         write_json(opts.output / BASELINE, {
             'schema': 1, 'main': revision.base, 'identity': state['identity'], 'policy': state['policy'],
             'task': outcome['task'], 'analysis': outcome['analysis'], 'date': outcome['date'],
             'measures': outcome['measures']})
+        tagged_checkpoint()
         output('baseline', 'written')
         # The baseline proves which analysis is main's latest and what it imported, not that
         # main's gate passed. A failing main gate must not stop every PR from publishing; Sonar's
@@ -1053,7 +1099,9 @@ def scan(opts):
         if outcome['gate'] != 'OK':
             print(f"::warning::Main quality gate is {outcome['gate']}. Coverage was published and the "
                   'baseline kept. See the Sonar check on this commit.')
+        tagged_checkpoint()
         return 0
+    tagged_checkpoint()
     return int(outcome['gate'] != 'OK')
 
 

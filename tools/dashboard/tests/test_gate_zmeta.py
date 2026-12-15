@@ -112,7 +112,7 @@ class CommandLine(unittest.TestCase):
         d = self.tmp()
         (d / '.github' / 'workflows').mkdir(parents=True)
         (d / '.github' / 'workflows' / 'dashboard.yml').write_text('name: x\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs: {}\n')
-        (d / gate.CI_BASELINES_PATH).write_bytes(gate_support.CI_BASELINES)
+        gate_support.write_ci_baseline_fixture(d)
         code, out, _ = cli('workflow-pin', '--dir', str(d), '--template', str(d / 'missing.template'))
         self.assertEqual(code, 2)
         self.assertIn('CANNOT-CHECK', out)
@@ -168,7 +168,7 @@ class CommandLine(unittest.TestCase):
         (d / '.github' / 'workflows').mkdir(parents=True)
         text = gate_support.good_dashboard_yml()
         (d / '.github' / 'workflows' / 'dashboard.yml').write_text(text)
-        (d / gate.CI_BASELINES_PATH).write_bytes(gate_support.CI_BASELINES)
+        gate_support.write_ci_baseline_fixture(d)
         (d / 'tools' / 'dashboard').mkdir(parents=True)
         template = d / 'tools' / 'dashboard' / 'dashboard.yml.template'
         template.write_text(gate.mask_workflow(text)[0] + '# drift\n')
