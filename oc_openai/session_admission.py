@@ -109,6 +109,331 @@ class _WatcherOutcome:
             self.interruption = None
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _WatcherSettlement:
+    cancelled: bool
+    session_returned: bool = True
+
+
+def _empty_watcher(channel):
+    return (channel._watcher is None and channel._retained_watcher is None
+            and channel._watcher_outcome is None and channel._retained_outcome is None
+            and channel._watcher_start_succeeded is False and channel._watcher_unsettled is False)
+
+
+def _original_events(channel):
+    return (channel.cancelled is channel._original_cancelled
+            and channel._finished is channel._original_finished)
+
+
+class _WatcherClaim:
+    """One creator. Denial prevents evidence but never disposes of a live worker."""
+
+    def __init__(self, channel, owner):
+        self._lock = threading.Lock()
+        self.pid = os.getpid()
+        self.ident = threading.get_ident()
+        self.channel = channel
+        self.owner = owner
+        self.cancelled = channel.cancelled
+        self.finished = channel._finished
+        self.worker = self.outcome = None
+        self.phase = "pristine"
+        self.denied = self.taken = self.active = False
+        self.attempted = self.permit = self.settling = self.cleared = False
+
+    def creator(self):
+        if os.getpid() != self.pid:
+            raise AdmissionChannel._watcher_refusal()
+        if threading.current_thread() is not threading.main_thread() or threading.get_ident() != self.ident:
+            with self._lock:
+                self.denied = True
+            raise AdmissionChannel._watcher_refusal()
+
+    def _detach(self):
+        # Keep the dropped objects alive until the lock has been released.
+        with self._lock:
+            held = (self.owner, self.channel, self.worker, self.outcome, self.finished, self.cancelled)
+            self.owner = self.channel = self.worker = self.outcome = self.finished = self.cancelled = None
+        del held
+
+    def invalidate(self):
+        self.creator()
+        with self._lock:
+            self.denied = True
+            active = self.active
+        if not active:
+            self._detach()
+
+    def refuse(self):
+        self.invalidate()
+        raise AdmissionChannel._watcher_refusal()
+
+    def bound(self, channel):
+        return (channel is self.channel and channel._original_claim is self and getattr(channel, "_claim", None) is self
+                and _original_events(channel) and channel.cancelled is self.cancelled
+                and channel._finished is self.finished)
+
+    def require(self, channel, expected, target=None):
+        self.creator()
+        valid = self.bound(channel)
+        with self._lock:
+            if valid and self.phase == expected and not self.denied:
+                if target is not None:
+                    self.phase = target
+                return
+        self.refuse()
+
+    def enter(self, channel, owner, prepare_route):
+        self.creator()
+        if (self.active or owner is not self.owner or prepare_route is not None
+                or not _empty_watcher(channel) or not self.bound(channel)
+                or self.finished.is_set() or self.cancelled.is_set()):
+            self.refuse()
+        self.require(channel, "pristine", "entered")
+        self.active = True
+
+    def leave(self):
+        with self._lock:
+            self.active = False
+            detach = self.denied or self.phase != "restored"
+        if detach:
+            self.invalidate()
+
+    def reading(self, channel):
+        self.require(channel, "reading")
+        if self.cancelled.is_set() or self.finished.is_set() or not _empty_watcher(channel):
+            self.refuse()
+
+    def start(self, channel):
+        self.require(channel, "validated", "starting")
+        if not _empty_watcher(channel) or self.finished.is_set() or self.cancelled.is_set():
+            self.refuse()
+        self.outcome = _WatcherOutcome()
+        self.worker = threading.Thread(
+            target=channel._watch_marked, args=(self.outcome, self.finished, self.cancelled),
+            name="oc-launch-owner", daemon=True,
+        )
+        self.outcome.watcher = self.worker
+        self.require(channel, "starting")
+        if not _empty_watcher(channel) or self.finished.is_set() or self.cancelled.is_set():
+            self.refuse()
+        channel._watcher, channel._watcher_outcome = self.worker, self.outcome
+        self.require(channel, "starting", "watching")
+        self._start_worker()
+        channel._retained_watcher = self.worker
+        channel._retained_outcome = self.outcome
+        channel._watcher_start_succeeded = True
+        if not self._pair(channel) or not self._published(channel):
+            self.refuse()
+        self.require(channel, "watching", "started")
+
+    def _start_worker(self):
+        # From here even a lost start return needs bounded settlement.
+        self.attempted = True
+        self.worker.start()
+
+    def _pair(self, channel):
+        return (self.bound(channel) and self.worker is not None and self.worker is channel._watcher
+                and type(self.outcome) is _WatcherOutcome and self.outcome is channel._watcher_outcome
+                and self.outcome.watcher is self.worker and channel._watcher_unsettled is False)
+
+    def _published(self, channel):
+        return (channel._retained_watcher is self.worker and channel._retained_outcome is self.outcome
+                and channel._watcher_start_succeeded is True)
+
+    def _prefix(self, channel):
+        # Only prefixes of the three ordered publication stores in start().
+        worker, outcome = channel._retained_watcher, channel._retained_outcome
+        if self.phase == "started" or channel._watcher_start_succeeded is not False:
+            return self._published(channel)
+        if worker is None:
+            return outcome is None
+        return worker is self.worker and (outcome is None or outcome is self.outcome)
+
+    def _intact(self, channel):
+        if self.denied or not self.bound(channel) or self.finished.is_set():
+            return False
+        if self.phase in ("entered", "reading", "decoded", "validated"):
+            return self.worker is None and _empty_watcher(channel)
+        return (self.phase == "started" and self._pair(channel) and self._published(channel)
+                and not self.outcome.failed.is_set())
+
+    def _healthy(self, channel):
+        return (self._intact(channel) and not self.cancelled.is_set()
+                and not channel._watcher_unavailable() and self._intact(channel))
+
+    def checkpoint(self, channel):
+        cancelled = self.cancelled
+        if cancelled is None:
+            self.refuse()
+        healthy = self._healthy(channel)
+        if healthy and not cancelled.is_set():
+            missing = channel._owner_missing() or select.select([channel.reader], [], [], 0)[0]
+            healthy = self._healthy(channel)
+            if healthy and not missing and not cancelled.is_set():
+                return
+        if not self._intact(channel):
+            self.invalidate()
+        cancelled.set()
+        raise LaunchRefusedError("launch_owner_lost", "Managed launch cancelled or owner channel closed.")
+
+    def quarantine(self, channel):
+        self.invalidate()
+        channel._watcher_unsettled = True
+        try:
+            self.cancelled.set()
+        finally:
+            if self.outcome is not None:
+                self.outcome.abandon_interruption()
+
+    def _verified(self, channel):
+        return (self.bound(channel) and self.attempted and self.settling
+                and self.finished.is_set() and self.worker.is_alive() is False
+                and self.outcome.watcher is self.worker and self.outcome.completed.is_set()
+                and not self.outcome.failed.is_set() and self.outcome._control_closed is True
+                and self.outcome.interruption is None and self.bound(channel))
+
+    def _idle(self, channel):
+        if (getattr(channel, "_claim", None) is not self or not _original_events(channel)
+                or not _empty_watcher(channel) or self.permit):
+            self.refuse()
+        if self.cleared:
+            return
+        if self.phase == "pristine" and not self.active and not self.denied and self.bound(channel):
+            self.cleared = True
+            self.invalidate()
+            return
+        self.refuse()
+
+    def finish(self, channel):
+        self.creator()
+        if self.cleared or not self.active:
+            return self._idle(channel)
+        if not self.permit:
+            if self.outcome is not None:
+                self.quarantine(channel)
+            self.refuse()
+        self.permit = False
+        self.settling = True
+        if self.phase in ("entered", "reading", "decoded", "validated"):
+            if not self.bound(channel) or not _empty_watcher(channel):
+                self.refuse()
+            self.phase = "cold"
+            return
+        self._join(channel)
+
+    def _join(self, channel):
+        if not self.attempted or not self._pair(channel) or not self._prefix(channel):
+            self.refuse()
+        channel._settle_watcher(self.worker, channel._retained_watcher, self.outcome, channel._retained_outcome)
+        if (self.phase != "started" or not self._verified(channel)
+                or not self._pair(channel) or not self._published(channel)):
+            self.refuse()
+        self.phase = "joined"
+        channel._clear_watcher()
+
+    def settle(self, channel, status, unwinding):
+        try:
+            self.permit = True
+            try:
+                channel.finish()
+            finally:
+                self.permit = False
+            self._confirm_finish(channel, status, unwinding)
+        except BaseException:
+            with suppress(BaseException):
+                if self.phase in ("starting", "watching", "started", "joined"):
+                    self.quarantine(channel)
+                else:
+                    self.invalidate()
+            raise
+
+    def _confirm_finish(self, channel, status, unwinding):
+        if not self.settling or not self.bound(channel) or not _empty_watcher(channel):
+            self.refuse()
+        if self.phase == "cold":
+            self.cleared = True
+            self.invalidate()
+            if unwinding or (type(status) is int and status != 0):
+                return
+            self.refuse()
+        if self.phase != "joined" or not self._verified(channel):
+            self.refuse()
+        self.cleared = True
+        self.require(channel, "joined", "verified")
+
+    def restored(self, channel, status, replaced):
+        if self.phase == "cold":
+            return
+        if (replaced or type(status) is not int or not self.cleared or not _empty_watcher(channel)
+                or not self._verified(channel)):
+            self.refuse()
+        self.require(channel, "verified", "restored")
+
+    def _reserve(self):
+        with self._lock:
+            eligible = not self.taken and not self.denied and self.phase == "restored" and not self.active
+            self.taken = True
+            if eligible:
+                return (self.channel, self.owner, self.worker, self.outcome, self.finished, self.cancelled)
+        self.refuse()
+
+    def _spend(self, snapshot):
+        channel, owner, worker, outcome, finished, cancelled = snapshot
+        with self._lock:
+            if (self.taken and not self.denied and self.phase == "restored" and not self.active
+                    and self.channel is channel and self.owner is owner and self.worker is worker
+                    and self.outcome is outcome and self.finished is finished and self.cancelled is cancelled):
+                self.phase = "spent"
+                # The snapshot keeps all objects alive until after the lock is released.
+                self.owner = self.channel = self.worker = self.outcome = self.finished = self.cancelled = None
+                return
+        self.refuse()
+
+    def take(self, channel, owner):
+        self.creator()
+        try:
+            snapshot = self._reserve()
+            if (owner is not self.owner or channel is not self.channel or not self.cleared
+                    or not _empty_watcher(channel) or not self._verified(channel)):
+                self.refuse()
+            cancelled = self.cancelled.is_set()
+            if type(cancelled) is not bool or not self.bound(channel) or not _empty_watcher(channel):
+                self.refuse()
+            self._spend(snapshot)
+            return _WatcherSettlement(cancelled)
+        except BaseException:
+            with suppress(BaseException):
+                self.invalidate()
+            raise
+
+
+def _mark_ordinary_watcher(channel, owner):
+    if (type(channel) is not AdmissionChannel or owner is None or channel._used
+            or threading.current_thread() is not threading.main_thread()
+            or channel._original_claim is not None or channel._claim is not None
+            or not _original_events(channel) or channel.cancelled is channel._finished
+            or type(channel.cancelled) is not threading.Event or type(channel._finished) is not threading.Event
+            or channel.cancelled.is_set() or channel._finished.is_set() or not _empty_watcher(channel)):
+        raise AdmissionChannel._watcher_refusal()
+    claim = _WatcherClaim(channel, owner)
+    channel._original_claim = channel._claim = claim
+    return claim
+
+
+def _channel_use(channel):
+    if type(channel) is not AdmissionChannel:
+        return None
+    claim = channel._original_claim
+    if claim is not None:
+        claim.creator()
+        if getattr(channel, "_claim", None) is not claim:
+            claim.refuse()
+    channel._used = True
+    return claim
+
+
 class AdmissionChannel:
     """Receive two delimited frames, then require a live, silent owner until exit."""
 
@@ -118,6 +443,9 @@ class AdmissionChannel:
         self.parent = parent
         self.cancelled = threading.Event()
         self._finished = threading.Event()
+        self._original_finished, self._original_cancelled = self._finished, self.cancelled
+        self._claim = self._original_claim = None
+        self._used = False
         self._watcher = None
         self._retained_watcher = None
         self._watcher_outcome: _WatcherOutcome | None = None
@@ -145,6 +473,9 @@ class AdmissionChannel:
                 or watcher.is_alive() is not True)
 
     def checkpoint(self):
+        claim = _channel_use(self)
+        if claim is not None:
+            return claim.checkpoint(self)
         if (self.cancelled.is_set() or self._watcher_unavailable() or self._owner_missing()
                 or select.select([self.reader], [], [], 0)[0] or self.cancelled.is_set()
                 or self._watcher_unavailable()):
@@ -152,16 +483,44 @@ class AdmissionChannel:
             raise LaunchRefusedError("launch_owner_lost", "Managed launch cancelled or owner channel closed.")
 
     def read_frame(self, deadline: float):
+        claim = _channel_use(self)
+        if claim is None:
+            return self._read_frame(deadline, None)
+        try:
+            claim.require(self, "entered", "reading")
+            frame = self._read_frame(deadline, claim)
+            claim.reading(self)
+            claim.require(self, "reading", "decoded")
+            return frame
+        except BaseException:
+            with suppress(BaseException):
+                if claim.cancelled is not None:
+                    claim.cancelled.set()
+                claim.invalidate()
+            raise
+
+    def _frame_chunk(self, remaining, size, claim):
+        if claim is not None:
+            claim.reading(self)
+        if self._owner_missing():
+            return b""
+        if claim is not None:
+            claim.reading(self)
+        if not select.select([self.reader], [], [], min(remaining, 0.1))[0]:
+            return None
+        if claim is not None:
+            claim.reading(self)
+        return os.read(self.reader, min(4096, MAX_FRAME + 1 - size))
+
+    def _read_frame(self, deadline, claim):
+        source = self if claim is None else claim
         buffered = bytearray()
-        while not self.cancelled.is_set() and (remaining := deadline - time.monotonic()) > 0:
-            if self._owner_missing():
-                self.cancelled.set()
-                break
-            if not select.select([self.reader], [], [], min(remaining, 0.1))[0]:
+        while not source.cancelled.is_set() and (remaining := deadline - time.monotonic()) > 0:
+            chunk = self._frame_chunk(remaining, len(buffered), claim)
+            if chunk is None:
                 continue
-            chunk = os.read(self.reader, min(4096, MAX_FRAME + 1 - len(buffered)))
             if not chunk:
-                self.cancelled.set()
+                source.cancelled.set()
                 break
             buffered.extend(chunk)
             if len(buffered) > MAX_FRAME:
@@ -175,6 +534,9 @@ class AdmissionChannel:
         raise LaunchRefusedError("launch_interrupted", "Managed launch cancelled or preparation timed out.")
 
     def acknowledge(self, message: bytes, *, final: bool = False):
+        claim = _channel_use(self)
+        if claim is not None:
+            claim.refuse()
         self.checkpoint()
         if not select.select([], [self.writer], [], 0)[1]:
             raise ValueError("Managed launch acknowledgment channel unavailable")
@@ -184,6 +546,9 @@ class AdmissionChannel:
             os.close(self.writer)
 
     def watch_owner(self):
+        claim = _channel_use(self)
+        if claim is not None:
+            return claim.start(self)
         if self._watcher is not None or self._watcher_unavailable():
             raise self._watcher_refusal()
         self._finished.clear()
@@ -197,6 +562,21 @@ class AdmissionChannel:
         self._retained_watcher = watcher
         self._retained_outcome = outcome
         self._watcher_start_succeeded = True
+
+    def _watch_marked(self, outcome, finished, cancelled):
+        with suppress(BaseException):
+            try:
+                while not finished.is_set() and not cancelled.is_set():
+                    if self._owner_missing() or select.select([self.reader], [], [], 0.1)[0]:
+                        cancelled.set()
+                        break
+                outcome.completed.set()
+            except BaseException as error:
+                try:
+                    outcome.record_failure(error)
+                finally:
+                    cancelled.set()
+                raise
 
     def _watch_owner_until_finished(self, outcome: _WatcherOutcome) -> None:
         # The caller consumes a recorded control interruption at bounded settlement.
@@ -244,6 +624,9 @@ class AdmissionChannel:
                 outcome.abandon_interruption()
 
     def finish(self):
+        claim = _channel_use(self)
+        if claim is not None:
+            return claim.finish(self)
         watcher, retained = self._watcher, self._retained_watcher
         outcome, retained_outcome = self._watcher_outcome, self._retained_outcome
         if watcher is None:
@@ -256,11 +639,17 @@ class AdmissionChannel:
         except BaseException as error:
             cleanup_guard = nullcontext() if isinstance(error, Exception) else suppress(BaseException)
             with cleanup_guard:
-                if retained is None and retained_outcome is None:
+                incomplete = (retained is watcher and self._watcher is watcher
+                              and self._watcher_outcome is outcome and self._retained_watcher is watcher
+                              and self._retained_outcome is None)
+                if retained_outcome is None and (retained is None or incomplete):
                     self._latch_failed_settlement(watcher, outcome)
                 else:
                     self._latch_failed_settlement(retained, retained_outcome)
             raise
+        self._clear_watcher()
+
+    def _clear_watcher(self):
         self._retained_watcher = None
         self._watcher = None
         self._watcher_outcome = None
@@ -566,19 +955,43 @@ def run_admission_session(
     ordinary_owner: OrdinaryAdmissionOwner | None = None,
 ) -> int:
     """Run admission with optional private host composition."""
+    claim = _channel_use(channel)
+    if claim is None:
+        return _session_with_handlers(channel, terminal, prepare_route, ordinary_owner, None)
+    try:
+        claim.enter(channel, ordinary_owner, prepare_route)
+        try:
+            return _session_with_handlers(channel, terminal, prepare_route, ordinary_owner, claim)
+        finally:
+            claim.leave()
+    except BaseException:
+        with suppress(BaseException):
+            claim.invalidate()
+        raise
+
+
+def _admission_status(channel, terminal, prepare_route, ordinary_owner):
+    try:
+        return _run_admission_session(channel, terminal, prepare_route=prepare_route, ordinary_owner=ordinary_owner)
+    except (ValueError, OSError):
+        terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
+        return 1
+    except Exception as error:
+        return broker._report_session_error(terminal, error)
+
+
+def _session_with_handlers(channel, terminal, prepare_route, ordinary_owner, claim):
+    cancelled = claim.cancelled if claim is not None else None
+
     def cancel(_signal, _frame):
-        channel.cancelled.set()
+        (cancelled if claim is not None else channel.cancelled).set()
 
     replaced = _install_signal_handlers((signal.SIGINT, signal.SIGTERM, signal.SIGHUP), cancel)
-    primary = None
+    primary = status = None
+    returned = settled = False
     try:
-        try:
-            return _run_admission_session(channel, terminal, prepare_route=prepare_route, ordinary_owner=ordinary_owner)
-        except (ValueError, OSError):
-            terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
-            return 1
-        except Exception as error:
-            return broker._report_session_error(terminal, error)
+        status = _admission_status(channel, terminal, prepare_route, ordinary_owner)
+        returned = True
     except BaseException as error:
         if not isinstance(error, Exception):
             primary = error
@@ -586,7 +999,11 @@ def run_admission_session(
     finally:
         try:
             with _preserve_admission_control(primary, "Managed launch watcher settlement failed."):
-                channel.finish()
+                if claim is None:
+                    channel.finish()
+                else:
+                    claim.settle(channel, status, not returned)
+                    settled = True
         except BaseException as error:
             if not isinstance(error, Exception):
                 primary = error
@@ -594,9 +1011,22 @@ def run_admission_session(
         finally:
             try:
                 with _preserve_admission_control(primary, "Managed launch signal handler restoration failed."):
-                    _restore_signal_handlers(replaced)
+                    _restore_session(channel, replaced, claim, settled and returned, status)
             finally:
                 primary = None
+    return status
+
+
+def _restore_session(channel, replaced, claim, verified, status):
+    try:
+        _restore_signal_handlers(replaced)
+        if verified:
+            claim.restored(channel, status, replaced)
+    except BaseException:
+        if claim is not None:
+            with suppress(BaseException):
+                claim.invalidate()
+        raise
 
 
 def _install_signal_handlers(signals, handler):
@@ -831,6 +1261,7 @@ def _require_current_ordinary_owner(owner, binding, deadline):
 
 
 def _run_ordinary_admission(intent, owner, channel, terminal, deadline):
+    claim = _channel_use(channel)
     _require_ordinary_window(channel, terminal, deadline)
     frozen_intent = tuple(sorted(intent.items()))
     binding = _call_ordinary_owner(owner, "bind", frozen_intent, deadline)
@@ -839,9 +1270,12 @@ def _run_ordinary_admission(intent, owner, channel, terminal, deadline):
     reader = OrdinaryDiscoveryReader(
         config=binding.config, policy=binding.policy, authority=_PinnedDiscoveryAuthority(binding, deadline),
     )
+    if claim is not None:
+        claim.require(channel, "started")
+        channel.checkpoint()
     result = build_stock_discovery_config(
         reader, placement=binding.placement, deadline=deadline, provider_filter=intent["provider_filter"],
-        saved_row=binding.saved_row, cancelled=channel.cancelled,
+        saved_row=binding.saved_row, cancelled=channel.cancelled if claim is None else claim.cancelled,
     )
     _require_ordinary_window(channel, terminal, deadline)
     _require_current_ordinary_owner(owner, binding, deadline)
@@ -854,7 +1288,10 @@ def _run_admission_session(channel, terminal, *, prepare_route=None, ordinary_ow
     if prepare_route is not None and ordinary_owner is not None:
         raise _ordinary_owner_refusal()
     deadline = time.monotonic() + ADMISSION_SECONDS
+    claim = _channel_use(channel)
     intent = _validate_intent(channel.read_frame(deadline))
+    if claim is not None:
+        claim.require(channel, "decoded", "validated")
     channel.watch_owner()
     if ordinary_owner is not None:
         return _run_ordinary_admission(intent, ordinary_owner, channel, terminal, deadline)
