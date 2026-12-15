@@ -240,7 +240,7 @@ def _tag_workflow(run):
         fail('Bootstrap workflow identity differs')
 
 
-def _tag_event():
+def _tag_event(producer_id=None):
     if (os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
             or os.environ.get('GITHUB_REF_TYPE') != 'tag'
             or os.environ.get('GITHUB_REF') != f'refs/tags/{BOOTSTRAP_TAG}'
@@ -256,7 +256,9 @@ def _tag_event():
         fail('Bootstrap event actor differs')
     if type(inputs) is not dict or set(inputs) != {'producer_run', 'attempt'} or inputs.get('attempt') != '1':
         fail('Bootstrap dispatch inputs differ')
-    _tag_number(inputs.get('producer_run'))
+    producer = _tag_number(inputs.get('producer_run'))
+    if producer_id is not None and producer != producer_id:
+        fail('Bootstrap dispatch producer changed')
     return event
 
 
@@ -296,7 +298,7 @@ def tagged_checkpoint(base=None):
     _tag_window()
 
 
-def tagged_context(trusted_head, issuer_id=None):
+def tagged_context(trusted_head, issuer_id=None, *, producer_id=None):
     """Return (P*, current M, ORIGINAL B id, ORIGINAL B created_at), never a local allocation grant.
 
     trusted_head is the existing caller's exact observed Git HEAD; an initial workflow_run call
@@ -305,7 +307,7 @@ def tagged_context(trusted_head, issuer_id=None):
     successful original B; current C's env/input fields are never attributed to B.
     """
     _tag_window()
-    _tag_event()
+    _tag_event(producer_id)
     code = _tag_ref()
     if (_tag_sha(trusted_head) != code or os.environ.get('GITHUB_SHA') != code
             or os.environ.get('GITHUB_WORKFLOW_SHA') != code
@@ -342,12 +344,24 @@ def _tag_producer_row(run, number):
     _tag_times(run)
 
 
-def _tag_attempt(run, issuer_created):
+def _tag_producer_origin(run):
+    """Hold source identity separately from the unchanged eleven-field request witness."""
+    source = run.get('head_repository')
+    if run['event'] == 'push':
+        source = run.get('head_repository', run['repository'])
+        _tag_repository(source)
+    if type(source) is not dict or type(source.get('full_name')) is not str or not source['full_name']:
+        fail('Bootstrap producer source repository differs')
+    return run['event'], run['head_sha'], run['head_branch'], _tag_id(source.get('id')), source['full_name']
+
+
+def _tag_attempt(run, issuer_created, origin):
     number, attempt = run['id'], run['run_attempt']
     actual = cloud.github(f'actions/runs/{number}/attempts/{attempt}')
     _tag_producer_row(actual, number)
     fields = ('run_attempt', 'path', 'event', 'head_sha', 'head_branch', 'run_started_at', 'updated_at')
-    if any(actual.get(key) != run.get(key) for key in fields):
+    if (_tag_producer_origin(actual) != origin
+            or any(actual.get(key) != run.get(key) for key in fields)):
         fail('Bootstrap producer attempt changed')
     _, started, updated = _tag_times(actual)
     if updated >= issuer_created:
@@ -380,12 +394,13 @@ def _tag_request_identity(request, run):
         fail('Bootstrap request API digest unavailable')
 
 
-def _tag_producer_unchanged(run):
+def _tag_producer_unchanged(run, origin):
     fresh = cloud.github(f'actions/runs/{run["id"]}')
     _tag_producer_row(fresh, run['id'])
     fields = ('run_attempt', 'path', 'event', 'head_sha', 'head_branch', 'created_at',
               'run_started_at', 'updated_at')
-    if any(fresh.get(key) != run.get(key) for key in fields):
+    if (_tag_producer_origin(fresh) != origin
+            or any(fresh.get(key) != run.get(key) for key in fields)):
         fail('Bootstrap producer changed during request verification')
 
 
@@ -397,7 +412,7 @@ def _tag_request_live(witness):
         fail('Bootstrap original request expired')
 
 
-def tagged_producer(context, producer_id, expected=None):
+def tagged_producer(context, producer_id, expected=None, *, origin=None):
     """Return fresh R and immutable original request witness; this does not download Q.
 
     Witness = (R,A,Astart,Aupdated,Qid,Qcreated,Qexpires,Q_API_digest,Rhead,Bid,Bcreated).
@@ -416,15 +431,18 @@ def tagged_producer(context, producer_id, expected=None):
     _tag_window()
     run = cloud.github(f'actions/runs/{_tag_id(producer_id)}')
     _tag_producer_row(run, producer_id)
+    observed_origin = _tag_producer_origin(run)
+    if origin is not None and observed_origin != origin:
+        fail('Bootstrap original producer source changed')
     if run['event'] == 'push' and (run['head_branch'] != 'main' or run['head_sha'] != main):
         fail('Bootstrap push is not the exact current main')
-    actual, started, updated = _tag_attempt(run, original)
+    actual, started, updated = _tag_attempt(run, original, observed_origin)
     request = _tag_request_list(run)
     _tag_request_identity(request, run)
     created, expires = _tag_stamp(request.get('created_at')), _tag_stamp(request.get('expires_at'))
     if not started <= created <= updated < original or not created < expires or cloud.now() >= expires:
         fail('Bootstrap request chronology or expiry differs')
-    _tag_producer_unchanged(run)
+    _tag_producer_unchanged(run, observed_origin)
     witness = (run['id'], actual['run_attempt'], actual['run_started_at'], actual['updated_at'], request['id'],
                request['created_at'], request['expires_at'], request['digest'], run['head_sha'], issuer_id, issued)
     if expected is not None and (type(expected) is not tuple or expected != witness
@@ -437,12 +455,12 @@ def tagged_producer(context, producer_id, expected=None):
 
 def tagged_workflow_run(producer, request):
     """Keep an immutable binding in the phase's private holder; never mutate the API row."""
-    context = tagged_context(os.environ.get('GITHUB_SHA'))
+    context = tagged_context(os.environ.get('GITHUB_SHA'), producer_id=int(producer))
     run, witness = tagged_producer(context, int(producer))
     if request is not None:
         if type(request) is not list or request:
             fail('Bootstrap phase request holder is invalid')
-        request.append((context, witness))
+        request.append((context, witness, _tag_producer_origin(run)))
     return run
 
 
@@ -452,16 +470,17 @@ def tagged_handoff(request, base=None, baseline_binding=None, *, refresh=False):
         return
     if type(request) is not list or len(request) != 1:
         fail('Bootstrap phase request binding is unavailable')
-    context, witness = request[0]
+    context, witness, origin = request[0]
     if refresh:
-        current = tagged_context(os.environ.get('GITHUB_SHA'))
+        current = tagged_context(os.environ.get('GITHUB_SHA'), producer_id=witness[0])
         if current != context:
             fail('Bootstrap phase origin or main changed')
-        tagged_producer(current, witness[0], expected=witness)
+        tagged_producer(current, witness[0], expected=witness, origin=origin)
     tagged_checkpoint(base)
+    _tag_event(witness[0])
     _tag_request_live(witness)
     if baseline_binding is not None:
-        _tag_request_live(baseline_binding[0])
+        _tag_baseline_live(baseline_binding)
     _tag_window()
 
 
@@ -538,8 +557,9 @@ def revision_for(run, base, number):
 
 
 def tagged_revision(run, base, number):
-    context = tagged_context(os.environ.get('GITHUB_SHA'))
-    fresh, witness = tagged_producer(context, run['id'])
+    origin = _tag_producer_origin(run)
+    context = tagged_context(os.environ.get('GITHUB_SHA'), producer_id=run['id'])
+    fresh, witness = tagged_producer(context, run['id'], origin=origin)
     if context[1] != base or fresh['head_sha'] != run['head_sha']:
         fail('The tagged subject or producer changed')
     if fresh['event'] == 'push':
@@ -643,6 +663,10 @@ def receipt_metadata(directory, run, *, digest=None):
     receipt = read_json(directory / RECEIPT, RECEIPT_LIMIT, keys, digest=digest)
     if receipt['run_id'] != run['id']:
         fail('The validated report does not match its receipt')
+    if tagged_mode():
+        origin = _tag_producer_origin(run)
+        if (receipt['event'], receipt['head'], receipt['branch'], receipt['repository']) != origin[:3] + origin[4:]:
+            fail('The validated receipt producer source differs')
     return receipt
 
 
@@ -806,6 +830,16 @@ def _tagged_baseline_artifacts(context, base):
     return pair
 
 
+def _tag_baseline_live(binding):
+    """Recheck held request and artifact deadlines after the final metadata/ref read."""
+    _tag_request_live(binding[0])
+    now = cloud.now()
+    for artifact, lifetime in zip(binding[1:3], (90 * 86400, 86400)):
+        if (now >= _tag_stamp(artifact[3])
+                or (now - _tag_stamp(artifact[2])).total_seconds() > lifetime):
+            fail('The original tagged baseline artifact expired')
+
+
 def tagged_baseline_runs(base, trusted_head):
     """One complete finite listing; no polling, fallback or normal-issuer relaxation."""
     _tagged_baseline_context(trusted_head, base)
@@ -853,16 +887,18 @@ def tagged_baseline_evidence(opts, state, record):
     claim = read_json(directory / RECEIPT, RECEIPT_LIMIT, keys)
     producer = _tag_id(claim['run_id'])
     run, binding = tagged_producer(context, producer)
+    origin = _tag_producer_origin(run)
     receipt = load_receipt(directory, run)
     _tagged_baseline_receipt(receipt, run, state, record)
     final = _tagged_baseline_context(code, base, issuer)
-    _, final_binding = tagged_producer(final, producer, expected=binding)
+    _, final_binding = tagged_producer(final, producer, expected=binding, origin=origin)
     if final != context or final_binding != binding or _tagged_baseline_artifacts(final, base) != artifacts:
         fail('Tagged baseline issuer, producer or artifact evidence changed')
-    _tag_request_live(final_binding)
+    evidence = (binding, artifacts[0], artifacts[1], sha256(json_bytes(receipt)).hexdigest(),
+                sha256(json_bytes(record)).hexdigest(), origin)
+    _tag_baseline_live(evidence)
     _tag_window()
-    return receipt, (binding, artifacts[0], artifacts[1], sha256(json_bytes(receipt)).hexdigest(),
-                     sha256(json_bytes(record)).hexdigest())
+    return receipt, evidence
 
 
 def tagged_baseline_scope(state, record):
@@ -993,7 +1029,8 @@ def baseline(opts):
     published_is_bound(base, record['analysis'])
     require_tagged_baseline(opts, state, baseline_binding, preparing=True)
     tagged_handoff(request, base, baseline_binding, refresh=True)
-    state['baseline'] = record['analysis']
+    state['baseline'] = (sha256(json_bytes(baseline_binding)).hexdigest() if tagged_mode()
+                         else record['analysis'])
     write_json(opts.work / STATE, state)
     tagged_handoff(request, baseline_binding=baseline_binding)
 
@@ -1066,18 +1103,32 @@ def admitted(run, receipt, state, revision):
         main_not_superseded(revision.base)
 
 
-def tagged_scan_baseline(opts, state):
-    """Reauthenticate original tagged baseline provenance at each scan boundary."""
+def tagged_scan_evidence(opts, state):
+    """Authenticate the same complete tagged record accepted in the baseline process."""
     if not tagged_mode() or state['baseline_run'] is None:
-        return None
+        return None, None
     directory = opts.work.parent / 'baseline'
     exact_files(directory, (BASELINE,))
     record = read_json(directory / BASELINE, RECEIPT_LIMIT, BASELINE_KEYS)
-    if (record['analysis'] != state['baseline'] or record['main'] != state['base']
+    if (record['main'] != state['base']
             or record['identity'] != state['identity'] or record['policy'] != state['policy']):
         fail('The tagged main baseline changed after verification')
     _, binding = tagged_baseline_evidence(opts, state, record)
-    return binding
+    if sha256(json_bytes(binding)).hexdigest() != state['baseline']:
+        fail('The tagged main baseline changed after verification')
+    return record, binding
+
+
+def tagged_scan_baseline(opts, state):
+    """Reauthenticate original tagged baseline provenance at each scan boundary."""
+    return tagged_scan_evidence(opts, state)[1]
+
+
+def scan_admission_state(opts, state):
+    """Expose only the verified analysis to admission, retaining the persisted binding separately."""
+    record, binding = tagged_scan_evidence(opts, state)
+    admission = dict(state, baseline=record['analysis']) if record is not None else state
+    return admission, binding
 
 
 def require_tagged_baseline(opts, state, expected, *, preparing=False):
@@ -1116,7 +1167,7 @@ def scan(opts):
         revision = receipt_revision(receipt, state['base'])
         if state['run_id'] != run['id'] or (revision.number and not state['baseline']):
             fail('This run has no verified main baseline')
-        baseline_binding = tagged_scan_baseline(opts, state)
+        admission_state, baseline_binding = scan_admission_state(opts, state)
         if not generic:
             inputs = scratch('sonar-inputs')
             checked_reports(opts.input, receipt, inputs)
@@ -1124,7 +1175,7 @@ def scan(opts):
         tagged_handoff(request, revision.base, baseline_binding, refresh=True)
         with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-store') as store:
             store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
-            admitted(run, receipt, state, revision)
+            admitted(run, receipt, admission_state, revision)
             require_tagged_baseline(opts, state, baseline_binding)
             previous = cloud.native_check_id(revision) if revision.number else None
             since = cloud.now()
@@ -1140,7 +1191,7 @@ def scan(opts):
                                 previous, receipt['new_coverable'], ce_credential=token)
     finally:
         del token
-    admitted(run, receipt, state, revision)
+    admitted(run, receipt, admission_state, revision)
     require_tagged_baseline(opts, state, baseline_binding)
     tagged_handoff(request, revision.base, baseline_binding, refresh=True)
     print(json.dumps({'head': revision.head, 'base': revision.base, 'pr': revision.number,

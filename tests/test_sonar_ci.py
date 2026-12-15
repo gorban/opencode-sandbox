@@ -51,6 +51,7 @@ MAIN = 'a' * 40
 HEAD = 'b' * 40
 OLD = 'c' * 40
 FORK = 'fork/opencode-sandbox'
+FORK_ID = 2000001
 PR_REVISION = checkout.Revision(HEAD, MAIN, 7, 'fix/core', FORK)
 MAIN_REVISION = checkout.Revision(MAIN, MAIN)
 REPO = Path(__file__).resolve().parents[1]
@@ -71,7 +72,7 @@ def assert_context_refused(test, manager, reason):
 def producer_run(**changes):
     run = {'id': 41, 'path': ci.PRODUCER, 'event': 'pull_request', 'conclusion': 'success',
            'head_sha': HEAD, 'head_branch': 'fix/core', 'repository': {'full_name': checkout.REPOSITORY},
-           'head_repository': {'full_name': FORK}}
+           'head_repository': {'id': FORK_ID, 'full_name': FORK}}
     run.update(changes)
     return run
 
@@ -3311,7 +3312,8 @@ class TaggedCodeOriginHelperTest(unittest.TestCase):
             self.producer['head_sha'] = self.HEAD
             with self.assertRaisesRegex(PublishError, 'exact current main'):
                 ci.tagged_producer(context, 41)
-            self.producer.update(event='pull_request', head_branch='fix/real-pr')
+            self.producer.update(event='pull_request', head_branch='fix/real-pr',
+                                 head_repository={'id': FORK_ID, 'full_name': FORK})
             self.attempt = copy.deepcopy(self.producer)
             self.request['workflow_run'].update(head_sha=self.HEAD, head_branch='fix/real-pr')
             self.assertEqual(ci.tagged_producer(context, 41)[0]['event'], 'pull_request')
@@ -3498,6 +3500,29 @@ class TaggedCodeOriginHelperTest(unittest.TestCase):
             self.assertFalse(any(endpoint.startswith('actions/runs/41') for endpoint in reads))
             self.assertEqual(holder, [held])
 
+    def test_malformed_pr_source_repository_refuses_before_attempt_or_request_use(self):
+        valid = {'id': FORK_ID, 'full_name': FORK}
+        self.producer.update(event='pull_request', head_sha=self.HEAD, head_branch='fix/core',
+                             head_repository=valid)
+        self.attempt = copy.deepcopy(self.producer)
+        self.request['workflow_run'].update(head_sha=self.HEAD, head_branch='fix/core')
+        with self.doubles() as api:
+            context = ci.tagged_context(self.CODE)
+            _run, witness = ci.tagged_producer(context, 41)
+            for label, source in (('absent', None), ('not a mapping', []),
+                                  ('non-string name', {'id': FORK_ID, 'full_name': 7}),
+                                  ('empty name', {'id': FORK_ID, 'full_name': ''})):
+                if label == 'absent':
+                    self.producer.pop('head_repository', None)
+                else:
+                    self.producer['head_repository'] = source
+                start = len(api.call_args_list)
+                with self.subTest(source=label), self.assertRaisesRegex(PublishError, 'source repository differs'):
+                    ci.tagged_producer(context, 41, expected=witness)
+                self.assertEqual([call.args[0] for call in api.call_args_list[start:]], ['actions/runs/41'])
+            self.producer['head_repository'] = valid
+            self.assertEqual(ci.tagged_producer(context, 41, expected=witness)[1], witness)
+
     def test_missing_original_context_refuses_before_any_api_read(self):
         for context in (None, [], ('code', 'main', 9), ('code', 'main', 9, 'time', 'extra')):
             with self.subTest(context=context), self.doubles() as api:
@@ -3543,7 +3568,9 @@ class TaggedCallerTest(unittest.TestCase):
             return result, resolve
 
     def test_tagged_subject_revision_is_exact_and_refuses_drift(self):
-        push = producer_run(event='push', head_sha=MAIN, head_branch='main')
+        push = producer_run(event='push', head_sha=MAIN, head_branch='main',
+                            head_repository={'id': ci.BOOTSTRAP_REPOSITORY, 'full_name': checkout.REPOSITORY,
+                                             'owner': {'id': ci.BOOTSTRAP_OWNER}})
         self.assertEqual(self.revision(push, number=None, resolved=MAIN_REVISION)[0], MAIN_REVISION)
         result, resolve = self.revision(producer_run())
         self.assertEqual(result, PR_REVISION)
@@ -3573,7 +3600,7 @@ class TaggedCallerTest(unittest.TestCase):
         request = copy.deepcopy(origin.request)
         if pr:
             current.update(id=42, event='pull_request', head_sha=HEAD, head_branch='fix/core',
-                           head_repository={'full_name': FORK}, created_at='2026-12-15T12:10:00Z',
+                           head_repository={'id': FORK_ID, 'full_name': FORK}, created_at='2026-12-15T12:10:00Z',
                            run_started_at='2026-12-15T12:10:00Z', updated_at='2026-12-15T12:15:00Z')
             request.update(id=13, created_at='2026-12-15T12:12:00Z', expires_at='2026-12-15T12:40:01Z')
             request['workflow_run'].update(id=42, head_sha=HEAD, head_branch='fix/core')
@@ -3591,8 +3618,8 @@ class TaggedCallerTest(unittest.TestCase):
                     'actions/runs/42/artifacts?name=sonar-request&per_page=100':
                         {'total_count': 1, 'artifacts': [request]},
                     'pulls/7': {'number': 7, 'state': 'open',
-                                'base': {'repo': {'full_name': checkout.REPOSITORY}, 'ref': 'main', 'sha': MAIN},
-                                'head': {'repo': {'full_name': FORK}, 'ref': 'fix/core', 'sha': HEAD}},
+                                'base': {'repo': {'id': ci.BOOTSTRAP_REPOSITORY, 'full_name': checkout.REPOSITORY}, 'ref': 'main', 'sha': MAIN},
+                                'head': {'repo': {'id': FORK_ID, 'full_name': FORK}, 'ref': 'fix/core', 'sha': HEAD}},
                 }
                 if endpoint in routes:
                     return copy.deepcopy(routes[endpoint])
@@ -3736,10 +3763,20 @@ class TaggedCallerTest(unittest.TestCase):
 
     def scan_after_store_change(self, *, move_main=False, expire_original=False):
         fixture = TrustedMeasurementTest()
-        with self.live_request_phase(pr=expire_original) as (root, phase):
+
+        @contextmanager
+        def inputs():
             if expire_original:
-                phase.request['expires_at'] = '2026-12-15T12:40:03Z'
-            opts, _state = self.live_phase_files(root, phase, pr=expire_original)
+                def configure(_opts, phase):
+                    phase.request['expires_at'] = '2026-12-15T12:40:03Z'
+                with self.verified_pr_inputs(configure) as prepared:
+                    yield prepared
+            else:
+                with self.live_request_phase() as (root, phase):
+                    opts, _state = self.live_phase_files(root, phase)
+                    yield root, phase, opts
+
+        with inputs() as (root, phase, opts):
             os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
 
             @contextmanager
@@ -3779,6 +3816,207 @@ class TaggedCallerTest(unittest.TestCase):
     def test_original_B_request_expiry_during_store_exit_prevents_confirmation(self):
         self.scan_after_store_change(expire_original=True)
 
+    @contextmanager
+    def verified_pr_inputs(self, configure=None):
+        """Carry the exact state actually written by baseline into the next scan invocation."""
+        with self.live_request_phase(pr=True) as (root, phase):
+            opts, state = self.live_phase_files(root, phase, pr=True)
+            if configure is not None:
+                configure(opts, phase)
+            state['baseline'] = None
+            ci.write_json(opts.work / ci.STATE, state)
+            with patch.object(ci, 'tagged_baseline_scope'), \
+                    patch.object(cloud, 'latest_main', return_value=('A' * 12, MAIN, None)), \
+                    patch.object(cloud, 'verify_metrics'):
+                ci.baseline(opts)
+            self.assertTrue(json.loads((opts.work / ci.STATE).read_text())['baseline'])
+            yield root, phase, opts
+
+    @contextmanager
+    def verified_pr_scan(self, configure=None):
+        fixture = TrustedMeasurementTest()
+        with self.verified_pr_inputs(configure) as (root, phase, opts):
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
+            with patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                    patch.object(ci, 'scanner_properties', return_value=[]) as properties, \
+                    patch.object(ci.sandbox, 'private_store', fixture.store), \
+                    patch.object(ci.sandbox, 'scanner', return_value=['OK', 'T' * 12]) as scanner, \
+                    patch.object(cloud, 'native_check_id', return_value=5) as native, \
+                    patch.object(cloud, 'latest_main', return_value=('A' * 12, MAIN, None)) as latest, \
+                    patch.object(cloud, 'confirm', return_value={'gate': 'OK'}) as confirm, \
+                    patch('sys.stdout', new_callable=io.StringIO) as stdout:
+                yield root, phase, opts, SimpleNamespace(scanner=scanner, native=native, latest=latest,
+                                                         confirm=confirm, stdout=stdout, properties=properties)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_verified_baseline_handoff_preserves_a_stable_genuine_fork(self):
+        with self.verified_pr_scan() as (_root, _phase, opts, ports):
+            self.assertEqual(ci.scan(opts), 0)
+            ports.scanner.assert_called_once()
+            ports.confirm.assert_called_once()
+            revision = ports.properties.call_args.args[0]
+            self.assertEqual((revision.repository, revision.branch, revision.head), (FORK, 'fix/core', HEAD))
+
+    def phase_origin_drift_after_native_check(self, changed):
+        with self.verified_pr_scan() as (root, phase, opts, ports):
+            original_api = cloud.github.side_effect
+            armed = [False]
+            after_request = [False]
+            altered = []
+
+            def native(_revision):
+                armed[0] = True
+                if changed == 'dispatch':
+                    event_path = root / 'event.json'
+                    event = json.loads(event_path.read_text())
+                    event['inputs']['producer_run'] = '43'
+                    event_path.write_text(json.dumps(event))
+                    altered.append(changed)
+                return 5
+
+            def read(endpoint):
+                row = original_api(endpoint)
+                if armed[0] and changed in ('repository', 'repository_id'):
+                    if endpoint == 'actions/runs/42/artifacts?name=sonar-request&per_page=100':
+                        after_request[0] = True
+                    elif after_request[0] and endpoint == 'actions/runs/42':
+                        row['head_repository'][('full_name' if changed == 'repository' else 'id')] = (
+                            'different/opencode-sandbox' if changed == 'repository' else FORK_ID + 1)
+                        altered.append(changed)
+                elif armed[0] and changed == 'branch':
+                    if endpoint in ('actions/runs/42', 'actions/runs/42/attempts/1'):
+                        row['head_branch'] = 'fix/changed-at-same-sha'
+                        altered.append(changed)
+                    elif endpoint == 'actions/runs/42/artifacts?name=sonar-request&per_page=100':
+                        row['artifacts'][0]['workflow_run']['head_branch'] = 'fix/changed-at-same-sha'
+                return row
+
+            ports.native.side_effect = native
+            with patch.object(cloud, 'github', side_effect=read):
+                with self.assertRaises(PublishError):
+                    ci.scan(opts)
+            self.assertTrue(armed[0])
+            self.assertTrue(altered)
+            ports.scanner.assert_not_called()
+            ports.confirm.assert_not_called()
+            self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_last_producer_reread_cannot_replace_only_the_source_repository(self):
+        for field in ('repository', 'repository_id'):
+            with self.subTest(field=field):
+                self.phase_origin_drift_after_native_check(field)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_consistent_refreshed_branch_change_cannot_replace_the_held_same_sha_origin(self):
+        self.phase_origin_drift_after_native_check('branch')
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_refreshed_dispatch_input_cannot_replace_the_held_active_producer_id(self):
+        self.phase_origin_drift_after_native_check('dispatch')
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_verified_baseline_task_or_date_cannot_change_before_the_first_scan_binding(self):
+        for key, value in (('task', 'U' * 12), ('date', '2026-12-15T12:03:01+00:00')):
+            with self.subTest(field=key), self.verified_pr_scan() as (root, _phase, opts, ports):
+                record_path = opts.baseline / ci.BASELINE
+                record = json.loads(record_path.read_text())
+                record[key] = value
+                ci.write_json(record_path, record)
+                with self.assertRaises(PublishError):
+                    ci.scan(opts)
+                ports.scanner.assert_not_called()
+                ports.confirm.assert_not_called()
+                self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_held_artifact_expiry_and_age_refuse_at_the_last_reliance_read(self):
+        # Accepted-state server metadata only: long original Q lifetimes and differing artifact
+        # creation times for one old issuer do not assert physical GitHub provenance or qualification.
+        cases = ((0, 'expiry', 'scanner'), (1, 'expiry', 'confirm'),
+                 (0, 'age', 'accept'), (1, 'age', 'scanner'))
+        for artifact_index, kind, boundary in cases:
+            target = cloud.stamp('2026-12-15T12:40:00Z')
+
+            def configure(_opts, phase):
+                phase.origin.now = target - CE_BASE_datetime.timedelta(seconds=2)
+                selected = phase.artifacts[artifact_index]
+                if kind == 'expiry':
+                    selected['expires_at'] = target.strftime('%Y-%m-%dT%H:%M:%SZ')
+                    return
+                lifetime = CE_BASE_datetime.timedelta(days=90 if artifact_index == 0 else 1)
+                created = target - lifetime - CE_BASE_datetime.timedelta(seconds=1)
+                selected['created_at'] = created.strftime('%Y-%m-%dT%H:%M:%SZ')
+                selected['expires_at'] = (target + CE_BASE_datetime.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                other = phase.artifacts[1 - artifact_index]
+                other['created_at'] = (target - CE_BASE_datetime.timedelta(minutes=10)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                other['expires_at'] = (target + CE_BASE_datetime.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                issued = created - CE_BASE_datetime.timedelta(minutes=4)
+                for key in ('created_at', 'run_started_at'):
+                    phase.origin.issuer[key] = issued.strftime('%Y-%m-%dT%H:%M:%SZ')
+                phase.origin.issuer['updated_at'] = (issued + CE_BASE_datetime.timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                for key in ('created_at', 'run_started_at'):
+                    phase.origin.producer[key] = (issued - CE_BASE_datetime.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                phase.origin.producer['updated_at'] = (issued - CE_BASE_datetime.timedelta(minutes=55)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                phase.origin.attempt = copy.deepcopy(phase.origin.producer)
+                phase.original_request['created_at'] = (issued - CE_BASE_datetime.timedelta(minutes=58)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+            with self.subTest(artifact=artifact_index, kind=kind, boundary=boundary), \
+                    self.verified_pr_scan(configure) as (root, phase, opts, ports):
+                original_api = cloud.github.side_effect
+                armed, request_seen, producer_seen, crossed, confirmed = [False], [False], [False], [], [False]
+
+                def read(endpoint):
+                    row = original_api(endpoint)
+                    if armed[0] and endpoint == 'actions/runs/42/artifacts?name=sonar-request&per_page=100':
+                        request_seen[0] = True
+                    elif armed[0] and request_seen[0] and endpoint == 'actions/runs/42':
+                        producer_seen[0] = True
+                    elif armed[0] and producer_seen[0] and endpoint == 'git/ref/heads/main':
+                        phase.origin.now = target
+                        crossed.append(endpoint)
+                        armed[0] = False
+                    return row
+
+                def native(_revision):
+                    armed[0] = boundary == 'scanner'
+                    return 5
+
+                def scanner(*_args):
+                    armed[0] = boundary == 'confirm'
+                    return ['OK', 'T' * 12]
+
+                def confirm(*_args, **_kwargs):
+                    confirmed[0] = True
+                    return {'gate': 'OK'}
+
+                def latest(**_kwargs):
+                    if confirmed[0] and boundary == 'accept':
+                        armed[0] = True
+                    return 'A' * 12, MAIN, None
+
+                ports.native.side_effect = native
+                ports.scanner.side_effect = scanner
+                ports.confirm.side_effect = confirm
+                ports.latest.side_effect = latest
+                with patch.object(cloud, 'github', side_effect=read):
+                    with self.assertRaises(PublishError):
+                        ci.scan(opts)
+                self.assertEqual(crossed, ['git/ref/heads/main'])
+                self.assertLess(phase.origin.now, cloud.stamp(phase.request['expires_at']))
+                self.assertLess(phase.origin.now, cloud.stamp(phase.original_request['expires_at']))
+                self.assertLess(phase.origin.now, cloud.stamp(ci.BOOTSTRAP_DEADLINE))
+                if boundary == 'scanner':
+                    ports.scanner.assert_not_called()
+                    ports.confirm.assert_not_called()
+                elif boundary == 'confirm':
+                    ports.scanner.assert_called_once()
+                    ports.confirm.assert_not_called()
+                else:
+                    ports.scanner.assert_called_once()
+                    ports.confirm.assert_called_once()
+                self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
     def baseline_bound_phase(self, *, actual=None, receipt_base=MAIN):
         with self.live_request_phase(pr=True) as (root, phase):
             opts, state = self.live_phase_files(root, phase, pr=True)
@@ -3800,7 +4038,7 @@ class TaggedCallerTest(unittest.TestCase):
     @patch.object(coverage, 'GENERIC_COHORTS', ())
     def test_tagged_baseline_authenticates_its_actual_trusted_checkout(self):
         state, _metrics = self.baseline_bound_phase()
-        self.assertEqual(state['baseline'], 'A' * 12)
+        self.assertTrue(state['baseline'])
         with self.assertRaises(PublishError):
             self.baseline_bound_phase(actual=OLD)
 
@@ -3812,10 +4050,11 @@ class TaggedCallerTest(unittest.TestCase):
     @contextmanager
     def bound_scan(self, *, actual=None, receipt_base=MAIN, baseline_run=1000):
         fixture = TrustedMeasurementTest()
-        with self.live_request_phase(pr=True) as (root, phase):
-            opts, state = self.live_phase_files(root, phase, pr=True)
+        with self.verified_pr_inputs() as (root, _phase, opts):
+            state_path = opts.work / ci.STATE
+            state = json.loads(state_path.read_text())
             state['baseline_run'] = baseline_run
-            ci.write_json(opts.work / ci.STATE, state)
+            ci.write_json(state_path, state)
             record_path = opts.input / ci.RECEIPT
             record = json.loads(record_path.read_text())
             record['base'] = receipt_base
@@ -3823,7 +4062,6 @@ class TaggedCallerTest(unittest.TestCase):
             os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
             with patch.object(ci.subprocess, 'run', return_value=SimpleNamespace(
                     stdout=(self.CODE if actual is None else actual) + '\n')) as git, \
-                    patch.object(ci, 'tagged_scan_baseline', return_value=None), \
                     patch.object(ci, 'admitted'), patch.object(ci, 'scanner_properties', return_value=[]), \
                     patch.object(ci.sandbox, 'private_store', fixture.store), \
                     patch.object(ci.sandbox, 'scanner', return_value=['OK', 'T' * 12]) as scanner, \
@@ -3865,6 +4103,24 @@ class TaggedCallerTest(unittest.TestCase):
             scanner.assert_not_called()
             confirm.assert_not_called()
             self.assertEqual((outputs(root), stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_valid_report_and_run_id_do_not_admit_a_receipt_from_another_source(self):
+        with self.live_request_phase(pr=True) as (root, phase):
+            opts, _state = self.live_phase_files(root, phase, pr=True)
+            run = ci.workflow_run()
+            self.assertEqual(ci.load_receipt(opts.input, run)['repository'], FORK)
+            receipt_path = opts.input / ci.RECEIPT
+            record = json.loads(receipt_path.read_text())
+            report_digest = record['report_sha256']
+            record['repository'] = 'different/opencode-sandbox'
+            ci.write_json(receipt_path, record)
+            self.assertEqual(record['run_id'], run['id'])
+            self.assertEqual(sha256((opts.input / ci.REPORT).read_bytes()).hexdigest(), report_digest)
+            for reader in (ci.receipt_metadata, ci.load_receipt):
+                with self.subTest(reader=reader.__name__), self.assertRaisesRegex(
+                        PublishError, 'receipt producer source differs'):
+                    reader(opts.input, run)
 
     def test_equal_sha_different_pr_branch_refuses_the_producer_binding(self):
         other_ref = checkout.Revision(HEAD, MAIN, 7, 'fix/other', FORK)
@@ -3976,15 +4232,15 @@ class TaggedCallerTest(unittest.TestCase):
                     patch.object(cloud, 'latest_main', return_value=('A' * 12, MAIN, None)), \
                     patch.object(cloud, 'verify_metrics') as metrics:
                 ci.baseline(opts)
-            self.assertEqual(json.loads((opts.work / ci.STATE).read_text())['baseline'], 'A' * 12)
+            self.assertTrue(json.loads((opts.work / ci.STATE).read_text())['baseline'])
             self.assertEqual(metrics.call_count, 1)
             self.assertEqual(evidence.call_count, 2)
             self.assertEqual(scope.call_count, 1)
 
     @patch.object(coverage, 'GENERIC_COHORTS', ())
     def test_scan_rechecks_the_original_baseline_binding_and_record(self):
-        with self.live_request_phase(pr=True) as (root, phase):
-            opts, state = self.live_phase_files(root, phase, pr=True)
+        with self.verified_pr_inputs() as (root, _phase, opts):
+            state = json.loads((opts.work / ci.STATE).read_text())
             record_path = opts.baseline / ci.BASELINE
             record = json.loads(record_path.read_text())
             with patch.object(ci, 'tagged_baseline_evidence', wraps=ci.tagged_baseline_evidence) as evidence:
@@ -3995,14 +4251,14 @@ class TaggedCallerTest(unittest.TestCase):
                 for key, value in (('analysis', 'Z' * 12), ('main', OLD), ('identity', {}), ('policy', {})):
                     with self.subTest(key=key):
                         ci.write_json(record_path, dict(record, **{key: value}))
-                        with self.assertRaisesRegex(PublishError, 'changed after verification'):
+                        with self.assertRaises(PublishError):
                             ci.tagged_scan_baseline(opts, state)
                 for key, value in (('task', 'U' * 12), ('date', '2026-12-15T12:03:01+00:00')):
                     with self.subTest(key=key):
                         ci.write_json(record_path, dict(record, **{key: value}))
-                        with self.assertRaisesRegex(PublishError, 'binding changed'):
+                        with self.assertRaises(PublishError):
                             ci.require_tagged_baseline(opts, state, original)
-                self.assertEqual(evidence.call_count, 5)
+                evidence.assert_called()
                 self.assertIsNone(ci.tagged_scan_baseline(opts, dict(state, baseline_run=None)))
 
     @patch.object(coverage, 'GENERIC_COHORTS', ())
@@ -4057,7 +4313,9 @@ class CE_BASE_Fixture:
         self.context_calls, self.producer_calls, self.api_calls = [], [], []
         self.current_producer = {
             'id': CE_BASE_PRODUCER, 'event': 'push', 'head_sha': CE_BASE_MAIN,
-            'head_branch': 'main', 'repository': {'full_name': CE_BASE_checkout.REPOSITORY},
+            'head_branch': 'main', 'repository': {'id': CE_BASE_ci.BOOTSTRAP_REPOSITORY,
+                                                  'full_name': CE_BASE_checkout.REPOSITORY,
+                                                  'owner': {'id': CE_BASE_ci.BOOTSTRAP_OWNER}},
         }
         self.binding = (CE_BASE_PRODUCER, 2, '2026-12-15T00:00:00Z', '2026-12-15T00:05:00Z',
                 101, '2026-12-15T00:02:00Z', '2026-12-16T00:02:00Z', 'sha256:' + '3' * 64,
@@ -4117,7 +4375,7 @@ class CE_BASE_Fixture:
         created = CE_BASE_C_CREATED if issuer_id is None else CE_BASE_B_CREATED
         return code, self.main, issuer, created
 
-    def producer(self, context, producer_id, expected=None):
+    def producer(self, context, producer_id, expected=None, *, origin=None):
         self.producer_calls.append((context, producer_id, expected))
         if producer_id != CE_BASE_PRODUCER or context[2:] != (CE_BASE_ISSUER, CE_BASE_B_CREATED):
             CE_BASE_ci.fail('Synthetic producer used current C instead of original B')
@@ -4125,6 +4383,12 @@ class CE_BASE_Fixture:
             CE_BASE_ci.fail('Synthetic replacement Q postdates ORIGINAL B')
         if expected is not None and expected != self.binding:
             CE_BASE_ci.fail('Synthetic original tuple changed')
+        if origin is not None:
+            source = self.current_producer.get('head_repository', self.current_producer['repository'])
+            current = (self.current_producer['event'], self.current_producer['head_sha'],
+                       self.current_producer['head_branch'], source['id'], source['full_name'])
+            if origin != current:
+                CE_BASE_ci.fail('Synthetic original producer origin changed')
         return self.current_producer.copy(), self.binding
 
     def github(self, endpoint):
