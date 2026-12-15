@@ -389,6 +389,14 @@ def _tag_producer_unchanged(run):
         fail('Bootstrap producer changed during request verification')
 
 
+def _tag_request_live(witness):
+    """A held request must remain live after the last metadata read, not just when fetched."""
+    if type(witness) is not tuple or len(witness) != 11:
+        fail('Bootstrap original request witness is unavailable')
+    if cloud.now() >= _tag_stamp(witness[6]):
+        fail('Bootstrap original request expired')
+
+
 def tagged_producer(context, producer_id, expected=None):
     """Return fresh R and immutable original request witness; this does not download Q.
 
@@ -422,11 +430,42 @@ def tagged_producer(context, producer_id, expected=None):
     if expected is not None and (type(expected) is not tuple or expected != witness
                                  or any(type(a) is not type(b) for a, b in zip(expected, witness))):
         fail('Bootstrap original request witness changed')
+    _tag_request_live(witness)
     _tag_window()
     return run, witness
 
 
-def workflow_run():
+def tagged_workflow_run(producer, request):
+    """Keep an immutable binding in the phase's private holder; never mutate the API row."""
+    context = tagged_context(os.environ.get('GITHUB_SHA'))
+    run, witness = tagged_producer(context, int(producer))
+    if request is not None:
+        if type(request) is not list or request:
+            fail('Bootstrap phase request holder is invalid')
+        request.append((context, witness))
+    return run
+
+
+def tagged_handoff(request, base=None, baseline_binding=None, *, refresh=False):
+    """Recheck original evidence after bounded work and its expiry at each acceptance boundary."""
+    if not tagged_mode():
+        return
+    if type(request) is not list or len(request) != 1:
+        fail('Bootstrap phase request binding is unavailable')
+    context, witness = request[0]
+    if refresh:
+        current = tagged_context(os.environ.get('GITHUB_SHA'))
+        if current != context:
+            fail('Bootstrap phase origin or main changed')
+        tagged_producer(current, witness[0], expected=witness)
+    tagged_checkpoint(base)
+    _tag_request_live(witness)
+    if baseline_binding is not None:
+        _tag_request_live(baseline_binding[0])
+    _tag_window()
+
+
+def workflow_run(*, request=None):
     """The producer run this run serves.
 
     Normally the event GitHub wrote for this trusted workflow. A retry is a `workflow_dispatch` of
@@ -439,8 +478,7 @@ def workflow_run():
         if not re.fullmatch(r'[1-9]\d{0,19}', producer, re.ASCII):
             fail('A retry must name a producer run')
         if tagged_mode():
-            context = tagged_context(os.environ.get('GITHUB_SHA'))
-            run, _ = tagged_producer(context, int(producer))
+            run = tagged_workflow_run(producer, request)
         else:
             run = cloud.github(f'actions/runs/{producer}')
             if run.get('id') != int(producer) or run.get('event') != 'pull_request':
@@ -452,6 +490,8 @@ def workflow_run():
             or run['repository']['full_name'] != checkout.REPOSITORY):
         fail('The triggering run is not a successful producer run in this repository')
     tagged_checkpoint()
+    if request is not None:
+        tagged_handoff(request)
     return run
 
 
@@ -499,7 +539,7 @@ def revision_for(run, base, number):
 
 def tagged_revision(run, base, number):
     context = tagged_context(os.environ.get('GITHUB_SHA'))
-    fresh, _ = tagged_producer(context, run['id'])
+    fresh, witness = tagged_producer(context, run['id'])
     if context[1] != base or fresh['head_sha'] != run['head_sha']:
         fail('The tagged subject or producer changed')
     if fresh['event'] == 'push':
@@ -507,6 +547,8 @@ def tagged_revision(run, base, number):
             fail('A tagged push must name the exact current main')
         revision = checkout.resolve(cloud.github, base, base)
         tagged_checkpoint(base)
+        _tag_request_live(witness)
+        _tag_window()
         return revision
     if type(number) is not int or number < 1:
         fail('A tagged pull request producer must name its pull request')
@@ -515,6 +557,8 @@ def tagged_revision(run, base, number):
             or revision.branch != fresh['head_branch']):
         fail('The tagged pull request head repository or branch differs from its producer')
     tagged_checkpoint(base)
+    _tag_request_live(witness)
+    _tag_window()
     return revision
 
 
@@ -552,7 +596,8 @@ def measure(repo, *, assets=None, trusted_settings=None):
 
 
 def validate(opts):
-    run = workflow_run()
+    request = []
+    run = workflow_run(request=request)
     base = bind_main(opts.trusted)
     exact_files(opts.input, (META,))
     meta = read_json(opts.input / META, META_LIMIT, META_KEYS)
@@ -564,8 +609,9 @@ def validate(opts):
         fail('The analyzed tree has its own sonar-project.properties')
     assets = coverage.checkout_generic_assets(opts.trusted) if coverage.GENERIC_COHORTS else None
     config = SETTINGS.read_bytes() if assets is not None else None
-    tagged_checkpoint(base)
+    tagged_handoff(request, base, refresh=True)
     report = measure(repo, assets=assets, trusted_settings=config) if config is not None else measure(repo, assets=assets)
+    tagged_handoff(request, base, refresh=True)
     opts.output.mkdir(mode=0o700)
     (opts.output / REPORT).write_bytes(report.xml)
     generic_digest = None
@@ -583,12 +629,12 @@ def validate(opts):
     }
     if assets is not None:
         receipt['coverage_inputs'] = {'assets': dict(assets.digests), 'settings': sha256(config).hexdigest()}
-    tagged_checkpoint(base)
+    tagged_handoff(request, base, refresh=True)
     write_json(opts.output / RECEIPT, receipt)
-    tagged_checkpoint()
+    tagged_handoff(request)
     output('target', revision.number or 'main')
     output('head', revision.head)
-    tagged_checkpoint()
+    tagged_handoff(request)
     print(f'Measured the {run["event"]} revision {revision.head} against main {base}.')
 
 
@@ -813,7 +859,10 @@ def tagged_baseline_evidence(opts, state, record):
     _, final_binding = tagged_producer(final, producer, expected=binding)
     if final != context or final_binding != binding or _tagged_baseline_artifacts(final, base) != artifacts:
         fail('Tagged baseline issuer, producer or artifact evidence changed')
-    return receipt, (binding, artifacts[0], artifacts[1], sha256(json_bytes(receipt)).hexdigest())
+    _tag_request_live(final_binding)
+    _tag_window()
+    return receipt, (binding, artifacts[0], artifacts[1], sha256(json_bytes(receipt)).hexdigest(),
+                     sha256(json_bytes(record)).hexdigest())
 
 
 def tagged_baseline_scope(state, record):
@@ -882,7 +931,8 @@ def prepare(opts):
     main's own run must have published its baseline (`baseline` checks it was made by the same
     harness). A main run analyzes exactly its own commit. Tagged recovery refuses movement.
     """
-    run = workflow_run()
+    request = []
+    run = workflow_run(request=request)
     receipt = load_receipt(opts.input, run)
     bound = bind_main(opts.trusted)
     if receipt['base'] != bound:
@@ -896,23 +946,24 @@ def prepare(opts):
     _, _, merge_base = checkout.checkout(opts.work, revision, base_moved_ok=not tagged)
     if merge_base != receipt['merge_base']:
         raise Skip('Main moved into the pull request merge base; a retry measures it again', retry=True)
-    tagged_checkpoint(base)
+    tagged_handoff(request, base, refresh=True)
     state = {'schema': 1, 'run_id': run['id'], 'base': base, 'identity': prepared_identity(base),
              'policy': current_policy(), 'baseline_run': find_baseline(base) if revision.number else None,
              'baseline': None}
     if coverage.GENERIC_COHORTS:
         state['staged_scanner'] = stage_active_scanner(opts.work, opts.input, receipt)
-    tagged_checkpoint(base)
+    tagged_handoff(request, base, refresh=True)
     write_json(opts.work / STATE, state)
-    tagged_checkpoint()
+    tagged_handoff(request)
     output('main', base)
     output('baseline-run', state['baseline_run'] or '')
-    tagged_checkpoint()
+    tagged_handoff(request)
 
 
 def baseline(opts):
     """Accept a PR's main only if it is the analysis the K1-A main run published and recorded."""
-    run = workflow_run()
+    request = []
+    run = workflow_run(request=request)
     receipt = load_receipt(opts.input, run)
     state = read_json(opts.work / STATE, RECEIPT_LIMIT, state_keys())
     tagged_state(opts, receipt, state)
@@ -931,18 +982,20 @@ def baseline(opts):
             # retry dispatched now runs that main's code.
             raise Skip(f'Main {base} changed the coverage harness; a retry runs its code', retry=True)
         fail('The main baseline was not published by this trusted code and policy')
+    baseline_binding = None
     if tagged_mode():
-        tagged_baseline_evidence(opts, state, record)
+        _, baseline_binding = tagged_baseline_evidence(opts, state, record)
         tagged_baseline_scope(state, record)
     else:
         baseline_measures(opts.trusted, base == receipt['base'], record['measures'])
     published_is_bound(base, record['analysis'])
     cloud.verify_metrics(checkout.Revision(base, base), record['measures'], set(record['measures']))
     published_is_bound(base, record['analysis'])
-    tagged_checkpoint(base)
+    require_tagged_baseline(opts, state, baseline_binding, preparing=True)
+    tagged_handoff(request, base, baseline_binding, refresh=True)
     state['baseline'] = record['analysis']
     write_json(opts.work / STATE, state)
-    tagged_checkpoint()
+    tagged_handoff(request, baseline_binding=baseline_binding)
 
 
 def baseline_measures(trusted, same_tree, measures):
@@ -1027,8 +1080,13 @@ def tagged_scan_baseline(opts, state):
     return binding
 
 
-def require_tagged_baseline(opts, state, expected):
-    if tagged_scan_baseline(opts, state) != expected:
+def require_tagged_baseline(opts, state, expected, *, preparing=False):
+    if preparing and tagged_mode():
+        record = read_json(opts.baseline / BASELINE, RECEIPT_LIMIT, BASELINE_KEYS)
+        _, current = tagged_baseline_evidence(opts, state, record)
+    else:
+        current = tagged_scan_baseline(opts, state)
+    if current != expected:
         fail('The original tagged baseline binding changed across scan')
 
 
@@ -1045,7 +1103,8 @@ def scan(opts):
         if type(token) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{25,128}', token):
             fail('Unexpected Sonar credential format')
         token = token.encode('ascii')
-        run = workflow_run()
+        request = []
+        run = workflow_run(request=request)
         generic = bool(coverage.GENERIC_COHORTS)
         receipt = None if generic else load_receipt(opts.input, run)
         state = read_json(opts.work / STATE, RECEIPT_LIMIT, state_keys())
@@ -1062,6 +1121,7 @@ def scan(opts):
             inputs = scratch('sonar-inputs')
             checked_reports(opts.input, receipt, inputs)
             write_scanner_input(inputs / PROPERTIES, SETTINGS.read_bytes())
+        tagged_handoff(request, revision.base, baseline_binding, refresh=True)
         with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-store') as store:
             store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
             admitted(run, receipt, state, revision)
@@ -1071,27 +1131,29 @@ def scan(opts):
             if generic and sandbox.scanner_inputs(inputs, active_scanner_hashes(receipt)) != staged['inputs']:
                 fail('The prepared scanner input identities changed')
             properties = scanner_properties(revision)
-            tagged_checkpoint(revision.base)
+            tagged_handoff(request, revision.base, baseline_binding, refresh=True)
             result = sandbox.scanner(store, opts.work / 'source', inputs, properties, token)
-        tagged_checkpoint()
+        tagged_checkpoint(revision.base)
+        require_tagged_baseline(opts, state, baseline_binding)
+        tagged_handoff(request, revision.base, baseline_binding, refresh=True)
         outcome = cloud.confirm(revision, result, since, receipt['counts'], set(receipt['required']),
                                 previous, receipt['new_coverable'], ce_credential=token)
     finally:
         del token
     admitted(run, receipt, state, revision)
     require_tagged_baseline(opts, state, baseline_binding)
-    tagged_checkpoint(revision.base)
+    tagged_handoff(request, revision.base, baseline_binding, refresh=True)
     print(json.dumps({'head': revision.head, 'base': revision.base, 'pr': revision.number,
                       'result': outcome}, sort_keys=True))
     if revision.number is None:
         require_tagged_main_gate(outcome)
         opts.output.mkdir(mode=0o700)
-        tagged_checkpoint()
+        tagged_handoff(request, baseline_binding=baseline_binding)
         write_json(opts.output / BASELINE, {
             'schema': 1, 'main': revision.base, 'identity': state['identity'], 'policy': state['policy'],
             'task': outcome['task'], 'analysis': outcome['analysis'], 'date': outcome['date'],
             'measures': outcome['measures']})
-        tagged_checkpoint()
+        tagged_handoff(request, baseline_binding=baseline_binding)
         output('baseline', 'written')
         # The baseline proves which analysis is main's latest and what it imported, not that
         # main's gate passed. A failing main gate must not stop every PR from publishing; Sonar's
@@ -1099,9 +1161,9 @@ def scan(opts):
         if outcome['gate'] != 'OK':
             print(f"::warning::Main quality gate is {outcome['gate']}. Coverage was published and the "
                   'baseline kept. See the Sonar check on this commit.')
-        tagged_checkpoint()
+        tagged_handoff(request, baseline_binding=baseline_binding)
         return 0
-    tagged_checkpoint()
+    tagged_handoff(request, baseline_binding=baseline_binding)
     return int(outcome['gate'] != 'OK')
 
 
