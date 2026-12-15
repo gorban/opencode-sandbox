@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 import time
 from types import SimpleNamespace
 from typing import cast
@@ -3865,6 +3865,8 @@ class ExchangeTests(unittest.TestCase):
 class InstalledBridgeTests(unittest.TestCase):
     """Only in-memory records, simulated custody and synchronous reader scheduling."""
 
+    BASE = 10_000_000_000  # Realistic CLOCK_BOOTTIME uptime for the scaled fixtures
+
     def setUp(self):
         self.vector = fixture.OrdinaryInstalledAcquisitionControlTests()
         self.vector.setUp()
@@ -4636,16 +4638,384 @@ class InstalledBridgeTests(unittest.TestCase):
 
     def test_join_without_a_ready_wake_cannot_confirm_orderly_shutdown(self):
         self.confirmed()
+        self.native.poll_once.return_value = (0, 0, 0)
+        steps = []
 
         def join_without_wake(_timeout):
-            self.assertFalse(self.bridge._installed_ready(0, 0, 0))
+            # A quiet poll keeps the monitor waiting, but never past the close cutoff and never as an ack.
+            steps.append(self.bridge._installed_ready(0, 0, 0))
+            self.now = self.bridge._close_deadline
+            with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+                steps.append(self.bridge._monitor_step())
 
         self.monitor.join.side_effect = join_without_wake
         with self.assertRaises(self.terminal_error):
             self.bridge.settle_entry()
+        self.assertEqual(steps, [True, False])
+        self.native.poll_once.assert_not_called()
         self.assertFalse(self.bridge._ack)
         self.assertFalse(self.custody.quarantined)
         self.assertIsNone(acquisition._PROCESS_OWNED)
+
+    def test_quiet_poll_racing_orderly_shutdown_still_receives_the_wake(self):
+        self.confirmed()
+        self.native.poll_once.return_value = (0, 0, acquisition.select.POLLIN)
+
+        def racing_join(_timeout):
+            # The quiet interval expired before shutdown began; the monitor sees it only once closing.
+            with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+                if self.bridge._handle_ready((0, 0, 0)):
+                    self.bridge._monitor_step()
+
+        self.monitor.join.side_effect = racing_join
+        result = self.settle_outcome()
+        self.assertIsInstance(result, acquisition._EntrySettlement)
+        self.assertEqual(self.native.poll_once.call_args.args[1], 1)  # Bounded by C, not by the quiet interval
+        self.assertTrue(result.orderly_ack)
+        self.assertTrue(self.bridge._ack)
+        self.assertFalse(self.custody.quarantined)
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+
+    def test_quiet_poll_during_refusing_shutdown_exits_without_waiting(self):
+        self.started()
+        with self.bridge._condition:
+            self.bridge._closing = True
+        self.assertFalse(self.bridge._installed_ready(0, 0, 0))
+        with self.bridge._condition:
+            self.bridge._orderly = True
+        self.assertFalse(self.bridge._installed_ready(acquisition.select.POLLIN, 0, acquisition.select.POLLIN))
+        self.assertFalse(self.bridge._ack)
+
+    def settle_outcome(self):
+        try:
+            return self.bridge.settle_entry()
+        except (self.refused, self.uncertain, self.terminal_error) as error:
+            return error
+
+    def scaled_started(self):
+        """The control fixture at realistic CLOCK_BOOTTIME magnitudes: 10 s uptime, a 2 s lease, a 3 s approval."""
+        vector, base = self.vector, self.BASE
+        self.unbind.side_effect = lambda deadline: 0 if deadline > self.now else -1  # E1 quiesce on its deadline
+        self.base = base
+        self.scaled_approval = replace(vector.approval, deadline_boottime_ns=base + 3_000_000_000)
+        self.scaled_grant = acquisition._decode_wire(acquisition._BOOTSTRAP_GRANT, vector.packet(
+            acquisition._BOOTSTRAP_GRANT, {**vector.grant_fields, "deadline_boottime_ns": base + 3_000_000_000,
+                                           "lease_deadline_boottime_ns": base + 2_000_000_000},
+        ))
+        self.state = self.bridge._state = acquisition._CurrentnessState(
+            self.scaled_approval, self.scaled_grant, base + 3_000_000_000, base,
+        )
+        self.now = base + 50_000_000
+        self.binding.bind(self.resources.wake, base + 2_000_000_000)
+        self.bridge._started = self.bridge._returned = self.bridge._start_attempted = True
+        self.monitor.ident = 11
+        self.bridge.begin_parent()
+
+    def scaled(self):
+        self.scaled_started()
+        vector, base, approval, grant = self.vector, self.base, self.scaled_approval, self.scaled_grant
+        lease = {"lease_deadline_boottime_ns": base + 2_000_000_000}
+        lineage = {key: grant[key] for key in acquisition._LINEAGE}
+        current = {**lineage, "evaluated_boottime_ns": base + 110_000_000, **lease}
+        # The fence and the receipt commitment are derived from the grant, so they are recomputed for it.
+        fence = acquisition._expected_fence(grant, acquisition._decode_wire(acquisition._CURRENT, vector.current(**current)))
+        raw = vector.current(send_fence_sha256=fence, **current)
+        commitment = acquisition._transfer_commitment(grant, acquisition._decode_wire(acquisition._CURRENT, raw),
+                                                      self.receipt)
+        self.scaled_fields = {**lineage, **lease, "consumed_send_fence_sha256": fence,
+                              "transfer_receipt_sha256": commitment}
+        self.assertIsNotNone(self.state.begin_pre(approval, "77" * 32, base + 100_000_000))
+        self.state.accept_packet(raw, base + 115_000_000)
+        self.assertTrue(self.state.publish_armed(base + 116_000_000))
+        self.assertTrue(self.state.finish_pre(vector.endpoint, base + 117_000_000))
+        return approval, lease
+
+    def scaled_retired(self):
+        approval, _ = self.scaled()
+        base = self.base
+        self.assertIsNotNone(self.state.begin_post(approval, self.receipt, "88" * 32, base + 130_000_000))
+        self.state.accept_packet(self.vector.consumed(
+            evaluated_boottime_ns=base + 140_000_000, consumed_at_boottime_ns=base + 120_000_000, **self.scaled_fields,
+        ), base + 145_000_000)
+        self.assertTrue(self.state.finish_post(self.receipt, self.vector.endpoint, base + 146_000_000))
+        self.now = base + 150_000_000
+        self.assertTrue(self.bridge.close_parent(self.resources.data, approval, self.receipt, True))
+        self.assertTrue(self.bridge.normally_retired(self.resources.data))
+
+    def test_unfinished_challenge_cutoff_still_bounds_cleanup(self):
+        approval, _ = self.scaled()
+        self.assertIsNotNone(self.state.begin_post(approval, self.receipt, "88" * 32, self.base + 130_000_000))
+        self.now = self.base + 200_000_000
+        self.assertEqual(self.bridge._cleanup_cutoff(), self.base + 600_000_000)
+        self.now = self.base + 700_000_000
+        self.assertEqual(self.bridge._cleanup_cutoff(), self.base + 600_000_000)
+
+    def test_confirmed_step_cutoff_still_bounds_bootstrap_cleanup(self):
+        # R4: before foreground adoption cleanup keeps every earlier limit. A spent step is not a reset.
+        self.scaled_retired()
+        self.now = self.base + 700_000_000  # After the retained callback cutoff, inside lease and approval.
+        with self.assertRaises(self.refused):
+            self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.assertIsInstance(self.settle_outcome(), self.uncertain)
+        self.unbind.assert_called_once_with(self.base + 600_000_000)  # Expired: quiescence stays uncertain.
+        self.assertNotIn(45, self.closed)
+        self.assertTrue(self.custody.quarantined)
+
+    def scaled_adoption(self, decision):
+        """Adopt at realistic scale with the creator's ACTIVATED decision at `decision`."""
+        self.scaled_retired()
+        base = self.base
+        self.cutoff = base + 600_000_000  # The retained pre-transfer callback cutoff: the post step never extends it.
+        self.scope = acquisition._ForegroundScope(
+            self.owner.version, self.resources.control_identity, self.state._confirmation, "11" * 32, "12" * 32,
+            base + 2_500_000_000, 2_000_000_000, 250_000_000, 500_000_000, base + 2_900_000_000,
+            base + 2_800_000_000,
+        )
+        self.enterContext(patch.object(acquisition, "_retained_foreground", side_effect=lambda *_: self.scope))
+        times = iter(((base + 200_000_000, base + 210_000_000), (base + 300_000_000, base + 310_000_000),
+                      (self.cutoff - 1, decision)))
+
+        def reply(fd, raw):
+            staged, after = next(times)
+            self.now = staged
+            self.deliver(self.packet(self.bridge._foreground.expected, issuer_data_retirement_sha256="13" * 32,
+                                     active_cutoff_boottime_ns=base + 2_100_000_000,
+                                     activation_acceptance_sha256="14" * 32))
+            self.now = after
+            return True
+
+        self.native.send_record.side_effect = reply
+        try:
+            return self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        except self.refused as error:
+            return error
+
+    def test_original_callback_cutoff_bounds_creator_adoption(self):
+        for offset, adopted in ((-1, True), (0, False), (50_000_000, False)):
+            with self.subTest(offset=offset):
+                self.setUp()
+                result = self.scaled_adoption(self.BASE + 600_000_000 + offset)
+                if adopted:
+                    self.assertIsInstance(result, acquisition._ForegroundAdoption)
+                    # S is exactly the earliest original step cutoff.
+                    self.assertEqual((result.adopted_ns, result.short_cutoff_ns), (self.cutoff - 1, self.cutoff))
+                    self.owner.adopted.assert_called_once()
+                else:
+                    self.assertIsInstance(result, self.refused)  # At the original cutoff is late.
+                    self.assertIsNone(self.bridge._foreground.adoption)
+                    self.owner.adopted.assert_not_called()
+                self.doCleanups()
+
+    def quiet_step(self, delay, ready=(0, 0, 0), record=None, begin=None):
+        """One monitor step in the active phase whose poll returns `delay` ns after it began."""
+        self.assertIsInstance(self.scaled_adoption(self.BASE + 599_999_999), acquisition._ForegroundAdoption)
+        start = self.now = self.base + (700_000_000 if begin is None else begin)  # Active phase, A = +2.1 s
+
+        def poll(_watch, _timeout):
+            self.now = start + delay
+            if record is not None:
+                self.native.receive_record.side_effect = record
+            return ready
+
+        self.native.poll_once.side_effect = poll
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            try:
+                return self.bridge._monitor_step()
+            except self.refused as error:
+                return error
+
+    def test_active_quiet_read_end_bounds_post_poll_observations(self):
+        # A 250 ms read polls 200 ms: the reserve is local. The original read end stays the strict bound.
+        for delay, accepted in ((200_000_000, True), (249_999_999, True), (250_000_000, False), (350_000_000, False)):
+            with self.subTest(delay=delay):
+                self.setUp()
+                result = self.quiet_step(delay)
+                self.assertEqual(self.native.poll_once.call_args.args[1], 200)
+                if accepted:
+                    self.assertIs(result, True)
+                else:
+                    self.assertIsInstance(result, self.refused)  # At or after the read end is late.
+                self.doCleanups()
+
+    def test_quiet_reserve_scales_with_a_read_window_shortened_by_the_active_cutoff(self):
+        # 100 ms before A the read window is 100 ms: a 20 ms reserve, not a 50 ms one that would spin at zero.
+        self.assertIs(self.quiet_step(80_000_000, begin=2_000_000_000), True)
+        self.assertEqual(self.native.poll_once.call_args.args[1], 80)
+
+    def test_post_step_stays_before_the_pre_transfer_callback_cutoff(self):
+        for offset, started in ((-1, True), (0, False), (50_000_000, False)):
+            with self.subTest(offset=offset):
+                self.setUp()
+                approval, _ = self.scaled()
+                pre = self.state._cutoff
+                self.assertEqual(pre, self.base + 600_000_000)
+                wire = self.state.begin_post(approval, self.receipt, "88" * 32, pre + offset)
+                if started:
+                    self.assertIsNotNone(wire)
+                    self.assertEqual(self.state._cutoff, pre)  # Narrowed only, never replaced or extended
+                else:
+                    self.assertIsNone(wire)
+                    self.assertTrue(self.state.stop.is_set())
+                self.doCleanups()
+
+    def test_delayed_record_bearing_quiet_read_is_refused_before_staging(self):
+        terminal = []
+
+        def record(*_args, **_kwargs):
+            terminal.append(self.packet(acquisition._TERMINAL, terminal_kind="completed",
+                                        terminal_evidence_sha256="15" * 32, foreground_retirement_sha256="16" * 32))
+            return SimpleNamespace(payload=terminal[-1])
+
+        self.assertIsInstance(self.quiet_step(350_000_000, (acquisition.select.POLLIN, 0, 0), record), self.refused)
+        self.assertEqual(len(terminal), 1)
+        self.assertIsNone(self.bridge._foreground.staged)
+
+    def latch_during_last_check(self, when):
+        """Latch cancellation inside the owner call of the last currentness check before `when` holds."""
+        original = acquisition._RemoteEntryCurrentness._check_control
+
+        def check(bridge):
+            if not when(bridge._foreground):
+                return original(bridge)
+            calls = []
+
+            def current():
+                calls.append(None)
+                if len(calls) == 2:  # The trailing check, after its own latch sample.
+                    self.latch.return_value = 15
+                return True
+
+            self.owner.current.side_effect = current
+            try:
+                return original(bridge)
+            finally:
+                self.owner.current.side_effect = None
+
+        return patch.object(acquisition._RemoteEntryCurrentness, "_check_control", check)
+
+    def test_cancellation_latched_during_last_check_leaves_adoption_uncommitted(self):
+        self.retired()
+        with self.latch_during_last_check(
+                lambda phase: phase is not None and phase.expected is acquisition._ACTIVATED
+                and phase.staged is not None):
+            try:
+                self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+            except self.refused:
+                pass
+        self.assertIsNone(self.bridge._foreground.adoption)
+        self.owner.adopted.assert_not_called()
+        self.assertTrue(self.bridge._cancel and self.bridge.stop.is_set())
+
+    def test_cancellation_latched_during_last_check_leaves_confirmation_uncommitted(self):
+        result = self.observed()
+        self.now = 1300
+        with self.latch_during_last_check(
+                lambda phase: phase is not None and phase.completion is not None and phase.terminal is None):
+            try:
+                self.bridge.confirm_terminal(result, observed_floor_ns=1200)
+            except self.refused:
+                pass
+        self.assertIsNone(self.bridge._foreground.terminal)
+        self.assertTrue(self.bridge._cancel and self.bridge.stop.is_set())
+
+    def test_abnormal_bootstrap_cleanup_never_restarts_its_ceiling(self):
+        self.scaled_started()
+        self.now = self.base + 100_000_000
+        close_socket = self.close_socket
+
+        def slow_close(connection, fd, custody, **options):
+            close_socket(connection, fd, custody, **options)
+            if fd == 41:
+                self.now += 400_000_000  # Retiring the data socket consumes 400 ms of the first cleanup.
+
+        with patch.object(acquisition, "_close_adopted", side_effect=slow_close):
+            self.bridge.close_parent(self.resources.data, self.scaled_approval, None, False)
+        self.settle_outcome()
+        self.unbind.assert_called_once_with(self.base + 600_000_000)
+        self.assertEqual(self.monitor.join.call_args.args[0], 0.1)  # Only the remaining 100 ms
+
+    def test_confirmation_notification_during_previous_wake_is_not_lost(self):
+        self.activate()
+        self.now = 1150
+        completion = installed_client._TerminalCompletion(
+            self.receipt.attempt_id, self.receipt.approval_sha256, self.invocation, "workspace-fixture",
+            "seat-fixture", "foreground-fixture", "boot-fixture", "resume-fixture",
+            "completion-fixture", "completed", 1100, "0" * 64,
+        )
+        completion = replace(completion, terminal_commitment=installed_client._terminal_digest(completion))
+        phase = self.bridge._foreground
+        self.owner.terminal_seal.return_value = acquisition._TerminalSeal(
+            self.scope, phase.adoption, phase.candidate, phase.issuer_digest, object(), completion,
+            "15" * 32, "16" * 32,
+        )
+        self.native.receive_record.return_value = SimpleNamespace(payload=self.packet(
+            acquisition._TERMINAL, terminal_kind="completed", terminal_evidence_sha256="15" * 32,
+            foreground_retirement_sha256="16" * 32,
+        ))
+        confirmed = []
+
+        def creator_confirms():
+            # The reader has staged TERMINAL and drained the adoption wake but not yet consumed its notice.
+            self.owner.current.side_effect = None
+            with patch.object(type(self.bridge), "_is_monitor", return_value=False):
+                observed = self.bridge.observe_terminal(self.receipt, invocation_sha256=self.invocation)
+                self.now = 1300
+                confirmed.append(self.bridge.confirm_terminal(observed, observed_floor_ns=1200))
+            return True
+
+        self.owner.current.side_effect = creator_confirms
+        outcomes = []
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            for ready in ((acquisition.select.POLLIN, 0, acquisition.select.POLLIN), (0, 0, acquisition.select.POLLIN)):
+                try:
+                    outcomes.append(self.bridge._installed_ready(*ready))
+                except self.refused:
+                    outcomes.append("refused")
+        self.assertEqual(len(confirmed), 1)
+        self.assertEqual(self.native.wake_once.call_count, 2)
+        self.assertEqual(outcomes, [True, True])  # The second wake is the confirmation's own notice.
+
+    def test_join_interruption_survives_an_ordinary_wake_error(self):
+        self.started()
+        self.native.wake_once.side_effect = RuntimeError("controlled wake failure")
+        interruption = KeyboardInterrupt()
+        self.monitor.join.side_effect = interruption
+        raised = None
+        try:
+            self.bridge.settle_entry()
+        except BaseException as error:
+            raised = error
+        self.assertIs(raised, interruption)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_cleanup_sample_excludes_a_concurrent_monitor_observation(self):
+        self.scaled_started()
+        ticked, tried = Event(), Event()
+        sample = self.now
+
+        def monitor_tick():
+            tried.set()
+            with self.bridge._condition:
+                self.now = self.bridge._state._observed_at = sample + 5_000_000
+            ticked.set()
+
+        def clock():
+            if not tried.is_set():
+                worker = Thread(target=monitor_tick)
+                worker.start()
+                self.addCleanup(worker.join, 5)
+                tried.wait(5)
+                ticked.wait(0.2)
+            return sample
+
+        with patch.object(acquisition, "_boottime", side_effect=clock):
+            try:
+                close_deadline = self.bridge._cleanup_cutoff()
+            except self.refused:
+                close_deadline = None  # A sample ordered before the tick was read after it, as a backwards clock.
+        self.assertTrue(ticked.wait(5))
+        self.assertEqual(close_deadline, sample + 500_000_000)
+        self.assertEqual(self.state._observed_at, sample + 5_000_000)
 
     def test_pre_foreground_idle_poll_rechecks_original_lease(self):
         self.now = self.state._lease_deadline()

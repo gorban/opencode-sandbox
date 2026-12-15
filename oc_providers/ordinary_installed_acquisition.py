@@ -50,6 +50,7 @@ _CONTROL_RECORD_MAX = 2048
 _U64_MAX = 2**64 - 1
 _MAX_LEASE_NS = 2_000_000_000
 _CALLBACK_NS = 500_000_000
+_QUIET_RESERVE_NS = 50_000_000
 _ACQUISITION_NS = 5_000_000_000
 _NO_FENCE = "0" * 64
 _DOMAIN_PREFIX = b"oc-sandbox ordinary "
@@ -469,7 +470,8 @@ class _CurrentnessState:
             self.refuse()
             return None
         self._challenge = challenge
-        self._cutoff = min(self._lease_deadline(), sent_at + _CALLBACK_NS)
+        # Each original step/callback deadline holds through creator adoption: a later step only narrows it.
+        self._cutoff = min(self._lease_deadline(), sent_at + _CALLBACK_NS, self._cutoff or _U64_MAX)
         self.phase = phase
         return raw
 
@@ -484,7 +486,7 @@ class _CurrentnessState:
     ) -> bytes | None:
         if (
             self.phase is not _ControlPhase.PARENT_CALLBACK_RETURNED or approval is not self._approval
-            or not self._live(sent_at) or nonce == self._current["challenge_nonce"]
+            or not self._live(sent_at) or not sent_at < self._cutoff or nonce == self._current["challenge_nonce"]
         ):
             self.refuse()
             return None
@@ -3131,7 +3133,9 @@ class _ForegroundExchange:
         _issuer_check(scope.confirmation is consumed and consumed.receipt is state._receipt)
         _issuer_check(consumed.sequence <= _U64_MAX - 4 and consumed.endpoint == state._endpoint)
         _issuer_check(consumed.fence == state._current["send_fence_sha256"])
-        self.short = min(_positive_ns(state._lease_deadline()), _positive_ns(state._approval.deadline_boottime_ns))
+        # S keeps every original limit through creator adoption, including the confirmed step's callback cutoff.
+        self.short = min(_positive_ns(state._lease_deadline()), _positive_ns(state._approval.deadline_boottime_ns),
+                         _positive_ns(state._cutoff))
         self.scope, self.state = scope, state
         self.quiet = min(_positive_ns(scope.quiet_ns), 250 * _NS_PER_MS)
         self.cleanup = min(_positive_ns(scope.cleanup_ns), _CALLBACK_NS)
@@ -3151,9 +3155,10 @@ class _ForegroundExchange:
             return self.terminal.cleanup_cutoff_ns
         return min(self.custody_end, self.active_end if self.adoption is not None else self.short)
 
-    def sample(self):
+    def sample(self, read_end=None):
         now = _positive_ns(_boottime())
-        _issuer_check(self.state._observed_at <= now < self.deadline() and not self.state.stop.is_set())
+        end = self.deadline() if read_end is None else min(self.deadline(), read_end)
+        _issuer_check(self.state._observed_at <= now < end and not self.state.stop.is_set())
         self.state._observed_at = now
         return now
 
@@ -3181,8 +3186,8 @@ class _ForegroundExchange:
             _issuer_check(record[_CANDIDATE] == self.candidate)
         return record
 
-    def stage(self, raw):
-        now = self.sample()
+    def stage(self, raw, read_end=None):
+        now = self.sample(read_end)
         if self.candidate is None and _decode_wire(_STOP, raw) is not None:
             self.state.accept_packet(raw, now)
             return
@@ -3260,7 +3265,7 @@ class _RemoteEntryCurrentness:
         "_start_uncertain", "_interruption", "_inspection", "_guarded_data", "_data_disposition",
         "_retiring_data", "_normal_retirement", "_data_exported", "_retired_receipt",
         "_binding", "_foreground", "_parent_begun", "_settling", "_start_attempted", "_returned",
-        "_phase_wake", "_orderly", "_ack", "_cancel", "_latch_unknown",
+        "_phase_wake", "_orderly", "_ack", "_cancel", "_latch_unknown", "_read_end", "_cleanup_end",
     )
 
     def __init__(self, native: _ControlNative, resources: _ControlResources,
@@ -3271,7 +3276,11 @@ class _RemoteEntryCurrentness:
         self._inspection = Lock()
         self._binding = binding
         self._foreground = self._retired_receipt = None
-        self._phase_wake = self._orderly = self._ack = self._cancel = self._latch_unknown = False
+        self._orderly = self._ack = self._cancel = self._latch_unknown = False
+        # Notifications published and not yet consumed: one eventfd read can drain several.
+        self._phase_wake = 0
+        self._read_end = None  # Monitor-only: the absolute end of the current quiet read.
+        self._cleanup_end = 0  # The first cleanup's absolute end, frozen once.
         self._parent_begun = self._settling = self._start_attempted = self._returned = False
         self._guarded_data = guarded_data
         self._data_disposition = _DataDisposition.LIVE
@@ -3368,14 +3377,17 @@ class _RemoteEntryCurrentness:
         try:
             eligible = normal_receipt is not None and self._normal_close_current(normal_receipt)
             start = _boottime()
-            deadline = min(start + _CALLBACK_NS, self._state._lease_deadline())
+            end = start + _CALLBACK_NS
+            if normal_receipt is None:
+                end = self._freeze_cleanup(end)
+            deadline = min(end, self._state._lease_deadline())
             timeout = max(0, deadline - start) / 1_000_000_000
             if not self._inspection.acquire(timeout=timeout):
                 return self._lose_data_custody()
             try:
                 if not self._is_creator():
                     return False
-                closed = self._inspected_close(eligible, start)
+                closed = self._inspected_close(eligible, end)
             finally:
                 self._inspection.release()
             if eligible and closed and self._normal_close_current(normal_receipt):
@@ -3394,11 +3406,17 @@ class _RemoteEntryCurrentness:
             if self._is_creator():
                 self._retiring_data = False
 
-    def _inspected_close(self, eligible, start):
+    def _freeze_cleanup(self, end):
+        with self._condition:
+            # Frozen at the first cleanup: a later one can only shorten it, never restart or extend it.
+            self._cleanup_end = min(self._cleanup_end or end, _positive_ns(end))
+            return self._cleanup_end
+
+    def _inspected_close(self, eligible, end):
         # Publish unsafe custody before the reader can take another descriptor snapshot.
         closed = False
         try:
-            if _remaining_poll_ms(_boottime(), start + _CALLBACK_NS) is not None:
+            if _remaining_poll_ms(_boottime(), end) is not None:
                 closed = self._finish_data_close(eligible)
             return closed
         finally:
@@ -3521,11 +3539,18 @@ class _RemoteEntryCurrentness:
             return False
         if self._binding is not None and not self._closing:
             self._binding.current()
+        read_end = None
         if self._foreground is not None and not self._closing:
-            deadline = _bounded_end(_boottime(), self._foreground.quiet, deadline)
+            deadline = read_end = _bounded_end(_boottime(), self._foreground.quiet, deadline)
         timeout_ms = _remaining_poll_ms(_boottime(), deadline)
         if timeout_ms is None:
             return False
+        if read_end is not None:
+            # The read's end stays the strict post-poll bound; poll a local reserve inside it so that a healthy
+            # timeout returns before it: 20% of the read window, at most 50 ms, floored to whole milliseconds.
+            window = read_end - _boottime()
+            timeout_ms = max(0, window - min(window // 5, _QUIET_RESERVE_NS)) // _NS_PER_MS
+        self._read_end = read_end
         ready = self._native.poll_once(self._watch(), timeout_ms)
         if ready is None or not self._monitor_pins_live():
             return False
@@ -3559,7 +3584,7 @@ class _RemoteEntryCurrentness:
             return False
         with self._condition:
             if self._foreground is not None:
-                self._foreground.stage(packet.payload)
+                self._foreground.stage(packet.payload, self._read_end)
                 self._condition.notify_all()
                 return not self._state.stop.is_set()
             self._state.accept_packet(packet.payload, _boottime())
@@ -3774,11 +3799,18 @@ class _RemoteEntryCurrentness:
         _issuer_check(self._binding.owner.corroborate(phase.scope, raw, record.copy()) is True)
         self._check_control()
         with self._condition:
+            self._decision_current()
             phase.accept(record)
+
+    def _decision_current(self):
+        # The last currentness check sampled the latch before its owner call; commit only on a fresh clear one.
+        binding = self._binding
+        _issuer_check(not self._cancelled() and not self._state.stop.is_set())
+        _issuer_check(binding.owner.version is binding.version and binding.owner.expectation is binding.expectation)
 
     def _notify_phase(self):
         with self._condition:
-            self._phase_wake = True
+            self._phase_wake += 1
         self._require_creator()
         _issuer_check(self._resources.wake.live() and self._native.wake_once(self._resources.wake.number) is True)
 
@@ -3832,6 +3864,7 @@ class _RemoteEntryCurrentness:
         ) is phase.seal)
         self._check_control()
         with self._condition:
+            self._decision_current()
             adoption = phase.confirm(completion, observed)
         self._notify_phase()
         return adoption
@@ -3857,12 +3890,14 @@ class _RemoteEntryCurrentness:
                 if wake and not control and self._orderly:
                     self._foreground.sample()
                     self._ack = True
-                return False
+                    return False
+                # A quiet poll that began before shutdown keeps waiting, within the close cutoff, for the wake.
+                return self._orderly and not (wake or control)
             if wake:
-                _issuer_check(self._phase_wake)
-                self._phase_wake = False
+                _issuer_check(self._phase_wake > 0)
+                self._phase_wake -= 1
             if self._foreground is not None:
-                self._foreground.sample()
+                self._foreground.sample(self._read_end)
             else:
                 _issuer_check(self._state._live(_boottime()))
             return True
@@ -3879,17 +3914,21 @@ class _RemoteEntryCurrentness:
         return self._cancel
 
     def _cleanup_cutoff(self):
-        phase = self._foreground
-        if phase is not None and phase.terminal is not None:
-            return phase.terminal.cleanup_cutoff_ns
-        now = _positive_ns(_boottime())
-        _issuer_check(now >= self._state._observed_at)
-        if phase is not None:
-            return _bounded_end(now, phase.cleanup, phase.deadline())
-        limit = min(self._monitor_deadline(), _positive_ns(self._state._approval.deadline_boottime_ns))
-        if self._state._cutoff:
-            limit = min(limit, _positive_ns(self._state._cutoff))
-        return _bounded_end(now, _CALLBACK_NS, limit)
+        # The monitor advances the observation under the condition, so the sample and its checks hold it too.
+        with self._condition:
+            phase = self._foreground
+            if phase is not None and phase.terminal is not None:
+                return phase.terminal.cleanup_cutoff_ns
+            now = _positive_ns(_boottime())
+            _issuer_check(now >= self._state._observed_at)
+            if phase is not None:
+                return _bounded_end(now, phase.cleanup, phase.deadline())
+            limit = min(self._monitor_deadline(), _positive_ns(self._state._approval.deadline_boottime_ns))
+            if self._state._cutoff:
+                limit = min(limit, _positive_ns(self._state._cutoff))
+            if self._cleanup_end:
+                limit = min(limit, self._cleanup_end)  # Never restart the first cleanup's 500 ms ceiling.
+            return _bounded_end(now, _CALLBACK_NS, limit)
 
     def _boundary(self):
         phase = self._foreground
@@ -4118,9 +4157,11 @@ class _RemoteEntryCurrentness:
         try:
             if not wake.live() or not self._native.wake_once(wake.number):
                 self._custody.quarantine()
-        except BaseException:
-            with suppress(BaseException):
+        except BaseException as error:
+            try:
                 self._join_monitor()
+            except BaseException as joined:
+                _raise_first_interruption(error, joined)
             raise
         self._join_monitor()
 
