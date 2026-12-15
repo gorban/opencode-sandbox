@@ -1810,23 +1810,23 @@ auth_mode = "subscription"
         self.assertEqual(self._run(owner, concrete=True, expected_reads=0), (1, None))
         return collected, binding
 
-    def _assert_picker_refusals(self, collected, held, proposal, approved, proposal_epoch):
+    def _assert_picker_refusals(self, collected, held, proposal, pick, proposal_epoch):
         context = held.context
         copied_catalog = replace(held, catalog=replace(held.catalog))
-        malformed_row = replace(approved.row, credit="invalid")
+        malformed_row = replace(pick.row, credit="invalid")
         variants = {
-            "withheld approval": {"approved": None},
+            "withheld pick": {"pick": None},
             "missing proposal": {"proposal": None},
             "copied source": {"collected": replace(collected)},
-            "copied catalog": {"held": copied_catalog, "approved": replace(approved, held=copied_catalog)},
-            "copied approval display": {"approved": replace(approved, held=replace(held))},
-            "copied approval row": {"approved": replace(approved, row=replace(approved.row))},
-            "malformed approval row": {"approved": replace(approved, row=malformed_row)},
-            "missing approval fields": {"approved": object.__new__(selected_route._ApprovedPick)},
+            "copied catalog": {"held": copied_catalog, "pick": replace(pick, held=copied_catalog)},
+            "copied pick display": {"pick": replace(pick, held=replace(held))},
+            "copied pick row": {"pick": replace(pick, row=replace(pick.row))},
+            "malformed pick row": {"pick": replace(pick, row=malformed_row)},
+            "missing pick fields": {"pick": object.__new__(selected_route._GesturePick)},
             "missing proposal fields": {"proposal": object.__new__(selected_route._PickerProposal)},
             "stale owner generation": {"proposal_epoch": "picker-generation-next"},
-            "other approved generation": {"approved": replace(approved, proposal_epoch="other-generation")},
-            "other approved event": {"approved": replace(approved, event_id="other-event")},
+            "other pick generation": {"pick": replace(pick, proposal_epoch="other-generation")},
+            "other pick event": {"pick": replace(pick, event_id="other-event")},
             "sibling Google account": {"proposal": replace(proposal, scoped_provider_id="google--personal")},
             "same label on Claude": {"proposal": replace(proposal, scoped_provider_id="claude--work")},
             "excluded scope": {"proposal": replace(proposal, scoped_provider_id="openai--work")},
@@ -1851,14 +1851,14 @@ auth_mode = "subscription"
             }
         mini_context = replace(context, placement=replace(context.placement, ui_mode=DiscoveryUiMode.MINI))
         mini_held = replace(held, context=mini_context)
-        variants["coherent Mini"] = dict(held=mini_held, approved=replace(approved, held=mini_held),
+        variants["coherent Mini"] = dict(held=mini_held, pick=replace(pick, held=mini_held),
                                         proposal=replace(proposal, context=mini_context))
         malformed_context = replace(context, display_digest=[])
         malformed_held = replace(held, context=malformed_context)
         variants["coherent malformed context"] = dict(held=malformed_held,
-                                                      approved=replace(approved, held=malformed_held),
+                                                      pick=replace(pick, held=malformed_held),
                                                       proposal=replace(proposal, context=malformed_context))
-        arguments = dict(collected=collected, held=held, proposal=proposal, approved=approved,
+        arguments = dict(collected=collected, held=held, proposal=proposal, pick=pick,
                          proposal_epoch=proposal_epoch)
         for label, changes in variants.items():
             with self.subTest(refusal=label):
@@ -1891,20 +1891,20 @@ auth_mode = "subscription"
         for scope, target, event_id in choices:
             with self.subTest(scope=scope):
                 row = next(row for row in held.catalog.rows if row.target == target)
-                approved = selected_route._ApprovedPick(held, row, proposal_epoch, event_id)
+                pick = selected_route._GesturePick(held, row, proposal_epoch, event_id)
                 expected = selected_route.OrdinarySelection(held.context, event_id, row.target)
                 proposal = selected_route._PickerProposal(scope, "model-common", proposal_epoch, event_id,
                                                           replace(held.context))
                 selection = selected_route._bind_picker_proposal(
-                    held.collected, held=held, proposal=proposal, approved=approved, proposal_epoch=proposal_epoch,
+                    held.collected, held=held, proposal=proposal, pick=pick, proposal_epoch=proposal_epoch,
                 )
                 self.assertEqual(selection, expected)
                 self.assertIs(selection.target, row.target)
                 self.assertIs(selection.context, held.context)
                 self.assertEqual(f"{selection.target.kind}--{selection.target.label}", scope)
                 self.assertEqual(repr(proposal), "_PickerProposal(<redacted>)")
-                self.assertEqual(repr(approved), "_ApprovedPick(<redacted>)")
-                selected[scope] = selection, proposal, approved
+                self.assertEqual(repr(pick), "_GesturePick(<redacted>)")
+                selected[scope] = selection, proposal, pick
         return selected
 
     def _assert_full_picker_composer(self, held, proposal_epoch, selection, row, other_selection):
@@ -1936,7 +1936,7 @@ auth_mode = "subscription"
         with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_composer_refused$"):
             lost.session.take_submission(lost.owner)
 
-    def test_full_picker_joins_scoped_proposal_to_independent_approval_before_composer(self):
+    def test_full_picker_binds_scoped_proposal_to_provisional_gesture_before_composer_confirmation(self):
         collected, binding = self._discover_full_picker_profiles()
         google_work = replace(discovery_fixture.GOOGLE, label="work", model=discovery_fixture.MODEL)
         google_personal, claude_work, openai_personal, openai_variant = self._eligible_provider_rows()
@@ -1956,7 +1956,7 @@ auth_mode = "subscription"
         proposal_epoch = "frontend-proposal-epoch"
         self.assertEqual(tuple(field.name for field in fields(selected_route._PickerProposal)),
                          ("scoped_provider_id", "model", "proposal_epoch", "event_id", "context"))
-        self.assertEqual(tuple(field.name for field in fields(selected_route._ApprovedPick)),
+        self.assertEqual(tuple(field.name for field in fields(selected_route._GesturePick)),
                          ("held", "row", "proposal_epoch", "event_id"))
         choices = (
             ("google--work", google_work, "owner-google-work"),
@@ -1969,11 +1969,11 @@ auth_mode = "subscription"
             patch.object(PreparedRouteGrant, "__init__", side_effect=AssertionError("grant")) as grant,
         ):
             selected = self._match_full_picker_choices(held, proposal_epoch, choices)
-            selection, proposal, approved = selected["google--work"]
+            selection, proposal, pick = selected["google--work"]
             with patch.object(composer, "_open_composer", side_effect=AssertionError("premature opening")) as opened:
-                self._assert_picker_refusals(collected, held, proposal, approved, proposal_epoch)
+                self._assert_picker_refusals(collected, held, proposal, pick, proposal_epoch)
                 opened.assert_not_called()
-            self._assert_full_picker_composer(held, proposal_epoch, selection, approved.row, selected["claude--work"][0])
+            self._assert_full_picker_composer(held, proposal_epoch, selection, pick.row, selected["claude--work"][0])
             project.assert_not_called()
             grant.assert_not_called()
 

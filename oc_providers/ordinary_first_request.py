@@ -9,7 +9,9 @@ from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER, ReasoningVault, p
 
 from .catalog import DiscoveryRow, LaunchRefusedError
 from .contracts import RELAY_PORT_MAX, RELAY_PORT_MIN, ProviderIntegrityError
-from .ordinary_composer import _DraftRender, _Submission, _check_pins, _literal, _time_in_scope
+from .ordinary_composer import (
+    _DraftRender, _Submission, _check_pins, _check_submission_route, _literal, _time_in_scope,
+)
 from .ordinary_discovery_config import _check_row, _valid_model_target
 from .ordinary_selected_route import (
     OrdinarySelection,
@@ -104,6 +106,7 @@ def _validate_submission(submission: _Submission, approved: ApprovedFirstWorkerT
     _check_row(submission.row)
     _check_row(approved.row)
     _require(submission.selection == approved.selection and submission.row == approved.row)
+    _check_submission_route(submission)
     _require(approved.row.target == approved.selection.target)
 
 

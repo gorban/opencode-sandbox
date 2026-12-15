@@ -11,6 +11,7 @@ from threading import Lock, current_thread
 from .contracts import ProviderIntegrityError
 from .ordinary_composer import _BootMoment, _DraftRender, _Owner, _Submission, _literal, _time_in_scope, _valid_moment
 from .ordinary_composer import _check_pins as _check_composer_pins
+from .ordinary_composer import _check_submission_route
 from .ordinary_discovery_config import _check_row
 from .ordinary_first_request import _validate_selection
 from .ordinary_selected_route import OrdinarySelection
@@ -185,6 +186,7 @@ def _validated_submission_time(pins: _SwitchPins, submission: _Submission) -> in
              and submission.row.target == submission.selection.target
              and submission.pins.input_epoch == pins.input_epoch
              and submission.selection.context.placement_digest == pins.switcher.placement_digest)
+    _check_submission_route(submission)
 
     composer_cutoff = submission.pins.cutoff
     displayed = _time_in_scope(submission.displayed_at, composer_cutoff)

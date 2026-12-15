@@ -20,6 +20,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_providers import ordinary_discovery_config as discovery_config
+from oc_providers import ordinary_entry_transport as entry_transport
 from oc_providers import ordinary_initial_authorization as initial_auth
 from oc_providers import ordinary_installed_acquisition as acquisition
 from oc_providers import ordinary_installed_client as installed_client
@@ -3090,3 +3091,765 @@ class InitialAuthorizationTests(fixture._InitialCutoverFixture, unittest.TestCas
                 self.reader.assert_not_called()
                 self.assertIsNone(self.slot.grant)
                 self.assert_burned()
+
+
+class ExchangeTests(unittest.TestCase):
+    """Use real disposable channels and the client state machine, with no launch."""
+
+    refused = ControllerTests.refused
+    endpoint = ControllerTests.endpoint
+    packet = ControllerTests.packet
+    make = ControllerTests.make
+
+    def setUp(self):
+        ControllerTests.setUp(self)
+        self.enterContext(patch("oc_providers.ordinary_entry_transport.time.clock_gettime_ns",
+                                side_effect=lambda _: self.now))
+
+    def prepare(self):
+        controller = self.make()
+        ledger = self.owner
+        self.ledger_stop = Mock(return_value=True)
+        self.registered = self.alive = True
+        ledger.stop_exchange = self.ledger_stop
+        ledger.allocate_fence = Mock(return_value="unique-fence")
+        ledger.ingress.registered = lambda c, m: self.registered and c is ledger.cell and m is ledger.candidate
+        ledger.supervisor.held = lambda child, handle: (
+            self.alive and child is ledger.child and handle is ledger.child.creation_handle
+        )
+
+        def current(holder, transfer, committed):
+            self.assertTrue(ledger.fence.locked())
+            return (holder is self.exchange and transfer is self.stage and transfer.binding is ledger.binding
+                    and transfer.pair is ledger.pair and (not committed or ledger.published and "finish" in ledger.audit))
+
+        def authorize(binding, pair):
+            if not IssuerLedger.authorize(ledger, binding, pair):
+                return False
+            self.exchange = acquisition._IssuerExchange(
+                controller, ledger.candidate, ledger.expected, ledger.raw, binding, pair,
+            )
+            self.stage = self.exchange._transfer
+            return True
+
+        def publish(binding, pair):
+            self.assertTrue(ledger.fence.locked())
+            return self.exchange.stage(binding, pair) and ControllerLedger.publish(ledger, binding, pair)
+
+        ledger.authorize, ledger.publish, ledger.exchange_current = authorize, publish, current
+        return controller
+
+    def start(self):
+        self.prepare().run(())
+        ledger = self.owner
+        packet = acquisition._ControlNative().receive_record(
+            self.remote.fileno(), acquisition._ReceiveCustody(), frozenset(), grant=True,
+        )
+        self.assertEqual(packet.payload, self.stage.wire)
+        self.data = packet.adopt()
+        self.addCleanup(self.data.close)
+        self.binding = ledger.binding
+        self.allowed = ledger.binding.approval
+        self.endpoint = self.allowed.device, self.allowed.inode
+        self.client = acquisition._CurrentnessState(self.allowed, json.loads(packet.payload),
+                                                    self.binding.cutoff_boottime_ns, self.now)
+        self.pre = self.client.begin_pre(self.allowed, "77" * 32, self.now)
+        self.writes = []
+        self.raw = self.intent_bytes
+        self.now = 101
+        return self.exchange
+
+    def respond(self, raw):
+        self.assertEqual(raw, self.remote.recv(2049))
+        self.client.accept_packet(raw, self.now)
+        self.assertTrue(self.client.publish_armed(self.now))
+        self.assertTrue(self.client.finish_pre(self.endpoint, self.now))
+        self.proof = parent_entry._EntryTransferReceipt(self.allowed.attempt_id, self.allowed.approval_sha256)
+        self.post = self.client.begin_post(self.allowed, self.proof, "88" * 32, self.now)
+        self.now += 1
+
+    def both(self):
+        self.data.send(self.raw)
+        self.remote.send(self.post)
+
+    def run_exchange(self, *, pre=None, armed=None, before=None, after=None):
+        send = acquisition._ControlNative.send_record
+
+        def write(native, fd, raw):
+            self.assertFalse(self.owner.fence.locked())
+            kind = json.loads(raw)["kind"]
+            self.writes.append(kind)
+            if before is not None:
+                before(kind)
+            result = send(native, fd, raw)
+            if kind == "current":
+                self.respond(raw)
+                (armed or self.both)()
+            if after is not None:
+                after(kind)
+            return result
+
+        self.remote.send(self.pre if pre is None else pre)
+        with patch.object(acquisition._ControlNative, "send_record", write):
+            self.exchange.serve()
+
+    def deny(self, error=None, **kwargs):
+        with self.assertRaises(error or self.refused) as caught:
+            self.run_exchange(**kwargs)
+        self.assertIsNone(self.exchange._confirmation)
+        self.assertFalse(self.exchange._staged)
+        self.ledger_stop.assert_called_once()
+        self.assertTrue(self.owner.spent)
+        if error is None:
+            self.assertIsNone(caught.exception.__context__)
+        with self.assertRaises(self.refused):
+            self.exchange.serve()
+        self.ledger_stop.assert_called_once()
+
+    def test_real_channels_and_client_confirmation(self):
+        for together in (True, False):
+            exchange = self.start()
+            receive = acquisition.receive_ordinary_request
+
+            def read(endpoint, *, deadline_boottime_ns):
+                self.assertFalse(self.owner.fence.locked())
+                self.assertIs(self.stage.retained, endpoint)
+                self.assertEqual(deadline_boottime_ns, self.binding.lease_deadline_boottime_ns)
+                self.assertIs(exchange._loan, acquisition._DataDisposition.UNKNOWN)
+                result = receive(endpoint, deadline_boottime_ns=deadline_boottime_ns)
+                if not together:
+                    self.remote.send(self.post)
+                return result
+
+            with patch.object(acquisition, "receive_ordinary_request", side_effect=read) as reader:
+                self.run_exchange(armed=self.both if together else lambda: self.data.send(self.raw))
+            reader.assert_called_once()
+            self.owner.allocate_fence.assert_called_once_with(self.owner.cell)
+            self.assertEqual(self.writes, ["current", "consumed"])
+            reply = self.remote.recv(2049)
+            self.assertEqual(reply, exchange._confirmation)
+            self.client.accept_packet(reply, self.now)
+            self.assertTrue(self.client.finish_post(self.proof, self.endpoint, self.now))
+            self.assertEqual(json.loads(reply)["issuer_data_peer_inode"], self.stage.retained_pin.inode)
+            exchange.stop()
+            self.client.accept_packet(self.remote.recv(2049), self.now)
+            self.assertIs(self.client.phase, acquisition._ControlPhase.STOPPED)
+            self.assertIsNone(exchange._confirmation)
+            self.assertIsNotNone(exchange._consumption)
+            self.ledger_stop.assert_called_once()
+            exchange.stop()
+            self.ledger_stop.assert_called_once()
+
+    def test_successful_finish_does_not_prove_custody(self):
+        for lost in ("registration", "child", "control", "retained", "commit", "current", "policy"):
+            exchange = self.start()
+            if lost == "registration":
+                self.registered = False
+            elif lost == "child":
+                self.alive = False
+            elif lost == "control":
+                self.owner.control.close()
+                with self.assertRaises(self.refused):
+                    exchange.serve()
+                self.ledger_stop.assert_called_once()
+                continue
+            elif lost == "retained":
+                self.stage.retained.close()
+            elif lost == "commit":
+                self.owner.published = False
+            elif lost == "current":
+                self.owner.live = False
+            else:
+                self.owner.policy = (self.owner.policy[0], "00" * 32)
+            with self.subTest(lost=lost):
+                self.deny()
+                self.assertNotIn("current", self.writes)
+                self.owner.allocate_fence.assert_not_called()
+
+    def test_failed_controller_publication_or_finish_stops_pending_slot(self):
+        for effect in ("lost", "finish", "copied", "pair", "early", "repeat"):
+            controller = self.prepare()
+            ledger = self.owner
+            publish = ledger.publish
+
+            def changed(binding, pair):
+                if effect == "copied":
+                    return publish(replace(binding), pair)
+                if effect == "pair":
+                    return publish(binding, replace(pair))
+                publish(binding, pair)
+                if effect == "lost":
+                    raise ValueError()
+                if effect == "early":
+                    with self.assertRaises(self.refused):
+                        self.exchange.serve()
+                if effect == "repeat":
+                    return publish(binding, pair)
+                return True
+
+            ledger.publish = changed
+            if effect == "finish":
+                ledger.effects["finish"] = Mock(side_effect=RuntimeError)
+            with self.subTest(effect=effect), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertFalse(self.exchange._staged)
+            self.assertFalse(controller._accepted)
+            self.assertTrue(controller._denied)
+            self.assertTrue(controller._clock._denied)
+            self.ledger_stop.assert_called_once()
+            with self.assertRaises(self.refused):
+                self.exchange.serve()
+            self.ledger_stop.assert_called_once()
+            ledger.allocate_fence.assert_not_called()
+
+    def test_control_rejects_malformed_extra_and_crossed(self):
+        for layout in (acquisition._PRE_CHALLENGE, acquisition._POST_CHALLENGE):
+            for field, value in (
+                ("expected_state_sequence", 9), ("sent_boottime_ns", 99), ("sent_boottime_ns", 103),
+                ("grant_sha256", "03" * 32), ("noncanonical", None), ("extra", None),
+                ("challenge_nonce", "77" * 32), ("transfer_receipt_sha256", "03" * 32),
+                ("consumed_send_fence_sha256", "12" * 32),
+            ):
+                post = layout is acquisition._POST_CHALLENGE
+                if not post and (field not in layout.fields or field == "challenge_nonce") and value is not None:
+                    continue
+                self.start()
+
+                def alter(raw):
+                    if field == "noncanonical":
+                        return raw + b" "
+                    if field == "extra":
+                        self.remote.send(raw)
+                        return raw
+                    record = json.loads(raw)
+                    del record[layout.commitment]
+                    return self.packet(layout, record | {field: value})
+
+                def send_post():
+                    self.data.send(self.raw)
+                    self.remote.send(alter(self.post))
+
+                with self.subTest(post=post, field=field):
+                    self.deny(pre=None if post else alter(self.pre), armed=send_post)
+                    self.assertEqual(self.exchange._consumption is not None, post)
+                    self.assertNotIn("consumed", self.writes)
+
+    def test_data_must_be_independently_ready_and_exact(self):
+        for mode in ("early", "late", "extra", "wrong", "malformed", "disconnected"):
+            self.start()
+            if mode == "early":
+                self.data.send(self.raw)
+
+            def data():
+                if mode == "disconnected":
+                    self.data.close()
+                    return
+                self.remote.send(self.post)
+                if mode != "late":
+                    self.data.send({
+                        "wrong": encode_ordinary_launch_intent(parse_ordinary_launch_args(("--mini",))),
+                        "malformed": self.raw + b" ",
+                    }.get(mode, self.raw))
+                if mode == "extra":
+                    self.data.send(self.raw)
+
+            with self.subTest(mode=mode), patch.object(
+                acquisition, "receive_ordinary_request", wraps=acquisition.receive_ordinary_request,
+            ) as read:
+                self.deny(armed=data)
+                self.assertEqual(read.call_count, int(mode in ("wrong", "malformed", "extra")))
+                self.assertIsNone(self.exchange._consumption)
+                if mode == "malformed":
+                    self.assertIs(self.exchange._loan, acquisition._DataDisposition.SOCKET_CLOSED)
+
+    def test_lost_receive_return_stop_and_interruption(self):
+        for problem in ("closed", "returned", "lost", "reentered", "interrupt", "before"):
+            self.start()
+            real = acquisition.receive_ordinary_request
+
+            def receive(endpoint, **deadline):
+                if problem == "closed":
+                    raise acquisition.OrdinaryEntryTransportRefused()
+                if problem == "before":
+                    self.exchange.stop()
+                result = real(endpoint, **deadline)
+                if problem == "interrupt":
+                    raise KeyboardInterrupt()
+                if problem == "lost":
+                    raise ValueError()
+                if problem == "returned":
+                    return self.data, result[1]
+                if problem == "reentered":
+                    with self.assertRaises(self.refused):
+                        self.exchange.serve()
+                return result
+
+            with self.subTest(problem=problem), patch.object(acquisition, "receive_ordinary_request", receive):
+                self.ledger_stop.side_effect = SystemExit
+                self.deny(KeyboardInterrupt if problem == "interrupt" else SystemExit)
+                self.assertIsNone(self.exchange._consumption)
+                expected = acquisition._DataDisposition
+                self.assertIs(self.exchange._loan, expected.LIVE if problem in ("before", "reentered") else expected.UNKNOWN)
+                self.assertGreaterEqual(self.stage.retained.fileno(), 0)
+
+    def test_sticky_denial_while_fenced(self):
+        for point in ("fence", "held", "register", "callback"):
+            exchange = self.start()
+
+            def denied(*_):
+                self.assertTrue(self.owner.fence.locked())
+                with self.assertRaises(self.refused):
+                    exchange.serve()
+                return True
+
+            if point == "fence":
+                self.owner.allocate_fence.side_effect = denied
+            elif point == "held":
+                exchange._held = denied
+            elif point == "register":
+                exchange._registered = denied
+            else:
+                exchange._current_attempt = denied
+            self.deny()
+            self.assertEqual(self.writes, ["stop"])
+
+    def after_data_verification(self, action):
+        exchange = self.exchange
+        receive = exchange._receive
+        verify = acquisition._IssuerPair.verify_retained
+        observed = []
+
+        def check(pair):
+            verify(pair)
+            if not observed:
+                self.assertIs(pair, self.stage.pair)
+                self.assertTrue(self.owner.fence.locked())
+                self.assertFalse(exchange._decision.locked())
+                observed.append(pair)
+                action()
+
+        def received():
+            raw = receive()
+            self.enterContext(patch.object(acquisition._IssuerPair, "verify_retained", check))
+            return raw
+
+        self.enterContext(patch.object(exchange, "_receive", received))
+        return observed
+
+    def assert_stopped_fence(self, expected):
+        self.assertEqual(self.writes, ["current", "stop"])
+        raw = self.remote.recv(2049, socket.MSG_DONTWAIT)
+        stopped = json.loads(raw)
+        self.assertEqual(stopped["state_sequence"], 3)
+        self.assertEqual(stopped["retired_send_fence_sha256"], expected)
+        self.client.accept_packet(raw, self.now)
+        self.assertIs(self.client.phase, acquisition._ControlPhase.STOPPED)
+
+    def test_supervisor_stop_wins_at_final_peer_check(self):
+        exchange = self.start()
+        stopped = []
+
+        def stop():
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                worker.submit(exchange.stop).result(timeout=1)
+            stopped.append(exchange._consumption)
+
+        observed = self.after_data_verification(stop)
+        self.deny()
+        self.assertEqual(observed, [self.stage.pair])
+        self.assertEqual(stopped, [None])
+        self.assertIsNone(exchange._consumption)
+        self.assert_stopped_fence(exchange._current["send_fence_sha256"])
+
+    def test_lease_expires_during_final_peer_check(self):
+        exchange = self.start()
+
+        def expire():
+            self.now = self.binding.lease_deadline_boottime_ns
+
+        observed = self.after_data_verification(expire)
+        self.deny()
+        self.assertEqual(observed, [self.stage.pair])
+        self.assertIsNone(exchange._consumption)
+        self.assertEqual(self.writes, ["current"])
+
+    def test_consumption_wins_before_supervisor_stop_at_sequence_two(self):
+        exchange = self.start()
+        confirm = exchange._confirm
+        history = []
+        samples = []
+
+        def sample():
+            samples.append((self.owner.fence.locked(), exchange._decision.locked()))
+            return self.now
+
+        def advance():
+            self.now += 1
+            self.enterContext(patch.object(acquisition, "_boottime", side_effect=sample))
+
+        def stop():
+            history.append(exchange._consumption)
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                worker.submit(exchange.stop).result(timeout=1)
+            confirm()
+
+        observed = self.after_data_verification(advance)
+        with patch.object(exchange, "_confirm", stop):
+            self.deny()
+        self.assertEqual(observed, [self.stage.pair])
+        self.assertIsNotNone(exchange._consumption)
+        self.assertIs(exchange._consumption, history[0])
+        self.assertEqual(exchange._consumption["consumed_send_fence_sha256"], exchange._current["send_fence_sha256"])
+        self.assert_stopped_fence("0" * 64)
+        self.assertEqual(exchange._consumption["consumed_at_boottime_ns"], self.now)
+        self.assertEqual(samples[0], (True, True))
+
+    def test_ordered_stop_at_writes_and_ambiguous_send(self):
+        for kind in ("current", "consumed"):
+            for moment in ("before", "after", "lost", "expired"):
+                exchange = self.start()
+
+                def stop(observed):
+                    if observed == kind:
+                        with ThreadPoolExecutor(max_workers=1) as worker:
+                            worker.submit(exchange.stop).result(timeout=1)
+                        if moment == "lost":
+                            raise OSError()
+                        if moment == "expired":
+                            self.now = self.binding.lease_deadline_boottime_ns
+
+                with self.subTest(kind=kind, moment=moment):
+                    self.deny(**{"before" if moment == "before" else "after": stop})
+                    prefix = ["current"] if kind == "current" else ["current", "consumed"]
+                    uncertain = moment in ("lost", "expired")
+                    self.assertEqual(self.writes, prefix if uncertain else prefix + ["stop"])
+                    self.assertEqual(exchange._write_uncertain, uncertain)
+                    self.assertEqual(exchange._consumption is not None, kind == "consumed")
+                    if kind == "consumed":
+                        self.client.accept_packet(self.remote.recv(2049), self.now)
+                    if not uncertain:
+                        self.client.accept_packet(self.remote.recv(2049), self.now)
+                        self.assertIs(self.client.phase, acquisition._ControlPhase.STOPPED)
+
+    def test_clock_and_entry_boundaries(self):
+        for point in ("equal", "post", "pre", "regression", "bool", "lease", "late", "fence"):
+            exchange = self.start()
+            if point == "pre":
+                self.now = 100 + acquisition._CALLBACK_NS
+            if point == "bool":
+                self.now = True
+            if point == "regression":
+                self.now = 99
+            if point == "lease":
+                self.now = self.binding.lease_deadline_boottime_ns
+            if point == "fence":
+                self.owner.allocate_fence.return_value = True
+            if point == "late":
+                self.owner.allocate_fence.side_effect = lambda _: setattr(self, "alive", False) or "fence"
+
+            def timing():
+                self.now = 101 if point == "equal" else 102
+                self.both()
+
+            with self.subTest(point=point):
+                original = exchange._consume
+
+                def consume():
+                    original()
+                    self.now = 101 + acquisition._CALLBACK_NS
+
+                with patch.object(exchange, "_consume", consume):
+                    self.deny(armed=timing)
+                self.assertNotIn("consumed", self.writes)
+                self.assertEqual(exchange._consumption is not None, point == "post")
+                if point in ("pre", "post"):
+                    self.assertEqual(self.writes, ["stop"] if point == "pre" else ["current", "stop"])
+                    self.assertFalse(exchange._write_uncertain)
+                    self.client.accept_packet(self.remote.recv(2049), self.now)
+                    self.assertIs(self.client.phase, acquisition._ControlPhase.STOPPED)
+
+    def test_first_stop_and_stop_notification_fault(self):
+        exchange = self.start()
+        self.ledger_stop.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            exchange.stop()
+        self.assertTrue(exchange._stopped)
+        self.ledger_stop.assert_called_once()
+        exchange.stop()
+        self.ledger_stop.assert_called_once()
+
+    def test_poll_heartbeat_and_stop_before_final_release(self):
+        exchange = self.start()
+        poll = acquisition._ControlNative.poll_once
+        first = True
+
+        def heartbeat(native, interests, limit):
+            nonlocal first
+            self.assertFalse(self.owner.fence.locked())
+            if first:
+                first = False
+                self.now += 1
+                return 0, 0
+            return poll(native, interests, limit)
+
+        original = exchange._exchange_once
+
+        def late_stop():
+            original()
+            exchange.stop()
+
+        with patch.object(acquisition._ControlNative, "poll_once", heartbeat), patch.object(
+            exchange, "_exchange_once", late_stop,
+        ):
+            with self.assertRaises(self.refused):
+                self.run_exchange()
+        self.assertFalse(first)
+        self.assertEqual(self.writes, ["current", "consumed", "stop"])
+        self.assertIsNone(exchange._confirmation)
+        self.ledger_stop.assert_called_once()
+
+    def test_pending_data_identity_deadline_and_premature_registration_loss(self):
+        for effect in ("before", "bound", "pending", "clock", "cross", "peer", "copied"):
+            exchange = self.start()
+            if effect == "before":
+                exchange.stop()
+            if effect == "bound":
+                exchange._controller._accepted = False
+            if effect == "pending":
+                exchange._staged = False
+            if effect == "clock":
+                exchange._controller._clock = copy(exchange._clock)
+            if effect == "cross":
+                exchange._transfer = replace(self.stage, binding=replace(self.binding))
+            if effect == "peer":
+                self.owner.candidate = replace(self.owner.candidate)
+            if effect == "copied":
+                self.owner.binding = replace(self.binding)
+            with self.subTest(effect=effect):
+                self.deny()
+                self.owner.allocate_fence.assert_not_called()
+
+    def test_independent_registration_must_survive_fence_allocation(self):
+        self.start()
+
+        def allocate(_):
+            self.registered = False
+            return "fence"
+
+        self.owner.allocate_fence.side_effect = allocate
+        self.deny()
+        self.assertEqual(self.writes, ["stop"])
+
+    def test_lost_shutdown_ack_and_short_write_keep_custody(self):
+        exchange = self.start()
+        self.ledger_stop.side_effect = RuntimeError
+        sender = Mock(return_value=False)
+        self.remote.send(self.pre)
+        with patch.object(acquisition._ControlNative, "send_record", sender), self.assertRaises(self.refused):
+            exchange.serve()
+        sender.assert_called_once()
+        self.assertTrue(exchange._settlement_pending)
+        self.assertTrue(exchange._write_uncertain)
+        exchange.stop()
+        self.ledger_stop.assert_called_once()
+        self.assertGreaterEqual(self.stage.retained.fileno(), 0)
+
+    def test_consumed_does_not_authorize_second_exchange(self):
+        exchange = self.start()
+        self.run_exchange()
+        self.assertTrue(exchange._confirmation)
+        with self.assertRaises(self.refused):
+            exchange.serve()
+        self.assertIsNone(exchange._confirmation)
+        self.ledger_stop.assert_called_once()
+        self.owner.allocate_fence.assert_called_once()
+
+    def test_reject_data_descriptor_and_extra_control_at_arm(self):
+        self.start()
+        self.owner.allocate_fence.side_effect = lambda _: self.remote.send(self.pre) and "fence"
+        self.deny()
+        self.assertNotIn("current", self.writes)
+        self.start()
+        with patch.object(acquisition._ControlNative, "receive_record", return_value=None):
+            self.deny()
+        self.owner.allocate_fence.assert_not_called()
+
+    def test_stop_before_transport_keeps_original_wrapper(self):
+        exchange = self.start()
+        receive = exchange._receive
+
+        def stop_before_call():
+            self.assertFalse(self.owner.fence.locked())
+            exchange.stop()
+            return receive()
+
+        with patch.object(exchange, "_receive", stop_before_call), patch.object(
+            acquisition, "receive_ordinary_request",
+        ) as transport:
+            self.deny()
+        transport.assert_not_called()
+        self.assertIs(self.ledger_stop.call_args.args[2], acquisition._DataDisposition.LIVE)
+        self.assertTrue(self.stage.retained_pin.live())
+        self.assertEqual(self.stage.retained.fileno(), self.stage.retained_pin.number)
+
+    def test_only_owner_can_enter_or_settle(self):
+        for operation in ("stop", "stage", "serve"):
+            for changed in ("process", "controller", "thread"):
+                exchange = self.start()
+                action = getattr(exchange, operation)
+                args = (self.binding, self.stage.pair) if operation == "stage" else ()
+                with self.subTest(operation=operation, changed=changed), patch.object(
+                    acquisition._ControlNative, "send_record",
+                ) as send:
+                    if changed == "thread":
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            call = pool.submit(action, *args)
+                            if operation == "stop":
+                                call.result(timeout=1)
+                            else:
+                                with self.assertRaises(self.refused):
+                                    call.result(timeout=1)
+                    else:
+                        target = exchange if changed == "process" else exchange._controller
+                        with patch.object(target, "_pid", -1), self.assertRaises(self.refused):
+                            action(*args)
+                    send.assert_not_called()
+                    self.ledger_stop.assert_not_called()
+                    self.assertFalse(exchange._used)
+                    self.assertTrue(exchange._staged)
+                    self.assertEqual(exchange._denied, operation == "stop" and changed == "thread")
+                exchange.stop()
+                self.ledger_stop.assert_called_once()
+
+    def test_missing_ports_refuse_before_grant(self):
+        for method in ("registered", "held", "stop_exchange", "exchange_current", "allocate_fence"):
+            controller = self.prepare()
+            ledger = self.owner
+            port = {"registered": ledger.ingress, "held": ledger.supervisor}.get(method, ledger)
+            setattr(port, method, None)
+            with self.subTest(method=method), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertIsNone(controller._transfer)
+            self.assertNotIn("publish", ledger.audit)
+            self.assertIs(ledger.failed, acquisition._IssuerDisposition.UNSENT)
+
+    def test_nested_handles_are_exact_before_issuance(self):
+        for name in ("child", "seal", "creation_handle"):
+            controller = self.prepare()
+            ledger = self.owner
+            authorize = ledger.authorize
+
+            def substitute(binding, pair):
+                child = ledger.child
+                if name == "child":
+                    child = SimpleNamespace(seal=child.seal, creation_handle=child.creation_handle)
+                elif name == "seal":
+                    seal = SimpleNamespace(snapshot=child.seal.snapshot, display=child.seal.display)
+                    child = replace(child, seal=seal)
+                else:
+                    child = replace(child, creation_handle=object())
+                ledger.candidate = replace(ledger.candidate, child=child)
+                return authorize(binding, pair)
+
+            ledger.authorize = substitute
+            with self.subTest(name=name), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertIsNone(controller._transfer)
+            self.assertNotIn("publish", ledger.audit)
+
+    def test_supervisor_stop_at_controller_finish(self):
+        for point in ("reconcile", "finish"):
+            controller = self.prepare()
+            ledger = self.owner
+            active = []
+
+            def deny():
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    worker.submit(self.exchange.stop).result(timeout=1)
+                self.ledger_stop.assert_not_called()
+
+            def settle(*_):
+                active.append(controller._active)
+                return True
+
+            ledger.effects[point] = deny
+            self.ledger_stop.side_effect = settle
+            with self.subTest(point=point), self.assertRaises(self.refused):
+                controller.run(())
+            self.assertEqual(active, [True])
+            self.assertFalse(controller._accepted)
+            self.assertFalse(controller._active)
+            self.assertTrue(controller._denied)
+            self.assertTrue(controller._clock._denied)
+            self.assertEqual(ledger.audit.count("deny"), 1)
+            if point == "reconcile":
+                self.assertLess(ledger.audit.index("deny"), ledger.audit.index("finish"))
+            self.assertEqual(self.remote.recv(4096), self.stage.wire)
+            self.assertEqual(json.loads(self.remote.recv(2049))["kind"], "stop")
+
+    def test_latched_stop_settles_inside_reader_before_interrupt(self):
+        exchange = self.start()
+        original = exchange._exchange_once
+        held = []
+
+        def completed():
+            original()
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                worker.submit(exchange.stop).result(timeout=1)
+            self.ledger_stop.assert_not_called()
+
+        def settle(*_):
+            held.append(exchange._reader.locked())
+            raise KeyboardInterrupt()
+
+        self.ledger_stop.side_effect = settle
+        with patch.object(exchange, "_exchange_once", completed):
+            self.deny(KeyboardInterrupt)
+        self.assertEqual(held, [True])
+        self.assertFalse(exchange._reader.locked())
+        self.assertEqual(self.writes, ["current", "consumed", "stop"])
+
+    def test_immediate_retirement_after_definite_consumed(self):
+        exchange = self.start()
+        accepted = []
+
+        def retire(kind):
+            if kind == "consumed":
+                reply = self.remote.recv(2049)
+                self.client.accept_packet(reply, self.now)
+                self.assertTrue(self.client.finish_post(self.proof, self.endpoint, self.now))
+                self.data.close()
+                self.remote.close()
+                accepted.append(reply)
+
+        self.run_exchange(after=retire)
+        self.assertEqual(accepted, [exchange._confirmation])
+        self.assertEqual(self.writes, ["current", "consumed"])
+        self.ledger_stop.assert_not_called()
+
+    def test_uncertain_close_remains_quarantined_even_with_negative_fileno(self):
+        exchange = self.start()
+
+        def lose_return(endpoint, **_):
+            endpoint.close()
+            raise entry_transport.OrdinaryEntryTransportCloseUncertain()
+
+        with patch.object(acquisition, "receive_ordinary_request", lose_return):
+            self.deny()
+        self.assertEqual(self.stage.retained.fileno(), -1)
+        self.assertIs(exchange._loan, acquisition._DataDisposition.UNKNOWN)
+        self.assertIs(self.ledger_stop.call_args.args[2], exchange._loan)
+
+    def test_expired_committed_head_is_never_skipped_or_retried(self):
+        exchange = self.start()
+        flush = exchange._flush
+
+        def expire():
+            self.now = exchange._limit
+            flush()
+
+        with patch.object(exchange, "_flush", expire):
+            self.deny()
+        self.assertEqual(self.writes, [])
+        self.assertFalse(exchange._write_uncertain)
+        self.assertEqual(len(exchange._outbox), 1)

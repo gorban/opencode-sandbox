@@ -3,7 +3,7 @@
 from array import array
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import ctypes
 import errno
 from hashlib import sha256
@@ -51,6 +51,7 @@ from oc_providers.catalog import (
     DiscoverySuggestionStatus,
     DiscoveryTarget,
     DiscoveryUiMode,
+    LaunchRefusedError,
     ResolvedLaunchPlan,
     expected_provider_display_name,
 )
@@ -898,6 +899,11 @@ class _ComposerCase:
         self.now = replace(self.now, nanoseconds=self.now.nanoseconds + 1)
         return composer._Observation(self.selection, self.pins, self.now)
 
+    @property
+    def route(self):
+        row = composer._resolve_ordinary_row(self.collected, held=self.held, selection=self.selection)
+        return composer._route_digest(row)
+
     def open(self, **changes):
         arguments = dict(held=self.held, selection=self.selection, owner=self.owner, pins=self.pins, opening=self.opening)
         arguments.update(changes)
@@ -908,19 +914,22 @@ class _ComposerCase:
         self.display = self.session.display(self.owner)
         self.generation = self.display.render_generation
         self.draft = self.display.draft
-        self.session.arm(self.owner, composer._DisplayAck(self.observe(), self.generation, self.draft.digest))
+        self.route_sha256 = sha256(self.display.route_line).hexdigest()
+        self.session.arm(
+            self.owner, composer._DisplayAck(self.observe(), self.generation, self.draft.digest, self.route_sha256),
+        )
 
     def render(self, event):
         self.draft = self.session.edit(self.owner, event)
         self.generation += 1
-        ack = composer._DraftAck(self.observe(), self.generation, self.draft.revision, self.draft.digest)
+        ack = composer._DraftAck(self.observe(), self.generation, self.draft.revision, self.draft.digest, self.route)
         self.session.ack_draft(self.owner, ack)
 
     def replace_prompt(self, prompt):
         self.render(composer._Replace(self.observe(), self.draft.revision, prompt))
 
     def enter_event(self):
-        return composer._Enter(self.observe(), self.generation, self.draft.revision, self.draft.digest)
+        return composer._Enter(self.observe(), self.generation, self.draft.revision, self.draft.digest, self.route)
 
 
 class _FirstWorkerFixture(_OrdinarySelectionFixture):
@@ -1028,6 +1037,12 @@ class OrdinaryFirstWorkerRequestTests(_FirstWorkerFixture, unittest.TestCase):
         for moment in (replace(submission.submitted_at, resume_epoch="later"),
                        replace(submission.submitted_at, domain="CLOCK_MONOTONIC")):
             self.assert_refused(raw, replace(submission, submitted_at=moment), approved, observed)
+
+    def test_submission_must_carry_the_route_displayed_for_its_row(self):
+        raw, submission, approved, observed = self.make_turn()
+        for value in ("0" * 64, submission.route_sha256.upper(), None, "not-a-digest"):
+            with self.subTest(value=value):
+                self.assert_refused(raw, replace(submission, route_sha256=value), approved, observed)
 
     def test_missing_fields_on_exact_slotted_evidence_have_a_redacted_refusal(self):
         raw, submission, approved, observed = self.make_turn()
@@ -1547,6 +1562,9 @@ class OrdinaryFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
             ("revision", lambda value: replace(value, draft=replace(value.draft, revision=True))),
             ("digest", lambda value: replace(value, draft=replace(value.draft, digest="c" * 64))),
             ("row", lambda value: replace(value, row=replace(value.row, credit=DiscoveryBilling.KNOWN_CHARGE))),
+            ("route-other", lambda value: replace(value, route_sha256="d" * 64)),
+            ("route-malformed", lambda value: replace(value, route_sha256="not-a-digest")),
+            ("route-none", lambda value: replace(value, route_sha256=None)),
         )
         for label, alter in alterations:
             with self.subTest(label=label):
@@ -3656,6 +3674,111 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
         self.assertIsNone(case.session._draft)
         self.assertIsNone(case.session._submission)
 
+    def test_route_line_is_the_exact_ascii_target_the_user_confirms(self):
+        target = DiscoveryTarget("google", "home", "shared")
+        row = DiscoveryRow(target, scoped_provider_id("google", "home"), "shared - home",
+                           DiscoveryBilling.NO_CHARGE, DiscoveryBilling.UNKNOWN_RISK)
+        line = b"google | home | shared | credit=no_charge_observed | overage=unknown_risk_accepted"
+        self.assertEqual(composer._route_line(row), line)
+        self.assertEqual(composer._route_digest(row),
+                         "04c601d0be2a62ac5188b01369ee0535e14f925b622fd4aab76c83e077f0aba2")
+        longest = DiscoveryRow(
+            DiscoveryTarget("claude", "a" * 32, "m" * 64), scoped_provider_id("claude", "a" * 32),
+            f"{'m' * 64} - {'a' * 32}", DiscoveryBilling.KNOWN_CHARGE, DiscoveryBilling.UNKNOWN_RISK,
+        )
+        self.assertEqual(len(composer._route_line(longest)), 171)
+
+    def test_route_line_refuses_rows_outside_the_canonical_grammar(self):
+        with self.assertRaises(LaunchRefusedError):
+            composer._route_line(object())
+        target = DiscoveryTarget("google", "home", "shared")
+        row = DiscoveryRow(target, scoped_provider_id("google", "home"), "shared - home",
+                           DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE)
+        unchecked = {
+            "control byte": (replace(target, label="home\x1b[2J"), composer._ComposerRefused),
+            "bidi control": (replace(target, model="shared\u202e"), UnicodeEncodeError),
+            "line break": (replace(target, model="shared\r\nx"), composer._ComposerRefused),
+            "oversized": (replace(target, model="m" * 200), composer._ComposerRefused),
+        }
+        with patch.object(composer, "_check_row"):
+            for name, (changed, error) in unchecked.items():
+                with self.subTest(name=name), self.assertRaises(error):
+                    composer._route_line(replace(row, target=changed))
+
+    def test_unrenderable_route_refuses_before_the_opening_is_consumed(self):
+        case = self.make_composer()
+        with patch.object(composer, "_route_line", side_effect=ValueError("synthetic")):
+            with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                case.open()
+        self.assertEqual(case.consume_calls, 0)
+
+    def test_every_acknowledgment_must_name_the_displayed_route(self):
+        for stage in ("arm", "ack_draft", "enter"):
+            for name in ("other route", "uppercase", "type", "missing"):
+                with self.subTest(stage=stage, name=name):
+                    case = self.make_composer()
+                    if stage == "arm":
+                        case.session = case.open()
+                        display = case.session.display(case.owner)
+                        good = composer._DisplayAck(case.observe(), display.render_generation,
+                                                    display.draft.digest, case.route)
+                        submit = case.session.arm
+                    else:
+                        case.arm()
+                        if stage == "ack_draft":
+                            draft = case.session.edit(case.owner, composer._Replace(case.observe(), 0, b"prompt"))
+                            good = composer._DraftAck(case.observe(), 2, draft.revision, draft.digest, case.route)
+                            submit = case.session.ack_draft
+                        else:
+                            case.replace_prompt(b"prompt")
+                            good = case.enter_event()
+                            submit = case.session.enter
+                    if name == "missing":
+                        bad = object.__new__(type(good))
+                        for item in fields(good):
+                            if item.name != "route_sha256":
+                                object.__setattr__(bad, item.name, getattr(good, item.name))
+                    else:
+                        value = {"other route": "0" * 64, "uppercase": good.route_sha256.upper(), "type": None}[name]
+                        bad = replace(good, route_sha256=value)
+                    with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                        submit(case.owner, bad)
+                    self.assert_closed(case)
+
+    def test_empty_draft_with_the_wrong_route_is_fatal_not_retryable(self):
+        case = self.make_composer()
+        case.arm()
+        with self.assertRaises(composer._EditRefused):
+            case.session.enter(case.owner, case.enter_event())
+        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+            case.session.enter(case.owner, replace(case.enter_event(), route_sha256="0" * 64))
+        self.assert_closed(case)
+
+    def test_display_route_follows_the_held_row_and_binds_the_submission(self):
+        lines = {}
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self.make_composer(kind)
+                case.arm()
+                row = composer._resolve_ordinary_row(case.collected, held=case.held, selection=case.selection)
+                self.assertEqual(case.display.route_line, composer._route_line(row))
+                self.assertTrue(case.display.route_line.startswith(f"{kind} | ".encode()))
+                lines[kind] = case.route_sha256
+                case.replace_prompt(b"prompt")
+                case.session.enter(case.owner, case.enter_event())
+                submission = case.session.take_submission(case.owner)
+                self.assertEqual(submission.route_sha256, sha256(case.display.route_line).hexdigest())
+                composer._check_submission_route(submission)
+        self.assertNotEqual(lines["google"], lines["claude"])
+        swapped = self.make_composer("claude")
+        swapped.session = swapped.open()
+        display = swapped.session.display(swapped.owner)
+        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+            swapped.session.arm(swapped.owner, composer._DisplayAck(
+                swapped.observe(), display.render_generation, display.draft.digest, lines["google"],
+            ))
+        self.assert_closed(swapped)
+
     def test_exact_scoped_selection_and_prompt_render_round_trip(self):
         for kind in ("google", "claude"):
             for mode in DiscoveryUiMode:
@@ -3770,10 +3893,10 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
                 case.session = case.open()
                 if violation != "arm-before-display":
                     case.display = case.session.display(case.owner)
-                ack = composer._DisplayAck(case.observe(), 1, sha256(b"").hexdigest())
+                ack = composer._DisplayAck(case.observe(), 1, sha256(b"").hexdigest(), case.route)
                 with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
                     if violation == "enter":
-                        case.session.enter(case.owner, composer._Enter(case.observe(), 1, 0, ack.digest))
+                        case.session.enter(case.owner, composer._Enter(case.observe(), 1, 0, ack.digest, case.route))
                     elif violation == "duplicate-display":
                         case.session.display(case.owner)
                     else:
@@ -3792,13 +3915,14 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
                 case = self.make_composer()
                 case.arm()
                 draft = case.session.edit(case.owner, composer._Replace(case.observe(), 0, b"selected prompt"))
-                rendered = composer._DraftAck(case.observe(), 2, draft.revision, draft.digest)
+                rendered = composer._DraftAck(case.observe(), 2, draft.revision, draft.digest, case.route)
                 with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
                     if violation == "pending-enter":
                         case.session.enter(case.owner, case.enter_event())
                     elif violation == "enter-generation":
                         case.session.ack_draft(case.owner, rendered)
-                        case.session.enter(case.owner, composer._Enter(case.observe(), 1, draft.revision, draft.digest))
+                        stale = composer._Enter(case.observe(), 1, draft.revision, draft.digest, case.route)
+                        case.session.enter(case.owner, stale)
                     elif violation == "bad-event":
                         case.session.ack_draft(case.owner, rendered)
                         case.session.edit(case.owner, object())
@@ -3824,7 +3948,7 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
                     premature = case.observe()
                     case.observe()
                     display = case.session.display(case.owner)
-                    ack = composer._DisplayAck(premature, display.render_generation, display.draft.digest)
+                    ack = composer._DisplayAck(premature, display.render_generation, display.draft.digest, case.route)
                     accept_ack = case.session.arm
                 else:
                     case.arm()
@@ -3832,7 +3956,7 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
                     premature = case.observe()
                     case.observe()
                     draft = case.session.edit(case.owner, edit)
-                    ack = composer._DraftAck(premature, 2, draft.revision, draft.digest)
+                    ack = composer._DraftAck(premature, 2, draft.revision, draft.digest, case.route)
                     accept_ack = case.session.ack_draft
                 with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
                     accept_ack(case.owner, ack)
@@ -3842,7 +3966,7 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
         case = self.make_composer()
         case.session = case.open()
         display = case.session.display(case.owner)
-        initial = composer._DisplayAck(case.observe(), display.render_generation, display.draft.digest)
+        initial = composer._DisplayAck(case.observe(), display.render_generation, display.draft.digest, case.route)
         queued_edit = composer._Replace(case.observe(), display.draft.revision, b"queued input")
         case.observe()
         case.session.arm(case.owner, initial)
@@ -3854,8 +3978,8 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
         case = self.make_composer()
         case.arm()
         draft = case.session.edit(case.owner, composer._Replace(case.observe(), 0, b"visible draft"))
-        acknowledged = composer._DraftAck(case.observe(), 2, draft.revision, draft.digest)
-        queued_enter = composer._Enter(case.observe(), 2, draft.revision, draft.digest)
+        acknowledged = composer._DraftAck(case.observe(), 2, draft.revision, draft.digest, case.route)
+        queued_enter = composer._Enter(case.observe(), 2, draft.revision, draft.digest, case.route)
         case.observe()
         case.session.ack_draft(case.owner, acknowledged)
         with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
@@ -4981,6 +5105,13 @@ class OrdinaryFirstReadCaptureTests(_FirstWorkerFixture, unittest.TestCase):
         )
         return SimpleNamespace(raw=raw, intent=intent, policy=policy, observed=observed,
                                before=current, after=replace(current, at=prereturn))
+
+    def test_capture_closure_requires_the_displayed_route(self):
+        submission = self._case("claude").intent.submission
+        first_read._validate_submission_time(submission)
+        for value in ("0" * 64, submission.route_sha256.upper(), None):
+            with self.subTest(value=value), self.assertRaises(composer._ComposerRefused):
+                first_read._validate_submission_time(replace(submission, route_sha256=value))
 
     def _verify(self, case, clock, *, verify=first_read.verify_first_read_capture, **changes):
         raw = changes.pop("raw", case.raw)
@@ -12772,7 +12903,7 @@ class _InitialTextRouteFixture(_InitialWorkerDeliveryFixture):
             proposal=ordinary_selected_route._PickerProposal(
                 row.scoped_provider_id, row.target.model, epoch, selection.event_id, selection.context,
             ),
-            approved=ordinary_selected_route._ApprovedPick(held, row, epoch, selection.event_id),
+            pick=ordinary_selected_route._GesturePick(held, row, epoch, selection.event_id),
             owner=composed.owner, opening=composed.opening, first_pins=first_pins, instance=instances[kind],
             require_current=self.route_currentness, ports=self.route_ports,
         )
@@ -12783,7 +12914,10 @@ class _InitialTextRouteFixture(_InitialWorkerDeliveryFixture):
         self.assertIs(rendered.row.target, self.composed.selection.target)
         self.render_generation = rendered.render_generation
         self.visible = rendered.draft
-        return composer._DisplayAck(self.composed.observe(), self.render_generation, self.visible.digest)
+        self.route_sha256 = sha256(rendered.route_line).hexdigest()
+        return composer._DisplayAck(
+            self.composed.observe(), self.render_generation, self.visible.digest, self.route_sha256,
+        )
 
     def edit_route(self):
         self.events.append("edit")
@@ -12795,13 +12929,14 @@ class _InitialTextRouteFixture(_InitialWorkerDeliveryFixture):
         self.visible = rendered
         self.render_generation += 1
         return composer._DraftAck(
-            self.composed.observe(), self.render_generation, rendered.revision, rendered.digest,
+            self.composed.observe(), self.render_generation, rendered.revision, rendered.digest, self.route_sha256,
         )
 
     def enter_route(self):
         self.events.append("enter")
         return composer._Enter(
             self.composed.observe(), self.render_generation, self.visible.revision, self.visible.digest,
+            self.route_sha256,
         )
 
     def route_current(self, pins, phase, prepared):
@@ -13220,7 +13355,7 @@ class OrdinaryGoogleInitialCutoverTests(_InitialCutoverFixture, unittest.TestCas
         moment = replace(self.composed.now, nanoseconds=self.composed.now.nanoseconds + 4)
         event = composer._Enter(
             composer._Observation(pins.selection, pins.composer_pins, moment),
-            pins.composer_pins.initial_render_generation + 1, 1, digest,
+            pins.composer_pins.initial_render_generation + 1, 1, digest, composer._route_digest(args["pick"].row),
         )
         self.deliberate_enter = event
         self.approved_submit = text_delivery._GoogleSubmit(
@@ -13408,7 +13543,7 @@ class OrdinaryGoogleInitialCutoverTests(_InitialCutoverFixture, unittest.TestCas
 
     def test_outer_route_rechecks_the_consumed_job_before_invoking_cutover(self):
         original = first_dispatch._FirstDispatch.start
-        for fault in ("wrong-pins", "crossed-draft", "violated"):
+        for fault in ("wrong-pins", "crossed-draft", "crossed-route", "violated"):
             with self.subTest(fault=fault):
                 args = self.google_inputs()
 
@@ -13422,6 +13557,8 @@ class OrdinaryGoogleInitialCutoverTests(_InitialCutoverFixture, unittest.TestCas
                         job._state = replace(started, submission=replace(
                             submission, draft=replace(submission.draft, digest="0" * 64),
                         ))
+                    elif fault == "crossed-route":
+                        job._state = replace(started, submission=replace(started.submission, route_sha256="0" * 64))
                     else:
                         job._violations += 1
 
@@ -13635,14 +13772,14 @@ class OrdinaryInitialTextRouteTests(_InitialTextRouteFixture, unittest.TestCase)
 
     def test_crossed_picker_evidence_and_unsupported_instance_refuse_before_opening(self):
         args = self.route_inputs()
-        proposal, approved, pins = args["proposal"], args["approved"], args["first_pins"]
+        proposal, pick, pins = args["proposal"], args["pick"], args["first_pins"]
         other = args["collected"].catalog.rows[1]
         changes = (
             {"proposal": replace(proposal, scoped_provider_id=other.scoped_provider_id)},
             {"proposal": replace(proposal, event_id="another-event")},
             {"proposal": replace(proposal, proposal_epoch="another-epoch")},
             {"proposal": replace(proposal, context=replace(proposal.context, request_id="another-request"))},
-            {"approved": replace(approved, row=replace(approved.row))},
+            {"pick": replace(pick, row=replace(pick.row))},
             {"first_pins": replace(pins, selection=replace(pins.selection, target=other.target))},
             {"first_pins": replace(pins, cutoff=replace(pins.cutoff, resume_epoch="other-resume"))},
             {"instance": replace(args["instance"], label="other")},
@@ -14621,6 +14758,9 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
             "invalid draft bytes": {"draft": replace(draft, prompt=b"\xff")},
             "malformed digest": {"draft": replace(draft, digest="not-a-digest")},
             "mismatched digest": {"draft": replace(draft, digest="f" * 64)},
+            "other route": {"route_sha256": "f" * 64},
+            "uppercase route": {"route_sha256": sample.route_sha256.upper()},
+            "route type": {"route_sha256": None},
         }
         for name, fields in readings.items():
             with self.subTest(name=name):

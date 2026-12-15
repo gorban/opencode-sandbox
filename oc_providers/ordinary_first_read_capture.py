@@ -16,7 +16,9 @@ from .catalog import ResolvedLaunchPlan
 from .contracts import (
     MAX_PROVIDER_SLOTS, ExcludedInstance, InstancePreflight, PickerRow, ProviderIntegrityError, ReadinessState,
 )
-from .ordinary_composer import _FORBIDDEN, _BootMoment, _Submission, _time_in_scope, _valid_moment
+from .ordinary_composer import (
+    _FORBIDDEN, _BootMoment, _Submission, _check_submission_route, _time_in_scope, _valid_moment,
+)
 from .ordinary_discovery_config import _MAX_EXCLUSIONS, _MAX_ROWS
 from .ordinary_first_request import (
     ApprovedFirstWorkerTurn,
@@ -221,6 +223,7 @@ def _moment(value: _BootMoment, cutoff: _BootMoment) -> int:
 
 
 def _validate_submission_time(submission: _Submission) -> int:
+    _check_submission_route(submission)
     cutoff = submission.pins.cutoff
     _require(_valid_moment(cutoff) and cutoff.nanoseconds <= _MAX_SIGNED)
     _moment(submission.displayed_at, cutoff)
