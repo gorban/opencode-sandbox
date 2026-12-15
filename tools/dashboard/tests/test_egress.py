@@ -1964,13 +1964,14 @@ class RelayedStepsAndCanaryTests(StepCase):
             probe_proc = box.spawn(cmd)
             probe_proc.communicate()
             proc_cls = type(probe_proc)
+            original_communicate = proc_cls.communicate
             calls = {'n': 0}
 
             def interrupting_communicate(self_proc, input_bytes=None, timeout=None):
                 calls['n'] += 1
                 if calls['n'] == 1:
                     raise KeyboardInterrupt('non-build interrupted')
-                return b'', b''
+                return original_communicate(self_proc, input_bytes, timeout=timeout)
 
             with mock.patch.object(proc_cls, 'communicate', interrupting_communicate):
                 with self.assertRaises(KeyboardInterrupt) as cm:

@@ -19,7 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from tools.dashboard import gate  # noqa: E402
-from tools.dashboard.tests.gate_support import neg  # noqa: E402
+from tools.dashboard.tests.gate_support import neg, with_ci_baselines  # noqa: E402
 
 WORKFLOWS = ROOT / '.github' / 'workflows'
 BASELINES = (WORKFLOWS / 'ci-baselines.yml').read_text()
@@ -64,7 +64,7 @@ def job(body):
 def files(**changes):
     out = {BASELINES_PATH: BASELINES, PR_PATH: PR, COVERAGE_PATH: COVERAGE, ANALYSIS_PATH: ANALYSIS, 'tools/dashboard/sonar-analysis.yml.template': TEMPLATE_COPY}
     out.update(changes)
-    return out
+    return with_ci_baselines(out)
 
 
 def spoof(tree_files):
@@ -238,7 +238,8 @@ class TheRealTree(unittest.TestCase):
         self.assertEqual([f for f in rep.findings if f[0] in ('WF-SECRETS', 'WF-SPOOF', 'SA-PIN')], [])
         self.assertEqual(secrets(spoof(files())), [])
         changed = spoof(files(**{ANALYSIS_PATH: ANALYSIS + '\n# a change\n'}))
-        self.assertTrue([f for f in changed.findings if f[0] == 'SA-PIN'])        # the pin holds the consumer, so the rule leaves it alone
+        self.assertTrue(any(f[0] == 'SA-PIN' and f[1] == ANALYSIS_PATH
+                            and 'differs from the pinned copies of main' in f[2] for f in changed.findings))
         self.assertEqual(secrets(changed), [])
 
     def test_the_consumer_exemption_is_one_exact_path(self):
