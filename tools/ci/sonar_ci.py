@@ -136,6 +136,284 @@ def output(name, value):
         stream.write(f'{name}={value}\n')
 
 
+BOOTSTRAP_TAG = 'sonar-ce-auth-bootstrap-20261215-a15e4f6d'
+BOOTSTRAP_DEADLINE = '2026-12-17T00:00:00Z'
+BOOTSTRAP_OWNER = 1393236
+BOOTSTRAP_REPOSITORY = 1459197050
+
+
+def tagged_mode():
+    """Route every tag to strict admission; an unrelated tag cannot fall back to main."""
+    return os.environ.get('GITHUB_REF_TYPE') == 'tag' or os.environ.get('GITHUB_REF', '').startswith('refs/tags/')
+
+
+def _tag_id(value):
+    if type(value) is not int or not 0 < value < 2**63:
+        fail('Invalid bootstrap numeric identity')
+    return value
+
+
+def _tag_number(value):
+    if type(value) is not str or not value.isascii() or not value.isdecimal() or value.startswith('0'):
+        fail('Invalid bootstrap numeric input')
+    if not 1 <= len(value) <= 19:
+        fail('Invalid bootstrap numeric input')
+    return _tag_id(int(value))
+
+
+def _tag_sha(value):
+    if type(value) is not str or not SHA.fullmatch(value):
+        fail('Invalid bootstrap commit identity')
+    return value
+
+
+def _tag_stamp(value):
+    if (type(value) is not str or len(value) != 20 or not value.isascii()
+            or value[4] != '-' or value[7] != '-' or value[10] != 'T' or value[-1] != 'Z'
+            or value[13] != ':' or value[16] != ':'
+            or not (value[:4] + value[5:7] + value[8:10] + value[11:13]
+                    + value[14:16] + value[17:19]).isdecimal()):
+        fail('Invalid bootstrap server timestamp')
+    try:
+        return cloud.stamp(value)
+    except (ValueError, TypeError):
+        fail('Invalid bootstrap server timestamp')
+
+
+def _tag_window():
+    deadline = _tag_stamp(BOOTSTRAP_DEADLINE)
+    if cloud.now() >= deadline:
+        fail('Bootstrap admission expired')
+    return deadline
+
+
+def _tag_repository(row):
+    if type(row) is not dict or row.get('full_name') != checkout.REPOSITORY:
+        fail('Bootstrap repository differs')
+    owner = row.get('owner')
+    if (_tag_id(row.get('id')) != BOOTSTRAP_REPOSITORY or type(owner) is not dict
+            or _tag_id(owner.get('id')) != BOOTSTRAP_OWNER):
+        fail('Bootstrap repository owner differs')
+
+
+def _tag_times(run):
+    created, started, updated = (_tag_stamp(run.get(key))
+                                 for key in ('created_at', 'run_started_at', 'updated_at'))
+    if not created <= started <= updated < _tag_window():
+        fail('Bootstrap run chronology differs')
+    return created, started, updated
+
+
+def _tag_actor(run):
+    for field in ('actor', 'triggering_actor'):
+        actor = run.get(field)
+        if type(actor) is not dict or _tag_id(actor.get('id')) != BOOTSTRAP_OWNER:
+            fail('Bootstrap consumer actor differs')
+
+
+def _tag_consumer(run, code, successful=False):
+    """Validate a fetched consumer row; discovery still needs full tagged_context admission."""
+    if type(run) is not dict:
+        fail('Invalid bootstrap consumer')
+    _tag_id(run.get('id'))
+    _tag_repository(run.get('repository'))
+    _tag_repository(run.get('head_repository'))
+    _tag_actor(run)
+    if (run.get('path') != CONSUMER or run.get('event') != 'workflow_dispatch'
+            or run.get('head_branch') != BOOTSTRAP_TAG or _tag_sha(run.get('head_sha')) != _tag_sha(code)
+            or _tag_id(run.get('run_attempt')) != 1):
+        fail('Bootstrap consumer origin differs')
+    if successful:
+        if run.get('status') != 'completed' or run.get('conclusion') != 'success':
+            fail('Bootstrap issuer did not succeed')
+    elif run.get('status') != 'in_progress' or run.get('conclusion') is not None:
+        fail('Bootstrap consumer is not running')
+    _tag_times(run)
+    return run
+
+
+def _tag_workflow(run):
+    number = _tag_id(run.get('workflow_id'))
+    workflow = cloud.github(f'actions/workflows/{number}')
+    if (type(workflow) is not dict or _tag_id(workflow.get('id')) != number
+            or workflow.get('path') != CONSUMER or workflow.get('state') != 'active'):
+        fail('Bootstrap workflow identity differs')
+
+
+def _tag_event():
+    if (os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+            or os.environ.get('GITHUB_REF_TYPE') != 'tag'
+            or os.environ.get('GITHUB_REF') != f'refs/tags/{BOOTSTRAP_TAG}'
+            or os.environ.get('GITHUB_REPOSITORY') != checkout.REPOSITORY
+            or os.environ.get('GITHUB_RUN_ATTEMPT') != '1'):
+        fail('Bootstrap event origin differs')
+    event = json.loads(read_bytes(Path(os.environ['GITHUB_EVENT_PATH']), 4_000_000))
+    if type(event) is not dict or event.get('ref') != f'refs/tags/{BOOTSTRAP_TAG}':
+        fail('Bootstrap event ref differs')
+    _tag_repository(event.get('repository'))
+    sender, inputs = event.get('sender'), event.get('inputs')
+    if type(sender) is not dict or _tag_id(sender.get('id')) != BOOTSTRAP_OWNER:
+        fail('Bootstrap event actor differs')
+    if type(inputs) is not dict or set(inputs) != {'producer_run', 'attempt'} or inputs.get('attempt') != '1':
+        fail('Bootstrap dispatch inputs differ')
+    _tag_number(inputs.get('producer_run'))
+    return event
+
+
+def _tag_ref():
+    ref = cloud.github(f'git/ref/tags/{BOOTSTRAP_TAG}')
+    if (type(ref) is not dict or ref.get('ref') != f'refs/tags/{BOOTSTRAP_TAG}'
+            or type(ref.get('object')) is not dict or ref['object'].get('type') != 'commit'):
+        fail('Bootstrap tag is not a direct commit')
+    code = _tag_sha(ref['object'].get('sha'))
+    try:
+        cloud.github(f'git/ref/heads/{BOOTSTRAP_TAG}')
+    except cloud.HTTPError as error:
+        try:
+            if type(error.code) is not int or error.code != 404:
+                raise
+        finally:
+            error.close()
+    else:
+        fail('Bootstrap tag has a same-name branch')
+    return code
+
+
+def _tag_main():
+    main = cloud.github('git/ref/heads/main')
+    if (type(main) is not dict or main.get('ref') != 'refs/heads/main'
+            or type(main.get('object')) is not dict or main['object'].get('type') != 'commit'):
+        fail('Bootstrap main ref differs')
+    return _tag_sha(main['object'].get('sha'))
+
+
+def tagged_context(trusted_head, issuer_id=None):
+    """Return (P*, current M, ORIGINAL B id, ORIGINAL B created_at), never a local allocation grant.
+
+    trusted_head is the existing caller's exact observed Git HEAD; an initial workflow_run call
+    may pass env SHA only if bind_main subsequently repeats this with the actual Git HEAD.
+    Every invocation authenticates current C. An explicit issuer_id separately authenticates
+    successful original B; current C's env/input fields are never attributed to B.
+    """
+    _tag_window()
+    _tag_event()
+    code = _tag_ref()
+    if (_tag_sha(trusted_head) != code or os.environ.get('GITHUB_SHA') != code
+            or os.environ.get('GITHUB_WORKFLOW_SHA') != code
+            or os.environ.get('GITHUB_WORKFLOW_REF') != f'{checkout.REPOSITORY}/{CONSUMER}@refs/tags/{BOOTSTRAP_TAG}'):
+        fail('Bootstrap checkout or workflow code differs')
+    current_id = _tag_number(os.environ.get('GITHUB_RUN_ID'))
+    current = _tag_consumer(cloud.github(f'actions/runs/{current_id}'), code)
+    if current['id'] != current_id:
+        fail('Bootstrap consumer ID differs')
+    _tag_workflow(current)
+    issuer = current
+    if issuer_id is not None:
+        issuer_id = _tag_id(issuer_id)
+        issuer = _tag_consumer(cloud.github(f'actions/runs/{issuer_id}'), code, successful=True)
+        if issuer['id'] != issuer_id or _tag_stamp(issuer['created_at']) > _tag_stamp(current['created_at']):
+            fail('Bootstrap original issuer differs')
+        _tag_workflow(issuer)
+    return code, _tag_main(), issuer['id'], issuer['created_at']
+
+
+def _tag_producer_row(run, number):
+    if type(run) is not dict or _tag_id(run.get('id')) != number:
+        fail('Bootstrap producer ID differs')
+    _tag_repository(run.get('repository'))
+    if (run.get('path') != PRODUCER or run.get('event') not in ('push', 'pull_request')
+            or run.get('status') != 'completed' or run.get('conclusion') != 'success'):
+        fail('Bootstrap producer did not succeed')
+    _tag_id(run.get('run_attempt'))
+    _tag_sha(run.get('head_sha'))
+    if type(run.get('head_branch')) is not str or not run['head_branch']:
+        fail('Bootstrap producer branch differs')
+    _tag_times(run)
+
+
+def _tag_attempt(run, issuer_created):
+    number, attempt = run['id'], run['run_attempt']
+    actual = cloud.github(f'actions/runs/{number}/attempts/{attempt}')
+    _tag_producer_row(actual, number)
+    fields = ('run_attempt', 'path', 'event', 'head_sha', 'head_branch', 'run_started_at', 'updated_at')
+    if any(actual.get(key) != run.get(key) for key in fields):
+        fail('Bootstrap producer attempt changed')
+    _, started, updated = _tag_times(actual)
+    if updated >= issuer_created:
+        fail('Bootstrap producer attempt does not predate original issuer')
+    return actual, started, updated
+
+
+def _tag_request_list(run):
+    result = cloud.github(f'actions/runs/{run["id"]}/artifacts?name=sonar-request&per_page=100')
+    if type(result) is not dict or type(result.get('artifacts')) is not list:
+        fail('Bootstrap request inventory unavailable')
+    rows, count = result['artifacts'], result.get('total_count')
+    if type(count) is not int or not 0 <= count <= 100 or count != len(rows) or len(rows) != 1:
+        fail('Bootstrap request inventory is ambiguous or truncated')
+    return rows[0]
+
+
+def _tag_request_identity(request, run):
+    if type(request) is not dict or request.get('name') != 'sonar-request' or request.get('expired') is not False:
+        fail('Bootstrap request is missing or expired')
+    _tag_id(request.get('id'))
+    linked = request.get('workflow_run')
+    if (type(linked) is not dict or _tag_id(linked.get('id')) != run['id']
+            or _tag_id(linked.get('repository_id')) != BOOTSTRAP_REPOSITORY
+            or linked.get('head_sha') != run['head_sha'] or linked.get('head_branch') != run['head_branch']):
+        fail('Bootstrap request producer differs')
+    digest = request.get('digest')
+    if (type(digest) is not str or len(digest) != 71 or not digest.startswith('sha256:')
+            or any(char not in '0123456789abcdef' for char in digest[7:])):
+        fail('Bootstrap request API digest unavailable')
+
+
+def _tag_producer_unchanged(run):
+    fresh = cloud.github(f'actions/runs/{run["id"]}')
+    _tag_producer_row(fresh, run['id'])
+    fields = ('run_attempt', 'path', 'event', 'head_sha', 'head_branch', 'created_at',
+              'run_started_at', 'updated_at')
+    if any(fresh.get(key) != run.get(key) for key in fields):
+        fail('Bootstrap producer changed during request verification')
+
+
+def tagged_producer(context, producer_id, expected=None):
+    """Return fresh R and immutable original request witness; this does not download Q.
+
+    Witness = (R,A,Astart,Aupdated,Qid,Qcreated,Qexpires,Q_API_digest,Rhead,Bid,Bcreated).
+    API digest is the artifact ZIP digest, NOT meta.json's hash. Independent owner original
+    ZIP/digest comparison and allocation/drain evidence remain operating obligations. expected
+    compares a held same-checkpoint witness only. Existing caller must separately validate the
+    downloaded exact meta/receipt and resolve the genuine current PR; no PR number is inferred.
+    """
+    if type(context) is not tuple or len(context) != 4:
+        fail('Bootstrap context unavailable')
+    code, main, issuer_id, issued = context
+    _tag_sha(code)
+    _tag_sha(main)
+    _tag_id(issuer_id)
+    original = _tag_stamp(issued)
+    _tag_window()
+    run = cloud.github(f'actions/runs/{_tag_id(producer_id)}')
+    _tag_producer_row(run, producer_id)
+    if run['event'] == 'push' and (run['head_branch'] != 'main' or run['head_sha'] != main):
+        fail('Bootstrap push is not the exact current main')
+    actual, started, updated = _tag_attempt(run, original)
+    request = _tag_request_list(run)
+    _tag_request_identity(request, run)
+    created, expires = _tag_stamp(request.get('created_at')), _tag_stamp(request.get('expires_at'))
+    if not started <= created <= updated < original or not created < expires or cloud.now() >= expires:
+        fail('Bootstrap request chronology or expiry differs')
+    _tag_producer_unchanged(run)
+    witness = (run['id'], actual['run_attempt'], actual['run_started_at'], actual['updated_at'], request['id'],
+               request['created_at'], request['expires_at'], request['digest'], run['head_sha'], issuer_id, issued)
+    if expected is not None and (type(expected) is not tuple or expected != witness
+                                 or any(type(a) is not type(b) for a, b in zip(expected, witness))):
+        fail('Bootstrap original request witness changed')
+    return run, witness
+
+
 def workflow_run():
     """The producer run this run serves.
 
@@ -148,9 +426,13 @@ def workflow_run():
         producer = str((event.get('inputs') or {}).get('producer_run', ''))
         if not re.fullmatch(r'[1-9]\d{0,19}', producer, re.ASCII):
             fail('A retry must name a producer run')
-        run = cloud.github(f'actions/runs/{producer}')
-        if run.get('id') != int(producer) or run.get('event') != 'pull_request':
-            fail('A retry is only for a pull request producer run')
+        if tagged_mode():
+            context = tagged_context(os.environ.get('GITHUB_SHA'))
+            run, _ = tagged_producer(context, int(producer))
+        else:
+            run = cloud.github(f'actions/runs/{producer}')
+            if run.get('id') != int(producer) or run.get('event') != 'pull_request':
+                fail('A retry is only for a pull request producer run')
     else:
         run = event['workflow_run']
     if (run['path'] != PRODUCER or run['event'] not in EVENTS or run['conclusion'] != 'success'
@@ -170,11 +452,15 @@ def bind_main(trusted):
                           capture_output=True, text=True, check=True, timeout=30).stdout.strip()
     if os.environ['GITHUB_SHA'] != head or not SHA.fullmatch(head):
         fail('The trusted checkout is not the commit GitHub ran this workflow from')
+    if tagged_mode():
+        return tagged_context(head)[1]
     checkout.main_at_or_after(cloud.github, head)
     return head
 
 
 def revision_for(run, base, number):
+    if tagged_mode():
+        return tagged_revision(run, base, number)
     if run['event'] == 'push':
         if run['head_branch'] != 'main' or number is not None:
             fail('A push run must be for main and name no pull request')
@@ -195,6 +481,23 @@ def revision_for(run, base, number):
         raise Skip(f'{moved}; the run for its newer head publishes, if it is still open') from None
     if revision.repository != run['head_repository']['full_name']:
         fail('The pull request head repository differs from the producer run')
+    return revision
+
+
+def tagged_revision(run, base, number):
+    context = tagged_context(os.environ.get('GITHUB_SHA'))
+    fresh, _ = tagged_producer(context, run['id'])
+    if context[1] != base or fresh['head_sha'] != run['head_sha']:
+        fail('The tagged subject or producer changed')
+    if fresh['event'] == 'push':
+        if number is not None or fresh['head_branch'] != 'main' or fresh['head_sha'] != base:
+            fail('A tagged push must name the exact current main')
+        return checkout.resolve(cloud.github, base, base)
+    if type(number) is not int or number < 1:
+        fail('A tagged pull request producer must name its pull request')
+    revision = checkout.resolve(cloud.github, fresh['head_sha'], base, number, pr_base_current=False)
+    if revision.repository != fresh['head_repository']['full_name']:
+        fail('The tagged pull request head repository differs from its producer')
     return revision
 
 
@@ -329,6 +632,10 @@ def identity(base):
     return sandbox.coverage_identity('trusted', base, SETTINGS.read_bytes())
 
 
+def prepared_identity(base):
+    return identity(os.environ['GITHUB_SHA'] if tagged_mode() else base)
+
+
 def state_keys():
     return STATE_KEYS | {'staged_scanner'} if coverage.GENERIC_COHORTS else STATE_KEYS
 
@@ -361,6 +668,135 @@ def current_policy():
     return policy
 
 
+def _tagged_baseline_inventory(endpoint, field):
+    result = cloud.github(endpoint)
+    if (type(result) is not dict or type(result.get('total_count')) is not int
+            or type(result.get(field)) is not list
+            or not 0 <= result['total_count'] <= 100
+            or len(result[field]) != result['total_count']
+            or any(type(row) is not dict for row in result[field])):
+        fail('Tagged baseline inventory is incomplete or invalid')
+    ids = [_tag_id(row.get('id')) for row in result[field]]
+    if len(ids) != len(set(ids)):
+        fail('Tagged baseline inventory contains duplicate identities')
+    return result[field]
+
+
+def _tagged_baseline_context(trusted_head, base, issuer_id=None):
+    context = tagged_context(trusted_head, issuer_id=issuer_id)
+    if context[1] != base:
+        fail('Tagged baseline main changed')
+    return context
+
+
+def _tagged_baseline_artifact(row, context, lifetime):
+    code, _, issuer, started = context
+    artifact = _tag_id(row.get('id'))
+    workflow = row.get('workflow_run')
+    digest = row.get('digest')
+    if (type(workflow) is not dict or _tag_id(workflow.get('id')) != issuer
+            or _tag_id(workflow.get('repository_id')) != BOOTSTRAP_REPOSITORY
+            or workflow.get('head_sha') != code or workflow.get('head_branch') != BOOTSTRAP_TAG
+            or type(digest) is not str or len(digest) != 71 or not digest.startswith('sha256:')
+            or any(char not in '0123456789abcdef' for char in digest[7:])):
+        fail('Tagged baseline artifact issuer or digest differs')
+    created, expires = _tag_stamp(row.get('created_at')), _tag_stamp(row.get('expires_at'))
+    now = cloud.now()
+    if (type(row.get('expired')) is not bool or not _tag_stamp(started) <= created <= now
+            or expires <= created):
+        fail('Tagged baseline artifact has invalid issuer chronology')
+    if row['expired'] or now >= expires or (now - created).total_seconds() > lifetime:
+        return None
+    return artifact, digest, row['created_at'], row['expires_at']
+
+
+def _tagged_baseline_artifacts(context, base):
+    issuer = context[2]
+    rows = _tagged_baseline_inventory(
+        f'actions/runs/{issuer}/artifacts?per_page=100&page=1', 'artifacts')
+    baseline = [row for row in rows if row.get('name') == f'sonar-baseline-{base}']
+    if not baseline:
+        return None
+    validated = [row for row in rows if row.get('name') == 'sonar-validated']
+    if len(baseline) > 1 or len(validated) > 1:
+        fail('Tagged baseline and validated artifacts are not unique')
+    if not validated:
+        return None
+    pair = (_tagged_baseline_artifact(baseline[0], context, 90 * 86400),
+            _tagged_baseline_artifact(validated[0], context, 86400))
+    if None in pair:
+        return None
+    return pair
+
+
+def tagged_baseline_runs(base, trusted_head):
+    """One complete finite listing; no polling, fallback or normal-issuer relaxation."""
+    _tagged_baseline_context(trusted_head, base)
+    rows = _tagged_baseline_inventory(
+        'actions/workflows/sonar-analysis.yml/runs?event=workflow_dispatch'
+        f'&branch={BOOTSTRAP_TAG}&head_sha={trusted_head}&per_page=100&page=1', 'workflow_runs')
+    found = []
+    for row in rows:
+        if row.get('status') != 'completed' or row.get('conclusion') != 'success':
+            continue
+        _tag_consumer(row, trusted_head, successful=True)
+        context = _tagged_baseline_context(trusted_head, base, row['id'])
+        if _tagged_baseline_artifacts(context, base) is not None:
+            found.append(row['id'])
+    _tagged_baseline_context(trusted_head, base)
+    return sorted(found)
+
+
+def _tagged_baseline_receipt(receipt, run, state, record):
+    base = state['base']
+    if (type(receipt['counts']) is not dict or type(record['measures']) is not dict
+            or run['event'] != 'push' or run['head_sha'] != base or run['head_branch'] != 'main'
+            or receipt['run_id'] != run['id'] or receipt['event'] != 'push'
+            or receipt['head'] != base or receipt['base'] != base or receipt['pr'] is not None
+            or receipt['branch'] != 'main' or receipt['repository'] != checkout.REPOSITORY
+            or receipt['merge_base'] != base or receipt['new_coverable'] is not None
+            or receipt['required'] != sorted(record['measures'])
+            or record['main'] != base
+            or json_bytes(record['identity']) != json_bytes(state['identity'])
+            or json_bytes(record['policy']) != json_bytes(state['policy'])
+            or json_bytes(receipt['counts']) != json_bytes(record['measures'])):
+        fail('Tagged baseline receipt does not bind its main, harness, policy and measures')
+
+
+def tagged_baseline_evidence(opts, state, record):
+    """Repeat metadata/report fences without materialization; no persisted new fields."""
+    code, base, issuer = state['identity']['trusted'], state['base'], state['baseline_run']
+    context = _tagged_baseline_context(code, base, issuer)
+    artifacts = _tagged_baseline_artifacts(context, base)
+    if artifacts is None:
+        fail('The tagged baseline issuer has no live artifact pair')
+    baseline_directory = opts.baseline if opts.baseline is not None else opts.work.parent / 'baseline'
+    directory = baseline_directory.parent / 'baseline-validated'
+    keys = RECEIPT_KEYS | {'coverage_inputs'} if coverage.GENERIC_COHORTS else RECEIPT_KEYS
+    claim = read_json(directory / RECEIPT, RECEIPT_LIMIT, keys)
+    producer = _tag_id(claim['run_id'])
+    run, binding = tagged_producer(context, producer)
+    receipt = load_receipt(directory, run)
+    _tagged_baseline_receipt(receipt, run, state, record)
+    final = _tagged_baseline_context(code, base, issuer)
+    _, final_binding = tagged_producer(final, producer, expected=binding)
+    if final != context or final_binding != binding or _tagged_baseline_artifacts(final, base) != artifacts:
+        fail('Tagged baseline issuer, producer or artifact evidence changed')
+    return receipt, (binding, artifacts[0], artifacts[1], sha256(json_bytes(receipt)).hexdigest())
+
+
+def tagged_baseline_scope(opts, state, record):
+    """Baseline phase only: inventory actual M once under the existing trusted harness."""
+    code, base = state['identity']['trusted'], state['base']
+    _tagged_baseline_context(code, base, state['baseline_run'])
+    tree, _, merge_base = checkout.checkout(
+        scratch('sonar-baseline-source'), checkout.Revision(base, base), base_moved_ok=False)
+    if merge_base != base:
+        fail('Tagged main roster checkout differs from the bound main')
+    baseline_measures(tree, True, record['measures'])
+    _tagged_baseline_context(code, base, state['baseline_run'])
+
+
 def main_consumer_run(item, base):
     """True for a successful run of this workflow on main, for `base`, in this repository."""
     return (type(item.get('id')) is int and item['id'] > 0 and item.get('status') == 'completed'
@@ -389,6 +825,11 @@ def baseline_runs(base, deadline):
 
 def find_baseline(base, wait=BASELINE_WAIT):
     """The newest successful main consumer run at `base` that kept a baseline receipt."""
+    if tagged_mode():
+        found = tagged_baseline_runs(base, os.environ['GITHUB_SHA'])
+        if not found:
+            fail('No current tagged main baseline with same-issuer evidence')
+        return max(found)
     deadline = time.monotonic() + wait
     while True:
         found = baseline_runs(base, deadline)
@@ -423,7 +864,7 @@ def prepare(opts):
     _, _, merge_base = checkout.checkout(opts.work, revision, base_moved_ok=True)
     if merge_base != receipt['merge_base']:
         raise Skip('Main moved into the pull request merge base; a retry measures it again', retry=True)
-    state = {'schema': 1, 'run_id': run['id'], 'base': base, 'identity': identity(base),
+    state = {'schema': 1, 'run_id': run['id'], 'base': base, 'identity': prepared_identity(base),
              'policy': current_policy(), 'baseline_run': find_baseline(base) if revision.number else None,
              'baseline': None}
     if coverage.GENERIC_COHORTS:
@@ -453,7 +894,11 @@ def baseline(opts):
             # retry dispatched now runs that main's code.
             raise Skip(f'Main {base} changed the coverage harness; a retry runs its code', retry=True)
         fail('The main baseline was not published by this trusted code and policy')
-    baseline_measures(opts.trusted, base == receipt['base'], record['measures'])
+    if tagged_mode():
+        tagged_baseline_evidence(opts, state, record)
+        tagged_baseline_scope(opts, state, record)
+    else:
+        baseline_measures(opts.trusted, base == receipt['base'], record['measures'])
     published_is_bound(base, record['analysis'])
     cloud.verify_metrics(checkout.Revision(base, base), record['measures'], set(record['measures']))
     published_is_bound(base, record['analysis'])
@@ -529,11 +974,38 @@ def admitted(run, receipt, state, revision):
         main_not_superseded(revision.base)
 
 
+def tagged_scan_baseline(opts, state):
+    """Reauthenticate original tagged baseline provenance at each scan boundary."""
+    if not tagged_mode() or state['baseline_run'] is None:
+        return None
+    directory = opts.work.parent / 'baseline'
+    exact_files(directory, (BASELINE,))
+    record = read_json(directory / BASELINE, RECEIPT_LIMIT, BASELINE_KEYS)
+    if (record['analysis'] != state['baseline'] or record['main'] != state['base']
+            or record['identity'] != state['identity'] or record['policy'] != state['policy']):
+        fail('The tagged main baseline changed after verification')
+    _, binding = tagged_baseline_evidence(opts, state, record)
+    return binding
+
+
+def require_tagged_baseline(opts, state, expected):
+    if tagged_scan_baseline(opts, state) != expected:
+        fail('The original tagged baseline binding changed across scan')
+
+
+def require_tagged_main_gate(outcome):
+    if tagged_mode() and outcome['gate'] != 'OK':
+        fail('The tagged main quality gate did not pass')
+
+
 def scan(opts):
-    token = os.environ.pop('SONAR_TOKEN', '').encode('ascii')
+    token = os.environ.pop('SONAR_TOKEN', '')
     try:
         if not token:
             fail('SONAR_TOKEN is empty')
+        if type(token) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{25,128}', token):
+            fail('Unexpected Sonar credential format')
+        token = token.encode('ascii')
         run = workflow_run()
         generic = bool(coverage.GENERIC_COHORTS)
         receipt = None if generic else load_receipt(opts.input, run)
@@ -545,6 +1017,7 @@ def scan(opts):
         revision = receipt_revision(receipt, state['base'])
         if state['run_id'] != run['id'] or (revision.number and not state['baseline']):
             fail('This run has no verified main baseline')
+        baseline_binding = tagged_scan_baseline(opts, state)
         if not generic:
             inputs = scratch('sonar-inputs')
             checked_reports(opts.input, receipt, inputs)
@@ -552,19 +1025,22 @@ def scan(opts):
         with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-store') as store:
             store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
             admitted(run, receipt, state, revision)
+            require_tagged_baseline(opts, state, baseline_binding)
             previous = cloud.native_check_id(revision) if revision.number else None
             since = cloud.now()
             if generic and sandbox.scanner_inputs(inputs, active_scanner_hashes(receipt)) != staged['inputs']:
                 fail('The prepared scanner input identities changed')
             result = sandbox.scanner(store, opts.work / 'source', inputs, scanner_properties(revision), token)
+        outcome = cloud.confirm(revision, result, since, receipt['counts'], set(receipt['required']),
+                                previous, receipt['new_coverable'], ce_credential=token)
     finally:
         del token
-    outcome = cloud.confirm(revision, result, since, receipt['counts'], set(receipt['required']),
-                            previous, receipt['new_coverable'])
     admitted(run, receipt, state, revision)
+    require_tagged_baseline(opts, state, baseline_binding)
     print(json.dumps({'head': revision.head, 'base': revision.base, 'pr': revision.number,
                       'result': outcome}, sort_keys=True))
     if revision.number is None:
+        require_tagged_main_gate(outcome)
         opts.output.mkdir(mode=0o700)
         write_json(opts.output / BASELINE, {
             'schema': 1, 'main': revision.base, 'identity': state['identity'], 'policy': state['policy'],
@@ -608,6 +1084,8 @@ def main(argv=None):
             fail(f'{opts.phase} must run without the Sonar token')
         return {'validate': validate, 'prepare': prepare, 'baseline': baseline, 'scan': scan}[opts.phase](opts) or 0
     except Skip as skip:
+        if tagged_mode():
+            fail('A tagged checkpoint cannot skip or request a retry')
         print(f'::notice::Skipped: {skip}')
         if 'GITHUB_OUTPUT' in os.environ:
             output('skip', 'true')

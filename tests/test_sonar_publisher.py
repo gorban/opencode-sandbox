@@ -1,8 +1,10 @@
 """Test exact-revision admission and the publisher's untrusted boundaries."""
 
 from contextlib import ExitStack, contextmanager, redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from copy import deepcopy
+from inspect import signature
 from io import BytesIO, StringIO
 import json
 import shutil
@@ -15,7 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
@@ -32,6 +34,7 @@ import sonar_sandbox as sandbox
 import sonar_state as state
 
 
+CE_TOKEN = b'synthetic-scanner-credential-12345'
 BASE = 'a' * 40
 HEAD = 'b' * 40
 TASK = 'AaH_hkQkkJctEnst8Jf9'
@@ -567,31 +570,31 @@ class CoverageTest(unittest.TestCase):
 class CloudTest(unittest.TestCase):
     def test_exact_ce_task_context_and_timestamps(self):
         response = {'queue': [], 'current': ce_task()}
-        with patch.object(cloud, 'sonar', return_value=response):
-            self.assertEqual(cloud.task_snapshot(REVISION, TASK, SINCE)[0], ANALYSIS)
+        with patch.object(cloud, '_ce_component', return_value=response):
+            self.assertEqual(cloud.task_snapshot(REVISION, TASK, SINCE, ce_credential=CE_TOKEN)[0], ANALYSIS)
             for key, value in [('pullRequest', '37'), ('componentKey', 'other'),
                                ('submittedAt', '2026-11-21T19:10:00+0000'), ('id', 'another-task')]:
                 with self.subTest(key=key), patch.dict(response['current'], {key: value}):
                     with self.assertRaises(PublishError):
-                        cloud.task_snapshot(REVISION, TASK, SINCE)
+                        cloud.task_snapshot(REVISION, TASK, SINCE, ce_credential=CE_TOKEN)
             with patch.dict(response, {'queue': [{'id': 'another-task'}]}), self.assertRaises(PublishError):
-                cloud.task_snapshot(REVISION, TASK, SINCE)
+                cloud.task_snapshot(REVISION, TASK, SINCE, ce_credential=CE_TOKEN)
 
     def test_main_task_as_sonarqube_cloud_reports_it(self):
         # The task from the first main scan on 2026-12-01: Sonar leaves `branch` empty for main,
         # and the consumer refused it, so no baseline was kept.
         main = checkout.Revision(HEAD, HEAD)
         current = dict(ce_task(), pullRequest=None, branch=None)
-        with patch.object(cloud, 'sonar', return_value={'queue': [], 'current': current}):
-            self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
+        with patch.object(cloud, '_ce_component', return_value={'queue': [], 'current': current}):
+            self.assertEqual(cloud.task_snapshot(main, TASK, SINCE, ce_credential=CE_TOKEN)[0], ANALYSIS)
             for key, value in [('branch', 'main'), ('branch', 'feature'), ('pullRequest', '36'),
                                ('analysisId', '')]:
                 with self.subTest(key=key, value=value), patch.dict(current, {key: value}):
                     if (key, value) == ('branch', 'main'):
-                        self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
+                        self.assertEqual(cloud.task_snapshot(main, TASK, SINCE, ce_credential=CE_TOKEN)[0], ANALYSIS)
                     else:
                         with self.assertRaises(PublishError):
-                            cloud.task_snapshot(main, TASK, SINCE)
+                            cloud.task_snapshot(main, TASK, SINCE, ce_credential=CE_TOKEN)
 
     def test_scope_verification_requires_expected_file_but_allows_unchanged_absence(self):
         absent = HTTPError('https://example.invalid', 404, 'missing', {}, None)
@@ -2078,6 +2081,852 @@ class StoreBindingTest(unittest.TestCase):
             raise primary
         self.assertIs(result.exception, primary)
         cleanup.assert_called_once_with()
+
+
+class CEAttendedCredentialLifetimeTest(unittest.TestCase):
+    def test_attended_store_closes_before_auth_confirmation_and_local_token_dies_on_every_exit(self):
+        for phase in ('success', 'scanner', 'cleanup', 'confirm', 'interrupt'):
+            with self.subTest(phase=phase), CoverageTest().active_attended(prepare_only=False) as (
+                    opts, root, _read, _measure, _logged):
+                events, frames = [], []
+                failure = KeyboardInterrupt() if phase == 'interrupt' else PublishError('synthetic refusal')
+
+                @contextmanager
+                def store(_path):
+                    try:
+                        yield Mock()
+                    finally:
+                        events.append('closed')
+                        if phase == 'cleanup':
+                            raise failure
+
+                def scanner(*args):
+                    frame = sys._getframe()
+                    while frame.f_code is not publish.publish.__code__:
+                        frame = frame.f_back
+                    frames.append(frame)
+                    self.assertEqual(args[-1], CE_TOKEN)
+                    if phase == 'scanner':
+                        raise failure
+                    return ['OK', TASK]
+
+                def confirm(*_args, **kwargs):
+                    self.assertEqual(events, ['closed'])
+                    self.assertEqual(kwargs.get('ce_credential'), CE_TOKEN)
+                    events.append('confirmed')
+                    if phase in ('confirm', 'interrupt'):
+                        raise failure
+                    return {'gate': 'OK'}
+
+                with patch.object(publish, 'verify_admission', return_value={'gate': 1}), \
+                        patch.object(publish, 'token_from_terminal', return_value=CE_TOKEN), \
+                        patch.object(sandbox, 'private_store', store), patch.object(sandbox, 'scanner', side_effect=scanner), \
+                        patch.object(cloud, 'native_check_id', return_value=1), \
+                        patch.object(cloud, 'confirm', side_effect=confirm):
+                    if phase == 'success':
+                        self.assertEqual(publish.publish(opts, root, (None, None), b'legacy'), 0)
+                    else:
+                        with self.assertRaises(type(failure)) as caught:
+                            publish.publish(opts, root, (None, None), b'legacy')
+                        self.assertIs(caught.exception, failure)
+                self.assertNotIn('token', frames[0].f_locals)
+                self.assertEqual('confirmed' in events, phase not in ('scanner', 'cleanup'))
+
+    def test_terminal_parser_drops_raw_input_before_return_or_format_refusal(self):
+        for raw in ('x' * 25, 'x' * 128, 'short', '\u00e9' * 30, 'x' * 25 + '\n'):
+            with self.subTest(length=len(raw)), patch.object(publish, 'open', create=True) as tty, \
+                    patch.object(publish, 'getpass', return_value=raw):
+                tty.return_value.__enter__.return_value.isatty.return_value = True
+                if raw in ('x' * 25, 'x' * 128):
+                    self.assertEqual(publish.token_from_terminal(), raw.encode('ascii'))
+                else:
+                    try:
+                        publish.token_from_terminal()
+                    except ValueError as error:
+                        self.assertRegex(str(error), 'token format')
+                        frames = []
+                        tb = error.__traceback__
+                        while tb:
+                            if tb.tb_frame.f_code is publish.token_from_terminal.__code__:
+                                frames.append(tb.tb_frame)
+                            tb = tb.tb_next
+                        self.assertEqual(len(frames), 1)
+                        self.assertNotIn('value', frames[0].f_locals)
+                    else:
+                        self.fail('Invalid terminal credential was accepted')
+
+
+CE_CONFIRM_TOKEN = b'test-only-ce_credential-bytes'
+CE_CONFIRM_GITHUB_TOKEN = 'test-only-github-credential'
+CE_CONFIRM_SINCE = datetime(2026, 12, 15, 11, 30, tzinfo=timezone.utc)
+CE_CONFIRM_HEAD = 'b' * 40
+CE_CONFIRM_BASE = 'a' * 40
+CE_CONFIRM_MAIN = checkout.Revision(CE_CONFIRM_HEAD, CE_CONFIRM_BASE)
+CE_CONFIRM_PR = checkout.Revision(CE_CONFIRM_HEAD, CE_CONFIRM_BASE, 36, 'fix/coverage', 'fork/opencode-sandbox')
+CE_CONFIRM_TASK = 'testScannerTask01'
+CE_CONFIRM_ANALYSIS = 'testScannerAnalysis01'
+CE_CONFIRM_PATH = 'tools/ci/example.py'
+CE_CONFIRM_COUNTS = {
+    'lines_to_cover': 2, 'uncovered_lines': 0, 'conditions_to_cover': 4, 'uncovered_conditions': 0,
+}
+CE_CONFIRM_COUNTS_BY_PATH = {CE_CONFIRM_PATH: CE_CONFIRM_COUNTS}
+CE_CONFIRM_REQUIRED = frozenset({CE_CONFIRM_PATH})
+CE_CONFIRM_MAIN_URL = 'https://sonarcloud.io/api/ce/component?component=gorban_opencode-sandbox&branch=main'
+CE_CONFIRM_PR_URL = 'https://sonarcloud.io/api/ce/component?component=gorban_opencode-sandbox&pullRequest=36'
+CE_CONFIRM_NATIVE_URL = 'https://github.com/gorban/opencode-sandbox/runs/99'
+
+
+def _ce_confirm_stamp(offset):
+    return (CE_CONFIRM_SINCE + timedelta(seconds=offset)).isoformat()
+
+
+class CEConfirmServer:
+    """Imitate only the child transport's responses. Never start an HTTP child."""
+
+    def __init__(self, revision=CE_CONFIRM_PR):
+        self.revision = revision
+        current = {
+            'id': CE_CONFIRM_TASK, 'componentKey': cloud.PROJECT, 'status': 'SUCCESS',
+            'analysisId': CE_CONFIRM_ANALYSIS, 'submittedAt': _ce_confirm_stamp(1),
+            'startedAt': _ce_confirm_stamp(2), 'executedAt': _ce_confirm_stamp(4),
+        }
+        if revision.number is not None:
+            current['pullRequest'] = str(revision.number)
+        self.snapshots = [{'current': deepcopy(current), 'queue': []} for _ in range(2)]
+        self.analysis = [{
+            'key': CE_CONFIRM_ANALYSIS, 'revision': revision.head, 'date': _ce_confirm_stamp(1),
+        } for _ in range(2)]
+        self.gate = {'status': 'OK', 'conditions': [{
+            'metricKey': 'new_coverage', 'comparator': 'LT', 'errorThreshold': '100',
+            'status': 'OK', 'actualValue': '100',
+        }]}
+        self.metrics = {
+            'path': CE_CONFIRM_PATH,
+            'measures': [{'metric': name, 'value': str(value)} for name, value in CE_CONFIRM_COUNTS.items()],
+        }
+        self.native = {
+            'id': 99, 'name': 'SonarCloud Code Analysis', 'app': {'id': 12526}, 'head_sha': revision.head,
+            'status': 'completed', 'completed_at': _ce_confirm_stamp(4), 'conclusion': 'success',
+            'details_url': f'https://sonarcloud.io/dashboard?id={cloud.PROJECT}&pullRequest={revision.number}',
+            'html_url': CE_CONFIRM_NATIVE_URL,
+        }
+        self.calls = []
+        self.ce_responses = {}
+
+    @property
+    def ce_calls(self):
+        return [call for call in self.calls if urlsplit(call[0][-3]).path == '/api/ce/component']
+
+    def __call__(self, argv, *, cwd, env, timeout, limit, payload):
+        self.calls.append((argv, cwd, env, timeout, limit, payload))
+        url, mode = argv[-3], argv[-1]
+        path = urlsplit(url).path
+        if path == '/api/ce/component':
+            if mode != 'ce' or payload != CE_CONFIRM_TOKEN + b'\n':
+                return 1, b'', b'401\n'
+            index = len(self.ce_calls) - 1
+            if index in self.ce_responses:
+                return self.ce_responses[index]
+            response = self.snapshots[index]
+        else:
+            response = self.other_response(url, path)
+        return 0, json.dumps(response).encode('ascii'), b''
+
+    def other_response(self, url, path):
+        if path == '/api/project_analyses/search':
+            return {'analyses': [self.analysis.pop(0)]}
+        if path == '/api/project_pull_requests/list':
+            result = self.analysis.pop(0)
+            return {'pullRequests': [{
+                'key': str(self.revision.number), 'branch': self.revision.branch, 'target': 'main',
+                'commit': {'sha': result['revision']}, 'analysisDate': result['date'],
+            }]}
+        if path == '/api/qualitygates/project_status':
+            return {'projectStatus': self.gate}
+        if path == '/api/measures/component':
+            if parse_qs(urlsplit(url).query)['component'] != [f'{cloud.PROJECT}:{CE_CONFIRM_PATH}']:
+                raise AssertionError('Unexpected measures component in CE fixture')
+            return {'component': self.metrics}
+        if urlsplit(url).netloc == 'api.github.com' and path.endswith('/check-runs'):
+            return {'total_count': 1, 'check_runs': [self.native]}
+        raise AssertionError('Unexpected API route in the CE fixture')
+
+
+class CEConfirmCloudTest(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(cloud, 'GITHUB_TOKEN', CE_CONFIRM_GITHUB_TOKEN))
+        self.stack.enter_context(patch.object(cloud.time, 'sleep', side_effect=AssertionError('Unexpected wait')))
+
+    def call_confirm(self, server, **kwargs):
+        revision = kwargs.pop('revision', server.revision)
+        options = {'ce_credential': CE_CONFIRM_TOKEN, **kwargs}
+        with patch.object(cloud, 'capture', side_effect=server):
+            return cloud.confirm(revision, ['OK', CE_CONFIRM_TASK], CE_CONFIRM_SINCE,
+                                 CE_CONFIRM_COUNTS_BY_PATH, CE_CONFIRM_REQUIRED, 7, **options)
+
+    def test_real_confirmation_requires_two_authenticated_ce_reads(self):
+        # Exercise the predecessor's real anonymous request when checking this test on its older interface.
+        options = {'ce_credential': CE_CONFIRM_TOKEN} if 'ce_credential' in signature(cloud.confirm).parameters else {}
+        for revision, expected_url in ((CE_CONFIRM_MAIN, CE_CONFIRM_MAIN_URL), (CE_CONFIRM_PR, CE_CONFIRM_PR_URL)):
+            with self.subTest(role=revision.branch):
+                server = CEConfirmServer(revision)
+                with patch.object(cloud, 'capture', side_effect=server):
+                    try:
+                        result = cloud.confirm(revision, ['OK', CE_CONFIRM_TASK], CE_CONFIRM_SINCE,
+                                               CE_CONFIRM_COUNTS_BY_PATH, CE_CONFIRM_REQUIRED, 7, **options)
+                    except HTTPError as error:
+                        self.fail(f'Valid scan could not reach both CE snapshots (HTTP {error.code})')
+                self.assertEqual(result, {
+                    'task': CE_CONFIRM_TASK, 'analysis': CE_CONFIRM_ANALYSIS, 'gate': 'OK',
+                    'new_coverage': '100', 'measures': CE_CONFIRM_COUNTS_BY_PATH,
+                    'check': CE_CONFIRM_NATIVE_URL if revision.number else None, 'date': _ce_confirm_stamp(1),
+                })
+                self.assertEqual(len(server.ce_calls), 2)
+                for argv, cwd, env, timeout, limit, payload in server.ce_calls:
+                    self.assertEqual(argv[-3:], [expected_url, '2000000', 'ce'])
+                    self.assertEqual(argv[:2], [sys.executable, '-IB'])
+                    self.assertEqual(Path(argv[2]), cwd / 'sonar_http.py')
+                    self.assertEqual((env, timeout, limit), ({'PATH': '/usr/bin:/bin', 'LANG': 'C'}, 12, 2_000_008))
+                    self.assertNotIn(CE_CONFIRM_TOKEN.decode('ascii'), ' '.join(argv))
+                    self.assertEqual(payload, CE_CONFIRM_TOKEN + b'\n')
+                self.assertEqual(server.calls[0], server.ce_calls[0])
+                self.assertEqual(server.calls[-2], server.ce_calls[1])
+                for argv, _cwd, _env, _timeout, _limit, payload in server.calls:
+                    mode = argv[-1]
+                    if mode == 'api':
+                        self.assertIsNone(payload)
+                    elif mode == 'github':
+                        self.assertEqual(payload, CE_CONFIRM_GITHUB_TOKEN.encode('ascii') + b'\n')
+                    else:
+                        self.assertEqual(mode, 'ce')
+
+    def test_first_current_is_required_and_second_may_disappear_only_if_identity_stays(self):
+        missing = CEConfirmServer(CE_CONFIRM_MAIN)
+        del missing.snapshots[0]['current']
+        with self.assertRaisesRegex(PublishError, 'did not expose the completed scanner task'):
+            self.call_confirm(missing)
+        self.assertEqual(len(missing.calls), 1)
+
+        absent = CEConfirmServer(CE_CONFIRM_MAIN)
+        del absent.snapshots[1]['current']
+        result = self.call_confirm(absent)
+        self.assertEqual(result['analysis'], CE_CONFIRM_ANALYSIS)
+        self.assertEqual(len(absent.ce_calls), 2)
+        changed = CEConfirmServer(CE_CONFIRM_MAIN)
+        del changed.snapshots[1]['current']
+        changed.analysis[1]['date'] = _ce_confirm_stamp(2)
+        with self.assertRaisesRegex(PublishError, 'identity changed during verification'):
+            self.call_confirm(changed)
+        self.assertEqual(len(changed.ce_calls), 2)
+
+    def test_authentication_failures_never_retry_or_become_missing_current(self):
+        for index in (0, 1):
+            for code in (401, 403):
+                server = CEConfirmServer(CE_CONFIRM_MAIN)
+                server.ce_responses[index] = (1, b'untrusted body', f'{code}\n'.encode('ascii'))
+                with self.subTest(snapshot=index + 1, code=code):
+                    with self.assertRaises(HTTPError) as failure:
+                        self.call_confirm(server)
+                    self.assertEqual(failure.exception.code, code)
+                    self.assertNotIn('untrusted body', str(failure.exception))
+                    self.assertNotIn(CE_CONFIRM_TOKEN.decode('ascii'), str(failure.exception))
+                    self.assertEqual(len(server.ce_calls), index + 1)
+                    self.assertTrue(all(call[0][-1] == 'ce' for call in server.ce_calls))
+
+    def test_competing_queue_current_task_status_project_scope_and_timestamps_still_refuse(self):
+        cases = (
+            ('queue', [{'id': 'another task'}], 'competing'),
+            ('id', 'another task', 'different Sonar task'),
+            ('status', 'FAILED', 'did not complete'),
+            ('componentKey', 'other_project', 'did not complete'),
+            ('pullRequest', '37', 'wrong branch, PR or analysis ID'),
+            ('analysisId', 'invalid?', 'wrong branch, PR or analysis ID'),
+            ('submittedAt', _ce_confirm_stamp(-11), 'timestamps'),
+            ('startedAt', _ce_confirm_stamp(5), 'timestamps'),
+        )
+        for key, value, denial in cases:
+            server = CEConfirmServer()
+            if key == 'queue':
+                server.snapshots[0]['queue'] = value
+            else:
+                server.snapshots[0]['current'][key] = value
+            with self.subTest(field=key), self.assertRaisesRegex(PublishError, denial):
+                self.call_confirm(server)
+            self.assertEqual(len(server.calls), 1)
+        server = CEConfirmServer(CE_CONFIRM_MAIN)
+        server.snapshots[0]['current']['branch'] = 'other'
+        with self.assertRaisesRegex(PublishError, 'wrong branch'):
+            self.call_confirm(server)
+        self.assertEqual(len(server.calls), 1)
+
+    def test_gate_counters_native_identity_and_second_task_drift_still_refuse(self):
+        def counters(server):
+            server.metrics['measures'][0]['value'] = '3'
+
+        def wrong_native(server):
+            server.native['conclusion'] = 'failure'
+
+        def moved(server):
+            server.analysis[0]['revision'] = 'c' * 40
+
+        def second_task(server):
+            server.snapshots[1]['current']['analysisId'] = 'anotherAnalysis01'
+
+        def wrong_gate(server):
+            server.gate['status'] = 'ERROR'
+
+        for mutate, denial, ce_count in (
+            (counters, 'expected coverage counters', 1),
+            (wrong_native, 'Native GitHub check disagrees', 1),
+            (moved, 'approved revision', 1),
+            (wrong_gate, 'Published gate does not match', 1),
+            (second_task, 'identity changed', 2),
+        ):
+            server = CEConfirmServer()
+            mutate(server)
+            with self.subTest(mutation=mutate.__name__), self.assertRaisesRegex(PublishError, denial):
+                self.call_confirm(server)
+            self.assertEqual(len(server.ce_calls), ce_count)
+
+    def test_bad_scanner_receipt_and_invalid_credential_never_reach_capture(self):
+        with patch.object(cloud, 'capture') as cap:
+            with self.assertRaisesRegex(PublishError, 'Scanner did not emit'):
+                cloud.confirm(CE_CONFIRM_MAIN, ['OK', '?'], CE_CONFIRM_SINCE, {}, set(), 0,
+                              ce_credential=CE_CONFIRM_TOKEN)
+            with self.assertRaisesRegex(PublishError, 'valid Sonar CE credential'):
+                cloud.confirm(CE_CONFIRM_MAIN, ['OK', CE_CONFIRM_TASK], CE_CONFIRM_SINCE, {}, set(), 0,
+                              ce_credential=None)
+            with self.assertRaisesRegex(PublishError, 'valid Sonar CE credential'):
+                cloud.task_snapshot(CE_CONFIRM_MAIN, CE_CONFIRM_TASK, CE_CONFIRM_SINCE, ce_credential=b'invalid')
+        cap.assert_not_called()
+
+    def test_changed_traceback_frames_release_credential_on_failures(self):
+        for fault in (OSError('inert capture failure'), KeyboardInterrupt(), 'http', 'semantic'):
+            server = CEConfirmServer(CE_CONFIRM_MAIN)
+            if fault == 'http':
+                server.ce_responses[1] = (1, b'', b'403\n')
+            if fault == 'semantic':
+                server.snapshots[1]['current']['componentKey'] = 'other_project'
+
+            def capture(*args, **kwargs):
+                if isinstance(fault, BaseException):
+                    raise fault
+                return server(*args, **kwargs)
+
+            with self.subTest(failure=type(fault).__name__, boundary=fault):
+                try:
+                    with patch.object(cloud, 'capture', side_effect=capture):
+                        cloud.confirm(CE_CONFIRM_MAIN, ['OK', CE_CONFIRM_TASK], CE_CONFIRM_SINCE, {}, set(), 0,
+                                      ce_credential=CE_CONFIRM_TOKEN)
+                except (OSError, KeyboardInterrupt, PublishError) as error:
+                    if isinstance(fault, BaseException):
+                        self.assertIs(error, fault)
+                    elif fault == 'http':
+                        self.assertIsInstance(error, HTTPError)
+                        self.assertEqual(error.code, 403)
+                    else:
+                        self.assertRegex(str(error), 'did not complete successfully')
+                    frames = self.check_credential_frames(error)
+                else:
+                    self.fail('Confirmation unexpectedly completed')
+                expected = {'confirm', 'task_snapshot'}
+                if fault != 'semantic':
+                    expected.update({'_ce_component', 'download'})
+                self.assertEqual(frames, expected)
+
+        try:
+            cloud.ce_token(b'wrong-token')
+        except PublishError as error:
+            self.assertEqual(self.check_credential_frames(error), {'ce_token'})
+        else:
+            self.fail('Invalid credential unexpectedly passed validation')
+
+    def check_credential_frames(self, error):
+        names = set()
+        trace = error.__traceback__
+        while trace is not None:
+            frame = trace.tb_frame
+            if frame.f_globals is cloud.__dict__:
+                name = frame.f_code.co_name
+                if name in {'confirm', 'task_snapshot', '_ce_component', 'download', 'ce_token'}:
+                    names.add(name)
+                    self.assertTrue({'ce_credential', 'payload', 'raw'}.isdisjoint(frame.f_locals))
+            trace = trace.tb_next
+        return names
+
+
+class CEConfirmTransportTest(unittest.TestCase):
+    def test_ce_credential_bytes_and_grammar_refuse_before_child_spawn(self):
+        class CEConfirmBytesAlias(bytes):
+            pass
+
+        with patch.object(cloud, 'capture') as cap:
+            for value in (None, '', 'test-only-credential-str', b'', b'A' * 24, b'A' * 129,
+                          b'A' * 26 + b'\n', b'\xff' * 26, b'A' * 26 + b' ', b'?' * 26,
+                          bytearray(CE_CONFIRM_TOKEN), CEConfirmBytesAlias(CE_CONFIRM_TOKEN)):
+                with self.subTest(kind=type(value).__name__), self.assertRaisesRegex(PublishError, 'valid Sonar CE'):
+                    cloud.download(CE_CONFIRM_MAIN_URL, 200, mode='ce', ce_credential=value)
+        cap.assert_not_called()
+        for size in (25, 128):
+            raw = b'_-' + b'A' * (size - 2)
+            with self.subTest(size=size):
+                self.assertIs(cloud.ce_token(raw), raw)
+
+    def test_parent_requires_raw_canonical_url_and_bounded_integer_limit(self):
+        alternatives = (
+            None, CE_CONFIRM_MAIN_URL.encode('ascii'), CE_CONFIRM_MAIN_URL.replace('https', 'HTTPS', 1),
+            'https://different.example/api/ce/component?component=gorban_opencode-sandbox&branch=main',
+            CE_CONFIRM_MAIN_URL.replace('sonarcloud.io', 'SonarCloud.io'),
+            CE_CONFIRM_MAIN_URL.replace('sonarcloud.io', 'sonarcloud.io:443'),
+            CE_CONFIRM_MAIN_URL.replace('sonarcloud.io', 'user@sonarcloud.io'),
+            CE_CONFIRM_MAIN_URL.replace('/api/ce/component', '/api/ce/task'),
+            CE_CONFIRM_MAIN_URL + '#', CE_CONFIRM_MAIN_URL + '\n',
+            CE_CONFIRM_MAIN_URL.replace('branch=', 'branc\th='),
+            CE_CONFIRM_MAIN_URL.replace('branch=main', 'branch=m%61in'),
+            CE_CONFIRM_MAIN_URL.replace('component', 'com%70onent'),
+            CE_CONFIRM_MAIN_URL.replace('branch=main', 'branch='),
+            CE_CONFIRM_MAIN_URL.replace('component=gorban_opencode-sandbox&branch=main',
+                                        'branch=main&component=gorban_opencode-sandbox'),
+            CE_CONFIRM_MAIN_URL + '&branch=main', CE_CONFIRM_MAIN_URL + '&extra=1',
+            CE_CONFIRM_PR_URL.replace('=36', '=036'), CE_CONFIRM_PR_URL.replace('=36', '=0'),
+            CE_CONFIRM_PR_URL.replace('=36', '=12345678901'),
+        )
+        with patch.object(cloud, 'capture') as cap:
+            for url in alternatives:
+                with self.subTest(url=url), self.assertRaisesRegex(PublishError, 'Invalid Sonar CE request scope'):
+                    cloud.download(url, 200, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
+            for limit in (-1, 0, True, 2_000_001, 10.0, '12'):
+                with self.subTest(limit=limit), self.assertRaisesRegex(PublishError, 'Invalid Sonar CE request scope'):
+                    cloud.download(CE_CONFIRM_MAIN_URL, limit, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
+            cap.assert_not_called()
+        with patch.object(cloud, 'capture', return_value=(0, b'A', b'')) as cap:
+            for url in (CE_CONFIRM_PR_URL.replace('=36', '=1'), CE_CONFIRM_PR_URL.replace('=36', '=9999999999')):
+                cloud.download(url, 1, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
+                self.assertEqual((cap.call_args.args[0][-3], cap.call_args.kwargs['limit']), (url, 9))
+
+    def test_parent_constructs_ce_only_for_exact_number_or_main(self):
+        with patch.object(cloud, 'capture', return_value=(0, b'{"queue":[]}', b'')) as cap:
+            for invalid in (False, True, 0, -1, 10**10, '36', 36.0):
+                revision = checkout.Revision(CE_CONFIRM_HEAD, CE_CONFIRM_BASE, invalid)
+                with self.subTest(number=invalid), self.assertRaisesRegex(PublishError, 'pull request number'):
+                    cloud.task_snapshot(revision, CE_CONFIRM_TASK, CE_CONFIRM_SINCE,
+                                        ce_credential=CE_CONFIRM_TOKEN)
+            cap.assert_not_called()
+            self.assertIsNone(cloud.task_snapshot(CE_CONFIRM_MAIN, CE_CONFIRM_TASK, CE_CONFIRM_SINCE,
+                                                 ce_credential=CE_CONFIRM_TOKEN))
+            self.assertEqual(cap.call_args.args[0][-3], CE_CONFIRM_MAIN_URL)
+            self.assertIsNone(cloud.task_snapshot(CE_CONFIRM_PR, CE_CONFIRM_TASK, CE_CONFIRM_SINCE,
+                                                 ce_credential=CE_CONFIRM_TOKEN))
+            self.assertEqual(cap.call_args.args[0][-3], CE_CONFIRM_PR_URL)
+
+    def test_wheel_api_and_github_are_isolated_and_ce_response_limit_stays_bounded(self):
+        with patch.object(cloud, 'capture', return_value=(0, b'{}', b'')) as cap:
+            for mode in ('wheel', 'api', 'github'):
+                with self.subTest(mode=mode), self.assertRaisesRegex(PublishError, 'limited to CE requests'):
+                    cloud.download(CE_CONFIRM_MAIN_URL, 100, mode=mode, ce_credential=CE_CONFIRM_TOKEN)
+            cap.assert_not_called()
+            cloud.download('https://files.pythonhosted.org/synthetic.whl', 10, mode='wheel')
+            self.assertEqual(cap.call_args.args[0][-1], 'wheel')
+            self.assertIsNone(cap.call_args.kwargs['payload'])
+            cloud.sonar('measures/component', component=cloud.PROJECT)
+            self.assertEqual(cap.call_args.args[0][-1], 'api')
+            self.assertIsNone(cap.call_args.kwargs['payload'])
+            with patch.object(cloud, 'GITHUB_TOKEN', CE_CONFIRM_GITHUB_TOKEN):
+                cloud.github('commits/test/check-runs')
+            self.assertEqual(cap.call_args.args[0][-1], 'github')
+            self.assertEqual(cap.call_args.kwargs['payload'], CE_CONFIRM_GITHUB_TOKEN.encode('ascii') + b'\n')
+        with patch.object(cloud, 'capture', return_value=(0, b'12345', b'')) as cap:
+            with self.assertRaisesRegex(PublishError, 'exceeded the response limits'):
+                cloud.download(CE_CONFIRM_MAIN_URL, 4, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
+            cap.assert_called_once()
+            self.assertEqual(cap.call_args.kwargs['limit'], 12)
+
+    def test_http_and_unrecognized_child_diagnostics_stay_generic(self):
+        for child_result, expected_error, status in (
+            ((1, b'private response', b'302\n'), HTTPError, 302),
+            ((1, b'private response', b'403\n'), HTTPError, 403),
+            ((1, b'private response', CE_CONFIRM_TOKEN), PublishError, None),
+        ):
+            with self.subTest(status=status), patch.object(cloud, 'capture', return_value=child_result) as cap:
+                with self.assertRaises(expected_error) as error:
+                    cloud.download(CE_CONFIRM_MAIN_URL, 100, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
+                if status is not None:
+                    self.assertEqual(error.exception.code, status)
+                self.assertNotIn('private response', str(error.exception))
+                self.assertNotIn(CE_CONFIRM_TOKEN.decode('ascii'), str(error.exception))
+                cap.assert_called_once()
+
+
+import inspect as CE_HTTP_inspect
+import io as CE_HTTP_io
+from types import SimpleNamespace as CE_HTTP_SimpleNamespace
+import unittest as CE_HTTP_unittest
+from unittest.mock import Mock as CE_HTTP_Mock, patch as CE_HTTP_patch
+from urllib.error import HTTPError as CE_HTTP_HTTPError
+from urllib.parse import urlsplit as CE_HTTP_urlsplit
+import sonar_http as CE_HTTP_http
+
+# BEGIN CE HTTP FRAGMENT: bounded helper and case definitions.
+CE_HTTP_TOKEN = 'synthetic_CE_token_0123456789'
+CE_HTTP_URL = 'https://sonarcloud.io/api/ce/component?component=gorban_opencode-sandbox&branch=main'
+CE_HTTP_PR_URL = 'https://sonarcloud.io/api/ce/component?component=gorban_opencode-sandbox&pullRequest=7'
+CE_HTTP_GITHUB_URL = 'https://api.github.com/repos/example/repository'
+CE_HTTP_WHEEL_URL = 'https://files.pythonhosted.org/coverage.whl'
+
+
+class CE_HTTP_Response:
+    def __init__(self, body=b'{}', status=200):
+        self.body, self.status = body, status
+        self.reads, self.closed = [], False
+        self.failure = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.closed = True
+
+    def read(self, size):
+        self.reads.append(size)
+        if self.failure is not None:
+            raise self.failure
+        return self.body if size < 0 else self.body[:size]
+
+
+class CE_HTTP_Connection:
+    def __init__(self, owner, host, timeout):
+        self.owner, self.host, self.timeout = owner, host, timeout
+        self.closed, self.request_frame, self.caller_frame = False, None, None
+        self.calls = []
+
+    def request(self, method, target, headers):
+        self.request_frame = CE_HTTP_inspect.currentframe().f_back
+        self.caller_frame = self.request_frame.f_back
+        self.calls.append((method, target, headers.copy()))
+        if self.owner.failure is not None:
+            raise self.owner.failure
+        if (self.owner.auth_required and target.startswith('/api/ce/component?')
+                and headers.get('Authorization') != 'Bearer ' + CE_HTTP_TOKEN):
+            self.owner.response.status = 401
+
+    def getresponse(self):
+        return self.owner.response
+
+    def close(self):
+        self.closed = True
+
+
+class CE_HTTP_Transport:
+    def __init__(self, *, body=b'{}', status=200, auth_required=False):
+        self.response = CE_HTTP_Response(body, status)
+        self.connections, self.failure = [], None
+        self.auth_required = auth_required
+
+    def connect(self, host, timeout):
+        connection = CE_HTTP_Connection(self, host, timeout)
+        self.connections.append(connection)
+        return connection
+
+
+class CE_HTTP_BinaryInput(CE_HTTP_io.BytesIO):
+    def __init__(self, raw):
+        super().__init__(raw)
+        self.reads = []
+
+    def read(self, size):
+        self.reads.append(size)
+        return super().read(size)
+
+
+def CE_HTTP_cli(raw, *, argv=None):
+    binary = CE_HTTP_BinaryInput(raw)
+    output, error = CE_HTTP_io.BytesIO(), CE_HTTP_io.StringIO()
+    stdin = CE_HTTP_SimpleNamespace(buffer=binary, readline=CE_HTTP_Mock(side_effect=AssertionError('wrong stdin mode')))
+    fake = CE_HTTP_SimpleNamespace(
+        argv=['sonar_http.py', CE_HTTP_URL, '2000000', 'ce'] if argv is None else argv,
+        stdin=stdin, stdout=CE_HTTP_SimpleNamespace(buffer=output), stderr=error)
+    return fake, binary, output, error
+
+
+def CE_HTTP_assert_cleared(case, error):
+    traceback = error.__traceback__
+    seen = []
+    while traceback is not None:
+        frame = traceback.tb_frame
+        if frame.f_code.co_filename == CE_HTTP_http.__file__:
+            seen.append(frame.f_code.co_name)
+            for name in ('credential', 'headers', 'extra', 'connection', 'response', 'payload', 'tail', 'stream'):
+                if name in frame.f_locals:
+                    case.assertIsNone(frame.f_locals[name], (frame.f_code.co_name, name))
+        traceback = traceback.tb_next
+    case.assertTrue(seen)
+
+
+class CEHttpRequestTest(CE_HTTP_unittest.TestCase):
+    def test_exact_main_and_pr_targets_authenticate_only_fixed_ce_get(self):
+        for url in (CE_HTTP_URL, CE_HTTP_PR_URL, CE_HTTP_PR_URL[:-1] + '9999999999'):
+            transport = CE_HTTP_Transport(auth_required=True)
+            with self.subTest(url=url), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                self.assertEqual(CE_HTTP_http.request(url, 2_000_000, 'ce', CE_HTTP_TOKEN), b'{}')
+            connection, = transport.connections
+            self.assertEqual((connection.host, connection.timeout), ('sonarcloud.io', 12))
+            self.assertEqual(connection.calls, [('GET', url.removeprefix('https://sonarcloud.io'), {
+                'User-Agent': 'opencode-sandbox-sonar-publisher', 'Accept': 'application/json',
+                'Authorization': 'Bearer ' + CE_HTTP_TOKEN})])
+            self.assertTrue(connection.closed and transport.response.closed)
+            self.assertEqual(transport.response.reads, [2_000_001])
+            self.assertIsNone(connection.request_frame.f_locals['credential'])
+            self.assertIsNone(connection.request_frame.f_locals['headers'])
+
+    def test_raw_noncanonical_ce_targets_refuse_before_urlsplit_or_header(self):
+        query = '?component=gorban_opencode-sandbox&branch=main'
+        bad = [None, b'not a string', True,
+               CE_HTTP_URL.replace('https:', 'HTTPS:'), CE_HTTP_URL.replace('sonarcloud.io', 'SONARCLOUD.IO'),
+               CE_HTTP_URL.replace('sonarcloud.io', 'sonarcloud.io:443'),
+               CE_HTTP_URL.replace('sonarcloud.io', 'user@sonarcloud.io'),
+               CE_HTTP_URL.replace('https:', 'http:'), CE_HTTP_URL.replace('sonarcloud.io', 'example.invalid'),
+               CE_HTTP_URL + '#', CE_HTTP_URL + '#fragment', CE_HTTP_URL + '\n', ' ' + CE_HTTP_URL,
+               CE_HTTP_URL.replace('/api/', '/api\t/'), CE_HTTP_URL.replace('/api/', '/api\r/'),
+               CE_HTTP_URL.replace('/api/', '//api/'), CE_HTTP_URL.replace('component?', 'component/?'),
+               CE_HTTP_URL.replace('component=', 'component=%20'),
+               CE_HTTP_URL.replace('component=', 'Component='),
+               CE_HTTP_URL.replace('gorban_', 'gorban%5F'), CE_HTTP_URL.replace('branch=main', 'branch=other'),
+               CE_HTTP_URL.replace(query, '?branch=main&component=gorban_opencode-sandbox'),
+               CE_HTTP_URL + '&pullRequest=1', CE_HTTP_URL.replace('&branch=main', '')]
+        bad += [CE_HTTP_PR_URL[:-1] + suffix for suffix in ('', '0', '01', '+1', '10000000000', '١', '%31', '1&x=1')]
+        for url in bad:
+            with self.subTest(url=url), CE_HTTP_patch.object(CE_HTTP_http, 'urlsplit') as split, \
+                    CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
+                with self.assertRaises(ValueError):
+                    CE_HTTP_http.request(url, 10, 'ce', CE_HTTP_TOKEN)
+                split.assert_not_called()
+                connect.assert_not_called()
+
+    def test_malformed_tokens_refuse_without_encoding_or_diagnostic_disclosure(self):
+        class CE_HTTP_UntrustedString(str):
+            def __str__(self):
+                raise AssertionError('credential conversion')
+        tokens = (None, b'x' * 25, True, 1, {}, CE_HTTP_UntrustedString('x' * 25), '', 'x' * 24,
+                  'x' * 129, 'é' * 25, 'x' * 24 + '\n', 'x' * 24 + ' ', 'x' * 24 + '\x00')
+        for token in tokens:
+            with self.subTest(kind=type(token).__name__), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
+                try:
+                    CE_HTTP_http.request(CE_HTTP_URL, 10, 'ce', token)
+                except ValueError as error:
+                    self.assertEqual(str(error), 'Invalid CE credential')
+                    CE_HTTP_assert_cleared(self, error)
+                else:
+                    self.fail('Invalid token was accepted')
+                connect.assert_not_called()
+        for token in ('x' * 25, 'A_-' + 'x' * 125):
+            transport = CE_HTTP_Transport()
+            with CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                self.assertEqual(CE_HTTP_http.request(CE_HTTP_URL, 10, 'ce', token), b'{}')
+
+    def test_direct_ce_origin_checks_parsed_identity_and_releases_credential(self):
+        parsed = CE_HTTP_urlsplit(CE_HTTP_URL)
+        for field, value in (('scheme', 'http'), ('netloc', 'other.invalid'), ('path', '/api/other'),
+                             ('fragment', 'bad'), ('query', 'component=wrong')):
+            with self.subTest(field=field):
+                try:
+                    CE_HTTP_http.origin(CE_HTTP_URL, parsed._replace(**{field: value}), 'ce', CE_HTTP_TOKEN)
+                except ValueError as error:
+                    CE_HTTP_assert_cleared(self, error)
+                else:
+                    self.fail('Mismatched parsed target was accepted')
+
+    def test_exact_positive_integer_response_limit_is_checked_before_connection(self):
+        for limit in (None, True, False, 0, -2, 2_000_001, 1.0, '10'):
+            with self.subTest(limit=limit), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
+                with self.assertRaises(ValueError):
+                    CE_HTTP_http.request(CE_HTTP_URL, limit, 'ce', CE_HTTP_TOKEN)
+                connect.assert_not_called()
+
+    def test_exact_two_megabyte_body_and_sentinel_overflow(self):
+        for size in (2_000_000, 2_000_001):
+            transport = CE_HTTP_Transport(body=b'x' * size)
+            with self.subTest(size=size), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                if size == 2_000_000:
+                    self.assertEqual(len(CE_HTTP_http.request(CE_HTTP_URL, 2_000_000, 'ce', CE_HTTP_TOKEN)), size)
+                else:
+                    with self.assertRaisesRegex(ValueError, '^Publisher response exceeded the byte limit$'):
+                        CE_HTTP_http.request(CE_HTTP_URL, 2_000_000, 'ce', CE_HTTP_TOKEN)
+            self.assertEqual(transport.response.reads, [2_000_001])
+
+    def test_http_failures_do_not_follow_redirects_read_bodies_or_retry(self):
+        for status in (301, 401, 403, 500, 201, 600):
+            transport = CE_HTTP_Transport(body=CE_HTTP_TOKEN.encode(), status=status)
+            with self.subTest(status=status), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                try:
+                    CE_HTTP_http.request(CE_HTTP_URL, 10, 'ce', CE_HTTP_TOKEN)
+                except (ValueError, CE_HTTP_HTTPError) as error:
+                    self.assertNotIn(CE_HTTP_TOKEN, str(error))
+                    CE_HTTP_assert_cleared(self, error)
+                    if isinstance(error, CE_HTTP_HTTPError):
+                        self.assertEqual(error.code, status)
+                        error.close()
+                else:
+                    self.fail('Non-200 response was accepted')
+            self.assertEqual(len(transport.connections), 1)
+            self.assertEqual(transport.response.reads, [])
+
+    def test_transport_and_interrupt_failures_clear_owned_locals_and_preserve_primary(self):
+        for failure in (OSError('inert transport'), KeyboardInterrupt()):
+            transport = CE_HTTP_Transport()
+            transport.failure = failure
+            with self.subTest(kind=type(failure).__name__), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                try:
+                    CE_HTTP_http.request(CE_HTTP_URL, 10, 'ce', CE_HTTP_TOKEN)
+                except BaseException as error:
+                    self.assertIs(error, failure)
+                    CE_HTTP_assert_cleared(self, error)
+                else:
+                    self.fail('Transport failure disappeared')
+            self.assertTrue(transport.connections[0].closed)
+
+    def test_other_modes_keep_credentials_independent(self):
+        for mode, url in (('api', CE_HTTP_URL), ('wheel', CE_HTTP_WHEEL_URL)):
+            for credential in (CE_HTTP_TOKEN, '', False):
+                with self.subTest(mode=mode, credential_type=type(credential).__name__), \
+                        CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
+                    with self.assertRaises(ValueError):
+                        CE_HTTP_http.request(url, 10, mode, credential)
+                    connect.assert_not_called()
+        transport = CE_HTTP_Transport()
+        with CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect), \
+                CE_HTTP_patch.object(CE_HTTP_http, 'run_path', return_value={'WHEEL': CE_HTTP_WHEEL_URL}):
+            self.assertEqual(CE_HTTP_http.request(CE_HTTP_GITHUB_URL, 10, 'github', 'github-short'), b'{}')
+            self.assertEqual(CE_HTTP_http.request(CE_HTTP_URL, 10), b'{}')
+            self.assertEqual(CE_HTTP_http.request(CE_HTTP_WHEEL_URL, 10, 'wheel'), b'{}')
+        self.assertEqual(transport.connections[0].calls[0][2]['Authorization'], 'Bearer github-short')
+        self.assertNotIn('Authorization', transport.connections[1].calls[0][2])
+        self.assertNotIn('Authorization', transport.connections[2].calls[0][2])
+
+
+class CEHttpFramingAndCLITest(CE_HTTP_unittest.TestCase):
+    def test_finite_exact_frame_preserves_boundaries_and_requires_eof(self):
+        for token in ('x' * 25, 'x' * 128):
+            stream = CE_HTTP_BinaryInput(token.encode() + b'\n')
+            self.assertEqual(CE_HTTP_http.ce_frame(stream), token)
+            self.assertEqual(stream.reads, [129, 1])
+        for raw in (b'', b'x' * 25, b'x' * 24 + b'\n', b'x' * 129 + b'\n',
+                    b'x' * 25 + b'\r\n', b'x' * 25 + b'\n\n', b'x' * 25 + b' \n',
+                    b'x' * 25 + b'\nextra', b'x' * 24 + b'\xff\n', b'x' * 12 + b'\n' + b'x' * 13 + b'\n'):
+            stream = CE_HTTP_BinaryInput(raw)
+            with self.subTest(size=len(raw)), self.assertRaises(ValueError):
+                CE_HTTP_http.ce_frame(stream)
+            self.assertEqual(stream.reads, [129, 1])
+
+    def test_frame_wrong_read_types_and_failure_release_input_refs(self):
+        for values in ((CE_HTTP_TOKEN + '\n', b''), (CE_HTTP_TOKEN.encode() + b'\n', ''),
+                       (CE_HTTP_TOKEN.encode() + b'\n', b'x')):
+            stream = CE_HTTP_SimpleNamespace(read=CE_HTTP_Mock(side_effect=values))
+            with self.assertRaises(ValueError):
+                CE_HTTP_http.ce_frame(stream)
+        for values in ((OSError('inert read'),), (CE_HTTP_TOKEN.encode() + b'\n', OSError('inert EOF'))):
+            stream = CE_HTTP_SimpleNamespace(read=CE_HTTP_Mock(side_effect=values))
+            try:
+                CE_HTTP_http.ce_frame(stream)
+            except OSError as error:
+                CE_HTTP_assert_cleared(self, error)
+            else:
+                self.fail('Input failure disappeared')
+
+    def test_cli_four_arguments_and_public_preflight_precede_credential_read(self):
+        cases = ([], ['http.py', CE_HTTP_URL, '10'], ['http.py', CE_HTTP_URL, '10', 'ce', 'extra'],
+                 ['http.py', CE_HTTP_URL, 'bad', 'ce'], ['http.py', CE_HTTP_URL, '-1', 'ce'],
+                 ['http.py', CE_HTTP_URL + '#', '10', 'ce'])
+        for argv in cases:
+            fake, stream, output, error = CE_HTTP_cli(CE_HTTP_TOKEN.encode() + b'\n', argv=argv)
+            with self.subTest(argv=argv), CE_HTTP_patch.object(CE_HTTP_http, 'sys', fake), \
+                    CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
+                self.assertEqual(CE_HTTP_http.main(), 2)
+                self.assertEqual(stream.reads, [])
+                self.assertEqual((output.getvalue(), error.getvalue()), (b'', ''))
+                connect.assert_not_called()
+
+    def test_cli_success_sends_only_framed_stdin_and_clears_caller_reference(self):
+        fake, stream, output, error = CE_HTTP_cli(CE_HTTP_TOKEN.encode() + b'\n')
+        transport = CE_HTTP_Transport(auth_required=True)
+        with CE_HTTP_patch.object(CE_HTTP_http, 'sys', fake), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+            self.assertEqual(CE_HTTP_http.main(), 0)
+        self.assertEqual(stream.reads, [129, 1])
+        self.assertEqual((output.getvalue(), error.getvalue()), (b'{}', ''))
+        request_frame = transport.connections[0].request_frame
+        self.assertIsNone(request_frame.f_locals['credential'])
+        self.assertIsNone(transport.connections[0].caller_frame.f_locals['credential'])
+        self.assertNotIn(CE_HTTP_TOKEN, repr(fake.argv))
+
+    def test_cli_no_missing_credential_fallback_and_status_only_failure(self):
+        for raw, status, expected, diagnostic in ((b'', 200, 2, ''),
+                (CE_HTTP_TOKEN.encode() + b'\n', 401, 1, '401\n'),
+                (CE_HTTP_TOKEN.encode() + b'\n', 403, 1, '403\n')):
+            fake, _stream, output, error = CE_HTTP_cli(raw)
+            transport = CE_HTTP_Transport(body=CE_HTTP_TOKEN.encode(), status=status)
+            with self.subTest(status=status), CE_HTTP_patch.object(CE_HTTP_http, 'sys', fake), \
+                    CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                self.assertEqual(CE_HTTP_http.main(), expected)
+            self.assertEqual(output.getvalue(), b'')
+            self.assertEqual(error.getvalue(), diagnostic)
+            self.assertNotIn(CE_HTTP_TOKEN, error.getvalue())
+
+    def test_cli_interrupt_preserves_primary_and_clears_main_credential(self):
+        fake, _stream, _output, _error = CE_HTTP_cli(CE_HTTP_TOKEN.encode() + b'\n')
+        transport = CE_HTTP_Transport()
+        primary = KeyboardInterrupt()
+        transport.failure = primary
+        with CE_HTTP_patch.object(CE_HTTP_http, 'sys', fake), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+            try:
+                CE_HTTP_http.main()
+            except KeyboardInterrupt as error:
+                self.assertIs(error, primary)
+                CE_HTTP_assert_cleared(self, error)
+            else:
+                self.fail('Interrupt was suppressed')
+
+    def test_cli_github_and_anonymous_api_keep_independent_stdin_behavior(self):
+        for mode, url in (('api', CE_HTTP_URL), ('github', CE_HTTP_GITHUB_URL)):
+            fake, stream, output, error = CE_HTTP_cli(b'', argv=['http.py', url, '10', mode])
+            fake.stdin.readline = CE_HTTP_Mock(return_value=' github-short\n')
+            transport = CE_HTTP_Transport()
+            with self.subTest(mode=mode), CE_HTTP_patch.object(CE_HTTP_http, 'sys', fake), \
+                    CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                self.assertEqual(CE_HTTP_http.main(), 0)
+            self.assertEqual(stream.reads, [])
+            self.assertEqual(fake.stdin.readline.call_count, int(mode == 'github'))
+            self.assertEqual((output.getvalue(), error.getvalue()), (b'{}', ''))
+
+
+class CEHttpOld401ControlTest(CE_HTTP_unittest.TestCase):
+    def test_existing_anonymous_ce_request_observes_auth_required_401(self):
+        # This exact preexisting request API/target also runs against original9faf source.
+        transport = CE_HTTP_Transport(auth_required=True)
+        with CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+            with self.assertRaises(CE_HTTP_HTTPError) as got:
+                CE_HTTP_http.request(CE_HTTP_URL, 10)
+        self.assertEqual(got.exception.code, 401)
+        got.exception.close()
+        self.assertEqual(len(transport.connections), 1)
+        self.assertNotIn('Authorization', transport.connections[0].calls[0][2])
+
+    def test_unused_api_credential_refuses_before_the_old_auth_required_401_seam(self):
+        # On original source this reaches actual anonymous401, then fails the final
+        # assertion semantically. It does not call a missing CE mode/helper.
+        transport = CE_HTTP_Transport(auth_required=True)
+        refused = False
+        with CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+            try:
+                CE_HTTP_http.request(CE_HTTP_URL, 10, 'api', CE_HTTP_TOKEN)
+            except ValueError:
+                refused = True
+            except CE_HTTP_HTTPError as error:
+                self.assertEqual(error.code, 401)
+                error.close()
+        self.assertTrue(refused, 'Unused credential was ignored and anonymous CE reached401')
+        self.assertEqual(transport.connections, [])
+
 
 
 if __name__ == '__main__':
