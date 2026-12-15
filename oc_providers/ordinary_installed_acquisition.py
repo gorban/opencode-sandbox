@@ -3384,10 +3384,15 @@ class _RemoteEntryCurrentness:
         self._retiring_data = True
         try:
             # The local cleanup window starts once, here, before any eligibility or condition work can block: waiting
-            # for the condition consumes it and never restarts it.
-            entry = _boottime()
+            # for the condition consumes it and never restarts it. R15: an entry before the retained observation, or
+            # outside the clock's range, is a lost window like any later regressed sample.
+            entry = self._observed_sample()
+            if entry is None:
+                return self._lose_data_custody()
             end = entry + _CALLBACK_NS
-            eligible = normal_receipt is not None and self._normal_close_current(normal_receipt)
+            # R16: currentness starts the close's monotonic chain from the checked entry, never from zero: a regressed
+            # currentness sample withholds normal retirement for this close, and the socket close stays safe disposal.
+            eligible = normal_receipt is not None and self._normal_close_current(normal_receipt, entry)
             with self._condition:
                 if normal_receipt is None:
                     end = self._freeze_cleanup(end)
@@ -3407,10 +3412,10 @@ class _RemoteEntryCurrentness:
                     return False
                 # Only the clock is read under inspection: the condition was snapshotted before and is rechecked after
                 # release, so no wait or callback can hold inspection and make this cutoff check stale.
-                closed, now = self._inspected_close(eligible, end, limit, now)
+                closed, now, decided = self._inspected_close(eligible, end, limit, now)
             finally:
                 self._inspection.release()
-            self._credit_normal_close(eligible, closed, normal_receipt, now, limit)
+            self._credit_normal_close(eligible and decided, closed, normal_receipt, now, limit)
             if not closed:
                 return self._lose_data_custody()
             return closed
@@ -3437,11 +3442,18 @@ class _RemoteEntryCurrentness:
     def _credit_normal_close(self, eligible, closed, receipt, now, limit):
         # The time check follows the currentness check and its condition wait. R11: never from a regressed sample.
         # R12: each decision is at or after the last accepted sample of this close; a lost one credits nothing.
-        if eligible and closed and now is not None and self._normal_close_current(receipt, now):
-            later = self._observed_sample(now)
-            if later is not None and later < limit:
-                self._normal_retirement = True
-                self._retired_receipt = receipt
+        # R15: after inspection is released, the last sample this close accepted is published as the retained
+        # observation, so no later step accepts one before it, even when the decision regressed and credits nothing.
+        # The later sample, its publication and the credit are all under the condition that reads them.
+        with self._condition:
+            self._state._observed_at = max(self._state._observed_at, now)
+            if eligible and closed and self._normal_close_current(receipt, now):
+                later = self._observed_sample(now)
+                if later is not None:
+                    self._state._observed_at = later
+                    if later < limit:
+                        self._normal_retirement = True
+                        self._retired_receipt = receipt
 
     def _freeze_cleanup(self, end):
         with self._condition:
@@ -3449,15 +3461,17 @@ class _RemoteEntryCurrentness:
             self._cleanup_end = min(self._cleanup_end or end, _positive_ns(end))
             return self._cleanup_end
 
-    def _inspected_close(self, eligible, end, limit, floor=0):
+    def _inspected_close(self, eligible, end, limit, floor):
         # Publish unsafe custody before the reader can take another descriptor snapshot. R12: returns the last accepted
-        # sample with the outcome (None once one regressed); it stays local, so inspection never waits to publish it.
-        closed = False
+        # sample with the outcome; it stays local, so inspection never waits to publish it. R15: a regressed decision
+        # keeps the sample accepted before it, and reports separately that it decided nothing.
+        closed = decided = False
         try:
-            floor = self._observed_sample(floor)
-            if _remaining_poll_ms(floor, end) is not None:
-                closed, floor = self._finish_data_close(eligible, limit, floor)
-            return closed, floor
+            now = self._observed_sample(floor)
+            if _remaining_poll_ms(now, end) is not None:
+                closed, decision = self._finish_data_close(eligible, limit, now)
+                decided, now = decision is not None, decision or now
+            return closed, now or floor, decided
         finally:
             if not closed and self._is_creator() and self._data_disposition is not _DataDisposition.VOID:
                 self._data_disposition = _DataDisposition.UNKNOWN
@@ -4620,7 +4634,7 @@ class _InstalledAcquisition:
                 self._binding.current()
             candidate = self._assemble(argv, owned)
             self._check_candidate(owned, candidate)
-            self._checkpoint(owned.deadline)
+            self._final_checkpoint(owned)
             owned.bridge._returned = True
             handoff = candidate
         except BaseException as error:
@@ -4643,6 +4657,21 @@ class _InstalledAcquisition:
             raise OrdinaryInstalledClientCloseUncertain() from None
         _issuer_check(self._is_creator() and handoff is not None)
         return handoff
+
+    def _final_checkpoint(self, owned):
+        # R16: the final checkpoint and the handed-off bridge keep one clock. R17: the owner checks run first, outside
+        # the bridge's condition; the sample is then taken, checked against both the checkpoint floor and the bridge's
+        # latest observation, and published to both under that condition, so nothing published in between (an owner
+        # callback or the bridge's monitor) can be newer than the accepted checkpoint.
+        if self._binding is not None:
+            bridge, binding = owned.bridge, self._binding
+            _issuer_check(self._is_creator() and not self._custody.quarantined)
+            binding.current()
+            _issuer_check(self._is_creator() and not self._custody.quarantined)
+            with bridge._condition:
+                now = _positive_ns(_boottime())
+                _issuer_check(max(binding.floor, bridge._state._observed_at) <= now < _positive_ns(owned.deadline))
+                binding.floor = bridge._state._observed_at = now
 
     def _checkpoint(self, deadline):
         if self._binding is not None:

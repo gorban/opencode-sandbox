@@ -5452,6 +5452,186 @@ class InstalledBridgeTests(unittest.TestCase):
         self.assertTrue(self.retained_data_close(595, 595))
         self.assertEqual(self.closed, [41, 42])
 
+    def steps_after_data_close(self, samples, normal, probe):
+        """R15: a data close over `samples` (ms), then what each later step makes of one `probe` sample: the
+        retirement check, a creator observation (reserve to confirm, and adoption) and a settlement or close entry.
+        Each step runs after its own fresh close; the close outcomes must agree."""
+        ms, outcomes, closes = 1_000_000, {}, set()
+        for step in ("retired", "observed", "entry"):
+            self.setUp()
+            approval, _ = self.confirmed_at_590()
+            self.clock(*(self.base + sample * ms for sample in samples))
+            closed = self.bridge.close_parent(self.resources.data, approval, self.receipt if normal else None, normal)
+            closes.add((closed, tuple(self.closed), self.custody.quarantined))
+            self.clock(self.base + probe * ms)
+            if step == "retired":
+                outcomes[step] = self.bridge.normally_retired(self.resources.data)
+            elif step == "observed":
+                with self.bridge._condition:
+                    outcomes[step] = self.bridge._creator_observation() is not None
+            else:
+                self.bridge._entry_sample()  # The shared settlement and standalone-close entry
+                outcomes[step] = self.bridge._clock_floor is not None
+            self.doCleanups()
+        self.assertEqual(len(closes), 1)
+        return closes.pop(), outcomes
+
+    def test_a_credited_later_sample_bounds_every_later_step(self):
+        # Entry, currentness, wait, inspected close, decision and currentness at 590 ms, then the credit at 595 ms.
+        credited = (590,) * 6 + (595,)
+        for probe, accepted in ((591, False), (594, False), (595, True), (599, True)):
+            with self.subTest(probe=probe):
+                close, outcomes = self.steps_after_data_close(credited, True, probe)
+                self.assertEqual(close, (True, (41, 42), False))
+                self.assertEqual(outcomes, dict.fromkeys(("retired", "observed", "entry"), accepted))
+
+    def test_an_abnormal_close_bounds_every_later_step_by_its_last_sample(self):
+        # Entry 595, wait 596 and inspected close 598 ms: no credit, but no later step may accept a sample before 598.
+        for probe, accepted in ((591, False), (597, False), (598, True)):
+            with self.subTest(probe=probe):
+                close, outcomes = self.steps_after_data_close((595, 596, 598), False, probe)
+                self.assertEqual(close, (True, (41,), False))
+                self.assertEqual(outcomes, {"retired": False, "observed": accepted, "entry": accepted})
+
+    def test_a_regressed_decision_keeps_the_sample_accepted_before_it(self):
+        # R12's 595 -> 591 decision still closes only the socket and credits nothing, and 595 stays the bound.
+        for probe, accepted in ((592, False), (595, True)):
+            with self.subTest(probe=probe):
+                close, outcomes = self.steps_after_data_close((590, 590, 590, 595, 591), True, probe)
+                self.assertEqual(close, (True, (41,), False))
+                self.assertEqual(outcomes, {"retired": False, "observed": accepted, "entry": accepted})
+
+    def test_a_data_close_entry_before_the_retained_observation_is_a_lost_window(self):
+        # The entry sample is checked like every later one: before the retained observation (146 ms after
+        # confirmation, or 590 ms once a monitor step published it), non-positive or past the clock's range, it sizes
+        # no wait, closes nothing, credits nothing and loses custody, even when every later sample recovers.
+        ms = 1_000_000
+        for retained, entries in ((None, (100 * ms, 146 * ms - 1)), (590 * ms, (200 * ms, 590 * ms - 1))):
+            for entry in (*entries, 0, -1, 2**64):
+                for normal in (True, False):
+                    with self.subTest(retained=retained, entry=entry, normal=normal):
+                        self.setUp()
+                        approval, _ = self.confirmed_at_590()
+                        if retained:  # Published the way a monitor step does: an accepted live observation
+                            with self.bridge._condition:
+                                self.assertTrue(self.state._live(self.base + retained))
+                        waits = self.slow_inspection(0)
+                        self.clock(self.base + entry if 0 < entry < 2**64 else entry, *(self.base + 590 * ms,) * 6)
+                        try:
+                            closed = self.bridge.close_parent(
+                                self.resources.data, approval, self.receipt if normal else None, normal,
+                            )
+                        except Exception as error:
+                            self.fail(f"The close raised instead of losing its window: {error!r}")
+                        self.assertEqual((closed, waits, self.closed), (False, [], []))
+                        self.assertTrue(self.custody.quarantined)
+                        self.assertFalse(self.bridge.normally_retired(self.resources.data))
+                        self.doCleanups()
+
+    def test_a_data_close_entry_at_the_retained_observation_keeps_its_window(self):
+        for normal in (True, False):
+            with self.subTest(normal=normal):
+                self.setUp()
+                approval, _ = self.confirmed_at_590()
+                waits = self.slow_inspection(0)
+                self.clock(*(self.base + 590_000_000,) * 7)
+                receipt = self.receipt if normal else None
+                closed = self.bridge.close_parent(self.resources.data, approval, receipt, normal)
+                self.assertEqual((closed, waits, self.closed), (True, [0.01], [41, 42] if normal else [41]))
+                self.assertEqual(self.bridge.normally_retired(self.resources.data), normal)
+                self.doCleanups()
+
+    def test_initial_currentness_never_regresses_below_the_close_entry(self):
+        # R16: entry 595 ms, initial currentness 591 ms, then 595 ms again. The close is still safe local disposal of
+        # the socket, but the regressed currentness withholds the peer retirement and the credit for this close.
+        for currentness, closed, retired in ((591, [41], False), (594, [41], False), (595, [41, 42], True)):
+            with self.subTest(currentness=currentness):
+                self.setUp()
+                approval, _ = self.confirmed_at_590()
+                ms = 1_000_000
+                self.clock(self.base + 595 * ms, self.base + currentness * ms, *(self.base + 595 * ms,) * 6)
+                self.assertTrue(self.bridge.close_parent(self.resources.data, approval, self.receipt, True))
+                self.assertEqual((self.closed, self.bridge.normally_retired(self.resources.data)), (closed, retired))
+                self.assertFalse(self.custody.quarantined)
+                self.doCleanups()
+
+    def final_handoff(self, observed, checkpoint, begin, callback=None):
+        """R16: the bridge retains `observed`; the acquisition's final checkpoint samples `checkpoint`; the parent then
+        begins at `begin`. R17: with `callback`, the owner's currentness callback inside the final checkpoint publishes
+        that bridge observation first, as an owner may. Returns whether acquire and then begin_parent accepted."""
+        self.generation()
+        bootstrap = self.configured()
+        # The configured acquisition shares this bridge's binding, custody and expectation, as an assembled one does.
+        self.owner.expectation = bootstrap._expectation = self.binding.expectation
+        bootstrap._binding, bootstrap._custody = self.binding, self.custody
+        self.binding.floor = self.state._observed_at
+        with self.bridge._condition:  # Published the way the bridge's monitor does
+            self.assertTrue(self.state._live(observed))
+        self.owned.deadline = 800
+
+        def claim(owner=bootstrap):
+            owner._active = True
+            return self.owned
+
+        calls = []
+
+        def current():
+            calls.append(self.now)
+            if callback is not None and len(calls) == 2:  # acquire's opening check, then the final checkpoint's
+                with self.bridge._condition:
+                    self.assertTrue(self.state._live(callback))
+            return True
+
+        self.owner.current.side_effect = current
+        sentinel = object()
+        self.now = checkpoint
+        with (
+            patch.object(type(bootstrap), "_claim", side_effect=claim),
+            patch.object(type(bootstrap), "_assemble", return_value=sentinel),
+            patch.object(type(bootstrap), "_check_candidate"),
+        ):
+            try:
+                acquired = bootstrap.acquire(self.binding.words) is sentinel
+            except self.refused:
+                return False, None
+        self.bridge._started = True
+        self.now = begin
+        try:
+            self.bridge.begin_parent()
+        except self.refused:
+            return acquired, False
+        return acquired, True
+
+    def test_the_final_checkpoint_and_the_bridge_keep_one_clock(self):
+        # Both directions of the reviewed counterexamples, and the equality controls.
+        self.assertLessEqual(self.state._observed_at, 90)
+        cases = (((100, 150, 140), (True, False)),  # The bridge never begins before the final checkpoint
+                 ((160, 150, 170), (False, None)),  # The final checkpoint never samples before the bridge
+                 ((100, 150, 150), (True, True)), ((150, 150, 150), (True, True)), ((160, 160, 170), (True, True)),
+                 ((100, 150, 90), (True, False)))
+        for (observed, checkpoint, begin), expected in cases:
+            with self.subTest(observed=observed, checkpoint=checkpoint, begin=begin):
+                self.setUp()
+                self.assertEqual(self.final_handoff(observed, checkpoint, begin), expected)
+                self.doCleanups()
+
+    def test_an_observation_published_during_the_final_checkpoint_bounds_it(self):
+        # R17: the owner's callback inside the final checkpoint publishes a bridge observation after any earlier read
+        # and before the sample. A newer one refuses the checkpoint; an older, equal or unchanged one keeps it.
+        cases = (((100, 160, 150, 170), (False, None)),
+                 ((100, 151, 150, 170), (False, None)),
+                 ((100, 140, 150, 150), (True, True)), ((100, 150, 150, 150), (True, True)),
+                 ((100, 100, 150, 150), (True, True)), ((100, 150, 160, 170), (True, True)),
+                 ((100, 140, 150, 145), (True, False)))
+        for (observed, callback, checkpoint, begin), expected in cases:
+            with self.subTest(observed=observed, callback=callback, checkpoint=checkpoint, begin=begin):
+                self.setUp()
+                self.assertEqual(self.final_handoff(observed, checkpoint, begin, callback), expected)
+                # The latest accepted step: the parent's begin, else the checkpoint, else the callback's observation
+                latest = begin if expected[1] else checkpoint if expected[0] else callback
+                self.assertEqual(self.state._observed_at, latest)
+                self.doCleanups()
+
     def test_normal_retirement_credit_from_an_equal_sample_is_kept(self):
         self.assertTrue(self.normal_data_close(590))
 
