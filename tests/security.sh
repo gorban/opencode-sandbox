@@ -56,6 +56,73 @@ else
     bad "ordinary entry has the exact executable envelope"
 fi
 
+desktop_entry="$REPO/tools/desktop-entry/oc-sandbox"
+if [[ -f $desktop_entry && ! -L $desktop_entry && $(/usr/bin/stat -c %a -- "$desktop_entry") == 755 ]] \
+        && /usr/bin/cmp -s -- "$desktop_entry" - <<'EXPECTED_DESKTOP_ENTRY'
+#!/usr/bin/bash -p
+set -euo pipefail
+exec -c -- /usr/bin/python3 -I -B -S /usr/libexec/oc-sandbox/desktop/ordinary_desktop_entry.py "$@"
+EXPECTED_DESKTOP_ENTRY
+then
+    ok "desktop entry has the exact executable envelope"
+else
+    bad "desktop entry has the exact executable envelope"
+fi
+
+desktop_helper="$REPO/oc_providers/ordinary_desktop_entry.py"
+desktop_scratch_helper="$T/desktop-entry-helper.py"
+cp -- "$desktop_helper" "$desktop_scratch_helper"
+chmod 0444 "$desktop_scratch_helper"
+desktop_stub_home="$T/desktop-entry-home"
+mkdir -p "$desktop_stub_home"
+desktop_hook="$T/desktop-entry-hook"
+desktop_hook_marker="$T/desktop-entry-hook-ran"
+printf '/usr/bin/touch -- %q\n' "$desktop_hook_marker" > "$desktop_hook"
+desktop_out="$T/desktop-entry-out"
+desktop_err="$T/desktop-entry-err"
+desktop_rc=0
+env -i HOME="$desktop_stub_home" PWD="$desktop_stub_home" PATH="$desktop_stub_home" \
+    BASH_ENV="$desktop_hook" ENV="$desktop_hook" PYTHONSTARTUP="$desktop_hook" \
+    PYTHONPATH="$desktop_stub_home" \
+    /usr/bin/python3 -I -B -S "$desktop_scratch_helper" --unexpected \
+    </dev/null >"$desktop_out" 2>"$desktop_err" || desktop_rc=$?
+if [[ $desktop_rc -eq 64 && ! -e $desktop_hook_marker && ! -s $desktop_out && ! -s $desktop_err ]]; then
+    ok "desktop entry helper rejects nonempty argv silently under isolated -I -B -S"
+else
+    bad "desktop entry helper rejects nonempty argv silently under isolated -I -B -S (rc=$desktop_rc)"
+fi
+
+desktop_decoys="$T/desktop-entry-decoys"
+mkdir -p "$desktop_decoys"
+for decoy_name in python3 oc-sandbox distrobox-host-exec podman; do
+    printf '#!/usr/bin/bash\n/usr/bin/touch -- %q\n' "$desktop_hook_marker" > "$desktop_decoys/$decoy_name"
+    chmod 0755 "$desktop_decoys/$decoy_name"
+done
+desktop_wrapper="$T/desktop-entry-wrapper"
+/usr/bin/python3 -I -B - "$desktop_entry" "$desktop_wrapper" "$desktop_scratch_helper" <<'PYCODE'
+import os, shlex, sys
+from pathlib import Path
+src, dst, helper = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+installed = "/usr/libexec/oc-sandbox/desktop/ordinary_desktop_entry.py"
+text = src.read_text(encoding="ascii")
+assert text.count(installed) == 1
+dst.write_text(text.replace(installed, shlex.quote(helper), 1), encoding="ascii")
+os.chmod(dst, 0o755)
+PYCODE
+desktop_wrap_out="$T/desktop-entry-wrap-out"
+desktop_wrap_err="$T/desktop-entry-wrap-err"
+desktop_wrap_rc=0
+env -i HOME="$desktop_stub_home" PWD="$desktop_stub_home" PATH="$desktop_decoys" \
+    BASH_ENV="$desktop_hook" ENV="$desktop_hook" PYTHONSTARTUP="$desktop_hook" \
+    PYTHONPATH="$desktop_stub_home" \
+    "$desktop_wrapper" --unexpected \
+    </dev/null >"$desktop_wrap_out" 2>"$desktop_wrap_err" || desktop_wrap_rc=$?
+if [[ $desktop_wrap_rc -eq 64 && ! -e $desktop_hook_marker && ! -s $desktop_wrap_out && ! -s $desktop_wrap_err ]]; then
+    ok "desktop entry disposable wrapper fixture exits silent 64 and ignores PATH decoys and startup hooks"
+else
+    bad "desktop entry disposable wrapper fixture exits silent 64 and ignores PATH decoys and startup hooks (rc=$desktop_wrap_rc)"
+fi
+
 if [[ ${OC_TEST_NO_PODMAN:-} == 1 ]]; then
     echo "  skip  (ordinary entry namespace fixture unqualified in stub mode)"
 else

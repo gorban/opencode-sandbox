@@ -9271,7 +9271,8 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
             self.assertFalse(bridge._custody.quarantined)
             # The mocked foreign return takes place in the same process as this test.
             bridge._retiring_data = False
-            with patch.object(acquisition, "_boottime", side_effect=(100, 100 + acquisition._CALLBACK_NS)):
+            # Window start, the fresh clock for the inspection wait, then expiry observed only under inspection.
+            with patch.object(acquisition, "_boottime", side_effect=(100, 100, 100 + acquisition._CALLBACK_NS)):
                 self.assertFalse(bridge.close_sender(resources.data))
             close.assert_not_called()
         self.assertIs(bridge._data_disposition, acquisition._DataDisposition.UNKNOWN)

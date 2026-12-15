@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 import time
 from types import SimpleNamespace
 from typing import cast
@@ -4159,6 +4159,23 @@ class InstalledBridgeTests(unittest.TestCase):
         with self.assertRaises(self.refused):
             self.bridge.confirm_terminal(result, observed_floor_ns=1120)
 
+    def test_finalizer_crossed_during_the_last_check_leaves_confirmation_uncommitted(self):
+        result = self.observed()
+        crossed = replace(self.owner.terminal_seal.return_value, finalizer=object())
+        calls = []
+
+        def current():
+            calls.append(None)
+            if len(calls) == 2:  # The trailing currentness check, after the seal was already compared once
+                self.owner.terminal_seal.return_value = crossed
+            return True
+
+        self.owner.current.side_effect = current
+        with self.assertRaises(self.refused):
+            self.bridge.confirm_terminal(result, observed_floor_ns=1120)
+        self.assertIsNone(self.bridge._foreground.terminal)
+        self.native.wake_once.assert_called_once()  # Only the adoption notice: no confirmation was published
+
     def test_post_void_ancillary_quarantine_beats_indeterminate_latch(self):
         self.confirmed()
         self.custody.arm()
@@ -4676,6 +4693,82 @@ class InstalledBridgeTests(unittest.TestCase):
         self.assertFalse(self.custody.quarantined)
         self.assertIsNone(acquisition._PROCESS_OWNED)
 
+    def test_orderly_shutdown_keeps_a_terminal_staged_before_it(self):
+        # The reader stages TERMINAL, then pauses in its currentness check. Meanwhile the creator observes and
+        # confirms it, proves the final boundary and requests orderly shutdown. Then the reader resumes.
+        for coready in (False, True):
+            with self.subTest(coready=coready):
+                self.setUp()
+                self.activate()
+                self.now = 1150
+                completion = installed_client._TerminalCompletion(
+                    self.receipt.attempt_id, self.receipt.approval_sha256, self.invocation, "workspace-fixture",
+                    "seat-fixture", "foreground-fixture", "boot-fixture", "resume-fixture",
+                    "completion-fixture", "completed", 1100, "0" * 64,
+                )
+                completion = replace(completion, terminal_commitment=installed_client._terminal_digest(completion))
+                phase = self.bridge._foreground
+                self.owner.terminal_seal.return_value = acquisition._TerminalSeal(
+                    self.scope, phase.adoption, phase.candidate, phase.issuer_digest, object(), completion,
+                    "15" * 32, "16" * 32,
+                )
+                self.native.receive_record.return_value = SimpleNamespace(payload=self.packet(
+                    acquisition._TERMINAL, terminal_kind="completed", terminal_evidence_sha256="15" * 32,
+                    foreground_retirement_sha256="16" * 32,
+                ))
+                reader, paused, resume, outcomes = [], Event(), Event(), []
+
+                def current():
+                    if reader and current_thread() is reader[0] and not paused.is_set():
+                        paused.set()
+                        resume.wait(5)
+                    return True
+
+                def run():
+                    try:
+                        wake = acquisition.select.POLLIN if coready else 0
+                        outcomes.append(self.bridge._installed_ready(acquisition.select.POLLIN, 0, wake))
+                        if outcomes[-1]:
+                            self.native.poll_once.return_value = (0, 0, acquisition.select.POLLIN)
+                            outcomes.append(self.bridge._monitor_step())
+                    except BaseException as error:  # noqa: BLE001 - recorded and asserted below
+                        outcomes.append(error)
+
+                def join(_timeout):
+                    resume.set()
+                    reader[0].join(5)
+
+                self.owner.current.side_effect = current
+                with patch.object(type(self.bridge), "_is_monitor", new=lambda _self: current_thread() is reader[0]):
+                    reader.append(Thread(target=run))
+                    reader[0].start()
+                    self.addCleanup(reader[0].join, 5)
+                    self.addCleanup(resume.set)
+                    self.assertTrue(paused.wait(5))
+                    observed = self.bridge.observe_terminal(self.receipt, invocation_sha256=self.invocation)
+                    self.now = 1300
+                    self.bridge.confirm_terminal(observed, observed_floor_ns=1200)
+                    self.now = 1450
+                    self.monitor.join.side_effect = join
+                    result = self.settle_outcome()
+                self.assertFalse(any(isinstance(outcome, BaseException) for outcome in outcomes), outcomes)
+                self.assertIsInstance(result, acquisition._EntrySettlement)
+                self.assertTrue(result.orderly_ack)
+                self.assertFalse(self.custody.quarantined)
+                self.doCleanups()
+
+    def test_record_arriving_during_orderly_shutdown_still_disqualifies(self):
+        self.confirmed()
+        self.bridge._start_shutdown(True)
+        self.native.receive_record.return_value = SimpleNamespace(payload=self.packet(
+            acquisition._TERMINAL, terminal_kind="completed", terminal_evidence_sha256="15" * 32,
+            foreground_retirement_sha256="16" * 32,
+        ))
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            with self.assertRaises(self.refused):  # Nothing stages over the confirmed TERMINAL
+                self.bridge._installed_ready(acquisition.select.POLLIN, 0, acquisition.select.POLLIN)
+        self.assertFalse(self.bridge._ack)
+
     def test_quiet_poll_during_refusing_shutdown_exits_without_waiting(self):
         self.started()
         with self.bridge._condition:
@@ -4746,9 +4839,9 @@ class InstalledBridgeTests(unittest.TestCase):
         approval, _ = self.scaled()
         self.assertIsNotNone(self.state.begin_post(approval, self.receipt, "88" * 32, self.base + 130_000_000))
         self.now = self.base + 200_000_000
-        self.assertEqual(self.bridge._cleanup_cutoff(), self.base + 600_000_000)
+        self.assertEqual(self.bridge._cleanup_cutoff(self.now), self.base + 600_000_000)
         self.now = self.base + 700_000_000
-        self.assertEqual(self.bridge._cleanup_cutoff(), self.base + 600_000_000)
+        self.assertEqual(self.bridge._cleanup_cutoff(self.now), self.base + 600_000_000)
 
     def test_confirmed_step_cutoff_still_bounds_bootstrap_cleanup(self):
         # R4: before foreground adoption cleanup keeps every earlier limit. A spent step is not a reset.
@@ -4806,13 +4899,22 @@ class InstalledBridgeTests(unittest.TestCase):
                     self.owner.adopted.assert_not_called()
                 self.doCleanups()
 
-    def quiet_step(self, delay, ready=(0, 0, 0), record=None, begin=None):
-        """One monitor step in the active phase whose poll returns `delay` ns after it began."""
+    def quiet_step(self, delay, ready=(0, 0, 0), record=None, begin=None, before=0):
+        """One active-phase monitor step: owner currentness takes `before` ns, then the poll `delay` ns."""
         self.assertIsInstance(self.scaled_adoption(self.BASE + 599_999_999), acquisition._ForegroundAdoption)
-        start = self.now = self.base + (700_000_000 if begin is None else begin)  # Active phase, A = +2.1 s
+        self.now = self.base + (700_000_000 if begin is None else begin)  # Active phase, A = +2.1 s
+        self.native.poll_once.reset_mock()
+        self.native.receive_record.reset_mock()
+        if before:
+            def current():
+                self.now += before
+                return True
+
+            self.owner.current.side_effect = current
 
         def poll(_watch, _timeout):
-            self.now = start + delay
+            self.owner.current.side_effect = None
+            self.now += delay
             if record is not None:
                 self.native.receive_record.side_effect = record
             return ready
@@ -4835,6 +4937,59 @@ class InstalledBridgeTests(unittest.TestCase):
                     self.assertIs(result, True)
                 else:
                     self.assertIsInstance(result, self.refused)  # At or after the read end is late.
+                self.doCleanups()
+
+    def test_quiet_interval_starts_before_blocking_pre_poll_checks(self):
+        # A 350 ms currentness check exhausts the 250 ms quiet interval: refused before any poll, nothing staged.
+        staged = []
+        for ready, record in (((0, 0, 0), None),
+                              ((acquisition.select.POLLIN, 0, 0), lambda *_, **__: staged.append(1))):
+            with self.subTest(record=record is not None):
+                self.setUp()
+                result = self.quiet_step(200_000_000, ready, record, before=350_000_000)
+                self.assertIsInstance(result, self.refused)
+                self.native.poll_once.assert_not_called()
+                self.native.receive_record.assert_not_called()
+                self.assertIsNone(self.bridge._foreground.staged)
+                self.doCleanups()
+        self.assertEqual(staged, [])
+
+    def test_stop_or_expiry_during_pre_poll_checks_ends_the_step_without_a_poll(self):
+        # Active phase: STOP arrives while the owner is checked. Before adoption: the checks reach the cutoff.
+        self.assertIsInstance(self.scaled_adoption(self.BASE + 599_999_999), acquisition._ForegroundAdoption)
+        self.now = self.base + 700_000_000
+        self.native.poll_once.reset_mock()
+        self.native.poll_once.return_value = (0, 0, 0)  # A quiet poll, if the step wrongly still polls
+        self.owner.current.side_effect = lambda: self.state.stop.set() or True
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            self.assertFalse(self.bridge._monitor_step())
+        self.native.poll_once.assert_not_called()
+        self.doCleanups()
+        self.setUp()
+        self.scaled_retired()
+        self.now = self.base + 590_000_000
+        self.native.poll_once.return_value = (0, 0, 0)
+
+        def slow_current():
+            self.now += 20_000_000  # Past the retained 600 ms cutoff
+            return True
+
+        self.owner.current.side_effect = slow_current
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            self.assertFalse(self.bridge._monitor_step())
+        self.native.poll_once.assert_not_called()
+
+    def test_quiet_poll_reserve_is_taken_from_the_time_left_after_pre_poll_checks(self):
+        # 50 ms of checks leave 200 ms: a 40 ms reserve, a 160 ms poll, and the original 250 ms end still holds.
+        for delay, accepted in ((160_000_000, True), (199_999_999, True), (200_000_000, False)):
+            with self.subTest(delay=delay):
+                self.setUp()
+                result = self.quiet_step(delay, before=50_000_000)
+                self.assertEqual(self.native.poll_once.call_args.args[1], 160)
+                if accepted:
+                    self.assertIs(result, True)
+                else:
+                    self.assertIsInstance(result, self.refused)
                 self.doCleanups()
 
     def test_quiet_reserve_scales_with_a_read_window_shortened_by_the_active_cutoff(self):
@@ -4918,6 +5073,922 @@ class InstalledBridgeTests(unittest.TestCase):
         self.assertIsNone(self.bridge._foreground.terminal)
         self.assertTrue(self.bridge._cancel and self.bridge.stop.is_set())
 
+    def slow_inspection(self, delay):
+        """Replace the inspection lock with one whose timed acquire takes `delay` ns; record each requested wait."""
+        real, test, waits = self.bridge._inspection, self, []
+
+        class Slow:
+            def acquire(self, blocking=True, timeout=-1):
+                waits.append(timeout)
+                test.now += delay
+                return real.acquire()
+
+            def release(self):
+                real.release()
+
+            def locked(self):
+                return real.locked()
+
+            def __enter__(self):
+                return real.__enter__()
+
+            def __exit__(self, *exc):
+                return real.__exit__(*exc)
+
+        self.bridge._inspection = Slow()
+        return waits
+
+    def test_pre_adoption_close_never_waits_or_retires_past_the_retained_cutoff(self):
+        # Cleanup starts 10 ms before the retained 600 ms callback cutoff; inspection then takes 100 ms.
+        for receipt in (True, False):
+            with self.subTest(normal=receipt):
+                self.setUp()
+                approval, _ = self.scaled()
+                self.assertIsNotNone(self.state.begin_post(approval, self.receipt, "88" * 32, self.base + 130_000_000))
+                self.state.accept_packet(self.vector.consumed(
+                    evaluated_boottime_ns=self.base + 140_000_000, consumed_at_boottime_ns=self.base + 120_000_000,
+                    **self.scaled_fields,
+                ), self.base + 145_000_000)
+                self.assertTrue(self.state.finish_post(self.receipt, self.vector.endpoint, self.base + 146_000_000))
+                self.now = self.base + 590_000_000
+                waits = self.slow_inspection(100_000_000)
+                self.assertTrue(self.bridge.close_parent(
+                    self.resources.data, approval, self.receipt if receipt else None, receipt,
+                ))
+                self.assertFalse(self.bridge.normally_retired(self.resources.data))
+                self.assertEqual(waits[0], 0.01)  # Only the 10 ms left before the retained cutoff
+                # Late: the local close is still safe disposal, but the peer is not retired as a normal close.
+                self.assertEqual(self.closed, [41])
+                self.assertFalse(self.custody.quarantined)
+                self.doCleanups()
+
+    def confirmed_at_590(self):
+        # Confirmed normal transfer; cleanup starts 10 ms before the retained 600 ms callback cutoff.
+        approval, _ = self.scaled()
+        self.assertIsNotNone(self.state.begin_post(approval, self.receipt, "88" * 32, self.base + 130_000_000))
+        self.state.accept_packet(self.vector.consumed(
+            evaluated_boottime_ns=self.base + 140_000_000, consumed_at_boottime_ns=self.base + 120_000_000,
+            **self.scaled_fields,
+        ), self.base + 145_000_000)
+        self.assertTrue(self.state.finish_post(self.receipt, self.vector.endpoint, self.base + 146_000_000))
+        self.now = self.base + 590_000_000
+        retired = []
+        close_socket = self.close_socket
+
+        def timed(connection, fd, custody, **options):
+            retired.append((fd, self.now - self.base))
+            close_socket(connection, fd, custody, **options)
+
+        def timed_raw(fd, custody, **options):
+            retired.append((fd, self.now - self.base))
+            self.close_raw(fd, custody, **options)
+
+        self.enterContext(patch.object(acquisition, "_close_adopted", side_effect=timed))
+        self.enterContext(patch.object(acquisition, "_close_raw", side_effect=timed_raw))
+        return approval, retired
+
+    def test_condition_contention_never_blocks_inside_inspection_or_retires_the_peer_late(self):
+        # Another thread takes the condition while the creator holds inspection and holds it for 100 ms. The creator
+        # must not wait for it under inspection: it closes in time from its snapshot and credits nothing late.
+        approval, retired = self.confirmed_at_590()
+        inspection, held, release, during, actors = self.bridge._inspection, Event(), Event(), [], []
+
+        def holder():
+            with self.bridge._condition:
+                held.set()
+                release.wait(2)
+
+        def auditor():
+            if held.wait(2):
+                release.wait(0.05)  # Long enough for the creator to block on the condition if it ever does
+                during.append((inspection.locked(), list(self.closed)))
+                self.now += 100_000_000
+            release.set()
+
+        def clock():
+            if inspection.locked() and not actors and current_thread() is not actors:
+                actors.extend((Thread(target=holder), Thread(target=auditor)))
+                for actor in actors:
+                    actor.start()
+                self.assertTrue(held.wait(2))
+            return self.now
+
+        self.enterContext(patch.object(acquisition, "_boottime", side_effect=clock))
+        try:
+            closed = self.bridge.close_parent(self.resources.data, approval, self.receipt, True)
+        finally:
+            release.set()
+            for actor in actors:
+                actor.join(2)
+        self.assertEqual(len(actors), 2)
+        self.assertFalse(any(actor.is_alive() for actor in actors))
+        self.assertTrue(closed)
+        self.assertEqual(during, [(False, [41, 42])])  # Inspection was already released while the condition was held
+        self.assertEqual(retired, [(41, 590_000_000), (42, 590_000_000)])  # Both before the 600 ms cutoff
+        self.assertEqual(self.now - self.base, 690_000_000)
+        self.assertFalse(self.bridge.normally_retired(self.resources.data))  # The credit check ran after the cutoff
+        self.assertFalse(self.custody.quarantined)
+
+    def test_cutoff_crossed_while_closing_the_socket_keeps_the_peer_unretired(self):
+        # The eligibility snapshot was taken in time, but closing the socket crosses the retained cutoff: the peer is
+        # not retired from that earlier snapshot, and the socket close alone is the safe local disposal.
+        approval, retired = self.confirmed_at_590()
+        close_socket = self.close_socket
+
+        def slow(connection, fd, custody, **options):
+            retired.append((fd, self.now - self.base))
+            close_socket(connection, fd, custody, **options)
+            self.now += 20_000_000
+
+        self.enterContext(patch.object(acquisition, "_close_adopted", side_effect=slow))
+        self.assertTrue(self.bridge.close_parent(self.resources.data, approval, self.receipt, True))
+        self.assertEqual(retired, [(41, 590_000_000)])
+        self.assertEqual(self.closed, [41])
+        self.assertFalse(self.bridge.normally_retired(self.resources.data))
+        self.assertFalse(self.custody.quarantined)
+
+    def test_contended_limit_snapshot_never_extends_the_inspection_wait(self):
+        # Abnormal cleanup at 590 ms: another thread holds the condition for 100 ms as the creator starts cleanup. The
+        # inspection wait is measured from after that wait, so nothing is left of the retained 600 ms cutoff.
+        approval, _ = self.confirmed_at_590()
+        waits = self.slow_inspection(0)
+        held, release = Event(), Event()
+
+        def holder():
+            with self.bridge._condition:
+                held.set()
+                release.wait(2)
+
+        def auditor():
+            release.wait(0.05)  # Long enough for the creator to block on the condition
+            self.now += 100_000_000
+            release.set()
+
+        actors = (Thread(target=holder), Thread(target=auditor))
+        actors[0].start()
+        self.assertTrue(held.wait(2))
+        actors[1].start()
+        try:
+            self.assertTrue(self.bridge.close_parent(self.resources.data, approval, None, False))
+        finally:
+            release.set()
+            for actor in actors:
+                actor.join(2)
+        self.assertFalse(any(actor.is_alive() for actor in actors))
+        self.assertEqual(self.now - self.base, 690_000_000)
+        self.assertEqual(waits, [0])  # Not the 10 ms measured from before the condition wait
+        self.assertEqual(self.closed, [41])
+        self.assertFalse(self.bridge.normally_retired(self.resources.data))
+
+    def test_condition_contention_never_restarts_the_first_local_cleanup_window(self):
+        # Abnormal cleanup enters at 590 ms and another thread holds the condition for 600 ms. The first 500 ms local
+        # window started at entry, so at 1,190 ms it has expired: no late close, the uncertainty is quarantined.
+        approval, _ = self.confirmed_at_590()
+        entry = self.now
+        waits = self.slow_inspection(0)
+        held, release = Event(), Event()
+
+        def holder():
+            with self.bridge._condition:
+                held.set()
+                release.wait(2)
+
+        def auditor():
+            release.wait(0.05)  # Long enough for the creator to block on the condition
+            self.now += 600_000_000
+            release.set()
+
+        actors = (Thread(target=holder), Thread(target=auditor))
+        actors[0].start()
+        self.assertTrue(held.wait(2))
+        actors[1].start()
+        try:
+            self.assertFalse(self.bridge.close_parent(self.resources.data, approval, None, False))
+        finally:
+            release.set()
+            for actor in actors:
+                actor.join(2)
+        self.assertFalse(any(actor.is_alive() for actor in actors))
+        self.assertEqual(self.now - entry, 600_000_000)
+        self.assertEqual(self.bridge._cleanup_end, entry + 500_000_000)  # Frozen from entry, not restarted
+        self.assertEqual(waits, [0])
+        self.assertEqual(self.closed, [])
+        self.assertTrue(self.custody.quarantined)
+        self.assertFalse(self.bridge.normally_retired(self.resources.data))
+
+    def contend_once(self, bridge, delay):
+        # R5: the next condition acquisition first waits `delay` behind another holder, as contention would.
+        pending = [delay]
+
+        class Contended(type(bridge._condition)):
+            def __enter__(inner):
+                if pending:
+                    self.now += pending.pop()
+                return super().__enter__()
+
+        bridge._condition = Contended()
+        return pending
+
+    def standalone(self):
+        # A bootstrap control user: no installed binding, the same scaled lease and a started reader.
+        self.scaled_started()
+        bridge = acquisition._RemoteEntryCurrentness(self.native, self.resources, self.custody, self.state)
+        bridge._monitor = monitor = Mock(ident=11)
+        monitor.join.return_value = None
+        monitor.is_alive.return_value = False
+        bridge._started = bridge._start_attempted = True
+        return bridge, monitor
+
+    def test_contended_settlement_entry_never_restarts_the_pre_parent_cleanup_window(self):
+        # Settlement enters at 100 ms, before begin_parent, and waits 600 ms for the condition. Its 500 ms window
+        # started at entry: the unbind keeps entry + 500 ms and the join gets nothing more, no fresh allowance.
+        with patch.object(type(self.bridge), "begin_parent"):
+            self.scaled_started()
+        self.assertFalse(self.bridge._parent_begun)
+        self.now = entry = self.base + 100_000_000
+        pending = self.contend_once(self.bridge, 600_000_000)
+        outcome = self.settle_outcome()
+        self.assertEqual(pending, [])
+        self.unbind.assert_called_once_with(entry + 500_000_000)
+        self.assertEqual(self.monitor.join.call_args.args[0], 0)
+        self.assertIsInstance(outcome, self.uncertain)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_contended_settlement_entry_never_restarts_the_active_unwind_window(self):
+        self.activate()
+        phase, entry = self.bridge._foreground, self.now
+        self.assertIsNone(phase.terminal)
+        self.assertLess(entry + 2 * phase.cleanup + 600, phase.deadline())  # Room for a restarted window to show
+        pending = self.contend_once(self.bridge, 600)
+        self.settle_outcome()
+        self.assertEqual(pending, [])
+        self.unbind.assert_called_once_with(entry + phase.cleanup)
+        self.assertEqual(self.monitor.join.call_args.args[0], 0)
+
+    def test_uncontended_settlement_keeps_the_whole_window_from_entry(self):
+        # Positive control: with no wait the same entry gets the full 500 ms for unbind and join.
+        with patch.object(type(self.bridge), "begin_parent"):
+            self.scaled_started()
+        self.now = entry = self.base + 100_000_000
+        self.settle_outcome()
+        self.unbind.assert_called_once_with(entry + 500_000_000)
+        self.assertEqual(self.monitor.join.call_args.args[0], 0.5)
+
+    def test_contended_standalone_close_never_restarts_its_window(self):
+        bridge, monitor = self.standalone()
+        self.now = entry = self.base + 100_000_000
+        pending = self.contend_once(bridge, 600_000_000)
+        bridge.close()
+        self.assertEqual(pending, [])
+        self.assertEqual(bridge._close_deadline, entry + 500_000_000)
+        self.assertEqual(monitor.join.call_args.args[0], 0)
+
+    def test_uncontended_standalone_close_keeps_the_whole_window(self):
+        bridge, monitor = self.standalone()
+        self.now = entry = self.base + 100_000_000
+        bridge.close()
+        self.assertEqual(bridge._close_deadline, entry + 500_000_000)
+        self.assertEqual(monitor.join.call_args.args[0], 0.5)
+
+    @staticmethod
+    def raised(action):
+        # Interruptions are caught here, so a wrong one fails the assertion instead of stopping the runner.
+        try:
+            action()
+        except BaseException as error:
+            return error
+        return None
+
+    def test_monitor_interruption_recorded_before_the_final_boundary_stays_first(self):
+        # The reader's SystemExit is recorded, and only then does the creator's final-boundary callback raise.
+        self.confirmed()
+        early, later = SystemExit(), KeyboardInterrupt()
+
+        def boundary(_seal):
+            self.bridge._note_interruption(early)  # The monitor's own exit record
+            raise later
+
+        self.owner.final_boundary.side_effect = boundary
+        caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, early)
+        self.assertIs(self.bridge._first_interruption, early)
+        self.assertEqual(self.closed, [41, 42, 45, 43, 44])  # Every cleanup still ran before either was raised
+
+    def test_monitor_interruption_recorded_after_the_final_boundary_stays_second(self):
+        # Positive control: the creator's interruption came first, so the reader's later record never displaces it.
+        self.confirmed()
+        self.owner.final_boundary.side_effect = first = KeyboardInterrupt()
+        late = SystemExit()
+        self.monitor.join.side_effect = lambda _timeout: self.bridge._note_interruption(late)
+        caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, first)
+        self.assertIs(self.bridge._interruption, late)
+        self.assertEqual(self.closed, [41, 42, 45, 43, 44])
+
+    def test_unwrapped_settlement_interruption_still_yields_to_an_earlier_record(self):
+        self.confirmed()
+        early, later = SystemExit(), KeyboardInterrupt()
+        start_shutdown = self.bridge._start_shutdown
+
+        def shutdown(orderly):
+            self.bridge._note_interruption(early)
+            start_shutdown(orderly)
+            raise later
+
+        with patch.object(type(self.bridge), "_start_shutdown", side_effect=shutdown):
+            caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, early)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_standalone_close_keeps_an_earlier_monitor_interruption_first(self):
+        bridge, monitor = self.standalone()
+        early, later = SystemExit(), KeyboardInterrupt()
+
+        def wake(_fd):
+            bridge._note_interruption(early)
+            raise later
+
+        self.native.wake_once.side_effect = wake
+        caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, early)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_standalone_close_keeps_its_own_earlier_interruption_first(self):
+        bridge, monitor = self.standalone()
+        self.native.wake_once.side_effect = first = KeyboardInterrupt()
+        monitor.join.side_effect = lambda _timeout: bridge._note_interruption(SystemExit())
+        caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, first)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_standalone_close_failure_is_not_replaced_by_a_recorded_interruption(self):
+        # Positive control: only an interruption competes with the record; a close failure stays the close failure.
+        bridge, monitor = self.standalone()
+        bridge._note_interruption(SystemExit())
+        self.native.wake_once.side_effect = failure = OSError()
+        caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, failure)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_failed_acquire_reports_an_earlier_monitor_interruption_first(self):
+        self.generation()
+        bootstrap = self.configured()
+        acquisition._PROCESS_OWNED = None
+        early, primary = SystemExit(), KeyboardInterrupt()
+
+        def assembly(_words, owned):
+            owned.bridge = self.bridge
+            self.bridge._custody = bootstrap._custody
+            self.bridge._note_interruption(early)
+            raise primary
+
+        with patch.object(type(bootstrap), "_assemble", side_effect=assembly):
+            caught = self.raised(lambda: bootstrap.acquire(()))
+        self.assertIs(caught, early)
+        self.assertIs(self.bridge._first_interruption, early)
+
+    def test_failed_acquire_keeps_its_earlier_primary_over_a_later_monitor_record(self):
+        self.generation()
+        bootstrap = self.configured()
+        acquisition._PROCESS_OWNED = None
+        primary = KeyboardInterrupt()
+
+        def assembly(_words, owned):
+            owned.bridge = self.bridge
+            self.bridge._custody = bootstrap._custody
+            raise primary
+
+        def unbind(_deadline):
+            self.bridge._note_interruption(SystemExit())
+            return 0
+
+        self.unbind.side_effect = unbind
+        with patch.object(type(bootstrap), "_assemble", side_effect=assembly):
+            caught = self.raised(lambda: bootstrap.acquire(()))
+        self.assertIs(caught, primary)
+
+    def interrupt_first_sample(self, error):
+        # R6: the entry's own first clock sample raises; every later sample reads the test clock.
+        calls = []
+
+        def clock():
+            calls.append(self.now)
+            if len(calls) == 1:
+                raise error
+            return self.now
+
+        return patch.object(acquisition, "_boottime", side_effect=clock)
+
+    def test_monitor_records_before_waiting_for_a_condition_the_creator_holds(self):
+        # The real reader body catches SystemExit while the creator holds the condition; only after that does the
+        # creator's in-condition sample raise KeyboardInterrupt. The earlier record wins by identity.
+        self.confirmed()
+        earlier, later = SystemExit("earlier monitor"), KeyboardInterrupt("later creator")
+        stepping, holding = Event(), Event()
+        reader = Thread(target=self.bridge._monitor_body)
+
+        def step():
+            stepping.set()
+            self.assertTrue(holding.wait(2))
+            raise earlier
+
+        def clock():
+            if self.bridge._condition._is_owned() and not holding.is_set():
+                holding.set()
+                for _ in range(200):  # Up to 2 s for the caught SystemExit to be recorded
+                    if self.bridge._first_interruption is not None:
+                        break
+                    Event().wait(0.01)
+                raise later
+            return self.now
+
+        with patch.object(type(self.bridge), "_is_monitor", side_effect=lambda: current_thread() is reader), \
+                patch.object(type(self.bridge), "_monitor_pins_live", return_value=True), \
+                patch.object(type(self.bridge), "_monitor_step", side_effect=step):
+            reader.start()
+            self.assertTrue(stepping.wait(2))
+            with patch.object(acquisition, "_boottime", side_effect=clock):
+                caught = self.raised(lambda: self.bridge.settle_entry())
+            reader.join(2)
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(holding.is_set())
+        self.assertIs(caught, earlier)
+        self.assertIs(self.bridge._first_interruption, earlier)
+
+    def test_creator_interruption_before_the_monitor_stays_first(self):
+        # Positive control, opposite order: the creator's interruption is recorded before the reader's is raised.
+        self.confirmed()
+        first, late = KeyboardInterrupt("creator"), SystemExit("monitor")
+        stepping, holding = Event(), Event()
+        reader = Thread(target=self.bridge._monitor_body)
+
+        def step():
+            stepping.set()
+            self.assertTrue(holding.wait(2))
+            for _ in range(200):
+                if self.bridge._first_interruption is not None:
+                    break
+                Event().wait(0.01)
+            raise late
+
+        def clock():
+            if self.bridge._condition._is_owned() and not holding.is_set():
+                holding.set()
+                raise first
+            return self.now
+
+        with patch.object(type(self.bridge), "_is_monitor", side_effect=lambda: current_thread() is reader), \
+                patch.object(type(self.bridge), "_monitor_pins_live", return_value=True), \
+                patch.object(type(self.bridge), "_monitor_step", side_effect=step):
+            reader.start()
+            self.assertTrue(stepping.wait(2))
+            with patch.object(acquisition, "_boottime", side_effect=clock):
+                caught = self.raised(lambda: self.bridge.settle_entry())
+            reader.join(2)
+        self.assertFalse(reader.is_alive())
+        self.assertIs(caught, first)
+
+    def test_interrupted_settlement_sample_keeps_the_earlier_record_and_the_frozen_cutoff(self):
+        self.confirmed()
+        earlier, later = SystemExit(), KeyboardInterrupt()
+        self.bridge._note_interruption(earlier)
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, earlier)
+        self.assertEqual(self.bridge._close_deadline, 1600)  # The terminal cutoff C, not reset by the lost sample
+        self.unbind.assert_called_once_with(1600)
+        self.assertFalse(self.bridge._ack)  # A lost sample is never an orderly close
+
+    def test_interrupted_settlement_sample_still_disposes_inside_an_expired_window(self):
+        with patch.object(type(self.bridge), "begin_parent"):
+            self.scaled_started()
+        self.now = self.base + 100_000_000
+        later = KeyboardInterrupt()
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, later)
+        self.unbind.assert_called_once_with(1)  # No refreshed allowance
+        self.assertEqual([c.args[0] for c in self.monitor.join.call_args_list], [0])
+        self.assertTrue(self.custody.quarantined)
+
+    def test_failed_settlement_sample_is_an_expired_window_not_an_escape(self):
+        with patch.object(type(self.bridge), "begin_parent"):
+            self.scaled_started()
+        self.now = self.base + 100_000_000
+        with self.interrupt_first_sample(OSError()):
+            outcome = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIsInstance(outcome, self.uncertain)  # Never the raw sample failure
+        self.unbind.assert_called_once_with(1)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_refused_settlement_still_raises_an_interrupted_sample(self):
+        self.bridge.settle_entry()
+        later = KeyboardInterrupt()
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, later)
+        self.unbind.assert_called_once()
+
+    def test_interrupted_standalone_close_sample_keeps_the_earlier_record(self):
+        bridge, monitor = self.standalone()
+        earlier, later = SystemExit(), KeyboardInterrupt()
+        bridge._note_interruption(earlier)
+        self.now = self.base + 100_000_000
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, earlier)
+        self.assertEqual(bridge._close_deadline, 1)  # No refreshed allowance
+        self.assertEqual([c.args[0] for c in monitor.join.call_args_list], [0])
+        self.assertTrue(bridge._closing)
+
+    def test_interrupted_standalone_close_sample_is_raised_after_the_close(self):
+        bridge, monitor = self.standalone()
+        later = KeyboardInterrupt()
+        self.now = self.base + 100_000_000
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, later)
+        self.assertEqual([c.args[0] for c in monitor.join.call_args_list], [0])
+        self.assertIn(43, self.closed)  # The control retirement was still attempted before raising
+
+    def test_interrupted_standalone_close_sample_outranks_a_later_close_failure(self):
+        bridge, monitor = self.standalone()
+        later = KeyboardInterrupt()
+        self.native.wake_once.side_effect = OSError()
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, later)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_refused_standalone_close_still_raises_an_interrupted_sample(self):
+        bridge, monitor = self.standalone()
+        bridge._active = True
+        later = KeyboardInterrupt()
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, later)
+        self.assertFalse(bridge._closing)
+
+    def test_refused_standalone_close_raises_the_earlier_record_over_its_sample_interruption(self):
+        bridge, monitor = self.standalone()
+        bridge._active = True
+        earlier, later = SystemExit(), KeyboardInterrupt()
+        bridge._note_interruption(earlier)
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, earlier)
+        self.assertFalse(bridge._closing)
+
+    def test_refused_settlement_raises_the_earlier_record_over_its_sample_interruption(self):
+        self.bridge._settling = True  # A settlement already in progress refuses this one
+        earlier, later = SystemExit(), KeyboardInterrupt()
+        self.bridge._note_interruption(earlier)
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, earlier)
+        self.unbind.assert_not_called()
+
+    def fail_entry_condition(self, bridge, error):
+        # R7: the entry's own blocking condition acquisition raises once; later acquisitions are ordinary.
+        pending = [error]
+
+        class Failing(type(bridge._condition)):
+            def __enter__(inner):
+                if pending:
+                    raise pending.pop()
+                return super().__enter__()
+
+        bridge._condition = Failing()
+        return pending
+
+    def test_interrupted_settlement_entry_wait_keeps_the_earlier_record_and_fails_closed(self):
+        self.confirmed()
+        earlier, later = SystemExit(), KeyboardInterrupt()
+        self.bridge._note_interruption(earlier)
+        pending = self.fail_entry_condition(self.bridge, later)
+        caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertEqual(pending, [])
+        self.assertIs(caught, earlier)
+        self.assertTrue(self.custody.quarantined)
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+        # The lost entry is never retried with a fresh window: a later call is a busy refusal with no disposal.
+        self.assertIsInstance(self.settle_outcome(), self.uncertain)
+        self.unbind.assert_not_called()
+        self.monitor.join.assert_not_called()
+
+    def test_interrupted_settlement_entry_wait_without_a_record_still_quarantines(self):
+        self.confirmed()
+        later = KeyboardInterrupt()
+        self.fail_entry_condition(self.bridge, later)
+        caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, later)
+        self.assertIs(self.bridge._first_interruption, later)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_busy_settlement_refusal_stays_unquarantined(self):
+        # Positive control: only a lost entry fails closed; a busy refusal keeps its original outcome.
+        self.bridge._active = True
+        self.assertIsInstance(self.settle_outcome(), self.uncertain)
+        self.assertFalse(self.custody.quarantined)
+        self.assertFalse(self.bridge._settling)
+        self.unbind.assert_not_called()
+
+    def test_interrupted_standalone_close_entry_wait_keeps_the_earlier_record_and_fails_closed(self):
+        bridge, monitor = self.standalone()
+        earlier, later = SystemExit(), KeyboardInterrupt()
+        bridge._note_interruption(earlier)
+        pending = self.fail_entry_condition(bridge, later)
+        caught = self.raised(lambda: bridge.close())
+        self.assertEqual(pending, [])
+        self.assertIs(caught, earlier)
+        self.assertTrue(self.custody.quarantined)
+        self.assertFalse(bridge._closing)
+        self.assertFalse(bridge.close())  # Never retried with a fresh window
+        monitor.join.assert_not_called()
+        self.assertEqual(bridge._close_deadline, 0)
+
+    def test_interrupted_standalone_close_entry_wait_without_a_record_still_quarantines(self):
+        bridge, monitor = self.standalone()
+        later = KeyboardInterrupt()
+        self.fail_entry_condition(bridge, later)
+        caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, later)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_failed_standalone_close_entry_wait_keeps_its_ordinary_failure(self):
+        # An ordinary failure at the entry stays that failure; it is never replaced by a recorded interruption.
+        bridge, monitor = self.standalone()
+        bridge._note_interruption(SystemExit())
+        failure = RuntimeError()
+        self.fail_entry_condition(bridge, failure)
+        caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, failure)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_interrupted_entry_wait_after_a_completed_close_keeps_its_custody(self):
+        # Positive control: a close that already retired everything is known custody, not unknown disposal.
+        bridge, monitor = self.standalone()
+        with patch.object(type(bridge), "_retire_control"):
+            self.assertTrue(bridge.close())
+        later = KeyboardInterrupt()
+        self.fail_entry_condition(bridge, later)
+        caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, later)
+        self.assertTrue(bridge._closed)
+        self.assertFalse(self.custody.quarantined)
+        monitor.join.assert_called_once()
+
+    def test_busy_standalone_close_refusal_stays_unquarantined(self):
+        bridge, monitor = self.standalone()
+        bridge._active = True
+        self.assertFalse(bridge.close())
+        self.assertFalse(self.custody.quarantined)
+        self.assertFalse(bridge._settling)
+
+    def scaled_standalone(self, guarded=False):
+        # A bootstrap control user on the scaled fixture, optionally still guarding its data pair.
+        bridge, monitor = self.standalone()
+        if guarded:
+            bridge = acquisition._RemoteEntryCurrentness(self.native, self.resources, self.custody, self.state,
+                                                         guarded_data=True)
+            bridge._monitor = monitor
+            bridge._started = bridge._start_attempted = True
+        return bridge, monitor
+
+    def test_monitor_hand_off_after_an_interrupted_close_sample_stays_second(self):
+        # The close sample is interrupted first; only later, during the join, does the reader record SystemExit.
+        bridge, monitor = self.scaled_standalone()
+        first, later = KeyboardInterrupt(), SystemExit()
+        monitor.join.side_effect = lambda _timeout: bridge._note_interruption(later)
+        with self.interrupt_first_sample(first):
+            caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, first)
+        self.assertIs(bridge._first_interruption, first)
+        self.assertTrue(bridge._closed)
+
+    def test_monitor_hand_off_alone_is_still_raised_by_close(self):
+        # Mixed-order control: with no earlier record the reader's own interruption is what close reports.
+        bridge, monitor = self.scaled_standalone()
+        late = SystemExit()
+        monitor.join.side_effect = lambda _timeout: bridge._note_interruption(late)
+        caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, late)
+
+    def test_interruption_at_close_release_yields_to_the_record_and_keeps_closed_custody(self):
+        bridge, monitor = self.scaled_standalone()
+        earlier, later = KeyboardInterrupt(), SystemExit()
+        bridge._note_first(earlier)  # An earlier creator cleanup interruption, e.g. from the data close
+        with patch.object(type(bridge), "_retire_control"), \
+                patch.object(acquisition, "_release_process_owner", side_effect=later):
+            caught = self.raised(lambda: bridge.close())
+        self.assertIs(caught, earlier)
+        self.assertTrue(bridge._closed)
+        self.assertFalse(self.custody.quarantined)
+
+    def test_ordinary_entry_failure_after_an_interrupted_settlement_sample_keeps_the_interruption(self):
+        self.confirmed()
+        later = KeyboardInterrupt()
+        self.fail_entry_condition(self.bridge, RuntimeError())
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, later)
+        self.assertTrue(self.custody.quarantined)
+        self.assertTrue(self.bridge._settling)
+
+    def test_ordinary_entry_failure_after_an_interrupted_sample_keeps_the_earlier_record(self):
+        self.confirmed()
+        earlier, later = SystemExit(), KeyboardInterrupt()
+        self.bridge._note_interruption(earlier)
+        self.fail_entry_condition(self.bridge, RuntimeError())
+        with self.interrupt_first_sample(later):
+            caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, earlier)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_ordinary_entry_failure_alone_stays_ordinary_even_with_an_earlier_record(self):
+        # Mixed-order control: no interruption was caught by this call, so the ordinary failure is not replaced.
+        self.confirmed()
+        self.bridge._note_interruption(SystemExit())
+        self.fail_entry_condition(self.bridge, RuntimeError())
+        caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIsInstance(caught, self.uncertain)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_data_close_interruption_yields_to_an_earlier_monitor_record(self):
+        self.scaled_started()
+        self.now = self.base + 100_000_000
+        earlier, later = SystemExit(), KeyboardInterrupt()
+        self.bridge._note_interruption(earlier)
+        with patch.object(acquisition, "_close_adopted", side_effect=later):
+            caught = self.raised(lambda: self.bridge.close_parent(self.resources.data, self.scaled_approval,
+                                                                  None, False))
+        self.assertIs(caught, earlier)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_data_close_interruption_recorded_ahead_of_a_later_monitor_interruption(self):
+        self.scaled_started()
+        self.now = self.base + 100_000_000
+        first, late = KeyboardInterrupt(), SystemExit()
+        with patch.object(acquisition, "_close_adopted", side_effect=first):
+            caught = self.raised(lambda: self.bridge.close_parent(self.resources.data, self.scaled_approval,
+                                                                  None, False))
+        self.assertIs(caught, first)
+        self.bridge._note_interruption(late)
+        caught = self.raised(lambda: self.bridge.settle_entry())
+        self.assertIs(caught, first)
+        self.assertIs(self.bridge._first_interruption, first)
+
+    def test_standalone_close_keeps_the_frozen_first_cleanup_end(self):
+        bridge, monitor = self.scaled_standalone(guarded=True)
+        self.now = entry = self.base + 100_000_000
+        bridge.close_parent(self.resources.data, self.scaled_approval, None, False)
+        self.assertEqual(bridge._cleanup_end, entry + 500_000_000)
+        self.now = self.base + 300_000_000
+        bridge.close()
+        self.assertEqual(bridge._close_deadline, entry + 500_000_000)  # Not a fresh 500 ms from the close
+        self.assertEqual([c.args[0] for c in monitor.join.call_args_list], [0.3])  # What is left of it
+
+    def test_standalone_close_keeps_an_earlier_step_cutoff(self):
+        bridge, monitor = self.scaled_standalone()
+        self.state._cutoff = self.base + 400_000_000  # A retained challenge cutoff before the lease
+        self.now = self.base + 100_000_000
+        bridge.close()
+        self.assertEqual(bridge._close_deadline, self.base + 400_000_000)
+
+    def test_standalone_close_with_a_backwards_sample_gets_no_window(self):
+        bridge, monitor = self.scaled_standalone()
+        samples = [self.base + 100_000_000, self.base + 99_000_000]
+        with patch.object(acquisition, "_boottime", side_effect=lambda: samples.pop(0) if samples else self.now):
+            self.now = self.base + 99_000_000
+            bridge.close()
+        self.assertEqual(bridge._close_deadline, 1)
+        self.assertEqual([c.args[0] for c in monitor.join.call_args_list], [0])
+
+    def test_monitor_hand_off_to_a_later_request_yields_to_the_record(self):
+        # An earlier creator cleanup interruption is recorded; the reader's later one is handed off at the next
+        # request, which reports the chronological first by identity.
+        self.started()
+        earlier, later = KeyboardInterrupt(), SystemExit()
+        self.bridge._note_first(earlier)
+        self.bridge._note_interruption(later)
+        caught = self.raised(lambda: self.bridge.require_current(self.vector.approval))
+        self.assertIs(caught, earlier)
+        self.assertIsNone(self.bridge._interruption)  # The hand-off is consumed once
+
+    def test_monitor_hand_off_slot_is_written_once(self):
+        first, second = SystemExit(), KeyboardInterrupt()
+        self.bridge._note_interruption(first)
+        self.bridge._note_interruption(second)
+        self.assertIs(self.bridge._interruption, first)
+        self.assertIs(self.bridge._first_interruption, first)
+
+    def test_wake_interruption_is_recorded_without_the_condition_or_the_hand_off_slot(self):
+        self.started()
+        first = KeyboardInterrupt()
+        self.native.wake_once.side_effect = first
+        self.fail_entry_condition(self.bridge, RuntimeError("condition taken"))
+        caught = self.raised(self.bridge._wake_and_join)
+        self.assertIs(caught, first)
+        self.assertIs(self.bridge._first_interruption, first)
+        self.assertIsNone(self.bridge._interruption)
+        self.monitor.join.assert_called_once()
+
+    def data_close_with_reader(self, first, later, disposal_error=None, reader_first=False):
+        # R9: the real reader body runs beside a data close. With reader_first False, the creator's close fails with
+        # `first`, then its disposal condition step waits until the reader has caught `later`, recorded it and
+        # exited; that step then enters, or raises `disposal_error`. With reader_first True the reader finishes
+        # before the close fails.
+        self.scaled_started()
+        self.now = self.base + 100_000_000
+        stepping, go, armed = Event(), Event(), []
+        reader = Thread(target=self.bridge._monitor_body)
+
+        class Waiting(type(self.bridge._condition)):
+            def __enter__(inner):
+                if armed and current_thread() is not reader:
+                    armed.clear()
+                    go.set()
+                    reader.join(2)
+                    if disposal_error is not None:
+                        raise disposal_error
+                return super().__enter__()
+
+        self.bridge._condition = Waiting()
+
+        def step():
+            stepping.set()
+            self.assertTrue(go.wait(2))
+            raise later
+
+        def fail(*_args, **_kwargs):
+            if reader_first:
+                go.set()
+                reader.join(2)
+            else:
+                armed.append(True)
+            raise first
+
+        with patch.object(type(self.bridge), "_is_monitor", side_effect=lambda: current_thread() is reader), \
+                patch.object(type(self.bridge), "_monitor_pins_live", return_value=True), \
+                patch.object(type(self.bridge), "_monitor_step", side_effect=step), \
+                patch.object(acquisition, "_close_adopted", side_effect=fail):
+            reader.start()
+            self.assertTrue(stepping.wait(2))
+            caught = self.raised(lambda: self.bridge.close_parent(self.resources.data, self.scaled_approval,
+                                                                  None, False))
+            reader.join(2)
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(go.is_set())
+        self.assertIs(self.bridge._interruption, later)  # The reader really caught and handed off `later`
+        self.assertTrue(self.custody.quarantined)
+        return caught
+
+    def test_reader_interruption_during_data_close_disposal_stays_second(self):
+        first, later = KeyboardInterrupt("data close"), SystemExit("reader")
+        caught = self.data_close_with_reader(first, later)
+        self.assertIs(caught, first)
+        self.assertIs(self.bridge._first_interruption, first)
+
+    def test_reader_interruption_during_a_failing_data_close_disposal_stays_second(self):
+        first, later = KeyboardInterrupt("data close"), SystemExit("reader")
+        caught = self.data_close_with_reader(first, later, disposal_error=RuntimeError("disposal condition"))
+        self.assertIs(caught, first)
+        self.assertIs(self.bridge._first_interruption, first)
+
+    def test_reader_interruption_before_a_data_close_interruption_stays_first(self):
+        # Mixed-order control with the real reader: it records first, so the data close yields to it.
+        earlier, later = SystemExit("reader"), KeyboardInterrupt("data close")
+        caught = self.data_close_with_reader(later, earlier, reader_first=True)
+        self.assertIs(caught, earlier)
+        self.assertIs(self.bridge._first_interruption, earlier)
+
+    def test_ordinary_data_close_failure_beside_a_reader_interruption_is_not_recorded(self):
+        # Ordinary-only control: an ordinary close failure is never recorded, so the reader's interruption is first.
+        later = SystemExit("reader")
+        caught = self.data_close_with_reader(RuntimeError("close"), later)
+        self.assertIsInstance(caught, RuntimeError)
+        self.assertIs(self.bridge._first_interruption, later)
+
+    def test_start_interruption_is_recorded_at_catch_time(self):
+        first = KeyboardInterrupt("start")
+        bridge, monitor = self.standalone()
+        bridge._started = bridge._start_attempted = False
+        bridge._monitor = monitor = Mock(ident=None)
+        monitor.start.side_effect = first
+        with patch.object(type(bridge), "_endpoint", return_value=object()):
+            caught = self.raised(bridge.start)
+        self.assertIs(caught, first)
+        self.assertIs(bridge._first_interruption, first)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_pre_adoption_monitor_wait_keeps_the_retained_cutoff_after_confirmation(self):
+        self.scaled_retired()
+        self.now = self.base + 590_000_000
+        self.native.poll_once.return_value = (0, 0, 0)
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            self.bridge._monitor_step()
+        self.assertEqual(self.native.poll_once.call_args.args[1], 10)  # Not the 1.41 s left of the lease
+
     def test_abnormal_bootstrap_cleanup_never_restarts_its_ceiling(self):
         self.scaled_started()
         self.now = self.base + 100_000_000
@@ -4975,6 +6046,63 @@ class InstalledBridgeTests(unittest.TestCase):
         self.assertEqual(self.native.wake_once.call_count, 2)
         self.assertEqual(outcomes, [True, True])  # The second wake is the confirmation's own notice.
 
+    def test_first_wake_interruption_survives_a_later_monitor_interruption(self):
+        self.started()
+        first, later = KeyboardInterrupt(), SystemExit()
+        self.native.wake_once.side_effect = first
+        monitor = []
+
+        def monitor_step():
+            raise later  # The reader is interrupted while the creator waits in the fallback join.
+
+        def join(_timeout):
+            monitor.append(Thread(target=self.bridge._monitor_body))
+            monitor[0].start()
+            monitor[0].join(5)
+
+        self.monitor.join.side_effect = join
+        raised = None
+        with patch.object(type(self.bridge), "_is_monitor", new=lambda _self: bool(monitor) and current_thread() is monitor[0]), \
+                patch.object(type(self.bridge), "_monitor_pins_live", return_value=True), \
+                patch.object(type(self.bridge), "_monitor_step", side_effect=monitor_step):
+            try:
+                self.bridge.settle_entry()
+            except BaseException as error:  # noqa: BLE001 - the identity is the assertion
+                raised = error
+        self.assertIs(raised, first)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_first_interruption_survives_a_refilled_monitor_hand_off(self):
+        # Whatever refills the monitor's hand-off slot during the fallback join, the first record stays first.
+        self.started()
+        first, later = KeyboardInterrupt(), SystemExit()
+        self.native.wake_once.side_effect = first
+
+        def join(_timeout):
+            self.bridge._interruption = later
+
+        self.monitor.join.side_effect = join
+        raised = None
+        try:
+            self.bridge.settle_entry()
+        except BaseException as error:  # noqa: BLE001 - the identity is the assertion
+            raised = error
+        self.assertIs(raised, first)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_an_earlier_monitor_interruption_stays_first_over_a_later_wake_interruption(self):
+        self.started()
+        earlier, later = SystemExit(), KeyboardInterrupt()
+        self.bridge._interruption = earlier  # Handed off by the monitor before settlement began
+        self.native.wake_once.side_effect = later
+        raised = None
+        try:
+            self.bridge.settle_entry()
+        except BaseException as error:  # noqa: BLE001 - the identity is the assertion
+            raised = error
+        self.assertIs(raised, earlier)
+        self.assertTrue(self.custody.quarantined)
+
     def test_join_interruption_survives_an_ordinary_wake_error(self):
         self.started()
         self.native.wake_once.side_effect = RuntimeError("controlled wake failure")
@@ -5010,7 +6138,7 @@ class InstalledBridgeTests(unittest.TestCase):
 
         with patch.object(acquisition, "_boottime", side_effect=clock):
             try:
-                close_deadline = self.bridge._cleanup_cutoff()
+                close_deadline = self.bridge._cleanup_cutoff(sample)
             except self.refused:
                 close_deadline = None  # A sample ordered before the tick was read after it, as a backwards clock.
         self.assertTrue(ticked.wait(5))
