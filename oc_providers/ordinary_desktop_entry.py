@@ -920,7 +920,7 @@ class _ProcAnchor:
         except BaseException as exc:
             _dispose_fds_on_error(os_port, (info_fd,), exc)
             raise
-        _dispose_fds(os_port, (info_fd,))
+        os_port.close_fd(info_fd)
         return raw
 
     @classmethod
@@ -966,7 +966,7 @@ class _ProcAnchor:
         except BaseException as exc:
             _dispose_fds_on_error(self._os, (reopen,), exc)
             raise
-        _dispose_fds(self._os, (reopen,))
+        self._os.close_fd(reopen)
 
     def read_fdinfo(self, target_fd: int) -> bytes:
         self.verify()
@@ -1059,7 +1059,7 @@ def read_anchored_static_anchor(
         except BaseException as exc:
             _dispose_fds_on_error(os_port, (recheck_fd,), exc)
             raise
-        _dispose_fds(os_port, (recheck_fd,))
+        os_port.close_fd(recheck_fd)
 
         anchor = parse_static_anchor(raw)
     except BaseException as exc:

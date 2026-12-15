@@ -4531,3 +4531,94 @@ class DesktopEntryLinuxOSAdapterTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as exited:
                 runpy.run_path(str(Path(entry.__file__)), run_name="__main__")
             self.assertEqual(exited.exception.code, entry.EXIT_REFUSED)
+
+
+class DesktopEntrySuccessCloseInterruptionTests(unittest.TestCase):
+    """A signal delivered while a SUCCESSFUL temporary descriptor closes must stop the entry before its next effect."""
+
+    @staticmethod
+    def _run(fire_at: int | None = None):
+        import signal as _signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        fake = _FakeDesktopOS()
+        raw_disp, _content, ack = DesktopEntryLifecycleAndNegativesTests._sample_display_packet()
+        fake.recv_queue = [(raw_disp, False, 0)]
+        closes: list[int] = []  # Records sent when each fdinfo descriptor closed
+        original = fake.close_fd
+
+        def close(fd: int) -> bool:
+            path = fake.fd_path.get(fd, "")
+            ok = original(fd)
+            if path.startswith("/proc/self/fdinfo/"):
+                closes.append(len(fake.sent_records))
+                if fire_at == len(closes) - 1:
+                    fake.signal_handlers[_signal.SIGTERM](_signal.SIGTERM, None)
+            return ok
+
+        fake.close_fd = close  # type: ignore[method-assign]
+        rc = entry.run_desktop_entry((), os_port=fake)
+        return rc, closes, list(fake.sent_records), fake, ack
+
+    def test_an_interrupted_close_before_each_send_stops_that_send(self):
+        import signal as _signal
+
+        rc, closes, sent, _fake, ack = self._run()
+        self.assertEqual((rc, sent), (64, [b"\x01\x01\x00", ack]))
+        for already_sent in (0, 1):  # The last fdinfo close before START, then before the ACK
+            with self.subTest(already_sent=already_sent):
+                last = max(i for i, count in enumerate(closes) if count == already_sent)
+                rc, _closes, sent, fake, _ack = self._run(last)
+                self.assertEqual(rc, 128 + _signal.SIGTERM)
+                self.assertEqual(sent, [b"\x01\x01\x00", ack][:already_sent])
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+    def test_an_interrupted_close_after_the_ack_exits_with_the_signal(self):
+        import signal as _signal
+
+        _rc, closes, _sent, _fake, ack = self._run()
+        last = max(i for i, count in enumerate(closes) if count == 2)  # No signal check follows it
+        rc, _closes, sent, fake, _ack = self._run(last)
+        self.assertEqual((rc, sent), (128 + _signal.SIGTERM, [b"\x01\x01\x00", ack]))
+        self.assertEqual(fake.open_fds, {0, 1, 2})
+
+    def test_each_successful_temporary_close_propagates_its_interruption(self):
+        import signal as _signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        def interrupting(fake, wanted):
+            original = fake.close_fd
+
+            def close(fd: int) -> bool:
+                ok = original(fd)
+                if wanted(fake.fd_path.get(fd, ""), fd):
+                    fake.close_fd = original  # type: ignore[method-assign]
+                    raise entry.DesktopEntryInterrupted(_signal.SIGTERM)
+                return ok
+            fake.close_fd = close  # type: ignore[method-assign]
+
+        fake = _FakeDesktopOS()
+        proc = entry._ProcAnchor.open(fake)
+        interrupting(fake, lambda path, _fd: path.startswith("/proc/self/fdinfo/"))
+        with self.assertRaises(entry.DesktopEntryInterrupted):
+            entry._ProcAnchor._read_fdinfo_from(fake, proc._fd, proc._fd)  # type: ignore[arg-type]
+        reopened = []
+        interrupting(fake, lambda path, fd: path == "/proc" and fd != proc._fd and not reopened.append(fd))
+        with self.assertRaises(entry.DesktopEntryInterrupted):
+            proc.verify()
+        self.assertEqual(len(reopened), 1)
+        interrupting(fake, lambda path, fd: path.endswith("interaction-v1.json") and fd in rechecks)
+        rechecks = set()
+        original_open = fake.open_path
+
+        def open_path(name: str, flags: int, *, dir_fd: int | None = None) -> int:
+            fd = original_open(name, flags, dir_fd=dir_fd)
+            if name == "interaction-v1.json" and flags & entry.os.O_PATH:
+                rechecks.add(fd)
+            return fd
+        fake.open_path = open_path  # type: ignore[method-assign]
+        with self.assertRaises(entry.DesktopEntryInterrupted):
+            entry.read_anchored_static_anchor(fake, proc)
+        self.assertEqual(len(rechecks), 1)
+        proc.close()
+        self.assertEqual(fake.open_fds, {0, 1, 2})
