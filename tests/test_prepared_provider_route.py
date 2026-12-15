@@ -37,6 +37,7 @@ from oc_providers import ordinary_first_dispatch as first_dispatch
 from oc_providers import ordinary_first_read_capture as first_read
 from oc_providers import ordinary_gemini_tool_ingress as gemini_ingress
 from oc_providers import ordinary_initial_cutover as initial_cutover
+from oc_providers import ordinary_issuer_peer as issuer_peer
 from oc_providers import ordinary_first_request, ordinary_text_result as text_result, prepared_route, worker_handoff
 from oc_providers import ordinary_text_delivery as text_delivery
 from oc_providers.catalog import (
@@ -7126,6 +7127,139 @@ class OrdinaryProtectedParentEntryTests(unittest.TestCase):
             self.assert_quarantined(case, attempt)
             uncorroborated.assert_called_once_with(case.connection)
         self.assert_owns_live_socket(case)
+
+
+class OrdinaryIssuerPeerBindingTests(unittest.TestCase):
+    @staticmethod
+    def _bind(effect):
+        function = Mock(side_effect=effect)
+        factory = Mock(return_value=function)
+        with patch.object(ctypes, "CFUNCTYPE", return_value=factory) as signature:
+            binding = issuer_peer._BoundPeerfd(1)
+        signature.assert_called_once_with(None, ctypes.c_int, ctypes.POINTER(issuer_peer._PeerfdRecord))
+        factory.assert_called_once_with(1)
+        return binding, function
+
+    def test_binding_accepts_only_a_fitting_exact_pointer(self):
+        class IntSubclass(int):
+            pass
+
+        maximum = 1 << (8 * ctypes.sizeof(ctypes.c_void_p))
+        with patch.object(ctypes, "CFUNCTYPE") as signature:
+            for invalid in (None, True, IntSubclass(1), -1, 0, maximum):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    issuer_peer._BoundPeerfd(invalid)
+            with patch.object(issuer_peer, "_layout_matches", return_value=False), self.assertRaises(ValueError):
+                issuer_peer._BoundPeerfd(1)
+            signature.assert_not_called()
+
+    def test_connected_descriptor_bound_is_checked_before_invocation(self):
+        binding, function = self._bind(None)
+        for invalid in (None, True, -1, 1 << 31):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                binding(invalid)
+        with self.assertRaises(ValueError):
+            binding._take_receipt()
+        function.assert_not_called()
+
+    def test_exact_native_records_project_to_closed_receipts(self):
+        state = issuer_peer._PidfdState
+        for raw, expected in (
+            ((2, 7, 4), (state.INSTALLED, 7, 4)),
+            ((2, 0, 4), (state.INSTALLED, 0, 4)),
+            ((1, -1, 0), (state.FAILED, -1, 0)),
+            ((0, -1, 0), (state.PENDING, -1, 0)),
+            ((2, 11, 8), (state.PENDING, -1, 0)),
+            ((2, -1, 4), (state.PENDING, -1, 0)),
+            ((1, 11, 4), (state.PENDING, -1, 0)),
+            ((9, 11, 4), (state.PENDING, -1, 0)),
+        ):
+            with self.subTest(raw=raw):
+                def fill(connection, pointer):
+                    self.assertEqual(connection, 5)
+                    record = pointer._obj
+                    self.assertEqual((record.state, record.fd, record.returned_size), (0, -1, 0))
+                    record.state, record.fd, record.returned_size = raw
+
+                binding, function = self._bind(fill)
+                self.assertEqual(binding(5), issuer_peer._NativePeerPidfdReceipt(*expected))
+                with self.assertRaises(ValueError):
+                    binding._take_receipt()
+                with self.assertRaises(ValueError):
+                    binding(5)
+                function.assert_called_once()
+
+    def test_foreign_return_interruption_retains_receipt_without_guessing_ownership(self):
+        for raw in ((2, 5, 4), (2, 7, 4), (0, -1, 0), (1, -1, 0)):
+            with self.subTest(raw=raw):
+                interruption = KeyboardInterrupt()
+
+                def interrupt(connection, pointer):
+                    self.assertEqual(connection, 5)
+                    record = pointer._obj
+                    record.state, record.fd, record.returned_size = raw
+                    raise interruption
+
+                binding, function = self._bind(interrupt)
+                with self.assertRaises(KeyboardInterrupt) as raised:
+                    binding(5)
+                self.assertIs(raised.exception, interruption)
+                receipt = binding._take_receipt()
+                self.assertEqual((receipt.state.value, receipt.fd, receipt.returned_size), raw)
+                with self.assertRaises(ValueError):
+                    binding._take_receipt()
+                function.assert_called_once()
+
+    def test_interruption_during_python_projection_can_still_recover_the_completed_receipt(self):
+        def fill(_connection, pointer):
+            record = pointer._obj
+            record.fd, record.returned_size, record.state = 7, 4, 2
+
+        binding, function = self._bind(fill)
+        interruption = SystemExit()
+        with patch.object(issuer_peer, "_read_record", side_effect=interruption):
+            with self.assertRaises(SystemExit) as raised:
+                binding(5)
+        self.assertIs(raised.exception, interruption)
+        self.assertEqual(binding._take_receipt(), issuer_peer._NativePeerPidfdReceipt(
+            issuer_peer._PidfdState.INSTALLED, 7, 4,
+        ))
+        with self.assertRaises(ValueError):
+            binding._take_receipt()
+        with self.assertRaises(ValueError):
+            binding(5)
+        function.assert_called_once()
+
+    def test_interrupted_recovery_projection_leaves_the_handoff_available(self):
+        primary = KeyboardInterrupt()
+        projection_interrupt = SystemExit()
+
+        def interrupt(_connection, pointer):
+            record = pointer._obj
+            record.fd, record.returned_size, record.state = 7, 4, 2
+            raise primary
+
+        binding, function = self._bind(interrupt)
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            binding(5)
+        self.assertIs(raised.exception, primary)
+        with patch.object(issuer_peer, "_read_record", side_effect=projection_interrupt):
+            with self.assertRaises(SystemExit) as recovery:
+                binding._take_receipt()
+        self.assertIs(recovery.exception, projection_interrupt)
+
+        try:
+            receipt = binding._take_receipt()
+        except ValueError as failure:
+            self.fail(f"Failed projection consumed the retained receipt: {failure}")
+        self.assertEqual(receipt, issuer_peer._NativePeerPidfdReceipt(
+            issuer_peer._PidfdState.INSTALLED, 7, 4,
+        ))
+        with self.assertRaises(ValueError):
+            binding._take_receipt()
+        with self.assertRaises(ValueError):
+            binding(5)
+        function.assert_called_once()
 
 
 class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):

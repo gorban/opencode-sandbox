@@ -419,6 +419,7 @@ PYTHON_FILES = (
     'oc_providers/ordinary_initial_cutover.py',
     'oc_providers/ordinary_installed_acquisition.py',
     'oc_providers/ordinary_installed_client.py',
+    'oc_providers/ordinary_issuer_peer.py',
     'oc_providers/ordinary_parent_entry.py',
     'oc_providers/ordinary_selected_route.py',
     'oc_providers/ordinary_text_delivery.py',
