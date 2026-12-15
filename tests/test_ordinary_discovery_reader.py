@@ -4153,6 +4153,75 @@ class InstalledBridgeTests(unittest.TestCase):
             self.bridge.settle_entry()
         self.unbind.assert_called_once_with(1600)
 
+    def terminal_settlement(self, *samples):
+        # Entry, the control check, the final boundary, join, the monitor's orderly acknowledgement, then final.
+        self.confirmed()
+        pending = self.clock(*samples)
+        outcome = self.settle_outcome()
+        self.assertEqual(pending, [samples[-1]])
+        self.unbind.assert_called_once_with(1600)  # The frozen terminal cutoff still bounds disposal
+        return outcome, self.monitor.join.call_args.args[0]
+
+    def test_terminal_cutoff_samples_equal_to_the_entry_are_accepted(self):
+        outcome, timeout = self.terminal_settlement(1450, 1450, 1450, 1450, 1450, 1450)
+        self.assertEqual(timeout, 0.001)  # 150 ns, rounded up to the poll granularity
+        self.assertEqual(outcome.final_ns, 1450)
+        self.assertTrue(outcome.orderly_ack)
+
+    def test_terminal_cutoff_join_regression_after_equality_grants_no_wait_and_fails(self):
+        outcome, timeout = self.terminal_settlement(1450, 1450, 1450, 1440, 1450, 1450)
+        self.assertEqual(timeout, 0)  # Not a wait measured from a sample before the entry
+        self.assertIsInstance(outcome, self.terminal_error)
+
+    def test_terminal_cutoff_regression_below_the_entry_is_never_a_final_sample(self):
+        # The previous observation is 1300. After the 1450 entry and an equal control check, every sample regresses
+        # to 1440, still above that observation.
+        outcome, timeout = self.terminal_settlement(1450, 1450, 1440, 1440, 1440, 1440)
+        self.assertEqual(timeout, 0)
+        self.assertIsInstance(outcome, self.terminal_error)
+
+    def test_terminal_boundary_regression_alone_is_rejected(self):
+        # Only the final boundary's sample regresses; every later sample is back at the entry.
+        outcome, timeout = self.terminal_settlement(1450, 1450, 1440, 1450, 1450, 1450)
+        self.assertEqual(timeout, 0)
+        self.assertIsInstance(outcome, self.terminal_error)
+
+    def test_terminal_final_sample_below_the_monitor_acknowledgement_is_rejected(self):
+        # The monitor's orderly acknowledgement at 1460 is an observation too; a final sample before it regressed.
+        outcome, timeout = self.terminal_settlement(1450, 1450, 1450, 1450, 1460, 1455)
+        self.assertEqual(timeout, 0.001)
+        self.assertIsInstance(outcome, self.terminal_error)
+
+    def inspected(self):
+        inspection = self.bridge._inspection = Mock()
+        inspection.acquire.return_value = True
+        return inspection
+
+    def test_terminal_control_check_regression_waits_for_no_inspection(self):
+        self.confirmed()
+        inspection = self.inspected()
+        self.clock(1450, 1440, 1440)
+        self.assertIsInstance(self.settle_outcome(), self.terminal_error)
+        inspection.acquire.assert_not_called()  # Not a wait sized from 1440 against the 1600 cutoff
+        self.unbind.assert_called_once_with(1600)
+
+    def test_control_check_before_settlement_rejects_a_regressed_sample(self):
+        self.activate()
+        inspection = self.inspected()
+        self.clock(self.now, self.now - 1)
+        self.bridge._check_control()  # The first sample is the lower bound for the next one
+        with self.assertRaises(self.refused):
+            self.bridge._check_control()
+        self.assertEqual(inspection.acquire.call_count, 1)
+
+    def test_control_check_with_equal_samples_keeps_its_inspection_wait(self):
+        self.activate()
+        inspection = self.inspected()
+        self.clock(self.now)
+        self.bridge._check_control()
+        self.bridge._check_control()
+        self.assertEqual(inspection.acquire.call_count, 2)
+
     def test_crossed_finalizer_refuses(self):
         result = self.observed()
         self.owner.terminal_seal.return_value = replace(self.seal, finalizer=object())
@@ -5349,6 +5418,83 @@ class InstalledBridgeTests(unittest.TestCase):
         bridge.close()
         self.assertEqual(bridge._close_deadline, entry + 500_000_000)
         self.assertEqual(monitor.join.call_args.args[0], 0.5)
+
+    def clock(self, *samples):
+        # R10: the clock returns these samples in order, then repeats the last one. The list holds what is unread.
+        pending = list(samples)
+
+        def sample():
+            return pending.pop(0) if len(pending) > 1 else pending[0]
+
+        self.enterContext(patch.object(acquisition, "_boottime", side_effect=sample))
+        return pending
+
+    def regressed_settlement(self, bridge, monitor, join_ms, final_ms):
+        # The reported sequence: a previous observation at or before 50 ms, entry at 100 ms, the synchronized sample
+        # at 110 ms and a 600 ms cutoff, then the join and final samples.
+        ms, base = 1_000_000, self.base
+        self.assertLessEqual(self.state._observed_at, base + 50 * ms)  # Every regressed sample stays above it
+        pending = self.clock(base + 100 * ms, base + 110 * ms, base + join_ms * ms, base + final_ms * ms)
+        result = bridge.settle_entry()
+        self.assertEqual(pending, [base + final_ms * ms])
+        self.assertEqual(bridge._close_deadline, base + 600 * ms)
+        self.assertFalse(self.custody.quarantined)
+        self.assertEqual(monitor.join.call_count, 1)
+        return result, monitor.join.call_args.args[0]
+
+    def guarded_standalone(self):
+        # As constructed in production: guarded data and no installed binding.
+        self.scaled_started()
+        bridge = acquisition._RemoteEntryCurrentness(self.native, self.resources, self.custody, self.state,
+                                                     guarded_data=True)
+        bridge._monitor = monitor = Mock(ident=11)
+        monitor.join.return_value = None
+        monitor.is_alive.return_value = False
+        bridge._started = bridge._start_attempted = True
+        return bridge, monitor
+
+    def test_standalone_settlement_third_sample_regression_grants_no_wait_and_no_final(self):
+        bridge, monitor = self.guarded_standalone()
+        result, timeout = self.regressed_settlement(bridge, monitor, 50, 60)
+        self.assertEqual(timeout, 0)  # Not 550 ms: the 500 ms ceiling from entry is never extended
+        self.assertIsNone(result.final_ns)
+        self.assertEqual(self.closed, [41, 42, 43, 44, 45])  # Disposal is still complete and safe
+
+    def test_standalone_settlement_with_a_monotonic_clock_keeps_its_window_and_final(self):
+        bridge, monitor = self.guarded_standalone()
+        result, timeout = self.regressed_settlement(bridge, monitor, 120, 130)
+        self.assertEqual(timeout, 0.48)
+        self.assertEqual(result.final_ns, self.base + 130_000_000)
+
+    def test_standalone_settlement_final_regression_below_the_join_is_rejected(self):
+        bridge, monitor = self.guarded_standalone()
+        result, timeout = self.regressed_settlement(bridge, monitor, 120, 115)
+        self.assertEqual(timeout, 0.48)
+        self.assertIsNone(result.final_ns)
+
+    def test_acquired_settlement_third_sample_regression_grants_no_wait_and_no_final(self):
+        with patch.object(type(self.bridge), "begin_parent"):
+            self.scaled_started()
+        result, timeout = self.regressed_settlement(self.bridge, self.monitor, 50, 60)
+        self.assertEqual(timeout, 0)
+        self.unbind.assert_called_once_with(self.base + 600_000_000)  # The disposal deadline is unchanged
+        self.assertIsNone(result.final_ns)
+
+    def test_acquired_settlement_with_a_monotonic_clock_keeps_its_window_and_final(self):
+        with patch.object(type(self.bridge), "begin_parent"):
+            self.scaled_started()
+        result, timeout = self.regressed_settlement(self.bridge, self.monitor, 120, 130)
+        self.assertEqual(timeout, 0.48)
+        self.unbind.assert_called_once_with(self.base + 600_000_000)
+        self.assertEqual(result.final_ns, self.base + 130_000_000)
+
+    def test_standalone_close_third_sample_regression_grants_no_wait(self):
+        bridge, monitor = self.standalone()
+        ms, base = 1_000_000, self.base
+        self.clock(base + 100 * ms, base + 110 * ms, base + 50 * ms)
+        bridge.close()
+        self.assertEqual(bridge._close_deadline, base + 600 * ms)
+        self.assertEqual(monitor.join.call_args.args[0], 0)
 
     @staticmethod
     def raised(action):

@@ -3269,7 +3269,7 @@ class _RemoteEntryCurrentness:
         "_retiring_data", "_normal_retirement", "_data_exported", "_retired_receipt",
         "_binding", "_foreground", "_parent_begun", "_settling", "_start_attempted", "_returned",
         "_phase_wake", "_orderly", "_ack", "_cancel", "_latch_unknown", "_read_end", "_cleanup_end",
-        "_record",
+        "_record", "_clock_floor",
     )
 
     def __init__(self, native: _ControlNative, resources: _ControlResources,
@@ -3285,6 +3285,7 @@ class _RemoteEntryCurrentness:
         self._phase_wake = 0
         self._read_end = None  # Monitor-only: the absolute end of the current quiet read.
         self._cleanup_end = 0  # The first cleanup's absolute end, frozen once.
+        self._clock_floor = 0  # Creator-only: the cleanup clock's lower bound; None once a sample was lost
         self._parent_begun = self._settling = self._start_attempted = self._returned = False
         self._guarded_data = guarded_data
         self._data_disposition = _DataDisposition.LIVE
@@ -3834,7 +3835,8 @@ class _RemoteEntryCurrentness:
         self._live_binding()
         with self._condition:
             deadline = self._monitor_deadline()
-        remaining = _positive_ns(deadline) - _positive_ns(_boottime())
+        floor = self._clock_bound()  # R10: a regressed sample cannot lengthen the inspection wait
+        remaining = _positive_ns(deadline) - _positive_ns(self._clock_accept(floor, _boottime()))
         _issuer_check(remaining > 0 and self._inspection.acquire(timeout=min(remaining, _CALLBACK_NS) / 1e9))
         try:
             self._require_creator()
@@ -3983,18 +3985,36 @@ class _RemoteEntryCurrentness:
         # R5: the window runs from the settlement's entry sample, taken before any condition wait, so contention
         # consumes it and never restarts it. The monitor advances the observation under the condition, so the
         # monotonic check takes a fresh sample under it too.
+        # R10: both samples become the clock's lower bound for the join and final samples. The frozen terminal
+        # cutoff takes no fresh sample, so its entry sample is the bound.
+        self._clock_floor = None
         with self._condition:
             phase = self._foreground
             if phase is not None and phase.terminal is not None:
+                if type(start) is int and 0 < start <= _U64_MAX:
+                    self._clock_floor = start
                 return phase.terminal.cleanup_cutoff_ns
             now = _positive_ns(_boottime())
             _issuer_check(_positive_ns(start) <= now and now >= self._state._observed_at)
+            self._clock_floor = now
             if phase is not None:
                 return _bounded_end(start, phase.cleanup, phase.deadline())
             limit = self._monitor_deadline()
             if self._cleanup_end:
                 limit = min(limit, self._cleanup_end)  # Never restart the first cleanup's 500 ms ceiling.
             return _bounded_end(start, _CALLBACK_NS, limit)
+
+    def _clock_bound(self):
+        # R10: read before the next sample, so a monitor observation published after it cannot race it. The bound
+        # stays lost until the sample is accepted, so a missing or regressed sample admits no later one.
+        floor, self._clock_floor = self._clock_floor, None
+        return None if floor is None else max(floor, self._state._observed_at)
+
+    def _clock_accept(self, floor, now):
+        if floor is None or type(now) is not int or not 0 < floor <= now <= _U64_MAX:
+            return None
+        self._clock_floor = now
+        return now
 
     def _boundary(self):
         phase = self._foreground
@@ -4006,7 +4026,8 @@ class _RemoteEntryCurrentness:
         writer, reader = proof
         self._live_binding()
         with self._condition:
-            phase.sample()
+            floor = self._clock_bound()
+            _issuer_check(self._clock_accept(floor, phase.sample()) is not None)
         return writer is True, reader is True
 
     def _start_shutdown(self, orderly):
@@ -4061,8 +4082,9 @@ class _RemoteEntryCurrentness:
                 _issuer_check(self._ack and not self._state.stop.is_set())
 
     def _final_sample(self):
-        now = _positive_ns(_boottime())
-        _issuer_check(now >= self._state._observed_at and now < self._close_deadline)
+        floor = self._clock_bound()
+        now = self._clock_accept(floor, _boottime())
+        _issuer_check(now is not None and now < self._close_deadline)
         return now
 
     def settle_entry(self):
@@ -4287,7 +4309,9 @@ class _RemoteEntryCurrentness:
         self._join_monitor()
 
     def _join_monitor(self) -> None:
-        remaining = _remaining_poll_ms(_boottime(), self._close_deadline) or 0
+        # R10: a regressed or missing sample grants no further wait, and the final sample then fails.
+        floor = self._clock_bound()
+        remaining = _remaining_poll_ms(self._clock_accept(floor, _boottime()), self._close_deadline) or 0
         joined = self._monitor.join(remaining / 1000)
         if self._binding is not None:
             _issuer_check(joined is None)

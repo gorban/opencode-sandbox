@@ -142,9 +142,12 @@ class _WatcherClaim:
         self.denied = self.taken = self.active = False
         self.attempted = self.permit = self.settling = self.cleared = False
 
-    def creator(self):
+    def require_process(self):
         if os.getpid() != self.pid:
             raise AdmissionChannel._watcher_refusal()
+
+    def creator(self):
+        self.require_process()
         if threading.current_thread() is not threading.main_thread() or threading.get_ident() != self.ident:
             with self._lock:
                 self.denied = True
@@ -272,7 +275,7 @@ class _WatcherClaim:
             self.refuse()
         healthy = self._healthy(channel)
         if healthy and not cancelled.is_set():
-            missing = channel._owner_missing() or select.select([channel.reader], [], [], 0)[0]
+            missing = channel._marked_owner_lost(0, self.creator)
             healthy = self._healthy(channel)
             if healthy and not missing and not cancelled.is_set():
                 return
@@ -467,6 +470,16 @@ class AdmissionChannel:
     def _owner_missing(self) -> bool:
         return os.getppid() != self.parent
 
+    def _marked_owner_lost(self, timeout, check_creator):
+        # Even a quiet or missing-owner return can cross a process boundary.
+        missing = self._owner_missing()
+        check_creator()
+        if missing:
+            return True
+        ready = select.select([self.reader], [], [], timeout)[0]
+        check_creator()
+        return bool(ready)
+
     def _watcher_unavailable(self) -> bool:
         watcher = self._watcher
         outcome = self._watcher_outcome
@@ -510,15 +523,20 @@ class AdmissionChannel:
     def _frame_chunk(self, remaining, size, claim):
         if claim is not None:
             claim.reading(self)
-        if self._owner_missing():
+        missing = self._owner_missing()
+        if claim is not None:
+            claim.reading(self)
+        if missing:
             return b""
+        ready = select.select([self.reader], [], [], min(remaining, 0.1))[0]
         if claim is not None:
             claim.reading(self)
-        if not select.select([self.reader], [], [], min(remaining, 0.1))[0]:
+        if not ready:
             return None
+        chunk = os.read(self.reader, min(4096, MAX_FRAME + 1 - size))
         if claim is not None:
-            claim.reading(self)
-        return os.read(self.reader, min(4096, MAX_FRAME + 1 - size))
+            claim.creator()
+        return chunk
 
     def _read_frame(self, deadline, claim):
         source = self if claim is None else claim
@@ -572,14 +590,18 @@ class AdmissionChannel:
         self._watcher_start_succeeded = True
 
     def _watch_marked(self, outcome, finished, cancelled):
+        # The worker shares the creator process, never its main-thread role.
+        check_process = self._original_claim.require_process
         with suppress(BaseException):
+            check_process()
             try:
                 while not finished.is_set() and not cancelled.is_set():
-                    if self._owner_missing() or select.select([self.reader], [], [], 0.1)[0]:
+                    if self._marked_owner_lost(0.1, check_process):
                         cancelled.set()
                         break
                 outcome.completed.set()
             except BaseException as error:
+                check_process()
                 try:
                     outcome.record_failure(error)
                 finally:
@@ -983,13 +1005,15 @@ def run_admission_session(
         raise
 
 
-def _admission_status(channel, terminal, prepare_route, ordinary_owner):
+def _admission_status(channel, terminal, prepare_route, ordinary_owner, claim):
     try:
         return _run_admission_session(channel, terminal, prepare_route=prepare_route, ordinary_owner=ordinary_owner)
-    except (ValueError, OSError):
-        terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
-        return 1
     except Exception as error:
+        if claim is not None:
+            claim.creator()
+        if isinstance(error, (ValueError, OSError)):
+            terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
+            return 1
         return broker._report_session_error(terminal, error)
 
 
@@ -1006,7 +1030,7 @@ def _session_with_handlers(channel, terminal, prepare_route, ordinary_owner, cla
     primary = status = None
     returned = settled = False
     try:
-        status = _admission_status(channel, terminal, prepare_route, ordinary_owner)
+        status = _admission_status(channel, terminal, prepare_route, ordinary_owner, claim)
         returned = True
     except BaseException as error:
         if not isinstance(error, Exception):

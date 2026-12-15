@@ -3362,6 +3362,211 @@ class DesktopEntryLifecycleAndNegativesTests(unittest.TestCase):
         with patch.object(entry, "run_desktop_entry", side_effect=RuntimeError("boom")):
             self.assertEqual(entry.main(["oc-sandbox"]), entry.EXIT_REFUSED)
 
+    def test_pre_dispatch_rechecks_block_connect_and_render_on_drift_deadline_and_signals(self):
+        import select
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        raw_disp, _content, expected_ack = self._sample_display_packet()
+
+        # 1. Foreground drift, deadline equality, and signal-state/interruption changes during
+        # socket chain or create_seqpacket must make ZERO connect_nonblocking attempts with
+        # exact-once cleanup and preserved chronological precedence.
+        for case_name in (
+            "foreground_drift_during_create_seqpacket",
+            "deadline_equality_during_create_seqpacket",
+            "foreground_drift_during_socket_chain",
+            "deadline_equality_during_socket_chain",
+            "job_control_masked_during_create_seqpacket",
+            "pending_sigint_during_create_seqpacket_beats_ordinary_drift_and_deadline",
+            "ki_during_pre_connect_recheck_beats_secondary_sigterm",
+        ):
+            with self.subTest(pre_connect_case=case_name):
+                fake = _FakeDesktopOS()
+                bootstrap_start_ns = fake.time_ns
+                bootstrap_deadline_ns = bootstrap_start_ns + entry.BOOTSTRAP_BUDGET_NS
+                orig_create = fake.create_seqpacket
+                orig_open = fake.open_path
+                orig_tcgetpgrp = fake.tcgetpgrp
+                created = False
+                ki_raised = False
+
+                if case_name == "foreground_drift_during_create_seqpacket":
+                    def wrapped_create(_orig=orig_create, _f=fake):
+                        sock = _orig()
+                        _f.tcgetpgrp_overrides[0] = _f.pgrp + 1
+                        return sock
+
+                    fake.create_seqpacket = wrapped_create  # type: ignore[method-assign]
+                    expected_rc = entry.EXIT_REFUSED
+                elif case_name == "deadline_equality_during_create_seqpacket":
+                    def wrapped_create(_orig=orig_create, _f=fake, _dl=bootstrap_deadline_ns):
+                        sock = _orig()
+                        _f.time_ns = _dl
+                        return sock
+
+                    fake.create_seqpacket = wrapped_create  # type: ignore[method-assign]
+                    expected_rc = entry.EXIT_REFUSED
+                elif case_name == "foreground_drift_during_socket_chain":
+                    def wrapped_open(name, flags, *, dir_fd=None, _orig=orig_open, _f=fake):
+                        fd = _orig(name, flags, dir_fd=dir_fd)
+                        if name == entry.SOCKET_LEAF:
+                            _f.tcgetpgrp_overrides[0] = _f.pgrp + 1
+                        return fd
+
+                    fake.open_path = wrapped_open  # type: ignore[method-assign]
+                    expected_rc = entry.EXIT_REFUSED
+                elif case_name == "deadline_equality_during_socket_chain":
+                    def wrapped_open(name, flags, *, dir_fd=None, _orig=orig_open, _f=fake, _dl=bootstrap_deadline_ns):
+                        fd = _orig(name, flags, dir_fd=dir_fd)
+                        if name == entry.SOCKET_LEAF:
+                            _f.time_ns = _dl
+                        return fd
+
+                    fake.open_path = wrapped_open  # type: ignore[method-assign]
+                    expected_rc = entry.EXIT_REFUSED
+                elif case_name == "job_control_masked_during_create_seqpacket":
+                    def wrapped_create(_orig=orig_create, _f=fake):
+                        sock = _orig()
+                        _f.blocked_signals.add(signal.SIGTSTP)
+                        return sock
+
+                    fake.create_seqpacket = wrapped_create  # type: ignore[method-assign]
+                    expected_rc = entry.EXIT_REFUSED
+                elif case_name == "pending_sigint_during_create_seqpacket_beats_ordinary_drift_and_deadline":
+                    def wrapped_create(_orig=orig_create, _f=fake, _dl=bootstrap_deadline_ns):
+                        sock = _orig()
+                        _f._on_interrupt(KeyboardInterrupt())
+                        _f.tcgetpgrp_overrides[0] = _f.pgrp + 1
+                        _f.time_ns = _dl
+                        return sock
+
+                    fake.create_seqpacket = wrapped_create  # type: ignore[method-assign]
+                    expected_rc = 128 + signal.SIGINT
+                else:
+                    def wrapped_create(_orig=orig_create):
+                        nonlocal created
+                        sock = _orig()
+                        created = True
+                        return sock
+
+                    def wrapped_tcgetpgrp(fd, _orig=orig_tcgetpgrp):
+                        nonlocal ki_raised
+                        if created and not ki_raised:
+                            ki_raised = True
+                            raise KeyboardInterrupt()
+                        return _orig(fd)
+
+                    orig_close_socket = fake.close_socket
+
+                    def wrapped_close_socket(sock, _orig=orig_close_socket, _f=fake):
+                        ok = _orig(sock)
+                        _f.signal_handlers[signal.SIGTERM](signal.SIGTERM, None)
+                        return ok
+
+                    fake.create_seqpacket = wrapped_create  # type: ignore[method-assign]
+                    fake.tcgetpgrp = wrapped_tcgetpgrp  # type: ignore[method-assign]
+                    fake.close_socket = wrapped_close_socket  # type: ignore[method-assign]
+                    expected_rc = 128 + signal.SIGINT
+
+                rc = entry.run_desktop_entry((), os_port=fake)
+                self.assertEqual(rc, expected_rc)
+                self.assertEqual([c for c in fake.calls if c[0] == "connect"], [])
+                self.assertEqual(fake.socket_closes, 1)
+                self.assertEqual(len(fake.closed_fds), len(set(fake.closed_fds)))
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 2. Same bug class in _TerminalSession.render_display: foreground drift occurring during
+        # check_channel() (socket-chain re-verification) must block tcflush_input / write_fd.
+        for stage in ("before_pre_flush", "before_write"):
+            with self.subTest(render_recheck_stage=stage):
+                fake = _FakeDesktopOS()
+                fake.recv_queue = [(raw_disp, False, 0)]
+                orig_recv = fake.recv_seqpacket
+                orig_poll = fake.poll_fd
+                orig_peer_cred = fake.peer_cred
+                recv_done = False
+                post_recv_creds = 0
+                poll_done = False
+                drifted = False
+
+                if stage == "before_pre_flush":
+                    def track_recv(sock, max_bytes, _orig=orig_recv):
+                        nonlocal recv_done
+                        res = _orig(sock, max_bytes)
+                        recv_done = True
+                        return res
+
+                    fake.recv_seqpacket = track_recv  # type: ignore[method-assign]
+                else:
+                    def track_poll(fd, events, timeout_ms, _orig=orig_poll, _f=fake):
+                        nonlocal poll_done
+                        res = _orig(fd, events, timeout_ms)
+                        if fd == _f.tty_fd_num and res != 0:
+                            poll_done = True
+                        return res
+
+                    fake.poll_fd = track_poll  # type: ignore[method-assign]
+
+                def drift_during_channel_check(sock, _orig=orig_peer_cred, _f=fake, _st=stage):
+                    nonlocal post_recv_creds, drifted
+                    val = _orig(sock)
+                    if _st == "before_pre_flush" and recv_done and not drifted:
+                        post_recv_creds += 1
+                        # 1st peer_cred after recv_seqpacket is recv_record's post-recv verify;
+                        # 2nd is render_display's pre-flush check_channel().
+                        if post_recv_creds == 2:
+                            drifted = True
+                            _f.tcgetpgrp_overrides[0] = _f.pgrp + 1
+                    elif _st == "before_write" and poll_done and not drifted:
+                        drifted = True
+                        _f.tcgetpgrp_overrides[0] = _f.pgrp + 1
+                    return val
+
+                fake.peer_cred = drift_during_channel_check  # type: ignore[method-assign]
+                rc = entry.run_desktop_entry((), os_port=fake)
+                self.assertEqual(rc, entry.EXIT_REFUSED)
+                self.assertTrue(drifted)
+                if stage == "before_pre_flush":
+                    self.assertEqual(fake.tty_flushes, 0)
+                self.assertEqual(fake.tty_writes, [])
+                self.assertEqual(len(fake.closed_fds), len(set(fake.closed_fds)))
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 3. Healthy control: clock strictly before deadline and intact foreground during
+        # create_seqpacket proceeds to exactly one connect and completes cleanly.
+        fake_ok = _FakeDesktopOS()
+        fake_ok.time_step_ns = 1
+        bootstrap_start_ns = fake_ok.time_ns
+        fake_ok.recv_queue = [
+            (raw_disp, False, 0),
+            (b"\x01\x04\x00", False, 0),
+            (b"", False, 0),
+        ]
+        fake_ok.queued_poll_event = select.POLLIN | select.POLLHUP
+        orig_ok_create = fake_ok.create_seqpacket
+
+        def healthy_create(_orig=orig_ok_create, _f=fake_ok, _start=bootstrap_start_ns):
+            sock = _orig()
+            _f.time_ns = _start + entry.BOOTSTRAP_BUDGET_NS - 10_000_000
+            return sock
+
+        fake_ok.create_seqpacket = healthy_create  # type: ignore[method-assign]
+        rc_ok = entry.run_desktop_entry(
+            (),
+            os_port=fake_ok,
+            lifecycle_driver=lambda _ch, _term: fake_ok.time_ns + 10_000_000,
+        )
+        self.assertEqual(rc_ok, entry.EXIT_OK)
+        self.assertEqual(
+            [c for c in fake_ok.calls if c[0] == "connect"],
+            [("connect", entry.SOCKET_PATH)],
+        )
+        self.assertEqual(fake_ok.sent_records, [entry.START_RECORD, expected_ack])
+        self.assertEqual(fake_ok.socket_closes, 1)
+        self.assertEqual(len(fake_ok.closed_fds), len(set(fake_ok.closed_fds)))
+        self.assertEqual(fake_ok.open_fds, {0, 1, 2})
+
 
 class DesktopEntryLinuxOSAdapterTests(unittest.TestCase):
     """Purely doubled inert unit tests for the concrete _LinuxOS adapter."""

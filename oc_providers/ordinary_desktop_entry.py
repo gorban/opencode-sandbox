@@ -1212,15 +1212,15 @@ class _TerminalSession:
         deadline_ns: int,
         check_channel: Callable[[], None],
     ) -> None:
-        self.verify_foreground()
         check_channel()
+        self.verify_foreground()
         self._clock.require_before(deadline_ns)
         tty_fd = self._tty_fd
         _require(tty_fd is not None)
 
         self._os.tcflush_input(tty_fd)
-        self.verify_foreground()
         check_channel()
+        self.verify_foreground()
         self._clock.require_before(deadline_ns)
 
         payload = content + b"\n"
@@ -1228,12 +1228,12 @@ class _TerminalSession:
         written = 0
         total = len(payload)
         while written < total:
-            self.verify_foreground()
             check_channel()
+            self.verify_foreground()
             timeout_ms = self._clock.poll_timeout_ms(deadline_ns)
             ready = self._os.poll_fd(tty_fd, select.POLLOUT, timeout_ms)
-            self.verify_foreground()
             check_channel()
+            self.verify_foreground()
             self._clock.require_before(deadline_ns)
             if ready == 0:
                 continue
@@ -1242,8 +1242,8 @@ class _TerminalSession:
                 and (ready & select.POLLOUT) != 0
             )
             step = self._os.write_fd(tty_fd, view[written:])
-            self.verify_foreground()
             check_channel()
+            self.verify_foreground()
             self._clock.require_before(deadline_ns)
             if step == -1:
                 continue
@@ -1251,8 +1251,8 @@ class _TerminalSession:
             written += step
 
         self._os.tcflush_input(tty_fd)
-        self.verify_foreground()
         check_channel()
+        self.verify_foreground()
         self._clock.require_before(deadline_ns)
 
     def close(self) -> bool:
@@ -1487,6 +1487,9 @@ class DesktopChannel:
         channel: DesktopChannel | None = None
         try:
             sock = os_port.create_seqpacket()
+            signals.check()
+            terminal.verify_foreground()
+            clock.require_before(deadline_ns)
             connected = os_port.connect_nonblocking(sock, SOCKET_PATH)
             while not connected:
                 signals.check()
@@ -1768,8 +1771,8 @@ def _first_display(
     _require(type(words) is tuple and len(words) == 0)
     _require(channel.phase == _ChannelPhase.CONNECTED)
     channel.signals.check()
-    terminal.verify_foreground()
     channel.verify_current()
+    terminal.verify_foreground()
     now_ns = channel.clock.require_before(deadline_ns)
     _require(deadline_ns - now_ns <= BOOTSTRAP_BUDGET_NS)
 

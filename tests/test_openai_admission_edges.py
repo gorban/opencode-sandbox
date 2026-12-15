@@ -1680,6 +1680,106 @@ class MarkedWatcherTests(unittest.TestCase):
         read.assert_not_called()
         self.assertFalse(channel.cancelled.is_set())
 
+    def _check_process_change(self, path, boundary, result):
+        channel = self.channel()
+        claim = self.mark(channel)
+        claim.enter(channel, self.owner, None)
+        outcome = admission._WatcherOutcome()
+        terminal = unittest.mock.Mock()
+        later = []
+        reached = []
+        inherited_lock = unittest.mock.MagicMock()
+
+        def step(name, default):
+            if reached:
+                later.append(name)
+                return default
+            if name != boundary:
+                return default
+            reached.append(name)
+            claim._lock = inherited_lock
+            pid.return_value = claim.pid + 1
+            return result
+
+        def observe(name, default):
+            return lambda *args: step(name, default)
+
+        terminal.attended.side_effect = observe('attended', True)
+        with (contextlib.ExitStack() as stack,
+              patch.object(os, 'getpid', return_value=claim.pid) as pid,
+              patch.object(channel, '_owner_missing', new=observe('owner', False)),
+              patch.object(select, 'select', new=observe('poll', ([channel.reader], [], []))),
+              patch.object(os, 'read', new=observe('read', b'{}\n'))):
+            for label, event in (('cancel', claim.cancelled), ('finish', claim.finished),
+                                 ('completed', outcome.completed), ('failed', outcome.failed)):
+                stack.enter_context(patch.object(event, 'is_set', new=observe(label + '.is_set', False)))
+                stack.enter_context(patch.object(event, 'set', new=observe(label + '.set', None)))
+            if path == 'worker':
+                channel._watch_marked(outcome, claim.finished, claim.cancelled)
+            else:
+                refusal = None
+                try:
+                    if path == 'frame':
+                        channel.read_frame(time.monotonic() + 1)
+                    else:
+                        admission._require_ordinary_window(channel, terminal, time.monotonic() + 1)
+                except LaunchRefusedError as error:
+                    refusal = error.code
+        self.assertEqual(reached, [boundary])
+        self.assertEqual(later, [])
+        self.assertEqual(inherited_lock.mock_calls, [])
+        terminal.attended.assert_not_called()
+        if path != 'worker':
+            self.assertEqual(refusal, 'launch_watcher_unsettled')
+
+    def test_process_change_after_owner_and_poll_returns(self):
+        for path in ('checkpoint', 'frame', 'worker'):
+            for boundary, result in (('owner', False), ('owner', True),
+                                     ('poll', ([], [], [])), ('poll', ([1], [], []))):
+                with self.subTest(path=path, boundary=boundary, result=result):
+                    self._check_process_change(path, boundary, result)
+
+    def test_process_change_after_frame_read(self):
+        for chunk in (b'', b'{', b'{}\n'):
+            with self.subTest(chunk=chunk):
+                self._check_process_change('frame', 'read', chunk)
+
+    def test_foreign_process_cannot_report_frame_error_to_terminal(self):
+        for error in (OSError(), LaunchRefusedError('test', 'test')):
+            channel = self.channel()
+            claim = self.mark(channel)
+
+            def drift(*args):
+                pid.return_value = claim.pid + 1
+                raise error
+
+            with (patch.object(os, 'getpid', return_value=claim.pid) as pid,
+                  patch.object(admission, '_install_signal_handlers', return_value=[]),
+                  patch.object(admission, '_restore_signal_handlers') as restore,
+                  patch.object(os, 'read', side_effect=drift),
+                  patch.object(self.terminal, 'error') as report,
+                  self.assertRaises(LaunchRefusedError)):
+                self.session(channel)
+            report.assert_not_called()
+            restore.assert_not_called()
+            self.assertFalse(claim.cancelled.is_set() or claim.finished.is_set())
+
+    def test_foreign_worker_does_not_publish_on_poll_exception(self):
+        channel = self.channel()
+        claim = self.mark(channel)
+        outcome = admission._WatcherOutcome()
+
+        def drift(*args):
+            pid.return_value = claim.pid + 1
+            raise KeyboardInterrupt()
+
+        with (patch.object(os, 'getpid', return_value=claim.pid) as pid,
+              patch.object(select, 'select', side_effect=drift),
+              patch.object(admission._WatcherOutcome, 'record_failure') as record):
+            channel._watch_marked(outcome, claim.finished, claim.cancelled)
+        record.assert_not_called()
+        self.assertFalse(outcome.completed.is_set() or claim.cancelled.is_set())
+
     def test_process_change_during_take_cannot_lock_or_spend(self):
         channel = self.channel()
         claim = self.mark(channel)
