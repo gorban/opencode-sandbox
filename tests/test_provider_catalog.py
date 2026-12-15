@@ -3567,6 +3567,658 @@ class DesktopEntryLifecycleAndNegativesTests(unittest.TestCase):
         self.assertEqual(len(fake_ok.closed_fds), len(set(fake_ok.closed_fds)))
         self.assertEqual(fake_ok.open_fds, {0, 1, 2})
 
+    def test_fatal_teardown_preservation_and_selinux_type_guards(self):
+        import signal
+        import socket
+        import stat as _stat
+        import struct
+        from unittest.mock import MagicMock
+        from oc_providers import ordinary_desktop_entry as entry
+
+        class _SubStr(str):
+            pass
+
+        class _CustomFatal(BaseException):
+            pass
+
+        # 1. _valid_selinux_context rejects non-str and str subclasses while accepting exact str,
+        # and parse_static_anchor continues to refuse ValueError/UnicodeDecodeError/RecursionError.
+        valid_ctx = f"system_u:system_r:{entry.NODE_CONTEXT_TYPE}:s0"
+        self.assertFalse(entry._valid_selinux_context(None, entry.NODE_CONTEXT_TYPE))
+        self.assertFalse(entry._valid_selinux_context(123, entry.NODE_CONTEXT_TYPE))
+        self.assertFalse(entry._valid_selinux_context(valid_ctx.encode("ascii"), entry.NODE_CONTEXT_TYPE))
+        self.assertFalse(entry._valid_selinux_context(_SubStr(valid_ctx), entry.NODE_CONTEXT_TYPE))
+        self.assertTrue(entry._valid_selinux_context(valid_ctx, entry.NODE_CONTEXT_TYPE))
+        for bad_err in (
+            ValueError("bad"),
+            UnicodeDecodeError("ascii", b"\xff", 0, 1, "bad"),
+            RecursionError("deep"),
+        ):
+            with patch.object(entry.json, "loads", side_effect=bad_err):
+                with self.assertRaises(entry.DesktopEntryRefused):
+                    entry.parse_static_anchor(_FakeDesktopOS.VALID_ANCHOR_BYTES)
+
+        # 2. _SignalGuard.restore finishes every signal restoration and propagates first fatal BaseException.
+        for first_exc, second_exc in (
+            (SystemExit(71), SystemExit(72)),
+            (_CustomFatal("sig-first"), _CustomFatal("sig-second")),
+        ):
+            fake_sig = _FakeDesktopOS()
+            guard = entry._SignalGuard(fake_sig)
+            guard.install()
+            orig_set = fake_sig.setsignal
+            restored: list[int] = []
+
+            def fault_restore(sig, handler, _orig=orig_set, _e1=first_exc, _e2=second_exc, _log=restored):
+                _log.append(sig)
+                if sig == signal.SIGTSTP:
+                    raise _e1
+                if sig == signal.SIGTTOU:
+                    raise _e2
+                return _orig(sig, handler)
+
+            fake_sig.setsignal = fault_restore  # type: ignore[method-assign]
+            with self.assertRaises(type(first_exc)) as caught:
+                guard.restore()
+            self.assertIs(caught.exception, first_exc)
+            self.assertEqual(restored, list(reversed(entry.CATCH_SIGNALS)))
+            self.assertFalse(guard._teardown)
+            self.assertEqual(fake_sig.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+
+        # 3. _SignalGuard.install preserves primary fatal BaseException when rollback hits secondary SystemExit.
+        fake_inst = _FakeDesktopOS()
+        guard_inst = entry._SignalGuard(fake_inst)
+        orig_inst_set = fake_inst.setsignal
+        primary_inst = _CustomFatal("install-primary")
+        inst_calls = 0
+        inst_restored: list[int] = []
+
+        def fault_inst(sig, handler, _orig=orig_inst_set):
+            nonlocal inst_calls
+            if handler != signal.SIG_DFL:
+                inst_calls += 1
+                if inst_calls == 4:
+                    raise primary_inst
+                return _orig(sig, handler)
+            inst_restored.append(sig)
+            if sig == signal.SIGTSTP:
+                raise SystemExit(73)
+            return _orig(sig, handler)
+
+        fake_inst.setsignal = fault_inst  # type: ignore[method-assign]
+        with self.assertRaises(_CustomFatal) as caught_inst:
+            guard_inst.install()
+        self.assertIs(caught_inst.exception, primary_inst)
+        self.assertEqual(inst_restored, [signal.SIGCONT, signal.SIGTSTP, signal.SIGTTOU, signal.SIGTTIN])
+        self.assertEqual(fake_inst.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+
+        # 4. _dispose_fds closes all remaining FDs and propagates first fatal BaseException,
+        # including when an earlier FD raised KeyboardInterrupt.
+        port_fd = entry._LinuxOS()
+        closed_fds: list[int] = []
+        first_fd_exc = SystemExit(81)
+
+        def fault_close_fd(fd: int) -> bool:
+            closed_fds.append(fd)
+            if fd == 11:
+                raise first_fd_exc
+            if fd == 12:
+                raise _CustomFatal("second-fd")
+            return True
+
+        with patch.object(port_fd, "close_fd", side_effect=fault_close_fd):
+            with self.assertRaises(SystemExit) as caught_fd:
+                entry._dispose_fds(port_fd, [11, 12, 13])
+            self.assertIs(caught_fd.exception, first_fd_exc)
+        self.assertEqual(closed_fds, [11, 12, 13])
+
+        ki_then_fatal_fds: list[int] = []
+        ki_recorded: list[BaseException] = []
+        port_fd._on_interrupt = ki_recorded.append
+        fatal_after_ki = SystemExit(810)
+
+        def fault_ki_then_fatal(fd: int) -> bool:
+            ki_then_fatal_fds.append(fd)
+            if fd == 21:
+                raise KeyboardInterrupt()
+            if fd == 22:
+                raise fatal_after_ki
+            return True
+
+        with patch.object(port_fd, "close_fd", side_effect=fault_ki_then_fatal):
+            with self.assertRaises(SystemExit) as caught_kf:
+                entry._dispose_fds(port_fd, [21, 22, 23])
+            self.assertIs(caught_kf.exception, fatal_after_ki)
+        port_fd._on_interrupt = None
+        self.assertEqual(ki_then_fatal_fds, [21, 22, 23])
+        self.assertTrue(any(isinstance(e, KeyboardInterrupt) for e in ki_recorded))
+
+        # 5. recv_seqpacket SCM_RIGHTS disposal closes every FD once:
+        # - non-fatal primary + fatal secondary => fatal propagates (never swallowed into 128+sig)
+        # - fatal primary + fatal secondary => primary fatal identity preserved
+        for first_r, second_r, expected_r in (
+            (entry.DesktopEntryInterrupted(signal.SIGTTIN), SystemExit(82), None),
+            (_CustomFatal("rights-first"), SystemExit(83), "first"),
+        ):
+            mock_sock = MagicMock()
+            mock_sock.recvmsg.return_value = (
+                b"z",
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("=3i", 61, 62, 63))],
+                0,
+                None,
+            )
+            r_closed: list[int] = []
+
+            def fault_rights(fd: int, _e1=first_r, _e2=second_r, _log=r_closed) -> bool:
+                _log.append(fd)
+                if fd == 61:
+                    raise _e1
+                if fd == 62:
+                    raise _e2
+                return True
+
+            expected_exc = first_r if expected_r == "first" else second_r
+            with patch.object(port_fd, "close_fd", side_effect=fault_rights):
+                with self.assertRaises(type(expected_exc)) as caught_r:
+                    port_fd.recv_seqpacket(mock_sock, 8)
+                self.assertIs(caught_r.exception, expected_exc)
+            self.assertEqual(r_closed, [61, 62, 63])
+
+        # 6. DesktopChannel.verify_current path-swap closes fresh_fds:
+        # - non-fatal DesktopEntryRefused + secondary SystemExit => SystemExit propagates
+        # - non-fatal DesktopEntryRefused + secondary KeyboardInterrupt => DesktopEntryRefused preserved
+        # - primary _CustomFatal + secondary SystemExit => primary _CustomFatal preserved
+        for mode in ("refused_then_fatal", "refused_then_ki", "fatal_then_fatal"):
+            fake_vc = _FakeDesktopOS()
+            clock_vc = entry._MonotonicClock(fake_vc.boottime_ns)
+            sig_vc = entry._SignalGuard(fake_vc)
+            sig_vc.install()
+            proc_vc = entry._ProcAnchor.open(fake_vc)
+            anchor_vc = entry.read_anchored_static_anchor(fake_vc, proc_vc)
+            term_vc = entry._TerminalSession.open(fake_vc, proc_vc, clock_vc, sig_vc)
+            chan_vc = entry.DesktopChannel.connect(
+                fake_vc, proc_vc, clock_vc, sig_vc, anchor_vc, term_vc,
+                fake_vc.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+            )
+            orig_vc_open = fake_vc.open_path
+            vc_armed = False
+
+            def swap_sock_on_reopen(name: str, flags: int, *, dir_fd: int | None = None, _f=fake_vc, _orig=orig_vc_open):
+                nonlocal vc_armed
+                if name == entry.SOCKET_LEAF:
+                    vc_armed = True
+                    _f.stats[entry.SOCKET_PATH] = _FakeStat(
+                        dev=40,
+                        ino=999999,
+                        mode=_stat.S_IFSOCK | 0o620,
+                        uid=0,
+                        gid=1042,
+                        nlink=1,
+                    )
+                return _orig(name, flags, dir_fd=dir_fd)
+
+            orig_vc_close = fake_vc.close_fd
+            vc_raised = False
+            vc_sec_exc: BaseException = KeyboardInterrupt() if mode == "refused_then_ki" else SystemExit(84)
+
+            def vc_close_fd(fd: int, _f=fake_vc, _orig=orig_vc_close, _sec=vc_sec_exc) -> bool:
+                nonlocal vc_raised
+                path_for_fd = _f.fd_path.get(fd)
+                ok = _orig(fd)
+                if vc_armed and not vc_raised and path_for_fd == entry.SOCKET_PATH:
+                    vc_raised = True
+                    raise _sec
+                return ok
+
+            fake_vc.open_path = swap_sock_on_reopen  # type: ignore[method-assign]
+            fake_vc.close_fd = vc_close_fd  # type: ignore[method-assign]
+            if mode == "fatal_then_fatal":
+                vc_primary = _CustomFatal("verify-primary")
+                orig_require = entry._require
+                with patch.object(entry, "_require", side_effect=lambda cond, _orig=orig_require: (_ for _ in ()).throw(vc_primary) if vc_armed else _orig(cond)):
+                    with self.assertRaises(_CustomFatal) as caught_vc:
+                        chan_vc.verify_current()
+                    self.assertIs(caught_vc.exception, vc_primary)
+            elif mode == "refused_then_fatal":
+                with self.assertRaises(SystemExit) as caught_vc:
+                    chan_vc.verify_current()
+                self.assertIs(caught_vc.exception, vc_sec_exc)
+            else:
+                with self.assertRaises(entry.DesktopEntryRefused):
+                    chan_vc.verify_current()
+            self.assertTrue(vc_raised)
+            fake_vc.open_path = orig_vc_open  # type: ignore[method-assign]
+            fake_vc.close_fd = orig_vc_close  # type: ignore[method-assign]
+            chan_vc.close()
+            term_vc.close()
+            proc_vc.close()
+            sig_vc.restore()
+            self.assertEqual(fake_vc.open_fds, {0, 1, 2})
+
+        # 6b. Partial connect rollback:
+        # - primary _CustomFatal + secondary SystemExit in close_socket => preserves primary & closes all FDs
+        # - non-fatal refusal + fatal pidfd/sock/channel disposal => closes all remaining FDs & propagates fatal
+        # - non-fatal refusal + KeyboardInterrupt in close_socket => records sticky SIGINT (exit 130)
+        fake_pc = _FakeDesktopOS()
+        clock_pc = entry._MonotonicClock(fake_pc.boottime_ns)
+        sig_pc = entry._SignalGuard(fake_pc)
+        sig_pc.install()
+        proc_pc = entry._ProcAnchor.open(fake_pc)
+        anchor_pc = entry.read_anchored_static_anchor(fake_pc, proc_pc)
+        term_pc = entry._TerminalSession.open(fake_pc, proc_pc, clock_pc, sig_pc)
+        pc_primary = _CustomFatal("connect-primary")
+        orig_pc_fstatfs = fake_pc.fstatfs_type
+        pc_sock_hook_ran = False
+
+        def fail_pc_pidfd(fd: int, _orig=orig_pc_fstatfs, _f=fake_pc):
+            if fd == _f._pidfd:
+                raise pc_primary
+            return _orig(fd)
+
+        def pc_close_sock(_f):
+            nonlocal pc_sock_hook_ran
+            pc_sock_hook_ran = True
+            raise SystemExit(840)
+
+        fake_pc.fstatfs_type = fail_pc_pidfd  # type: ignore[method-assign]
+        fake_pc.on_close_socket = pc_close_sock
+        with self.assertRaises(_CustomFatal) as caught_pc:
+            entry.DesktopChannel.connect(
+                fake_pc, proc_pc, clock_pc, sig_pc, anchor_pc, term_pc,
+                fake_pc.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+            )
+        self.assertIs(caught_pc.exception, pc_primary)
+        self.assertTrue(pc_sock_hook_ran)
+        if fake_pc._sock is not None:
+            fake_pc.open_fds.discard(fake_pc._sock._fd)
+        term_pc.close()
+        proc_pc.close()
+        sig_pc.restore()
+        self.assertEqual(fake_pc.open_fds, {0, 1, 2})
+
+        # Also cover primary fatal before socket creation (sock is None) and after channel creation (channel is not None).
+        for fatal_stage in ("before_sock", "after_channel"):
+            fake_ps = _FakeDesktopOS()
+            clock_ps = entry._MonotonicClock(fake_ps.boottime_ns)
+            sig_ps = entry._SignalGuard(fake_ps)
+            sig_ps.install()
+            proc_ps = entry._ProcAnchor.open(fake_ps)
+            anchor_ps = entry.read_anchored_static_anchor(fake_ps, proc_ps)
+            term_ps = entry._TerminalSession.open(fake_ps, proc_ps, clock_ps, sig_ps)
+            ps_primary = _CustomFatal(f"connect-{fatal_stage}")
+            if fatal_stage == "before_sock":
+                fake_ps.create_seqpacket = lambda _e=ps_primary: (_ for _ in ()).throw(_e)  # type: ignore[method-assign]
+            else:
+                ps_hits = 0
+
+                def fail_after_channel(_f, _e=ps_primary):
+                    nonlocal ps_hits
+                    ps_hits += 1
+                    if ps_hits == 2:
+                        raise _e
+
+                fake_ps.on_verify_hook = fail_after_channel
+                fake_ps.on_close_socket = lambda _f: (_ for _ in ()).throw(SystemExit(845))
+            with self.assertRaises(_CustomFatal) as caught_ps:
+                entry.DesktopChannel.connect(
+                    fake_ps, proc_ps, clock_ps, sig_ps, anchor_ps, term_ps,
+                    fake_ps.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+                )
+            self.assertIs(caught_ps.exception, ps_primary)
+            if fatal_stage == "after_channel" and fake_ps._sock is not None:
+                fake_ps.open_fds.discard(fake_ps._sock._fd)
+            term_ps.close()
+            proc_ps.close()
+            sig_ps.restore()
+            self.assertEqual(fake_ps.open_fds, {0, 1, 2})
+
+        for pc_fault_target in ("pidfd", "sock", "channel"):
+            fake_pn = _FakeDesktopOS()
+            clock_pn = entry._MonotonicClock(fake_pn.boottime_ns)
+            sig_pn = entry._SignalGuard(fake_pn)
+            sig_pn.install()
+            proc_pn = entry._ProcAnchor.open(fake_pn)
+            anchor_pn = entry.read_anchored_static_anchor(fake_pn, proc_pn)
+            term_pn = entry._TerminalSession.open(fake_pn, proc_pn, clock_pn, sig_pn)
+            pn_fatal = SystemExit(841)
+            if pc_fault_target == "channel":
+                pn_hits = 0
+
+                def fail_pn_channel(_f):
+                    nonlocal pn_hits
+                    pn_hits += 1
+                    if pn_hits == 2:
+                        raise entry.DesktopEntryRefused()
+
+                fake_pn.on_verify_hook = fail_pn_channel
+                fake_pn.on_close_socket = lambda _f, _e=pn_fatal: (_ for _ in ()).throw(_e)
+            else:
+                orig_pn_fstatfs = fake_pn.fstatfs_type
+                fake_pn.fstatfs_type = lambda fd, _o=orig_pn_fstatfs, _f=fake_pn: (  # type: ignore[method-assign]
+                    (_ for _ in ()).throw(entry.DesktopEntryRefused()) if fd == _f._pidfd else _o(fd)
+                )
+                if pc_fault_target == "pidfd":
+                    orig_pn_close = fake_pn.close_fd
+                    fake_pn.close_fd = lambda fd, _o=orig_pn_close, _f=fake_pn, _e=pn_fatal: (  # type: ignore[method-assign]
+                        (_o(fd), (_ for _ in ()).throw(_e))[1] if fd == _f._pidfd else _o(fd)
+                    )
+                else:
+                    fake_pn.on_close_socket = lambda _f, _e=pn_fatal: (_ for _ in ()).throw(_e)
+            with self.assertRaises(SystemExit) as caught_pn:
+                entry.DesktopChannel.connect(
+                    fake_pn, proc_pn, clock_pn, sig_pn, anchor_pn, term_pn,
+                    fake_pn.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+                )
+            self.assertIs(caught_pn.exception, pn_fatal)
+            if pc_fault_target in ("sock", "channel") and fake_pn._sock is not None:
+                fake_pn.open_fds.discard(fake_pn._sock._fd)
+            term_pn.close()
+            proc_pn.close()
+            sig_pn.restore()
+            self.assertEqual(fake_pn.open_fds, {0, 1, 2})
+
+        # Partial connect non-fatal refusal + KeyboardInterrupt in close_socket latches sticky SIGINT (130).
+        fake_pki = _FakeDesktopOS()
+        orig_pki_fstatfs = fake_pki.fstatfs_type
+        fake_pki.fstatfs_type = lambda fd, _o=orig_pki_fstatfs, _f=fake_pki: (  # type: ignore[method-assign]
+            (_ for _ in ()).throw(entry.DesktopEntryRefused()) if fd == _f._pidfd else _o(fd)
+        )
+        fake_pki.on_close_socket = lambda _f: (_ for _ in ()).throw(KeyboardInterrupt())
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_pki), 128 + signal.SIGINT)
+        if fake_pki._sock is not None:
+            fake_pki.open_fds.discard(fake_pki._sock._fd)
+        self.assertEqual(fake_pki.open_fds, {0, 1, 2})
+
+        # await_final_disposition close_socket KeyboardInterrupt latches sticky SIGINT (130), not 64.
+        raw_disp_ki, _, _ = self._sample_display_packet()
+        fake_final_ki = _FakeDesktopOS()
+        fake_final_ki.recv_queue = [(raw_disp_ki, False, 0), (entry.FINAL_COMPLETED, False, 0)]
+        fake_final_ki.queued_poll_event = 0x001
+        fake_final_ki.on_close_socket = lambda _f: (_ for _ in ()).throw(KeyboardInterrupt())
+        rc_final_ki = entry.run_desktop_entry(
+            (),
+            os_port=fake_final_ki,
+            lifecycle_driver=lambda _ch, _term: fake_final_ki.time_ns + 10_000_000,
+        )
+        self.assertEqual(rc_final_ki, 128 + signal.SIGINT)
+        if fake_final_ki._sock is not None:
+            fake_final_ki.open_fds.discard(fake_final_ki._sock._fd)
+        self.assertEqual(fake_final_ki.open_fds, {0, 1, 2})
+
+        # 6c. Raw-FD helpers (_read_fdinfo_from, _ProcAnchor.verify, read_anchored_static_anchor recheck_fd)
+        # preserve primary fatal BaseException and KI->SIGTERM precedence when close_fd faults.
+        fake_raw = _FakeDesktopOS()
+        proc_raw = entry._ProcAnchor.open(fake_raw)
+        raw_fatal = _CustomFatal("fdinfo-primary")
+        orig_raw_close = fake_raw.close_fd
+        raw_closed_faulted = False
+
+        def raw_close_fault(fd: int) -> bool:
+            nonlocal raw_closed_faulted
+            ok = orig_raw_close(fd)
+            if not raw_closed_faulted:
+                raw_closed_faulted = True
+                raise SystemExit(842)
+            return ok
+
+        fake_raw.close_fd = raw_close_fault  # type: ignore[method-assign]
+        with patch.object(fake_raw, "read_bounded", side_effect=raw_fatal):
+            with self.assertRaises(_CustomFatal) as caught_raw:
+                entry._ProcAnchor._read_fdinfo_from(fake_raw, proc_raw._fd, proc_raw._fd)  # type: ignore[arg-type]
+            self.assertIs(caught_raw.exception, raw_fatal)
+        self.assertTrue(raw_closed_faulted)
+        fake_raw.close_fd = orig_raw_close  # type: ignore[method-assign]
+
+        # _ProcAnchor.verify: primary fatal preserved when reopen close_fd raises secondary SystemExit.
+        verify_fatal = _CustomFatal("verify-reopen-primary")
+        verify_reopen_closed = False
+
+        def verify_close_fault(fd: int) -> bool:
+            nonlocal verify_reopen_closed
+            path_for_fd = fake_raw.fd_path.get(fd)
+            ok = orig_raw_close(fd)
+            if path_for_fd == "/proc" and not verify_reopen_closed:
+                verify_reopen_closed = True
+                raise SystemExit(843)
+            return ok
+
+        fake_raw.close_fd = verify_close_fault  # type: ignore[method-assign]
+        with patch.object(entry._ProcAnchor, "_read_fdinfo_from", side_effect=verify_fatal):
+            with self.assertRaises(_CustomFatal) as caught_vrf:
+                proc_raw.verify()
+            self.assertIs(caught_vrf.exception, verify_fatal)
+        self.assertTrue(verify_reopen_closed)
+        fake_raw.close_fd = orig_raw_close  # type: ignore[method-assign]
+
+        # read_anchored_static_anchor recheck_fd: KI->SIGTERM during recheck_fd close_fd preserves SIGINT (130).
+        fake_rk = _FakeDesktopOS()
+        orig_rk_open = fake_rk.open_path
+        orig_rk_close = fake_rk.close_fd
+        rk_recheck_fd: int | None = None
+        rk_sigterm_fired = False
+
+        def rk_open(name: str, flags: int, *, dir_fd: int | None = None):
+            nonlocal rk_recheck_fd
+            fd = orig_rk_open(name, flags, dir_fd=dir_fd)
+            if name == "interaction-v1.json" and (flags & entry.os.O_PATH):
+                rk_recheck_fd = fd
+            return fd
+
+        orig_rk_fstat = fake_rk.fstat
+
+        def rk_fstat(fd: int):
+            if rk_recheck_fd is not None and fd == rk_recheck_fd:
+                raise KeyboardInterrupt()
+            return orig_rk_fstat(fd)
+
+        def rk_close(fd: int) -> bool:
+            nonlocal rk_sigterm_fired
+            ok = orig_rk_close(fd)
+            if rk_recheck_fd is not None and fd == rk_recheck_fd and not rk_sigterm_fired:
+                rk_sigterm_fired = True
+                fake_rk.signal_handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return ok
+
+        fake_rk.open_path = rk_open  # type: ignore[method-assign]
+        fake_rk.fstat = rk_fstat  # type: ignore[method-assign]
+        fake_rk.close_fd = rk_close  # type: ignore[method-assign]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_rk), 128 + signal.SIGINT)
+        self.assertTrue(rk_sigterm_fired)
+        self.assertEqual(fake_rk.open_fds, {0, 1, 2})
+
+        proc_raw.close()
+        self.assertEqual(fake_raw.open_fds, {0, 1, 2})
+
+        # 7. DesktopChannel.close and DesktopInteractionClient.close finish remaining disposals,
+        # propagate fatal BaseException, and stay idempotent on second close() / restore().
+        fake_ch = _FakeDesktopOS()
+        clock_ch = entry._MonotonicClock(fake_ch.boottime_ns)
+        sig_ch = entry._SignalGuard(fake_ch)
+        sig_ch.install()
+        proc_ch = entry._ProcAnchor.open(fake_ch)
+        anchor_ch = entry.read_anchored_static_anchor(fake_ch, proc_ch)
+        term_ch = entry._TerminalSession.open(fake_ch, proc_ch, clock_ch, sig_ch)
+        chan_ch = entry.DesktopChannel.connect(
+            fake_ch, proc_ch, clock_ch, sig_ch, anchor_ch, term_ch,
+            fake_ch.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+        )
+        chan_exc = SystemExit(85)
+        fake_ch.on_close_socket = lambda _f: (_ for _ in ()).throw(chan_exc)
+        with self.assertRaises(SystemExit) as caught_ch:
+            chan_ch.close()
+        self.assertIs(caught_ch.exception, chan_exc)
+        closed_after_first = list(fake_ch.closed_fds)
+        self.assertTrue(chan_ch.close())
+        self.assertEqual(fake_ch.closed_fds, closed_after_first)
+        if fake_ch._sock is not None:
+            fake_ch.open_fds.discard(fake_ch._sock._fd)
+        term_ch.close()
+        proc_ch.close()
+        sig_ch.restore()
+        sig_ch.restore()
+        self.assertEqual(fake_ch.open_fds, {0, 1, 2})
+
+        fake_cl = _FakeDesktopOS()
+        clock_cl = entry._MonotonicClock(fake_cl.boottime_ns)
+        sig_cl = entry._SignalGuard(fake_cl)
+        sig_cl.install()
+        proc_cl = entry._ProcAnchor.open(fake_cl)
+        anchor_cl = entry.read_anchored_static_anchor(fake_cl, proc_cl)
+        term_cl = entry._TerminalSession.open(fake_cl, proc_cl, clock_cl, sig_cl)
+        chan_cl = entry.DesktopChannel.connect(
+            fake_cl, proc_cl, clock_cl, sig_cl, anchor_cl, term_cl,
+            fake_cl.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+        )
+        client_cl = entry.DesktopInteractionClient(chan_cl, term_cl)
+        cl_exc1 = SystemExit(86)
+        cl_exc2 = SystemExit(87)
+        term_closed_flag = False
+        orig_term_close = term_cl.close
+
+        def fault_term_close():
+            nonlocal term_closed_flag
+            term_closed_flag = True
+            orig_term_close()
+            raise cl_exc2
+
+        fake_cl.on_close_socket = lambda _f: (_ for _ in ()).throw(cl_exc1)
+        term_cl.close = fault_term_close  # type: ignore[method-assign]
+        with self.assertRaises(SystemExit) as caught_cl:
+            client_cl.close()
+        self.assertIs(caught_cl.exception, cl_exc1)
+        self.assertTrue(term_closed_flag)
+        if fake_cl._sock is not None:
+            fake_cl.open_fds.discard(fake_cl._sock._fd)
+        proc_cl.close()
+        sig_cl.restore()
+        self.assertEqual(fake_cl.open_fds, {0, 1, 2})
+
+        # DesktopInteractionClient.close: non-fatal channel close error re-raises when terminal close
+        # succeeds, and lets fatal terminal close propagate when terminal close raises SystemExit.
+        for tm_raises_fatal in (False, True):
+            fake_cl2 = _FakeDesktopOS()
+            clock_cl2 = entry._MonotonicClock(fake_cl2.boottime_ns)
+            sig_cl2 = entry._SignalGuard(fake_cl2)
+            sig_cl2.install()
+            proc_cl2 = entry._ProcAnchor.open(fake_cl2)
+            anchor_cl2 = entry.read_anchored_static_anchor(fake_cl2, proc_cl2)
+            term_cl2 = entry._TerminalSession.open(fake_cl2, proc_cl2, clock_cl2, sig_cl2)
+            chan_cl2 = entry.DesktopChannel.connect(
+                fake_cl2, proc_cl2, clock_cl2, sig_cl2, anchor_cl2, term_cl2,
+                fake_cl2.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+            )
+            client_cl2 = entry.DesktopInteractionClient(chan_cl2, term_cl2)
+            orig_ch2_close = chan_cl2.close
+            orig_tm2_close = term_cl2.close
+            ch2_err = RuntimeError("channel-nonfatal")
+            tm2_fatal = SystemExit(870)
+
+            def ch2_nonfatal(_o=orig_ch2_close, _e=ch2_err):
+                _o()
+                raise _e
+
+            def tm2_raise_fatal(_o=orig_tm2_close, _e=tm2_fatal):
+                _o()
+                raise _e
+
+            chan_cl2.close = ch2_nonfatal  # type: ignore[method-assign]
+            if tm_raises_fatal:
+                term_cl2.close = tm2_raise_fatal  # type: ignore[method-assign]
+                with self.assertRaises(SystemExit) as caught_cl2:
+                    client_cl2.close()
+                self.assertIs(caught_cl2.exception, tm2_fatal)
+            else:
+                with self.assertRaises(RuntimeError) as caught_cl2:
+                    client_cl2.close()
+                self.assertIs(caught_cl2.exception, ch2_err)
+            proc_cl2.close()
+            sig_cl2.restore()
+            self.assertEqual(fake_cl2.open_fds, {0, 1, 2})
+
+        # 8. run_desktop_entry finally:
+        # - propagates fatal teardown BaseException on non-fatal exit (return / interrupted / KI / Exception)
+        #   with zero leaked FDs and zero double-closes
+        # - propagates fatal signals.restore() BaseException when resource disposal succeeds
+        # - preserves primary fatal BaseException when secondary fatal BaseExceptions occur during teardown
+        raw_disp, _, _ = self._sample_display_packet()
+        for nonfatal_exc in (
+            None,
+            entry.DesktopEntryInterrupted(signal.SIGTTOU),
+            KeyboardInterrupt(),
+            RuntimeError("boom"),
+        ):
+            teardown_exc = SystemExit(88)
+            fake_td = _FakeDesktopOS()
+            fake_td.recv_queue = [(raw_disp, False, 0)]
+            orig_td_client_close = entry.DesktopInteractionClient.close
+            orig_proc_close = entry._ProcAnchor.close
+            proc_closed_td = False
+
+            def td_client_close(self_cl, _orig=orig_td_client_close, _e=teardown_exc):
+                _orig(self_cl)
+                raise _e
+
+            def track_proc_close(self_proc, _orig=orig_proc_close):
+                nonlocal proc_closed_td
+                proc_closed_td = True
+                return _orig(self_proc)
+
+            boot_ctx = (
+                patch.object(entry.DesktopInteractionClient, "bootstrap", side_effect=nonfatal_exc)
+                if nonfatal_exc is not None
+                else patch.object(entry.DesktopInteractionClient, "bootstrap", entry.DesktopInteractionClient.bootstrap)
+            )
+            with boot_ctx, \
+                    patch.object(entry.DesktopInteractionClient, "close", td_client_close), \
+                    patch.object(entry._ProcAnchor, "close", track_proc_close), \
+                    patch.object(entry._SignalGuard, "restore", side_effect=SystemExit(89)) as mock_restore:
+                with self.assertRaises(SystemExit) as caught_td:
+                    entry.run_desktop_entry((), os_port=fake_td)
+                self.assertIs(caught_td.exception, teardown_exc)
+            self.assertTrue(proc_closed_td)
+            mock_restore.assert_called_once()
+            self.assertEqual(fake_td.open_fds, {0, 1, 2})
+            self.assertEqual(len(fake_td.closed_fds), len(set(fake_td.closed_fds)))
+
+        # Resource disposal succeeds, signals.restore() raises fatal SystemExit => propagates cleanly.
+        fake_rs = _FakeDesktopOS()
+        fake_rs.recv_queue = [(raw_disp, False, 0)]
+        restore_fatal = SystemExit(890)
+        with patch.object(entry._SignalGuard, "restore", side_effect=restore_fatal) as mock_rs:
+            with self.assertRaises(SystemExit) as caught_rs:
+                entry.run_desktop_entry((), os_port=fake_rs)
+            self.assertIs(caught_rs.exception, restore_fatal)
+        mock_rs.assert_called_once()
+        self.assertEqual(fake_rs.open_fds, {0, 1, 2})
+
+        for primary_fatal in (SystemExit(90), _CustomFatal("main-primary")):
+            fake_pf = _FakeDesktopOS()
+            fake_pf.recv_queue = [(raw_disp, False, 0)]
+            orig_pf_client_close = entry.DesktopInteractionClient.close
+            orig_pf_proc_close = entry._ProcAnchor.close
+            pf_proc_closed = False
+
+            def pf_client_close(self_cl):
+                orig_pf_client_close(self_cl)
+                raise SystemExit(91)
+
+            def pf_proc_close(self_pr):
+                nonlocal pf_proc_closed
+                pf_proc_closed = True
+                return orig_pf_proc_close(self_pr)
+
+            with patch.object(entry.DesktopInteractionClient, "bootstrap", side_effect=primary_fatal), \
+                    patch.object(entry.DesktopInteractionClient, "close", pf_client_close), \
+                    patch.object(entry._ProcAnchor, "close", pf_proc_close), \
+                    patch.object(entry._SignalGuard, "restore", side_effect=SystemExit(92)) as mock_pf_restore:
+                with self.assertRaises(type(primary_fatal)) as caught_pf:
+                    entry.run_desktop_entry((), os_port=fake_pf)
+                self.assertIs(caught_pf.exception, primary_fatal)
+            self.assertTrue(pf_proc_closed)
+            mock_pf_restore.assert_called_once()
+            self.assertEqual(fake_pf.open_fds, {0, 1, 2})
+            self.assertEqual(len(fake_pf.closed_fds), len(set(fake_pf.closed_fds)))
+
 
 class DesktopEntryLinuxOSAdapterTests(unittest.TestCase):
     """Purely doubled inert unit tests for the concrete _LinuxOS adapter."""

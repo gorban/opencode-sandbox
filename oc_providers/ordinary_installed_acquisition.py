@@ -486,7 +486,7 @@ class _CurrentnessState:
     ) -> bytes | None:
         if (
             self.phase is not _ControlPhase.PARENT_CALLBACK_RETURNED or approval is not self._approval
-            or not self._live(sent_at) or not sent_at < self._cutoff or nonce == self._current["challenge_nonce"]
+            or not self._live(sent_at) or sent_at >= self._cutoff or nonce == self._current["challenge_nonce"]
         ):
             self.refuse()
             return None
@@ -1219,15 +1219,18 @@ def _acquire_peer_pidfd(
         receipt = native_pidfd(connect_fd)
     except BaseException as error:
         _recover_peer_receipt(native_pidfd, protected, custody, error)
-        return None
+        if isinstance(error, Exception):
+            return None
+        error.__cause__, error.__suppress_context__ = None, True  # What `raise error from None` set
+        raise
     return _claim_peer_receipt(receipt, protected, custody)
 
 
 def _recover_peer_receipt(holder, protected, custody, primary):
-    # E6 relinquishes a receipt once, on normal return OR this synchronous unwind.
+    # E6 relinquishes a receipt once, on normal return OR this synchronous unwind. An interruption here is raised only
+    # behind an ordinary primary failure; an interrupted primary outranks it and is re-raised by the caller.
     from .ordinary_issuer_peer import _BoundPeerfd
 
-    secondary = None
     try:
         if type(holder) is not _BoundPeerfd:
             custody.quarantine()
@@ -1235,10 +1238,12 @@ def _recover_peer_receipt(holder, protected, custody, primary):
             pin = _claim_peer_receipt(holder._take_receipt(), protected, custody)
             if pin is not None:
                 _retire_bootstrap_pin(pin, custody)
-    except BaseException as error:
+    except BaseException as secondary:
         custody.quarantine()
-        secondary = error
-    _raise_first_interruption(primary, secondary)
+        if isinstance(primary, Exception) and not isinstance(secondary, Exception):
+            secondary.__context__ = primary  # The deferred re-raise ran in the primary's handler.
+            secondary.__cause__, secondary.__suppress_context__ = None, True  # What `raise secondary from None` set
+            raise
 
 
 def _claim_peer_receipt(receipt, protected, custody):
@@ -4394,7 +4399,10 @@ class _RemoteEntryCurrentness:
             try:
                 self._join_monitor()
             except BaseException as joined:
-                _raise_first_interruption(error, joined)
+                _raise_first_interruption(error)  # The wake's interruption outranks the join's failure
+                if not isinstance(joined, Exception):
+                    joined.__cause__, joined.__suppress_context__ = None, True  # What `raise joined from None` set
+                    raise
             raise
         self._join_monitor()
 
@@ -4617,13 +4625,23 @@ class _InstalledAcquisition:
         _issuer_check(type(owned.bridge) is _RemoteEntryCurrentness and candidate.currentness is owned.bridge)
         _issuer_check(owned.bridge._binding is self._binding and owned.bridge._custody is self._custody)
 
-    def _retire_unreturned(self, owned) -> BaseException | None:
-        # The failure, if any, is returned as acquire's cleanup error rather than raised.
+    def _retire_unreturned(self, owned, primary) -> BaseException | None:
+        # The failure, if any, is returned as acquire's cleanup error rather than raised, unless it is an interruption
+        # with nothing ahead of it (R5): no chronological bridge record and no interrupted primary failure.
         try:
             owned.retire(self._custody)
         except BaseException as error:
+            if not isinstance(error, Exception) and self._nothing_ahead(owned, primary):
+                self._active = False
+                error.__cause__, error.__suppress_context__ = None, True  # What `raise error from None` set
+                raise
             return error
         return None
+
+    @staticmethod
+    def _nothing_ahead(owned, primary) -> bool:
+        record = owned.bridge._first_interruption if type(owned.bridge) is _RemoteEntryCurrentness else None
+        return all(item is None or isinstance(item, Exception) for item in (record, primary))
 
     def acquire(self, argv: tuple[str, ...], /) -> _BootstrapHandoff:
         owned = self._claim()
@@ -4638,16 +4656,28 @@ class _InstalledAcquisition:
             owned.bridge._returned = True
             handoff = candidate
         except BaseException as error:
+            if not self._is_creator() and (
+                not isinstance(error, Exception) or isinstance(error, OrdinaryInstalledClientCloseUncertain)
+            ):
+                # A foreign unwind retires nothing and reads no bridge record, so this failure is due at once.
+                error.__cause__, error.__suppress_context__ = None, True  # What `raise primary from None` set
+                raise
             primary = error
             if type(owned.bridge) is _RemoteEntryCurrentness and self._is_creator():
                 owned.bridge._note_first(error)  # Behind anything its monitor recorded first
         finally:
             if self._is_creator():
                 if handoff is None:
-                    cleanup = self._retire_unreturned(owned)
+                    cleanup = self._retire_unreturned(owned, primary)
                 self._active = False
+        if handoff is None:
+            self._raise_unreturned(owned, primary, cleanup)
+        _issuer_check(self._is_creator() and handoff is not None)
+        return handoff
+
+    def _raise_unreturned(self, owned, primary, cleanup) -> None:
         # R5: a failed acquire reports its bridge's chronological first interruption ahead of the primary failure.
-        record = (owned.bridge._first_interruption if handoff is None and self._is_creator()
+        record = (owned.bridge._first_interruption if self._is_creator()
                   and type(owned.bridge) is _RemoteEntryCurrentness else None)
         _raise_first_interruption(record, primary, cleanup)
         if isinstance(primary, OrdinaryInstalledClientCloseUncertain):
@@ -4655,8 +4685,6 @@ class _InstalledAcquisition:
         if cleanup is not None and not isinstance(cleanup, OrdinaryInstalledClientTerminalUncertain):
             self._custody.quarantine()
             raise OrdinaryInstalledClientCloseUncertain() from None
-        _issuer_check(self._is_creator() and handoff is not None)
-        return handoff
 
     def _final_checkpoint(self, owned):
         # R16: the final checkpoint and the handed-off bridge keep one clock. R17: the owner checks run first, outside

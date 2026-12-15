@@ -272,7 +272,8 @@ class _WatcherClaim:
     def checkpoint(self, channel):
         cancelled = self.cancelled
         if cancelled is None:
-            self.refuse()
+            self.invalidate()
+            raise AdmissionChannel._watcher_refusal()
         healthy = self._healthy(channel)
         if healthy and not cancelled.is_set():
             missing = channel._marked_owner_lost(0, self.creator)

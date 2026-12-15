@@ -6824,3 +6824,171 @@ class InstalledBridgeTests(unittest.TestCase):
         self.assertTrue(bootstrap._custody.quarantined)
         self.assertIs(acquisition._PROCESS_OWNED.wake, self.resources.wake)
         self.assertEqual(self.closed, [])
+
+
+class InstalledUnwindRankingTest(unittest.TestCase):
+    """A deferred failure is raised where it is caught only when nothing outranks it, as `raise ... from None` was."""
+
+    class Custody:
+        def __init__(self, fault=None):
+            self.fault, self.quarantines, self.quarantined = fault, 0, False
+
+        def arm(self):
+            return True
+
+        def quarantine(self):
+            self.quarantines += 1
+            self.quarantined = True
+            fault, self.fault = self.fault, None
+            if fault is not None:
+                raise fault
+
+    class Acquisition(acquisition._InstalledAcquisition):
+        def _claim(self):
+            self._active = True
+            return self.owned
+
+        def _assemble(self, argv, owned):
+            raise self.primary
+
+        def _is_creator(self):
+            return self.creator
+
+    def assert_from_none(self, error):
+        self.assertIsNone(error.__cause__)
+        self.assertTrue(error.__suppress_context__)
+
+    def test_a_receipt_cleanup_interruption_outranks_only_an_ordinary_native_failure(self):
+        for primary in (ValueError("native"), KeyboardInterrupt()):
+            with self.subTest(primary=type(primary).__name__):
+                cleanup, custody = SystemExit(), self.Custody()
+                custody.fault = cleanup
+
+                def native(_fd, primary=primary):
+                    raise primary
+
+                with self.assertRaises(BaseException) as caught:
+                    acquisition._acquire_peer_pidfd(3, native, frozenset(), custody)
+                expected = cleanup if isinstance(primary, Exception) else primary
+                self.assertIs(caught.exception, expected)
+                self.assert_from_none(caught.exception)
+                self.assertIs(cleanup.__context__, primary)
+                self.assertEqual(custody.quarantines, 2)
+
+    def test_a_join_failure_replaces_only_an_ordinary_wake_failure_with_its_interruption(self):
+        for wake_type, joined in ((ValueError, ValueError("join")), (ValueError, RuntimeError("join")),
+                                  (ValueError, KeyboardInterrupt()), (SystemExit, KeyboardInterrupt()),
+                                  (SystemExit, ValueError("join"))):
+            with self.subTest(wake=wake_type.__name__, joined=type(joined).__name__):
+                wake, joins = wake_type("wake"), []
+
+                def join(joined=joined):
+                    joins.append(True)
+                    raise joined
+
+                bridge = SimpleNamespace(
+                    _resources=SimpleNamespace(wake=SimpleNamespace(live=lambda: True, number=7)),
+                    _native=SimpleNamespace(wake_once=Mock(side_effect=wake)), _custody=self.Custody(),
+                    _note_first=Mock(), _join_monitor=join)
+                with self.assertRaises(BaseException) as caught:
+                    acquisition._RemoteEntryCurrentness._wake_and_join(bridge)
+                expected = joined if isinstance(wake, Exception) and not isinstance(joined, Exception) else wake
+                self.assertIs(caught.exception, expected)
+                self.assertEqual(joins, [True])
+                self.assertEqual(bridge._note_first.call_count, 0 if isinstance(wake, Exception) else 1)
+                if expected is not wake or not isinstance(wake, Exception):
+                    self.assert_from_none(expected)
+
+    def test_an_unreturned_cleanup_interruption_is_raised_only_with_nothing_ahead_of_it(self):
+        earlier = KeyboardInterrupt()
+        for record, primary in ((None, ValueError("assemble")), (earlier, ValueError("assemble")),
+                                (None, SystemExit())):
+            with self.subTest(record=record is not None, primary=type(primary).__name__):
+                cleanup = KeyboardInterrupt()
+
+                def retire(_custody, cleanup=cleanup):
+                    raise cleanup
+
+                bridge = object.__new__(acquisition._RemoteEntryCurrentness)
+                bridge._record, bridge._first_interruption, bridge._returned = Lock(), record, False
+                owner = object.__new__(self.Acquisition)
+                owner._binding, owner._custody, owner._active, owner.creator = None, self.Custody(), False, True
+                owner.owned, owner.primary = SimpleNamespace(bridge=bridge, retire=retire), primary
+                with self.assertRaises(BaseException) as caught:
+                    owner.acquire(("argv",))
+                expected = record or (cleanup if isinstance(primary, Exception) else primary)
+                self.assertIs(caught.exception, expected)
+                self.assert_from_none(caught.exception)
+                self.assertFalse(owner._active)
+                self.assertEqual(owner._custody.quarantines, 0)
+                recorded = record or (None if isinstance(primary, Exception) else primary)
+                self.assertIs(bridge._first_interruption, recorded)
+
+    def test_a_foreign_unwind_retires_nothing_and_refuses_an_ordinary_failure(self):
+        for primary in (ValueError("assemble"), installed_client.OrdinaryInstalledClientCloseUncertain(), SystemExit()):
+            with self.subTest(primary=type(primary).__name__):
+                retired = []
+                bridge = object.__new__(acquisition._RemoteEntryCurrentness)
+                bridge._record, bridge._first_interruption, bridge._returned = Lock(), None, False
+                owner = object.__new__(self.Acquisition)
+                owner._binding, owner._custody, owner._active, owner.creator = None, self.Custody(), False, False
+                owner.owned, owner.primary = SimpleNamespace(bridge=bridge, retire=retired.append), primary
+                with self.assertRaises(BaseException) as caught:
+                    owner.acquire(("argv",))
+                if isinstance(primary, ValueError):
+                    self.assertIs(type(caught.exception), installed_client.OrdinaryInstalledClientRefused)
+                    self.assertIs(caught.exception.__context__, None)
+                else:
+                    self.assertIs(caught.exception, primary)
+                    self.assert_from_none(primary)
+                self.assertEqual((retired, owner._active, owner._custody.quarantines), ([], True, 0))
+                self.assertIsNone(bridge._first_interruption)
+
+    def test_a_failure_before_any_handoff_is_raised_alone_and_settles_nothing(self):
+        for primary in (ValueError("acquire"), KeyboardInterrupt()):
+            with self.subTest(primary=type(primary).__name__):
+                primary.__cause__, primary.__context__ = LookupError("private cause"), LookupError("context")
+                primary.__suppress_context__ = False
+                acquire = Mock(side_effect=primary)
+                with patch.object(installed_client, "_settle_entry") as settle, \
+                        self.assertRaises(BaseException) as caught:
+                    installed_client._run_installed(SimpleNamespace(acquire=acquire), ("words",), Mock())
+                self.assertIs(caught.exception, primary)
+                self.assert_from_none(primary)
+                settle.assert_not_called()
+
+    def test_nested_receipt_cleanup_retains_the_original_primary_context(self):
+        primary = ValueError("native failure")
+        cleanup, nested = SystemExit("cleanup interruption"), LookupError("nested cleanup failure")
+        cleanup.__cause__ = RuntimeError("previous cause")
+        events = []
+
+        class NestedCustody(self.Custody):
+            def arm(self):
+                events.append("arm")
+                return super().arm()
+
+            def quarantine(self):
+                super().quarantine()
+                events.append("quarantine")
+                if self.quarantines == 1:
+                    try:
+                        raise nested
+                    except LookupError:
+                        raise cleanup
+
+        def native(_fd):
+            events.append("native")
+            raise primary
+
+        custody = NestedCustody()
+        with self.assertRaises(SystemExit) as caught:
+            acquisition._acquire_peer_pidfd(3, native, frozenset(), custody)
+        self.assertIs(caught.exception, cleanup)
+        self.assert_from_none(cleanup)
+        self.assertIs(cleanup.__context__, primary)
+        self.assertIs(nested.__context__, primary)
+        self.assertIsNone(primary.__context__)
+        self.assertEqual(events, ["arm", "native", "quarantine", "quarantine"])
+        self.assertEqual(custody.quarantines, 2)
+        self.assertTrue(custody.quarantined)

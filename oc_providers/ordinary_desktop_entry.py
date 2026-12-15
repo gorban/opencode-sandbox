@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 import ctypes
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -148,6 +149,8 @@ def _require(condition: bool) -> None:
 
 
 def _valid_selinux_context(value: object, expected_type: str) -> bool:
+    if not isinstance(value, str):
+        return False
     if type(value) is not str or not (0 < len(value) <= MAX_SELINUX_RAW_BYTES - 1):
         return False
     if not all(0x21 <= ord(ch) <= 0x7E for ch in value):
@@ -190,7 +193,7 @@ def parse_static_anchor(raw: bytes) -> StaticInteractionAnchor:
     )
     try:
         parsed = json.loads(raw.decode("ascii"), object_pairs_hook=_strict_anchor_pairs)
-    except (ValueError, UnicodeDecodeError, RecursionError):
+    except (ValueError, RecursionError):
         raise DesktopEntryRefused() from None
     _require(type(parsed) is dict and tuple(parsed.keys()) == ANCHOR_KEYS)
     version = parsed["version"]
@@ -485,7 +488,11 @@ class _SignalGuard:
             self._check_job_control_unblocked_and_not_ignored(installed=True)
         except BaseException as exc:
             self.record_interruption(exc)
-            self.restore()
+            if isinstance(exc, (Exception, KeyboardInterrupt)):
+                self.restore()
+            else:
+                with suppress(BaseException):
+                    self.restore()
             raise
 
     def check(self) -> None:
@@ -493,6 +500,21 @@ class _SignalGuard:
             raise DesktopEntryInterrupted(self._first_signal)
         if self._installed:
             self._check_job_control_unblocked_and_not_ignored(installed=True)
+
+    def _restore_remaining(self, previous: list[tuple[int, object]]) -> None:
+        while previous:
+            sig, prev = previous.pop()
+            try:
+                self._os.setsignal(sig, prev)
+            except KeyboardInterrupt:
+                if self._first_signal is None:
+                    self._first_signal = signal.SIGINT
+            except Exception:
+                pass
+            except BaseException:
+                with suppress(BaseException):
+                    self._restore_remaining(previous)
+                raise
 
     def restore(self) -> None:
         self._installed = False
@@ -503,14 +525,7 @@ class _SignalGuard:
         prev_teardown = self._teardown
         self._teardown = True
         try:
-            for sig, prev in reversed(previous):
-                try:
-                    self._os.setsignal(sig, prev)
-                except KeyboardInterrupt:
-                    if self._first_signal is None:
-                        self._first_signal = signal.SIGINT
-                except BaseException:
-                    pass
+            self._restore_remaining(previous)
         finally:
             self._teardown = prev_teardown
 
@@ -788,8 +803,7 @@ class _LinuxOS:
             _dispose_fds(self, (pidfd,))
             raise DesktopEntryRefused() from None
         except BaseException as exc:
-            _record_port_interruption(self, exc)
-            _dispose_fds(self, (pidfd,))
+            _dispose_fds_on_error(self, (pidfd,), exc)
             raise
         return pidfd
 
@@ -821,7 +835,7 @@ class _LinuxOS:
                 for (fd,) in _INT_STRUCT.iter_unpack(cdata[: count * _INT_STRUCT.size]):
                     received_fds.append(fd)
         if received_fds:
-            _dispose_fds(self, received_fds, reraise=True)
+            _dispose_received_fds(self, received_fds)
         return data, had_ancillary, msg_flags
 
     def close_socket(self, sock: socket.socket) -> bool:
@@ -841,23 +855,45 @@ def _record_port_interruption(os_port: _LinuxOS, exc: BaseException) -> None:
 def _dispose_fds(
     os_port: _LinuxOS,
     fds: list[int] | tuple[int, ...],
-    *,
-    reraise: bool = False,
 ) -> bool:
     """Close each descriptor once without aborting remaining disposals on interruption."""
     ok = True
-    first_exc: BaseException | None = None
-    for fd in fds:
+    for idx, fd in enumerate(fds):
         try:
             ok = os_port.close_fd(fd) and ok
-        except BaseException as exc:
+        except (Exception, KeyboardInterrupt) as exc:
             ok = False
-            if first_exc is None:
-                first_exc = exc
-                _record_port_interruption(os_port, exc)
-    if reraise and first_exc is not None:
-        raise first_exc
+            _record_port_interruption(os_port, exc)
+        except BaseException as exc:
+            _record_port_interruption(os_port, exc)
+            with suppress(BaseException):
+                _dispose_fds(os_port, fds[idx + 1 :])
+            raise
     return ok
+
+
+def _dispose_fds_on_error(
+    os_port: _LinuxOS,
+    fds: list[int] | tuple[int, ...],
+    primary: BaseException,
+) -> None:
+    """Dispose FDs during rollback, preserving fatal primaries while propagating new fatals."""
+    _record_port_interruption(os_port, primary)
+    if isinstance(primary, (Exception, KeyboardInterrupt)):
+        _dispose_fds(os_port, fds)
+        return
+    with suppress(BaseException):
+        _dispose_fds(os_port, fds)
+
+
+def _dispose_received_fds(os_port: _LinuxOS, fds: list[int]) -> None:
+    """Close each unexpected received FD once and re-raise the first failure."""
+    for idx, fd in enumerate(fds):
+        try:
+            os_port.close_fd(fd)
+        except BaseException as exc:
+            _dispose_fds_on_error(os_port, fds[idx + 1 :], exc)
+            raise
 
 
 class _ProcAnchor:
@@ -880,9 +916,12 @@ class _ProcAnchor:
         )
         try:
             _require(os_port.fstatfs_type(info_fd) == PROC_SUPER_MAGIC)
-            return os_port.read_bounded(info_fd, MAX_FDINFO_BYTES)
-        finally:
-            os_port.close_fd(info_fd)
+            raw = os_port.read_bounded(info_fd, MAX_FDINFO_BYTES)
+        except BaseException as exc:
+            _dispose_fds_on_error(os_port, (info_fd,), exc)
+            raise
+        _dispose_fds(os_port, (info_fd,))
+        return raw
 
     @classmethod
     def open(cls, os_port: _LinuxOS) -> _ProcAnchor:
@@ -901,8 +940,7 @@ class _ProcAnchor:
             mnt_id = parse_fdinfo_mnt_id(cls._read_fdinfo_from(os_port, fd, fd))
             return cls(os_port, fd, _dir_pin_from_stat(st), mnt_id)
         except BaseException as exc:
-            _record_port_interruption(os_port, exc)
-            _dispose_fds(os_port, (fd,))
+            _dispose_fds_on_error(os_port, (fd,), exc)
             raise
 
     def verify(self) -> None:
@@ -925,8 +963,10 @@ class _ProcAnchor:
                 )
                 == self._mnt_id
             )
-        finally:
-            self._os.close_fd(reopen)
+        except BaseException as exc:
+            _dispose_fds_on_error(self._os, (reopen,), exc)
+            raise
+        _dispose_fds(self._os, (reopen,))
 
     def read_fdinfo(self, target_fd: int) -> bytes:
         self.verify()
@@ -1016,17 +1056,19 @@ def read_anchored_static_anchor(
         try:
             _require(_pin_from_stat(os_port.fstat(recheck_fd)) == before)
             _require(proc.mnt_id(recheck_fd) == desktop_mnt)
-        finally:
-            os_port.close_fd(recheck_fd)
+        except BaseException as exc:
+            _dispose_fds_on_error(os_port, (recheck_fd,), exc)
+            raise
+        _dispose_fds(os_port, (recheck_fd,))
 
-        return parse_static_anchor(raw)
+        anchor = parse_static_anchor(raw)
     except BaseException as exc:
-        _record_port_interruption(os_port, exc)
-        raise
-    finally:
         to_close = [file_fd] if file_fd is not None else []
         to_close.extend(reversed(dir_fds))
-        _dispose_fds(os_port, to_close)
+        _dispose_fds_on_error(os_port, to_close, exc)
+        raise
+    _dispose_fds(os_port, [file_fd, *reversed(dir_fds)])
+    return anchor
 
 
 def _verify_release_dir(os_port: _LinuxOS, proc: _ProcAnchor, fd: int) -> None:
@@ -1155,7 +1197,7 @@ class _TerminalSession:
                 and os_port.ioctl_uint(tty_fd, TIOCGSID) == sid
                 and os_port.tcgetpgrp(tty_fd) == pgrp
             )
-            session = cls(
+            return cls(
                 os_port=os_port,
                 proc=proc,
                 clock=clock,
@@ -1168,16 +1210,11 @@ class _TerminalSession:
                 dev_mnt_id=dev_mnt_id,
                 dev_st_dev=dev_st.st_dev,
             )
-            dev_fd = None
-            tty_fd = None
-            return session
         except BaseException as exc:
             signals.record_interruption(exc)
-            raise
-        finally:
             to_close = [fd for fd in (tty_fd, dev_fd) if fd is not None]
-            if to_close:
-                _dispose_fds(os_port, to_close)
+            _dispose_fds_on_error(os_port, to_close, exc)
+            raise
 
     def verify_foreground(self) -> None:
         self._signals.check()
@@ -1400,9 +1437,31 @@ def _resolve_socket_chain(
         )
         return (root_fd, run_fd, dir_fd, sock_fd), pins
     except BaseException as exc:
-        _record_port_interruption(os_port, exc)
-        _dispose_fds(os_port, list(reversed(fds)))
+        _dispose_fds_on_error(os_port, list(reversed(fds)), exc)
         raise
+
+
+def _close_partial_socket(os_port: _LinuxOS, sock: socket.socket) -> None:
+    try:
+        os_port.close_socket(sock)
+    except (Exception, KeyboardInterrupt) as exc:
+        _record_port_interruption(os_port, exc)
+
+
+def _dispose_partial_connect_suppressed(
+    os_port: _LinuxOS,
+    remaining_path: list[int],
+    sock: socket.socket | None,
+    pidfd: int | None,
+) -> None:
+    if pidfd is not None:
+        with suppress(BaseException):
+            _dispose_fds(os_port, (pidfd,))
+    if sock is not None:
+        with suppress(BaseException):
+            _close_partial_socket(os_port, sock)
+    with suppress(BaseException):
+        _dispose_fds(os_port, remaining_path)
 
 
 def _dispose_partial_connect(
@@ -1411,18 +1470,34 @@ def _dispose_partial_connect(
     sock: socket.socket | None,
     pidfd: int | None,
     channel: DesktopChannel | None,
+    *,
+    suppress_fatal: bool,
 ) -> None:
     if channel is not None:
-        channel.close()
+        if suppress_fatal:
+            with suppress(BaseException):
+                channel.close()
+        else:
+            channel.close()
+        return
+    remaining_path = list(reversed(path_fds))
+    if suppress_fatal:
+        _dispose_partial_connect_suppressed(os_port, remaining_path, sock, pidfd)
         return
     if pidfd is not None:
-        _dispose_fds(os_port, (pidfd,))
+        try:
+            _dispose_fds(os_port, (pidfd,))
+        except BaseException:
+            _dispose_partial_connect_suppressed(os_port, remaining_path, sock, None)
+            raise
     if sock is not None:
         try:
-            os_port.close_socket(sock)
+            _close_partial_socket(os_port, sock)
         except BaseException:
-            pass
-    _dispose_fds(os_port, list(reversed(path_fds)))
+            with suppress(BaseException):
+                _dispose_fds(os_port, remaining_path)
+            raise
+    _dispose_fds(os_port, remaining_path)
 
 
 class DesktopChannel:
@@ -1544,7 +1619,14 @@ class DesktopChannel:
             return channel
         except BaseException as exc:
             signals.record_interruption(exc)
-            _dispose_partial_connect(os_port, path_fds, sock, pidfd, channel)
+            _dispose_partial_connect(
+                os_port,
+                path_fds,
+                sock,
+                pidfd,
+                channel,
+                suppress_fatal=not isinstance(exc, (Exception, KeyboardInterrupt)),
+            )
             raise
 
     def verify_current(
@@ -1572,8 +1654,10 @@ class DesktopChannel:
         fresh_fds, fresh_pins = _resolve_socket_chain(self._os, self._proc, self._anchor)
         try:
             _require(fresh_pins == self._path_pins)
-        finally:
-            _dispose_fds(self._os, list(reversed(fresh_fds)))
+        except BaseException as exc:
+            _dispose_fds_on_error(self._os, list(reversed(fresh_fds)), exc)
+            raise
+        _dispose_fds(self._os, list(reversed(fresh_fds)))
 
         # Re-verify original live manager peer identity and preserved raw SELinux bytes.
         pid, uid, gid = self._os.peer_cred(sock)
@@ -1741,13 +1825,6 @@ class DesktopChannel:
     def close(self) -> bool:
         self._phase = _ChannelPhase.CLOSED
         ok = True
-        if self._sock is not None:
-            sock = self._sock
-            self._sock = None
-            try:
-                ok = self._os.close_socket(sock) and ok
-            except BaseException:
-                ok = False
         to_close: list[int] = []
         if self._pidfd is not None:
             to_close.append(self._pidfd)
@@ -1756,6 +1833,18 @@ class DesktopChannel:
             fds = self._path_fds
             self._path_fds = None
             to_close.extend(reversed(fds))
+        if self._sock is not None:
+            sock = self._sock
+            self._sock = None
+            try:
+                ok = self._os.close_socket(sock) and ok
+            except (Exception, KeyboardInterrupt) as exc:
+                ok = False
+                self._signals.record_interruption(exc)
+            except BaseException:
+                with suppress(BaseException):
+                    _dispose_fds(self._os, to_close)
+                raise
         if to_close:
             ok = _dispose_fds(self._os, to_close) and ok
         return ok
@@ -1846,11 +1935,16 @@ class DesktopInteractionClient:
         if self._closed:
             return True
         self._closed = True
-        chan_ok = False
         try:
             chan_ok = self._channel.close()
-        finally:
-            term_ok = self._terminal.close()
+        except (Exception, KeyboardInterrupt):
+            self._terminal.close()
+            raise
+        except BaseException:
+            with suppress(BaseException):
+                self._terminal.close()
+            raise
+        term_ok = self._terminal.close()
         return chan_ok and term_ok
 
 
@@ -1860,12 +1954,43 @@ def _dispose_desktop_entry_resources(
         ...,
     ],
 ) -> None:
-    for resource in resources:
+    for idx, resource in enumerate(resources):
         if resource is not None:
             try:
                 resource.close()
-            except BaseException:
+            except (Exception, KeyboardInterrupt):
                 pass
+            except BaseException:
+                with suppress(BaseException):
+                    _dispose_desktop_entry_resources(resources[idx + 1 :])
+                raise
+
+
+def _teardown_desktop_entry(
+    port: _LinuxOS,
+    signals: _SignalGuard,
+    resources: tuple[
+        DesktopInteractionClient | DesktopChannel | _TerminalSession | _ProcAnchor | None,
+        ...,
+    ],
+    *,
+    suppress_fatal: bool,
+) -> None:
+    signals.enter_teardown()
+    port._on_interrupt = None
+    if suppress_fatal:
+        with suppress(BaseException):
+            _dispose_desktop_entry_resources(resources)
+        with suppress(BaseException):
+            signals.restore()
+        return
+    try:
+        _dispose_desktop_entry_resources(resources)
+    except BaseException:
+        with suppress(BaseException):
+            signals.restore()
+        raise
+    signals.restore()
 
 
 def run_desktop_entry(
@@ -1884,6 +2009,7 @@ def run_desktop_entry(
     terminal: _TerminalSession | None = None
     channel: DesktopChannel | None = None
     client: DesktopInteractionClient | None = None
+    primary_fatal = False
 
     try:
         port.close_unrelated_fds()
@@ -1940,11 +2066,16 @@ def run_desktop_entry(
         if signals.first_signal is not None:
             return 128 + signals.first_signal
         return EXIT_REFUSED
+    except BaseException:
+        primary_fatal = True
+        raise
     finally:
-        signals.enter_teardown()
-        port._on_interrupt = None
-        _dispose_desktop_entry_resources((client, channel, terminal, proc))
-        signals.restore()
+        _teardown_desktop_entry(
+            port,
+            signals,
+            (client, channel, terminal, proc),
+            suppress_fatal=primary_fatal,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

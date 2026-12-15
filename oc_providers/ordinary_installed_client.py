@@ -681,17 +681,12 @@ def _settle_entry(bridge):
         raise OrdinaryInstalledClientCloseUncertain() from None
 
 
-def _raise_entry_error(primary, cleanup):
-    for error in (primary, cleanup):
-        if error is not None and not isinstance(error, Exception):
-            raise error from None
-    for error in (primary, cleanup):
-        if isinstance(error, OrdinaryInstalledClientCloseUncertain):
-            raise error from None
-    if primary is not None:
-        raise primary from None
-    if cleanup is not None:
-        raise cleanup from None
+def _entry_rank(error) -> int:
+    # The order a failed entry reports in: an interruption, then close uncertainty, then any other failure. On a tie
+    # the primary failure is reported ahead of the cleanup failure.
+    if not isinstance(error, Exception):
+        return 0
+    return 1 if isinstance(error, OrdinaryInstalledClientCloseUncertain) else 2
 
 
 def _settled_outcome(adapter, pending, settlement) -> _InstalledOutcome:
@@ -709,8 +704,7 @@ def _run_installed(acquisition, words, latched, /) -> _InstalledOutcome:
     from .ordinary_installed_acquisition import _BootstrapHandoff
 
     creator_pid, creator_thread = getpid(), current_thread()
-    handoff = bridge = adapter = pending = settlement = None
-    primary = cleanup = None
+    handoff = bridge = adapter = pending = settlement = primary = None
     try:
         handoff = acquisition.acquire(words)
         _require(type(handoff) is _BootstrapHandoff)
@@ -720,15 +714,22 @@ def _run_installed(acquisition, words, latched, /) -> _InstalledOutcome:
         _require(adapter.bridge is bridge)
         pending = _InstalledOrdinaryClient(adapter).run(words)
     except BaseException as error:
+        if handoff is None:
+            error.__cause__, error.__suppress_context__ = None, True  # Nothing to settle: `raise primary from None`
+            raise
         primary = error
     finally:
-        # This is the sole cleanup dispatch for a returned handoff, including a failed scope or driver.
+        # This is the sole cleanup dispatch for a returned handoff, including a failed scope or driver. Its failure is
+        # raised in place only when it outranks the primary failure.
         if handoff is not None and getpid() == creator_pid and current_thread() is creator_thread:
             try:
                 settlement = _settle_entry(bridge)
             except BaseException as error:
-                cleanup = error
-    _raise_entry_error(primary, cleanup)
+                if primary is None or _entry_rank(error) < _entry_rank(primary):
+                    error.__cause__, error.__suppress_context__ = None, True  # What `raise cleanup from None` set
+                    raise
+    if primary is not None:
+        raise primary from None
     _require(getpid() == creator_pid and current_thread() is creator_thread and settlement is not None)
     return _settled_outcome(adapter, pending, settlement)
 
