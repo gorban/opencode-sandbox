@@ -6,19 +6,22 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from hashlib import sha256
 from os import getpid
+import re
 from threading import current_thread
 
 from .catalog import DiscoveryRow
 from .contracts import ProviderIntegrityError
-from .ordinary_discovery_config import StockDiscoveryConfig
+from .ordinary_discovery_config import StockDiscoveryConfig, _check_row
 from .ordinary_selected_route import HeldOrdinaryDiscovery, OrdinarySelection, _resolve_ordinary_row
-from .prepared_route import _opaque_id
+from .prepared_route import _digest, _opaque_id
 
 
 _MAX_PROMPT_BYTES = 512
 _CLOCK_BOOTTIME = "CLOCK_BOOTTIME"
 _BIDI_CONTROLS = frozenset((0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)))
 _FORBIDDEN = _BIDI_CONTROLS.union(range(0x20), range(0x7F, 0xA0), (0x2028, 0x2029))
+_ROUTE_SEPARATOR = b" | "
+_ROUTE_LINE = re.compile(rb"[\x20-\x7e]{1,200}\Z")
 
 
 class _ComposerRefused(ProviderIntegrityError):
@@ -71,6 +74,7 @@ class _DisplayAck:
     observation: _Observation
     render_generation: int
     digest: str
+    route_sha256: str
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -79,6 +83,7 @@ class _DraftAck:
     render_generation: int
     revision: int
     digest: str
+    route_sha256: str
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -102,6 +107,7 @@ class _Enter:
     render_generation: int
     revision: int
     digest: str
+    route_sha256: str
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -117,18 +123,40 @@ class _Display:
     row: DiscoveryRow
     render_generation: int
     draft: _DraftRender
+    route_line: bytes
 
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _Submission:
     selection: OrdinarySelection
     row: DiscoveryRow
+    route_sha256: str
     pins: _Pins
     draft: _DraftRender
     displayed_at: _BootMoment
     draft_displayed_at: _BootMoment
     render_generation: int
     submitted_at: _BootMoment
+
+
+def _route_line(row: DiscoveryRow) -> bytes:
+    """Return the exact first composer line that names the route the user confirms."""
+    _check_row(row)
+    target = row.target
+    parts = (target.kind, target.label, target.model, f"credit={row.credit.value}", f"overage={row.overage.value}")
+    line = _ROUTE_SEPARATOR.join(part.encode("ascii") for part in parts)
+    _require(_ROUTE_LINE.fullmatch(line) is not None)
+    return line
+
+
+def _route_digest(row: DiscoveryRow) -> str:
+    return sha256(_route_line(row)).hexdigest()
+
+
+def _check_submission_route(submission: _Submission) -> None:
+    """Require that a submission confirms the route the composer displayed for its row."""
+    _require(type(submission.route_sha256) is str and _digest(submission.route_sha256)
+             and submission.route_sha256 == _route_digest(submission.row))
 
 
 def _valid_moment(moment: object) -> bool:
@@ -266,11 +294,13 @@ class _State(Enum):
 
 
 class _Composer:
-    def __init__(self, owner, pins, selection, row, opened: int, current: int):
+    def __init__(self, owner, pins, selection, row, route_line: bytes, opened: int, current: int):
         self._owner = owner
         self._pins = pins
         self._selection = selection
         self._row = row
+        self._route_line = route_line
+        self._route_sha256 = sha256(self._route_line).hexdigest()
         self._state = _State.PENDING_DISPLAY
         self._display_offered = False
         self._render_generation = pins.initial_render_generation
@@ -331,12 +361,13 @@ class _Composer:
             _require(self._state is _State.PENDING_DISPLAY and not self._display_offered)
             self._current()
             self._display_offered = True
-            return _Display(self._selection, self._row, self._render_generation, self._draft)
+            return _Display(self._selection, self._row, self._render_generation, self._draft, self._route_line)
 
     def arm(self, owner: _Owner, ack: _DisplayAck) -> None:
         with self._operation(owner):
             _require(self._state is _State.PENDING_DISPLAY and self._display_offered)
             _require(type(ack) is _DisplayAck and type(ack.render_generation) is int and type(ack.digest) is str)
+            self._match_route(ack.route_sha256)
             _require((ack.render_generation, ack.digest) == (self._render_generation, self._draft.digest))
             self._observe(ack.observation, after=self._last_current)
             self._displayed_at = ack.observation.moment
@@ -350,6 +381,9 @@ class _Composer:
             self._state = _State.PENDING_DRAFT_RENDER
             return self._draft
 
+    def _match_route(self, route_sha256: str) -> None:
+        _require(type(route_sha256) is str and route_sha256 == self._route_sha256)
+
     def _match_draft(self, revision: int, digest: str) -> None:
         _require(type(revision) is int and type(digest) is str)
         _require((revision, digest) == (self._draft.revision, self._draft.digest))
@@ -357,6 +391,7 @@ class _Composer:
     def ack_draft(self, owner: _Owner, ack: _DraftAck) -> None:
         with self._operation(owner):
             _require(self._state is _State.PENDING_DRAFT_RENDER and type(ack) is _DraftAck)
+            self._match_route(ack.route_sha256)
             _require(type(ack.render_generation) is int and ack.render_generation > self._render_generation)
             self._match_draft(ack.revision, ack.digest)
             self._observe(ack.observation, after=self._last_current)
@@ -365,13 +400,14 @@ class _Composer:
     def enter(self, owner: _Owner, event: _Enter) -> None:
         with self._operation(owner):
             _require(self._state is _State.ARMED and type(event) is _Enter)
+            self._match_route(event.route_sha256)
             _require(type(event.render_generation) is int and event.render_generation == self._render_generation)
             self._match_draft(event.revision, event.digest)
             self._observe(event.observation)
             if not self._draft.prompt:
                 raise _EditRefused()
             self._submission = _Submission(
-                self._selection, self._row, self._pins, self._draft,
+                self._selection, self._row, self._route_sha256, self._pins, self._draft,
                 self._displayed_at, self._draft_displayed_at, self._render_generation, event.observation.moment,
             )
             self._draft = None
@@ -408,10 +444,11 @@ def _open_composer(
         with owner._operation():
             _check_pins(pins)
             row = _resolve_ordinary_row(collected, held=held, selection=selection)
+            route_line = _route_line(row)
             opened = _observed_time(opening.observation, selection, pins)
             now = owner.consume_opening(opening, selection=selection, pins=pins)
             current = _time_in_scope(now, pins.cutoff)
             _require(opened <= current)
-            return _Composer(owner, pins, selection, row, opened, current)
+            return _Composer(owner, pins, selection, row, route_line, opened, current)
     except Exception:
         raise _ComposerRefused() from None

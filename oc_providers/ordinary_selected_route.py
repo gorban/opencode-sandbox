@@ -84,14 +84,16 @@ class _PickerProposal:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class _ApprovedPick:
+class _GesturePick:
+    """Provisional picker gesture; only the composer's final Enter confirms the route."""
+
     held: HeldOrdinaryDiscovery
     row: DiscoveryRow
     proposal_epoch: str
     event_id: str
 
     def __repr__(self) -> str:
-        return "_ApprovedPick(<redacted>)"
+        return "_GesturePick(<redacted>)"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -163,31 +165,34 @@ def _bind_picker_proposal(
     *,
     held: HeldOrdinaryDiscovery,
     proposal: _PickerProposal,
-    approved: _ApprovedPick,
+    pick: _GesturePick,
     proposal_epoch: str,
 ) -> OrdinarySelection:
-    """Match a Full picker proposal to the owner's independently approved choice.
+    """Match a Full picker proposal to the owner's gesture pick.
 
+    The pick records the gesture and the row the picker offered. It approves
+    nothing: under enrolled-desktop origin it does not prove which row the user
+    meant, which is confirmed only at the composer Enter on the displayed route.
     The resolver checks event ID syntax. The caller supplies the independently
     current event and epoch, holds the evidence stable, and uses the same
     epoch for the separate composer opening, where the owner consumes the event.
     """
     try:
-        _require(type(proposal) is _PickerProposal and type(approved) is _ApprovedPick
+        _require(type(proposal) is _PickerProposal and type(pick) is _GesturePick
                  and type(held) is HeldOrdinaryDiscovery)
         _validate_context(proposal.context)
         _validate_context(held.context)
         _require(proposal.context.placement.ui_mode is DiscoveryUiMode.FULL
                  and held.context.placement.ui_mode is DiscoveryUiMode.FULL)
         _check_proposed_scope(proposal, proposal_epoch)
-        _require(approved.held is held and _opaque_id(approved.proposal_epoch)
-                 and approved.proposal_epoch == proposal_epoch and _opaque_id(approved.event_id))
-        _check_row(approved.row)
-        selection = OrdinarySelection(held.context, approved.event_id, approved.row.target)
+        _require(pick.held is held and _opaque_id(pick.proposal_epoch)
+                 and pick.proposal_epoch == proposal_epoch and _opaque_id(pick.event_id))
+        _check_row(pick.row)
+        selection = OrdinarySelection(held.context, pick.event_id, pick.row.target)
         row = _resolve_ordinary_row(collected, held=held, selection=selection)
-        _require(row is approved.row and proposal.context == held.context
+        _require(row is pick.row and proposal.context == held.context
                  and proposal.proposal_epoch == proposal_epoch
-                 and proposal.event_id == approved.event_id
+                 and proposal.event_id == pick.event_id
                  and (proposal.scoped_provider_id, proposal.model) == (row.scoped_provider_id, row.target.model))
         return selection
     except (AttributeError, LaunchRefusedError, ProviderIntegrityError, TypeError, ValueError):
