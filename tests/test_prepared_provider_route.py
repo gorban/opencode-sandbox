@@ -22,9 +22,9 @@ from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
-from oc_claude.text_protocol import _WIRE_BYTES, TextWireError, read_native_turn, render_stock_reply
+from oc_claude.text_protocol import _WIRE_BYTES, TextWireError, native_packet, read_native_turn, render_stock_reply
 from oc_google.text_delivery import OriginalWorker, _tcp_identity
-from oc_google.text_protocol import MAX_HTTP_BODY, collect_reply
+from oc_google.text_protocol import MAX_HTTP_BODY, collect_reply, prompt_packet
 from oc_google.text_turn import GoogleTextBinding, SyntheticGoogleTurn
 from oc_google.tool_continuation import ToolContinuation, TurnBinding
 from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER, StreamAborted
@@ -36,6 +36,7 @@ from oc_providers import ordinary_exposure_reservation as reservation
 from oc_providers import ordinary_first_dispatch as first_dispatch
 from oc_providers import ordinary_first_read_capture as first_read
 from oc_providers import ordinary_gemini_tool_ingress as gemini_ingress
+from oc_providers import ordinary_initial_authorization as initial_auth
 from oc_providers import ordinary_initial_cutover as initial_cutover
 from oc_providers import ordinary_issuer_peer as issuer_peer
 from oc_providers import ordinary_first_request, ordinary_text_result as text_result, prepared_route, worker_handoff
@@ -20355,6 +20356,543 @@ class OrdinaryInitialLeaseSeparationTests(_InitialCutoverFixture, unittest.TestC
             self.assertIs(self.acquisition.state, initial_cutover._AcquisitionState.EMPTY)
         finally:
             self.parent_close()
+
+
+class OrdinaryInitialAuthorizationInputsTests(_InitialCutoverFixture, unittest.TestCase):
+    """Exercise separated Issuer/Root fixed-turn _Inputs assembly and single release binding."""
+
+    def setup_separated(self, kind="google", *, max_input=9, max_output=5):
+        args = self.cutover_inputs(kind)
+        self.job = first_dispatch._FirstDispatch(require_current=self.route_currentness)
+        text_delivery._compose_initial(
+            self.job, args["collected"], args["held"], args["owner"], args["opening"], args["first_pins"],
+            args["ports"],
+        )
+        self.addCleanup(self.job.close)
+        self.cutover_started = started = self.job._state
+        pins = started.pins
+        self.scope = initial_cutover._Scope(
+            pins.owner_instance, pins.workspace, pins.selection, pins.composer_pins.proposal_epoch,
+            started.submission.draft.digest,
+        )
+        self.outer, self.fence, self.canonical = Lock(), Lock(), Lock()
+        self.slot = initial_auth._InitialAuthorization(
+            stop=self.stop, io_deadline=self.deadline, admission_digest=self.services.admission_digest,
+            outer_guard=self.outer, grant_fence=self.fence, canonical_guard=self.canonical,
+        )
+        self.addCleanup(self.retire_slot, self.slot)
+        self.activation = first_dispatch._FirstWriteScopeState(True, self.operation, self.approval.binding)
+        self.cell = first_dispatch._FirstWriteScopeCell(self.activation)
+        self.snapshot = text_delivery._Authority(
+            pins.owner_instance, "holder-a", "attempt-a", self.operation, self.approval.binding,
+            sha256(b"owned endpoint").hexdigest(), self.approval.binding.registration.generation,
+            "approval-revision-a", "policy-revision-a", "token-revision-a", self.deadline, True,
+        )
+        self.cutover_authority = replace(self.snapshot)
+        google = kind == "google"
+        native = None if google else text_delivery._ClaudeNative("2" * 32, self.claude_sdk_sha256)
+        self.reader = Mock(side_effect=self.read_separated_owner)
+        self.issuer_inputs = initial_auth._IssuerAuthorityInputs(
+            approval=self.approval,
+            expected=replace(self.snapshot),
+            cell=self.cell,
+            read_before_issue=self.reader,
+            clock=self.observe_current_moment,
+        )
+        self.root_inputs = initial_auth._RootTurnInputs(
+            target=self.target,
+            transfer_id=self.transfer_id,
+            session="session-a" if google else "1" * 32,
+            application_observer="app-observer",
+            native_observer="native-observer",
+            usage_observer="charge-observer",
+            disposal_observer="disposal-observer",
+            association="fallback-free-response",
+            max_input=max_input,
+            max_output=max_output,
+            claude=native,
+            prepare=self.cutover_ports.prepare,
+            accepted_spend=self.cutover_ports.accepted_spend,
+            observe_turn=self.cutover_ports.observe_turn,
+            complete=self.cutover_ports.complete,
+            observe_submission=self.cutover_submission,
+        )
+        return args
+
+    @staticmethod
+    def retire_slot(slot):
+        if slot.grant is not None and not slot.grant._spent:
+            slot.grant.retire()
+
+    def retain_worker(self, scope, issued):
+        self.assertIs(scope, self.scope)
+        self.assertIs(issued.released, self.released)
+        self.assertIs(issued.grant, self.slot.grant)
+        self.issued = issued
+        self.raw = self.wire(self.request_body(), port=self.target.port)
+        started = self.cutover_started
+        case = self.delivery_case = _FirstDispatchCase(
+            self.composed, self.approval, started.submission.submitted_at, self.target, self.raw,
+            dispatch=self.job, pins=started.pins, standalone=False,
+        )
+        case.grant = issued.grant
+        case.grant_deadline = self.snapshot.grant_deadline
+        self.guards = (self.fence, self.outer, self.canonical, issued.context.fence_current, self.cell, self.stop)
+        self.grants.append(case.grant)
+        self.session = issued.context.session
+        self.correlation = "3" if self.kind == "google" else "2" * 32
+        self.packet = issued.context.packet_sha256
+        self.cutover_clock = issued.context.clock
+        self.cutover_authority = self.snapshot
+        self.launch = initial_cutover._Launch(
+            scope, self.released, self.transfer_id, self.binding, self.receiver, self.control.st_dev,
+            self.control.st_ino, self.key, self.peer, self.namespace, self.approval.binding.placement_digest,
+            self.target, True,
+        )
+
+    def read_separated_owner(self, scope, released):
+        if (scope is not self.scope or released is not self.released or self.job._state is not self.cutover_started
+                or released.empty_generation_sha256 != "f" * 64):
+            raise ValueError("owner mismatch")
+        return replace(self.snapshot)
+
+    def complete_with_asymmetric_usage(self, receipt, window, *, input_count, output_count, max_input, max_output):
+        self.assertIs(receipt, self.receipt)
+        app_payload = {
+            "reply": "ok", "input": input_count, "output": output_count, "siblings": 0, "terminal": "app-terminal",
+        }
+        application_wire = json.dumps(app_payload, separators=(",", ":")).encode()
+        digest = sha256(application_wire).hexdigest()
+        terminal = text_result._TerminalResult("app-terminal", digest, digest)
+        self.terminal = active_turn._Terminal("app-terminal", digest)
+        total = input_count + output_count if self.kind == "google" else None
+        app_observed = text_result._ObservedTextResult(
+            self.scope, "app-observer", terminal, self.clock(), True, 1, 0, 0, 0, 0, 0,
+            b"ok", text_result._TextUsage("tokens", input_count, output_count, total),
+        )
+        self.app = text_result._ApplicationTextResult("fallback-free-response", app_observed)
+        model = self.held.binding.model
+        if self.kind == "google":
+            delta = {"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": self.session, "update": {"sessionUpdate": "agent_message_chunk",
+                                                      "content": {"type": "text", "text": "ok"}},
+            }}
+            term_frame = {"jsonrpc": "2.0", "id": 3, "result": {
+                "stopReason": "end_turn", "usage": {
+                    "inputTokens": input_count, "outputTokens": output_count,
+                    "totalTokens": input_count + output_count,
+                },
+            }}
+        else:
+            route = {"session": self.session, "challenge": self.correlation, "model": model}
+            delta = {"type": "delta", **route, "role": "assistant", "text": "ok"}
+            term_frame = {"type": "result", **route, "stop": "end_turn", "tool_calls": 0,
+                          "input_tokens": input_count, "output_tokens": output_count}
+        frames = tuple(json.dumps(frame, separators=(",", ":")).encode() + b"\n" for frame in (delta, term_frame))
+        transcript = b"".join(frames)
+        # Validate native frame wire format under an envelope high enough to construct over-limit test payloads.
+        decode_in = max(max_input, input_count)
+        decode_out = max(max_output, output_count)
+        if self.kind == "google":
+            reply = collect_reply(transcript, session_id=self.session, prompt_limit=decode_in, output_limit=decode_out)
+        else:
+            reply = read_native_turn(iter(frames), session=self.session, challenge=self.correlation,
+                                     model=model, max_input=decode_in, max_output=decode_out)
+        native_terminal = text_result._TerminalResult(
+            "native-terminal", sha256(transcript).hexdigest(), sha256(frames[-1]).hexdigest(),
+        )
+        native_observed = text_result._ObservedTextResult(
+            self.scope, "native-observer", native_terminal, self.clock(), True, 1, 0, 0, 0, 0, 0,
+            reply.text.encode(), text_result._TextUsage("tokens", reply.input_tokens, reply.output_tokens, total),
+        )
+        native = text_result._NativeTextResult(self.session, self.correlation, native_observed, self.packet)
+        disposal = text_delivery._Disposal(
+            "disposal-observer", self.accepted, self.held.operation, self.transfer, self.terminal,
+            self.clock(), True, True, 0,
+        )
+        billing_wire = json.dumps({"input": input_count, "output": output_count, "attempts": 1},
+                                  separators=(",", ":")).encode()
+        settlement, charge = self.publish_charge(window, billing_wire=billing_wire)
+        return settlement, text_delivery._Completion(self.app, native, disposal, charge)
+
+    def run_separated_route(self, kind, *, max_input, max_output, input_count, output_count, adapter=None):
+        args = self.cutover_inputs(kind)
+        self.outer, self.fence, self.canonical = Lock(), Lock(), Lock()
+        self.slot = initial_auth._InitialAuthorization(
+            stop=self.stop, io_deadline=self.deadline, admission_digest=self.services.admission_digest,
+            outer_guard=self.outer, grant_fence=self.fence, canonical_guard=self.canonical,
+        )
+        self.addCleanup(self.retire_slot, self.slot)
+        self.activation = first_dispatch._FirstWriteScopeState(True, self.operation, self.approval.binding)
+        self.cell = first_dispatch._FirstWriteScopeCell(self.activation)
+        pins = args["first_pins"]
+        self.snapshot = text_delivery._Authority(
+            pins.owner_instance, "holder-a", "attempt-a", self.operation, self.approval.binding,
+            sha256(b"owned endpoint").hexdigest(), self.approval.binding.registration.generation,
+            "approval-revision-a", "policy-revision-a", "token-revision-a", self.deadline, True,
+        )
+        self.cutover_authority = replace(self.snapshot)
+        google = kind == "google"
+        native = None if google else text_delivery._ClaudeNative("2" * 32, self.claude_sdk_sha256)
+        self.reader = Mock(side_effect=self.read_separated_owner)
+        self.issuer_inputs = initial_auth._IssuerAuthorityInputs(
+            approval=self.approval,
+            expected=replace(self.snapshot),
+            cell=self.cell,
+            read_before_issue=self.reader,
+            clock=self.observe_current_moment,
+        )
+        complete_port = Mock(
+            side_effect=lambda receipt, window: self.complete_with_asymmetric_usage(
+                receipt, window, input_count=input_count, output_count=output_count,
+                max_input=max_input, max_output=max_output,
+            )
+        )
+        self.root_inputs = initial_auth._RootTurnInputs(
+            target=self.target,
+            transfer_id=self.transfer_id,
+            session="session-a" if google else "1" * 32,
+            application_observer="app-observer",
+            native_observer="native-observer",
+            usage_observer="charge-observer",
+            disposal_observer="disposal-observer",
+            association="fallback-free-response",
+            max_input=max_input,
+            max_output=max_output,
+            claude=native,
+            prepare=self.cutover_ports.prepare,
+            accepted_spend=self.cutover_ports.accepted_spend,
+            observe_turn=self.cutover_ports.observe_turn,
+            complete=complete_port,
+            observe_submission=self.cutover_submission,
+        )
+
+        def prepare_bound(job, scope, retired):
+            self.job = job
+            self.cutover_started = job._state
+            self.scope = scope
+            self.released = self.prepare_worker(job, scope, retired)
+            out = initial_auth._bind_prepared_release(
+                self.slot, job, scope, self.released,
+                issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+            )
+            self.assertIs(out, self.released)
+            self.assertIsNone(self.slot.grant)
+            return out
+
+        def read_after_issue(scope, issued):
+            if self.issued is None:
+                self.retain_worker(scope, issued)
+            self.assertIs(scope, self.scope)
+            self.assertIs(issued, self.issued)
+            self.assertIs(issued.grant, self.slot.grant)
+            return self.read_cutover_authority(scope, issued)
+
+        adapters = {kind: self.cutover_adapter if adapter is None else adapter}
+        services = replace(
+            self.services, prepare=prepare_bound, authorize=self.slot,
+            read_authority=read_after_issue, adapters=adapters,
+        )
+        self.cutover = initial_cutover._InitialCutover(
+            args["first_pins"], args["collected"], args["held"], services, self.stop, self.deadline,
+        )
+        return args
+
+    def test_bind_prepared_release_end_to_end_asymmetric_exact_and_over_limit(self):
+        from oc_providers.registry import UnqualifiedProviderAdapter
+
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind, mode="exact_limit"):
+                args = self.run_separated_route(kind, max_input=2, max_output=1, input_count=2, output_count=1)
+                self.assertEqual(repr(self.issuer_inputs), "_IssuerAuthorityInputs(<redacted>)")
+                self.assertEqual(repr(self.root_inputs), "_RootTurnInputs(<redacted>)")
+                submitted = text_delivery._run_initial_text_route(**args)
+                self.assertIs(type(submitted), text_delivery._Submitted)
+                self.assertIs(self.slot._bound.inputs.clock, self.issuer_inputs.clock)
+                self.assertIs(self.slot._bound.inputs.cell, self.issuer_inputs.cell)
+                if kind == "google":
+                    expected_pkt = prompt_packet(self.root_inputs.session, "Reply with exactly: ok")
+                else:
+                    expected_pkt = native_packet(
+                        "Reply with exactly: ok", session=self.root_inputs.session,
+                        challenge=self.root_inputs.claude.challenge, pipe_buf=text_delivery._CLAUDE_PIPE_BUF,
+                    )
+                self.assertEqual(self.slot._bound.inputs.packet_sha256, sha256(expected_pkt).hexdigest())
+                self.assertEqual(
+                    self.slot._bound.inputs.usage_policy,
+                    text_result._UsagePolicy("tokens", 2, 1, kind == "google"),
+                )
+                self.relay_task.result(timeout=3)
+                response = bytearray()
+                while len(response) < submitted.byte_count:
+                    chunk = self.worker.recv(submitted.byte_count - len(response))
+                    self.assertTrue(chunk)
+                    response.extend(chunk)
+                raw = bytes(response)
+                frames = self.decode_http_sse(raw)
+                self.assertEqual(
+                    frames[-1]["response"]["usage"],
+                    {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+                )
+                self.assertEqual(submitted.byte_count, len(raw))
+                self.assertEqual(submitted.sha256, sha256(raw).hexdigest())
+                self.parent_close()
+                self.doCleanups()
+
+            for label, inp, outp in (("over_input", 3, 1), ("over_output", 2, 2)):
+                with self.subTest(kind=kind, mode=label):
+                    args = self.run_separated_route(
+                        kind, max_input=2, max_output=1, input_count=inp, output_count=outp,
+                    )
+                    self.assert_route_refused(args)
+                    # Total usage (4) stays within reserved_usage (4), proving policy.max_input / max_output refused it.
+                    self.assertIsNotNone(self.committed)
+                    self.assertEqual(select.select([self.worker], [], [], 0)[0], [])
+                    self.parent_close()
+                    self.doCleanups()
+
+            with self.subTest(kind=kind, mode="unqualified_adapter_refused_at_cutover"):
+                args = self.run_separated_route(
+                    kind, max_input=2, max_output=1, input_count=2, output_count=1,
+                    adapter=UnqualifiedProviderAdapter(kind),
+                )
+                self.assert_route_refused(args)
+                self.assertEqual(self.effects, [])
+                self.assertIsNotNone(self.slot.grant)
+                self.retire_slot(self.slot)
+                self.assertTrue(self.slot.grant._spent)
+                self.doCleanups()
+
+    def test_bind_prepared_release_ownership_reentry_foreign_nonpoisoning_and_reconciliation(self):
+        # 1. Duplicate PREPARED call through _bind_prepared_release burns PREPARED -> FAILED.
+        self.setup_separated("google")
+        retired = self.retire_discovery(self.scope)
+        self.released = self.prepare_worker(self.job, self.scope, retired)
+        self.assertIs(
+            initial_auth._bind_prepared_release(
+                self.slot, self.job, self.scope, self.released,
+                issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+            ),
+            self.released,
+        )
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_initial_authorization_refused$"):
+            initial_auth._bind_prepared_release(
+                self.slot, self.job, self.scope, self.released,
+                issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+            )
+        self.assertIs(self.slot._state, initial_auth._State.FAILED)
+        self.assertIsNone(self.slot.grant)
+
+        # 2. Caught same-thread busy re-entry via _bind_prepared_release during read_before_issue AND clock.
+        for hook in ("read_before_issue", "clock"):
+            with self.subTest(reentry_hook=hook):
+                self.setup_separated("google")
+                retired = self.retire_discovery(self.scope)
+                self.released = self.prepare_worker(self.job, self.scope, retired)
+                if hook == "clock":
+                    orig_clock = self.observe_current_moment
+                    reentered = False
+
+                    def reenter_clock():
+                        nonlocal reentered
+                        if not reentered:
+                            reentered = True
+                            with self.assertRaises(ProviderIntegrityError):
+                                initial_auth._bind_prepared_release(
+                                    self.slot, self.job, self.scope, self.released,
+                                    issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+                                )
+                        return orig_clock()
+
+                    self.issuer_inputs = replace(self.issuer_inputs, clock=reenter_clock)
+                initial_auth._bind_prepared_release(
+                    self.slot, self.job, self.scope, self.released,
+                    issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+                )
+                if hook == "read_before_issue":
+                    def reenter_read(scope, released):
+                        with self.assertRaises(ProviderIntegrityError):
+                            initial_auth._bind_prepared_release(
+                                self.slot, self.job, scope, released,
+                                issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+                            )
+                        return self.read_separated_owner(scope, released)
+
+                    self.reader.side_effect = reenter_read
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_initial_authorization_refused$"):
+                    self.slot(self.job, self.scope, self.released)
+                self.assertIs(self.slot._state, initial_auth._State.FAILED)
+                self.assertIsNone(self.slot.grant)
+
+        # 3. Foreign thread AND foreign PID before bind and during issue cannot poison owner;
+        # post-mint re-entry on ISSUED retains slot.grant for parent reconciliation.
+        self.setup_separated("claude")
+        retired = self.retire_discovery(self.scope)
+        self.released = self.prepare_worker(self.job, self.scope, retired)
+        own_pid = os.getpid()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.assertRaises(ProviderIntegrityError):
+                pool.submit(
+                    initial_auth._bind_prepared_release,
+                    self.slot, self.job, self.scope, self.released,
+                    issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+                ).result(timeout=2)
+            with patch.object(initial_auth.os, "getpid", return_value=own_pid + 1):
+                with self.assertRaises(ProviderIntegrityError):
+                    initial_auth._bind_prepared_release(
+                        self.slot, self.job, self.scope, self.released,
+                        issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+                    )
+            self.assertIs(self.slot._state, initial_auth._State.EMPTY)
+            self.assertFalse(self.slot._poisoned)
+
+            initial_auth._bind_prepared_release(
+                self.slot, self.job, self.scope, self.released,
+                issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+            )
+
+            def foreign_during_issue(scope, released):
+                with self.assertRaises(ProviderIntegrityError):
+                    pool.submit(
+                        initial_auth._bind_prepared_release,
+                        self.slot, self.job, scope, released,
+                        issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+                    ).result(timeout=2)
+                with patch.object(initial_auth.os, "getpid", return_value=own_pid + 1):
+                    with self.assertRaises(ProviderIntegrityError):
+                        initial_auth._bind_prepared_release(
+                            self.slot, self.job, scope, released,
+                            issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+                        )
+                return self.read_separated_owner(scope, released)
+
+            self.reader.side_effect = foreign_during_issue
+            issued = self.slot(self.job, self.scope, self.released)
+            self.assertIs(issued.grant, self.slot.grant)
+            self.assertIs(self.slot._state, initial_auth._State.ISSUED)
+
+        # Post-mint re-entry refuses WITHOUT erasing retained slot.grant.
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_initial_authorization_refused$"):
+            initial_auth._bind_prepared_release(
+                self.slot, self.job, self.scope, self.released,
+                issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+            )
+        self.assertIs(self.slot._state, initial_auth._State.ISSUED)
+        self.assertIs(self.slot.grant, issued.grant)
+        self.assertFalse(self.slot.grant._spent)
+        self.retire_slot(self.slot)
+        self.assertTrue(self.slot.grant._spent)
+
+        # 4. Post-bind mutation of retained approval digests or cell activation refuses at issue.
+        for mutation in ("ack_digests", "cell_activation"):
+            with self.subTest(post_bind_mutation=mutation):
+                self.setup_separated("google")
+                retired = self.retire_discovery(self.scope)
+                self.released = self.prepare_worker(self.job, self.scope, retired)
+                initial_auth._bind_prepared_release(
+                    self.slot, self.job, self.scope, self.released,
+                    issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+                )
+                if mutation == "ack_digests":
+                    self.approval.plan.acknowledged_digests["mutated"] = "c" * 64
+                else:
+                    self.cell.state = replace(self.activation)
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_initial_authorization_refused$"):
+                    self.slot(self.job, self.scope, self.released)
+                self.assertIs(self.slot._state, initial_auth._State.FAILED)
+                self.assertIsNone(self.slot.grant)
+                self.reader.assert_not_called()
+
+    def test_bind_prepared_release_first_failure_burns_and_delayed_profile_validation(self):
+        # Non-slot argument refuses immediately.
+        self.setup_separated("google")
+        retired = self.retire_discovery(self.scope)
+        self.released = self.prepare_worker(self.job, self.scope, retired)
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_initial_authorization_refused$"):
+            initial_auth._bind_prepared_release(
+                object(), self.job, self.scope, self.released,
+                issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+            )
+
+        # Owner first-failure cases at _bind_prepared_release burn EMPTY -> FAILED with zero grant.
+        bind_fail_cases = (
+            ("wrong_issuer_type", "google", lambda t: setattr(t, "issuer_inputs", object())),
+            ("wrong_root_type", "google", lambda t: setattr(t, "root_inputs", object())),
+            ("invalid_authority_before_provider", "google", lambda t: setattr(
+                t, "issuer_inputs", replace(t.issuer_inputs, expected=object()))),
+            ("openai_provider", "google", lambda t: setattr(
+                t, "issuer_inputs", replace(t.issuer_inputs, expected=replace(
+                    t.issuer_inputs.expected, binding=replace(
+                        t.issuer_inputs.expected.binding,
+                        registration=replace(t.issuer_inputs.expected.binding.registration, provider="openai"),
+                    ))))),
+            ("max_input_none", "google", lambda t: setattr(t, "root_inputs", replace(t.root_inputs, max_input=None))),
+            ("max_input_zero", "google", lambda t: setattr(t, "root_inputs", replace(t.root_inputs, max_input=0))),
+            ("max_output_bool", "google", lambda t: setattr(t, "root_inputs", replace(t.root_inputs, max_output=True))),
+            ("max_output_neg", "google", lambda t: setattr(t, "root_inputs", replace(t.root_inputs, max_output=-1))),
+            ("google_with_claude_native", "google", lambda t: setattr(
+                t, "root_inputs", replace(t.root_inputs, claude=text_delivery._ClaudeNative("2" * 32, "a" * 64)))),
+            ("google_empty_session", "google", lambda t: setattr(t, "root_inputs", replace(t.root_inputs, session=""))),
+            ("claude_missing_native", "claude", lambda t: setattr(t, "root_inputs", replace(t.root_inputs, claude=None))),
+            ("claude_bad_session_codec", "claude", lambda t: setattr(
+                t, "root_inputs", replace(t.root_inputs, session="not-hex32"))),
+            ("claude_bad_challenge_codec", "claude", lambda t: setattr(
+                t, "root_inputs", replace(t.root_inputs, claude=replace(t.root_inputs.claude, challenge="not-hex32")))),
+            ("guards_not_released", "google", lambda t: setattr(
+                t, "released", replace(t.released, guards_released=False))),
+        )
+        for case_name, kind, mutate in bind_fail_cases:
+            with self.subTest(bind_fail=case_name):
+                self.setup_separated(kind)
+                retired = self.retire_discovery(self.scope)
+                self.released = self.prepare_worker(self.job, self.scope, retired)
+                mutate(self)
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_initial_authorization_refused$"):
+                    initial_auth._bind_prepared_release(
+                        self.slot, self.job, self.scope, self.released,
+                        issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+                    )
+                self.assertIs(self.slot._state, initial_auth._State.FAILED)
+                self.assertIsNone(self.slot.grant)
+                self.reader.assert_not_called()
+                self.doCleanups()
+
+        # Claude profile integrity & cross-owner alias / admission-digest mismatches refuse at issue
+        # (preserving delayed issue-time validation).
+        issue_fail_cases = (
+            ("claude_session_eq_challenge", "claude", lambda t: setattr(
+                t, "root_inputs", replace(t.root_inputs, session=t.root_inputs.claude.challenge))),
+            ("claude_bad_sdk_digest", "claude", lambda t: setattr(
+                t, "root_inputs", replace(t.root_inputs, claude=replace(t.root_inputs.claude, sdk_sha256="bad")))),
+            ("claude_sdk_eq_packet", "claude", lambda t: setattr(
+                t, "root_inputs", replace(t.root_inputs, claude=replace(
+                    t.root_inputs.claude,
+                    sdk_sha256=sha256(native_packet(
+                        "Reply with exactly: ok", session=t.root_inputs.session,
+                        challenge=t.root_inputs.claude.challenge, pipe_buf=text_delivery._CLAUDE_PIPE_BUF,
+                    )).hexdigest(),
+                )))),
+            ("cross_owner_callable_alias", "google", lambda t: setattr(
+                t, "root_inputs", replace(t.root_inputs, prepare=t.issuer_inputs.clock))),
+            ("retired_not_complete", "google", lambda t: setattr(
+                t, "released", replace(t.released, retired=replace(t.released.retired, complete=False)))),
+        )
+        for case_name, kind, mutate in issue_fail_cases:
+            with self.subTest(issue_fail=case_name):
+                self.setup_separated(kind)
+                retired = self.retire_discovery(self.scope)
+                self.released = self.prepare_worker(self.job, self.scope, retired)
+                mutate(self)
+                initial_auth._bind_prepared_release(
+                    self.slot, self.job, self.scope, self.released,
+                    issuer_inputs=self.issuer_inputs, root_inputs=self.root_inputs,
+                )
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_initial_authorization_refused$"):
+                    self.slot(self.job, self.scope, self.released)
+                self.assertIs(self.slot._state, initial_auth._State.FAILED)
+                self.assertIsNone(self.slot.grant)
+                self.reader.assert_not_called()
+                self.doCleanups()
 
 
 if __name__ == "__main__":
