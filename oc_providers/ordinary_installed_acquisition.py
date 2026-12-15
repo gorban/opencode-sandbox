@@ -31,7 +31,11 @@ from .ordinary_entry_transport import (
     OrdinaryEntryTransportRefused, _Iovec, _MessageHeader, _layout_matches, _native_calls, receive_ordinary_request,
 )
 from .ordinary_installed_client import (
+    OrdinaryInstalledClientCloseUncertain,
     OrdinaryInstalledClientRefused,
+    OrdinaryInstalledClientTerminalUncertain,
+    _TerminalCompletion,
+    _terminal_digest,
     _InstalledEntryScope,
     _invocation_digest,
     _invocation_fields_digest,
@@ -89,6 +93,7 @@ _POSITIVE_INTEGER_FIELDS = {
     "deadline_boottime_ns", "data_socket_inode", "state_sequence", "lease_deadline_boottime_ns",
     "expected_state_sequence", "sent_boottime_ns", "evaluated_boottime_ns", "consumed_at_boottime_ns",
     "client_endpoint_inode", "issuer_data_peer_inode", "stopped_boottime_ns",
+    "observed_boottime_ns", "active_cutoff_boottime_ns",
 }
 _NONCE_FIELDS = {"request_nonce", "challenge_nonce"}
 _STOP_REASONS = {
@@ -166,6 +171,8 @@ def _valid_wire_field(name: str, value: object) -> bool:
         return type(value) is int and value == 1
     if name in _DEVICE_FIELDS:
         return type(value) is int and 0 <= value <= _U64_MAX
+    if name == "terminal_kind":
+        return type(value) is str and value in ("completed", "refused")
     if name in _POSITIVE_INTEGER_FIELDS:
         return type(value) is int and 0 < value <= _U64_MAX
     if name in _NONCE_FIELDS or name.endswith("_sha256"):
@@ -402,7 +409,8 @@ class _CurrentnessState:
 
     __slots__ = (
         "stop", "phase", "_approval", "_grant", "_endpoint", "_deadline", "_observed_at",
-        "_issuer_at", "_sequence", "_challenge", "_cutoff", "_current", "_receipt", "_confirmed_reported",
+        "_issuer_at", "_sequence", "_challenge", "_cutoff", "_current", "_receipt",
+        "_confirmed_reported", "_confirmation",
     )
 
     def __init__(self, approval: _EntryApproval, grant: dict, acquisition_cutoff: int, observed_at: int):
@@ -411,8 +419,9 @@ class _CurrentnessState:
         self._approval = approval
         self._grant = grant.copy()
         self._endpoint = (grant["data_socket_device"], grant["data_socket_inode"])
-        self._deadline = min(acquisition_cutoff, grant["deadline_boottime_ns"], grant["lease_deadline_boottime_ns"])
-        self._observed_at = observed_at
+        self._deadline = min(_positive_ns(acquisition_cutoff), _positive_ns(grant["deadline_boottime_ns"]),
+                             _positive_ns(grant["lease_deadline_boottime_ns"]))
+        self._observed_at = _positive_ns(observed_at)
         self._issuer_at = 0
         self._sequence = grant["state_sequence"]
         self._challenge = None
@@ -420,6 +429,7 @@ class _CurrentnessState:
         self._current = None
         self._receipt = None
         self._confirmed_reported = False
+        self._confirmation = None
 
     def __repr__(self) -> str:
         return "_CurrentnessState(<redacted>)"
@@ -455,7 +465,7 @@ class _CurrentnessState:
             "sent_boottime_ns": sent_at, **additions,
         }
         raw = _encode_wire(layout, challenge)
-        if raw is None:
+        if raw is None or sent_at > _U64_MAX - _CALLBACK_NS:
             self.refuse()
             return None
         self._challenge = challenge
@@ -532,6 +542,12 @@ class _CurrentnessState:
             endpoint=self._endpoint, observed_at=observed_at, cutoff=self._cutoff,
         ):
             return False
+        self._confirmation = _ConsumedEvidence(
+            sha256(raw).hexdigest(), consumed["confirmation_sha256"], self._receipt, self._endpoint,
+            self._challenge["challenge_nonce"], consumed["state_sequence"], consumed["consumed_send_fence_sha256"],
+            self._challenge["sent_boottime_ns"], consumed["consumed_at_boottime_ns"],
+            consumed["evaluated_boottime_ns"], observed_at,
+        )
         self._record_reply(consumed)
         self.phase = _ControlPhase.CONFIRMED
         return True
@@ -892,7 +908,8 @@ class _ControlNative:
         if not _native_fd(fd):
             return False
         value = ctypes.c_uint64()
-        return self._read(fd, ctypes.byref(value), ctypes.sizeof(value)) == ctypes.sizeof(value) and value.value == 1
+        size = self._read(fd, ctypes.byref(value), ctypes.sizeof(value))
+        return size == ctypes.sizeof(value) and 0 < value.value < _U64_MAX
 
     def mount_id(self, fd: int, name: str = "") -> int | None:
         result = _Statx()
@@ -991,7 +1008,7 @@ def _boottime() -> int:
 
 
 def _remaining_poll_ms(observed_at: int, deadline: int) -> int | None:
-    if not 0 < observed_at < deadline <= _U64_MAX:
+    if type(observed_at) is not int or type(deadline) is not int or not 0 < observed_at < deadline <= _U64_MAX:
         return None
     return min(_INT_MAX, (deadline - observed_at + _NS_PER_MS - 1) // _NS_PER_MS)
 
@@ -1198,20 +1215,39 @@ def _acquire_peer_pidfd(
         return None
     try:
         receipt = native_pidfd(connect_fd)
-    except Exception:
-        custody.quarantine()
+    except BaseException as error:
+        _recover_peer_receipt(native_pidfd, protected, custody, error)
         return None
-    except BaseException as interruption:
+    return _claim_peer_receipt(receipt, protected, custody)
+
+
+def _recover_peer_receipt(holder, protected, custody, primary):
+    # E6 relinquishes a receipt once, on normal return OR this synchronous unwind.
+    from .ordinary_issuer_peer import _BoundPeerfd
+
+    secondary = None
+    try:
+        if type(holder) is not _BoundPeerfd:
+            custody.quarantine()
+        else:
+            pin = _claim_peer_receipt(holder._take_receipt(), protected, custody)
+            if pin is not None:
+                _retire_bootstrap_pin(pin, custody)
+    except BaseException as error:
         custody.quarantine()
-        interruption.__suppress_context__ = True
-        raise
+        secondary = error
+    _raise_first_interruption(primary, secondary)
+
+
+def _claim_peer_receipt(receipt, protected, custody):
     if type(receipt) is not _NativePeerPidfdReceipt or type(receipt.returned_size) is not int:
         custody.quarantine()
         return None
     if receipt.state is _PidfdState.FAILED and type(receipt.fd) is int and receipt.fd == -1 and receipt.returned_size == 0:
         custody.settled()
         return None
-    if receipt.state is not _PidfdState.INSTALLED or not _native_fd(receipt.fd) or receipt.fd in protected:
+    if (receipt.state is not _PidfdState.INSTALLED or not _native_fd(receipt.fd)
+            or receipt.fd < 3 or receipt.fd in protected):
         custody.quarantine()
         return None
     return _pin_installed_peer_fd(receipt, custody)
@@ -2806,6 +2842,415 @@ class _IssuerExchange:
         raise OrdinaryInstalledClientRefused() from None
 
 
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _ConsumedEvidence:
+    raw_sha256: str
+    confirmation_sha256: str
+    receipt: _EntryTransferReceipt
+    endpoint: tuple[int, int]
+    challenge: str
+    sequence: int
+    fence: str
+    sent_ns: int
+    consumed_ns: int
+    evaluated_ns: int
+    received_ns: int
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _ForegroundAdoption:
+    adopted_ns: int
+    short_cutoff_ns: int
+    active_cutoff_ns: int
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _TerminalAdoption:
+    confirmed_ns: int
+    cleanup_cutoff_ns: int
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _EntrySettlement:
+    data: _DataDisposition
+    final_writer: bool
+    final_read: bool
+    orderly_ack: bool
+    joined: bool
+    wake_quiescent: bool
+    unbound: bool
+    control_closed: bool
+    control_peer_closed: bool
+    wake_closed: bool
+    cancelled: bool
+    final_ns: int | None
+
+
+def _check_settlement(result, started):
+    _issuer_check(type(result) is _EntrySettlement and result.data is _DataDisposition.VOID)
+    _issuer_check(result.control_closed is result.control_peer_closed is result.wake_closed is True)
+    _issuer_check(type(started) is bool and result.joined is started)
+    _issuer_check(type(result.unbound) is bool and result.wake_quiescent is result.unbound)
+    flags = result.final_writer, result.final_read, result.orderly_ack, result.cancelled
+    _issuer_check(all(type(flag) is bool for flag in flags))
+    _issuer_check(not result.orderly_ack or (started and result.final_writer and result.final_read))
+    if result.final_ns is not None:
+        _positive_ns(result.final_ns)
+
+
+def _raise_first_interruption(*errors):
+    for error in errors:
+        if error is not None and not isinstance(error, Exception):
+            raise error from None
+
+
+def _positive_ns(value):
+    _issuer_check(type(value) is int and 0 < value <= _U64_MAX)
+    return value
+
+
+def _bounded_end(start, allowance, *limits):
+    end = _positive_ns(_positive_ns(start) + _positive_ns(allowance))
+    return min(end, *map(_positive_ns, limits))
+
+
+def _nonzero_hash(value):
+    _issuer_check(_digest(value) and value != _NO_FENCE)
+    return value
+
+
+def _generation_pins(expectation):
+    path = expectation.path
+    for pin, kind in zip((*path.directories, path.endpoint, expectation.proc, expectation.executable),
+                         (stat.S_IFDIR,) * 3 + (stat.S_IFSOCK, stat.S_IFDIR, stat.S_IFREG), strict=True):
+        _issuer_check(type(pin) is _FilesystemPin and _protected_path(pin, kind, path.excluded_identities))
+        _issuer_integer(pin.device, minimum=0)
+        _issuer_integer(pin.inode)
+        _issuer_integer(pin.mount_id)
+        _issuer_check(type(pin.mode) is int and 0 <= pin.mode < 2**32)
+        for value in (pin.uid, pin.gid):
+            _issuer_check(type(value) is int and 0 <= value < 2**32 - 1)
+    for namespace in (expectation.pid_namespace, expectation.user_namespace):
+        _issuer_check(type(namespace) is tuple and len(namespace) == 2)
+        _issuer_integer(namespace[0], minimum=0)
+        _issuer_integer(namespace[1])
+    for value in (expectation.uid, expectation.gid):
+        _issuer_check(type(value) is int and 0 < value < 2**32 - 1)
+
+
+def _fixed_generation(expectation, boot, epoch):
+    """Render the only admissible G3 record from independently pinned values."""
+    _generation_pins(expectation)
+    _issuer_check(type(boot) is str and tuple(map(len, boot.split("-"))) == (8, 4, 4, 4, 12))
+    _issuer_check(all(char in "0123456789abcdef" for char in boot.replace("-", "")))
+
+    def pin(value):
+        return [value.device, value.inode, value.mount_id, value.mode, value.uid, value.gid]
+
+    path = expectation.path
+    root, run, service = path.directories
+    record = {
+        "version": 1, "boot_id": boot, "service_epoch": _nonzero_hash(epoch),
+        "policy_sha256": _nonzero_hash(expectation.policy_sha256),
+        "issuer_identity_sha256": _nonzero_hash(expectation.issuer_identity_sha256),
+        "root": pin(root), "run": pin(run), "service_dir": pin(service), "endpoint": pin(path.endpoint),
+        "proc": pin(expectation.proc), "executable": pin(expectation.executable),
+        "pid_namespace": expectation.pid_namespace, "user_namespace": expectation.user_namespace,
+        "uid": expectation.uid, "gid": expectation.gid, "peer_security_hex": expectation.peer_security.hex(),
+    }
+    return json.dumps(record, separators=(",", ":")).encode("ascii")
+
+
+def _check_generation(owner):
+    version, expectation = owner.version, owner.expectation
+    _issuer_check(version is not None)
+    _issuer_check(type(expectation) is _IssuerExpectation)
+    _issuer_check(type(expectation.peer_security) is bytes and bool(expectation.peer_security))
+    _issuer_check(owner.current() is True)
+    raw = owner.read_generation()
+    _issuer_check(owner.current() is True and type(raw) is bytes and 0 < len(raw) <= 4096)
+    _issuer_check(owner.version is version and owner.expectation is expectation)
+    _issuer_check(sha256(raw).hexdigest() == _nonzero_hash(owner.generation_sha256))
+    _issuer_check(raw == _fixed_generation(expectation, owner.boot_id, owner.service_epoch))
+    return expectation
+
+
+def _independent_registration(words):
+    # U2 has no qualified child-facing manager binding. No file, peer or argv can supply it.
+    raise OrdinaryInstalledClientRefused()
+
+
+def _installed_acquisition(words, new_peerfd, bind_wake, unbind_wake, latched, /):
+    ports = new_peerfd, bind_wake, unbind_wake, latched
+    _issuer_check(all(map(callable, ports)) and len(set(map(id, ports))) == 4)
+    _issuer_check(type(words) is tuple and all(type(word) is str for word in words))
+    try:
+        parse_ordinary_launch_args(words)
+        _clear_latch(latched)
+        owner = _independent_registration(words)
+        binding = _InstalledBinding(words, owner, *ports)
+        expectation = _check_generation(owner)
+        binding.current()
+        return _InstalledAcquisition(expectation, binding.peer, binding=binding)
+    except Exception:
+        raise OrdinaryInstalledClientRefused() from None
+
+
+def _latch(port):
+    value = port()
+    _issuer_check(type(value) is int and value in (0, 2, 15))
+    return value
+
+
+def _clear_latch(port):
+    _issuer_check(_latch(port) == 0)
+
+
+class _InstalledBinding:
+    """Per-invocation ports. The bootstrap owner transfers this same object to the reader."""
+
+    def __init__(self, words, owner, new_peerfd, bind_wake, unbind_wake, latched):
+        self.words, self.owner, self.version = words, owner, owner.version
+        self.expectation = owner.expectation
+        self.new_peerfd, self.bind_wake = new_peerfd, bind_wake
+        self.unbind_wake, self.latched = unbind_wake, latched
+        self.wake = None
+        self.attempted = self.bound = self.detaching = False
+        self.holders = []
+        self.floor = 0
+        self.latch_lost = False
+
+    def sample_latch(self):
+        try:
+            return _latch(self.latched)
+        except BaseException:
+            self.latch_lost = True
+            raise
+
+    def current(self):
+        _issuer_check(self.sample_latch() == 0)
+        _issuer_check(self.owner.current() is True and self.owner.version is self.version)
+        _issuer_check(self.owner.expectation is self.expectation)
+
+    def check(self, deadline):
+        self.current()
+        now = _positive_ns(_boottime())
+        _issuer_check(self.floor <= now < _positive_ns(deadline))
+        self.floor = now
+        return now
+
+    def peer(self):
+        from .ordinary_issuer_peer import _BoundPeerfd
+
+        _issuer_check(len(self.holders) < 2)
+        holder = self.new_peerfd()
+        _issuer_check(type(holder) is _BoundPeerfd and all(holder is not prior for prior in self.holders))
+        self.holders.append(holder)
+        return holder
+
+    def bind(self, wake, deadline):
+        _issuer_check(not self.attempted and not self.detaching and wake.live())
+        self.check(deadline)
+        self.wake, self.attempted = wake, True
+        result = self.bind_wake(wake.number)
+        _issuer_check(type(result) is int and result == 0)
+        self.bound = True
+        self.check(deadline)
+
+    def detach(self, wake, deadline):
+        _issuer_check(not self.detaching and (not self.attempted or self.wake is wake))
+        self.detaching = True
+        result = self.unbind_wake(_positive_ns(deadline))
+        _issuer_check(type(result) is int and result == 0)
+        return self.bound
+
+
+_FOREGROUND = (*_CONTROL, "boot_id", "invocation_sha256", "foreground_scope_sha256",
+               "confirmation_sha256", "state_sequence", "observed_boottime_ns", "previous_sha256")
+_CANDIDATE = "candidate_sha256"
+_RETIREMENT = "foreground_retirement_sha256"
+
+
+def _role(kind, *extra):
+    return _WireLayout(
+        (*_FOREGROUND, *extra), kind + "_sha256", b"foreground " + kind.replace("_", " ").encode("ascii"),
+        _CONTROL_RECORD_MAX, (("kind", kind), ("phase", "foreground")),
+    )
+
+
+_READY = _role("ready", "client_data_retirement_sha256")
+_COMMIT = _role("commit", _CANDIDATE, "issuer_data_retirement_sha256", "active_cutoff_boottime_ns")
+_ACCEPT = _role("accept", _CANDIDATE)
+_OFFER = _role("active_offer", _CANDIDATE)
+_ACK = _role("active_ack", _CANDIDATE)
+_ACTIVATED = _role("activated", _CANDIDATE, "activation_acceptance_sha256")
+_FOREGROUND_STOP = _role("stop", _CANDIDATE, "reason_code", "retired_send_fence_sha256", _RETIREMENT)
+_TERMINAL = _role("terminal", _CANDIDATE, "terminal_kind", "terminal_evidence_sha256", _RETIREMENT)
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _ForegroundScope:
+    version: object
+    control: _VerifiedIssuerPeer
+    confirmation: _ConsumedEvidence
+    scope_sha256: str
+    client_retirement_sha256: str
+    active_end_ns: int
+    active_max_ns: int
+    quiet_ns: int
+    cleanup_ns: int
+    custody_end_ns: int
+    shutdown_ns: int
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _TerminalSeal:
+    scope: _ForegroundScope
+    activation: _ForegroundAdoption
+    candidate_sha256: str
+    activated_sha256: str
+    finalizer: object
+    completion: _TerminalCompletion
+    evidence_sha256: str
+    retirement_sha256: str
+
+
+def _retained_foreground(binding, resources, confirmation):
+    # Missing independent retirement, recipient, finalizer and settlement producers.
+    # No positive answer can be derived from a packet or from local socket disposal.
+    raise OrdinaryInstalledClientRefused()
+
+
+class _ForegroundExchange:
+    """One in-flight request. The reader cursor can precede the creator's decision."""
+
+    def __init__(self, state, resources, binding, scope):
+        consumed = state._confirmation
+        _issuer_check(type(scope) is _ForegroundScope and type(consumed) is _ConsumedEvidence)
+        _issuer_check(scope.version is binding.version and scope.control is resources.control_identity)
+        _issuer_check(scope.confirmation is consumed and consumed.receipt is state._receipt)
+        _issuer_check(consumed.sequence <= _U64_MAX - 4 and consumed.endpoint == state._endpoint)
+        _issuer_check(consumed.fence == state._current["send_fence_sha256"])
+        self.short = min(_positive_ns(state._lease_deadline()), _positive_ns(state._approval.deadline_boottime_ns))
+        self.scope, self.state = scope, state
+        self.quiet = min(_positive_ns(scope.quiet_ns), 250 * _NS_PER_MS)
+        self.cleanup = min(_positive_ns(scope.cleanup_ns), _CALLBACK_NS)
+        self.custody_end = min(_positive_ns(scope.custody_end_ns), _positive_ns(scope.shutdown_ns))
+        self.common = {key: state._grant[key] for key in (*_LINEAGE, "boot_id", "invocation_sha256")}
+        self.common.update(foreground_scope_sha256=_nonzero_hash(scope.scope_sha256),
+                           confirmation_sha256=_nonzero_hash(consumed.confirmation_sha256))
+        self.issuer_digest = consumed.confirmation_sha256
+        self.sequence = consumed.sequence
+        self.candidate = self.active_end = self.adoption = self.terminal = None
+        self.expected = self.staged = self.seal = self.completion = None
+        self.sent_ns = self.received_ns = 0
+        self.previous = None
+
+    def deadline(self):
+        if self.terminal is not None:
+            return self.terminal.cleanup_cutoff_ns
+        return min(self.custody_end, self.active_end if self.adoption is not None else self.short)
+
+    def sample(self):
+        now = _positive_ns(_boottime())
+        _issuer_check(self.state._observed_at <= now < self.deadline() and not self.state.stop.is_set())
+        self.state._observed_at = now
+        return now
+
+    def reserve(self, outgoing, incoming):
+        _issuer_check(self.expected is None and self.staged is None)
+        self.sent_ns = self.sample()
+        extra = ({"client_data_retirement_sha256": _nonzero_hash(self.scope.client_retirement_sha256)}
+                 if outgoing is _READY else {_CANDIDATE: _nonzero_hash(self.candidate)})
+        raw = _exchange_packet(outgoing, {
+            **self.common, **dict(outgoing.labels), "version": 1, "previous_sha256": self.issuer_digest,
+            "state_sequence": self.sequence, "observed_boottime_ns": self.sent_ns, **extra,
+        })
+        self.previous = _decode_wire(outgoing, raw)[outgoing.commitment]
+        self.expected = incoming
+        return raw
+
+    def _validate(self, layout, raw, now, previous):
+        record = _decode_wire(layout, raw)
+        _issuer_check(record is not None and all(record[k] == v for k, v in self.common.items()))
+        _issuer_check(record["state_sequence"] == self.sequence + 1 and record["previous_sha256"] == previous)
+        _issuer_check(self.state._issuer_at <= record["observed_boottime_ns"] <= now)
+        _issuer_check(all(v != _NO_FENCE for k, v in record.items()
+                          if k.endswith("_sha256") and k != "retired_send_fence_sha256"))
+        if self.candidate is not None:
+            _issuer_check(record[_CANDIDATE] == self.candidate)
+        return record
+
+    def stage(self, raw):
+        now = self.sample()
+        if self.candidate is None and _decode_wire(_STOP, raw) is not None:
+            self.state.accept_packet(raw, now)
+            return
+        if self.candidate is not None and _decode_wire(_FOREGROUND_STOP, raw) is not None:
+            stopped = self._validate(_FOREGROUND_STOP, raw, now, self.issuer_digest)
+            _issuer_check(stopped["retired_send_fence_sha256"] == _NO_FENCE)
+            self.state.phase = _ControlPhase.STOPPED
+            self.state.stop.set()
+            return
+        layout = self.expected
+        _issuer_check(layout is not None and self.staged is None)
+        record = self._validate(layout, raw, now, self.previous)
+        stamp = record["observed_boottime_ns"]
+        _issuer_check(self.sent_ns <= stamp)
+        if layout is _COMMIT:
+            end = _bounded_end(stamp, self.scope.active_max_ns, self.scope.active_end_ns)
+            _issuer_check(self.short < record["active_cutoff_boottime_ns"] <= end)
+            self.candidate = record[_CANDIDATE]
+        self.state._issuer_at = stamp
+        self.received_ns, self.staged = now, record
+        self.issuer_digest = record[layout.commitment]
+        self.sequence += 1
+
+    def accept(self, record):
+        _issuer_check(record is self.staged and self.expected is not None)
+        now = self.sample()
+        _issuer_check(self.received_ns <= now)
+        if self.expected is _COMMIT:
+            self.active_end = record["active_cutoff_boottime_ns"]
+        if self.expected is _ACTIVATED:
+            self.adoption = _ForegroundAdoption(now, self.short, self.active_end)
+        self.expected = self.staged = None
+
+    def await_terminal(self):
+        _issuer_check(self.adoption is not None and self.expected is None)
+        self.previous = self.issuer_digest
+        self.expected, self.sent_ns = _TERMINAL, self.adoption.adopted_ns
+
+    def observe(self, seal):
+        record = self.staged
+        _issuer_check(self.expected is _TERMINAL and record is not None and self.completion is None)
+        _issuer_check(type(seal) is _TerminalSeal and seal.scope is self.scope and seal.activation is self.adoption)
+        _issuer_check(seal.candidate_sha256 == self.candidate and seal.activated_sha256 == self.previous)
+        _issuer_check(seal.evidence_sha256 == record["terminal_evidence_sha256"])
+        _issuer_check(seal.retirement_sha256 == record[_RETIREMENT] and seal.finalizer is not None)
+        result = seal.completion
+        _issuer_check(type(result) is _TerminalCompletion and type(result.status) is str)
+        _issuer_check(result.status == record["terminal_kind"] and _opaque_id(result.completion_id))
+        keys = ("attempt_id", "approval_sha256", "invocation_sha256", "workspace_id", "seat_id",
+                "foreground_generation", "boot_id", "resume_epoch")
+        _issuer_check(all(type(getattr(result, key)) is str and getattr(result, key) == self.state._grant[key]
+                          for key in keys))
+        completed = _positive_ns(result.completed_at_boottime_ns)
+        _issuer_check(self.adoption.adopted_ns < completed <= record["observed_boottime_ns"] <= self.sample())
+        _issuer_check(_nonzero_hash(result.terminal_commitment) == _terminal_digest(result))
+        self.seal, self.completion = seal, result
+        return result
+
+    def confirm(self, completion, floor):
+        _issuer_check(self.terminal is None and self.completion is completion and self.seal is not None)
+        now = self.sample()
+        _issuer_check(completion.completed_at_boottime_ns <= _positive_ns(floor) <= now)
+        cutoff = _bounded_end(now, self.cleanup, self.custody_end)
+        _issuer_check(now < cutoff)
+        self.terminal = _TerminalAdoption(now, cutoff)
+        return self.terminal
+
+
 class _RemoteEntryCurrentness:
     """Only the monitor reads control; only the creator sends challenges or retires custody."""
 
@@ -2813,15 +3258,21 @@ class _RemoteEntryCurrentness:
         "_native", "_resources", "_custody", "_state", "_condition", "_pid", "_creator",
         "_monitor", "_started", "_active", "_closing", "_close_deadline", "_closed",
         "_start_uncertain", "_interruption", "_inspection", "_guarded_data", "_data_disposition",
-        "_retiring_data", "_normal_retirement", "_data_exported",
+        "_retiring_data", "_normal_retirement", "_data_exported", "_retired_receipt",
+        "_binding", "_foreground", "_parent_begun", "_settling", "_start_attempted", "_returned",
+        "_phase_wake", "_orderly", "_ack", "_cancel", "_latch_unknown",
     )
 
     def __init__(self, native: _ControlNative, resources: _ControlResources,
-                 custody: _ReceiveCustody, state: _CurrentnessState, *, guarded_data: bool = False):
+                 custody: _ReceiveCustody, state: _CurrentnessState, *, guarded_data: bool = False, binding=None):
         self._native, self._resources, self._custody, self._state = native, resources, custody, state
         self._condition = Condition()
         # Competing procfs opens must not reuse a descriptor before close readback.
         self._inspection = Lock()
+        self._binding = binding
+        self._foreground = self._retired_receipt = None
+        self._phase_wake = self._orderly = self._ack = self._cancel = self._latch_unknown = False
+        self._parent_begun = self._settling = self._start_attempted = self._returned = False
         self._guarded_data = guarded_data
         self._data_disposition = _DataDisposition.LIVE
         self._retiring_data = self._normal_retirement = self._data_exported = False
@@ -2850,7 +3301,7 @@ class _RemoteEntryCurrentness:
     def _endpoint(self) -> tuple[int, int] | None:
         self._require_creator()
         resources = self._resources
-        if self._data_disposition is not _DataDisposition.LIVE or not resources.wake.live():
+        if self._retiring_data or self._data_disposition is not _DataDisposition.LIVE or not resources.wake.live():
             return None
         with self._inspection:
             if not self._control_current() or not _current_bound_peer(
@@ -2882,8 +3333,8 @@ class _RemoteEntryCurrentness:
             return False
         with self._condition:
             return (
-                self._normal_retirement and not self._state.stop.is_set()
-                and self._state._observed_at <= _boottime() < self._state._lease_deadline()
+                self._normal_retirement and self._retired_receipt is self._state._receipt
+                and self._state._live(_boottime())
             )
 
     def change_sender(self, connection: socket.socket, approval: _EntryApproval, /, *, exported: bool) -> bool:
@@ -2903,7 +3354,8 @@ class _RemoteEntryCurrentness:
         return self._close_data(receipt if exited_normally else None)
 
     def _lose_data_custody(self) -> bool:
-        self._data_disposition = _DataDisposition.UNKNOWN
+        if self._data_disposition is not _DataDisposition.VOID:
+            self._data_disposition = _DataDisposition.UNKNOWN
         self._custody.quarantine()
         with self._condition:
             self._refuse()
@@ -2914,17 +3366,24 @@ class _RemoteEntryCurrentness:
             return False
         self._retiring_data = True
         try:
-            deadline = _boottime() + _CALLBACK_NS
-            if not self._inspection.acquire(timeout=_CALLBACK_NS / 1_000_000_000):
+            eligible = normal_receipt is not None and self._normal_close_current(normal_receipt)
+            start = _boottime()
+            deadline = min(start + _CALLBACK_NS, self._state._lease_deadline())
+            timeout = max(0, deadline - start) / 1_000_000_000
+            if not self._inspection.acquire(timeout=timeout):
                 return self._lose_data_custody()
             try:
                 if not self._is_creator():
                     return False
-                if _remaining_poll_ms(_boottime(), deadline) is None:
-                    return self._lose_data_custody()
-                return self._finish_data_close(normal_receipt)
+                closed = self._inspected_close(eligible, start)
             finally:
                 self._inspection.release()
+            if eligible and closed and self._normal_close_current(normal_receipt):
+                self._normal_retirement = True
+                self._retired_receipt = normal_receipt
+            if not closed:
+                return self._lose_data_custody()
+            return closed
         except BaseException as interruption:
             with suppress(BaseException):
                 if self._is_creator():
@@ -2934,6 +3393,18 @@ class _RemoteEntryCurrentness:
         finally:
             if self._is_creator():
                 self._retiring_data = False
+
+    def _inspected_close(self, eligible, start):
+        # Publish unsafe custody before the reader can take another descriptor snapshot.
+        closed = False
+        try:
+            if _remaining_poll_ms(_boottime(), start + _CALLBACK_NS) is not None:
+                closed = self._finish_data_close(eligible)
+            return closed
+        finally:
+            if not closed and self._is_creator() and self._data_disposition is not _DataDisposition.VOID:
+                self._data_disposition = _DataDisposition.UNKNOWN
+                self._custody.quarantine()
 
     def _normal_close_current(self, receipt: _EntryTransferReceipt) -> bool:
         with self._condition:
@@ -2945,12 +3416,12 @@ class _RemoteEntryCurrentness:
     def _close_data_socket(self) -> bool:
         resources = self._resources
         if not _pinned_socket(resources.data, resources.data_pin):
-            return self._lose_data_custody()
+            return False
         self._require_creator()
         _close_adopted(resources.data, resources.data_pin.number, self._custody, verify_owner=self._require_creator)
         self._require_creator()
         if self._custody.quarantined:
-            return self._lose_data_custody()
+            return False
         self._data_disposition = _DataDisposition.SOCKET_CLOSED
         return True
 
@@ -2958,21 +3429,14 @@ class _RemoteEntryCurrentness:
         self._retire_pin(self._resources.data_peer)
         self._require_creator()
         if self._custody.quarantined:
-            return self._lose_data_custody()
+            return False
         self._data_disposition = _DataDisposition.VOID
         return True
 
-    def _finish_data_close(self, normal_receipt: _EntryTransferReceipt | None) -> bool:
-        if self._custody.quarantined:
-            return self._lose_data_custody()
-        if not self._close_data_socket():
+    def _finish_data_close(self, eligible: bool) -> bool:
+        if self._custody.quarantined or not self._close_data_socket():
             return False
-        if normal_receipt is None or not self._normal_close_current(normal_receipt):
-            return True
-        if not self._close_data_peer():
-            return False
-        self._normal_retirement = self._normal_close_current(normal_receipt)
-        return True
+        return not eligible or self._close_data_peer()
 
     def _protected_numbers(self) -> frozenset[int]:
         resources = self._resources
@@ -2993,7 +3457,10 @@ class _RemoteEntryCurrentness:
         self._require_creator()
         if self._monitor.ident is not None or self._start_uncertain or self._closing or self._endpoint() is None:
             return False
-        self._start_uncertain = True
+        if self._binding is not None:
+            self._state._observed_at = self._binding.check(self._state._lease_deadline())
+            _issuer_check(self._binding.bound and self._binding.wake is self._resources.wake)
+        self._start_attempted = self._start_uncertain = True
         try:
             self._monitor.start()
         except Exception:
@@ -3038,6 +3505,8 @@ class _RemoteEntryCurrentness:
     def _monitor_deadline(self) -> int:
         if self._closing:
             return self._close_deadline
+        if self._foreground is not None:
+            return self._foreground.deadline()
         deadline = self._state._lease_deadline()
         if self._state.phase in (_ControlPhase.PRE_CHALLENGING, _ControlPhase.POST_CHALLENGING):
             return min(deadline, self._state._cutoff)
@@ -3050,6 +3519,10 @@ class _RemoteEntryCurrentness:
             deadline = self._monitor_deadline()
         if not self._monitor_pins_live():
             return False
+        if self._binding is not None and not self._closing:
+            self._binding.current()
+        if self._foreground is not None and not self._closing:
+            deadline = _bounded_end(_boottime(), self._foreground.quiet, deadline)
         timeout_ms = _remaining_poll_ms(_boottime(), deadline)
         if timeout_ms is None:
             return False
@@ -3060,6 +3533,8 @@ class _RemoteEntryCurrentness:
 
     def _handle_ready(self, ready: tuple[int, ...]) -> bool:
         control, peer, wake = ready
+        if self._binding is not None:
+            return self._installed_ready(control, peer, wake)
         if wake:
             if wake != select.POLLIN or not self._native.drain_wake(self._resources.wake.number):
                 self._custody.quarantine()
@@ -3083,6 +3558,10 @@ class _RemoteEntryCurrentness:
         if packet is None or not self._monitor_pins_live():
             return False
         with self._condition:
+            if self._foreground is not None:
+                self._foreground.stage(packet.payload)
+                self._condition.notify_all()
+                return not self._state.stop.is_set()
             self._state.accept_packet(packet.payload, _boottime())
             staged = self._state.phase is _ControlPhase.PRE_CHALLENGING and self._state._current is not None
             self._condition.notify_all()
@@ -3117,6 +3596,10 @@ class _RemoteEntryCurrentness:
             while True:
                 if not self._monitor_step():
                     break
+        except OrdinaryInstalledClientRefused:
+            if self._is_monitor():
+                with self._condition:
+                    self._refuse()
         except Exception:
             if self._is_monitor():
                 self._custody.quarantine()
@@ -3129,7 +3612,7 @@ class _RemoteEntryCurrentness:
         finally:
             if self._is_monitor():
                 with self._condition:
-                    if not self._closing:
+                    if not self._closing or (self._orderly and not self._ack):
                         self._refuse()
                     self._condition.notify_all()
 
@@ -3173,7 +3656,13 @@ class _RemoteEntryCurrentness:
             self._active = True
         accepted = False
         try:
-            accepted = self._exchange(approval, receipt)
+            if self._binding is not None:
+                _issuer_check(self._parent_begun)
+                self._live_binding()
+            result = self._exchange(approval, receipt)
+            if self._binding is not None:
+                self._live_binding()
+            accepted = result
         except Exception:
             accepted = False
         except BaseException as interruption:
@@ -3207,6 +3696,340 @@ class _RemoteEntryCurrentness:
             raise OrdinaryInstalledClientRefused() from None
         self._run(approval, receipt)
 
+    def _live_binding(self):
+        self._require_creator()
+        _issuer_check(self._binding is not None and not self._custody.quarantined)
+        self._binding.current()
+        self._require_creator()
+        _issuer_check(not self._state.stop.is_set() and not self._closing)
+
+    def begin_parent(self):
+        self._require_creator()
+        begun, self._parent_begun = self._parent_begun, True
+        try:
+            _issuer_check(not begun and not self._active and self._started and self._guarded_data)
+            self._live_binding()
+            with self._condition:
+                _issuer_check(self._state.phase is _ControlPhase.READY and self._state._live(_boottime()))
+        except BaseException:
+            if self._is_creator():
+                with self._condition:
+                    self._refuse()
+            raise
+
+    def _advance(self, operation, *args):
+        self._require_creator()
+        with self._condition:
+            self._raise_monitor_interruption()
+            if self._active or self._closing or not self._parent_begun or not self._normal_retirement:
+                self._refuse()
+                raise OrdinaryInstalledClientRefused()
+            self._active = True
+        try:
+            self._live_binding()
+            _issuer_check(self._data_disposition is _DataDisposition.VOID)
+            result = operation(*args)
+            self._live_binding()
+            return result
+        except BaseException:
+            if self._is_creator():
+                with self._condition:
+                    self._refuse()
+            raise
+        finally:
+            if self._is_creator():
+                with self._condition:
+                    self._active = False
+
+    def _check_receipt(self, receipt, invocation):
+        _issuer_check(type(receipt) is _EntryTransferReceipt and receipt is self._state._receipt)
+        _issuer_check(_digest(invocation) and invocation == self._state._grant["invocation_sha256"])
+        _issuer_check(self._state._confirmed_reported and self._state.phase is _ControlPhase.CONFIRMED)
+
+    def _check_control(self):
+        self._live_binding()
+        with self._condition:
+            deadline = self._monitor_deadline()
+        remaining = _positive_ns(deadline) - _positive_ns(_boottime())
+        _issuer_check(remaining > 0 and self._inspection.acquire(timeout=min(remaining, _CALLBACK_NS) / 1e9))
+        try:
+            self._require_creator()
+            _issuer_check(self._control_current() and self._resources.wake.live())
+        finally:
+            self._inspection.release()
+        self._live_binding()
+
+    def _reply(self, outgoing, incoming):
+        phase = self._foreground
+        self._check_control()
+        with self._condition:
+            raw = phase.reserve(outgoing, incoming)
+        self._live_binding()
+        _issuer_check(self._native.send_record(self._resources.control_pin.number, raw) is True)
+        self._live_binding()
+        with self._condition:
+            phase.sample()
+            _issuer_check(self._await(lambda: phase.staged is not None, phase.deadline()))
+            record = phase.staged
+        _issuer_check(self._binding.owner.corroborate(phase.scope, raw, record.copy()) is True)
+        self._check_control()
+        with self._condition:
+            phase.accept(record)
+
+    def _notify_phase(self):
+        with self._condition:
+            self._phase_wake = True
+        self._require_creator()
+        _issuer_check(self._resources.wake.live() and self._native.wake_once(self._resources.wake.number) is True)
+
+    def adopt_foreground(self, receipt, /, *, invocation_sha256):
+        return self._advance(self._adopt, receipt, invocation_sha256)
+
+    def _adopt(self, receipt, invocation):
+        self._check_receipt(receipt, invocation)
+        _issuer_check(self._foreground is None and self._retired_receipt is receipt)
+        scope = _retained_foreground(self._binding, self._resources, self._state._confirmation)
+        self._check_control()
+        with self._condition:
+            phase = _ForegroundExchange(self._state, self._resources, self._binding, scope)
+            phase.sample()
+            self._foreground = phase
+        for outgoing, incoming in ((_READY, _COMMIT), (_ACCEPT, _OFFER), (_ACK, _ACTIVATED)):
+            self._reply(outgoing, incoming)
+        self._notify_phase()
+        with self._condition:
+            activation = phase.issuer_digest
+        _issuer_check(self._binding.owner.adopted(scope, phase.adoption, activation) is True)
+        self._live_binding()
+        with self._condition:
+            phase.sample()
+            phase.await_terminal()
+        return phase.adoption
+
+    def observe_terminal(self, receipt, /, *, invocation_sha256):
+        return self._advance(self._observe, receipt, invocation_sha256)
+
+    def _observe(self, receipt, invocation):
+        self._check_receipt(receipt, invocation)
+        phase = self._foreground
+        with self._condition:
+            _issuer_check(phase is not None and phase.adoption is not None and phase.completion is None)
+            _issuer_check(self._await(lambda: phase.staged is not None, phase.deadline()))
+            phase.sample()
+        seal = self._binding.owner.terminal_seal(phase.scope, phase.adoption)
+        self._check_control()
+        with self._condition:
+            return phase.observe(seal)
+
+    def confirm_terminal(self, completion, /, *, observed_floor_ns):
+        return self._advance(self._confirm, completion, observed_floor_ns)
+
+    def _confirm(self, completion, observed):
+        phase = self._foreground
+        _issuer_check(phase is not None and phase.completion is completion and phase.seal is not None)
+        _issuer_check(phase.terminal is None and self._binding.owner.terminal_seal(
+            phase.scope, phase.adoption,
+        ) is phase.seal)
+        self._check_control()
+        with self._condition:
+            adoption = phase.confirm(completion, observed)
+        self._notify_phase()
+        return adoption
+
+    def _installed_ready(self, control, peer, wake):
+        binding = self._binding
+        if wake and (wake != select.POLLIN or not self._resources.wake.live()
+                     or self._native.drain_wake(self._resources.wake.number) is not True):
+            self._custody.quarantine()
+            return False
+        cancelled = self._cancelled()
+        if control & select.POLLIN and not self._monitor_record():
+            return False
+        if peer or control not in (0, select.POLLIN):
+            return False
+        if not cancelled:
+            binding.current()
+            cancelled = self._cancelled()
+        with self._condition:
+            if cancelled or self._state.stop.is_set():
+                return False
+            if self._closing:
+                if wake and not control and self._orderly:
+                    self._foreground.sample()
+                    self._ack = True
+                return False
+            if wake:
+                _issuer_check(self._phase_wake)
+                self._phase_wake = False
+            if self._foreground is not None:
+                self._foreground.sample()
+            else:
+                _issuer_check(self._state._live(_boottime()))
+            return True
+
+    def _cancelled(self):
+        try:
+            status = self._binding.sample_latch()
+        except BaseException:
+            self._latch_unknown = True
+            raise
+        if status:
+            self._cancel = True
+            self._state.stop.set()
+        return self._cancel
+
+    def _cleanup_cutoff(self):
+        phase = self._foreground
+        if phase is not None and phase.terminal is not None:
+            return phase.terminal.cleanup_cutoff_ns
+        now = _positive_ns(_boottime())
+        _issuer_check(now >= self._state._observed_at)
+        if phase is not None:
+            return _bounded_end(now, phase.cleanup, phase.deadline())
+        limit = min(self._monitor_deadline(), _positive_ns(self._state._approval.deadline_boottime_ns))
+        if self._state._cutoff:
+            limit = min(limit, _positive_ns(self._state._cutoff))
+        return _bounded_end(now, _CALLBACK_NS, limit)
+
+    def _boundary(self):
+        phase = self._foreground
+        if not phase or not phase.terminal or self._state.stop.is_set() or self._custody.quarantined:
+            return False, False
+        self._check_control()
+        proof = self._binding.owner.final_boundary(phase.seal)
+        _issuer_check(type(proof) is tuple and len(proof) == 2)
+        writer, reader = proof
+        self._live_binding()
+        with self._condition:
+            phase.sample()
+        return writer is True, reader is True
+
+    def _start_shutdown(self, orderly):
+        self._require_creator()
+        with self._condition:
+            self._closing = True
+            self._orderly = orderly and not self._state.stop.is_set()
+            if not self._orderly:
+                self._state.stop.set()
+            self._condition.notify_all()
+
+    def _dispose(self, errors):
+        # A lost start or join cannot exclude concurrent access to any descriptor.
+        quiescent = joined = False
+        with errors:
+            quiescent = self._quiesce_reader() is True
+            joined = quiescent and self._started
+        self._require_creator()
+        if not quiescent or joined is not self._start_attempted or (self._returned and not joined):
+            self._custody.quarantine()
+            return False, False
+        with errors:
+            self._finish_guarded_data()
+        self._require_creator()
+        unbound = False
+        with errors:
+            unbound = self._binding.detach(self._resources.wake, self._close_deadline)
+            self._require_creator()
+            self._retire_pin(self._resources.wake)
+        with errors:
+            self._require_creator()
+            self._close_control()
+        with errors:
+            self._require_creator()
+            self._retire_pin(self._resources.control_peer)
+        self._require_creator()
+        if errors.failed or self._data_disposition is not _DataDisposition.VOID:
+            self._custody.quarantine()
+        return joined, unbound
+
+    def _check_final_boundary(self, checks):
+        if self._binding is None:
+            return
+        with checks:
+            self._cancelled()
+        phase = self._foreground
+        if phase is not None and phase.terminal is not None:
+            with checks:
+                self._binding.current()
+                _issuer_check(self._binding.owner.terminal_seal(phase.scope, phase.adoption) is phase.seal)
+                self._binding.current()
+                _issuer_check(self._ack and not self._state.stop.is_set())
+
+    def _final_sample(self):
+        now = _positive_ns(_boottime())
+        _issuer_check(now >= self._state._observed_at and now < self._close_deadline)
+        return now
+
+    def settle_entry(self):
+        self._require_creator()
+        with self._condition:
+            if self._settling or self._closing or self._active or self._retiring_data:
+                self._refuse()
+                raise OrdinaryInstalledClientCloseUncertain()
+            self._settling = True
+        try:
+            result = self._settle()
+            _check_settlement(result, self._start_attempted)
+            _issuer_check(self._closed and not self._custody.quarantined)
+            return result
+        except BaseException as error:
+            if self._is_creator() and not self._closed:
+                self._custody.quarantine()
+            _raise_first_interruption(error)
+            if isinstance(error, (OrdinaryInstalledClientCloseUncertain, OrdinaryInstalledClientTerminalUncertain)):
+                raise
+            raise OrdinaryInstalledClientCloseUncertain() from None
+
+    def _settle(self):
+        checks, disposal = _IssuerCleanup(), _IssuerCleanup()
+        first = self._interruption
+        writer = reader = joined = unbound = False
+        final = None
+        self._close_deadline = 1  # An invalid sample cannot extend the original budget.
+        with checks:
+            self._close_deadline = self._cleanup_cutoff()
+        if self._binding is not None:
+            with checks:
+                self._cancelled()
+                writer, reader = self._boundary()
+        first = first if first is not None else checks.interrupted
+        self._start_shutdown(writer and reader and not checks.failed)
+        if self._binding is None:
+            # No installed wake writer exists on a standalone bootstrap.
+            with disposal:
+                _issuer_check(self._quiesce_reader())
+                self._finish_guarded_data()
+                self._retire_control()
+                joined = self._started
+        else:
+            with disposal:
+                joined, unbound = self._dispose(disposal)
+        self._require_creator()
+        if disposal.failed or self._data_disposition is not _DataDisposition.VOID:
+            self._custody.quarantine()
+        if not self._custody.quarantined:
+            self._closed = True
+            _release_process_owner(self)
+        self._check_final_boundary(checks)
+        with checks:
+            final = self._final_sample()
+        self._require_creator()
+        _raise_first_interruption(first, self._interruption, disposal.interrupted, checks.interrupted)
+        if self._custody.quarantined:
+            raise OrdinaryInstalledClientCloseUncertain()
+        if (self._latch_unknown or (self._binding is not None and self._binding.latch_lost)
+                or (checks.failed and self._foreground and self._foreground.terminal)):
+            raise OrdinaryInstalledClientTerminalUncertain()
+        return _EntrySettlement(self._data_disposition, writer, reader, self._ack, joined,
+                                unbound, unbound, True, True, True, self._cancel, final)
+
+    def _close_control(self):
+        resources = self._resources
+        _issuer_check(_pinned_socket(resources.control, resources.control_pin))
+        self._require_creator()
+        _close_adopted(resources.control, resources.control_pin.number, self._custody,
+                       verify_owner=self._require_creator)
+
     def _retire_control(self) -> None:
         resources = self._resources
         if _pinned_socket(resources.control, resources.control_pin):
@@ -3235,26 +4058,30 @@ class _RemoteEntryCurrentness:
             return False
         if self._monitor.ident is not None:
             self._wake_and_join()
+        elif self._start_attempted:
+            return False
         self._require_creator()
-        if self._monitor.is_alive():
+        if self._monitor.is_alive() is not False:
             self._custody.quarantine()
             return False
         return True
 
-    def _finish_guarded_data(self, bootstrap_failed: bool) -> None:
-        if self._custody.quarantined or self._data_disposition is _DataDisposition.UNKNOWN:
-            self._lose_data_custody()
+    def _finish_guarded_data(self) -> None:
+        if self._data_disposition is _DataDisposition.VOID:
             return
         if self._data_disposition is _DataDisposition.LIVE:
-            if not bootstrap_failed or self._data_exported:
+            if self._parent_begun or self._data_exported or self._custody.quarantined:
                 self._lose_data_custody()
                 return
             if not self._close_data_socket():
+                self._lose_data_custody()
                 return
-        if self._data_disposition is _DataDisposition.SOCKET_CLOSED:
-            self._close_data_peer()
+        if self._data_disposition is not _DataDisposition.SOCKET_CLOSED or not self._close_data_peer():
+            self._lose_data_custody()
 
-    def close(self, *, bootstrap_failed: bool = False) -> bool:
+    def close(self) -> bool:
+        # Standalone control users have no installed bind, creator settlement or terminal authority.
+        _issuer_check(self._binding is None)
         self._require_creator()
         with self._condition:
             if self._active or self._retiring_data:
@@ -3263,14 +4090,15 @@ class _RemoteEntryCurrentness:
             if self._closing:
                 return self._closed and not self._custody.quarantined
             self._closing = True
-            self._close_deadline = _boottime() + _CALLBACK_NS
+            self._close_deadline = _bounded_end(_boottime(), _CALLBACK_NS, self._state._lease_deadline())
             self._state.stop.set()
             self._condition.notify_all()
         try:
             if not self._quiesce_reader():
                 return False
             if self._guarded_data:
-                self._finish_guarded_data(bootstrap_failed)
+                self._parent_begun = True
+                self._finish_guarded_data()
             self._retire_control()
             self._require_creator()
             self._closed = True
@@ -3298,7 +4126,9 @@ class _RemoteEntryCurrentness:
 
     def _join_monitor(self) -> None:
         remaining = _remaining_poll_ms(_boottime(), self._close_deadline) or 0
-        self._monitor.join(remaining / 1000)
+        joined = self._monitor.join(remaining / 1000)
+        if self._binding is not None:
+            _issuer_check(joined is None)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -3339,25 +4169,76 @@ class _BootstrapOwned:
     control_fd: int | None = None
     data_fd: int | None = None
     custody: _ReceiveCustody | None = None
+    binding: _InstalledBinding | None = None
+    deadline: int = 0
+    retiring: bool = False
 
     def retire(self, custody: _ReceiveCustody) -> None:
+        if self.retiring:
+            custody.quarantine()
+            raise OrdinaryInstalledClientCloseUncertain()
+        self.retiring = True
         if self.bridge is not None:
-            if not self.bridge.close(bootstrap_failed=True):
-                custody.quarantine()
+            self._settle_bridge(custody)
             return
+        if self.binding is None:
+            self._retire_resources(custody)
+            return
+        errors = _IssuerCleanup()
+        if self.wake is not None:
+            deadline = 1
+            with errors:
+                now = _positive_ns(_boottime())
+                _issuer_check(now >= self.binding.floor)
+                deadline = _bounded_end(now, _CALLBACK_NS, self.deadline)
+            with errors:
+                self.binding.detach(self.wake, deadline)
+                _retire_bootstrap_pin(self.wake, custody)
+            if errors.failed:
+                custody.quarantine()
+        with errors:
+            self._retire_resources(custody)
+        if errors.failed:
+            custody.quarantine()
+        _raise_first_interruption(errors.interrupted)
+        if custody.quarantined:
+            raise OrdinaryInstalledClientCloseUncertain()
+
+    def _settle_bridge(self, custody):
+        try:
+            result = self.bridge.settle_entry()
+            _check_settlement(result, self.bridge._start_attempted)
+        except BaseException as error:
+            if type(self.bridge) is not _RemoteEntryCurrentness or self.bridge._closed is not True:
+                custody.quarantine()
+            _raise_first_interruption(error)
+            if not custody.quarantined and isinstance(error, OrdinaryInstalledClientTerminalUncertain):
+                raise
+            raise OrdinaryInstalledClientCloseUncertain() from None
+
+    def _retire_resources(self, custody):
+        errors = _IssuerCleanup()
         if custody.record is not None:
-            custody.record.close_unclaimed()
+            with errors:
+                custody.record.close_unclaimed()
         if self.data is not None:
-            _retire_bootstrap_socket(self.data, self.data_fd, self.data_peer, custody)
+            with errors:
+                _retire_bootstrap_socket(self.data, self.data_fd, self.data_peer, custody)
         if self.control is not None:
-            _retire_bootstrap_socket(self.control, self.control_fd, self.control_peer, custody)
+            with errors:
+                _retire_bootstrap_socket(self.control, self.control_fd, self.control_peer, custody)
         for peer in (self.control_peer, self.data_peer):
             if peer is not None:
-                _retire_bootstrap_pin(peer.process_pin, custody)
-        if self.wake is not None:
-            _retire_bootstrap_pin(self.wake, custody)
+                with errors:
+                    _retire_bootstrap_pin(peer.process_pin, custody)
+        if self.wake is not None and self.binding is None:
+            with errors:
+                _retire_bootstrap_pin(self.wake, custody)
+        if errors.failed:
+            custody.quarantine()
         if not custody.quarantined:
             _release_process_owner(self)
+        _raise_first_interruption(errors.interrupted)
 
 
 def _retire_bootstrap_socket(
@@ -3423,9 +4304,10 @@ def _release_process_owner(owner: _BootstrapOwned | _RemoteEntryCurrentness) -> 
 class _InstalledAcquisition:
     """One protected constructor supplies the policy and definitive native peer acquisition."""
 
-    __slots__ = ("_expectation", "_native_pidfd", "_custody", "_pid", "_creator", "_active")
+    __slots__ = ("_expectation", "_native_pidfd", "_custody", "_pid", "_creator", "_active", "_binding")
 
-    def __init__(self, expectation: _IssuerExpectation, native_pidfd: _NativePeerPidfd, /):
+    def __init__(self, expectation: _IssuerExpectation, native_pidfd: _NativePeerPidfd, /, *, binding=None):
+        self._binding = binding
         if type(expectation) is not _IssuerExpectation or not callable(native_pidfd):
             raise OrdinaryInstalledClientRefused() from None
         self._expectation, self._native_pidfd = expectation, native_pidfd
@@ -3450,67 +4332,96 @@ class _InstalledAcquisition:
             if _PROCESS_USED or _PROCESS_OWNED is not None or self._custody.quarantined:
                 raise OrdinaryInstalledClientRefused() from None
             _PROCESS_USED = True
-            _PROCESS_OWNED = owned = _BootstrapOwned(custody=self._custody)
+            _PROCESS_OWNED = owned = _BootstrapOwned(custody=self._custody, binding=self._binding)
             self._active = True
             return owned
 
     def acquire(self, argv: tuple[str, ...], /) -> _BootstrapHandoff:
         owned = self._claim()
+        primary = cleanup = handoff = None
         try:
-            handoff = self._assemble(argv, owned)
-        except Exception:
-            handoff = None
-        except BaseException as interruption:
+            if self._binding is not None:
+                _issuer_check(argv is self._binding.words and self._binding.owner.expectation is self._expectation)
+                self._binding.current()
+            candidate = self._assemble(argv, owned)
+            _issuer_check(self._is_creator() and type(candidate) is _BootstrapHandoff and not self._custody.quarantined)
+            _issuer_check(type(owned.bridge) is _RemoteEntryCurrentness and candidate.currentness is owned.bridge)
+            _issuer_check(owned.bridge._binding is self._binding and owned.bridge._custody is self._custody)
+            self._checkpoint(owned.deadline)
+            owned.bridge._returned = True
+            handoff = candidate
+        except BaseException as error:
+            primary = error
+        finally:
             if self._is_creator():
-                self._custody.quarantine()
-                with suppress(BaseException):
-                    owned.retire(self._custody)
+                if handoff is None:
+                    try:
+                        owned.retire(self._custody)
+                    except BaseException as error:
+                        cleanup = error
                 self._active = False
-            interruption.__suppress_context__ = True
-            raise
-        if not self._is_creator():
-            raise OrdinaryInstalledClientRefused() from None
-        self._active = False
-        if handoff is not None and not self._custody.failed:
-            return handoff
-        owned.retire(self._custody)
-        raise OrdinaryInstalledClientRefused() from None
+        _raise_first_interruption(primary, cleanup)
+        if isinstance(primary, OrdinaryInstalledClientCloseUncertain):
+            raise primary from None
+        if cleanup is not None and not isinstance(cleanup, OrdinaryInstalledClientTerminalUncertain):
+            self._custody.quarantine()
+            raise OrdinaryInstalledClientCloseUncertain() from None
+        _issuer_check(self._is_creator() and handoff is not None)
+        return handoff
+
+    def _checkpoint(self, deadline):
+        if self._binding is not None:
+            _issuer_check(self._is_creator() and not self._custody.quarantined)
+            self._binding.check(deadline)
+            _issuer_check(self._is_creator() and not self._custody.quarantined)
 
     def _assemble(self, argv: tuple[str, ...], owned: _BootstrapOwned) -> _BootstrapHandoff | None:
         now = _boottime()
-        if not 0 < now <= _U64_MAX - _ACQUISITION_NS:
+        if type(now) is not int or not 0 < now <= _U64_MAX - _ACQUISITION_NS:
             return None
-        deadline = now + _ACQUISITION_NS
+        owned.deadline = deadline = now + _ACQUISITION_NS
+        if self._binding is not None:
+            self._binding.floor = now
+        self._checkpoint(deadline)
         request = _bootstrap_request(argv)
         if request is None:
             return None
         native = _ControlNative()
+        self._checkpoint(deadline)
         owned.control = _connect_protected_issuer(native, self._expectation.path, self._custody, deadline)
         if owned.control is None:
             return None
         self._custody.pending_connection = None
         owned.control_fd = owned.control.fileno()
+        self._checkpoint(deadline)
         owned.control_peer = self._authenticate(native, owned.control, frozenset())
         if owned.control_peer is None:
             return None
+        self._checkpoint(deadline)
         delivered = _request_issuer_grant(
             native, owned.control, owned.control_peer, self._expectation, request, self._custody, deadline,
         )
         if delivered is None:
             return None
         grant, record = delivered
+        if self._binding is not None:
+            owned.deadline = min(deadline, _positive_ns(grant["deadline_boottime_ns"]),
+                                 _positive_ns(grant["lease_deadline_boottime_ns"]))
+        self._checkpoint(owned.deadline)
         owned.data_fd = record._raw_fd
         owned.data = record.adopt()
         if owned.data is None:
             return None
         self._custody.pending_connection = None
-        return self._prepare_handoff(native, owned, grant, deadline)
+        self._checkpoint(owned.deadline)
+        return self._prepare_handoff(native, owned, grant, owned.deadline)
 
     def _authenticate(self, native: _ControlNative, connection: socket.socket, protected: frozenset[int]):
         if not self._is_creator() or self._custody.quarantined:
             return None
+        holder = self._native_pidfd if self._binding is None else self._binding.peer()
         return _authenticate_issuer_peer(
-            native, connection, self._native_pidfd, self._expectation, protected, self._custody,
+            native, connection, holder, self._expectation, protected, self._custody,
         )
 
     def _prepare_handoff(self, native: _ControlNative, owned: _BootstrapOwned, grant: dict, deadline: int):
@@ -3519,6 +4430,7 @@ class _InstalledAcquisition:
         owned.data_peer = self._authenticate(native, owned.data, protected)
         if owned.data_peer is None or not self._is_creator() or self._custody.quarantined:
             return None
+        self._checkpoint(deadline)
         data_pin, data_pidfd = owned.data_peer.socket_pin, owned.data_peer.process_pin
         watched = ((data_pin.number, select.POLLIN), (data_pidfd.number, select.POLLIN))
         if native.poll_once(watched, 0) != (0, 0):
@@ -3526,14 +4438,19 @@ class _InstalledAcquisition:
         scope = _data_scope(grant, owned.data, data_pin, Event())
         if scope is None:
             return None
+        self._checkpoint(deadline)
         owned.wake = _bootstrap_wake(native, protected | {data_pin.number, data_pidfd.number}, self._custody)
         if owned.wake is None:
             return None
+        if self._binding is not None:
+            self._binding.bind(owned.wake, deadline)
         resources = _ControlResources(
             owned.control, owned.data, control_peer, owned.data_peer, self._expectation, owned.wake,
         )
-        state = _CurrentnessState(scope.approval, grant, deadline, _boottime())
-        owned.bridge = _RemoteEntryCurrentness(native, resources, self._custody, state, guarded_data=True)
+        initial = _boottime() if self._binding is None else self._binding.check(deadline)
+        state = _CurrentnessState(scope.approval, grant, deadline, initial)
+        owned.bridge = _RemoteEntryCurrentness(native, resources, self._custody, state, guarded_data=True,
+                                               binding=self._binding)
         if not owned.bridge.start():
             return None
         return _BootstrapHandoff(

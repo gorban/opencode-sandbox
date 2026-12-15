@@ -8007,7 +8007,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         self.assertTrue(custody.quarantined)
         self.assertGreater(os.fstat(fd).st_ino, 0)
 
-    def test_wake_is_one_counter_event_and_never_control_confirmation(self):
+    def test_coalesced_wake_is_one_notification_and_never_control_confirmation(self):
         native = acquisition._ControlNative()
         fd = native.open_wake()
         self.assertIs(type(fd), int)
@@ -8021,6 +8021,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         self.assertFalse(native.drain_wake(fd))
         self.assertTrue(native.wake_once(fd))
         self.assertTrue(native.wake_once(fd))
+        self.assertTrue(native.drain_wake(fd))
         self.assertFalse(native.drain_wake(fd))
 
     def test_bootstrap_wake_distinguishes_missing_blocking_and_aliased_descriptors(self):
@@ -8813,8 +8814,8 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                 confirm_terminal=Mock(return_value=None),
             )
             try:
-                driver = installed_client._InstalledOrdinaryClient(scope, owner)
-                self.assertIs(driver.run(()), installed_client._InstalledOutcome.COMPLETED)
+                driver = _joined_driver(self, scope, owner, handoff.currentness)
+                self.assertEqual(driver.run(()).completion.status, "completed")
                 pending.result(timeout=3)
                 self.assertEqual(data_peer.recv(129), b"")
                 owner.observe_terminal.assert_called_once()
@@ -9118,13 +9119,14 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         record = Mock()
         custody.record = record
         bridge = Mock()
-        bridge.close.return_value = False
+        bridge.settle_entry.return_value = False
         wake = Mock()
         wake.live.return_value = False
         with patch.object(acquisition, "_close_raw") as close:
-            acquisition._BootstrapOwned(bridge=bridge).retire(custody)
+            with self.assertRaises(installed_client.OrdinaryInstalledClientCloseUncertain):
+                acquisition._BootstrapOwned(bridge=bridge).retire(custody)
             record.close_unclaimed.assert_not_called()
-            bridge.close.assert_called_once_with(bootstrap_failed=True)
+            bridge.settle_entry.assert_called_once_with()
             self.assertTrue(custody.quarantined)
             uncorroborated = acquisition._ReceiveCustody()
             acquisition._BootstrapOwned(wake=wake).retire(uncorroborated)
@@ -9172,7 +9174,8 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         with patch.object(bridge._monitor, "start", side_effect=RuntimeError()):
             self.assertFalse(bridge.start())
         with patch.object(acquisition, "_close_adopted") as close, patch.object(acquisition, "_closed_fd") as probe:
-            acquisition._BootstrapOwned(bridge=bridge).retire(bridge._custody)
+            with self.assertRaises(installed_client.OrdinaryInstalledClientCloseUncertain):
+                acquisition._BootstrapOwned(bridge=bridge).retire(bridge._custody)
             close.assert_not_called()
             probe.assert_not_called()
         self.assertTrue(resources.data_pin.live())
@@ -9379,7 +9382,9 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                     return connection is not resources.data and real_pin(connection, pin)
 
                 with patch.object(acquisition, "_pinned_socket", side_effect=only_control):
-                    self.assertFalse(bridge.close(bootstrap_failed=pre_handoff))
+                    bridge._parent_begun = not pre_handoff
+                    with self.assertRaises(installed_client.OrdinaryInstalledClientCloseUncertain):
+                        bridge.settle_entry()
                 self.assertIs(bridge._data_disposition, acquisition._DataDisposition.UNKNOWN)
                 self.assertTrue(resources.data_pin.live())
                 self.assertTrue(resources.data_peer.live())
@@ -9428,7 +9433,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
 
     def test_installed_driver_does_not_accept_unproven_data_disposition(self):
         bridge, scope, _, _, _, _ = self.make_bridge(guarded_data=True)
-        driver = installed_client._InstalledOrdinaryClient(scope, Mock())
+        driver = _joined_driver(self, scope, Mock(), bridge)
         self.assertFalse(driver._known_closed())
         driver._commit_closed()
         self.assertFalse(driver._known_closed())
@@ -9439,7 +9444,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         owner = SimpleNamespace(require_current=Mock(return_value=None), confirm_transfer=Mock(),
                                 observe_terminal=Mock(), confirm_terminal=Mock())
         self.assertTrue(bridge.start())
-        driver = installed_client._InstalledOrdinaryClient(scope, owner)
+        driver = _joined_driver(self, scope, owner, bridge)
         send = Mock(return_value=-1)
         original_close = acquisition._close_adopted
 
@@ -9482,7 +9487,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                 patch.object(type(bridge), "_endpoint", endpoint),
                 patch.object(acquisition._ControlNative, "send_record") as control_send,
             ):
-                driver = installed_client._InstalledOrdinaryClient(scope, owner)
+                driver = _joined_driver(self, scope, owner, bridge)
                 with self.assertRaises(installed_client.OrdinaryInstalledClientTransferUncertain):
                     driver.run(())
                 send.assert_called_once()
@@ -9497,7 +9502,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         self.assertTrue(closed)
         self.assertFalse(resources.data_peer.live())
 
-    def test_joined_post_confirmation_interruption_only_retires_data_socket(self):
+    def test_joined_terminal_confirmation_interruption_follows_normal_data_retirement(self):
         bridge, scope, grant, resources, issuer, data_peer = self.make_bridge(guarded_data=True)
         interruption = KeyboardInterrupt("fixture terminal interruption")
         owner = SimpleNamespace(
@@ -9509,15 +9514,15 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 exchange = pool.submit(self.issuer_exchange, issuer, data_peer, grant, stop_after_transfer=False)
-                driver = installed_client._InstalledOrdinaryClient(scope, owner)
+                driver = _joined_driver(self, scope, owner, bridge)
                 with self.assertRaises(KeyboardInterrupt) as caught:
                     driver.run(())
                 self.assertIs(caught.exception, interruption)
                 exchange.result(timeout=3)
             self.assertTrue(bridge._state._confirmed_reported)
             self.assertTrue(bridge.socket_closed(resources.data))
-            self.assertFalse(bridge.normally_retired(resources.data))
-            self.assertTrue(resources.data_peer.live())
+            self.assertTrue(bridge.normally_retired(resources.data))
+            self.assertFalse(resources.data_peer.live())
         finally:
             self.assertTrue(bridge.close())
 
@@ -9561,17 +9566,12 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
     def observe_live_terminal(self, scope, receipt, *, invocation_sha256):
         self.assertEqual(receipt.attempt_id, scope.expected_attempt_id)
         self.assertEqual(invocation_sha256, scope.invocation_sha256)
-        completion = installed_client._TerminalCompletion(
-            receipt.attempt_id, receipt.approval_sha256, invocation_sha256, scope.workspace_id, scope.seat_id,
-            scope.foreground_generation, scope.boot_id, scope.resume_epoch, "completed-fixture", "completed",
-            acquisition._boottime(), "0" * 64,
-        )
-        return replace(completion, terminal_commitment=installed_client._terminal_digest(completion))
+        return _driver_completion(scope, acquisition._boottime())
 
     def test_monitor_and_installed_client_share_one_parent_transfer(self):
         for stopped in (False, True):
             with self.subTest(stopped=stopped):
-                bridge, scope, grant, resources, issuer, data_peer = self.make_bridge()
+                bridge, scope, grant, resources, issuer, data_peer = self.make_bridge(guarded_data=True)
                 owner = SimpleNamespace(
                     require_current=bridge.require_current, confirm_transfer=bridge.confirm_transfer,
                     observe_terminal=Mock(side_effect=lambda *args, **kw: self.observe_live_terminal(scope, *args, **kw)),
@@ -9581,14 +9581,14 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                     self.assertTrue(bridge.start())
                     with ThreadPoolExecutor(max_workers=1) as pool:
                         reply = pool.submit(self.issuer_exchange, issuer, data_peer, grant, stop_after_transfer=stopped)
-                        driver = installed_client._InstalledOrdinaryClient(scope, owner)
+                        driver = _joined_driver(self, scope, owner, bridge)
                         if stopped:
                             with self.assertRaises(installed_client.OrdinaryInstalledClientTransferUncertain):
                                 driver.run(())
                             owner.observe_terminal.assert_not_called()
                             owner.confirm_terminal.assert_not_called()
                         else:
-                            self.assertIs(driver.run(()), installed_client._InstalledOutcome.COMPLETED)
+                            self.assertEqual(driver.run(()).completion.status, "completed")
                             owner.observe_terminal.assert_called_once()
                             owner.confirm_terminal.assert_called_once()
                         reply.result(timeout=3)
@@ -9612,8 +9612,8 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 reply = pool.submit(self.issuer_exchange, issuer, data_peer, grant, stop_after_transfer=False)
-                driver = installed_client._InstalledOrdinaryClient(scope, owner)
-                self.assertIs(driver.run(()), installed_client._InstalledOutcome.COMPLETED)
+                driver = _joined_driver(self, scope, owner, bridge)
+                self.assertEqual(driver.run(()).completion.status, "completed")
                 reply.result(timeout=3)
             self.assertIs(bridge._data_disposition, acquisition._DataDisposition.VOID)
             self.assertTrue(bridge.normally_retired(resources.data))
@@ -10093,22 +10093,176 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         self.assertTrue(all(acquisition._closed_fd(fd) for fd in resources.numbers()))
 
 
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _DriverForegroundAdoption:
+    adopted_ns: int
+    short_cutoff_ns: int
+    active_cutoff_ns: int
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _DriverTerminalAdoption:
+    confirmed_ns: int
+    cleanup_cutoff_ns: int
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _DriverSettlement:
+    data: acquisition._DataDisposition
+    final_writer: bool
+    final_read: bool
+    orderly_ack: bool
+    joined: bool
+    wake_quiescent: bool
+    unbound: bool
+    control_closed: bool
+    control_peer_closed: bool
+    wake_closed: bool
+    cancelled: bool
+    final_ns: int | None
+
+
+class _DriverBridge:
+    def __init__(self, scope, callbacks, *, live_bridge=None):
+        self.stop = scope.stop
+        self.require_current = callbacks.require_current
+        self.confirm_transfer = callbacks.confirm_transfer
+        self.observe_terminal = callbacks.observe_terminal
+        self.confirm_terminal = callbacks.confirm_terminal
+        self.begin_parent = Mock(return_value=None)
+        short = scope.approval.deadline_boottime_ns
+        self.adopt_foreground = Mock(return_value=_DriverForegroundAdoption(95, short, short + 100))
+        self.settle_entry = Mock(return_value=_DriverSettlement(
+            acquisition._DataDisposition.VOID, True, True, True, True, True, True, True, True, True, False, 240,
+        ))
+        self.check_connection = Mock(return_value=True)
+        self.change_sender = Mock(return_value=True)
+        self.close_sender = Mock(side_effect=lambda connection: self._close(connection))
+        self.close_parent = Mock(side_effect=lambda connection, *_: self._close(connection))
+        self.socket_closed = Mock(side_effect=lambda connection: connection.closed)
+        self.normally_retired = Mock(side_effect=lambda connection: connection.closed)
+        if live_bridge is not None:
+            self.check_connection = live_bridge.check_connection
+            self.change_sender = live_bridge.change_sender
+            self.close_sender = live_bridge.close_sender
+            self.close_parent = live_bridge.close_parent
+            self.socket_closed = live_bridge.socket_closed
+            self.normally_retired = live_bridge.normally_retired
+            active = short + 100_000_000
+            self.adopt_foreground.side_effect = lambda *_a, **_k: _DriverForegroundAdoption(
+                acquisition._boottime(), short, active,
+            )
+
+            def confirm(completion, *, observed_floor_ns):
+                callbacks.confirm_terminal(completion, observed_floor_ns=observed_floor_ns)
+                confirmed = acquisition._boottime()
+                return _DriverTerminalAdoption(confirmed, min(active, confirmed + 500_000_000))
+
+            self.confirm_terminal = confirm
+
+    @staticmethod
+    def _close(connection):
+        connection.close()
+        return True
+
+
+def _driver_boundary():
+    return patch.multiple(acquisition, create=True, _ForegroundAdoption=_DriverForegroundAdoption,
+                          _TerminalAdoption=_DriverTerminalAdoption, _EntrySettlement=_DriverSettlement)
+
+
+def _driver_handoff(scope, bridge):
+    return acquisition._BootstrapHandoff(
+        scope.connection, scope.approval, scope.expected_attempt_id, scope.stop, scope.workspace_id,
+        scope.seat_id, scope.foreground_generation, scope.boot_id, scope.resume_epoch, scope.invocation_sha256, bridge,
+    )
+
+
+def _driver_completion(scope, completed_at, *, status="completed"):
+    completion = installed_client._TerminalCompletion(
+        scope.expected_attempt_id, scope.approval.approval_sha256, scope.invocation_sha256, scope.workspace_id,
+        scope.seat_id, scope.foreground_generation, scope.boot_id, scope.resume_epoch, "completed-fixture", status,
+        completed_at, "0" * 64,
+    )
+    return replace(completion, terminal_commitment=installed_client._terminal_digest(completion))
+
+
+def _joined_driver(test, scope, owner, bridge):
+    replacement = _DriverBridge(scope, owner, live_bridge=bridge)
+    boundary = _driver_boundary()
+    boundary.start()
+    test.addCleanup(boundary.stop)
+    with patch.object(acquisition, "_RemoteEntryCurrentness", _DriverBridge):
+        return installed_client._InstalledOrdinaryClient(
+            installed_client._InstalledAdapter(_driver_handoff(scope, replacement), lambda: 0),
+        )
+
+
+class _DriverSocket:
+    """In-memory wrapper and packet peer for the real parent/driver ordering tests."""
+
+    def __init__(self, number):
+        self.number = number
+        self.closed = False
+        self.packets = []
+
+    def fileno(self):
+        return -1 if self.closed else self.number
+
+    def close(self):
+        self.closed = True
+
+    def recv(self, _limit):
+        if self.packets:
+            return self.packets.pop(0)
+        if self.closed:
+            return b""
+        raise BlockingIOError
+
+
 class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
     deadline = 200
     attempt_id = "installed-attempt"
 
     def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(_driver_boundary())
+        stack.enter_context(patch.object(acquisition, "_RemoteEntryCurrentness", _DriverBridge))
+        stack.enter_context(patch.object(socket, "socket", _DriverSocket))
+        self.connections = {}
+        stack.enter_context(patch.object(installed_client, "_connection_fd", self.connection_fd))
+        stack.enter_context(patch.object(parent_entry, "_connection_fd", self.connection_fd))
+        stack.enter_context(patch.object(transport, "_connection_fd", self.connection_fd))
+        stack.enter_context(patch.object(parent_entry, "_verify_socket_identity", self.verify_socket_identity))
+        stack.enter_context(patch.object(transport, "_native_calls", return_value=(self.send, Mock())))
         clock = patch.object(transport.time, "clock_gettime_ns", return_value=100)
         self.clock = clock.start()
         self.addCleanup(clock.stop)
 
+    def connection_fd(self, connection, _deadline):
+        fd = connection.fileno()
+        if self.connections.get(fd) is not connection:
+            raise parent_entry.OrdinaryParentEntryRefused()
+        return fd
+
+    def verify_socket_identity(self, connection, fd, approval):
+        if (self.connection_fd(connection, approval.deadline_boottime_ns) != fd
+                or (approval.device, approval.inode) != (1, fd)):
+            raise parent_entry.OrdinaryParentEntryRefused()
+
+    def send(self, fd, payload, length, _flags):
+        self.connections[fd].packets.append(payload)
+        return length
+
     def make_driver(self, argv=(), *, status="completed"):
-        connection, peer = OrdinaryEntryClientTests.pair(self)
+        connection = _DriverSocket(len(self.connections) + 10)
+        self.connections[connection.number] = connection
+        peer = connection
         intent = parse_ordinary_launch_args(argv)
-        info = os.fstat(connection.fileno())
         approval = parent_entry._EntryApproval(
             intent, self.attempt_id, sha256(b"installed approval").hexdigest(),
-            self.deadline, info.st_dev, info.st_ino,
+            self.deadline, 1, connection.number,
         )
         scope = installed_client._InstalledEntryScope(
             connection, approval, self.attempt_id, Event(), "workspace-a", "seat-a",
@@ -10116,25 +10270,378 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         )
         encoded = encode_ordinary_launch_intent(intent)
         scope = replace(scope, invocation_sha256=installed_client._invocation_digest(scope, encoded))
-        completion = installed_client._TerminalCompletion(
-            self.attempt_id, approval.approval_sha256, scope.invocation_sha256,
-            scope.workspace_id, scope.seat_id, scope.foreground_generation,
-            scope.boot_id, scope.resume_epoch, "completion-a", status, 110, "0" * 64,
-        )
-        completion = replace(
-            completion, terminal_commitment=installed_client._terminal_digest(completion),
-        )
+        completion = _driver_completion(scope, 110, status=status)
         owner = SimpleNamespace(
             require_current=Mock(return_value=None),
             confirm_transfer=Mock(return_value=None),
             observe_terminal=Mock(return_value=completion),
-            confirm_terminal=Mock(return_value=None),
+            confirm_terminal=Mock(return_value=_DriverTerminalAdoption(130, 260)),
         )
-        return installed_client._InstalledOrdinaryClient(scope, owner), owner, scope, completion, peer
+        bridge = _DriverBridge(scope, owner)
+        adapter = installed_client._InstalledAdapter(_driver_handoff(scope, bridge), lambda: 0)
+        return installed_client._InstalledOrdinaryClient(adapter), owner, adapter.scope, completion, peer
 
     def run_driver(self, driver, argv=()):
-        with patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+        with patch.object(installed_client, "_sample", side_effect=(90, 120)):
             return driver.run(argv)
+
+    def _entry(self, adapter, *, sample=(90, 120), acquisition_port=None):
+        if acquisition_port is None:
+            acquisition_port = Mock(acquire=Mock(return_value=adapter.handoff))
+        with patch.object(installed_client, "_sample", side_effect=sample):
+            return installed_client._run_installed(acquisition_port, (), adapter.latched)
+
+    def test_entry_settles_each_returned_handoff_once_even_without_scope(self):
+        for obtains_handoff in (False, True):
+            with self.subTest(obtains_handoff=obtains_handoff):
+                driver, _, _, _, _ = self.make_driver()
+                adapter = driver._owner
+                refusal = installed_client.OrdinaryInstalledClientRefused()
+                port = Mock(acquire=Mock(return_value=adapter.handoff))
+                if not obtains_handoff:
+                    port.acquire.side_effect = refusal
+                with patch.object(acquisition._BootstrapHandoff, "entry_scope", side_effect=refusal) as scope:
+                    with self.assertRaises(installed_client.OrdinaryInstalledClientRefused) as caught:
+                        self._entry(adapter, acquisition_port=port)
+                self.assertIs(caught.exception, refusal)
+                port.acquire.assert_called_once_with(())
+                self.assertEqual(scope.call_count, int(obtains_handoff))
+                self.assertEqual(adapter.bridge.settle_entry.call_count, int(obtains_handoff))
+                adapter.bridge.begin_parent.assert_not_called()
+
+    def test_cancelled_or_unreadable_returned_handoff_settles_without_taking_scope(self):
+        for status in (2, 15, False, OSError("latch read failed"), "stop", "stop_during_read"):
+            with self.subTest(status=status):
+                driver, _, scope, _, _ = self.make_driver()
+                adapter = driver._owner
+                latched = adapter.latched = Mock(return_value=0)
+
+                def acquire(_words):
+                    if status == "stop":
+                        scope.stop.set()
+                    elif status == "stop_during_read":
+                        def stop_during_read():
+                            scope.stop.set()
+                            return 0
+
+                        latched.side_effect = stop_during_read
+                    elif isinstance(status, Exception):
+                        latched.side_effect = status
+                    else:
+                        latched.return_value = status
+                    return adapter.handoff
+
+                port = Mock(acquire=Mock(side_effect=acquire))
+                entry_scope = acquisition._BootstrapHandoff.entry_scope
+                with patch.object(acquisition._BootstrapHandoff, "entry_scope", autospec=True,
+                                  side_effect=entry_scope) as take_scope:
+                    with self.assertRaises((installed_client.OrdinaryInstalledClientRefused, OSError)):
+                        self._entry(adapter, acquisition_port=port)
+                port.acquire.assert_called_once_with(())
+                take_scope.assert_not_called()
+                adapter.bridge.begin_parent.assert_not_called()
+                adapter.bridge.settle_entry.assert_called_once_with()
+
+    def test_foreign_return_from_acquisition_cannot_take_scope_or_settle(self):
+        driver, _, _, _, _ = self.make_driver()
+        adapter = driver._owner
+        own_pid = os.getpid()
+
+        def acquire(_words):
+            pid.return_value = own_pid + 1
+            return adapter.handoff
+
+        port = Mock(acquire=Mock(side_effect=acquire))
+        entry_scope = acquisition._BootstrapHandoff.entry_scope
+        with (
+            patch.object(installed_client, "getpid", return_value=own_pid) as pid,
+            patch.object(acquisition._BootstrapHandoff, "entry_scope", autospec=True, side_effect=entry_scope) as take_scope,
+        ):
+            self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused,
+                                        lambda: self._entry(adapter, acquisition_port=port))
+        take_scope.assert_not_called()
+        adapter.bridge.begin_parent.assert_not_called()
+        adapter.bridge.settle_entry.assert_not_called()
+
+    def test_lost_begin_or_constructor_refusal_cannot_be_cleared_by_socket_only_evidence(self):
+        for failure_at in ("begin", "construction"):
+            with self.subTest(failure_at=failure_at):
+                driver, _, scope, _, _ = self.make_driver()
+                bridge = driver._owner.bridge
+                bridge.socket_closed.side_effect = None
+                bridge.socket_closed.return_value = True
+                if failure_at == "begin":
+                    bridge.begin_parent.side_effect = ValueError("lost begin result")
+                with patch.object(installed_client, "_ProtectedParentEntryAttempt", side_effect=ValueError) as parent:
+                    self.assert_installed_error(
+                        installed_client.OrdinaryInstalledClientCloseUncertain, self.run_driver, driver,
+                    )
+                self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+                bridge.begin_parent.assert_called_once_with()
+                self.assertEqual(parent.call_count, int(failure_at == "construction"))
+                bridge.socket_closed.assert_not_called()
+                bridge.close_parent.assert_not_called()
+                self.assertGreaterEqual(scope.connection.fileno(), 0)
+
+    def test_entry_preserves_first_control_interruption_through_failed_settlement(self):
+        cleanup_errors = (
+            installed_client.OrdinaryInstalledClientCloseUncertain(),
+            installed_client.OrdinaryInstalledClientTerminalUncertain(), KeyboardInterrupt("monitor"),
+        )
+        for cleanup in cleanup_errors:
+            with self.subTest(cleanup=type(cleanup).__name__):
+                driver, owner, scope, _, _ = self.make_driver()
+                adapter = driver._owner
+                primary = SystemExit(29)
+
+                def lose_confirmation(_completion, *, observed_floor_ns):
+                    self.assertEqual(observed_floor_ns, 120)
+                    self.assertEqual(scope.connection.fileno(), -1)
+                    raise primary
+
+                owner.confirm_terminal.side_effect = lose_confirmation
+                adapter.bridge.settle_entry.side_effect = cleanup
+                with self.assertRaises(SystemExit) as caught:
+                    self._entry(adapter)
+                self.assertIs(caught.exception, primary)
+                adapter.bridge.settle_entry.assert_called_once_with()
+                adapter.bridge.close_parent.assert_called_once()
+
+    def test_adapter_replay_poison_blocks_a_callback_that_swallows_refusal(self):
+        driver, owner, scope, _, _ = self.make_driver()
+        adapter = driver._owner
+
+        def swallow_reentry(approval):
+            self._swallow(lambda: adapter.require_current(approval))
+
+        owner.require_current.side_effect = swallow_reentry
+        self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, self.run_driver, driver)
+        owner.require_current.assert_called_once_with(scope.approval)
+        owner.confirm_transfer.assert_not_called()
+        self.assertTrue(adapter._poisoned)
+
+    def test_constructor_interruption_remains_the_original_control_exception(self):
+        driver, _, _, _, _ = self.make_driver()
+        adapter = driver._owner
+        interruption = KeyboardInterrupt()
+        with patch.object(type(adapter), "_require_binding", side_effect=interruption):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                installed_client._InstalledOrdinaryClient(adapter)
+        self.assertIs(caught.exception, interruption)
+        self.assertTrue(interruption.__suppress_context__)
+        adapter.bridge.begin_parent.assert_not_called()
+
+    def test_interrupted_begin_parent_quarantines_without_guessing_disposal(self):
+        driver, _, _, _, _ = self.make_driver()
+        bridge = driver._owner.bridge
+        interruption = KeyboardInterrupt()
+        bridge.begin_parent.side_effect = interruption
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self.run_driver(driver)
+        self.assertIs(caught.exception, interruption)
+        self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+        bridge.socket_closed.assert_not_called()
+        bridge.close_parent.assert_not_called()
+
+    def test_settlement_refuses_a_foreign_bridge_or_untyped_disposition(self):
+        foreign = Mock()
+        driver, _, _, _, _ = self.make_driver()
+        bridge = driver._owner.bridge
+        bridge.settle_entry.return_value = SimpleNamespace(data=acquisition._DataDisposition.VOID)
+        for candidate in (foreign, bridge):
+            with self.subTest(candidate=type(candidate).__name__):
+                self.assert_installed_error(installed_client.OrdinaryInstalledClientCloseUncertain,
+                                            installed_client._settle_entry, candidate)
+        foreign.settle_entry.assert_not_called()
+        bridge.settle_entry.assert_called_once_with()
+
+    def test_entry_classifies_disposal_and_preserves_earlier_ordinary_failure(self):
+        for primary in ("before_parent", "after_transfer", None):
+            for cleanup, error in (
+                (ValueError("unclassified failure"), installed_client.OrdinaryInstalledClientCloseUncertain),
+                (installed_client.OrdinaryInstalledClientTerminalUncertain(),
+                 installed_client.OrdinaryInstalledClientTerminalUncertain),
+                (KeyboardInterrupt("monitor"), KeyboardInterrupt),
+            ):
+                with self.subTest(primary=primary, cleanup=type(cleanup).__name__):
+                    driver, owner, _, _, _ = self.make_driver()
+                    adapter = driver._owner
+                    adapter.bridge.settle_entry.side_effect = cleanup
+                    samples = (90, 120)
+                    if primary == "before_parent":
+                        samples = (ValueError("preparation"),)
+                        if isinstance(cleanup, installed_client.OrdinaryInstalledClientTerminalUncertain):
+                            error = installed_client.OrdinaryInstalledClientRefused
+                    elif primary == "after_transfer":
+                        owner.confirm_transfer.side_effect = ValueError("confirmation")
+                        if isinstance(cleanup, installed_client.OrdinaryInstalledClientTerminalUncertain):
+                            error = installed_client.OrdinaryInstalledClientTransferUncertain
+                    self.assert_installed_error(error, lambda: self._entry(adapter, sample=samples))
+                    adapter.bridge.settle_entry.assert_called_once_with()
+
+    def test_only_correlated_confirmed_and_timely_settlement_allows_natural_zero(self):
+        for changes, expected in (
+            ({}, 0), ({"final_ns": 259}, 0), ({"final_ns": 260}, 64), ({"final_ns": 129}, 64),
+            ({"final_ns": None}, 64), ({"final_ns": True}, 64), ({"final_ns": 1 << 64}, 64),
+            ({"cancelled": True}, 64), ({"wake_quiescent": False, "unbound": False}, 64),
+            ({"data": acquisition._DataDisposition.UNKNOWN}, 64),
+            *(({field: False}, 64) for field in (
+                "final_writer", "final_read", "orderly_ack", "joined", "wake_quiescent", "unbound",
+                "control_closed", "control_peer_closed", "wake_closed",
+            )),
+        ):
+            with self.subTest(changes=changes):
+                driver, _, _, _, _ = self.make_driver()
+                adapter = driver._owner
+                bridge = adapter.bridge
+                bridge.settle_entry.return_value = replace(bridge.settle_entry.return_value, **changes)
+                port = Mock(acquire=Mock(return_value=adapter.handoff))
+                with (
+                    patch.object(installed_client, "_native_ports", return_value=(None, None, None, adapter.latched)),
+                    patch.object(acquisition, "_InstalledAcquisition", type(port)),
+                    patch.object(acquisition, "_installed_acquisition", return_value=port, create=True),
+                    patch.object(installed_client, "_sample", side_effect=(90, 120)),
+                ):
+                    self.assertEqual(installed_client._installed_main((), (1, 2, 3, 4)), expected)
+                bridge.settle_entry.assert_called_once_with()
+
+    def test_final_latch_and_scope_are_checked_after_safe_disposal(self):
+        for late_status in (0, 2, 15, False, -1, OSError("unreadable latch")):
+            with self.subTest(late_status=late_status):
+                driver, _, _, _, _ = self.make_driver()
+                adapter = driver._owner
+                bridge = adapter.bridge
+                adapter.latched = Mock(return_value=0)
+
+                def settle():
+                    if isinstance(late_status, Exception):
+                        adapter.latched.side_effect = late_status
+                    else:
+                        adapter.latched.return_value = late_status
+                    return bridge.settle_entry.return_value
+
+                bridge.settle_entry.side_effect = settle
+                if type(late_status) is int and late_status == 0:
+                    self.assertIs(self._entry(adapter), installed_client._InstalledOutcome.COMPLETED)
+                else:
+                    with self.assertRaises((installed_client.OrdinaryInstalledClientRefused, OSError)):
+                        self._entry(adapter)
+                bridge.settle_entry.assert_called_once_with()
+
+    def test_pending_identity_is_retained_after_the_driver_clears_its_references(self):
+        driver, _, _, _, _ = self.make_driver()
+        adapter = driver._owner
+        pending = self.run_driver(driver)
+        self.assertIsNone(driver._owner)
+        self.assertIsNone(driver._scope)
+        self.assertEqual(repr(pending), "_PendingTerminal(<redacted>)")
+        self.assertTrue(adapter.matches_pending(pending))
+        self.assertFalse(adapter.matches_pending(replace(pending)))
+        for field in ("receipt", "completion", "foreground_adoption", "terminal_adoption"):
+            with self.subTest(field=field):
+                original = getattr(pending, field)
+                object.__setattr__(pending, field, replace(original))
+                try:
+                    self.assertFalse(adapter.matches_pending(pending))
+                finally:
+                    object.__setattr__(pending, field, original)
+        self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, adapter.take_pending,
+                                    pending.receipt, pending.completion, pending.foreground_adoption)
+
+    def test_adoption_and_observation_use_the_committed_cutoffs(self):
+        for adopted, completed, observed, confirmed, cleanup, succeeds in (
+            (199, 220, 225, 299, 350, True),
+            (200, 220, 225, 299, 350, False),
+            (89, 220, 225, 299, 350, False),
+            (199, 199, 225, 299, 350, False),
+            (199, 220, 300, 299, 350, False),
+            (199, 220, 225, 224, 350, False),
+            (199, 220, 225, 300, 350, False),
+            (199, 220, 225, 299, 299, False),
+            (199, 220, 225, 299, 1 << 64, False),
+        ):
+            with self.subTest(adopted=adopted, completed=completed, observed=observed, confirmed=confirmed, cleanup=cleanup):
+                driver, owner, scope, _, _ = self.make_driver()
+                bridge = driver._owner.bridge
+                bridge.adopt_foreground.return_value = _DriverForegroundAdoption(adopted, 200, 300)
+                owner.observe_terminal.return_value = _driver_completion(scope, completed)
+                owner.confirm_terminal.return_value = _DriverTerminalAdoption(confirmed, cleanup)
+                with patch.object(installed_client, "_sample", side_effect=(90, observed)) as sample:
+                    if succeeds:
+                        self.assertEqual(driver.run(()).completion.status, "completed")
+                        self.assertEqual(sample.call_args_list, [call(200), call(300)])
+                        owner.confirm_terminal.assert_called_once_with(owner.observe_terminal.return_value,
+                                                                      observed_floor_ns=225)
+                    else:
+                        self.assert_installed_error(installed_client.OrdinaryInstalledClientTerminalUncertain,
+                                                    driver.run, ())
+
+    def test_adapter_refuses_distinct_copies_of_the_original_receipt_and_completion(self):
+        driver, owner, scope, completion, _ = self.make_driver()
+        adapter = driver._owner
+        receipt = parent_entry._EntryTransferReceipt(scope.expected_attempt_id, scope.approval.approval_sha256)
+        adapter.confirm_transfer(scope.approval, receipt)
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientRefused,
+            lambda: adapter.adopt_foreground(replace(receipt), invocation_sha256=scope.invocation_sha256),
+        )
+        adapter.bridge.adopt_foreground.assert_not_called()
+        adopted = adapter.adopt_foreground(receipt, invocation_sha256=scope.invocation_sha256)
+        self.assertIs(adopted, adapter.bridge.adopt_foreground.return_value)
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientRefused,
+            lambda: adapter.observe_terminal(replace(receipt), invocation_sha256=scope.invocation_sha256),
+        )
+        self.assertIs(adapter.observe_terminal(receipt, invocation_sha256=scope.invocation_sha256), completion)
+        self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, adapter.confirm_terminal, completion)
+        self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused,
+                                    adapter.record_observation, replace(completion), 120)
+        for floor in (109, 300, True, 1 << 64):
+            self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused,
+                                        adapter.record_observation, completion, floor)
+        adapter.record_observation(completion, 120)
+        self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused,
+                                    adapter.confirm_terminal, replace(completion))
+        adapter.confirm_terminal(completion)
+        owner.confirm_terminal.assert_called_once_with(completion, observed_floor_ns=120)
+        self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, adapter.confirm_terminal, completion)
+
+    def test_native_abi_rejects_malformed_arguments_and_uses_fresh_inert_peer_holders(self):
+        class DerivedInt(int):
+            pass
+
+        for ports in ((), (1, 2, 3), [1, 2, 3, 4], (1, 1, 3, 4), (0, 2, 3, 4),
+                      (True, 2, 3, 4), (DerivedInt(1), 2, 3, 4), (1 << 100, 2, 3, 4)):
+            with self.subTest(ports=ports), patch.object(ctypes, "CFUNCTYPE") as convert:
+                self.assertEqual(installed_client._installed_main((), ports), 64)
+                convert.assert_not_called()
+        with patch.object(ctypes, "CFUNCTYPE") as convert:
+            self.assertEqual(installed_client._installed_main((" ",), (1, 2, 3, 4)), 64)
+            convert.assert_not_called()
+
+        bind, unbind, latch = Mock(return_value=0), Mock(return_value=0), Mock(return_value=15)
+        with patch.object(ctypes, "CFUNCTYPE", side_effect=(Mock(return_value=bind), Mock(return_value=unbind),
+                                                          Mock(return_value=latch))) as convert, patch.object(
+            issuer_peer, "_BoundPeerfd", side_effect=(object(), object()),
+        ) as peer:
+            peer_factory, bind_wake, unbind_wake, latched = installed_client._native_ports((11, 12, 13, 14))
+            self.assertIsNot(peer_factory(), peer_factory())
+            self.assertEqual(peer.call_args_list, [call(11), call(11)])
+            self.assertEqual(convert.call_args_list, [call(ctypes.c_int, ctypes.c_int),
+                                                     call(ctypes.c_int, ctypes.c_uint64), call(ctypes.c_int)])
+            self.assertEqual(bind_wake(3), 0)
+            self.assertEqual(unbind_wake(1), 0)
+            self.assertEqual(latched(), 15)
+            for invalid in (True, -1, 1 << 64):
+                self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, bind_wake, invalid)
+                self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, unbind_wake, invalid)
+            bind.assert_called_once_with(3)
+            unbind.assert_called_once_with(1)
+            for invalid_result in (False, DerivedInt(0), 1, 14):
+                bind.return_value = unbind.return_value = latch.return_value = invalid_result
+                self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, bind_wake, 3)
+                self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, unbind_wake, 1)
+                self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, latched)
 
     def assert_installed_error(self, error_class, operation, *args):
         with self.assertRaises(error_class) as raised:
@@ -10150,15 +10657,14 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
             with self.subTest(argv=argv):
                 driver, owner, scope, completion, peer = self.make_driver(argv)
                 outcome = self.run_driver(driver, argv)
-                self.assertIs(outcome, installed_client._InstalledOutcome.COMPLETED)
-                self.assertEqual(installed_client._terminal_exit_status(outcome), 0)
+                self.assertEqual(outcome.completion.status, "completed")
                 owner.require_current.assert_called_once_with(scope.approval)
                 receipt = owner.observe_terminal.call_args.args[0]
                 self.assertEqual(receipt.attempt_id, self.attempt_id)
                 owner.observe_terminal.assert_called_once_with(
                     receipt, invocation_sha256=scope.invocation_sha256,
                 )
-                owner.confirm_terminal.assert_called_once_with(completion)
+                owner.confirm_terminal.assert_called_once_with(completion, observed_floor_ns=120)
                 self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
                 self.assertEqual(peer.recv(128), b"")
                 self.assertEqual(scope.connection.fileno(), -1)
@@ -10166,7 +10672,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 self.assertEqual(repr(scope), "_InstalledEntryScope(<redacted>)")
                 self.assertEqual(repr(completion), "_TerminalCompletion(<redacted>)")
 
-    def test_confirmation_uses_the_yielded_receipt_in_the_open_parent_context(self):
+    def test_confirmation_uses_the_yielded_receipt_and_observes_only_after_retirement(self):
         driver, owner, scope, completion, peer = self.make_driver()
         actual = parent_entry._ProtectedParentEntryAttempt.transfer
         events = []
@@ -10189,21 +10695,36 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         def observe(receipt, *, invocation_sha256):
             self.assertIs(receipt, yielded[0])
             self.assertEqual(invocation_sha256, scope.invocation_sha256)
-            self.assertGreaterEqual(scope.connection.fileno(), 0)
+            self.assertEqual(scope.connection.fileno(), -1)
             events.append("terminal_observed")
             return completion
 
         owner.confirm_transfer.side_effect = confirm
         owner.observe_terminal.side_effect = observe
-        owner.confirm_terminal.side_effect = lambda _: events.append("terminal_confirmed")
+        def confirm_terminal(original, *, observed_floor_ns):
+            self.assertIs(original, completion)
+            self.assertEqual(observed_floor_ns, 120)
+            events.append("terminal_confirmed")
+            return _DriverTerminalAdoption(130, 260)
+
+        def adopt(receipt, *, invocation_sha256):
+            self.assertIs(receipt, yielded[0])
+            self.assertEqual(invocation_sha256, scope.invocation_sha256)
+            self.assertEqual(scope.connection.fileno(), -1)
+            events.append("foreground_adopted")
+            return _DriverForegroundAdoption(95, 200, 300)
+
+        driver._owner.bridge.adopt_foreground.side_effect = adopt
+        owner.confirm_terminal.side_effect = confirm_terminal
         with patch.object(parent_entry._ProtectedParentEntryAttempt, "transfer", record_parent):
-            self.assertIs(self.run_driver(driver), installed_client._InstalledOutcome.COMPLETED)
+            self.assertEqual(self.run_driver(driver).completion.status, "completed")
         self.assertEqual(
-            events, ["yielded", "transfer_confirmed", "terminal_observed", "terminal_confirmed", "closed"],
+            events, ["yielded", "transfer_confirmed", "closed", "foreground_adopted",
+                     "terminal_observed", "terminal_confirmed"],
         )
         owner.require_current.assert_called_once_with(scope.approval)
         owner.confirm_transfer.assert_called_once_with(scope.approval, yielded[0])
-        owner.confirm_terminal.assert_called_once_with(completion)
+        owner.confirm_terminal.assert_called_once_with(completion, observed_floor_ns=120)
         self.assertEqual(scope.connection.fileno(), -1)
         self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
         self.assertEqual(peer.recv(128), b"")
@@ -10270,34 +10791,26 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
     def test_refused_terminal_maps_to_generic_status_without_reopening(self):
         driver, _, _, _, peer = self.make_driver(status="refused")
         outcome = self.run_driver(driver)
-        self.assertIs(outcome, installed_client._InstalledOutcome.REFUSED)
-        self.assertEqual(installed_client._terminal_exit_status(outcome), 64)
+        self.assertEqual(outcome.completion.status, "refused")
         self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(parse_ordinary_launch_args(())))
         self.assertEqual(peer.recv(128), b"")
         self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, driver.run, ())
 
     def test_guarded_final_close_separates_terminal_refusal_from_lost_custody(self):
-        for disposition in ("normal", "stop", "expired", "stop_during_readback", "unknown"):
+        for disposition in ("normal", "socket_only", "stop", "expired", "stop_during_readback", "unknown"):
             with self.subTest(disposition=disposition):
                 self.clock.return_value = 100
-                _, owner, scope, completion, peer = self.make_driver()
-                retirement = SimpleNamespace(
-                    check_connection=Mock(return_value=True),
-                    change_sender=Mock(return_value=True),
-                    close_sender=Mock(),
-                    close_parent=Mock(),
-                    socket_closed=Mock(return_value=disposition != "unknown"),
-                    normally_retired=Mock(),
-                )
-                scope = replace(scope, data_retirement=retirement)
-                driver = installed_client._InstalledOrdinaryClient(scope, owner)
+                driver, owner, scope, _, peer = self.make_driver()
+                retirement = driver._owner.bridge
+                retirement.socket_closed.return_value = disposition != "unknown"
+                retirement.socket_closed.side_effect = None
 
                 def close_parent(connection, approval, receipt, exited_normally):
-                    owner.confirm_terminal.assert_called_once_with(completion)
+                    owner.confirm_terminal.assert_not_called()
                     self.assertIs(driver._phase, installed_client._Phase.RETIRING)
                     self.assertIs(connection, scope.connection)
                     self.assertIs(approval, scope.approval)
-                    self.assertIs(receipt, owner.observe_terminal.call_args.args[0])
+                    self.assertIs(receipt, owner.confirm_transfer.call_args.args[1])
                     self.assertIs(exited_normally, True)
                     if disposition == "stop":
                         scope.stop.set()
@@ -10310,12 +10823,13 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                     if disposition == "stop_during_readback":
                         scope.stop.set()
                         return True
-                    return not scope.stop.is_set() and self.clock.return_value < self.deadline
+                    return (disposition != "socket_only" and not scope.stop.is_set()
+                            and self.clock.return_value < self.deadline)
 
                 retirement.close_parent.side_effect = close_parent
                 retirement.normally_retired.side_effect = normally_retired
                 if disposition == "normal":
-                    self.assertIs(self.run_driver(driver), installed_client._InstalledOutcome.COMPLETED)
+                    self.assertEqual(self.run_driver(driver).completion.status, "completed")
                 elif disposition == "unknown":
                     self.assert_installed_error(
                         installed_client.OrdinaryInstalledClientCloseUncertain, self.run_driver, driver,
@@ -10326,6 +10840,9 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                         installed_client.OrdinaryInstalledClientTerminalUncertain, self.run_driver, driver,
                     )
 
+                if disposition != "normal":
+                    retirement.adopt_foreground.assert_not_called()
+                    owner.observe_terminal.assert_not_called()
                 retirement.close_parent.assert_called_once()
                 retirement.close_sender.assert_not_called()
                 self.assertEqual(scope.connection.fileno(), -1)
@@ -10371,42 +10888,21 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
             pass
         return None
 
-    @unittest.skipUnless(hasattr(os, "fork"), "fork is required for copied-process coverage")
-    def test_forked_child_cannot_mutate_or_close_parent_operation(self):
+    def test_foreign_process_cannot_close_parent_operation(self):
         driver, owner, scope, _, peer = self.make_driver()
-        read_fd, write_fd = os.pipe()
-        self.addCleanup(os.close, read_fd)
+        own_pid = os.getpid()
 
-        def forked_close(_approval):
-            child = os.fork()
-            if child == 0:
-                try:
-                    os.close(read_fd)
-                    try:
-                        driver.close()
-                    except installed_client.OrdinaryInstalledClientRefused:
-                        os.write(write_fd, b"refused")
-                    os.close(write_fd)
-                except BaseException:
-                    os._exit(91)
-                os._exit(0)
-            parent_write = write_fd
-            try:
-                os.close(parent_write)
-                parent_write = None
-                _, status = os.waitpid(child, 0)
-                child = None
-                self.assertEqual(os.waitstatus_to_exitcode(status), 0)
-                self.assertEqual(os.read(read_fd, 16), b"refused")
-            finally:
-                if parent_write is not None:
-                    os.close(parent_write)
-                if child is not None:
-                    os.waitpid(child, 0)
-            return None
+        def check_copied_close(_approval):
+            phase = driver._phase
+            callback = driver._callback
+            with patch.object(installed_client, "getpid", return_value=own_pid + 1):
+                self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, driver.close)
+            self.assertIs(driver._phase, phase)
+            self.assertIs(driver._callback, callback)
+            self.assertGreaterEqual(scope.connection.fileno(), 0)
 
-        owner.require_current.side_effect = forked_close
-        self.assertIs(self.run_driver(driver), installed_client._InstalledOutcome.COMPLETED)
+        owner.require_current.side_effect = check_copied_close
+        self.assertEqual(self.run_driver(driver).completion.status, "completed")
         self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
         self.assertEqual(peer.recv(128), b"")
 
@@ -10473,7 +10969,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                     fileno_patch.start()
                     raise primary
 
-                owner.observe_terminal.side_effect = fail_after_export
+                owner.confirm_transfer.side_effect = fail_after_export
                 try:
                     with patch.object(installed_client, "_sample", side_effect=(90,)):
                         if isinstance(primary, Exception):
@@ -10489,7 +10985,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 finally:
                     fileno_patch.stop()
                 self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
-                self.assertGreaterEqual(scope.connection.fileno(), 0)
+                self.assertEqual(scope.connection.fileno(), -1)
                 self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
 
     def test_final_closure_readback_preserves_control_signal_identity(self):
@@ -10512,7 +11008,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 try:
                     with patch.object(
                         parent_entry._ProtectedParentEntryAttempt, "transfer", interrupt_after_close,
-                    ), patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+                    ), patch.object(installed_client, "_sample", side_effect=(90, 120)):
                         with self.assertRaises(type(primary)) as raised:
                             driver.run(())
                     self.assertIs(raised.exception, primary)
@@ -10544,7 +11040,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         try:
             with patch.object(
                 parent_entry._ProtectedParentEntryAttempt, "transfer", fail_once_after_close,
-            ), patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+            ), patch.object(installed_client, "_sample", side_effect=(90, 120)):
                 self.assert_installed_error(
                     installed_client.OrdinaryInstalledClientCloseUncertain,
                     driver.run, (),
@@ -10606,7 +11102,9 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         driver, _, scope, _, _ = self.make_driver()
         interruption = KeyboardInterrupt("interrupted closure readback")
         creator = os.getpid()
-        with patch.object(installed_client, "getpid", side_effect=(creator, creator + 1)), patch.object(
+        driver._owner.bridge.socket_closed.side_effect = None
+        driver._owner.bridge.socket_closed.return_value = True
+        with patch.object(installed_client, "getpid", side_effect=(creator, creator, creator + 1)), patch.object(
             socket.socket, "fileno", autospec=True, side_effect=interruption,
         ):
             with self.assertRaises(KeyboardInterrupt) as raised:
@@ -10627,6 +11125,8 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         self.assertIs(driver._phase, installed_client._Phase.RETIRING)
 
         own_pid = os.getpid()
+        driver._owner.bridge.socket_closed.side_effect = None
+        driver._owner.bridge.socket_closed.return_value = True
         with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
             def drift_after_readback(*_args):
                 pid.return_value = own_pid + 1
@@ -10644,6 +11144,8 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
             with self.subTest(primary=type(primary).__name__):
                 driver, _, scope, _, _ = self.make_driver()
                 driver._phase = installed_client._Phase.RETIRING
+                driver._owner.bridge.socket_closed.side_effect = None
+                driver._owner.bridge.socket_closed.return_value = True
                 with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
                     def foreign_failure(*_args):
                         pid.return_value = own_pid + 1
@@ -10687,7 +11189,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         try:
             with patch.object(
                 parent_entry._ProtectedParentEntryAttempt, "transfer", reentrant_after_close,
-            ), patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+            ), patch.object(installed_client, "_sample", side_effect=(90, 120)):
                 self.assert_installed_error(
                     installed_client.OrdinaryInstalledClientTerminalUncertain,
                     driver.run, (),
@@ -10702,56 +11204,25 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
         self.assertEqual(peer.recv(128), b"")
 
-    @unittest.skipUnless(hasattr(os, "fork"), "fork is required for confirmation-copy coverage")
-    def test_fork_during_confirmation_sample_cannot_advance_copied_driver(self):
-        driver, _, scope, _, peer = self.make_driver()
-        owner_pid = os.getpid()
-        read_fd, write_fd = os.pipe()
-        child_pid = None
-        samples = iter((90, 120))
+    def test_foreign_process_during_confirmation_cannot_advance_copied_driver(self):
+        driver, owner, scope, _, peer = self.make_driver()
+        own_pid = os.getpid()
 
-        def fork_on_confirm(_deadline):
-            nonlocal child_pid
-            try:
-                return next(samples)
-            except StopIteration:
-                child_pid = os.fork()
-                return 130
-
-        try:
-            try:
-                with patch.object(installed_client, "_sample", side_effect=fork_on_confirm):
-                    outcome = driver.run(())
-            except BaseException as error:
-                if os.getpid() != owner_pid:
-                    try:
-                        valid = (type(error) is installed_client.OrdinaryInstalledClientRefused
-                                 and driver._phase is installed_client._Phase.CONFIRMING
-                                 and driver._active and scope.connection.fileno() >= 0)
-                        os.close(read_fd)
-                        os.write(write_fd, b"valid" if valid else b"invalid")
-                    except BaseException:
-                        os._exit(91)
-                    os._exit(0 if valid else 91)
-                raise
-            if os.getpid() != owner_pid:
-                os._exit(92)
-            self.assertIs(outcome, installed_client._InstalledOutcome.COMPLETED)
-            os.close(write_fd)
-            write_fd = None
-            _, status = os.waitpid(child_pid, 0)
-            child_pid = None
-            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
-            self.assertEqual(os.read(read_fd, 16), b"valid")
+        def drift(_completion, *, observed_floor_ns):
+            self.assertEqual(observed_floor_ns, 120)
             self.assertEqual(scope.connection.fileno(), -1)
-            self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
-            self.assertEqual(peer.recv(128), b"")
-        finally:
-            if write_fd is not None:
-                os.close(write_fd)
-            if child_pid not in (None, 0):
-                os.waitpid(child_pid, 0)
-            os.close(read_fd)
+            pid.return_value = own_pid + 1
+            return _DriverTerminalAdoption(130, 260)
+
+        owner.confirm_terminal.side_effect = drift
+        with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
+            self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, self.run_driver, driver)
+            self.assertIs(driver._phase, installed_client._Phase.CONFIRMING)
+            self.assertTrue(driver._active)
+            self.assertIsNotNone(driver._callback)
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
 
     def test_pre_parent_interrupt_and_terminal_paths_clear_private_references(self):
         driver, _, scope, _, peer = self.make_driver()
@@ -10777,7 +11248,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         )
 
         driver, _, _, _, _ = self.make_driver()
-        self.assertIs(self.run_driver(driver), installed_client._InstalledOutcome.COMPLETED)
+        self.assertEqual(self.run_driver(driver).completion.status, "completed")
         self.assertIsNone(driver._scope)
         self.assertIsNone(driver._owner)
 
@@ -10826,23 +11297,21 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
             replace(scope, invocation_sha256="bad"),
             replace(scope, approval=replace(scope.approval, deadline_boottime_ns=1 << 64)),
         )
+        adapter = driver._owner
         for invalid in invalid_scopes:
-            with self.subTest(invalid=repr(invalid)):
-                self.assert_installed_error(
-                    installed_client.OrdinaryInstalledClientRefused,
-                    installed_client._InstalledOrdinaryClient, invalid, owner,
-                )
+            with self.subTest(invalid=repr(invalid)), patch.object(
+                acquisition._BootstrapHandoff, "entry_scope", return_value=invalid,
+            ):
+                with self.assertRaises(ProviderIntegrityError):
+                    installed_client._InstalledAdapter(adapter.handoff, lambda: 0)
 
         primary = KeyboardInterrupt("private constructor stop")
-
-        class InterruptedOwner:
-            def __getattribute__(self, _name):
-                raise primary
-
-        with self.assertRaises(KeyboardInterrupt) as raised:
-            installed_client._InstalledOrdinaryClient(scope, InterruptedOwner())
+        with patch.object(acquisition._BootstrapHandoff, "entry_scope", side_effect=primary):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                installed_client._InstalledAdapter(adapter.handoff, lambda: 0)
         self.assertIs(raised.exception, primary)
-        self.assertTrue(primary.__suppress_context__)
+        self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused,
+                                    installed_client._InstalledOrdinaryClient, owner)
         driver.close()
 
         for before, observed in ((True, 120), (90, True), (90, 89), (90, self.deadline)):
@@ -10850,7 +11319,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 self.assert_installed_error(
                     installed_client.OrdinaryInstalledClientRefused,
                     installed_client._validate_completion,
-                    completion, scope, before, observed,
+                    completion, scope, before, observed, self.deadline,
                 )
 
     def test_crossed_completion_and_guard_inputs_refuse_before_later_callbacks(self):
@@ -10867,7 +11336,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 crossed = replace(completion, **{field: value})
                 self.assert_installed_error(
                     installed_client.OrdinaryInstalledClientRefused,
-                    installed_client._validate_completion, crossed, scope, 90, 120,
+                    installed_client._validate_completion, crossed, scope, 90, 120, self.deadline,
                 )
                 driver.close()
 
@@ -10927,7 +11396,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
             (installed_client._frame, (b"not text",)),
             (installed_client._raw_digest, ("bad",)),
             (installed_client._validate_completion, (
-                replace(completion, attempt_id="crossed"), scope, 90, 120,
+                replace(completion, attempt_id="crossed"), scope, 90, 120, self.deadline,
             )),
         ):
             with self.subTest(operation=operation.__name__):
@@ -10971,7 +11440,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         driver._callback = "outer"
         self.assert_installed_error(
             installed_client.OrdinaryInstalledClientRefused,
-            driver._call, "require_current", driver._scope.approval,
+            driver._call, installed_client._Phase.TRANSFERRING, driver._owner.require_current, driver._scope.approval,
         )
 
         driver, owner, scope, _, peer = self.make_driver()
@@ -10986,7 +11455,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 with self.assertRaises(installed_client.OrdinaryInstalledClientRefused) as raised:
                     driver.run(())
             self.assertTrue(raised.exception.__suppress_context__)
-            self.assertEqual(driver._callback, "require_current")
+            self.assertEqual(driver._callback, driver._owner.require_current)
             self.assertTrue(driver._active)
         self.assertEqual(scope.connection.fileno(), -1)
         self.assertEqual(peer.recv(128), b"")

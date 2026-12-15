@@ -1376,14 +1376,21 @@ class IssuerTests(unittest.TestCase):
             try:
                 scope = handoff.entry_scope()
                 self.assertEqual(scope.approval, self.ledger.binding.approval)
+
+                def observe(receipt, *, invocation_sha256):
+                    self.assertEqual(receipt.attempt_id, scope.expected_attempt_id)
+                    self.assertEqual(invocation_sha256, scope.invocation_sha256)
+                    self.assertEqual(scope.connection.fileno(), -1)
+                    return fixture._driver_completion(scope, acquisition._boottime())
+
                 owner = SimpleNamespace(
                     require_current=handoff.currentness.require_current,
                     confirm_transfer=handoff.currentness.confirm_transfer,
-                    observe_terminal=Mock(side_effect=lambda *a, **k: self.observe_live_terminal(scope, *a, **k)),
+                    observe_terminal=Mock(side_effect=observe),
                     confirm_terminal=Mock(return_value=None),
                 )
-                driver = installed_client._InstalledOrdinaryClient(scope, owner)
-                self.assertIs(driver.run(()), installed_client._InstalledOutcome.COMPLETED)
+                driver = fixture._joined_driver(self, scope, owner, handoff.currentness)
+                self.assertEqual(driver.run(()).completion.status, "completed")
                 pending.result(timeout=3)
                 self.assertEqual(self.ledger.audit, ["consume", "allocate", "adopt", "authorize", "publish"])
                 self.assertEqual(self.ledger.pair.retained.recv(1), b"")
@@ -3853,3 +3860,940 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(self.writes, [])
         self.assertFalse(exchange._write_uncertain)
         self.assertEqual(len(exchange._outbox), 1)
+
+
+class InstalledBridgeTests(unittest.TestCase):
+    """Only in-memory records, simulated custody and synchronous reader scheduling."""
+
+    def setUp(self):
+        self.vector = fixture.OrdinaryInstalledAcquisitionControlTests()
+        self.vector.setUp()
+        self.addCleanup(self.vector.doCleanups)
+        self.enterContext(patch.object(acquisition, "_PROCESS_USED", False))
+        self.now = 150
+        self.enterContext(patch.object(acquisition, "_boottime", side_effect=lambda: self.now))
+        self.closed = []
+        self.enterContext(patch.object(acquisition, "_pinned_socket", return_value=True))
+        self.enterContext(patch.object(acquisition, "_current_bound_peer", return_value=True))
+        self.enterContext(patch.object(acquisition, "_close_raw", side_effect=self.close_raw))
+        self.enterContext(patch.object(acquisition, "_close_adopted", side_effect=self.close_socket))
+        self.enterContext(patch.object(acquisition, "_closed_fd", side_effect=AssertionError("historical probe")))
+        self.native_type = acquisition._ControlNative
+        self.enterContext(patch.object(acquisition, "_ControlNative", side_effect=AssertionError("native")))
+        self.owner = SimpleNamespace(version=object(), expectation=object(), current=Mock(return_value=True),
+                                     corroborate=Mock(return_value=True), adopted=Mock(return_value=True),
+                                     terminal_seal=Mock(), final_boundary=Mock(return_value=(True, True)))
+        self.latch, self.bind, self.unbind = (Mock(return_value=0) for _ in range(3))
+        self.binding = acquisition._InstalledBinding((), self.owner, Mock(), self.bind, self.unbind, self.latch)
+        self.native = Mock()
+        self.native.wake_once.return_value = self.native.drain_wake.return_value = True
+        self.resources = SimpleNamespace(
+            data=Mock(), control=Mock(), data_pin=self.pin(41), data_peer=self.pin(42),
+            control_pin=self.pin(43), control_peer=self.pin(44), wake=self.pin(45),
+            control_identity=object(), expectation=object(),
+        )
+        self.resources.data.fileno.return_value = 41
+        self.state = self.vector.state()
+        self.custody = acquisition._ReceiveCustody()
+        self.bridge = acquisition._RemoteEntryCurrentness(
+            self.native, self.resources, self.custody, self.state, guarded_data=True, binding=self.binding,
+        )
+        self.monitor = self.bridge._monitor = Mock(ident=None)
+        self.monitor.join.return_value = None
+        self.monitor.is_alive.return_value = False
+        self.owned = acquisition._BootstrapOwned(bridge=self.bridge, binding=self.binding, custody=self.custody)
+        acquisition._PROCESS_OWNED = self.owned
+        self.invocation = self.vector.grant["invocation_sha256"]
+        self.receipt = self.vector.receipt
+        self.refused = installed_client.OrdinaryInstalledClientRefused
+        self.uncertain = installed_client.OrdinaryInstalledClientCloseUncertain
+        self.terminal_error = installed_client.OrdinaryInstalledClientTerminalUncertain
+
+    @staticmethod
+    def pin(number):
+        return SimpleNamespace(number=number, live=Mock(return_value=True))
+
+    def close_raw(self, fd, _custody, **_):
+        self.assertNotIn(fd, self.closed)
+        self.closed.append(fd)
+
+    def close_socket(self, connection, fd, custody, **options):
+        self.close_raw(fd, custody, **options)
+        connection.fileno.return_value = -1
+
+    def started(self):
+        self.binding.bind(self.resources.wake, 800)
+        self.bridge._started = self.bridge._returned = self.bridge._start_attempted = True
+        self.monitor.ident = 11
+        self.bridge.begin_parent()
+
+    def retired(self):
+        self.started()
+        self.state = self.bridge._state = self.vector.post_challenge()
+        self.state.accept_packet(self.vector.consumed(), 145)
+        self.assertTrue(self.state.finish_post(self.receipt, self.vector.endpoint, 146))
+        self.assertTrue(self.bridge.close_parent(self.resources.data, self.vector.approval, self.receipt, True))
+        self.assertTrue(self.bridge.normally_retired(self.resources.data))
+        self.assertEqual(self.closed, [41, 42])
+        self.scope = acquisition._ForegroundScope(
+            self.owner.version, self.resources.control_identity, self.state._confirmation,
+            "11" * 32, "12" * 32, 1500, 1400, 80, 300, 2000, 1900,
+        )
+        self.enterContext(patch.object(acquisition, "_retained_foreground", side_effect=lambda *_: self.scope))
+        self.native.send_record.side_effect = self.reply
+        self.sent = []
+
+    def packet(self, layout, **extra):
+        phase = self.bridge._foreground
+        return acquisition._exchange_packet(layout, {
+            **phase.common, "version": 1, **dict(layout.labels),
+            "candidate_sha256": "ab" * 32, "previous_sha256": phase.previous,
+            "state_sequence": phase.sequence + 1, "observed_boottime_ns": self.now, **extra,
+        })
+
+    def reply(self, fd, raw):
+        self.assertEqual(fd, 43)
+        phase = self.bridge._foreground
+        self.assertIsNone(phase.adoption)
+        self.assertFalse(self.bridge._condition._is_owned())
+        self.assertFalse(self.bridge._inspection.locked())
+        self.sent.append(json.loads(raw)["kind"])
+        self.now += 10
+        packet = self.packet(phase.expected, issuer_data_retirement_sha256="13" * 32,
+                             active_cutoff_boottime_ns=1400, activation_acceptance_sha256="14" * 32)
+        self.deliver(packet)
+        self.assertIsNone(phase.adoption)
+        return True
+
+    def deliver(self, raw):
+        self.native.receive_record.return_value = SimpleNamespace(payload=raw)
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            self.bridge._monitor_record()
+
+    def activate(self):
+        self.retired()
+        return self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+
+    def observed(self):
+        adoption = self.activate()
+        self.assertEqual((adoption.adopted_ns, adoption.short_cutoff_ns, adoption.active_cutoff_ns), (180, 800, 1400))
+        self.assertEqual(self.sent, ["ready", "accept", "active_ack"])
+        self.assertTrue(self.bridge._handle_ready((0, 0, acquisition.select.POLLIN)))
+        self.now = 1150
+        self.assertTrue(self.bridge._handle_ready((0, 0, 0)))
+        completion = installed_client._TerminalCompletion(
+            self.receipt.attempt_id, self.receipt.approval_sha256, self.invocation, "workspace-fixture",
+            "seat-fixture", "foreground-fixture", "boot-fixture", "resume-fixture",
+            "completion-fixture", "completed", 1100, "0" * 64,
+        )
+        completion = replace(completion, terminal_commitment=installed_client._terminal_digest(completion))
+        phase = self.bridge._foreground
+        self.seal = acquisition._TerminalSeal(self.scope, adoption, phase.candidate, phase.issuer_digest,
+                                               object(), completion, "15" * 32, "16" * 32)
+        self.owner.terminal_seal.return_value = self.seal
+        self.deliver(self.packet(acquisition._TERMINAL, terminal_kind="completed",
+                                  terminal_evidence_sha256="15" * 32, foreground_retirement_sha256="16" * 32))
+        self.assertIs(self.bridge.observe_terminal(self.receipt, invocation_sha256=self.invocation), completion)
+        return completion
+
+    def confirmed(self):
+        result = self.observed()
+        self.now = 1300
+        terminal = self.bridge.confirm_terminal(result, observed_floor_ns=1200)
+        self.assertEqual((terminal.confirmed_ns, terminal.cleanup_cutoff_ns), (1300, 1600))
+        self.assertIs(self.bridge._foreground.terminal, terminal)
+        self.now = 1450
+        self.monitor.join.side_effect = self.orderly_join
+
+    def orderly_join(self, _timeout):
+        self.bridge._handle_ready((0, 0, acquisition.select.POLLIN))
+
+    def test_missing_registration_refuses_before_any_native_or_process_claim(self):
+        ports = Mock(), self.bind, self.unbind, self.latch
+        with self.assertRaises(self.refused):
+            acquisition._installed_acquisition((), *ports)
+        ports[0].assert_not_called()
+        self.bind.assert_not_called()
+        self.assertFalse(acquisition._PROCESS_USED)
+
+    def test_marker_precedes_failed_or_lost_begin_and_blocks_direct_close(self):
+        self.bridge._started = True
+        self.latch.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.bridge.begin_parent()
+        self.latch.side_effect = None
+        with self.assertRaises(self.uncertain):
+            self.bridge.settle_entry()
+        self.assertNotIn(41, self.closed)
+        self.assertTrue(self.custody.quarantined)
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+
+    def test_no_start_or_bind_has_no_join_or_orderly_or_unbind_credit(self):
+        result = self.bridge.settle_entry()
+        self.assertFalse(any((result.joined, result.orderly_ack, result.unbound, result.wake_quiescent)))
+        self.assertEqual(self.closed, [41, 42, 45, 43, 44])
+        self.unbind.assert_called_once_with(900)
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+        with self.assertRaises(self.uncertain):
+            self.bridge.settle_entry()
+        self.unbind.assert_called_once()
+
+    def test_uncertain_start_keeps_all_identities(self):
+        self.bridge._start_uncertain = True
+        with self.assertRaises(self.uncertain):
+            self.bridge.settle_entry()
+        self.assertEqual(self.closed, [])
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+
+    def test_unreadable_latch_after_known_disposal_is_terminal_uncertainty(self):
+        self.latch.return_value = True
+        with self.assertRaises(self.terminal_error):
+            self.bridge.settle_entry()
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+        self.assertFalse(self.custody.quarantined)
+
+    def test_consumed_evidence_and_success_after_active_end(self):
+        self.confirmed()
+        retained = self.state._confirmation
+        self.assertEqual(retained.raw_sha256, sha256(self.vector.consumed()).hexdigest())
+        self.assertEqual(retained.challenge, "88" * 32)
+        self.assertEqual(retained.fence, self.vector.fence)
+        self.assertIs(retained.receipt, self.receipt)
+        result = self.bridge.settle_entry()
+        self.assertEqual(result.final_ns, 1450)
+        self.assertIs(result.data, acquisition._DataDisposition.VOID)
+        self.assertEqual(len(fields(result)), 12)
+        self.assertTrue(all(getattr(result, f.name) is True for f in fields(result)[1:10]))
+        self.assertFalse(result.cancelled)
+        self.assertEqual(self.closed, [41, 42, 45, 43, 44])
+        self.unbind.assert_called_once_with(1600)
+        self.assertFalse(self.bridge.stop.is_set())
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+
+    def test_copied_receipt_fails_before_ready(self):
+        self.retired()
+        with self.assertRaises(self.refused):
+            self.bridge.adopt_foreground(replace(self.receipt), invocation_sha256=self.invocation)
+        self.native.send_record.assert_not_called()
+
+    def test_scope_version_cannot_be_replaced(self):
+        self.retired()
+        self.owner.version = object()
+        with self.assertRaises(self.refused):
+            self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.native.send_record.assert_not_called()
+
+    def test_short_cutoff_includes_creator_return_from_send(self):
+        self.retired()
+        def late(*args):
+            self.reply(*args)
+            self.now = 800
+            return True
+
+        self.native.send_record.side_effect = late
+        with self.assertRaises(self.refused):
+            self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.assertEqual(self.sent, ["ready"])
+        self.assertIsNone(self.bridge._foreground.adoption)
+
+    def test_lost_send_denies_early_reply_and_replay(self):
+        self.retired()
+        def lost(*args):
+            self.reply(*args)
+            return False
+
+        self.native.send_record.side_effect = lost
+        for _ in range(2):
+            with self.assertRaises(self.refused):
+                self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.assertEqual(self.sent, ["ready"])
+        self.assertIsNone(self.bridge._foreground.active_end)
+
+    def test_stop_uses_provisional_issuer_cursor_without_adoption(self):
+        self.retired()
+        def stop(*args):
+            self.reply(*args)
+            phase = self.bridge._foreground
+            self.deliver(self.packet(acquisition._FOREGROUND_STOP, previous_sha256=phase.issuer_digest,
+                                     retired_send_fence_sha256="0" * 64, reason_code="seat_lost",
+                                     foreground_retirement_sha256="93" * 32))
+            return True
+
+        self.native.send_record.side_effect = stop
+        with self.assertRaises(self.refused):
+            self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.assertIs(self.state.phase, acquisition._ControlPhase.STOPPED)
+        self.assertEqual(self.sent, ["ready"])
+
+    def test_inactive_cutoff_and_boolean_and_overflow_refuse(self):
+        for value in (0, True, 2**64, -1, None):
+            with self.subTest(value=value), self.assertRaises(self.refused):
+                acquisition._bounded_end(100, value, 150)
+        with self.assertRaises(self.refused):
+            acquisition._bounded_end(2**64 - 1, 1, 100)
+
+    def test_observation_floor_never_advances_the_commit_clock(self):
+        result = self.observed()
+        with self.assertRaises(self.refused):
+            self.bridge.confirm_terminal(result, observed_floor_ns=self.now + 1)
+        self.assertIsNone(self.bridge._foreground.terminal)
+
+    def test_active_cutoff_equality_rejects_confirmation(self):
+        result = self.observed()
+        self.now = 1400
+        with self.assertRaises(self.refused):
+            self.bridge.confirm_terminal(result, observed_floor_ns=1200)
+
+    def test_cleanup_cutoff_equality_rejects_without_reset(self):
+        self.confirmed()
+        self.now = 1600
+        with self.assertRaises(self.terminal_error):
+            self.bridge.settle_entry()
+        self.unbind.assert_called_once_with(1600)
+
+    def test_crossed_finalizer_refuses(self):
+        result = self.observed()
+        self.owner.terminal_seal.return_value = replace(self.seal, finalizer=object())
+        with self.assertRaises(self.refused):
+            self.bridge.confirm_terminal(result, observed_floor_ns=1120)
+
+    def test_post_void_ancillary_quarantine_beats_indeterminate_latch(self):
+        self.confirmed()
+        self.custody.arm()
+        self.latch.return_value = -1
+        with self.assertRaises(self.uncertain):
+            self.bridge.settle_entry()
+        self.assertIs(self.bridge._data_disposition, acquisition._DataDisposition.VOID)
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+        self.assertEqual(self.closed.count(42), 1)
+
+    def test_live_reader_forbids_unbind_and_close(self):
+        self.confirmed()
+        self.monitor.is_alive.return_value = True
+        with self.assertRaises(self.uncertain):
+            self.bridge.settle_entry()
+        self.unbind.assert_not_called()
+        self.assertEqual(self.closed, [41, 42])
+
+    def test_lost_unbind_return_retains_only_unresolved_wake(self):
+        self.confirmed()
+        self.unbind.side_effect = RuntimeError()
+        with self.assertRaises(self.uncertain):
+            self.bridge.settle_entry()
+        self.assertEqual(self.closed, [41, 42, 43, 44])
+        self.unbind.assert_called_once_with(1600)
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+
+    def test_final_currentness_loss_after_closes_forbids_settlement(self):
+        self.confirmed()
+        self.owner.current.side_effect = lambda: 44 not in self.closed
+        with self.assertRaises(self.terminal_error):
+            self.bridge.settle_entry()
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+        self.assertFalse(self.custody.quarantined)
+
+    def test_first_monitor_interruption_wins_over_unbind_interruption(self):
+        self.confirmed()
+        self.bridge._interruption = primary = KeyboardInterrupt()
+        self.unbind.side_effect = SystemExit()
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self.bridge.settle_entry()
+        self.assertIs(caught.exception, primary)
+        self.assertTrue(self.custody.quarantined)
+
+    def generation(self):
+        directory = acquisition._FilesystemPin(1, 3, 1, 0o40755, 0, 0)
+        path = acquisition._IssuerPathPolicy(
+            (directory, replace(directory, inode=4), replace(directory, inode=5)),
+            replace(directory, inode=6, mode=0o140600), frozenset(),
+        )
+        expectation = acquisition._IssuerExpectation(
+            path, replace(directory, inode=7), replace(directory, inode=8, mode=0o100555),
+            (5, 8), (5, 9), 21, 22, "45" * 32, "33" * 32, b"fixture",
+        )
+        self.owner.expectation = expectation
+        self.owner.boot_id = "00112233-4455-6677-8899-aabbccddeeff"
+        self.owner.service_epoch = "78" * 32
+        data = acquisition._fixed_generation(expectation, self.owner.boot_id, self.owner.service_epoch)
+        self.owner.read_generation = Mock(return_value=data)
+        self.owner.generation_sha256 = sha256(data).hexdigest()
+        self.enterContext(patch.object(acquisition, "_independent_registration", return_value=self.owner))
+        return data
+
+    def configured(self):
+        return acquisition._installed_acquisition((), self.binding.new_peerfd, self.bind, self.unbind, self.latch)
+
+    def test_exact_registered_projection_and_rechecks(self):
+        data = self.generation()
+        original = self.configured()
+        self.assertIs(type(original), acquisition._InstalledAcquisition)
+        self.assertIs(original._expectation, self.owner.expectation)
+        self.assertIsNot(original, self.configured())
+        for raw in (data + b"\n", data + b" " * 4096, data.replace(b'"uid":21', b'"uid":true'),
+                    data.replace(b'"version":1', b'"version":1,"version":1')):
+            self.owner.read_generation.return_value = raw
+            self.owner.generation_sha256 = sha256(raw).hexdigest()
+            with self.assertRaises(self.refused):
+                self.configured()
+        self.owner.current.return_value = False
+        self.owner.read_generation.reset_mock()
+        with self.assertRaises(self.refused):
+            self.configured()
+        self.owner.read_generation.assert_not_called()
+
+    def test_crossed_version_during_generation_read_never_claims(self):
+        data = self.generation()
+        def replace_version():
+            self.owner.version = object()
+            return data
+
+        self.owner.read_generation.side_effect = replace_version
+        with self.assertRaises(self.refused):
+            self.configured()
+        self.assertFalse(acquisition._PROCESS_USED)
+
+    def test_fresh_retained_peer_per_authentication_with_no_reuse(self):
+        holders = [fixture.OrdinaryIssuerPeerBindingTests._bind(Mock())[0] for _ in range(2)]
+        self.binding.new_peerfd.side_effect = holders
+        self.assertIs(self.binding.peer(), holders[0])
+        self.assertIs(self.binding.peer(), holders[1])
+        with self.assertRaises(self.refused):
+            self.binding.peer()
+        self.assertEqual(self.binding.holders, holders)
+
+    def test_interrupt_recovers_installed_peer_once_and_never_closes_alias(self):
+        for number in (43, 63):
+            with self.subTest(number=number):
+                primary = KeyboardInterrupt()
+                def interrupted(_fd, pointer):
+                    record = pointer._obj
+                    record.state, record.fd, record.returned_size = 2, number, 4
+                    raise primary
+
+                holder, function = fixture.OrdinaryIssuerPeerBindingTests._bind(interrupted)
+                custody = acquisition._ReceiveCustody()
+                with patch.object(acquisition._DescriptorPin, "capture", side_effect=self.pin):
+                    with self.assertRaises(KeyboardInterrupt) as raised:
+                        acquisition._acquire_peer_pidfd(43, holder, frozenset({43}), custody)
+                self.assertIs(raised.exception, primary)
+                self.assertIs(custody.quarantined, number == 43)
+                function.assert_called_once()
+                with self.assertRaises(ValueError):
+                    holder._take_receipt()
+        self.assertEqual(self.closed, [63])
+
+    def test_partial_bind_interrupted_after_writer_install_needs_detach(self):
+        self.owned.bridge = None
+        self.owned.wake, self.owned.deadline = self.resources.wake, 800
+        self.bind.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.binding.bind(self.owned.wake, self.owned.deadline)
+        self.assertFalse(self.binding.bound)
+        self.owned.retire(self.custody)
+        self.unbind.assert_called_once_with(800)
+        self.assertEqual(self.closed, [45])
+
+    def test_signal_at_bind_never_starts_monitor(self):
+        self.latch.side_effect = (0, 15, 15, 15)
+        with self.assertRaises(self.refused):
+            self.binding.bind(self.resources.wake, 800)
+        self.monitor.start.assert_not_called()
+        result = self.bridge.settle_entry()
+        self.assertTrue(result.cancelled)
+        self.assertTrue(result.unbound and result.wake_quiescent)
+        self.assertFalse(result.joined)
+
+    def test_failed_acquire_delegates_once_preserves_primary_and_quarantine(self):
+        self.generation()
+        bootstrap = self.configured()
+        acquisition._PROCESS_OWNED = None
+        primary = KeyboardInterrupt()
+        def assembly(_words, owned):
+            owned.bridge = self.bridge
+            self.bridge._custody = bootstrap._custody
+            raise primary
+
+        self.unbind.side_effect = SystemExit()
+        with patch.object(type(bootstrap), "_assemble", side_effect=assembly):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                bootstrap.acquire(())
+        self.assertIs(caught.exception, primary)
+        self.unbind.assert_called_once_with(900)
+        self.assertIs(acquisition._PROCESS_OWNED.bridge, self.bridge)
+        self.assertTrue(bootstrap._custody.quarantined)
+        self.assertNotIn(45, self.closed)
+
+    def test_failed_acquire_preserves_refusal_over_known_terminal_uncertainty(self):
+        self.generation()
+        bootstrap = self.configured()
+        acquisition._PROCESS_OWNED = None
+        def assembly(_words, owned):
+            owned.bridge = self.bridge
+            self.bridge._custody = bootstrap._custody
+            self.latch.return_value = None
+            return None
+
+        with patch.object(type(bootstrap), "_assemble", side_effect=assembly):
+            with self.assertRaises(self.refused):
+                bootstrap.acquire(())
+        self.unbind.assert_called_once()
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+
+    def test_unexpected_disposition_error_or_malformed_return_holds_custody(self):
+        for error in (None, ValueError()):
+            custody = acquisition._ReceiveCustody()
+            owned = acquisition._BootstrapOwned(bridge=Mock(), custody=custody)
+            owned.bridge.settle_entry.side_effect = error
+            with self.assertRaises(self.uncertain):
+                owned.retire(custody)
+            self.assertTrue(custody.quarantined)
+            owned.bridge.settle_entry.assert_called_once_with()
+
+    def test_wake_counter_is_a_notification_only(self):
+        native = object.__new__(self.native_type)
+        for count, size, valid in ((2, 8, True), (2**64 - 2, 8, True), (0, 8, False),
+                                   (2**64 - 1, 8, False), (1, 7, False)):
+            def read(_fd, value, _size):
+                value._obj.value = count
+                return size
+
+            native._read = read
+            self.assertIs(native.drain_wake(45), valid)
+        with self.assertRaises(self.refused):
+            self.bridge._handle_ready((0, 0, acquisition.select.POLLIN))
+        self.assertFalse(self.bridge._ack)
+
+    def test_wake_cannot_hide_simultaneous_peer_loss(self):
+        self.confirmed()
+        def peer_lost(_timeout):
+            self.bridge._handle_ready((0, acquisition.select.POLLIN, acquisition.select.POLLIN))
+
+        self.monitor.join.side_effect = peer_lost
+        with self.assertRaises(self.terminal_error):
+            self.bridge.settle_entry()
+        self.assertFalse(self.bridge._ack)
+        self.assertFalse(self.custody.quarantined)
+
+    def test_lost_confirm_return_uses_original_terminal_cutoff(self):
+        result = self.observed()
+        self.now = 1350
+        self.native.wake_once.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.bridge.confirm_terminal(result, observed_floor_ns=1200)
+        self.native.wake_once.side_effect = None
+        self.now = 1401
+        with self.assertRaises(self.terminal_error):
+            self.bridge.settle_entry()
+        self.unbind.assert_called_once_with(1650)
+
+    def test_unconfirmed_active_failure_does_not_restart_deadline(self):
+        self.activate()
+        self.now = 1230
+        self.bridge.settle_entry()
+        self.unbind.assert_called_once_with(1400)
+
+    def test_false_writer_proof_cannot_turn_wake_into_ack(self):
+        self.confirmed()
+        self.owner.final_boundary.return_value = False, True
+        with self.assertRaises(self.terminal_error):
+            self.bridge.settle_entry()
+        self.assertFalse(self.bridge._ack)
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+
+    def test_foreground_without_independent_registration_refuses_before_ready(self):
+        with patch.object(acquisition, "_retained_foreground", wraps=acquisition._retained_foreground) as original:
+            self.retired()
+            with patch.object(acquisition, "_retained_foreground", original), self.assertRaises(self.refused):
+                self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.native.send_record.assert_not_called()
+
+    def test_early_terminal_cannot_precede_independent_adoption(self):
+        self.retired()
+
+        def early(*_):
+            self.deliver(self.packet(acquisition._TERMINAL, terminal_kind="completed",
+                                     terminal_evidence_sha256="15" * 32, foreground_retirement_sha256="16" * 32))
+            return True
+
+        self.owner.adopted.side_effect = early
+        with self.assertRaises(self.refused):
+            self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.assertTrue(self.bridge.stop.is_set())
+        self.assertIsNone(self.bridge._foreground.staged)
+
+    def test_false_join_result_quarantines_and_suppresses_detach(self):
+        self.retired()
+        self.monitor.join.return_value = False
+        with self.assertRaises(self.uncertain):
+            self.bridge.settle_entry()
+        self.unbind.assert_not_called()
+        self.assertEqual(self.closed, [41, 42])
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+
+    def test_replaced_expectation_blocks_activation(self):
+        self.retired()
+        self.owner.expectation = object()
+        with self.assertRaises(self.refused):
+            self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.native.send_record.assert_not_called()
+
+    def test_settlement_rejects_malformed_fields_even_after_reported_void(self):
+        result = self.bridge.settle_entry()
+        for name, value in (("cancelled", 0), ("final_ns", True), ("unbound", True), ("joined", True),
+                            ("control_closed", 1), ("orderly_ack", True), ("final_read", 1)):
+            with self.subTest(name=name):
+                custody = acquisition._ReceiveCustody()
+                bridge = Mock(_start_attempted=False, _closed=False)
+                bridge.settle_entry.return_value = replace(result, **{name: value})
+                with self.assertRaises(self.uncertain):
+                    acquisition._BootstrapOwned(bridge=bridge).retire(custody)
+                self.assertTrue(custody.quarantined)
+                bridge.settle_entry.assert_called_once_with()
+
+    def test_no_boolean_or_overflow_start_bound(self):
+        for bad in (True, -1, 0, 2**64):
+            with self.subTest(bad=bad), self.assertRaises(self.refused):
+                acquisition._CurrentnessState(self.vector.approval, self.vector.grant, bad, 90)
+            with self.subTest(bad=bad), self.assertRaises(self.refused):
+                acquisition._CurrentnessState(self.vector.approval, self.vector.grant, 900, bad)
+
+    def test_cleanup_interruption_before_join_keeps_priority(self):
+        self.confirmed()
+        self.owner.final_boundary.side_effect = first = KeyboardInterrupt()
+        self.monitor.join.side_effect = SystemExit()
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self.bridge.settle_entry()
+        self.assertIs(caught.exception, first)
+        self.assertTrue(self.custody.quarantined)
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+
+    def test_control_and_peer_loss_still_drain_stop_on_coalesced_wake(self):
+        self.activate()
+        phase = self.bridge._foreground
+        packet = self.packet(acquisition._FOREGROUND_STOP, previous_sha256=phase.issuer_digest,
+                             retired_send_fence_sha256="0" * 64, reason_code="seat_lost",
+                             foreground_retirement_sha256="89" * 32)
+        self.native.receive_record.return_value = SimpleNamespace(payload=packet)
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            self.assertFalse(self.bridge._handle_ready((acquisition.select.POLLIN,) * 3))
+        self.assertIs(self.state.phase, acquisition._ControlPhase.STOPPED)
+        self.assertFalse(self.bridge._ack)
+
+    def test_retirement_blocks_endpoint_before_inspection(self):
+        self.bridge._retiring_data = True
+        self.assertIsNone(self.bridge._endpoint())
+        self.resources.wake.live.assert_not_called()
+
+    def test_failed_pin_marks_unknown_before_unlock(self):
+        self.resources.data_peer.live.return_value = False
+        self.started()
+        self.state = self.bridge._state = self.vector.post_challenge()
+        self.state.accept_packet(self.vector.consumed(), 145)
+        self.assertTrue(self.state.finish_post(self.receipt, self.vector.endpoint, 146))
+        actual = self.bridge._inspection
+        seen = []
+
+        def release():
+            seen.append((self.bridge._data_disposition, self.custody.quarantined))
+            actual.release()
+
+        self.bridge._inspection = SimpleNamespace(acquire=actual.acquire, release=release)
+        self.assertFalse(self.bridge.close_parent(self.resources.data, self.vector.approval, self.receipt, True))
+        self.assertEqual(seen, [(acquisition._DataDisposition.UNKNOWN, True)])
+        self.assertEqual(self.closed, [41])
+
+    def test_peer_receipt_recovery_cannot_replace_first_interruption(self):
+        first = KeyboardInterrupt()
+        holder, native = fixture.OrdinaryIssuerPeerBindingTests._bind(Mock(side_effect=first))
+        with patch.object(type(holder), "_take_receipt", side_effect=SystemExit()) as recover:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                acquisition._acquire_peer_pidfd(43, holder, frozenset({43}), self.custody)
+        self.assertIs(caught.exception, first)
+        self.assertTrue(self.custody.quarantined)
+        native.assert_called_once()
+        recover.assert_called_once_with()
+        self.assertEqual(self.closed, [])
+
+    def test_old_stop_still_revokes_before_foreground_candidate_exists(self):
+        self.retired()
+
+        def decline_ready(*_):
+            self.assertIsNone(self.bridge._foreground.candidate)
+            layout = acquisition._STOP
+            record = json.loads(self.vector.stop_packet(7, acquisition._NO_FENCE))
+            del record[layout.commitment]
+            record["stopped_boottime_ns"] = self.now
+            self.deliver(self.vector.packet(layout, record))
+            return True
+
+        self.native.send_record.side_effect = decline_ready
+        with self.assertRaises(self.refused):
+            self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.assertIs(self.state.phase, acquisition._ControlPhase.STOPPED)
+        self.assertIsNone(self.bridge._foreground.staged)
+        self.owner.adopted.assert_not_called()
+        self.assertEqual(self.closed, [41, 42])
+
+    def test_started_monitor_requires_bound_original_wake(self):
+        for bind_original in (False, True):
+            with self.subTest(bind_original=bind_original):
+                if bind_original:
+                    self.binding.bind(self.pin(46), 800)
+                with patch.object(type(self.bridge), "_endpoint", return_value=self.vector.endpoint), self.assertRaises(self.refused):
+                    self.bridge.start()
+                self.monitor.start.assert_not_called()
+                self.assertFalse(self.bridge._start_attempted)
+        self.assertEqual(self.closed, [])
+
+    def test_reader_expiry_and_rejected_currentness_precede_poll(self):
+        self.activate()
+        self.owner.current.return_value = False
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True), self.assertRaises(self.refused):
+            self.bridge._monitor_step()
+        self.native.poll_once.assert_not_called()
+
+        self.owner.current.return_value = True
+        self.now = self.bridge._foreground.active_end
+        with patch.object(type(self.bridge), "_is_monitor", return_value=True):
+            self.assertFalse(self.bridge._monitor_step())
+        self.native.poll_once.assert_not_called()
+        self.assertFalse(self.bridge._ack)
+
+    def test_monitor_refusal_stops_only_the_original_reader(self):
+        for remains_monitor in (False, True):
+            with self.subTest(remains_monitor=remains_monitor), patch.object(
+                type(self.bridge), "_is_monitor", side_effect=(True, remains_monitor, remains_monitor),
+            ), patch.object(type(self.bridge), "_monitor_pins_live", side_effect=self.refused):
+                self.bridge._monitor_body()
+            self.assertIs(self.state.stop.is_set(), remains_monitor)
+            self.native.poll_once.assert_not_called()
+            self.assertFalse(self.custody.quarantined)
+
+    def test_bound_transfer_callback_refuses_bypassed_begin_or_lost_currentness(self):
+        self.started()
+        with patch.object(type(self.bridge), "_exchange", return_value=True) as exchange:
+            self.bridge._parent_begun = False
+            with self.assertRaises(self.refused):
+                self.bridge.require_current(self.vector.approval)
+            exchange.assert_not_called()
+
+            self.bridge._state = self.vector.state()
+            self.bridge._parent_begun = True
+            self.owner.current.side_effect = (True, False)
+            with self.assertRaises(self.refused):
+                self.bridge.require_current(self.vector.approval)
+            exchange.assert_called_once_with(self.vector.approval, None)
+        self.assertTrue(self.bridge.stop.is_set())
+        self.assertFalse(self.bridge._active)
+
+    def test_foreign_begin_interrupt_leaves_creator_state_and_error_intact(self):
+        self.bridge._started = True
+        interruption = KeyboardInterrupt()
+        with patch.object(type(self.bridge), "_is_creator", side_effect=(True, False)), patch.object(
+            type(self.bridge), "_live_binding", side_effect=interruption,
+        ):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                self.bridge.begin_parent()
+        self.assertIs(caught.exception, interruption)
+        self.assertTrue(self.bridge._parent_begun)
+        self.assertFalse(self.bridge.stop.is_set())
+
+    def test_advance_without_retirement_refuses_before_ready(self):
+        self.started()
+        with self.assertRaises(self.refused):
+            self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.assertTrue(self.bridge.stop.is_set())
+        self.native.send_record.assert_not_called()
+
+    def test_foreign_advance_unwind_leaves_creator_fence_and_void_intact(self):
+        self.retired()
+        interruption = KeyboardInterrupt()
+        with patch.object(type(self.bridge), "_is_creator", side_effect=(True, False, False)), patch.object(
+            type(self.bridge), "_live_binding", side_effect=interruption,
+        ):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                self.bridge.adopt_foreground(self.receipt, invocation_sha256=self.invocation)
+        self.assertIs(caught.exception, interruption)
+        self.assertTrue(self.bridge._active)
+        self.assertFalse(self.bridge.stop.is_set())
+        self.assertIs(self.bridge._data_disposition, acquisition._DataDisposition.VOID)
+        self.native.send_record.assert_not_called()
+
+    def test_malformed_wake_quarantines_and_never_acknowledges(self):
+        self.native.drain_wake.return_value = False
+        self.assertFalse(self.bridge._installed_ready(0, 0, acquisition.select.POLLIN))
+        self.assertTrue(self.custody.quarantined)
+        self.assertFalse(self.bridge._ack)
+        self.owner.current.assert_not_called()
+
+    def test_cancelled_poll_drains_wake_without_protected_currentness_or_ack(self):
+        self.latch.return_value = 15
+        self.assertFalse(self.bridge._installed_ready(0, 0, acquisition.select.POLLIN))
+        self.native.drain_wake.assert_called_once_with(45)
+        self.owner.current.assert_not_called()
+        self.assertTrue(self.bridge.stop.is_set())
+        self.assertFalse(self.bridge._ack)
+
+    def test_join_without_a_ready_wake_cannot_confirm_orderly_shutdown(self):
+        self.confirmed()
+
+        def join_without_wake(_timeout):
+            self.assertFalse(self.bridge._installed_ready(0, 0, 0))
+
+        self.monitor.join.side_effect = join_without_wake
+        with self.assertRaises(self.terminal_error):
+            self.bridge.settle_entry()
+        self.assertFalse(self.bridge._ack)
+        self.assertFalse(self.custody.quarantined)
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+
+    def test_pre_foreground_idle_poll_rechecks_original_lease(self):
+        self.now = self.state._lease_deadline()
+        with self.assertRaises(self.refused):
+            self.bridge._installed_ready(0, 0, 0)
+        self.owner.current.assert_called_once()
+        self.assertTrue(self.bridge.stop.is_set())
+        self.assertFalse(self.bridge._ack)
+
+    def test_missing_final_sample_keeps_safe_disposal_without_reporting_a_time(self):
+        self.now = self.state._lease_deadline()
+        result = self.bridge.settle_entry()
+        self.assertIsNone(result.final_ns)
+        self.assertIs(result.data, acquisition._DataDisposition.VOID)
+        self.assertFalse(result.orderly_ack)
+        self.assertFalse(self.custody.quarantined)
+
+    def test_unknown_settle_failure_keeps_original_process_custody(self):
+        with patch.object(type(self.bridge), "_settle", side_effect=ValueError("controlled fixture failure")):
+            with self.assertRaises(self.uncertain):
+                self.bridge.settle_entry()
+        self.assertTrue(self.custody.quarantined)
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+        self.assertEqual(self.closed, [])
+
+    def test_start_attempt_without_reader_identity_cannot_release_custody(self):
+        self.bridge._start_attempted = True
+        with self.assertRaises(self.uncertain):
+            self.bridge.settle_entry()
+        self.monitor.join.assert_not_called()
+        self.unbind.assert_not_called()
+        self.assertEqual(self.closed, [])
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+
+    def test_data_disposal_uncertainty_cannot_relabel_already_void_data(self):
+        self.retired()
+        self.assertFalse(self.bridge._lose_data_custody())
+        self.assertIs(self.bridge._data_disposition, acquisition._DataDisposition.VOID)
+        self.assertTrue(self.custody.quarantined)
+        self.assertEqual(self.closed, [41, 42])
+
+    def test_bound_bootstrap_stops_after_bind_before_monitor_and_disposes_under_original_lease(self):
+        self.generation()
+        bootstrap = self.configured()
+        acquisition._PROCESS_OWNED = None
+        self.resources.control.fileno.return_value = 43
+        control_peer = SimpleNamespace(socket_pin=self.resources.control_pin, process_pin=self.resources.control_peer)
+        data_peer = SimpleNamespace(socket_pin=self.resources.data_pin, process_pin=self.resources.data_peer)
+        data_peer.socket_pin.device, data_peer.socket_pin.inode = self.vector.endpoint
+        record = Mock(_raw_fd=41)
+        record.adopt.return_value = self.resources.data
+        self.native.poll_once.return_value = (0, 0)
+
+        def cancel_after_bind(_fd):
+            self.latch.return_value = 15
+            return 0
+
+        self.bind.side_effect = cancel_after_bind
+        with (
+            patch.object(acquisition, "_ControlNative", return_value=self.native),
+            patch.object(acquisition, "_connect_protected_issuer", return_value=self.resources.control),
+            patch.object(type(bootstrap), "_authenticate", side_effect=(control_peer, data_peer)),
+            patch.object(acquisition, "_request_issuer_grant", return_value=(self.vector.grant, record)),
+            patch.object(acquisition, "_bootstrap_wake", return_value=self.resources.wake),
+            patch.object(type(self.bridge), "start") as start,
+        ):
+            with self.assertRaises(self.refused):
+                bootstrap.acquire(())
+        start.assert_not_called()
+        self.bind.assert_called_once_with(45)
+        self.unbind.assert_called_once_with(900)
+        self.assertCountEqual(self.closed, [41, 42, 43, 44, 45])
+        self.assertFalse(bootstrap._custody.quarantined)
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+
+    def test_registered_bootstrap_without_endpoint_releases_without_detaching_unacquired_wake(self):
+        self.generation()
+        bootstrap = self.configured()
+        acquisition._PROCESS_OWNED = None
+        with (
+            patch.object(acquisition, "_ControlNative", return_value=self.native),
+            patch.object(acquisition, "_connect_protected_issuer", return_value=None),
+        ):
+            with self.assertRaises(self.refused):
+                bootstrap.acquire(())
+        self.assertEqual(bootstrap._binding.floor, self.now)
+        self.bind.assert_not_called()
+        self.unbind.assert_not_called()
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+
+    def test_bootstrap_disposal_failure_keeps_wake_and_still_retires_held_control(self):
+        self.owned.bridge = None
+        self.owned.control = self.resources.control
+        self.owned.control_fd = 43
+        self.owned.wake = self.resources.wake
+        self.owned.deadline = 800
+        self.binding.bind(self.owned.wake, 800)
+        self.unbind.side_effect = OSError("fixture unbind uncertainty")
+        with self.assertRaises(self.uncertain):
+            self.owned.retire(self.custody)
+        self.assertEqual(self.closed, [43])
+        self.assertTrue(self.custody.quarantined)
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+        with self.assertRaises(self.uncertain):
+            self.owned.retire(self.custody)
+        self.unbind.assert_called_once_with(800)
+        self.assertEqual(self.closed, [43])
+
+    def test_failing_bootstrap_close_stays_quarantined_without_releasing_owner(self):
+        self.owned.bridge = None
+        self.owned.control = self.resources.control
+        self.owned.control_fd = 43
+        with patch.object(acquisition, "_close_adopted", side_effect=OSError("fixture close uncertainty")) as close:
+            with self.assertRaises(self.uncertain):
+                self.owned.retire(self.custody)
+        close.assert_called_once_with(self.resources.control, 43, self.custody)
+        self.unbind.assert_not_called()
+        self.assertTrue(self.custody.quarantined)
+        self.assertIs(acquisition._PROCESS_OWNED, self.owned)
+
+    def test_failed_acquisition_preserves_definitive_close_uncertainty(self):
+        self.generation()
+        bootstrap = self.configured()
+        acquisition._PROCESS_OWNED = None
+        original = self.uncertain()
+        with patch.object(type(bootstrap), "_assemble", side_effect=original):
+            with self.assertRaises(self.uncertain) as caught:
+                bootstrap.acquire(())
+        self.assertIs(caught.exception, original)
+        self.assertFalse(bootstrap._active)
+        self.assertIsNone(acquisition._PROCESS_OWNED)
+
+    def test_failed_acquisition_does_not_turn_disposal_error_into_admission_refusal(self):
+        self.generation()
+        bootstrap = self.configured()
+        acquisition._PROCESS_OWNED = None
+
+        def fail_after_bound_wake(_words, owned):
+            owned.wake = self.resources.wake
+            owned.deadline = 800
+            bootstrap._binding.bind(owned.wake, owned.deadline)
+            raise self.refused()
+
+        self.unbind.side_effect = OSError("fixture unbind uncertainty")
+        with patch.object(type(bootstrap), "_assemble", side_effect=fail_after_bound_wake):
+            with self.assertRaises(self.uncertain):
+                bootstrap.acquire(())
+        self.unbind.assert_called_once_with(800)
+        self.assertTrue(bootstrap._custody.quarantined)
+        self.assertIs(acquisition._PROCESS_OWNED.wake, self.resources.wake)
+        self.assertEqual(self.closed, [])
