@@ -1221,7 +1221,8 @@ def _acquire_peer_pidfd(
         _recover_peer_receipt(native_pidfd, protected, custody, error)
         if isinstance(error, Exception):
             return None
-        error.__cause__, error.__suppress_context__ = None, True  # What `raise error from None` set
+        error.__cause__ = None  # What `raise error from None` set
+        error.__suppress_context__ = True
         raise
     return _claim_peer_receipt(receipt, protected, custody)
 
@@ -1242,7 +1243,8 @@ def _recover_peer_receipt(holder, protected, custody, primary):
         custody.quarantine()
         if isinstance(primary, Exception) and not isinstance(secondary, Exception):
             secondary.__context__ = primary  # The deferred re-raise ran in the primary's handler.
-            secondary.__cause__, secondary.__suppress_context__ = None, True  # What `raise secondary from None` set
+            secondary.__cause__ = None  # What `raise secondary from None` set
+            secondary.__suppress_context__ = True
             raise
 
 
@@ -4401,7 +4403,8 @@ class _RemoteEntryCurrentness:
             except BaseException as joined:
                 _raise_first_interruption(error)  # The wake's interruption outranks the join's failure
                 if not isinstance(joined, Exception):
-                    joined.__cause__, joined.__suppress_context__ = None, True  # What `raise joined from None` set
+                    joined.__cause__ = None  # What `raise joined from None` set
+                    joined.__suppress_context__ = True
                     raise
             raise
         self._join_monitor()
@@ -4633,7 +4636,8 @@ class _InstalledAcquisition:
         except BaseException as error:
             if not isinstance(error, Exception) and self._nothing_ahead(owned, primary):
                 self._active = False
-                error.__cause__, error.__suppress_context__ = None, True  # What `raise error from None` set
+                error.__cause__ = None  # What `raise error from None` set
+                error.__suppress_context__ = True
                 raise
             return error
         return None
@@ -4660,7 +4664,8 @@ class _InstalledAcquisition:
                 not isinstance(error, Exception) or isinstance(error, OrdinaryInstalledClientCloseUncertain)
             ):
                 # A foreign unwind retires nothing and reads no bridge record, so this failure is due at once.
-                error.__cause__, error.__suppress_context__ = None, True  # What `raise primary from None` set
+                error.__cause__ = None  # What `raise primary from None` set
+                error.__suppress_context__ = True
                 raise
             primary = error
             if type(owned.bridge) is _RemoteEntryCurrentness and self._is_creator():

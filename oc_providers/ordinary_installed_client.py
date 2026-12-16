@@ -715,7 +715,8 @@ def _run_installed(acquisition, words, latched, /) -> _InstalledOutcome:
         pending = _InstalledOrdinaryClient(adapter).run(words)
     except BaseException as error:
         if handoff is None:
-            error.__cause__, error.__suppress_context__ = None, True  # Nothing to settle: `raise primary from None`
+            error.__cause__ = None  # Nothing to settle: `raise primary from None`
+            error.__suppress_context__ = True
             raise
         primary = error
     finally:
@@ -726,7 +727,8 @@ def _run_installed(acquisition, words, latched, /) -> _InstalledOutcome:
                 settlement = _settle_entry(bridge)
             except BaseException as error:
                 if primary is None or _entry_rank(error) < _entry_rank(primary):
-                    error.__cause__, error.__suppress_context__ = None, True  # What `raise cleanup from None` set
+                    error.__cause__ = None  # What `raise cleanup from None` set
+                    error.__suppress_context__ = True
                     raise
     if primary is not None:
         raise primary from None
