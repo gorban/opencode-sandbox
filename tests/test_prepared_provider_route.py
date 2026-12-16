@@ -21496,6 +21496,24 @@ class DesktopPickerRoutingTests(unittest.TestCase):
     def test_paste_is_forwarded_without_brackets_and_line_breaks(self):
         self.assertEqual(self.session.send(b"x\x1b[200~a\r\nb\x1b[201~y"), (desktop_interaction.Forward(b"xa  by"),))
 
+    def test_a_paste_never_carries_a_key_gesture_or_sequence_to_the_pane(self):
+        cases = {
+            b"a\x1bOMb": b"a OMb",  # keypad Enter
+            b"\x03\x1a\x1c": b"   ",  # interrupt, suspend, quit
+            b"a\x1b[Bb": b"a [Bb",
+            b"a\x7f\x08\tb": b"a   b",
+            "x\u202ey\u2028z\u0085".encode(): b"x y z ",
+            b"\xc2\x9b2J": b" 2J",  # C1 CSI as a scalar
+            b"\x9b2J\xff": b" 2J ",  # and as raw 8-bit bytes
+            "caf\u00e9 \u4e2d".encode(): "caf\u00e9 \u4e2d".encode(),
+        }
+        for body, forwarded in cases.items():
+            with self.subTest(body=body):
+                self.setUp()
+                actions = self.session.send(b"\x1b[200~" + body + b"\x1b[201~")
+                self.assertEqual(actions, (desktop_interaction.Forward(forwarded),))
+                self.assertEqual(self.session.interaction.stage, desktop_interaction.Stage.PICKER)
+
     def test_replies_and_other_controls_are_never_forwarded(self):
         self.assertEqual(self.session.send(b"\x1b[12;40R\x1b]11;rgb:0/0/0\x07\t\x00\n\xc2\x85"), ())
         self.assertEqual(self.session.send(b"a\x1b[?62c\tb"), (desktop_interaction.Forward(b"ab"),))

@@ -131,6 +131,12 @@ class _ManagerGeneration:
         directories = self._call("pin_directories")
         server, issuer_node = self._call("bind_issuer", keep=partial(self._hold_first, "issuer_server"))
         self.listener, status_node = self._call("listen_status", keep=partial(self._hold_first, "status_listener"))
+        # Every issuer-independent prerequisite is checked before the issuer exists.
+        status._layout(policy, boot, directories, issuer_node, status_node)
+        desktop = self._call("desktop_endpoint")
+        _check(type(desktop) is entry._FilesystemPin)
+        restricted = {(node.pin.device, node.pin.inode) for node in (issuer_node, status_node)}
+        _check((desktop.device, desktop.inode) not in restricted)
         self.rpc = self._channel("manager_rpc")
         self.revoke = self._channel("manager_revoke")
         manager_lifetime = self._call("manager_lifetime", keep=partial(self._hold, "manager_lifetime"))
@@ -143,10 +149,6 @@ class _ManagerGeneration:
             status_node, observed.proc, observed.executable, observed.pid_namespace, observed.user_namespace,
         )
         generation.records()
-        desktop = self._call("desktop_endpoint")
-        _check(type(desktop) is entry._FilesystemPin)
-        restricted = {(node.pin.device, node.pin.inode) for node in (issuer_node, status_node)}
-        _check((desktop.device, desktop.inode) not in restricted)
         self.generation = generation
         self.inheritance = status._IssuerInheritance(
             self.installation, generation, self.rpc[1], self.revoke[1], server, manager_lifetime,
@@ -722,12 +724,15 @@ class _ChildSupervisor:
         try:
             _check(self.creator == os.getpid() and self.phase == "released" and self.reap is None)
             _check(server is self.status_owner and server._connection is self.status_connection)
-            _check(not server._closed and not server._revoked and spend is server._staged)
+            _check(not server._revoked and spend is server._staged)
             _check(server._lineage is spend.lineage)
             _check(server._confirmation == (spend.lineage.connection, spend.lineage.digest, spend.lineage.nonce))
         except BaseException:
             server.revoke()
             raise
+        # Without a kernel port a closed query connection cannot be classified. It refuses and
+        # leaves any loss to the next observing check (R7 selection (b)).
+        _check(not server._closed)
         return True
 
     def _spend_current(self, server, spend, revoke=True):
@@ -736,20 +741,21 @@ class _ChildSupervisor:
         try:
             _check(self.held(self.child, self.creation.handle))
             _check(server is self.status_owner and server is self._spend_server)
-            _check(server._connection is self.status_connection and not server._closed)
-            _check(not server._revoked)
-            server._authenticate(self.status_connection)
+            _check(server._connection is self.status_connection and not server._revoked)
             if spend is not None:
                 _check(spend is server._staged)
-            # Exclusive control and, once staged, the retained confirmation.
-            server._check_pair(server._lineage if spend is None else spend.lineage)
-            _check(server._kernel.live(self.generation, self.snapshot) is True)
+            # Connection and child identity, placement, policy, exclusive control and, once
+            # staged, the retained confirmation, then registration: each observed fresh.
+            server._losses_current(self.status_connection, server._lineage if spend is None else spend.lineage)
             _check(self.kernel.pinned_creation(self.creation.pidfd) is self.creation)
         except BaseException:
             # The permanent revoke precedes every other manager change.
             if revoke:
                 server.revoke()
             raise
+        # A refused or late query closed the connection without any loss above. It refuses,
+        # and is never a revoke (R7 selection (b)).
+        _check(not server._closed)
 
     def _check_report_owner(self, server, limit):
         _check(self.held(self.child, self.creation.handle) and self._now() < limit)

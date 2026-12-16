@@ -7376,7 +7376,7 @@ class _StartupCustody:
     """Injected custody for the disabled startup unit. No process, socket or file is touched."""
 
     acquisition = ("incumbents", "placement", "boot", "pin_directories", "bind_issuer", "listen_status",
-                   "channel", "channel", "manager_lifetime", "spawn_issuer", "desktop_endpoint")
+                   "desktop_endpoint", "channel", "channel", "manager_lifetime", "spawn_issuer")
 
     def __init__(self, generation):
         self.g = generation
@@ -8633,8 +8633,8 @@ class StartupGenerationTests(unittest.TestCase):
     def acquired(self, stage):
         """Handles held once the first `stage` acquisition calls have returned."""
         c = self.custody
-        steps = {4: [c.server], 5: [c.listener], 6: list(c.ends["manager_rpc"]),
-                 7: list(c.ends["manager_revoke"]), 8: [c.manager_pidfd], 9: [c.issuer_pidfd]}
+        steps = {4: [c.server], 5: [c.listener], 7: list(c.ends["manager_rpc"]),
+                 8: list(c.ends["manager_revoke"]), 9: [c.manager_pidfd], 10: [c.issuer_pidfd]}
         return [handle for step in range(stage) for handle in steps.get(step, [])]
 
     def test_interruption_at_each_acquisition_keeps_every_earlier_hold(self):
@@ -8703,6 +8703,31 @@ class StartupGenerationTests(unittest.TestCase):
                 self.assertEqual(record.phase, "closed")
                 self.assertIsNone(record.inheritance)
                 self.assertEqual(len({id(handle) for handle in self.handles(record)}), len(record.holds))
+
+    def test_issuer_independent_prerequisites_refuse_before_any_spawn(self):
+        g = self.g
+        group_writable = replace(g.directories[1], mode=stat.S_IFDIR | 0o775)
+        cases = {
+            "bad boot": ("boot", lambda c, v: v.upper()),
+            "zero boot": ("boot", lambda c, v: "00000000-0000-0000-0000-000000000000"),
+            "one directory": ("pin_directories", lambda c, v: v[:2]),
+            "writable directory": ("pin_directories", lambda c, v: (v[0], group_writable, v[2])),
+            "status is issuer": ("listen_status", lambda c, v: (v[0], replace(g.manager, pin=g.issuer.pin))),
+            "desktop is issuer": ("desktop_endpoint", lambda c, v: g.issuer.pin),
+            "desktop is status": ("desktop_endpoint", lambda c, v: g.manager.pin),
+            "desktop node": ("desktop_endpoint", lambda c, v: g.issuer),
+        }
+        for label, (name, change) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                custody = self.custody
+                custody.change[name] = lambda v, change=change, custody=custody: change(custody, v)
+                record, _ = self.refused_start()
+                self.assertEqual(record.phase, "closed")
+                # No issuer process, channel or manager lifetime exists for a refused layout.
+                self.assertNotIn("spawn_issuer", custody.calls)
+                self.assertNotIn("channel", custody.calls)
+                self.assertEqual([kind for kind, _ in record.holds], ["issuer_server", "status_listener"])
 
     def test_lost_or_uncertain_transfer_keeps_custody_and_is_never_repeated(self):
         for name, value in (("transfer", False), ("transfer", None), ("live", False), ("listening", False),
@@ -8776,6 +8801,35 @@ class StartupGenerationTests(unittest.TestCase):
                     self.assertTrue(inherited.adopted)
                 with self.assertRaises(_StatusRefused):
                     self.adopt(manager.inheritance)
+
+    def test_issuer_checks_inherited_ends_by_class_not_by_a_supplied_method(self):
+        # A bundle field supplying its own check() never vouches for itself.
+        for field in ("rpc", "revoke"):
+            for returned in ("original", "copy"):
+                with self.subTest(field=field, returned=returned):
+                    self.setUp()
+                    manager = self.start()
+                    inherited = manager.inheritance
+                    end = getattr(inherited, field)
+                    calls = []
+
+                    def check(role, side, _end=end, _r=returned):
+                        calls.append((role, side))
+                        return _end if _r == "original" else SimpleNamespace(handle=_end.handle)
+
+                    setattr(inherited, field, SimpleNamespace(check=check, handle=end.handle))
+                    with self.assertRaises(_StatusRefused):
+                        self.adopt(inherited)
+                    self.assertEqual(calls, [])
+                    record = manager_status._ISSUER_STARTUP
+                    self.assertEqual(record.phase, "adopting")
+                    self.assertIsNone(record.budget)
+                    self.assertIsNone(record.rpc)
+                    # The bundle stays burned.
+                    self.assertTrue(inherited.adopted)
+                    setattr(inherited, field, end)
+                    with self.assertRaises(_StatusRefused):
+                        self.adopt(inherited)
 
     def test_adoption_is_on_the_creator_thread_and_bounded_by_the_issuer_clock(self):
         manager = self.start()
@@ -10892,6 +10946,21 @@ class ManagerClockTests(unittest.TestCase):
         self.assertEqual(clock.limit, 600_000_000)
 
 
+def _check_fault(fault):
+    if fault:
+        raise _StatusRefused()
+
+
+class _ManagerKernelView:
+    """The manager process's own kernel port. Local reads override, every other port is shared."""
+
+    def __init__(self, kernel):
+        self._shared = kernel
+
+    def __getattr__(self, name):
+        return getattr(self._shared, name)
+
+
 class CrossProcessHandoffTests(unittest.TestCase):
     """R7: separate clocks, the manager's own CONFIRM and the D-bounded CONSUMED receipt."""
 
@@ -11254,6 +11323,197 @@ class CrossProcessHandoffTests(unittest.TestCase):
                 self.assert_manager_unpublished(revoked=True)
                 self.assertTrue(h.server._closed)
                 self.assertIsNone(h.ledger._attempt)
+                self.assertEqual(self.case.allocations, [])
+
+    # Successor: the covered loss set and the query-closure distinction (R7 §3.3, §3.4, (b)).
+
+    def enroll(self):
+        """A profiled release's enrolled triple, standing in for B1's separate-process build.
+
+        The manager reads policy through its own kernel port, so the issuer's barrier is unchanged.
+        """
+        server = self.h.server
+        policy = manager_status._LaunchPolicy(
+            1, "ab" * 32, "cd" * 32, manager_status._Limits(980, 700, 50, 90, 990, 999))
+        server._kernel = _ManagerKernelView(server._kernel)
+        server._kernel.foreground_policy = policy
+        server._kernel.effective_policy_sha256 = "ef" * 32
+        server._enrolled = server._snapshot, SimpleNamespace(effective="ef" * 32), policy
+
+    def observe_spend(self, change, at, profiled=False):
+        """Record the manager's revoke and publication order around one injected change."""
+        h, order = self.h, []
+
+        def install(wire, send):
+            # The server exists only from the release on, so hook it at the CONSUMED handoff.
+            server = h.server
+            if profiled:
+                self.enroll()
+            revoke, publish, stage = server.revoke, server.publish_spend, server.stage_spend
+
+            def revoked():
+                order.append(("revoke", server._lineage.state, server._spend, server._closed))
+                revoke()
+
+            def published(staged):
+                order.append(("publish",))
+                return publish(staged)
+
+            def staged(wire, received):
+                result = stage(wire, received)
+                change()
+                return result
+
+            def deliver(ack):
+                result = send(ack)
+                change()
+                return result
+
+            server.revoke, server.publish_spend = revoked, published
+            if at == "staged":
+                server.stage_spend = staged
+                return wire, send
+            return wire, deliver
+
+        self.wrap_spend(install)
+        return order
+
+    def test_profiled_and_unprofiled_normal_spend_publishes(self):
+        for profiled in (False, True):
+            with self.subTest(profiled=profiled):
+                self.setUp()
+                order = self.observe_spend(lambda: None, "staged", profiled)
+                self.drive()
+                self.assertEqual(order, [("publish",)])
+                self.assertEqual(self.h.server._lineage.state, "SPENT_LINEAGE")
+                self.assertFalse(self.h.server._revoked)
+                self.assertEqual(len(self.case.allocations), 1)
+
+    def test_policy_or_placement_loss_after_staging_or_send_revokes_first(self):
+        for at in ("staged", "sent"):
+            for fault in ("identity", "placement", "registration", "version", "appeared", "policy", "digest"):
+                with self.subTest(at=at, fault=fault):
+                    self.setUp()
+                    h = self.h
+
+                    def lose():
+                        if fault == "identity":
+                            # Another peer on the status connection, with placement and control unchanged.
+                            other = replace(h.os.child, uid=h.os.child.uid + 1)
+                            h.os.child_peer = lambda connection: other
+                        elif fault == "registration":
+                            h.os.live = lambda *_: False
+                        elif fault == "placement":
+                            h.os.placed = lambda *_: False
+                        elif fault == "version":
+                            h.os.version = h.server._version + 1
+                        elif fault == "appeared":
+                            # Unprofiled at release. A policy present later is a change.
+                            h.os.foreground_policy = object()
+                        elif fault == "policy":
+                            h.server._kernel.foreground_policy = copy(h.server._kernel.foreground_policy)
+                        else:
+                            h.server._kernel.effective_policy_sha256 = "ee" * 32
+
+                    order = self.observe_spend(lose, at, fault in ("policy", "digest"))
+                    self.drive()
+                    # The permanent revoke is the first manager change, and nothing publishes.
+                    self.assertEqual(len(order), 1)
+                    self.assertEqual(order[0][:3], ("revoke", "MATCHING", None))
+                    self.assertFalse(order[0][3])
+                    self.assert_manager_unpublished(revoked=True)
+                    self.assertIsNone(h.ledger._attempt)
+                    self.assertEqual(self.case.allocations, [])
+
+    def refuse_query(self):
+        """A refused query closes the status connection. No loss is observed."""
+        h = self.h
+        with self.assertRaises(_StatusRefused):
+            h.server.exchange(h.server._connection, b"{}")
+        self.assertTrue(h.server._closed)
+
+    def test_refused_query_after_staging_or_send_refuses_without_revoke(self):
+        for at in ("staged", "sent"):
+            with self.subTest(at=at):
+                self.setUp()
+                order = self.observe_spend(self.refuse_query, at)
+                self.drive()
+                # R7 (b): never a deadline-only or query-timing revoke.
+                self.assertEqual(order, [])
+                self.assert_manager_unpublished(revoked=False)
+                self.assertIsNotNone(self.h.server._staged)
+                self.assertEqual(self.case.allocations, [])
+
+    def test_refused_query_before_next_transition_refuses_without_revoke(self):
+        self.setUp(manager_status._AdmissionBudget())
+        h = self.h
+        checks = []
+        held = h.supervisor.spend_held
+
+        def observed(wire):
+            checks.append(h.server._closed)
+            return held(wire)
+
+        def allocate(command, cutoff):
+            # Published SPENT, then a refused query before the issuer's next transition.
+            self.assertEqual(h.server._lineage.state, "SPENT_LINEAGE")
+            self.refuse_query()
+            return self.case.reserve(command, cutoff)
+
+        h.supervisor.spend_held = observed
+        h.ledger.allocate = allocate
+        self.drive()
+        self.assertEqual(checks, [True])
+        self.assertFalse(h.server._revoked)
+        self.assertEqual(h.server._lineage.state, "SPENT_LINEAGE")
+        self.assertIsNone(h.ledger._attempt)
+        self.assertTrue(h.ledger._denied)
+
+    def test_every_confirmation_refusal_or_interruption_latches_the_denial(self):
+        for fault in ("verify", "registration", "channel", "after_advance"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                ledger, seen = self.h.ledger, {}
+                consume = ledger.consume
+                registration, channel = ledger._registration_current, ledger._spend_channel
+                calls = Counter()
+
+                def registered():
+                    calls["registration"] += 1
+                    # The second check is the one under the fence.
+                    _check_fault(fault == "registration" and calls["registration"] == 2)
+                    return registration()
+
+                def spend_channel():
+                    calls["channel"] += 1
+                    _check_fault(fault == "channel" and calls["channel"] == 2)
+                    return channel()
+
+                def observed(*args):
+                    try:
+                        return consume(*args)
+                    except BaseException as error:
+                        seen.update(denied=ledger._denied, phase=ledger._phase, error=type(error),
+                                    receipt=ledger._spent_receipt, confirming=ledger._confirming)
+                        raise
+
+                ledger._registration_current, ledger._spend_channel = registered, spend_channel
+                ledger.consume = observed
+                verify = Mock(side_effect=_StatusRefused()) if fault == "verify" else None
+                interrupted = Mock(side_effect=KeyboardInterrupt()) if fault == "after_advance" else None
+                with (patch.object(acquisition._ActionConfirmation, "verify", verify) if verify
+                      else suppress()), (patch.object(manager_status, "_SpentReceipt", interrupted)
+                                         if interrupted else suppress()):
+                    try:
+                        self.drive()
+                    except KeyboardInterrupt:
+                        pass
+                # Denied at the refusal itself, never later by an unrelated path.
+                self.assertTrue(seen["denied"])
+                self.assertTrue(seen["confirming"])
+                self.assertIsNone(seen["receipt"])
+                self.assertEqual(seen["phase"], "CONSUMED" if fault == "after_advance" else "MATCHING")
+                self.assertIsNone(ledger._spend_ack)
                 self.assertEqual(self.case.allocations, [])
 
     def test_loss_before_staging_refuses_without_revoke(self):

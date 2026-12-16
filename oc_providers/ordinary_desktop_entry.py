@@ -2879,6 +2879,8 @@ class _InteractiveClientSession:
 
     def _send_ack_blocking(self, epoch: int, seq: int, rows: int, cols: int) -> None:
         pkt = build_render_ack_record(epoch, seq, rows, cols)
+        # The same order for every reset ACK: a pending record is sent first.
+        self._flush_pending_input_before_barrier()
         while True:
             self._check_live()
             if self._channel.try_send_interactive(pkt):
@@ -3067,8 +3069,8 @@ class _InteractiveClientSession:
             self._composer_display_seen = True
         else:
             _require(parsed.route == self._terminal.pinned_route_bytes)
-        if parsed.is_tagged:
-            self._flush_pending_input_before_barrier()
+        # Every frame's ACK follows any pending INPUT, tagged or not.
+        self._flush_pending_input_before_barrier()
         if self._resize_needed():
             self._composer_resize_refuse()
         pre_size = self._terminal.sample_winsize()
@@ -3093,6 +3095,8 @@ class _InteractiveClientSession:
         if self._channel.try_send_interactive(ack_pkt):
             self._last_reported_size = post_size
             return
+        # A pending record is never replaced.
+        _require(self._pending_out is None)
         self._pending_out = _PendingOutbound(
             kind="render_ack",
             data=ack_pkt,

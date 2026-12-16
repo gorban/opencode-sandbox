@@ -199,17 +199,7 @@ class _Generation:
 
     def records(self):
         policy = self.installation.policy
-        _check(type(self.boot) is str and re.fullmatch(
-            r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", self.boot) is not None)
-        _check(int(self.boot.replace("-", ""), 16) > 0)
-        _check(type(self.directories) is tuple and len(self.directories) == 3)
-        root, run, service = (_pin(pin, stat.S_IFDIR, policy.excluded) for pin in self.directories)
-        # This profile supports the 0755 layout only.
-        for pin in (root, run, service):
-            _check(pin[3:] == (stat.S_IFDIR | 0o755, 0, 0))
-        endpoint = _endpoint(self.issuer, "issuer", policy)
-        status = _endpoint(self.manager, "manager_status", policy)
-        _check(endpoint[:2] != status[:2])
+        root, run, service, endpoint = _layout(policy, self.boot, self.directories, self.issuer, self.manager)
         proc = _pin(self.proc, stat.S_IFDIR, policy.excluded)
         executable = _pin(self.executable, stat.S_IFREG, policy.excluded)
         _check(not (self.proc.mode | self.executable.mode) & 0o022 and bool(self.executable.mode & 0o111))
@@ -229,6 +219,21 @@ class _Generation:
                             connector_gid=policy.connector_gid, endpoint_security_hex=self.issuer.label.hex(),
                             peer_security_hex=peer)
         return registration, record
+
+
+def _layout(policy, boot, directories, issuer, manager):
+    """The issuer-independent half of a generation record. The manager checks it before any spawn."""
+    _check(type(boot) is str and re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", boot) is not None)
+    _check(int(boot.replace("-", ""), 16) > 0)
+    _check(type(directories) is tuple and len(directories) == 3)
+    root, run, service = (_pin(pin, stat.S_IFDIR, policy.excluded) for pin in directories)
+    # This profile supports the 0755 layout only.
+    for pin in (root, run, service):
+        _check(pin[3:] == (stat.S_IFDIR | 0o755, 0, 0))
+    endpoint = _endpoint(issuer, "issuer", policy)
+    status = _endpoint(manager, "manager_status", policy)
+    _check(endpoint[:2] != status[:2])
+    return root, run, service, endpoint
 
 
 def _decode(raw, maximum):
@@ -537,6 +542,26 @@ class _ManagerStatus:
         peer.child(self._generation.installation.policy)
         _check(peer == self._child and not self._closed)
         _check(self._kernel.placed(self._generation, self._arm) is True)
+
+    def _losses_current(self, connection, lineage):
+        """R7 §3.4's covered losses, freshly observed. A closed query connection is not one of them."""
+        _check(self._connection is connection and connection is not None)
+        peer = self._kernel.child_peer(connection)
+        _check(type(peer) is _Process)
+        peer.child(self._generation.installation.policy)
+        _check(peer == self._child)
+        _check(self._kernel.placed(self._generation, self._arm) is True)
+        _check(_number(self._kernel.version) == self._version)
+        if self._enrolled is None:
+            # Unprofiled at release, as the supervisor checked. A policy appearing later is a change.
+            _check(getattr(self._kernel, "foreground_policy", None) is None)
+        else:
+            # The enrolled policy, exactly as every report re-checks it.
+            _, enrollment, policy = self._enrolled
+            _check(self._kernel.foreground_policy is policy)
+            _check(_digest(self._kernel.effective_policy_sha256) == enrollment.effective)
+        self._check_pair(lineage)
+        _check(self._kernel.live(self._generation, self._snapshot) is True)
 
     def accept(self, connection):
         _check(connection is not None and self._connection is None)
@@ -1406,7 +1431,9 @@ class _IssuerGeneration:
         generation = inherited.generation
         _check(type(generation) is _Generation and generation.installation == installation)
         generation.records()
-        ends = (inherited.rpc.check("manager_rpc", "issuer"), inherited.revoke.check("manager_revoke", "issuer"))
+        # Checked by class, never through a method the bundle object supplies.
+        ends = (_StartupEnd.check(inherited.rpc, "manager_rpc", "issuer"),
+                _StartupEnd.check(inherited.revoke, "manager_revoke", "issuer"))
         handles = (*(end.handle for end in ends), _startup_handle(inherited.server),
                    _startup_handle(inherited.manager_lifetime))
         _check(len({id(handle) for handle in handles}) == len(handles))
@@ -1931,6 +1958,16 @@ class _RegistrationLedger:
             self.deny(self._snapshot.cell)
             raise entry.OrdinaryInstalledClientRefused()
         self._confirming = True
+        try:
+            self._confirm_spend(command, raw, action, cutoff)
+        except BaseException:
+            # Any refusal or interruption from here on denies. An ambiguous CONSUMED is never reused.
+            self._denied = True
+            raise
+        self._hand_spend()
+        return True
+
+    def _confirm_spend(self, command, raw, action, cutoff):
         _check(self.current(command) and raw is self._raw and self._phase == "MATCHING")
         _check(type(cutoff) is int and cutoff == command.deadline(entry._ACQUISITION_NS))
         # Never spend when the CONSUMED handoff has no original channel.
@@ -1956,8 +1993,6 @@ class _RegistrationLedger:
             self._lineage = receipt
             self._confirmation = self._original_confirmation = proof
             self._spent_receipt = _SpentReceipt(self._arm, self._version, receipt, consumed, until)
-        self._hand_spend()
-        return True
 
     def _spend_channel(self):
         rpc = self._manager_rpc

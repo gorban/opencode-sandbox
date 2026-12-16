@@ -5673,6 +5673,77 @@ class DesktopEntryR4fControlsTests(unittest.TestCase):
                     entry.EXIT_REFUSED,
                 )
 
+    def test_pending_input_precedes_every_render_ack_and_is_never_replaced(self):
+        import select
+        from oc_providers import ordinary_desktop_entry as entry
+
+        disp_frame = _build_trusted_frame(prompt=b"")
+        input_pkt = entry.build_input_record(2, entry.INPUT_FLAG_NONE, b"\x1b[")
+        ack3 = entry.build_render_ack_record(2, 3, 24, 80)
+        ack4 = entry.build_render_ack_record(2, 4, 24, 80)
+        barriers = {
+            "untagged_ack_eagain": _pack_render(entry.RENDER_TRUSTED, 2, 4, disp_frame),
+            "untagged_ack_sent": _pack_render(entry.RENDER_TRUSTED, 2, 4, disp_frame),
+            "worker_reset": _pack_render(entry.RENDER_WORKER_RESET, 2, 4),
+            "exit_reset": _pack_render(entry.RENDER_EXIT_RESET, 2, 4),
+        }
+        done = _pack_phase(entry.PHASE_DONE, 3, 5_000_000_000)
+        exit_then_done = [_pack_render(entry.RENDER_EXIT_RESET, 2, 5), done]
+        endings = {
+            "untagged_ack_eagain": exit_then_done,
+            "untagged_ack_sent": exit_then_done,
+            "worker_reset": exit_then_done,
+            "exit_reset": [done],
+        }
+        for case, barrier in barriers.items():
+            with self.subTest(case=case):
+                fake, raw_disp, _, _ = self._base_fake()
+                fake.recv_queue = [
+                    (raw_disp, False, 0),
+                    (_pack_render(entry.RENDER_ENTER_RAW_RESET, 0, 1), False, 0),
+                    (_pack_phase(entry.PHASE_PICKER, 1, 120_000_000_000), False, 0),
+                    (_pack_render(entry.RENDER_COMPOSER_RESET, 1, 2), False, 0),
+                    (_pack_phase(entry.PHASE_COMPOSER, 2, 285_000_000_000), False, 0),
+                    (_pack_render(entry.RENDER_TRUSTED, 2, 3, disp_frame), False, 0),
+                ]
+                state = {"input": True, "ack": case == "untagged_ack_eagain", "full": False}
+                sent: list[bytes] = []
+                orig_send = fake.send_seqpacket
+
+                def send(sock, data, _f=fake, _s=state, _b=barrier, _e=endings[case]):
+                    if data == input_pkt and _s["input"]:
+                        # The INPUT blocks while the next frame becomes readable.
+                        _s["input"], _s["full"] = False, True
+                        _f.recv_queue.append((_b, False, 0))
+                        return -1
+                    if data == ack4 and _s["ack"]:
+                        _s["ack"] = False
+                        return -1
+                    n = orig_send(sock, data)
+                    sent.append(data)
+                    if data == ack3:
+                        _f.tty_read_queue.append(b"\x1b[")
+                    elif data == ack4:
+                        _f.recv_queue.extend([(r, False, 0) for r in _e] + [(entry.FINAL_REFUSED, False, 0)])
+                    return n
+
+                def poll(_f, fd_events, timeout_ms, _s=state):
+                    # One wakeup with the frame readable and the send buffer still full.
+                    if _s["full"] and _f._sock is not None:
+                        _s["full"] = False
+                        return {_f._sock.fileno(): select.POLLIN}
+                    return None
+
+                fake.send_seqpacket = send  # type: ignore[method-assign]
+                fake.on_poll_fds = poll
+                rc = entry.run_desktop_entry((), os_port=fake, lifecycle_driver=entry.run_interactive_client_session)
+                self.assertEqual(rc, entry.EXIT_REFUSED)
+                # Never discarded, and always sent before the following frame's ACK.
+                self.assertIn(input_pkt, sent)
+                self.assertIn(ack4, sent)
+                self.assertLess(sent.index(input_pkt), sent.index(ack4))
+                self.assertEqual(sent.count(input_pkt), 1)
+
     def test_resize_priority_picker_composer_and_sigwinch_guard_controls(self):
         import signal
         from oc_providers import ordinary_desktop_entry as entry

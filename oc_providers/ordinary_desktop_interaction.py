@@ -11,7 +11,7 @@ handle it still ends the session. After a refusal every further call refuses.
 from dataclasses import dataclass
 
 from .ordinary_desktop_input import (
-    CANCEL, ENTER, ESCAPE, REPLY, InputRefused, Key, Paste, RecordTokenizer,
+    _EXCLUDED_SCALARS, CANCEL, ENTER, ESCAPE, REPLY, InputRefused, Key, Paste, RecordTokenizer,
 )
 
 _MAX_EPOCH = 2 ** 32 - 1
@@ -84,7 +84,14 @@ def _require(condition: bool, reason: str) -> None:
 
 
 def _picker_paste(body: bytes) -> bytes:
-    return body.replace(b"\r", b" ").replace(b"\n", b" ")
+    """Pasted text only. Every control, invalid byte and excluded scalar becomes one space, so a
+    paste can never carry a key, a gesture or a sequence to the stock pane."""
+    text = body.decode("utf-8", errors="replace")
+    return "".join(" " if _paste_blank(ord(char)) else char for char in text).encode("utf-8")
+
+
+def _paste_blank(scalar: int) -> bool:
+    return scalar < 0x20 or scalar == 0x7F or scalar == 0xFFFD or scalar in _EXCLUDED_SCALARS
 
 
 class _ForegroundInteraction:
