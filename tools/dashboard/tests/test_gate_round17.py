@@ -10,13 +10,14 @@ guard removed, an action unpinned) are each red, and each passes the round-15 sh
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from tools.dashboard import gate  # noqa: E402
-from tools.dashboard.tests.gate_support import neg  # noqa: E402
+from tools.dashboard.tests.gate_support import neg, sonar_mirror_slot  # noqa: E402
 from tools.dashboard.tests.test_gate_round15 import (  # noqa: E402
     ANALYSIS, ANALYSIS_PATH, COVERAGE, COVERAGE_PATH, before_job_timeout, edit, edit_job_timeout, edit_nth, real_files, spoof,
 )
@@ -185,8 +186,15 @@ class ThePinChangeIsTheWayIn(unittest.TestCase):
         return gate.Templates(current, nxt, TEMPLATE_PATH, NEXT_PATH)
 
     def spoof_with(self, files, templates):
+        # This class models a workflow-only promotion, without a simultaneous code-entry transition.
+        # Round 32 separately holds each workflow to the exact staged entry's selected bundle.
+        pins = dict(gate.SONAR_CODE_PINS)
+        entry = pins[gate.SONAR_CODE_ENTRY]
+        selected = entry[sonar_mirror_slot()] or entry[0]
+        pins[gate.SONAR_CODE_ENTRY] = selected, None
         rep = gate.Report()
-        gate.check_name_spoofing(gate.MemTree(files), rep, None, templates)
+        with mock.patch.object(gate, 'SONAR_CODE_PINS', pins):
+            gate.check_name_spoofing(gate.MemTree(files), rep, None, templates)
         return rep
 
     def test_the_workflow_alone_cannot_take_a_new_version(self):

@@ -1561,3 +1561,3064 @@ class CatalogRevalidationTests(unittest.TestCase):
             with self.subTest(name), self.assertRaises(LaunchRefusedError) as caught:
                 self.revalidate(adapter)
             self.assertEqual(caught.exception.code, "launch_approval_drift")
+
+
+class _FakeStat:
+    def __init__(
+        self,
+        *,
+        dev: int = 10,
+        ino: int = 100,
+        mode: int = 0o100444,
+        uid: int = 0,
+        gid: int = 0,
+        nlink: int = 1,
+        rdev: int = 0,
+        size: int = 0,
+    ) -> None:
+        self.st_dev = dev
+        self.st_ino = ino
+        self.st_mode = mode
+        self.st_uid = uid
+        self.st_gid = gid
+        self.st_nlink = nlink
+        self.st_rdev = rdev
+        self.st_size = size
+
+
+class _FakeSocket:
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self.closed = False
+
+    def fileno(self) -> int:
+        return -1 if self.closed else self._fd
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeDesktopOS:
+    """Deterministic in-memory Linux OS port for ordinary_desktop_entry inert tests."""
+
+    VALID_ANCHOR_BYTES = (
+        b'{"version":1,"interaction_gid":1042,"manager_uid":0,"manager_gid":0,'
+        b'"node_context":"system_u:object_r:desktop_entry_sock_t:s0",'
+        b'"listener_context":"system_u:system_r:desktop_entry_listener_t:s0"}'
+    )
+    NODE_SELINUX_RAW = b"system_u:object_r:desktop_entry_sock_t:s0\x00"
+    PEER_SELINUX_RAW = b"system_u:system_r:desktop_entry_listener_t:s0\x00"
+
+    def __init__(self) -> None:
+        import os as _os
+        import signal as _signal
+        import stat as _stat
+        from oc_providers import ordinary_desktop_entry as entry
+
+        self._entry = entry
+        self.calls: list[tuple[object, ...]] = []
+        self.close_range_called = 0
+        self.close_range_fail = False
+        self.threads = 1
+        self.time_ns = 1_000_000_000
+        self.time_step_ns = 1_000
+        self.custom_times: list[int] | None = None
+        self.blocked_signals: set[int] = set()
+        self.signal_handlers: dict[int, object] = {
+            _signal.SIGTTIN: _signal.SIG_DFL,
+            _signal.SIGTTOU: _signal.SIG_DFL,
+            _signal.SIGTSTP: _signal.SIG_DFL,
+            _signal.SIGCONT: _signal.SIG_DFL,
+            _signal.SIGINT: _signal.SIG_DFL,
+            _signal.SIGTERM: _signal.SIG_DFL,
+            _signal.SIGHUP: _signal.SIG_DFL,
+        }
+        self.restore_raise = False
+        self.on_close_socket: object = None
+        self.fdinfo_magic = entry.PROC_SUPER_MAGIC
+
+        self.sid = 400
+        self.pgrp = 400
+        self.tty_dev = _os.makedev(136, 7)
+        self.tty_fd_num: int | None = None
+        self.tty_flushes = 0
+        self.tty_writes: list[bytes] = []
+        self.tty_write_steps: list[int] | None = None
+        self.tty_poll_events: list[int] | None = None
+        self.on_tcflush: object = None
+        self.on_tty_write: object = None
+
+        self.anchor_bytes = self.VALID_ANCHOR_BYTES
+        self.anchor_read_hook: object = None
+        self.node_selinux = self.NODE_SELINUX_RAW
+        self.peer_selinux_seq: list[bytes] = [self.PEER_SELINUX_RAW]
+        self.peer_cred_val = (777, 0, 0)
+        self.peer_pidfd_alive_events = 0
+        self.peer_pidfd_magic = entry.PID_FS_MAGIC
+        self.peer_pidfd_info = (
+            b"pos:\t0\nflags:\t02000002\nmnt_id:\t8\nino:\t99\nPid:\t777\nNSpid:\t777\n"
+        )
+        self.connect_steps: list[bool] = [True]
+        self.connect_poll_events: list[int] = [0x004]
+        self.so_error = 0
+
+        self.sent_records: list[bytes] = []
+        self.send_steps: list[int] | None = None
+        self.send_poll_events: list[int] | None = None
+        self.recv_queue: list[tuple[bytes, bool, int] | None] = []
+        self.recv_poll_events: list[int] | None = None
+        self.queued_poll_event = 0
+        self.socket_status_event = 0
+        self.socket_err_event = 0
+        self.on_socket_status: object = None
+        self.opened_flags: dict[str, int] = {}
+        self.close_socket_ok = True
+        self.close_fd_fail_set: set[int] = set()
+        self.closed_fds: list[int] = []
+        self.socket_closes = 0
+
+        self._next_fd = 10
+        self.fd_path: dict[int, str] = {0: "/dev/pts/7", 1: "/dev/pts/7", 2: "/dev/pts/7"}
+        self.open_fds: set[int] = {0, 1, 2}
+
+        self.stats: dict[str, _FakeStat] = {
+            "/proc": _FakeStat(dev=5, ino=1, mode=_stat.S_IFDIR | 0o555),
+            "/": _FakeStat(dev=20, ino=2, mode=_stat.S_IFDIR | 0o755),
+            "/usr": _FakeStat(dev=20, ino=3, mode=_stat.S_IFDIR | 0o755),
+            "/usr/libexec": _FakeStat(dev=20, ino=4, mode=_stat.S_IFDIR | 0o755),
+            "/usr/libexec/oc-sandbox": _FakeStat(dev=20, ino=5, mode=_stat.S_IFDIR | 0o555),
+            "/usr/libexec/oc-sandbox/desktop": _FakeStat(dev=20, ino=6, mode=_stat.S_IFDIR | 0o555),
+            "/usr/libexec/oc-sandbox/desktop/interaction-v1.json": _FakeStat(
+                dev=20,
+                ino=7,
+                mode=_stat.S_IFREG | 0o444,
+                size=len(self.VALID_ANCHOR_BYTES),
+            ),
+            "/dev": _FakeStat(dev=30, ino=10, mode=_stat.S_IFDIR | 0o755),
+            "/dev/tty": _FakeStat(
+                dev=30, ino=11, mode=_stat.S_IFCHR | 0o666, rdev=entry.TTY_ALIAS_RDEV
+            ),
+            "/dev/pts/7": _FakeStat(
+                dev=31, ino=12, mode=_stat.S_IFCHR | 0o620, uid=1000, gid=5, rdev=self.tty_dev
+            ),
+            "/run": _FakeStat(dev=40, ino=20, mode=_stat.S_IFDIR | 0o755),
+            "/run/oc-sandbox": _FakeStat(dev=40, ino=21, mode=_stat.S_IFDIR | 0o755),
+            "/run/oc-sandbox/desktop-entry.sock": _FakeStat(
+                dev=40,
+                ino=22,
+                mode=_stat.S_IFSOCK | 0o620,
+                uid=0,
+                gid=1042,
+                nlink=1,
+            ),
+        }
+        self.fs_magic: dict[str, int] = {
+            "/proc": entry.PROC_SUPER_MAGIC,
+            "/": 0xEF53,
+            "/usr": 0xEF53,
+            "/usr/libexec": 0xEF53,
+            "/usr/libexec/oc-sandbox": 0xEF53,
+            "/usr/libexec/oc-sandbox/desktop": 0xEF53,
+            "/usr/libexec/oc-sandbox/desktop/interaction-v1.json": 0xEF53,
+            "/dev": entry.TMPFS_MAGIC,
+            "/dev/tty": entry.TMPFS_MAGIC,
+            "/run": entry.TMPFS_MAGIC,
+            "/run/oc-sandbox": entry.TMPFS_MAGIC,
+            "/run/oc-sandbox/desktop-entry.sock": entry.TMPFS_MAGIC,
+        }
+        self.mnt_ids: dict[str, int] = {
+            "/proc": 5,
+            "/": 20,
+            "/usr": 20,
+            "/usr/libexec": 20,
+            "/usr/libexec/oc-sandbox": 21,
+            "/usr/libexec/oc-sandbox/desktop": 21,
+            "/usr/libexec/oc-sandbox/desktop/interaction-v1.json": 21,
+            "/dev": 30,
+            "/dev/tty": 30,
+            "/run": 40,
+            "/run/oc-sandbox": 40,
+            "/run/oc-sandbox/desktop-entry.sock": 40,
+        }
+        self.acl_responses: dict[tuple[str, bytes], tuple[bytes | None, int]] = {}
+        self.ioctl_overrides: dict[tuple[int, int], int] = {}
+        self.tcgetpgrp_overrides: dict[int, int] = {}
+        self.fd_stat_overrides: dict[int, _FakeStat] = {}
+        self.open_fail_paths: set[str] = set()
+        self.on_verify_hook: object = None
+        self._sock: _FakeSocket | None = None
+        self._pidfd: int | None = None
+        self._fdinfo_buffers: dict[int, bytes] = {}
+
+    def _alloc_fd(self, path: str) -> int:
+        fd = self._next_fd
+        self._next_fd += 1
+        self.fd_path[fd] = path
+        self.open_fds.add(fd)
+        return fd
+
+    def close_unrelated_fds(self) -> None:
+        self.close_range_called += 1
+        self.calls.append(("close_range",))
+        if self.close_range_fail:
+            raise self._entry.DesktopEntryRefused()
+
+    def active_thread_count(self) -> int:
+        return self.threads
+
+    def boottime_ns(self) -> int:
+        if self.custom_times is not None:
+            return self.custom_times.pop(0) if len(self.custom_times) > 1 else self.custom_times[0]
+        val = self.time_ns
+        self.time_ns += self.time_step_ns
+        return val
+
+    def get_blocked_signals(self) -> set[int]:
+        return set(self.blocked_signals)
+
+    def getsignal(self, sig: int) -> object:
+        return self.signal_handlers[sig]
+
+    def setsignal(self, sig: int, handler: object) -> object:
+        import signal as _signal
+
+        if self.restore_raise and handler == _signal.SIG_DFL:
+            raise RuntimeError("restore")
+        prev = self.signal_handlers[sig]
+        self.signal_handlers[sig] = handler
+        return prev
+
+    def open_path(self, name: str, flags: int, *, dir_fd: int | None = None) -> int:
+        if dir_fd is None:
+            full = name
+        else:
+            base = self.fd_path[dir_fd]
+            if base == "/":
+                full = "/" + name
+            else:
+                full = base + "/" + name
+        if full in self.open_fail_paths:
+            raise self._entry.DesktopEntryRefused()
+        if full.startswith("/proc/self/fdinfo/"):
+            target_fd = int(full.rsplit("/", 1)[1])
+            fd = self._alloc_fd(full)
+            if target_fd == self._pidfd:
+                self._fdinfo_buffers[fd] = self.peer_pidfd_info
+            else:
+                tpath = self.fd_path[target_fd]
+                mid = self.mnt_ids[tpath]
+                self._fdinfo_buffers[fd] = f"pos:\t0\nflags:\t02000000\nmnt_id:\t{mid}\n".encode(
+                    "ascii"
+                )
+            return fd
+        if full not in self.stats:
+            raise self._entry.DesktopEntryRefused()
+        fd = self._alloc_fd(full)
+        self.opened_flags[full] = flags
+        if full == "/dev/tty":
+            self.tty_fd_num = fd
+        return fd
+
+    def fstat(self, fd: int) -> _FakeStat:
+        if fd in self.fd_stat_overrides:
+            return self.fd_stat_overrides[fd]
+        path = self.fd_path[fd]
+        st = self.stats[path]
+        if path == "/usr/libexec/oc-sandbox/desktop/interaction-v1.json":
+            return _FakeStat(
+                dev=st.st_dev,
+                ino=st.st_ino,
+                mode=st.st_mode,
+                uid=st.st_uid,
+                gid=st.st_gid,
+                nlink=st.st_nlink,
+                rdev=st.st_rdev,
+                size=st.st_size,
+            )
+        return st
+
+    def fstatfs_type(self, fd: int) -> int:
+        if fd == self._pidfd:
+            return self.peer_pidfd_magic
+        path = self.fd_path[fd]
+        if path.startswith("/proc/self/fdinfo/"):
+            return self.fdinfo_magic
+        return self.fs_magic[path]
+
+    def getxattr_bounded(
+        self, path: bytes, attr: bytes, max_bytes: int
+    ) -> tuple[bytes | None, int]:
+        import errno as _errno
+
+        target_fd = int(path.decode("ascii").rsplit("/", 1)[1])
+        tpath = self.fd_path[target_fd]
+        if (tpath, attr) in self.acl_responses:
+            return self.acl_responses[(tpath, attr)]
+        if attr == b"security.selinux":
+            if len(self.node_selinux) > max_bytes:
+                return None, _errno.ERANGE
+            return self.node_selinux, 0
+        return None, _errno.ENODATA
+
+    def read_bounded(self, fd: int, max_bytes: int) -> bytes:
+        if fd in self._fdinfo_buffers:
+            data = self._fdinfo_buffers[fd]
+        else:
+            if callable(self.anchor_read_hook):
+                self.anchor_read_hook(self, fd)
+            data = self.anchor_bytes
+        if len(data) > max_bytes:
+            raise self._entry.DesktopEntryRefused()
+        return data
+
+    def ioctl_uint(self, fd: int, request: int) -> int:
+        if (fd, request) in self.ioctl_overrides:
+            return self.ioctl_overrides[(fd, request)]
+        if request == self._entry.TIOCGDEV:
+            return self.tty_dev
+        if request == self._entry.TIOCGSID:
+            return self.sid
+        raise self._entry.DesktopEntryRefused()
+
+    def tcgetpgrp(self, fd: int) -> int:
+        return self.tcgetpgrp_overrides.get(fd, self.pgrp)
+
+    def getsid(self) -> int:
+        return self.sid
+
+    def getpgrp(self) -> int:
+        return self.pgrp
+
+    def tcflush_input(self, fd: int) -> None:
+        self.tty_flushes += 1
+        self.calls.append(("tcflush", fd))
+        if callable(self.on_tcflush):
+            self.on_tcflush(self, self.tty_flushes)
+
+    def write_fd(self, fd: int, data: memoryview | bytes) -> int:
+        raw = bytes(data)
+        if callable(self.on_tty_write):
+            self.on_tty_write(self, raw)
+        if self.tty_write_steps is not None:
+            step = self.tty_write_steps.pop(0)
+            if step > 0:
+                self.tty_writes.append(raw[:step])
+            return step
+        self.tty_writes.append(raw)
+        return len(raw)
+
+    def poll_fd(self, fd: int, events: int, timeout_ms: int) -> int:
+        import select as _select
+
+        if fd == self._pidfd:
+            return self.peer_pidfd_alive_events
+        if fd == self.tty_fd_num:
+            if self.tty_poll_events is not None:
+                return self.tty_poll_events.pop(0)
+            return _select.POLLOUT
+        if self._sock is not None and fd == self._sock.fileno():
+            if timeout_ms == 0 and (events & (_select.POLLHUP | _select.POLLERR)):
+                if events == (
+                    _select.POLLIN | _select.POLLHUP | _select.POLLERR | _select.POLLNVAL
+                ):
+                    if callable(self.on_socket_status):
+                        return self.on_socket_status(self)
+                    return self.socket_status_event
+                if events == (_select.POLLERR | _select.POLLNVAL):
+                    return self.socket_err_event | (
+                        self.queued_poll_event & (_select.POLLERR | _select.POLLNVAL)
+                    )
+                return self.queued_poll_event
+            if events == _select.POLLOUT:
+                if self.connect_poll_events and not self.sent_records and len(self.connect_steps) == 0:
+                    return self.connect_poll_events.pop(0)
+                if self.send_poll_events is not None:
+                    return self.send_poll_events.pop(0)
+                return _select.POLLOUT
+            if events == _select.POLLIN:
+                if self.recv_poll_events is not None:
+                    return self.recv_poll_events.pop(0)
+                return _select.POLLIN
+        return 0
+
+    def close_fd(self, fd: int) -> bool:
+        self.closed_fds.append(fd)
+        self.open_fds.discard(fd)
+        return fd not in self.close_fd_fail_set
+
+    def create_seqpacket(self) -> _FakeSocket:
+        fd = self._alloc_fd("<seqpacket>")
+        self._sock = _FakeSocket(fd)
+        return self._sock
+
+    def connect_nonblocking(self, sock: _FakeSocket, address: str) -> bool:
+        self.calls.append(("connect", address))
+        return self.connect_steps.pop(0)
+
+    def socket_error(self, sock: _FakeSocket) -> int:
+        return self.so_error
+
+    def peer_cred(self, sock: _FakeSocket) -> tuple[int, int, int]:
+        if callable(self.on_verify_hook):
+            self.on_verify_hook(self)
+        return self.peer_cred_val
+
+    def peer_sec(self, sock: _FakeSocket, max_bytes: int) -> bytes:
+        val = (
+            self.peer_selinux_seq.pop(0)
+            if len(self.peer_selinux_seq) > 1
+            else self.peer_selinux_seq[0]
+        )
+        if len(val) > max_bytes:
+            raise self._entry.DesktopEntryRefused()
+        return val
+
+    def peer_pidfd(self, sock: _FakeSocket) -> int:
+        self._pidfd = self._alloc_fd("<pidfd>")
+        return self._pidfd
+
+    def send_seqpacket(self, sock: _FakeSocket, data: bytes) -> int:
+        if self.send_steps is not None:
+            step = self.send_steps.pop(0)
+            if step > 0:
+                self.sent_records.append(data[:step])
+            return step
+        self.sent_records.append(data)
+        return len(data)
+
+    def recv_seqpacket(
+        self, sock: _FakeSocket, max_bytes: int
+    ) -> tuple[bytes, bool, int] | None:
+        if not self.recv_queue:
+            return None
+        return self.recv_queue.pop(0)
+
+    def close_socket(self, sock: _FakeSocket) -> bool:
+        if callable(self.on_close_socket):
+            self.on_close_socket(self)
+        self.socket_closes += 1
+        self.open_fds.discard(sock._fd)
+        sock.close()
+        return self.close_socket_ok
+
+
+class DesktopEntryAnchorAndCodecTests(unittest.TestCase):
+    """Independent known-byte vectors for CONTRACT a5bc8279 static anchor and wire codec."""
+
+    def test_static_anchor_exact_known_vector_and_rejections(self):
+        from oc_providers import ordinary_desktop_entry as entry
+
+        valid = (
+            b'{"version":1,"interaction_gid":1042,"manager_uid":0,"manager_gid":0,'
+            b'"node_context":"system_u:object_r:desktop_entry_sock_t:s0-s0:c0.c1023",'
+            b'"listener_context":"system_u:system_r:desktop_entry_listener_t:s0-s0:c0.c1023"}'
+        )
+        anchor = entry.parse_static_anchor(valid)
+        self.assertEqual(anchor.version, 1)
+        self.assertEqual(anchor.interaction_gid, 1042)
+        self.assertEqual(anchor.manager_uid, 0)
+        self.assertEqual(anchor.manager_gid, 0)
+        self.assertEqual(
+            anchor.node_context, "system_u:object_r:desktop_entry_sock_t:s0-s0:c0.c1023"
+        )
+        self.assertEqual(
+            anchor.listener_context,
+            "system_u:system_r:desktop_entry_listener_t:s0-s0:c0.c1023",
+        )
+        self.assertEqual(repr(anchor), "StaticInteractionAnchor(<redacted>)")
+
+        bad_cases = (
+            b"",
+            b"x" * 1025,
+            b'{"version":1,"interaction_gid":1,"manager_uid":0,"manager_gid":0,"node_context":"a:b:desktop_entry_sock_t:\xc3\xa9","listener_context":"a:b:desktop_entry_listener_t:s0"}',
+            b'{"version":1,"interaction_gid":1,"manager_uid":0,"manager_gid":0,"node_context":"a:b:desktop_entry_sock_t:\\u00730","listener_context":"a:b:desktop_entry_listener_t:s0"}',
+            b"not-json",
+            b"[]",
+            valid + b"\n",
+            valid.replace(b":1,", b": 1,"),
+            b'{"interaction_gid":1042,"version":1,"manager_uid":0,"manager_gid":0,"node_context":"u:r:desktop_entry_sock_t:s0","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+            b'{"version":1,"version":1,"interaction_gid":1042,"manager_uid":0,"manager_gid":0,"node_context":"u:r:desktop_entry_sock_t:s0","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+            b'{"version":true,"interaction_gid":1042,"manager_uid":0,"manager_gid":0,"node_context":"u:r:desktop_entry_sock_t:s0","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+            b'{"version":2,"interaction_gid":1042,"manager_uid":0,"manager_gid":0,"node_context":"u:r:desktop_entry_sock_t:s0","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+            b'{"version":1,"interaction_gid":0,"manager_uid":0,"manager_gid":0,"node_context":"u:r:desktop_entry_sock_t:s0","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+            b'{"version":1,"interaction_gid":4294967295,"manager_uid":0,"manager_gid":0,"node_context":"u:r:desktop_entry_sock_t:s0","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+            b'{"version":1,"interaction_gid":10,"manager_uid":1,"manager_gid":0,"node_context":"u:r:desktop_entry_sock_t:s0","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+            b'{"version":1,"interaction_gid":10,"manager_uid":0,"manager_gid":1,"node_context":"u:r:desktop_entry_sock_t:s0","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+            b'{"version":1,"interaction_gid":10,"manager_uid":0,"manager_gid":0,"node_context":"u:r:desktop_entry_listener_t:s0","listener_context":"u:r:desktop_entry_sock_t:s0"}',
+            b'{"version":1,"interaction_gid":10,"manager_uid":0,"manager_gid":0,"node_context":"u:r:desktop_entry_sock_t","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+            b'{"version":1,"interaction_gid":10,"manager_uid":0,"manager_gid":0,"node_context":"u:r:desktop_entry_sock_t:s0 ","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+            b'{"version":1,"interaction_gid":10,"manager_uid":0,"manager_gid":0,"node_context":"u:r:desktop_entry_sock_t:'
+            + (b"a" * 240)
+            + b'","listener_context":"u:r:desktop_entry_listener_t:s0"}',
+        )
+        for sample in bad_cases:
+            with self.subTest(sample=sample[:60]):
+                with self.assertRaises(entry.DesktopEntryRefused):
+                    entry.parse_static_anchor(sample)
+
+    def test_display_and_ack_independent_known_byte_vectors(self):
+        import hashlib
+        from oc_providers import ordinary_desktop_entry as entry
+
+        # Contract example: "A B%|" -> "A%20B%25%7C" (content len = 88 = 0x0058)
+        challenge = bytes(range(1, 33))
+        expected_content = (
+            b"oc-sandbox | Workspace: A%20B%25%7C"
+            b" | Mode: Full | Providers: all eligible subscriptions"
+        )
+        self.assertEqual(len(expected_content), 88)
+        raw_packet = b"\x01\x02" + challenge + b"\x00\x58" + expected_content
+        self.assertEqual(len(raw_packet), 124)
+
+        frame = entry.parse_display_packet(raw_packet)
+        self.assertEqual(frame.challenge, challenge)
+        self.assertEqual(frame.content, expected_content)
+        self.assertEqual(frame.label, "A B%|")
+        self.assertEqual(frame.raw_packet, raw_packet)
+        self.assertEqual(repr(frame), "DisplayFrame(<redacted>)")
+
+        ack = entry.build_ack_packet(frame)
+        self.assertEqual(len(ack), 66)
+        self.assertEqual(
+            ack, b"\x01\x03" + challenge + hashlib.sha256(raw_packet).digest()
+        )
+        self.assertNotEqual(
+            ack, b"\x01\x03" + challenge + hashlib.sha256(raw_packet + b"\n").digest()
+        )
+
+        # UTF-8 multibyte label: "café/日" -> "caf%C3%A9%2F%E6%97%A5"
+        self.assertEqual(entry.encode_workspace_label("café/日"), b"caf%C3%A9%2F%E6%97%A5")
+        self.assertEqual(entry.decode_workspace_label(b"caf%C3%A9%2F%E6%97%A5"), "café/日")
+
+        # Exact min (1-byte label -> 78 B content, 114 B packet) & max (4019-byte label -> 4096 B, 4132 B)
+        for label_bytes in (b"x", b"a" * 4019):
+            content = (
+                b"oc-sandbox | Workspace: "
+                + label_bytes
+                + b" | Mode: Full | Providers: all eligible subscriptions"
+            )
+            pkt = b"\x01\x02" + challenge + len(content).to_bytes(2, "big") + content
+            parsed = entry.parse_display_packet(pkt)
+            self.assertEqual(parsed.label, label_bytes.decode("ascii"))
+
+    def test_display_and_unicode_negative_controls(self):
+        from oc_providers import ordinary_desktop_entry as entry
+
+        challenge = b"\xAA" * 32
+        ok_content = (
+            b"oc-sandbox | Workspace: ok | Mode: Full | Providers: all eligible subscriptions"
+        )
+        # 4020-byte label -> 4097-byte content -> 4133-byte packet (oversize)
+        oversize = (
+            b"oc-sandbox | Workspace: "
+            + (b"a" * 4020)
+            + b" | Mode: Full | Providers: all eligible subscriptions"
+        )
+        bad_packets = (
+            b"\x01\x04\x00",
+            b"\x02\x02" + challenge + len(ok_content).to_bytes(2, "big") + ok_content,
+            b"\x01\x09" + challenge + len(ok_content).to_bytes(2, "big") + ok_content,
+            b"\x01\x02" + (b"\x00" * 32) + len(ok_content).to_bytes(2, "big") + ok_content,
+            b"\x01\x02" + challenge + (len(ok_content) + 1).to_bytes(2, "big") + ok_content,
+            b"\x01\x02" + challenge + len(ok_content).to_bytes(2, "big") + ok_content + b"X",
+            b"\x01\x02" + challenge + len(oversize).to_bytes(2, "big") + oversize,
+            b"\x01\x02" + challenge + b"\x00\x4d" + (b"x" * 77),
+            b"\x01\x02" + challenge + b"\x00\x50" + (b"oc-sandbox | Workspace: ok\n| Mode: Full | Providers: all eligible subscriptions!"[:80]),
+            b"\x01\x02" + challenge + b"\x00\x4e" + (b"X" * 78),
+        )
+        for pkt in bad_packets:
+            with self.subTest(pkt=pkt[:40]):
+                with self.assertRaises(entry.DesktopEntryRefused):
+                    entry.parse_display_packet(pkt)
+
+        # Invalid escaped labels: empty, oversize, bad percent, lowercase hex, unreserved escape,
+        # unescaped space/pipe, invalid UTF-8, and Cc/Cf/Zl/Zp categories.
+        bad_escaped = (
+            b"",
+            b"a" * 4020,
+            b"a%2",
+            b"a%2g",
+            b"a%2f",
+            b"%41",
+            b"A B",
+            b"A|B",
+            b"%FF",
+            b"%C0%AF",
+            b"%00",
+            b"%1B",
+            b"%C2%85",  # Cc NEL
+            b"%E2%80%8B",  # Cf ZWSP
+            b"%E2%80%AE",  # Cf RLO
+            b"%EF%BB%BF",  # Cf BOM
+            b"%E2%80%A8",  # Zl LS
+            b"%E2%80%A9",  # Zp PS
+        )
+        for sample in bad_escaped:
+            with self.subTest(escaped=sample[:20]):
+                with self.assertRaises(entry.DesktopEntryRefused):
+                    entry.decode_workspace_label(sample)
+
+        for bad_label in ("", "\x00", "\u202e", "\u2028", "\u2029", "\ud800", "a" * 4020):
+            with self.subTest(label=repr(bad_label[:16])):
+                with self.assertRaises(entry.DesktopEntryRefused):
+                    entry.encode_workspace_label(bad_label)
+
+    def test_final_selinux_and_fdinfo_parsers(self):
+        from oc_providers import ordinary_desktop_entry as entry
+
+        self.assertEqual(entry.parse_final_packet(b"\x01\x04\x00"), "completed")
+        self.assertEqual(entry.parse_final_packet(b"\x01\x04\x40"), "refused")
+        for bad in (b"", b"\x01\x04", b"\x01\x04\x01", b"\x01\x04\x00\x00", b"\x02\x04\x00"):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                entry.parse_final_packet(bad)
+
+        ctx = "system_u:object_r:desktop_entry_sock_t:s0"
+        self.assertEqual(
+            entry.validate_node_selinux_raw(ctx.encode() + b"\x00", ctx),
+            ctx.encode() + b"\x00",
+        )
+        for bad in (
+            ctx.encode(),
+            ctx.encode() + b"\x00\x00",
+            b"a\x00b\x00",
+            b"a" * 257,
+            b"other\x00",
+        ):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                entry.validate_node_selinux_raw(bad, ctx)
+
+        pctx = "system_u:system_r:desktop_entry_listener_t:s0"
+        self.assertEqual(entry.validate_peer_selinux_raw(pctx.encode(), pctx), pctx.encode())
+        self.assertEqual(
+            entry.validate_peer_selinux_raw(pctx.encode() + b"\x00", pctx),
+            pctx.encode() + b"\x00",
+        )
+        for bad in (pctx.encode() + b"\x00\x00", b"a\x00b", b"a" * 257, b"other"):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                entry.validate_peer_selinux_raw(bad, pctx)
+
+        self.assertEqual(entry.parse_fdinfo_mnt_id(b"pos:\t0\nmnt_id:\t42\n"), 42)
+        for bad in (b"", b"pos:\t0\n", b"mnt_id:\t1\nmnt_id:\t2\n", b"mnt_id:\tabc\n", b"\xff"):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                entry.parse_fdinfo_mnt_id(bad)
+
+        entry.verify_pidfd_fdinfo(
+            b"pos:\t0\nflags:\t02000002\nmnt_id:\t8\nPid:\t123\nNSpid:\t123\n", 123
+        )
+        for bad in (
+            b"flags:\t02000202\nPid:\t123\nNSpid:\t123\n",  # O_EXCL / PIDFD_THREAD
+            b"flags:\t02000002\nPid:\t123\nNSpid:\t123\t1\n",  # nested PID ns
+            b"flags:\t02000002\nPid:\t124\nNSpid:\t124\n",  # mismatched PID
+            b"flags:\t088\nPid:\t123\nNSpid:\t123\n",  # non-octal
+            b"flags:\t0\nflags:\t0\nPid:\t123\nNSpid:\t123\n",  # duplicate flags
+            b"flags:\t0\nPid:\t123\nPid:\t123\nNSpid:\t123\n",  # duplicate Pid
+            b"flags:\t0\nPid:\t123\nNSpid:\t123\nNSpid:\t123\n",  # duplicate NSpid
+            b"Pid:\t123\nNSpid:\t123\n",  # missing flags
+        ):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                entry.verify_pidfd_fdinfo(bad, 123)
+
+
+class DesktopEntryLifecycleAndNegativesTests(unittest.TestCase):
+    """End-to-end inert protocol, terminal, path, peer, and signal negative controls."""
+
+    @staticmethod
+    def _sample_display_packet() -> tuple[bytes, bytes, bytes]:
+        import hashlib
+
+        challenge = bytes(range(10, 42))
+        content = (
+            b"oc-sandbox | Workspace: A%20B%25%7C"
+            b" | Mode: Full | Providers: all eligible subscriptions"
+        )
+        raw = b"\x01\x02" + challenge + len(content).to_bytes(2, "big") + content
+        ack = b"\x01\x03" + challenge + hashlib.sha256(raw).digest()
+        return raw, content, ack
+
+    def test_bootstrap_with_missing_lifecycle_producer_refuses_honestly(self):
+        import select
+        from oc_providers import ordinary_desktop_entry as entry
+
+        fake = _FakeDesktopOS()
+        raw_disp, content, expected_ack = self._sample_display_packet()
+        fake.recv_queue = [(raw_disp, False, 0)]
+        # Exercise poll timeout + EAGAIN + partial tty writes and send retries.
+        fake.tty_poll_events = [0, select.POLLOUT, select.POLLOUT, select.POLLOUT]
+        fake.tty_write_steps = [-1, 10, len(content) + 1 - 10]
+        fake.send_poll_events = [0, select.POLLOUT, select.POLLOUT, select.POLLOUT]
+        fake.send_steps = [-1, 3, len(expected_ack)]
+        fake.recv_poll_events = [0, select.POLLIN, select.POLLIN]
+        fake.recv_queue = [None, (raw_disp, False, 0)]
+
+        rc = entry.run_desktop_entry((), os_port=fake)
+        self.assertEqual(rc, entry.EXIT_REFUSED)
+        self.assertEqual(fake.close_range_called, 1)
+        self.assertEqual(fake.sent_records, [b"\x01\x01\x00", expected_ack])
+        self.assertEqual(b"".join(fake.tty_writes), content + b"\n")
+        self.assertEqual(fake.tty_flushes, 2)
+        self.assertEqual(fake.socket_closes, 1)
+        self.assertEqual(fake.open_fds, {0, 1, 2})
+
+    def test_authorized_final_completed_with_clean_eof_and_with_eagain(self):
+        import select
+        from oc_providers import ordinary_desktop_entry as entry
+
+        raw_disp, content, expected_ack = self._sample_display_packet()
+
+        for case_name, queued_event, extra_recv in (
+            ("peer_closed_eof", select.POLLIN | select.POLLHUP, [(b"", False, 0)]),
+            ("peer_still_open_no_extra", 0, []),
+        ):
+            with self.subTest(case=case_name):
+                fake = _FakeDesktopOS()
+                fake.connect_steps = [False]
+                fake.connect_poll_events = [0, select.POLLOUT]
+                fake.recv_queue = [(raw_disp, False, 0), (b"\x01\x04\x00", False, 0), *extra_recv]
+                fake.queued_poll_event = queued_event
+
+                def driver(chan, _term):
+                    self.assertEqual(chan.phase, entry._ChannelPhase.BOOTSTRAPPED)
+                    return fake.time_ns + 500_000_000
+
+                rc = entry.run_desktop_entry((), os_port=fake, lifecycle_driver=driver)
+                self.assertEqual(rc, entry.EXIT_OK)
+                self.assertEqual(fake.sent_records, [b"\x01\x01\x00", expected_ack])
+                self.assertEqual(b"".join(fake.tty_writes), content + b"\n")
+                self.assertEqual(fake.socket_closes, 1)
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+    def test_nonempty_argv_refuses_before_any_os_or_manager_call(self):
+        from oc_providers import ordinary_desktop_entry as entry
+
+        fake = _FakeDesktopOS()
+        self.assertEqual(entry.run_desktop_entry(("--mini",), os_port=fake), entry.EXIT_REFUSED)
+        self.assertEqual(fake.close_range_called, 0)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(entry.run_desktop_entry(["bad"], os_port=fake), entry.EXIT_REFUSED)  # type: ignore[arg-type]
+
+    def test_signal_guards_raise_on_sigttou_and_preserve_first_interruption(self):
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        # Blocked or ignored job-control signals (including SIGCONT) refused before terminal access.
+        for blocked, ignored in (
+            ({signal.SIGTTIN}, None),
+            ({signal.SIGTTOU}, None),
+            ({signal.SIGTSTP}, None),
+            ({signal.SIGCONT}, None),
+            (set(), signal.SIGTTIN),
+            (set(), signal.SIGTTOU),
+            (set(), signal.SIGTSTP),
+            (set(), signal.SIGCONT),
+        ):
+            fake = _FakeDesktopOS()
+            fake.blocked_signals = set(blocked)
+            if ignored is not None:
+                fake.signal_handlers[ignored] = signal.SIG_IGN
+            self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+            self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # SIGCONT / SIGTSTP delivered during tcflush cancels with no auto-continuation.
+        for jcsig in (signal.SIGCONT, signal.SIGTSTP):
+            fake_jc = _FakeDesktopOS()
+            raw_disp, _, _ = self._sample_display_packet()
+            fake_jc.recv_queue = [(raw_disp, False, 0)]
+            fake_jc.on_tcflush = lambda os_obj, _c, s=jcsig: os_obj.signal_handlers[s](s, None)
+            self.assertEqual(entry.run_desktop_entry((), os_port=fake_jc), 128 + jcsig)
+            self.assertEqual(fake_jc.open_fds, {0, 1, 2})
+
+        # Signal during finally teardown must not escape or abort remaining closes/restore.
+        fake_td = _FakeDesktopOS()
+        raw_disp, _, _ = self._sample_display_packet()
+        fake_td.recv_queue = [(raw_disp, False, 0)]
+        fake_td.on_close_socket = lambda os_obj: os_obj.signal_handlers[signal.SIGTERM](
+            signal.SIGTERM, None
+        )
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_td), entry.EXIT_REFUSED)
+        self.assertEqual(fake_td.open_fds, {0, 1, 2})
+        self.assertEqual(fake_td.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+
+        # KeyboardInterrupt before signals.install() and after an earlier sticky signal.
+        fake_ki = _FakeDesktopOS()
+        with patch.object(fake_ki, "close_unrelated_fds", side_effect=KeyboardInterrupt):
+            self.assertEqual(entry.run_desktop_entry((), os_port=fake_ki), 128 + signal.SIGINT)
+        self.assertEqual(fake_ki.open_fds, {0, 1, 2})
+
+        fake_ki2 = _FakeDesktopOS()
+        fake_ki2.recv_queue = [(raw_disp, False, 0)]
+
+        def sig_then_ki(os_obj, _raw):
+            try:
+                os_obj.signal_handlers[signal.SIGTTOU](signal.SIGTTOU, None)
+            except entry.DesktopEntryInterrupted:
+                raise KeyboardInterrupt() from None
+
+        fake_ki2.on_tty_write = sig_then_ki
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_ki2), 128 + signal.SIGTTOU)
+        self.assertEqual(fake_ki2.open_fds, {0, 1, 2})
+
+        # Failure inside create_seqpacket cleans up path_fds with sock still None.
+        fake_cs = _FakeDesktopOS()
+        with patch.object(fake_cs, "create_seqpacket", side_effect=entry.DesktopEntryRefused):
+            self.assertEqual(entry.run_desktop_entry((), os_port=fake_cs), entry.EXIT_REFUSED)
+        self.assertEqual(fake_cs.open_fds, {0, 1, 2})
+
+        # SIGTTOU delivered during tcflush raises immediately (no retry loop) and preserves first sig.
+        fake = _FakeDesktopOS()
+        raw_disp, _, _ = self._sample_display_packet()
+        fake.recv_queue = [(raw_disp, False, 0)]
+
+        def deliver_sigttou(os_obj, _count):
+            handler = os_obj.signal_handlers[signal.SIGTTOU]
+            try:
+                handler(signal.SIGTTOU, None)
+            finally:
+                # Secondary SIGINT must never overwrite first SIGTTOU.
+                try:
+                    os_obj.signal_handlers[signal.SIGINT](signal.SIGINT, None)
+                except entry.DesktopEntryInterrupted:
+                    pass
+
+        fake.on_tcflush = deliver_sigttou
+        fake.restore_raise = True
+        rc = entry.run_desktop_entry((), os_port=fake)
+        self.assertEqual(rc, 128 + signal.SIGTTOU)
+        self.assertEqual(fake.tty_flushes, 1)
+        self.assertEqual(fake.socket_closes, 1)
+
+        # If sticky interruption recorded and DesktopEntryRefused raised later, first signal still wins.
+        fake2 = _FakeDesktopOS()
+        fake2.recv_queue = [(raw_disp, False, 0)]
+
+        def deliver_then_refuse(os_obj, _raw):
+            try:
+                os_obj.signal_handlers[signal.SIGTTIN](signal.SIGTTIN, None)
+            except entry.DesktopEntryInterrupted:
+                raise entry.DesktopEntryRefused() from None
+
+        fake2.on_tty_write = deliver_then_refuse
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake2), 128 + signal.SIGTTIN)
+
+        # Verify _SignalGuard.check before install and on sticky signal without second delivery.
+        guard = entry._SignalGuard(fake2)
+        guard.check()
+        guard.install()
+        with self.assertRaises(entry.DesktopEntryInterrupted) as caught:
+            guard._on_signal(signal.SIGTTOU, None)
+        self.assertEqual(caught.exception.signum, signal.SIGTTOU)
+        self.assertEqual(guard.first_signal, signal.SIGTTOU)
+        with self.assertRaises(entry.DesktopEntryInterrupted) as second:
+            guard.check()
+        self.assertEqual(second.exception.signum, signal.SIGTTOU)
+        guard.restore()
+        guard.restore()
+
+    def test_startup_anchor_terminal_path_and_peer_negative_controls(self):
+        import errno
+        import os
+        import select
+        import stat
+        from oc_providers import ordinary_desktop_entry as entry
+
+        raw_disp, _, _ = self._sample_display_packet()
+
+        # 1. close_range failure & multi-threaded refusal
+        fake = _FakeDesktopOS()
+        fake.close_range_fail = True
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+        fake = _FakeDesktopOS()
+        fake.threads = 2
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+
+        # 2. /proc anchor invalid (mode/owner/magic, fdinfo magic, or /proc overmount on verify)
+        def overmount_proc(f, _fd):
+            f.mnt_ids["/proc"] = 999
+
+        for mut in (
+            lambda f: setattr(f.stats["/proc"], "st_mode", stat.S_IFDIR | 0o755),
+            lambda f: f.fs_magic.__setitem__("/proc", entry.TMPFS_MAGIC),
+            lambda f: setattr(f, "fdinfo_magic", entry.TMPFS_MAGIC),
+            lambda f: setattr(f, "anchor_read_hook", overmount_proc),
+        ):
+            fake = _FakeDesktopOS()
+            mut(fake)
+            self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+            self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 3. Static anchor negative controls (writable ancestor, pseudo-fs, mode, ACL, EOPNOTSUPP,
+        # oversize, mutated during read, dir entry swapped during read)
+        def mutate_anchor_during_read(f, _fd):
+            f.stats["/usr/libexec/oc-sandbox/desktop/interaction-v1.json"].st_ino = 999
+
+        def swap_anchor_on_recheck(f, _fd):
+            f.open_fail_paths.add("/usr/libexec/oc-sandbox/desktop/interaction-v1.json")
+
+        anchor_mutations = (
+            lambda f: f.open_fail_paths.add("/usr/libexec/oc-sandbox/desktop/interaction-v1.json"),
+            lambda f: setattr(f.stats["/usr/libexec/oc-sandbox/desktop"], "st_mode", stat.S_IFDIR | 0o775),
+            lambda f: f.fs_magic.__setitem__("/usr/libexec/oc-sandbox/desktop", entry.TMPFS_MAGIC),
+            lambda f: f.fs_magic.__setitem__("/usr/libexec/oc-sandbox/desktop", 0x65735546),  # FUSE
+            lambda f: setattr(f.stats["/usr/libexec/oc-sandbox/desktop/interaction-v1.json"], "st_mode", stat.S_IFREG | 0o644),
+            lambda f: setattr(f.stats["/usr/libexec/oc-sandbox/desktop/interaction-v1.json"], "st_nlink", 2),
+            lambda f: f.acl_responses.__setitem__(("/usr/libexec/oc-sandbox/desktop/interaction-v1.json", b"system.posix_acl_access"), (b"x", 0)),
+            lambda f: f.acl_responses.__setitem__(("/usr/libexec/oc-sandbox/desktop", b"system.posix_acl_default"), (None, errno.EOPNOTSUPP)),
+            lambda f: setattr(f, "anchor_bytes", b"x" * 1025),
+            lambda f: setattr(f, "anchor_read_hook", mutate_anchor_during_read),
+            lambda f: setattr(f, "anchor_read_hook", swap_anchor_on_recheck),
+        )
+        for idx, mut in enumerate(anchor_mutations):
+            with self.subTest(anchor_case=idx):
+                fake = _FakeDesktopOS()
+                mut(fake)
+                self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 4. Terminal negative controls (ptmx 5:2 on stdio, mismatched TIOCGDEV/TIOCGSID/tcgetpgrp,
+        # bad alias rdev, bad /dev/tty rdev/mount, failed tty write / POLLERR)
+        terminal_mutations = (
+            lambda f: setattr(f.stats["/dev/pts/7"], "st_rdev", entry.PTMX_RDEV),
+            lambda f: setattr(f.stats["/dev/pts/7"], "st_rdev", os.makedev(99, 1)),
+            lambda f: f.ioctl_overrides.__setitem__((1, entry.TIOCGDEV), os.makedev(136, 8)),
+            lambda f: f.ioctl_overrides.__setitem__((2, entry.TIOCGSID), 999),
+            lambda f: f.tcgetpgrp_overrides.__setitem__(0, 999),
+            lambda f: setattr(f.stats["/dev/tty"], "st_rdev", os.makedev(5, 1)),
+            lambda f: f.mnt_ids.__setitem__("/dev/tty", 999),
+            lambda f: f.open_fail_paths.add("/dev/tty"),
+            lambda f: setattr(f, "tty_poll_events", [select.POLLERR]),
+            lambda f: setattr(f, "tty_write_steps", [0]),
+        )
+        for idx, mut in enumerate(terminal_mutations):
+            with self.subTest(terminal_case=idx):
+                fake = _FakeDesktopOS()
+                fake.recv_queue = [(raw_disp, False, 0)]
+                mut(fake)
+                self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 5. Host path & socket negative controls (connector-only 0750 refusal, mount drift,
+        # bad socket mode/gid/nlink/selinux, path replaced after connect)
+        def replace_sock_on_verify(f):
+            f.stats["/run/oc-sandbox/desktop-entry.sock"].st_ino = 555
+
+        path_mutations = (
+            lambda f: setattr(f.stats["/run/oc-sandbox"], "st_mode", stat.S_IFDIR | 0o750),
+            lambda f: f.mnt_ids.__setitem__("/run/oc-sandbox", 999),
+            lambda f: f.fs_magic.__setitem__("/run", 0xEF53),
+            lambda f: setattr(f.stats["/run/oc-sandbox/desktop-entry.sock"], "st_mode", stat.S_IFSOCK | 0o660),
+            lambda f: setattr(f.stats["/run/oc-sandbox/desktop-entry.sock"], "st_gid", 9999),
+            lambda f: setattr(f.stats["/run/oc-sandbox/desktop-entry.sock"], "st_nlink", 2),
+            lambda f: f.acl_responses.__setitem__(
+                ("/run/oc-sandbox/desktop-entry.sock", b"system.posix_acl_default"), (b"x", 0)
+            ),
+            lambda f: setattr(f, "node_selinux", b"system_u:object_r:desktop_entry_sock_t:s0"),
+            lambda f: setattr(f, "on_verify_hook", replace_sock_on_verify),
+        )
+        for idx, mut in enumerate(path_mutations):
+            with self.subTest(path_case=idx):
+                fake = _FakeDesktopOS()
+                fake.recv_queue = [(raw_disp, False, 0)]
+                mut(fake)
+                self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 6. Peer & connect negative controls (EINPROGRESS SO_ERROR, bad cred, peersec resample drift,
+        # wrong pidfd magic, thread pidfd, dead peer pidfd)
+        peer_mutations = (
+            lambda f: (setattr(f, "connect_steps", [False]), setattr(f, "so_error", errno.ECONNREFUSED)),
+            lambda f: setattr(f, "peer_cred_val", (0, 0, 0)),
+            lambda f: setattr(f, "peer_cred_val", (777, 1000, 0)),
+            lambda f: setattr(
+                f,
+                "peer_selinux_seq",
+                [
+                    b"system_u:system_r:desktop_entry_listener_t:s0\x00",
+                    b"system_u:system_r:desktop_entry_listener_t:s0",  # raw changed on resample!
+                ],
+            ),
+            lambda f: setattr(f, "peer_pidfd_magic", entry.TMPFS_MAGIC),
+            lambda f: setattr(
+                f,
+                "peer_pidfd_info",
+                b"pos:\t0\nflags:\t02000202\nmnt_id:\t8\nPid:\t777\nNSpid:\t777\n",
+            ),
+            lambda f: setattr(f, "peer_pidfd_alive_events", select.POLLIN),
+        )
+        for idx, mut in enumerate(peer_mutations):
+            with self.subTest(peer_case=idx):
+                fake = _FakeDesktopOS()
+                fake.recv_queue = [(raw_disp, False, 0)]
+                mut(fake)
+                self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+    def test_protocol_framing_early_duplicate_lost_final_and_clock_negatives(self):
+        import select
+        import socket
+        from oc_providers import ordinary_desktop_entry as entry
+
+        raw_disp, _, _ = self._sample_display_packet()
+
+        def ok_driver(chan, _term):
+            return 10_000_000_000
+
+        cases = (
+            ("early_refused_before_display", [(b"\x01\x04\x40", False, 0)], 0, ok_driver),
+            ("early_completed_before_display", [(b"\x01\x04\x00", False, 0)], 0, ok_driver),
+            ("ancillary_on_display", [(raw_disp, True, 0)], 0, ok_driver),
+            ("ctrunc_on_display", [(raw_disp, False, socket.MSG_CTRUNC)], 0, ok_driver),
+            ("trunc_on_display", [(raw_disp, False, socket.MSG_TRUNC)], 0, ok_driver),
+            ("eof_without_display", [(b"", False, 0)], 0, ok_driver),
+            ("final_refused_40", [(raw_disp, False, 0), (b"\x01\x04\x40", False, 0)], 0, ok_driver),
+            ("final_eof_lost", [(raw_disp, False, 0), (b"", False, 0)], 0, ok_driver),
+            (
+                "duplicate_final_queued",
+                [(raw_disp, False, 0), (b"\x01\x04\x00", False, 0), (b"\x01\x04\x00", False, 0)],
+                select.POLLIN,
+                ok_driver,
+            ),
+            (
+                "queued_zero_byte_on_live_peer",
+                [(raw_disp, False, 0), (b"\x01\x04\x00", False, 0), (b"", False, 0)],
+                select.POLLIN,
+                ok_driver,
+            ),
+            (
+                "queued_pollerr_after_final",
+                [(raw_disp, False, 0), (b"\x01\x04\x00", False, 0)],
+                select.POLLERR,
+                ok_driver,
+            ),
+            (
+                "driver_returns_none",
+                [(raw_disp, False, 0), (b"\x01\x04\x00", False, 0)],
+                0,
+                lambda _c, _t: None,
+            ),
+        )
+        for name, queue, qpoll, driver in cases:
+            with self.subTest(case=name):
+                fake = _FakeDesktopOS()
+                fake.recv_queue = list(queue)
+                fake.queued_poll_event = qpoll
+                self.assertEqual(
+                    entry.run_desktop_entry((), os_port=fake, lifecycle_driver=driver),
+                    entry.EXIT_REFUSED,
+                )
+
+        # Partial send refused; POLLHUP without POLLIN on recv refused; close failure on final refused.
+        fake = _FakeDesktopOS()
+        fake.send_steps = [2]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+
+        fake = _FakeDesktopOS()
+        fake.recv_poll_events = [select.POLLHUP]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+
+        fake = _FakeDesktopOS()
+        fake.recv_queue = [(raw_disp, False, 0), (b"\x01\x04\x00", False, 0)]
+        fake.close_socket_ok = False
+        self.assertEqual(
+            entry.run_desktop_entry((), os_port=fake, lifecycle_driver=ok_driver),
+            entry.EXIT_REFUSED,
+        )
+
+        # Clock regression and strict < cutoff equality refused.
+        clock = entry._MonotonicClock(iter([100, 100, 99]).__next__)
+        self.assertEqual(clock.now_ns(), 100)
+        with self.assertRaises(entry.DesktopEntryRefused):
+            clock.require_before(100)
+        with self.assertRaises(entry.DesktopEntryRefused):
+            clock.now_ns()
+
+        # Failed post-send START leaves phase at START_SENT so START can never be resent.
+        fake_no_resend = _FakeDesktopOS()
+        fake_no_resend.send_steps = [2]  # fails after _mark_start_sent
+        clock_nr = entry._MonotonicClock(fake_no_resend.boottime_ns)
+        sig_nr = entry._SignalGuard(fake_no_resend)
+        sig_nr.install()
+        proc_nr = entry._ProcAnchor.open(fake_no_resend)
+        anchor_nr = entry.read_anchored_static_anchor(fake_no_resend, proc_nr)
+        term_nr = entry._TerminalSession.open(fake_no_resend, proc_nr, clock_nr, sig_nr)
+        chan_nr = entry.DesktopChannel.connect(
+            fake_no_resend, proc_nr, clock_nr, sig_nr, anchor_nr, term_nr,
+            fake_no_resend.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+        )
+        with self.assertRaises(entry.DesktopEntryRefused):
+            entry._first_display((), chan_nr, term_nr, fake_no_resend.time_ns + entry.BOOTSTRAP_BUDGET_NS)
+        self.assertEqual(chan_nr.phase, entry._ChannelPhase.START_SENT)
+        with self.assertRaises(entry.DesktopEntryRefused):
+            entry._first_display((), chan_nr, term_nr, fake_no_resend.time_ns + entry.BOOTSTRAP_BUDGET_NS)
+        chan_nr.close()
+        term_nr.close()
+        proc_nr.close()
+        sig_nr.restore()
+        self.assertEqual(fake_no_resend.open_fds, {0, 1, 2})
+
+        # Direct _first_display & DesktopInteractionClient guards (second call, >5s budget,
+        # unauthorized await_final_disposition, redacted reprs).
+        fake = _FakeDesktopOS()
+        fake.recv_queue = [(raw_disp, False, 0)]
+        clock = entry._MonotonicClock(fake.boottime_ns)
+        signals = entry._SignalGuard(fake)
+        signals.install()
+        proc = entry._ProcAnchor.open(fake)
+        anchor = entry.read_anchored_static_anchor(fake, proc)
+        term = entry._TerminalSession.open(fake, proc, clock, signals)
+        chan = entry.DesktopChannel.connect(
+            fake, proc, clock, signals, anchor, term, fake.time_ns + entry.BOOTSTRAP_BUDGET_NS
+        )
+        self.assertEqual(repr(chan._path_pins), "_PathPins(<redacted>)")
+        self.assertEqual(repr(chan._peer_pin), "_PeerPin(<redacted>)")
+        self.assertEqual(repr(chan._path_pins.root_pin), "_DirPin(<redacted>)")
+        self.assertEqual(repr(chan._path_pins.sock_pin), "_StatPin(<redacted>)")
+        client = entry.DesktopInteractionClient(chan, term)
+        with self.assertRaises(entry.DesktopEntryRefused):
+            client.bootstrap((), deadline_ns=fake.time_ns + entry.BOOTSTRAP_BUDGET_NS + 10_000)
+        client.bootstrap((), deadline_ns=fake.time_ns + entry.BOOTSTRAP_BUDGET_NS)
+        with self.assertRaises(entry.DesktopEntryRefused):
+            client.bootstrap((), deadline_ns=fake.time_ns + entry.BOOTSTRAP_BUDGET_NS)
+        with self.assertRaises(entry.DesktopEntryRefused):
+            client.await_final_disposition(
+                deadline_ns=fake.time_ns + 1_000_000, interaction_phases_complete=False
+            )
+        self.assertTrue(client.close())
+        self.assertTrue(client.close())
+        self.assertTrue(chan.close())
+        self.assertTrue(term.close())
+        self.assertTrue(proc.close())
+        self.assertTrue(proc.close())
+        signals.restore()
+
+    def test_partial_signal_install_rolls_back_captured_prefix_and_preserves_first_interruption(self):
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        # 1. Failure on 2nd setsignal must roll back the 1st captured handler.
+        fake = _FakeDesktopOS()
+        orig_setsignal = fake.setsignal
+        calls = 0
+
+        def fail_second(sig, handler):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise entry.DesktopEntryRefused()
+            return orig_setsignal(sig, handler)
+
+        fake.setsignal = fail_second  # type: ignore[method-assign]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+        self.assertEqual(fake.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+        self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 2. Signal delivered on 1st handler during 2nd setsignal rolls back and preserves first_signal.
+        fake_int = _FakeDesktopOS()
+        orig_int = fake_int.setsignal
+        int_calls = 0
+
+        def interrupt_on_second(sig, handler):
+            nonlocal int_calls
+            int_calls += 1
+            if int_calls == 2:
+                fake_int.signal_handlers[signal.SIGTTIN](signal.SIGTTIN, None)
+            return orig_int(sig, handler)
+
+        fake_int.setsignal = interrupt_on_second  # type: ignore[method-assign]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_int), 128 + signal.SIGTTIN)
+        self.assertEqual(fake_int.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+        self.assertEqual(fake_int.open_fds, {0, 1, 2})
+
+        # 3. Post-install check failure rolls back all captured handlers.
+        fake_post = _FakeDesktopOS()
+        orig_getsignal = fake_post.getsignal
+        checked = 0
+
+        def tamper_post_check(sig):
+            nonlocal checked
+            if sig == signal.SIGTTOU and fake_post.signal_handlers[sig] != signal.SIG_DFL:
+                checked += 1
+                if checked == 1:
+                    return signal.SIG_DFL
+            return orig_getsignal(sig)
+
+        fake_post.getsignal = tamper_post_check  # type: ignore[method-assign]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_post), entry.EXIT_REFUSED)
+        for sig in entry.CATCH_SIGNALS:
+            self.assertEqual(fake_post.signal_handlers[sig], signal.SIG_DFL)
+        self.assertEqual(fake_post.open_fds, {0, 1, 2})
+
+    def test_signal_install_after_mutation_before_return_rolls_back_all_slots(self):
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        # Across every slot (1..7) and every primary failure mode, mutating the handler and
+        # interrupting/failing BEFORE setsignal returns must leave zero residual handlers.
+        for slot in range(1, len(entry.CATCH_SIGNALS) + 1):
+            for mode in ("refused", "keyboard_interrupt", "first_handler_sigttin"):
+                with self.subTest(slot=slot, mode=mode):
+                    fake = _FakeDesktopOS()
+                    orig_set = fake.setsignal
+                    calls = 0
+
+                    def mutate_then_fail(sig, handler, _orig=orig_set, _slot=slot, _mode=mode, _fake=fake):
+                        nonlocal calls
+                        calls += 1
+                        prev = _orig(sig, handler)
+                        if calls == _slot:
+                            if _mode == "refused":
+                                raise entry.DesktopEntryRefused()
+                            if _mode == "keyboard_interrupt":
+                                raise KeyboardInterrupt()
+                            # First installed handler fires before this setsignal return is recorded.
+                            _fake.signal_handlers[signal.SIGTTIN](signal.SIGTTIN, None)
+                        return prev
+
+                    fake.setsignal = mutate_then_fail  # type: ignore[method-assign]
+                    rc = entry.run_desktop_entry((), os_port=fake)
+                    if mode == "refused":
+                        self.assertEqual(rc, entry.EXIT_REFUSED)
+                    elif mode == "keyboard_interrupt":
+                        self.assertEqual(rc, 128 + signal.SIGINT)
+                    else:
+                        self.assertEqual(rc, 128 + signal.SIGTTIN)
+                    for sig in entry.CATCH_SIGNALS:
+                        self.assertEqual(fake.signal_handlers[sig], signal.SIG_DFL)
+                    self.assertEqual(fake.open_fds, {0, 1, 2})
+
+    def test_signal_rollback_completes_roster_and_preserves_primary_across_secondary_interrupts(self):
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        # 1. Slot 4 before-set primary KeyboardInterrupt + secondary KeyboardInterrupt on SIGTSTP
+        # rollback: must still attempt every remaining restoration and preserve primary exit 130.
+        fake_ki = _FakeDesktopOS()
+        orig_set = fake_ki.setsignal
+        install_calls = 0
+        restore_attempted: list[int] = []
+
+        def fault_ki(sig, handler):
+            nonlocal install_calls
+            if handler != signal.SIG_DFL:
+                install_calls += 1
+                if install_calls == 4:
+                    raise KeyboardInterrupt()
+                return orig_set(sig, handler)
+            restore_attempted.append(sig)
+            if sig == signal.SIGTSTP:
+                raise KeyboardInterrupt()
+            return orig_set(sig, handler)
+
+        fake_ki.setsignal = fault_ki  # type: ignore[method-assign]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_ki), 128 + signal.SIGINT)
+        self.assertEqual(
+            restore_attempted,
+            [signal.SIGCONT, signal.SIGTSTP, signal.SIGTTOU, signal.SIGTTIN],
+        )
+        self.assertEqual(fake_ki.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+        self.assertEqual(fake_ki.signal_handlers[signal.SIGTTOU], signal.SIG_DFL)
+        self.assertEqual(fake_ki.open_fds, {0, 1, 2})
+
+        # 2. Primary SIGTTIN interruption + secondary KeyboardInterrupt during SIGTSTP rollback:
+        # must complete remaining restorations and preserve first interruption (128 + SIGTTIN).
+        fake_first = _FakeDesktopOS()
+        orig_first = fake_first.setsignal
+        first_calls = 0
+        first_restores: list[int] = []
+
+        def fault_first(sig, handler):
+            nonlocal first_calls
+            if handler != signal.SIG_DFL:
+                first_calls += 1
+                if first_calls == 4:
+                    fake_first.signal_handlers[signal.SIGTTIN](signal.SIGTTIN, None)
+                return orig_first(sig, handler)
+            first_restores.append(sig)
+            if sig == signal.SIGTSTP:
+                raise KeyboardInterrupt()
+            return orig_first(sig, handler)
+
+        fake_first.setsignal = fault_first  # type: ignore[method-assign]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_first), 128 + signal.SIGTTIN)
+        self.assertEqual(
+            first_restores,
+            [signal.SIGCONT, signal.SIGTSTP, signal.SIGTTOU, signal.SIGTTIN],
+        )
+        self.assertEqual(fake_first.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+        self.assertEqual(fake_first.signal_handlers[signal.SIGTTOU], signal.SIG_DFL)
+        self.assertEqual(fake_first.open_fds, {0, 1, 2})
+
+        # 3. Primary DesktopEntryRefused + secondary KeyboardInterrupt during rollback:
+        # completes remaining restorations and latches SIGINT as the sticky first interruption.
+        fake_ref = _FakeDesktopOS()
+        orig_ref = fake_ref.setsignal
+        ref_calls = 0
+        ref_restores: list[int] = []
+
+        def fault_ref(sig, handler):
+            nonlocal ref_calls
+            if handler != signal.SIG_DFL:
+                ref_calls += 1
+                if ref_calls == 3:
+                    raise entry.DesktopEntryRefused()
+                return orig_ref(sig, handler)
+            ref_restores.append(sig)
+            if sig == signal.SIGTTOU:
+                raise KeyboardInterrupt()
+            return orig_ref(sig, handler)
+
+        fake_ref.setsignal = fault_ref  # type: ignore[method-assign]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_ref), 128 + signal.SIGINT)
+        self.assertEqual(ref_restores, [signal.SIGTSTP, signal.SIGTTOU, signal.SIGTTIN])
+        self.assertEqual(fake_ref.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+        self.assertEqual(fake_ref.open_fds, {0, 1, 2})
+
+    def test_root_mount_drift_refuses(self):
+        from oc_providers import ordinary_desktop_entry as entry
+
+        raw_disp, _, _ = self._sample_display_packet()
+
+        def ok_driver(_chan, _term):
+            return 10_000_000_000
+
+        # Root mount ID drift after connect (same st_dev/st_ino) must refuse.
+        fake_root_drift = _FakeDesktopOS()
+        fake_root_drift.recv_queue = [(raw_disp, False, 0), (b"\x01\x04\x00", False, 0)]
+        verify_hits = 0
+
+        def drift_root_mnt(f):
+            nonlocal verify_hits
+            verify_hits += 1
+            if verify_hits == 2:
+                f.mnt_ids["/"] = 999
+
+        fake_root_drift.on_verify_hook = drift_root_mnt
+        self.assertEqual(
+            entry.run_desktop_entry((), os_port=fake_root_drift, lifecycle_driver=ok_driver),
+            entry.EXIT_REFUSED,
+        )
+        self.assertEqual(fake_root_drift.open_fds, {0, 1, 2})
+
+    def test_benign_directory_churn_preserves_session_while_file_and_socket_checks_stay_strict(self):
+        import select
+        from oc_providers import ordinary_desktop_entry as entry
+
+        raw_disp, _, _ = self._sample_display_packet()
+
+        def ok_driver(_chan, _term):
+            return 10_000_000_000
+
+        # 1. Benign directory nlink/size churn on /, /run, /run/oc-sandbox, /proc must not refuse.
+        fake_churn = _FakeDesktopOS()
+        fake_churn.recv_queue = [
+            (raw_disp, False, 0),
+            (b"\x01\x04\x00", False, 0),
+            (b"", False, 0),
+        ]
+        fake_churn.queued_poll_event = select.POLLIN | select.POLLHUP
+        churn_step = 0
+
+        def churn_dirs(f):
+            nonlocal churn_step
+            churn_step += 1
+            for dpath in ("/", "/run", "/run/oc-sandbox", "/proc"):
+                f.stats[dpath].st_nlink = 2 + churn_step
+                f.stats[dpath].st_size = 4096 * churn_step
+
+        fake_churn.on_verify_hook = churn_dirs
+        self.assertEqual(
+            entry.run_desktop_entry((), os_port=fake_churn, lifecycle_driver=ok_driver),
+            entry.EXIT_OK,
+        )
+        self.assertGreater(churn_step, 1)
+        self.assertEqual(fake_churn.open_fds, {0, 1, 2})
+
+        # 3. Strict regular-file size and socket-leaf nlink checks remain enforced.
+        fake_file_size = _FakeDesktopOS()
+
+        def mutate_anchor_size(f, _fd):
+            f.stats["/usr/libexec/oc-sandbox/desktop/interaction-v1.json"].st_size += 1
+
+        fake_file_size.anchor_read_hook = mutate_anchor_size
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_file_size), entry.EXIT_REFUSED)
+        self.assertEqual(fake_file_size.open_fds, {0, 1, 2})
+
+        fake_sock_nlink = _FakeDesktopOS()
+        fake_sock_nlink.recv_queue = [(raw_disp, False, 0)]
+        sock_hits = 0
+
+        def bump_sock_nlink(f):
+            nonlocal sock_hits
+            sock_hits += 1
+            if sock_hits == 2:
+                f.stats["/run/oc-sandbox/desktop-entry.sock"].st_nlink = 2
+
+        fake_sock_nlink.on_verify_hook = bump_sock_nlink
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_sock_nlink), entry.EXIT_REFUSED)
+        self.assertEqual(fake_sock_nlink.open_fds, {0, 1, 2})
+
+    def test_socket_currentness_refuses_disconnect_error_and_unsolicited_data_while_allowing_fast_reply(self):
+        import errno
+        import os
+        import select
+        from oc_providers import ordinary_desktop_entry as entry
+
+        raw_disp, content, expected_ack = self._sample_display_packet()
+
+        def ok_driver(_chan, _term):
+            return 10_000_000_000
+
+        # 1. Disconnect, socket error, or unsolicited POLLIN right after connect() refuses before START.
+        for case_name, setup in (
+            ("disconnect_after_connect", lambda f: setattr(f, "socket_status_event", select.POLLHUP)),
+            ("so_error_after_connect", lambda f: setattr(f, "so_error", errno.ECONNRESET)),
+            ("unsolicited_pre_start_pollin", lambda f: setattr(f, "socket_status_event", select.POLLIN)),
+        ):
+            with self.subTest(case=case_name):
+                fake = _FakeDesktopOS()
+                fake.recv_queue = [(raw_disp, False, 0)]
+                setup(fake)
+                self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+                self.assertEqual(fake.sent_records, [])
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 2. Disconnect or early peer data during render_display (before pre-flush, mid-write, before post-flush).
+        for stage, ev in (
+            ("before_pre_flush", select.POLLHUP),
+            ("before_pre_flush_early_data", select.POLLIN),
+            ("mid_write_disconnect", select.POLLHUP),
+            ("before_post_flush_early_data", select.POLLIN),
+        ):
+            with self.subTest(render_stage=stage):
+                fake = _FakeDesktopOS()
+                fake.recv_queue = [(raw_disp, False, 0)]
+                if stage.startswith("before_pre_flush"):
+                    orig_recv = fake.recv_seqpacket
+
+                    def set_status_after_display(sock, max_bytes, _orig=orig_recv, _ev=ev, _f=fake):
+                        res = _orig(sock, max_bytes)
+                        _f.socket_status_event = _ev
+                        return res
+
+                    fake.recv_seqpacket = set_status_after_display  # type: ignore[method-assign]
+                elif stage == "mid_write_disconnect":
+                    fake.tty_write_steps = [10, len(content) + 1 - 10]
+                    fake.on_tty_write = lambda f, _raw: setattr(f, "socket_status_event", select.POLLHUP)
+                else:
+                    fake.on_tty_write = lambda f, _raw: setattr(f, "socket_status_event", select.POLLIN)
+                self.assertEqual(entry.run_desktop_entry((), os_port=fake), entry.EXIT_REFUSED)
+                self.assertEqual(fake.sent_records, [b"\x01\x01\x00"])
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 3. Extra queued record between DISPLAY post-flush and ACK refuses before sending ACK.
+        fake_pre_ack = _FakeDesktopOS()
+        fake_pre_ack.recv_queue = [(raw_disp, False, 0)]
+        fake_pre_ack.on_tcflush = lambda f, count: (
+            setattr(f, "socket_status_event", select.POLLIN) if count == 2 else None
+        )
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_pre_ack), entry.EXIT_REFUSED)
+        self.assertEqual(fake_pre_ack.sent_records, [b"\x01\x01\x00"])
+        self.assertEqual(fake_pre_ack.open_fds, {0, 1, 2})
+
+        # 4. Bare POLLHUP without POLLIN on POST_SEND refuses; POLLERR on RECEIVING refuses.
+        fake_post_hup = _FakeDesktopOS()
+        fake_post_hup.recv_queue = [(raw_disp, False, 0)]
+        orig_send = fake_post_hup.send_seqpacket
+
+        def hup_after_send(sock, data):
+            n = orig_send(sock, data)
+            fake_post_hup.socket_status_event = select.POLLHUP
+            return n
+
+        fake_post_hup.send_seqpacket = hup_after_send  # type: ignore[method-assign]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_post_hup), entry.EXIT_REFUSED)
+        self.assertEqual(fake_post_hup.sent_records, [b"\x01\x01\x00"])
+        self.assertEqual(fake_post_hup.open_fds, {0, 1, 2})
+
+        fake_recv_err = _FakeDesktopOS()
+        fake_recv_err.recv_queue = [(raw_disp, False, 0)]
+        fake_recv_err.socket_err_event = select.POLLERR
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_recv_err), entry.EXIT_REFUSED)
+        self.assertEqual(fake_recv_err.sent_records, [b"\x01\x01\x00"])
+        self.assertEqual(fake_recv_err.open_fds, {0, 1, 2})
+
+        # 5. Positive control: fast manager reply already POLLIN on POST_SEND + clean 01 04 00 + POLLHUP succeeds,
+        # and /dev/tty open uses O_NOFOLLOW.
+        fake_fast = _FakeDesktopOS()
+        fake_fast.recv_queue = [
+            (raw_disp, False, 0),
+            (b"\x01\x04\x00", False, 0),
+            (b"", False, 0),
+        ]
+        fake_fast.queued_poll_event = select.POLLIN | select.POLLHUP
+        orig_fast_send = fake_fast.send_seqpacket
+        orig_fast_recv = fake_fast.recv_seqpacket
+
+        def fast_send(sock, data):
+            n = orig_fast_send(sock, data)
+            fake_fast.socket_status_event = select.POLLIN
+            return n
+
+        def fast_recv(sock, max_bytes):
+            fake_fast.socket_status_event = 0
+            return orig_fast_recv(sock, max_bytes)
+
+        fake_fast.send_seqpacket = fast_send  # type: ignore[method-assign]
+        fake_fast.recv_seqpacket = fast_recv  # type: ignore[method-assign]
+        self.assertEqual(
+            entry.run_desktop_entry((), os_port=fake_fast, lifecycle_driver=ok_driver),
+            entry.EXIT_OK,
+        )
+        self.assertEqual(fake_fast.sent_records, [b"\x01\x01\x00", expected_ack])
+        self.assertNotEqual(fake_fast.opened_flags["/dev/tty"] & os.O_NOFOLLOW, 0)
+        self.assertEqual(fake_fast.open_fds, {0, 1, 2})
+
+    def test_partial_fd_ownership_disposes_all_descriptors_on_signals_and_base_exceptions(self):
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        # 1. _ProcAnchor.open closes /proc on KeyboardInterrupt and SystemExit.
+        for exc_cls in (KeyboardInterrupt, SystemExit):
+            fake = _FakeDesktopOS()
+            with patch.object(fake, "fstatfs_type", side_effect=exc_cls):
+                with self.assertRaises(exc_cls):
+                    entry._ProcAnchor.open(fake)
+            self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 2. _resolve_socket_chain closes all opened O_PATH FDs on KeyboardInterrupt and SystemExit.
+        for exc_cls in (KeyboardInterrupt, SystemExit):
+            fake = _FakeDesktopOS()
+            proc = entry._ProcAnchor.open(fake)
+            anchor = entry.parse_static_anchor(_FakeDesktopOS.VALID_ANCHOR_BYTES)
+            orig_open = fake.open_path
+
+            def fail_on_leaf(name, flags, *, dir_fd=None, _orig=orig_open, _exc=exc_cls):
+                if name == entry.SOCKET_LEAF:
+                    raise _exc()
+                return _orig(name, flags, dir_fd=dir_fd)
+
+            fake.open_path = fail_on_leaf  # type: ignore[method-assign]
+            with self.assertRaises(exc_cls):
+                entry._resolve_socket_chain(fake, proc, anchor)
+            proc.close()
+            self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 3. DesktopChannel.connect closes path_fds, sock, pidfd, and channel on KeyboardInterrupt/SystemExit,
+        # including when close_socket itself raises BaseException during teardown.
+        for phase in ("before_channel", "after_channel"):
+            for exc_cls in (KeyboardInterrupt, SystemExit):
+                fake = _FakeDesktopOS()
+                clock = entry._MonotonicClock(fake.boottime_ns)
+                signals = entry._SignalGuard(fake)
+                signals.install()
+                proc = entry._ProcAnchor.open(fake)
+                anchor = entry.read_anchored_static_anchor(fake, proc)
+                term = entry._TerminalSession.open(fake, proc, clock, signals)
+                if phase == "before_channel":
+                    orig_pidfd = fake.peer_pidfd
+
+                    def interrupt_after_pidfd(sock, _orig=orig_pidfd, _exc=exc_cls, _f=fake):
+                        pfd = _orig(sock)
+                        with patch.object(_f, "fstatfs_type", side_effect=_exc):
+                            pass
+                        return pfd
+
+                    orig_fstatfs = fake.fstatfs_type
+
+                    def fail_pidfd_magic(fd, _orig=orig_fstatfs, _exc=exc_cls, _f=fake):
+                        if fd == _f._pidfd:
+                            raise _exc()
+                        return _orig(fd)
+
+                    fake.fstatfs_type = fail_pidfd_magic  # type: ignore[method-assign]
+                    if exc_cls is KeyboardInterrupt:
+                        fake.on_close_socket = lambda _f: (_ for _ in ()).throw(KeyboardInterrupt())
+                else:
+                    fake.on_verify_hook = lambda _f, _exc=exc_cls: (_ for _ in ()).throw(_exc())
+                with self.assertRaises(exc_cls):
+                    entry.DesktopChannel.connect(
+                        fake, proc, clock, signals, anchor, term,
+                        fake.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+                    )
+                if phase == "before_channel" and exc_cls is KeyboardInterrupt and fake._sock is not None:
+                    fake.open_fds.discard(fake._sock._fd)
+                term.close()
+                proc.close()
+                signals.restore()
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 4. run_desktop_entry closes connected DesktopChannel on interruption or refusal before client binds.
+        for pre_exc, expected_rc in (
+            (entry.DesktopEntryInterrupted(signal.SIGTTOU), 128 + signal.SIGTTOU),
+            (entry.DesktopEntryRefused(), entry.EXIT_REFUSED),
+        ):
+            fake_pre_client = _FakeDesktopOS()
+            with patch.object(entry, "DesktopInteractionClient", side_effect=pre_exc):
+                self.assertEqual(
+                    entry.run_desktop_entry((), os_port=fake_pre_client),
+                    expected_rc,
+                )
+            self.assertEqual(fake_pre_client.socket_closes, 1)
+            self.assertEqual(fake_pre_client.open_fds, {0, 1, 2})
+
+        # 5. DesktopChannel.close and run_desktop_entry finally continue remaining closes on BaseException.
+        raw_disp, _, _ = self._sample_display_packet()
+        fake_ch_close = _FakeDesktopOS()
+        clock = entry._MonotonicClock(fake_ch_close.boottime_ns)
+        signals = entry._SignalGuard(fake_ch_close)
+        signals.install()
+        proc = entry._ProcAnchor.open(fake_ch_close)
+        anchor = entry.read_anchored_static_anchor(fake_ch_close, proc)
+        term = entry._TerminalSession.open(fake_ch_close, proc, clock, signals)
+        chan = entry.DesktopChannel.connect(
+            fake_ch_close, proc, clock, signals, anchor, term,
+            fake_ch_close.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+        )
+        fake_ch_close.on_close_socket = lambda _f: (_ for _ in ()).throw(KeyboardInterrupt())
+        self.assertFalse(chan.close())
+        if fake_ch_close._sock is not None:
+            fake_ch_close.open_fds.discard(fake_ch_close._sock._fd)
+        term.close()
+        proc.close()
+        signals.restore()
+        self.assertEqual(fake_ch_close.open_fds, {0, 1, 2})
+
+        fake_fin = _FakeDesktopOS()
+        fake_fin.recv_queue = [(raw_disp, False, 0)]
+        with patch.object(entry._ProcAnchor, "close", side_effect=KeyboardInterrupt):
+            self.assertEqual(entry.run_desktop_entry((), os_port=fake_fin), entry.EXIT_REFUSED)
+        self.assertEqual(fake_fin.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+
+    def test_paired_first_control_precedence_across_all_six_ownership_sites(self):
+        import os
+        import signal
+        import socket
+        import struct
+        from unittest.mock import MagicMock
+        from oc_providers import ordinary_desktop_entry as entry
+
+        # Exercise all 6 cited ownership sites x 3 paired orders:
+        #   1. KI -> fake SIGTERM callback during cleanup  => must return 130 (SIGINT)
+        #   2. fake SIGTERM -> KI during cleanup           => must return 143 (SIGTERM)
+        #   3. fake SIGTERM -> fake SIGINT during cleanup  => must return 143 (SIGTERM)
+        # Every synthetic FD must be closed at most once with zero remaining open FDs.
+        sites = ("proc_open", "path_chain", "channel_connect", "peer_pidfd", "scm_rights", "pre_client")
+        orders = (
+            ("ki_then_sigterm", 128 + signal.SIGINT),
+            ("sigterm_then_ki", 128 + signal.SIGTERM),
+            ("sigterm_then_sigint", 128 + signal.SIGTERM),
+        )
+        for site in sites:
+            for order, expected_rc in orders:
+                with self.subTest(site=site, order=order):
+                    fake = _FakeDesktopOS()
+                    orig_close_fd = fake.close_fd
+                    orig_open = fake.open_path
+                    orig_fstatfs = fake.fstatfs_type
+                    close_counts: dict[int, int] = {}
+                    secondary_armed = False
+                    secondary_fired = False
+
+                    def raise_primary(f=fake, o=order):
+                        nonlocal secondary_armed
+                        secondary_armed = True
+                        if o == "ki_then_sigterm":
+                            raise KeyboardInterrupt()
+                        f.signal_handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+                    def trigger_secondary(f=fake, o=order):
+                        nonlocal secondary_fired
+                        if secondary_fired:
+                            return
+                        secondary_fired = True
+                        if o == "ki_then_sigterm":
+                            f.signal_handlers[signal.SIGTERM](signal.SIGTERM, None)
+                        elif o == "sigterm_then_ki":
+                            raise KeyboardInterrupt()
+                        else:
+                            f.signal_handlers[signal.SIGINT](signal.SIGINT, None)
+
+                    def wrapped_close_fd(fd: int, _orig=orig_close_fd):
+                        close_counts[fd] = close_counts.get(fd, 0) + 1
+                        ok = _orig(fd)
+                        if secondary_armed and not secondary_fired:
+                            trigger_secondary()
+                        return ok
+
+                    fake.close_fd = wrapped_close_fd  # type: ignore[method-assign]
+
+                    if site == "proc_open":
+                        def fail_proc(fd: int, _orig=orig_fstatfs, _f=fake):
+                            if _f.fd_path.get(fd) == "/proc":
+                                raise_primary()
+                            return _orig(fd)
+
+                        fake.fstatfs_type = fail_proc  # type: ignore[method-assign]
+                        rc = entry.run_desktop_entry((), os_port=fake)
+                    elif site == "path_chain":
+                        def fail_chain(name: str, flags: int, *, dir_fd=None, _orig=orig_open):
+                            if name == entry.SOCKET_LEAF:
+                                raise_primary()
+                            return _orig(name, flags, dir_fd=dir_fd)
+
+                        fake.open_path = fail_chain  # type: ignore[method-assign]
+                        rc = entry.run_desktop_entry((), os_port=fake)
+                    elif site == "channel_connect":
+                        def fail_connect(fd: int, _orig=orig_fstatfs, _f=fake):
+                            if fd == _f._pidfd:
+                                raise_primary()
+                            return _orig(fd)
+
+                        fake.fstatfs_type = fail_connect  # type: ignore[method-assign]
+                        rc = entry.run_desktop_entry((), os_port=fake)
+                    elif site == "peer_pidfd":
+                        def linux_peer_pidfd(_sock, _f=fake):
+                            pidfd = _f._alloc_fd("<pidfd>")
+                            mock_sock = MagicMock()
+                            mock_sock.getsockopt.return_value = struct.pack("=i", pidfd)
+                            with patch.object(os, "set_inheritable", side_effect=lambda _fd, _v: raise_primary()):
+                                return entry._LinuxOS.peer_pidfd(_f, mock_sock)  # type: ignore[arg-type]
+
+                        fake.peer_pidfd = linux_peer_pidfd  # type: ignore[method-assign]
+                        rc = entry.run_desktop_entry((), os_port=fake)
+                    elif site == "scm_rights":
+                        # Three unexpected received FDs: fault 1 on 1st close, fault 2 on 2nd close.
+                        r1 = fake._alloc_fd("<rights-1>")
+                        r2 = fake._alloc_fd("<rights-2>")
+                        r3 = fake._alloc_fd("<rights-3>")
+                        rights_closed: list[int] = []
+
+                        def rights_close_fd(fd: int, _orig=orig_close_fd, _r=(r1, r2, r3)):
+                            close_counts[fd] = close_counts.get(fd, 0) + 1
+                            ok = _orig(fd)
+                            if fd in _r:
+                                rights_closed.append(fd)
+                                if fd == _r[0]:
+                                    raise_primary()
+                                elif fd == _r[1]:
+                                    trigger_secondary()
+                            return ok
+
+                        fake.close_fd = rights_close_fd  # type: ignore[method-assign]
+
+                        def linux_recv(_sock, max_bytes, _f=fake, _r=(r1, r2, r3)):
+                            mock_sock = MagicMock()
+                            mock_sock.recvmsg.return_value = (
+                                b"x",
+                                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("=3i", *_r))],
+                                0,
+                                None,
+                            )
+                            return entry._LinuxOS.recv_seqpacket(_f, mock_sock, max_bytes)  # type: ignore[arg-type]
+
+                        fake.recv_seqpacket = linux_recv  # type: ignore[method-assign]
+                        rc = entry.run_desktop_entry((), os_port=fake)
+                        self.assertEqual(rights_closed, [r1, r2, r3])
+                    else:  # pre_client
+                        with patch.object(entry, "DesktopInteractionClient", side_effect=lambda _c, _t: raise_primary()):
+                            rc = entry.run_desktop_entry((), os_port=fake)
+
+                    self.assertEqual(rc, expected_rc)
+                    self.assertTrue(secondary_fired)
+                    self.assertEqual(fake.open_fds, {0, 1, 2})
+                    self.assertTrue(all(count == 1 for count in close_counts.values()), close_counts)
+
+    def test_silent_ordinary_failures_recursion_poll_register_unknown_signal_and_main_guard(self):
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        # 1. Malformed nested JSON and explicitly injected parser RecursionError both raise DesktopEntryRefused.
+        for payload in (b"[" * 1000, b"{" * 500 + b"}" * 500):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                entry.parse_static_anchor(payload)
+        with patch.object(entry.json, "loads", side_effect=RecursionError("depth")):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                entry.parse_static_anchor(_FakeDesktopOS.VALID_ANCHOR_BYTES)
+
+        # 2. C-installed signal handler (getsignal returns None) refused without mutating signal.
+        fake_c_sig = _FakeDesktopOS()
+        fake_c_sig.signal_handlers[signal.SIGTTIN] = None
+        set_calls: list[int] = []
+        orig_set = fake_c_sig.setsignal
+
+        def track_set(sig, h):
+            set_calls.append(sig)
+            return orig_set(sig, h)
+
+        fake_c_sig.setsignal = track_set  # type: ignore[method-assign]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_c_sig), entry.EXIT_REFUSED)
+        self.assertEqual(set_calls, [])
+        self.assertEqual(fake_c_sig.open_fds, {0, 1, 2})
+
+        # 3. Unexpected RuntimeError inside run_desktop_entry returns silent 64 (or 128+first_signal).
+        fake_err = _FakeDesktopOS()
+        with patch.object(fake_err, "boottime_ns", side_effect=RuntimeError("unexpected")):
+            self.assertEqual(entry.run_desktop_entry((), os_port=fake_err), entry.EXIT_REFUSED)
+        self.assertEqual(fake_err.open_fds, {0, 1, 2})
+
+        # 4. main() maps escaped DesktopEntryInterrupted, KeyboardInterrupt, and Exception silently.
+        with patch.object(entry, "run_desktop_entry", side_effect=entry.DesktopEntryInterrupted(signal.SIGTTOU)):
+            self.assertEqual(entry.main(["oc-sandbox"]), 128 + signal.SIGTTOU)
+        with patch.object(entry, "run_desktop_entry", side_effect=KeyboardInterrupt):
+            self.assertEqual(entry.main(["oc-sandbox"]), 128 + signal.SIGINT)
+        with patch.object(entry, "run_desktop_entry", side_effect=RuntimeError("boom")):
+            self.assertEqual(entry.main(["oc-sandbox"]), entry.EXIT_REFUSED)
+
+    def test_pre_dispatch_rechecks_block_connect_and_render_on_drift_deadline_and_signals(self):
+        import select
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        raw_disp, _content, expected_ack = self._sample_display_packet()
+
+        # 1. Foreground drift, deadline equality, and signal-state/interruption changes during
+        # socket chain or create_seqpacket must make ZERO connect_nonblocking attempts with
+        # exact-once cleanup and preserved chronological precedence.
+        for case_name in (
+            "foreground_drift_during_create_seqpacket",
+            "deadline_equality_during_create_seqpacket",
+            "foreground_drift_during_socket_chain",
+            "deadline_equality_during_socket_chain",
+            "job_control_masked_during_create_seqpacket",
+            "pending_sigint_during_create_seqpacket_beats_ordinary_drift_and_deadline",
+            "ki_during_pre_connect_recheck_beats_secondary_sigterm",
+        ):
+            with self.subTest(pre_connect_case=case_name):
+                fake = _FakeDesktopOS()
+                bootstrap_start_ns = fake.time_ns
+                bootstrap_deadline_ns = bootstrap_start_ns + entry.BOOTSTRAP_BUDGET_NS
+                orig_create = fake.create_seqpacket
+                orig_open = fake.open_path
+                orig_tcgetpgrp = fake.tcgetpgrp
+                created = False
+                ki_raised = False
+
+                if case_name == "foreground_drift_during_create_seqpacket":
+                    def wrapped_create(_orig=orig_create, _f=fake):
+                        sock = _orig()
+                        _f.tcgetpgrp_overrides[0] = _f.pgrp + 1
+                        return sock
+
+                    fake.create_seqpacket = wrapped_create  # type: ignore[method-assign]
+                    expected_rc = entry.EXIT_REFUSED
+                elif case_name == "deadline_equality_during_create_seqpacket":
+                    def wrapped_create(_orig=orig_create, _f=fake, _dl=bootstrap_deadline_ns):
+                        sock = _orig()
+                        _f.time_ns = _dl
+                        return sock
+
+                    fake.create_seqpacket = wrapped_create  # type: ignore[method-assign]
+                    expected_rc = entry.EXIT_REFUSED
+                elif case_name == "foreground_drift_during_socket_chain":
+                    def wrapped_open(name, flags, *, dir_fd=None, _orig=orig_open, _f=fake):
+                        fd = _orig(name, flags, dir_fd=dir_fd)
+                        if name == entry.SOCKET_LEAF:
+                            _f.tcgetpgrp_overrides[0] = _f.pgrp + 1
+                        return fd
+
+                    fake.open_path = wrapped_open  # type: ignore[method-assign]
+                    expected_rc = entry.EXIT_REFUSED
+                elif case_name == "deadline_equality_during_socket_chain":
+                    def wrapped_open(name, flags, *, dir_fd=None, _orig=orig_open, _f=fake, _dl=bootstrap_deadline_ns):
+                        fd = _orig(name, flags, dir_fd=dir_fd)
+                        if name == entry.SOCKET_LEAF:
+                            _f.time_ns = _dl
+                        return fd
+
+                    fake.open_path = wrapped_open  # type: ignore[method-assign]
+                    expected_rc = entry.EXIT_REFUSED
+                elif case_name == "job_control_masked_during_create_seqpacket":
+                    def wrapped_create(_orig=orig_create, _f=fake):
+                        sock = _orig()
+                        _f.blocked_signals.add(signal.SIGTSTP)
+                        return sock
+
+                    fake.create_seqpacket = wrapped_create  # type: ignore[method-assign]
+                    expected_rc = entry.EXIT_REFUSED
+                elif case_name == "pending_sigint_during_create_seqpacket_beats_ordinary_drift_and_deadline":
+                    def wrapped_create(_orig=orig_create, _f=fake, _dl=bootstrap_deadline_ns):
+                        sock = _orig()
+                        _f._on_interrupt(KeyboardInterrupt())
+                        _f.tcgetpgrp_overrides[0] = _f.pgrp + 1
+                        _f.time_ns = _dl
+                        return sock
+
+                    fake.create_seqpacket = wrapped_create  # type: ignore[method-assign]
+                    expected_rc = 128 + signal.SIGINT
+                else:
+                    def wrapped_create(_orig=orig_create):
+                        nonlocal created
+                        sock = _orig()
+                        created = True
+                        return sock
+
+                    def wrapped_tcgetpgrp(fd, _orig=orig_tcgetpgrp):
+                        nonlocal ki_raised
+                        if created and not ki_raised:
+                            ki_raised = True
+                            raise KeyboardInterrupt()
+                        return _orig(fd)
+
+                    orig_close_socket = fake.close_socket
+
+                    def wrapped_close_socket(sock, _orig=orig_close_socket, _f=fake):
+                        ok = _orig(sock)
+                        _f.signal_handlers[signal.SIGTERM](signal.SIGTERM, None)
+                        return ok
+
+                    fake.create_seqpacket = wrapped_create  # type: ignore[method-assign]
+                    fake.tcgetpgrp = wrapped_tcgetpgrp  # type: ignore[method-assign]
+                    fake.close_socket = wrapped_close_socket  # type: ignore[method-assign]
+                    expected_rc = 128 + signal.SIGINT
+
+                rc = entry.run_desktop_entry((), os_port=fake)
+                self.assertEqual(rc, expected_rc)
+                self.assertEqual([c for c in fake.calls if c[0] == "connect"], [])
+                self.assertEqual(fake.socket_closes, 1)
+                self.assertEqual(len(fake.closed_fds), len(set(fake.closed_fds)))
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 2. Same bug class in _TerminalSession.render_display: foreground drift occurring during
+        # check_channel() (socket-chain re-verification) must block tcflush_input / write_fd.
+        for stage in ("before_pre_flush", "before_write"):
+            with self.subTest(render_recheck_stage=stage):
+                fake = _FakeDesktopOS()
+                fake.recv_queue = [(raw_disp, False, 0)]
+                orig_recv = fake.recv_seqpacket
+                orig_poll = fake.poll_fd
+                orig_peer_cred = fake.peer_cred
+                recv_done = False
+                post_recv_creds = 0
+                poll_done = False
+                drifted = False
+
+                if stage == "before_pre_flush":
+                    def track_recv(sock, max_bytes, _orig=orig_recv):
+                        nonlocal recv_done
+                        res = _orig(sock, max_bytes)
+                        recv_done = True
+                        return res
+
+                    fake.recv_seqpacket = track_recv  # type: ignore[method-assign]
+                else:
+                    def track_poll(fd, events, timeout_ms, _orig=orig_poll, _f=fake):
+                        nonlocal poll_done
+                        res = _orig(fd, events, timeout_ms)
+                        if fd == _f.tty_fd_num and res != 0:
+                            poll_done = True
+                        return res
+
+                    fake.poll_fd = track_poll  # type: ignore[method-assign]
+
+                def drift_during_channel_check(sock, _orig=orig_peer_cred, _f=fake, _st=stage):
+                    nonlocal post_recv_creds, drifted
+                    val = _orig(sock)
+                    if _st == "before_pre_flush" and recv_done and not drifted:
+                        post_recv_creds += 1
+                        # 1st peer_cred after recv_seqpacket is recv_record's post-recv verify;
+                        # 2nd is render_display's pre-flush check_channel().
+                        if post_recv_creds == 2:
+                            drifted = True
+                            _f.tcgetpgrp_overrides[0] = _f.pgrp + 1
+                    elif _st == "before_write" and poll_done and not drifted:
+                        drifted = True
+                        _f.tcgetpgrp_overrides[0] = _f.pgrp + 1
+                    return val
+
+                fake.peer_cred = drift_during_channel_check  # type: ignore[method-assign]
+                rc = entry.run_desktop_entry((), os_port=fake)
+                self.assertEqual(rc, entry.EXIT_REFUSED)
+                self.assertTrue(drifted)
+                if stage == "before_pre_flush":
+                    self.assertEqual(fake.tty_flushes, 0)
+                self.assertEqual(fake.tty_writes, [])
+                self.assertEqual(len(fake.closed_fds), len(set(fake.closed_fds)))
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+        # 3. Healthy control: clock strictly before deadline and intact foreground during
+        # create_seqpacket proceeds to exactly one connect and completes cleanly.
+        fake_ok = _FakeDesktopOS()
+        fake_ok.time_step_ns = 1
+        bootstrap_start_ns = fake_ok.time_ns
+        fake_ok.recv_queue = [
+            (raw_disp, False, 0),
+            (b"\x01\x04\x00", False, 0),
+            (b"", False, 0),
+        ]
+        fake_ok.queued_poll_event = select.POLLIN | select.POLLHUP
+        orig_ok_create = fake_ok.create_seqpacket
+
+        def healthy_create(_orig=orig_ok_create, _f=fake_ok, _start=bootstrap_start_ns):
+            sock = _orig()
+            _f.time_ns = _start + entry.BOOTSTRAP_BUDGET_NS - 10_000_000
+            return sock
+
+        fake_ok.create_seqpacket = healthy_create  # type: ignore[method-assign]
+        rc_ok = entry.run_desktop_entry(
+            (),
+            os_port=fake_ok,
+            lifecycle_driver=lambda _ch, _term: fake_ok.time_ns + 10_000_000,
+        )
+        self.assertEqual(rc_ok, entry.EXIT_OK)
+        self.assertEqual(
+            [c for c in fake_ok.calls if c[0] == "connect"],
+            [("connect", entry.SOCKET_PATH)],
+        )
+        self.assertEqual(fake_ok.sent_records, [entry.START_RECORD, expected_ack])
+        self.assertEqual(fake_ok.socket_closes, 1)
+        self.assertEqual(len(fake_ok.closed_fds), len(set(fake_ok.closed_fds)))
+        self.assertEqual(fake_ok.open_fds, {0, 1, 2})
+
+    def test_fatal_teardown_preservation_and_selinux_type_guards(self):
+        import signal
+        import socket
+        import stat as _stat
+        import struct
+        from unittest.mock import MagicMock
+        from oc_providers import ordinary_desktop_entry as entry
+
+        class _SubStr(str):
+            pass
+
+        class _CustomFatal(BaseException):
+            pass
+
+        # 1. _valid_selinux_context rejects non-str and str subclasses while accepting exact str,
+        # and parse_static_anchor continues to refuse ValueError/UnicodeDecodeError/RecursionError.
+        valid_ctx = f"system_u:system_r:{entry.NODE_CONTEXT_TYPE}:s0"
+        self.assertFalse(entry._valid_selinux_context(None, entry.NODE_CONTEXT_TYPE))
+        self.assertFalse(entry._valid_selinux_context(123, entry.NODE_CONTEXT_TYPE))
+        self.assertFalse(entry._valid_selinux_context(valid_ctx.encode("ascii"), entry.NODE_CONTEXT_TYPE))
+        self.assertFalse(entry._valid_selinux_context(_SubStr(valid_ctx), entry.NODE_CONTEXT_TYPE))
+        self.assertTrue(entry._valid_selinux_context(valid_ctx, entry.NODE_CONTEXT_TYPE))
+        for bad_err in (
+            ValueError("bad"),
+            UnicodeDecodeError("ascii", b"\xff", 0, 1, "bad"),
+            RecursionError("deep"),
+        ):
+            with patch.object(entry.json, "loads", side_effect=bad_err):
+                with self.assertRaises(entry.DesktopEntryRefused):
+                    entry.parse_static_anchor(_FakeDesktopOS.VALID_ANCHOR_BYTES)
+
+        # 2. _SignalGuard.restore finishes every signal restoration and propagates first fatal BaseException.
+        for first_exc, second_exc in (
+            (SystemExit(71), SystemExit(72)),
+            (_CustomFatal("sig-first"), _CustomFatal("sig-second")),
+        ):
+            fake_sig = _FakeDesktopOS()
+            guard = entry._SignalGuard(fake_sig)
+            guard.install()
+            orig_set = fake_sig.setsignal
+            restored: list[int] = []
+
+            def fault_restore(sig, handler, _orig=orig_set, _e1=first_exc, _e2=second_exc, _log=restored):
+                _log.append(sig)
+                if sig == signal.SIGTSTP:
+                    raise _e1
+                if sig == signal.SIGTTOU:
+                    raise _e2
+                return _orig(sig, handler)
+
+            fake_sig.setsignal = fault_restore  # type: ignore[method-assign]
+            with self.assertRaises(type(first_exc)) as caught:
+                guard.restore()
+            self.assertIs(caught.exception, first_exc)
+            self.assertEqual(restored, list(reversed(entry.CATCH_SIGNALS)))
+            self.assertFalse(guard._teardown)
+            self.assertEqual(fake_sig.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+
+        # 3. _SignalGuard.install preserves primary fatal BaseException when rollback hits secondary SystemExit.
+        fake_inst = _FakeDesktopOS()
+        guard_inst = entry._SignalGuard(fake_inst)
+        orig_inst_set = fake_inst.setsignal
+        primary_inst = _CustomFatal("install-primary")
+        inst_calls = 0
+        inst_restored: list[int] = []
+
+        def fault_inst(sig, handler, _orig=orig_inst_set):
+            nonlocal inst_calls
+            if handler != signal.SIG_DFL:
+                inst_calls += 1
+                if inst_calls == 4:
+                    raise primary_inst
+                return _orig(sig, handler)
+            inst_restored.append(sig)
+            if sig == signal.SIGTSTP:
+                raise SystemExit(73)
+            return _orig(sig, handler)
+
+        fake_inst.setsignal = fault_inst  # type: ignore[method-assign]
+        with self.assertRaises(_CustomFatal) as caught_inst:
+            guard_inst.install()
+        self.assertIs(caught_inst.exception, primary_inst)
+        self.assertEqual(inst_restored, [signal.SIGCONT, signal.SIGTSTP, signal.SIGTTOU, signal.SIGTTIN])
+        self.assertEqual(fake_inst.signal_handlers[signal.SIGTTIN], signal.SIG_DFL)
+
+        # 4. _dispose_fds closes all remaining FDs and propagates first fatal BaseException,
+        # including when an earlier FD raised KeyboardInterrupt.
+        port_fd = entry._LinuxOS()
+        closed_fds: list[int] = []
+        first_fd_exc = SystemExit(81)
+
+        def fault_close_fd(fd: int) -> bool:
+            closed_fds.append(fd)
+            if fd == 11:
+                raise first_fd_exc
+            if fd == 12:
+                raise _CustomFatal("second-fd")
+            return True
+
+        with patch.object(port_fd, "close_fd", side_effect=fault_close_fd):
+            with self.assertRaises(SystemExit) as caught_fd:
+                entry._dispose_fds(port_fd, [11, 12, 13])
+            self.assertIs(caught_fd.exception, first_fd_exc)
+        self.assertEqual(closed_fds, [11, 12, 13])
+
+        ki_then_fatal_fds: list[int] = []
+        ki_recorded: list[BaseException] = []
+        port_fd._on_interrupt = ki_recorded.append
+        fatal_after_ki = SystemExit(810)
+
+        def fault_ki_then_fatal(fd: int) -> bool:
+            ki_then_fatal_fds.append(fd)
+            if fd == 21:
+                raise KeyboardInterrupt()
+            if fd == 22:
+                raise fatal_after_ki
+            return True
+
+        with patch.object(port_fd, "close_fd", side_effect=fault_ki_then_fatal):
+            with self.assertRaises(SystemExit) as caught_kf:
+                entry._dispose_fds(port_fd, [21, 22, 23])
+            self.assertIs(caught_kf.exception, fatal_after_ki)
+        port_fd._on_interrupt = None
+        self.assertEqual(ki_then_fatal_fds, [21, 22, 23])
+        self.assertTrue(any(isinstance(e, KeyboardInterrupt) for e in ki_recorded))
+
+        # 5. recv_seqpacket SCM_RIGHTS disposal closes every FD once:
+        # - non-fatal primary + fatal secondary => fatal propagates (never swallowed into 128+sig)
+        # - fatal primary + fatal secondary => primary fatal identity preserved
+        for first_r, second_r, expected_r in (
+            (entry.DesktopEntryInterrupted(signal.SIGTTIN), SystemExit(82), None),
+            (_CustomFatal("rights-first"), SystemExit(83), "first"),
+        ):
+            mock_sock = MagicMock()
+            mock_sock.recvmsg.return_value = (
+                b"z",
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("=3i", 61, 62, 63))],
+                0,
+                None,
+            )
+            r_closed: list[int] = []
+
+            def fault_rights(fd: int, _e1=first_r, _e2=second_r, _log=r_closed) -> bool:
+                _log.append(fd)
+                if fd == 61:
+                    raise _e1
+                if fd == 62:
+                    raise _e2
+                return True
+
+            expected_exc = first_r if expected_r == "first" else second_r
+            with patch.object(port_fd, "close_fd", side_effect=fault_rights):
+                with self.assertRaises(type(expected_exc)) as caught_r:
+                    port_fd.recv_seqpacket(mock_sock, 8)
+                self.assertIs(caught_r.exception, expected_exc)
+            self.assertEqual(r_closed, [61, 62, 63])
+
+        # 6. DesktopChannel.verify_current path-swap closes fresh_fds:
+        # - non-fatal DesktopEntryRefused + secondary SystemExit => SystemExit propagates
+        # - non-fatal DesktopEntryRefused + secondary KeyboardInterrupt => DesktopEntryRefused preserved
+        # - primary _CustomFatal + secondary SystemExit => primary _CustomFatal preserved
+        for mode in ("refused_then_fatal", "refused_then_ki", "fatal_then_fatal"):
+            fake_vc = _FakeDesktopOS()
+            clock_vc = entry._MonotonicClock(fake_vc.boottime_ns)
+            sig_vc = entry._SignalGuard(fake_vc)
+            sig_vc.install()
+            proc_vc = entry._ProcAnchor.open(fake_vc)
+            anchor_vc = entry.read_anchored_static_anchor(fake_vc, proc_vc)
+            term_vc = entry._TerminalSession.open(fake_vc, proc_vc, clock_vc, sig_vc)
+            chan_vc = entry.DesktopChannel.connect(
+                fake_vc, proc_vc, clock_vc, sig_vc, anchor_vc, term_vc,
+                fake_vc.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+            )
+            orig_vc_open = fake_vc.open_path
+            vc_armed = False
+
+            def swap_sock_on_reopen(name: str, flags: int, *, dir_fd: int | None = None, _f=fake_vc, _orig=orig_vc_open):
+                nonlocal vc_armed
+                if name == entry.SOCKET_LEAF:
+                    vc_armed = True
+                    _f.stats[entry.SOCKET_PATH] = _FakeStat(
+                        dev=40,
+                        ino=999999,
+                        mode=_stat.S_IFSOCK | 0o620,
+                        uid=0,
+                        gid=1042,
+                        nlink=1,
+                    )
+                return _orig(name, flags, dir_fd=dir_fd)
+
+            orig_vc_close = fake_vc.close_fd
+            vc_raised = False
+            vc_sec_exc: BaseException = KeyboardInterrupt() if mode == "refused_then_ki" else SystemExit(84)
+
+            def vc_close_fd(fd: int, _f=fake_vc, _orig=orig_vc_close, _sec=vc_sec_exc) -> bool:
+                nonlocal vc_raised
+                path_for_fd = _f.fd_path.get(fd)
+                ok = _orig(fd)
+                if vc_armed and not vc_raised and path_for_fd == entry.SOCKET_PATH:
+                    vc_raised = True
+                    raise _sec
+                return ok
+
+            fake_vc.open_path = swap_sock_on_reopen  # type: ignore[method-assign]
+            fake_vc.close_fd = vc_close_fd  # type: ignore[method-assign]
+            if mode == "fatal_then_fatal":
+                vc_primary = _CustomFatal("verify-primary")
+                orig_require = entry._require
+                with patch.object(entry, "_require", side_effect=lambda cond, _orig=orig_require: (_ for _ in ()).throw(vc_primary) if vc_armed else _orig(cond)):
+                    with self.assertRaises(_CustomFatal) as caught_vc:
+                        chan_vc.verify_current()
+                    self.assertIs(caught_vc.exception, vc_primary)
+            elif mode == "refused_then_fatal":
+                with self.assertRaises(SystemExit) as caught_vc:
+                    chan_vc.verify_current()
+                self.assertIs(caught_vc.exception, vc_sec_exc)
+            else:
+                with self.assertRaises(entry.DesktopEntryRefused):
+                    chan_vc.verify_current()
+            self.assertTrue(vc_raised)
+            fake_vc.open_path = orig_vc_open  # type: ignore[method-assign]
+            fake_vc.close_fd = orig_vc_close  # type: ignore[method-assign]
+            chan_vc.close()
+            term_vc.close()
+            proc_vc.close()
+            sig_vc.restore()
+            self.assertEqual(fake_vc.open_fds, {0, 1, 2})
+
+        # 6b. Partial connect rollback:
+        # - primary _CustomFatal + secondary SystemExit in close_socket => preserves primary & closes all FDs
+        # - non-fatal refusal + fatal pidfd/sock/channel disposal => closes all remaining FDs & propagates fatal
+        # - non-fatal refusal + KeyboardInterrupt in close_socket => records sticky SIGINT (exit 130)
+        fake_pc = _FakeDesktopOS()
+        clock_pc = entry._MonotonicClock(fake_pc.boottime_ns)
+        sig_pc = entry._SignalGuard(fake_pc)
+        sig_pc.install()
+        proc_pc = entry._ProcAnchor.open(fake_pc)
+        anchor_pc = entry.read_anchored_static_anchor(fake_pc, proc_pc)
+        term_pc = entry._TerminalSession.open(fake_pc, proc_pc, clock_pc, sig_pc)
+        pc_primary = _CustomFatal("connect-primary")
+        orig_pc_fstatfs = fake_pc.fstatfs_type
+        pc_sock_hook_ran = False
+
+        def fail_pc_pidfd(fd: int, _orig=orig_pc_fstatfs, _f=fake_pc):
+            if fd == _f._pidfd:
+                raise pc_primary
+            return _orig(fd)
+
+        def pc_close_sock(_f):
+            nonlocal pc_sock_hook_ran
+            pc_sock_hook_ran = True
+            raise SystemExit(840)
+
+        fake_pc.fstatfs_type = fail_pc_pidfd  # type: ignore[method-assign]
+        fake_pc.on_close_socket = pc_close_sock
+        with self.assertRaises(_CustomFatal) as caught_pc:
+            entry.DesktopChannel.connect(
+                fake_pc, proc_pc, clock_pc, sig_pc, anchor_pc, term_pc,
+                fake_pc.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+            )
+        self.assertIs(caught_pc.exception, pc_primary)
+        self.assertTrue(pc_sock_hook_ran)
+        if fake_pc._sock is not None:
+            fake_pc.open_fds.discard(fake_pc._sock._fd)
+        term_pc.close()
+        proc_pc.close()
+        sig_pc.restore()
+        self.assertEqual(fake_pc.open_fds, {0, 1, 2})
+
+        # Also cover primary fatal before socket creation (sock is None) and after channel creation (channel is not None).
+        for fatal_stage in ("before_sock", "after_channel"):
+            fake_ps = _FakeDesktopOS()
+            clock_ps = entry._MonotonicClock(fake_ps.boottime_ns)
+            sig_ps = entry._SignalGuard(fake_ps)
+            sig_ps.install()
+            proc_ps = entry._ProcAnchor.open(fake_ps)
+            anchor_ps = entry.read_anchored_static_anchor(fake_ps, proc_ps)
+            term_ps = entry._TerminalSession.open(fake_ps, proc_ps, clock_ps, sig_ps)
+            ps_primary = _CustomFatal(f"connect-{fatal_stage}")
+            if fatal_stage == "before_sock":
+                fake_ps.create_seqpacket = lambda _e=ps_primary: (_ for _ in ()).throw(_e)  # type: ignore[method-assign]
+            else:
+                ps_hits = 0
+
+                def fail_after_channel(_f, _e=ps_primary):
+                    nonlocal ps_hits
+                    ps_hits += 1
+                    if ps_hits == 2:
+                        raise _e
+
+                fake_ps.on_verify_hook = fail_after_channel
+                fake_ps.on_close_socket = lambda _f: (_ for _ in ()).throw(SystemExit(845))
+            with self.assertRaises(_CustomFatal) as caught_ps:
+                entry.DesktopChannel.connect(
+                    fake_ps, proc_ps, clock_ps, sig_ps, anchor_ps, term_ps,
+                    fake_ps.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+                )
+            self.assertIs(caught_ps.exception, ps_primary)
+            if fatal_stage == "after_channel" and fake_ps._sock is not None:
+                fake_ps.open_fds.discard(fake_ps._sock._fd)
+            term_ps.close()
+            proc_ps.close()
+            sig_ps.restore()
+            self.assertEqual(fake_ps.open_fds, {0, 1, 2})
+
+        for pc_fault_target in ("pidfd", "sock", "channel"):
+            fake_pn = _FakeDesktopOS()
+            clock_pn = entry._MonotonicClock(fake_pn.boottime_ns)
+            sig_pn = entry._SignalGuard(fake_pn)
+            sig_pn.install()
+            proc_pn = entry._ProcAnchor.open(fake_pn)
+            anchor_pn = entry.read_anchored_static_anchor(fake_pn, proc_pn)
+            term_pn = entry._TerminalSession.open(fake_pn, proc_pn, clock_pn, sig_pn)
+            pn_fatal = SystemExit(841)
+            if pc_fault_target == "channel":
+                pn_hits = 0
+
+                def fail_pn_channel(_f):
+                    nonlocal pn_hits
+                    pn_hits += 1
+                    if pn_hits == 2:
+                        raise entry.DesktopEntryRefused()
+
+                fake_pn.on_verify_hook = fail_pn_channel
+                fake_pn.on_close_socket = lambda _f, _e=pn_fatal: (_ for _ in ()).throw(_e)
+            else:
+                orig_pn_fstatfs = fake_pn.fstatfs_type
+                fake_pn.fstatfs_type = lambda fd, _o=orig_pn_fstatfs, _f=fake_pn: (  # type: ignore[method-assign]
+                    (_ for _ in ()).throw(entry.DesktopEntryRefused()) if fd == _f._pidfd else _o(fd)
+                )
+                if pc_fault_target == "pidfd":
+                    orig_pn_close = fake_pn.close_fd
+                    fake_pn.close_fd = lambda fd, _o=orig_pn_close, _f=fake_pn, _e=pn_fatal: (  # type: ignore[method-assign]
+                        (_o(fd), (_ for _ in ()).throw(_e))[1] if fd == _f._pidfd else _o(fd)
+                    )
+                else:
+                    fake_pn.on_close_socket = lambda _f, _e=pn_fatal: (_ for _ in ()).throw(_e)
+            with self.assertRaises(SystemExit) as caught_pn:
+                entry.DesktopChannel.connect(
+                    fake_pn, proc_pn, clock_pn, sig_pn, anchor_pn, term_pn,
+                    fake_pn.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+                )
+            self.assertIs(caught_pn.exception, pn_fatal)
+            if pc_fault_target in ("sock", "channel") and fake_pn._sock is not None:
+                fake_pn.open_fds.discard(fake_pn._sock._fd)
+            term_pn.close()
+            proc_pn.close()
+            sig_pn.restore()
+            self.assertEqual(fake_pn.open_fds, {0, 1, 2})
+
+        # Partial connect non-fatal refusal + KeyboardInterrupt in close_socket latches sticky SIGINT (130).
+        fake_pki = _FakeDesktopOS()
+        orig_pki_fstatfs = fake_pki.fstatfs_type
+        fake_pki.fstatfs_type = lambda fd, _o=orig_pki_fstatfs, _f=fake_pki: (  # type: ignore[method-assign]
+            (_ for _ in ()).throw(entry.DesktopEntryRefused()) if fd == _f._pidfd else _o(fd)
+        )
+        fake_pki.on_close_socket = lambda _f: (_ for _ in ()).throw(KeyboardInterrupt())
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_pki), 128 + signal.SIGINT)
+        if fake_pki._sock is not None:
+            fake_pki.open_fds.discard(fake_pki._sock._fd)
+        self.assertEqual(fake_pki.open_fds, {0, 1, 2})
+
+        # await_final_disposition close_socket KeyboardInterrupt latches sticky SIGINT (130), not 64.
+        raw_disp_ki, _, _ = self._sample_display_packet()
+        fake_final_ki = _FakeDesktopOS()
+        fake_final_ki.recv_queue = [(raw_disp_ki, False, 0), (entry.FINAL_COMPLETED, False, 0)]
+        fake_final_ki.queued_poll_event = 0x001
+        fake_final_ki.on_close_socket = lambda _f: (_ for _ in ()).throw(KeyboardInterrupt())
+        rc_final_ki = entry.run_desktop_entry(
+            (),
+            os_port=fake_final_ki,
+            lifecycle_driver=lambda _ch, _term: fake_final_ki.time_ns + 10_000_000,
+        )
+        self.assertEqual(rc_final_ki, 128 + signal.SIGINT)
+        if fake_final_ki._sock is not None:
+            fake_final_ki.open_fds.discard(fake_final_ki._sock._fd)
+        self.assertEqual(fake_final_ki.open_fds, {0, 1, 2})
+
+        # 6c. Raw-FD helpers (_read_fdinfo_from, _ProcAnchor.verify, read_anchored_static_anchor recheck_fd)
+        # preserve primary fatal BaseException and KI->SIGTERM precedence when close_fd faults.
+        fake_raw = _FakeDesktopOS()
+        proc_raw = entry._ProcAnchor.open(fake_raw)
+        raw_fatal = _CustomFatal("fdinfo-primary")
+        orig_raw_close = fake_raw.close_fd
+        raw_closed_faulted = False
+
+        def raw_close_fault(fd: int) -> bool:
+            nonlocal raw_closed_faulted
+            ok = orig_raw_close(fd)
+            if not raw_closed_faulted:
+                raw_closed_faulted = True
+                raise SystemExit(842)
+            return ok
+
+        fake_raw.close_fd = raw_close_fault  # type: ignore[method-assign]
+        with patch.object(fake_raw, "read_bounded", side_effect=raw_fatal):
+            with self.assertRaises(_CustomFatal) as caught_raw:
+                entry._ProcAnchor._read_fdinfo_from(fake_raw, proc_raw._fd, proc_raw._fd)  # type: ignore[arg-type]
+            self.assertIs(caught_raw.exception, raw_fatal)
+        self.assertTrue(raw_closed_faulted)
+        fake_raw.close_fd = orig_raw_close  # type: ignore[method-assign]
+
+        # _ProcAnchor.verify: primary fatal preserved when reopen close_fd raises secondary SystemExit.
+        verify_fatal = _CustomFatal("verify-reopen-primary")
+        verify_reopen_closed = False
+
+        def verify_close_fault(fd: int) -> bool:
+            nonlocal verify_reopen_closed
+            path_for_fd = fake_raw.fd_path.get(fd)
+            ok = orig_raw_close(fd)
+            if path_for_fd == "/proc" and not verify_reopen_closed:
+                verify_reopen_closed = True
+                raise SystemExit(843)
+            return ok
+
+        fake_raw.close_fd = verify_close_fault  # type: ignore[method-assign]
+        with patch.object(entry._ProcAnchor, "_read_fdinfo_from", side_effect=verify_fatal):
+            with self.assertRaises(_CustomFatal) as caught_vrf:
+                proc_raw.verify()
+            self.assertIs(caught_vrf.exception, verify_fatal)
+        self.assertTrue(verify_reopen_closed)
+        fake_raw.close_fd = orig_raw_close  # type: ignore[method-assign]
+
+        # read_anchored_static_anchor recheck_fd: KI->SIGTERM during recheck_fd close_fd preserves SIGINT (130).
+        fake_rk = _FakeDesktopOS()
+        orig_rk_open = fake_rk.open_path
+        orig_rk_close = fake_rk.close_fd
+        rk_recheck_fd: int | None = None
+        rk_sigterm_fired = False
+
+        def rk_open(name: str, flags: int, *, dir_fd: int | None = None):
+            nonlocal rk_recheck_fd
+            fd = orig_rk_open(name, flags, dir_fd=dir_fd)
+            if name == "interaction-v1.json" and (flags & entry.os.O_PATH):
+                rk_recheck_fd = fd
+            return fd
+
+        orig_rk_fstat = fake_rk.fstat
+
+        def rk_fstat(fd: int):
+            if rk_recheck_fd is not None and fd == rk_recheck_fd:
+                raise KeyboardInterrupt()
+            return orig_rk_fstat(fd)
+
+        def rk_close(fd: int) -> bool:
+            nonlocal rk_sigterm_fired
+            ok = orig_rk_close(fd)
+            if rk_recheck_fd is not None and fd == rk_recheck_fd and not rk_sigterm_fired:
+                rk_sigterm_fired = True
+                fake_rk.signal_handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return ok
+
+        fake_rk.open_path = rk_open  # type: ignore[method-assign]
+        fake_rk.fstat = rk_fstat  # type: ignore[method-assign]
+        fake_rk.close_fd = rk_close  # type: ignore[method-assign]
+        self.assertEqual(entry.run_desktop_entry((), os_port=fake_rk), 128 + signal.SIGINT)
+        self.assertTrue(rk_sigterm_fired)
+        self.assertEqual(fake_rk.open_fds, {0, 1, 2})
+
+        proc_raw.close()
+        self.assertEqual(fake_raw.open_fds, {0, 1, 2})
+
+        # 7. DesktopChannel.close and DesktopInteractionClient.close finish remaining disposals,
+        # propagate fatal BaseException, and stay idempotent on second close() / restore().
+        fake_ch = _FakeDesktopOS()
+        clock_ch = entry._MonotonicClock(fake_ch.boottime_ns)
+        sig_ch = entry._SignalGuard(fake_ch)
+        sig_ch.install()
+        proc_ch = entry._ProcAnchor.open(fake_ch)
+        anchor_ch = entry.read_anchored_static_anchor(fake_ch, proc_ch)
+        term_ch = entry._TerminalSession.open(fake_ch, proc_ch, clock_ch, sig_ch)
+        chan_ch = entry.DesktopChannel.connect(
+            fake_ch, proc_ch, clock_ch, sig_ch, anchor_ch, term_ch,
+            fake_ch.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+        )
+        chan_exc = SystemExit(85)
+        fake_ch.on_close_socket = lambda _f: (_ for _ in ()).throw(chan_exc)
+        with self.assertRaises(SystemExit) as caught_ch:
+            chan_ch.close()
+        self.assertIs(caught_ch.exception, chan_exc)
+        closed_after_first = list(fake_ch.closed_fds)
+        self.assertTrue(chan_ch.close())
+        self.assertEqual(fake_ch.closed_fds, closed_after_first)
+        if fake_ch._sock is not None:
+            fake_ch.open_fds.discard(fake_ch._sock._fd)
+        term_ch.close()
+        proc_ch.close()
+        sig_ch.restore()
+        sig_ch.restore()
+        self.assertEqual(fake_ch.open_fds, {0, 1, 2})
+
+        fake_cl = _FakeDesktopOS()
+        clock_cl = entry._MonotonicClock(fake_cl.boottime_ns)
+        sig_cl = entry._SignalGuard(fake_cl)
+        sig_cl.install()
+        proc_cl = entry._ProcAnchor.open(fake_cl)
+        anchor_cl = entry.read_anchored_static_anchor(fake_cl, proc_cl)
+        term_cl = entry._TerminalSession.open(fake_cl, proc_cl, clock_cl, sig_cl)
+        chan_cl = entry.DesktopChannel.connect(
+            fake_cl, proc_cl, clock_cl, sig_cl, anchor_cl, term_cl,
+            fake_cl.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+        )
+        client_cl = entry.DesktopInteractionClient(chan_cl, term_cl)
+        cl_exc1 = SystemExit(86)
+        cl_exc2 = SystemExit(87)
+        term_closed_flag = False
+        orig_term_close = term_cl.close
+
+        def fault_term_close():
+            nonlocal term_closed_flag
+            term_closed_flag = True
+            orig_term_close()
+            raise cl_exc2
+
+        fake_cl.on_close_socket = lambda _f: (_ for _ in ()).throw(cl_exc1)
+        term_cl.close = fault_term_close  # type: ignore[method-assign]
+        with self.assertRaises(SystemExit) as caught_cl:
+            client_cl.close()
+        self.assertIs(caught_cl.exception, cl_exc1)
+        self.assertTrue(term_closed_flag)
+        if fake_cl._sock is not None:
+            fake_cl.open_fds.discard(fake_cl._sock._fd)
+        proc_cl.close()
+        sig_cl.restore()
+        self.assertEqual(fake_cl.open_fds, {0, 1, 2})
+
+        # DesktopInteractionClient.close: non-fatal channel close error re-raises when terminal close
+        # succeeds, and lets fatal terminal close propagate when terminal close raises SystemExit.
+        for tm_raises_fatal in (False, True):
+            fake_cl2 = _FakeDesktopOS()
+            clock_cl2 = entry._MonotonicClock(fake_cl2.boottime_ns)
+            sig_cl2 = entry._SignalGuard(fake_cl2)
+            sig_cl2.install()
+            proc_cl2 = entry._ProcAnchor.open(fake_cl2)
+            anchor_cl2 = entry.read_anchored_static_anchor(fake_cl2, proc_cl2)
+            term_cl2 = entry._TerminalSession.open(fake_cl2, proc_cl2, clock_cl2, sig_cl2)
+            chan_cl2 = entry.DesktopChannel.connect(
+                fake_cl2, proc_cl2, clock_cl2, sig_cl2, anchor_cl2, term_cl2,
+                fake_cl2.time_ns + entry.BOOTSTRAP_BUDGET_NS,
+            )
+            client_cl2 = entry.DesktopInteractionClient(chan_cl2, term_cl2)
+            orig_ch2_close = chan_cl2.close
+            orig_tm2_close = term_cl2.close
+            ch2_err = RuntimeError("channel-nonfatal")
+            tm2_fatal = SystemExit(870)
+
+            def ch2_nonfatal(_o=orig_ch2_close, _e=ch2_err):
+                _o()
+                raise _e
+
+            def tm2_raise_fatal(_o=orig_tm2_close, _e=tm2_fatal):
+                _o()
+                raise _e
+
+            chan_cl2.close = ch2_nonfatal  # type: ignore[method-assign]
+            if tm_raises_fatal:
+                term_cl2.close = tm2_raise_fatal  # type: ignore[method-assign]
+                with self.assertRaises(SystemExit) as caught_cl2:
+                    client_cl2.close()
+                self.assertIs(caught_cl2.exception, tm2_fatal)
+            else:
+                with self.assertRaises(RuntimeError) as caught_cl2:
+                    client_cl2.close()
+                self.assertIs(caught_cl2.exception, ch2_err)
+            proc_cl2.close()
+            sig_cl2.restore()
+            self.assertEqual(fake_cl2.open_fds, {0, 1, 2})
+
+        # 8. run_desktop_entry finally:
+        # - propagates fatal teardown BaseException on non-fatal exit (return / interrupted / KI / Exception)
+        #   with zero leaked FDs and zero double-closes
+        # - propagates fatal signals.restore() BaseException when resource disposal succeeds
+        # - preserves primary fatal BaseException when secondary fatal BaseExceptions occur during teardown
+        raw_disp, _, _ = self._sample_display_packet()
+        for nonfatal_exc in (
+            None,
+            entry.DesktopEntryInterrupted(signal.SIGTTOU),
+            KeyboardInterrupt(),
+            RuntimeError("boom"),
+        ):
+            teardown_exc = SystemExit(88)
+            fake_td = _FakeDesktopOS()
+            fake_td.recv_queue = [(raw_disp, False, 0)]
+            orig_td_client_close = entry.DesktopInteractionClient.close
+            orig_proc_close = entry._ProcAnchor.close
+            proc_closed_td = False
+
+            def td_client_close(self_cl, _orig=orig_td_client_close, _e=teardown_exc):
+                _orig(self_cl)
+                raise _e
+
+            def track_proc_close(self_proc, _orig=orig_proc_close):
+                nonlocal proc_closed_td
+                proc_closed_td = True
+                return _orig(self_proc)
+
+            boot_ctx = (
+                patch.object(entry.DesktopInteractionClient, "bootstrap", side_effect=nonfatal_exc)
+                if nonfatal_exc is not None
+                else patch.object(entry.DesktopInteractionClient, "bootstrap", entry.DesktopInteractionClient.bootstrap)
+            )
+            with boot_ctx, \
+                    patch.object(entry.DesktopInteractionClient, "close", td_client_close), \
+                    patch.object(entry._ProcAnchor, "close", track_proc_close), \
+                    patch.object(entry._SignalGuard, "restore", side_effect=SystemExit(89)) as mock_restore:
+                with self.assertRaises(SystemExit) as caught_td:
+                    entry.run_desktop_entry((), os_port=fake_td)
+                self.assertIs(caught_td.exception, teardown_exc)
+            self.assertTrue(proc_closed_td)
+            mock_restore.assert_called_once()
+            self.assertEqual(fake_td.open_fds, {0, 1, 2})
+            self.assertEqual(len(fake_td.closed_fds), len(set(fake_td.closed_fds)))
+
+        # Resource disposal succeeds, signals.restore() raises fatal SystemExit => propagates cleanly.
+        fake_rs = _FakeDesktopOS()
+        fake_rs.recv_queue = [(raw_disp, False, 0)]
+        restore_fatal = SystemExit(890)
+        with patch.object(entry._SignalGuard, "restore", side_effect=restore_fatal) as mock_rs:
+            with self.assertRaises(SystemExit) as caught_rs:
+                entry.run_desktop_entry((), os_port=fake_rs)
+            self.assertIs(caught_rs.exception, restore_fatal)
+        mock_rs.assert_called_once()
+        self.assertEqual(fake_rs.open_fds, {0, 1, 2})
+
+        for primary_fatal in (SystemExit(90), _CustomFatal("main-primary")):
+            fake_pf = _FakeDesktopOS()
+            fake_pf.recv_queue = [(raw_disp, False, 0)]
+            orig_pf_client_close = entry.DesktopInteractionClient.close
+            orig_pf_proc_close = entry._ProcAnchor.close
+            pf_proc_closed = False
+
+            def pf_client_close(self_cl):
+                orig_pf_client_close(self_cl)
+                raise SystemExit(91)
+
+            def pf_proc_close(self_pr):
+                nonlocal pf_proc_closed
+                pf_proc_closed = True
+                return orig_pf_proc_close(self_pr)
+
+            with patch.object(entry.DesktopInteractionClient, "bootstrap", side_effect=primary_fatal), \
+                    patch.object(entry.DesktopInteractionClient, "close", pf_client_close), \
+                    patch.object(entry._ProcAnchor, "close", pf_proc_close), \
+                    patch.object(entry._SignalGuard, "restore", side_effect=SystemExit(92)) as mock_pf_restore:
+                with self.assertRaises(type(primary_fatal)) as caught_pf:
+                    entry.run_desktop_entry((), os_port=fake_pf)
+                self.assertIs(caught_pf.exception, primary_fatal)
+            self.assertTrue(pf_proc_closed)
+            mock_pf_restore.assert_called_once()
+            self.assertEqual(fake_pf.open_fds, {0, 1, 2})
+            self.assertEqual(len(fake_pf.closed_fds), len(set(fake_pf.closed_fds)))
+
+
+class DesktopEntryLinuxOSAdapterTests(unittest.TestCase):
+    """Purely doubled inert unit tests for the concrete _LinuxOS adapter."""
+
+    def test_linux_os_methods_and_error_paths(self):
+        import ctypes
+        import errno
+        import fcntl
+        import os
+        import runpy
+        import select
+        import signal
+        import socket
+        import struct
+        import sys
+        import termios
+        import threading
+        from unittest.mock import MagicMock
+
+        from oc_providers import ordinary_desktop_entry as entry
+
+        port = entry._LinuxOS()
+
+        # Thread count, clock, signal masks/handlers, getsid/getpgrp — all doubled.
+        with patch.object(threading, "active_count", return_value=1):
+            self.assertEqual(port.active_thread_count(), 1)
+        with patch.object(entry.time, "clock_gettime_ns", return_value=123456789):
+            self.assertEqual(port.boottime_ns(), 123456789)
+        with patch.object(entry.time, "clock_gettime_ns", side_effect=OSError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.boottime_ns()
+        with patch.object(signal, "pthread_sigmask", return_value={signal.SIGUSR1}):
+            self.assertEqual(port.get_blocked_signals(), {signal.SIGUSR1})
+        with patch.object(signal, "pthread_sigmask", side_effect=OSError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.get_blocked_signals()
+        with patch.object(signal, "getsignal", return_value=signal.SIG_DFL):
+            self.assertEqual(port.getsignal(signal.SIGTTIN), signal.SIG_DFL)
+        with patch.object(signal, "getsignal", side_effect=ValueError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.getsignal(signal.SIGTTIN)
+        with patch.object(signal, "signal", return_value=signal.SIG_DFL):
+            self.assertEqual(port.setsignal(signal.SIGTTIN, signal.SIG_DFL), signal.SIG_DFL)
+        with patch.object(signal, "signal", side_effect=ValueError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.setsignal(signal.SIGTTIN, signal.SIG_DFL)
+        with patch.object(os, "getsid", return_value=400):
+            self.assertEqual(port.getsid(), 400)
+        with patch.object(os, "getsid", side_effect=OSError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.getsid()
+        with patch.object(os, "getpgrp", return_value=400):
+            self.assertEqual(port.getpgrp(), 400)
+
+        # Doubled libc loader, close_range, fstatfs, and getxattr_bounded.
+        fake_libc = MagicMock()
+        fake_libc.close_range.return_value = 0
+
+        def fake_fstatfs(_fd, buf):
+            buf[:8] = struct.pack("=q", entry.PROC_SUPER_MAGIC)
+            return 0
+
+        def fake_getxattr(_path, _attr, buf, _max_len):
+            buf[:4] = b"val\x00"
+            return 4
+
+        fake_libc.fstatfs.side_effect = fake_fstatfs
+        fake_libc.getxattr.side_effect = fake_getxattr
+        with patch.object(ctypes, "CDLL", return_value=fake_libc) as mock_cdll:
+            port.close_unrelated_fds()
+            mock_cdll.assert_called_once_with("libc.so.6", use_errno=True)
+            fake_libc.close_range.assert_called_once_with(
+                3, entry.UINT_MAX, entry.CLOSE_RANGE_UNSHARE
+            )
+            self.assertEqual(port.fstatfs_type(10), entry.PROC_SUPER_MAGIC)
+            self.assertEqual(port.getxattr_bounded(b"/p", b"a", 16), (b"val\x00", 0))
+
+            fake_libc.close_range.return_value = -1
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.close_unrelated_fds()
+
+            fake_libc.getxattr.side_effect = None
+            fake_libc.getxattr.return_value = -1
+            with patch.object(ctypes, "get_errno", return_value=errno.ENODATA):
+                self.assertEqual(port.getxattr_bounded(b"/p", b"a", 16), (None, errno.ENODATA))
+
+        broken_port = entry._LinuxOS()
+        with patch.object(ctypes, "CDLL", side_effect=OSError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                broken_port._load_libc()
+
+        # Doubled open_path, fstat, read_bounded, ioctl_uint, tcgetpgrp, tcflush, write, poll, close.
+        with patch.object(os, "open", side_effect=[11, 12, OSError]) as mock_open:
+            self.assertEqual(port.open_path("/dir", os.O_RDONLY), 11)
+            self.assertEqual(port.open_path("leaf", os.O_RDONLY, dir_fd=11), 12)
+            self.assertEqual(mock_open.call_count, 2)
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.open_path("/missing", os.O_RDONLY)
+
+        fake_st = _FakeStat(ino=42)
+        with patch.object(os, "fstat", return_value=fake_st):
+            self.assertIs(port.fstat(11), fake_st)
+        with patch.object(os, "fstat", side_effect=OSError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.fstat(11)
+
+        with patch.object(os, "read", side_effect=[b"hel", b"lo", b""]):
+            self.assertEqual(port.read_bounded(12, 10), b"hello")
+        with patch.object(os, "read", side_effect=[b"12345"]):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.read_bounded(12, 4)
+        with patch.object(os, "read", side_effect=OSError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.read_bounded(12, 8)
+
+        with patch.object(
+            fcntl,
+            "ioctl",
+            side_effect=lambda _fd, _req, buf, _m: buf.__setitem__(
+                slice(0, 4), struct.pack("=I", 77)
+            ),
+        ):
+            self.assertEqual(port.ioctl_uint(12, entry.TIOCGDEV), 77)
+        with patch.object(fcntl, "ioctl", side_effect=OSError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.ioctl_uint(12, entry.TIOCGDEV)
+
+        with patch.object(os, "tcgetpgrp", return_value=55):
+            self.assertEqual(port.tcgetpgrp(12), 55)
+        with patch.object(os, "tcgetpgrp", side_effect=OSError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.tcgetpgrp(12)
+
+        with patch.object(termios, "tcflush", return_value=None):
+            port.tcflush_input(12)
+        with patch.object(termios, "tcflush", side_effect=termios.error(25, "enotty")):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.tcflush_input(12)
+
+        with patch.object(os, "write", return_value=3):
+            self.assertEqual(port.write_fd(12, b"abc"), 3)
+        with patch.object(os, "write", side_effect=BlockingIOError):
+            self.assertEqual(port.write_fd(12, b"x"), -1)
+        with patch.object(os, "write", side_effect=OSError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.write_fd(12, b"x")
+
+        with patch.object(select, "poll") as mock_poll:
+            mock_poll.return_value.poll.return_value = [(12, select.POLLIN)]
+            self.assertEqual(port.poll_fd(12, select.POLLIN, 10), select.POLLIN)
+            mock_poll.return_value.poll.return_value = []
+            self.assertEqual(port.poll_fd(12, select.POLLIN, 0), 0)
+            mock_poll.return_value.poll.side_effect = OSError
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.poll_fd(12, select.POLLIN, 0)
+            mock_poll.return_value.register.side_effect = ValueError
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.poll_fd(12, select.POLLIN, 0)
+            mock_poll.return_value.register.side_effect = OverflowError
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.poll_fd(12, select.POLLIN, 0)
+
+        with patch.object(os, "close", return_value=None):
+            self.assertTrue(port.close_fd(12))
+        with patch.object(os, "close", side_effect=OSError):
+            self.assertFalse(port.close_fd(12))
+
+        # Doubled socket creation, connect, send, recvmsg (incl. SCM_RIGHTS disposal), peer sockopts, close.
+        mock_sock = MagicMock()
+        mock_sock.fileno.return_value = -1
+        with patch.object(socket, "socket", return_value=mock_sock) as mock_ctor:
+            created = port.create_seqpacket()
+            self.assertIs(created, mock_sock)
+            mock_ctor.assert_called_once_with(
+                socket.AF_UNIX,
+                socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC,
+            )
+        with patch.object(socket, "socket", side_effect=OSError):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.create_seqpacket()
+
+        mock_sock.connect.return_value = None
+        self.assertTrue(port.connect_nonblocking(mock_sock, "/x"))
+        mock_sock.connect.side_effect = BlockingIOError(errno.EAGAIN, "eagain")
+        with self.assertRaises(entry.DesktopEntryRefused):
+            port.connect_nonblocking(mock_sock, "/x")
+        mock_sock.connect.side_effect = OSError(errno.EINPROGRESS, "inprog")
+        self.assertFalse(port.connect_nonblocking(mock_sock, "/x"))
+        mock_sock.connect.side_effect = OSError(errno.ENOENT, "noent")
+        with self.assertRaises(entry.DesktopEntryRefused):
+            port.connect_nonblocking(mock_sock, "/x")
+
+        mock_sock.send.side_effect = None
+        mock_sock.send.return_value = 3
+        self.assertEqual(port.send_seqpacket(mock_sock, b"\x01\x01\x00"), 3)
+        mock_sock.send.side_effect = BlockingIOError
+        self.assertEqual(port.send_seqpacket(mock_sock, b"x"), -1)
+        mock_sock.send.side_effect = OSError
+        with self.assertRaises(entry.DesktopEntryRefused):
+            port.send_seqpacket(mock_sock, b"x")
+
+        mock_sock.recvmsg.side_effect = None
+        mock_sock.recvmsg.return_value = (b"\x01\x01\x00", [], socket.MSG_CMSG_CLOEXEC, None)
+        self.assertEqual(
+            port.recv_seqpacket(mock_sock, 16),
+            (b"\x01\x01\x00", False, socket.MSG_CMSG_CLOEXEC),
+        )
+        mock_sock.recvmsg.side_effect = BlockingIOError
+        self.assertIsNone(port.recv_seqpacket(mock_sock, 16))
+        mock_sock.recvmsg.side_effect = None
+        mock_sock.recvmsg.return_value = (
+            b"z",
+            [
+                (socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("=2i", 41, 42)),
+                (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, b"1234"),
+                (0, 0, b""),
+            ],
+            0,
+            None,
+        )
+        with patch.object(port, "close_fd", return_value=True) as mock_close:
+            self.assertEqual(port.recv_seqpacket(mock_sock, 8), (b"z", True, 0))
+            self.assertEqual([c.args for c in mock_close.call_args_list], [(41,), (42,)])
+
+        # Multi-FD SCM_RIGHTS disposal finishes all FDs even on interruption and preserves first_exc.
+        mock_sock.recvmsg.return_value = (
+            b"z",
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("=3i", 51, 52, 53))],
+            0,
+            None,
+        )
+        disposed: list[int] = []
+
+        def interrupt_disposal(fd: int) -> bool:
+            disposed.append(fd)
+            if fd == 51:
+                raise entry.DesktopEntryInterrupted(signal.SIGTTIN)
+            if fd == 52:
+                raise KeyboardInterrupt()
+            return True
+
+        with patch.object(port, "close_fd", side_effect=interrupt_disposal):
+            with self.assertRaises(entry.DesktopEntryInterrupted) as caught:
+                port.recv_seqpacket(mock_sock, 8)
+            self.assertEqual(caught.exception.signum, signal.SIGTTIN)
+        self.assertEqual(disposed, [51, 52, 53])
+        mock_sock.recvmsg.side_effect = OSError
+        with self.assertRaises(entry.DesktopEntryRefused):
+            port.recv_seqpacket(mock_sock, 8)
+
+        mock_sock.getsockopt.side_effect = None
+        mock_sock.getsockopt.return_value = 0
+        self.assertEqual(port.socket_error(mock_sock), 0)
+        mock_sock.getsockopt.return_value = struct.pack("=iII", 777, 0, 0)
+        self.assertEqual(port.peer_cred(mock_sock), (777, 0, 0))
+        mock_sock.getsockopt.return_value = b"system_u:system_r:desktop_entry_listener_t:s0\x00"
+        self.assertEqual(
+            port.peer_sec(mock_sock, 64),
+            b"system_u:system_r:desktop_entry_listener_t:s0\x00",
+        )
+        mock_sock.getsockopt.return_value = struct.pack("=i", 99)
+        with patch.object(os, "set_inheritable", return_value=None) as mock_inh:
+            self.assertEqual(port.peer_pidfd(mock_sock), 99)
+            mock_inh.assert_called_once_with(99, False)
+        with patch.object(os, "set_inheritable", side_effect=OSError), \
+                patch.object(port, "close_fd", return_value=True) as mock_close:
+            with self.assertRaises(entry.DesktopEntryRefused):
+                port.peer_pidfd(mock_sock)
+            mock_close.assert_called_once_with(99)
+        for exc_cls in (entry.DesktopEntryInterrupted(signal.SIGTTOU), KeyboardInterrupt()):
+            with patch.object(os, "set_inheritable", side_effect=exc_cls), \
+                    patch.object(port, "close_fd", return_value=True) as mock_close:
+                with self.assertRaises(type(exc_cls)):
+                    port.peer_pidfd(mock_sock)
+                mock_close.assert_called_once_with(99)
+        # Secondary close_fd exception during peer_pidfd cleanup must not replace primary exception.
+        for primary, expected in (
+            (OSError("inh"), entry.DesktopEntryRefused),
+            (KeyboardInterrupt(), KeyboardInterrupt),
+            (entry.DesktopEntryInterrupted(signal.SIGTERM), entry.DesktopEntryInterrupted),
+        ):
+            with patch.object(os, "set_inheritable", side_effect=primary), \
+                    patch.object(port, "close_fd", side_effect=RuntimeError("close_boom")) as mock_close:
+                with self.assertRaises(expected):
+                    port.peer_pidfd(mock_sock)
+                mock_close.assert_called_once_with(99)
+
+        mock_sock.getsockopt.side_effect = OSError
+        for call in (
+            lambda: port.socket_error(mock_sock),
+            lambda: port.peer_cred(mock_sock),
+            lambda: port.peer_sec(mock_sock, 16),
+            lambda: port.peer_pidfd(mock_sock),
+        ):
+            with self.assertRaises(entry.DesktopEntryRefused):
+                call()
+
+        mock_sock.close.side_effect = None
+        self.assertTrue(port.close_socket(mock_sock))
+        mock_sock.close.side_effect = OSError
+        self.assertFalse(port.close_socket(mock_sock))
+
+        # Default _LinuxOS instantiation path in run_desktop_entry (doubled close_range).
+        with patch.object(entry._LinuxOS, "close_unrelated_fds", side_effect=entry.DesktopEntryRefused):
+            self.assertEqual(entry.run_desktop_entry(()), entry.EXIT_REFUSED)
+
+        # main() & __main__ entrypoint with nonempty argv exits 64 without touching host state.
+        self.assertEqual(entry.main(["oc-sandbox", "--unexpected"]), entry.EXIT_REFUSED)
+        with patch.object(sys, "argv", ["ordinary_desktop_entry.py", "--unexpected"]):
+            with self.assertRaises(SystemExit) as exited:
+                runpy.run_path(str(Path(entry.__file__)), run_name="__main__")
+            self.assertEqual(exited.exception.code, entry.EXIT_REFUSED)
+
+
+class DesktopEntrySuccessCloseInterruptionTests(unittest.TestCase):
+    """A signal delivered while a SUCCESSFUL temporary descriptor closes must stop the entry before its next effect."""
+
+    @staticmethod
+    def _run(fire_at: int | None = None):
+        import signal as _signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        fake = _FakeDesktopOS()
+        raw_disp, _content, ack = DesktopEntryLifecycleAndNegativesTests._sample_display_packet()
+        fake.recv_queue = [(raw_disp, False, 0)]
+        closes: list[int] = []  # Records sent when each fdinfo descriptor closed
+        original = fake.close_fd
+
+        def close(fd: int) -> bool:
+            path = fake.fd_path.get(fd, "")
+            ok = original(fd)
+            if path.startswith("/proc/self/fdinfo/"):
+                closes.append(len(fake.sent_records))
+                if fire_at == len(closes) - 1:
+                    fake.signal_handlers[_signal.SIGTERM](_signal.SIGTERM, None)
+            return ok
+
+        fake.close_fd = close  # type: ignore[method-assign]
+        rc = entry.run_desktop_entry((), os_port=fake)
+        return rc, closes, list(fake.sent_records), fake, ack
+
+    def test_an_interrupted_close_before_each_send_stops_that_send(self):
+        import signal as _signal
+
+        rc, closes, sent, _fake, ack = self._run()
+        self.assertEqual((rc, sent), (64, [b"\x01\x01\x00", ack]))
+        for already_sent in (0, 1):  # The last fdinfo close before START, then before the ACK
+            with self.subTest(already_sent=already_sent):
+                last = max(i for i, count in enumerate(closes) if count == already_sent)
+                rc, _closes, sent, fake, _ack = self._run(last)
+                self.assertEqual(rc, 128 + _signal.SIGTERM)
+                self.assertEqual(sent, [b"\x01\x01\x00", ack][:already_sent])
+                self.assertEqual(fake.open_fds, {0, 1, 2})
+
+    def test_an_interrupted_close_after_the_ack_exits_with_the_signal(self):
+        import signal as _signal
+
+        _rc, closes, _sent, _fake, ack = self._run()
+        last = max(i for i, count in enumerate(closes) if count == 2)  # No signal check follows it
+        rc, _closes, sent, fake, _ack = self._run(last)
+        self.assertEqual((rc, sent), (128 + _signal.SIGTERM, [b"\x01\x01\x00", ack]))
+        self.assertEqual(fake.open_fds, {0, 1, 2})
+
+    def test_each_successful_temporary_close_propagates_its_interruption(self):
+        import signal as _signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        def interrupting(fake, wanted):
+            original = fake.close_fd
+
+            def close(fd: int) -> bool:
+                ok = original(fd)
+                if wanted(fake.fd_path.get(fd, ""), fd):
+                    fake.close_fd = original  # type: ignore[method-assign]
+                    raise entry.DesktopEntryInterrupted(_signal.SIGTERM)
+                return ok
+            fake.close_fd = close  # type: ignore[method-assign]
+
+        fake = _FakeDesktopOS()
+        proc = entry._ProcAnchor.open(fake)
+        interrupting(fake, lambda path, _fd: path.startswith("/proc/self/fdinfo/"))
+        with self.assertRaises(entry.DesktopEntryInterrupted):
+            entry._ProcAnchor._read_fdinfo_from(fake, proc._fd, proc._fd)  # type: ignore[arg-type]
+        reopened = []
+        interrupting(fake, lambda path, fd: path == "/proc" and fd != proc._fd and not reopened.append(fd))
+        with self.assertRaises(entry.DesktopEntryInterrupted):
+            proc.verify()
+        self.assertEqual(len(reopened), 1)
+        interrupting(fake, lambda path, fd: path.endswith("interaction-v1.json") and fd in rechecks)
+        rechecks = set()
+        original_open = fake.open_path
+
+        def open_path(name: str, flags: int, *, dir_fd: int | None = None) -> int:
+            fd = original_open(name, flags, dir_fd=dir_fd)
+            if name == "interaction-v1.json" and flags & entry.os.O_PATH:
+                rechecks.add(fd)
+            return fd
+        fake.open_path = open_path  # type: ignore[method-assign]
+        with self.assertRaises(entry.DesktopEntryInterrupted):
+            entry.read_anchored_static_anchor(fake, proc)
+        self.assertEqual(len(rechecks), 1)
+        proc.close()
+        self.assertEqual(fake.open_fds, {0, 1, 2})

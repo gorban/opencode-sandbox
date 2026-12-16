@@ -469,11 +469,10 @@ class TransitionalWorkflowShapes(unittest.TestCase):
     def test_workflow_command_fixtures_remain_in_memory(self):
         ordinary = gate.mask_workflow(gate_support.good_dashboard_yml())[0]
         trusted = gate.mask_workflow(gate_support.good_trusted_yml())[0]
-        head = gate.MemTree({
+        head = gate.MemTree(gate_support.with_ci_baselines({
             gate.WORKFLOW_PATH: gate_support.good_dashboard_yml(), gate.TEMPLATE_PATH: ordinary,
             gate.TRUSTED_PATH: gate_support.good_trusted_yml(), gate.TRUSTED_TEMPLATE_PATH: trusted,
-            gate.CI_BASELINES_PATH: gate_support.CI_BASELINES,
-        })
+        }))
         with mock.patch.object(pathlib.Path, 'write_text', side_effect=AssertionError('workflow fixture reached disk')), \
                 mock.patch.object(gate, 'check_workflow_pin', wraps=gate.check_workflow_pin) as ordinary_check, \
                 mock.patch.object(gate, 'check_trusted_workflow', wraps=gate.check_trusted_workflow) as trusted_check:
@@ -497,13 +496,12 @@ class TransitionalWorkflowShapes(unittest.TestCase):
             files = {
                 gate.WORKFLOW_PATH: gate_support.good_dashboard_yml(), gate.TEMPLATE_PATH: ordinary_old,
                 gate.TRUSTED_PATH: gate_support.good_trusted_yml(), gate.TRUSTED_TEMPLATE_PATH: trusted_old,
-                gate.CI_BASELINES_PATH: gate_support.CI_BASELINES,
             }
             if ordinary_next is not None:
                 files[gate.TEMPLATE_PATH + gate.NEXT_SUFFIX] = ordinary_next
             if trusted_next is not None:
                 files[gate.TRUSTED_TEMPLATE_PATH + gate.NEXT_SUFFIX] = trusted_next
-            return gate.MemTree(files)
+            return gate.MemTree(gate_support.with_ci_baselines(files))
 
         accepted = command_workflow_pin(head(ordinary_new, trusted_new), ordinary_old, trusted_old)
         self.assertEqual(accepted.findings, [])
