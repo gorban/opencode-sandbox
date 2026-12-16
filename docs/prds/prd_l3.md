@@ -61,6 +61,24 @@ Parent: [L](prd_l.md) · related: [host settings editor](prd_j.md#later-configur
   from every model-accessible channel. Secret entry and rotation stay with the existing broker.
   A configuration proposal grants neither general host file access nor direct secret mutation.
 
+## Secret scope and planning defaults
+
+- [ ] Show Global and project folders as peers, Global first. Show available configuration
+      paths, names and counts. Add secret inside an expanded folder inherits that scope.
+      Identify the slot, requester and set status. Leave lists masked. An explorer action
+      can open an available configuration folder. Never promise a readable secret file.
+      [Storage selection](prd_i3.md#open-choices) remains open.
+- [ ] Allow one explicit reveal in a separate trusted operator-only view. Re-mask before
+      revealing another item, on scope change, folder collapse, closing or leaving the view.
+      Back must return masked. Apply [M3’s operator boundary](prd_m3.md#7-settings-proposed-changes-and-operator-only-secret-entry)
+      and exclude values from all agent channels, logging, history and ordinary UI state.
+      Test only with fictional examples in the prototype.
+- [ ] Expose a Global default [planning workflow](prd_n4.md), project override and explicit
+      per-request selection. Show the effective source and pinned version. Allow approved
+      project-specific skills, named MCP integrations and GitHub resource grants to supply
+      context. A setting selects a planner. Only [scoped permission](prd_n1.md#scoped-planning-permission)
+      authorizes automatic planning. Keep the general scalar precedence decision separate.
+
 ## Skill sets
 
 - [ ] Allow an operator to register a stable name for a folder on the trusted workstation.

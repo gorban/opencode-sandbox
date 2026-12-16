@@ -61,9 +61,10 @@ these jobs in priority order:
 - [ ] Use a persistent left sidebar tree (`Project → Sandbox → Thread`, Scratch / Ad-hoc group,
       pinned `-o`) with keyboard tree navigation (WAI-ARIA tree pattern, type-ahead) and a
       collapsible narrow mode. Show per-sandbox status and attention counts in the tree.
-- [ ] Give the workspace header a fixed, host-owned layout for the Approval Inbox count, Human
-      Inbox count, Health Ribbon and Quota Bar. Layout changes, orchestrator overlays and
-      `oc-ui@1` surfaces can never move, cover or restyle it ([I1](prd_i1.md#dashboard)).
+- [ ] Keep the Approval Inbox count, Human Inbox count and Health ribbon in the host-owned
+      header. Keep the provider quota meters and paid fallback in a dedicated Account usage
+      bottom strip. Layout changes, orchestrator overlays and `oc-ui@1` surfaces can never
+      move, cover or restyle either region ([I1](prd_i1.md#dashboard)).
 - [ ] Make the default landing screen a dense **Fleet overview**: a sortable table of sandboxes
       with status, attention, model and variant, last meaningful activity, health signal and
       active grants. Prefer tables and lists over card grids. Filters, sort and selected tab
@@ -84,7 +85,7 @@ host chrome.
       its source.
 - [ ] Render provenance badges (`[Operator]`, `[Orchestrator -o]`, `[Peer: <addr>]`,
       `[TUI Input · In-Sandbox]` amber, `[Sandbox-Local / Unverified]` warning) and the
-      `[Deterministic Workflow]` / `[Orchestrator Overlay]` pills as distinct, host-rendered
+      `[Host-generated]` / `[Orchestrator-authored]` pills as distinct, host-rendered
       components with text, not colour alone.
 - [ ] Bound every untrusted content region (thread bodies, overlay Markdown, tool output) in a
       visibly distinct container that cannot extend over chrome, use the reserved glyphs, or
@@ -205,6 +206,10 @@ security tiers, and anti-spoofing components fixed. Apply the approved shell and
 changes in the council brief. This is a Wave 0 item in the
 [delivery order](prd_m.md#delivery-order).
 
+- [ ] Apply the [operator interaction checks](spikes/m/dashboard-design/brief/WORKFLOW_DESIGN_COUNCIL.md#interaction-checks)
+      across the same dashboard. Include the [planning wizard](prd_n4.md), a revision after
+      feedback, scoped project and sandbox creation and the return to each initiating control.
+      Use synthetic examples for later capabilities. Keep delivery and formal audit gates open.
 - [ ] **Workflow list.** Available workflows and active runs, with owner, status and the run
       lease state. The locked "Workflows" page is a specimen sheet of the eight `oc-ui@1`
       surfaces. It stays as the catalog and does not stand in for this.
@@ -228,7 +233,8 @@ changes in the council brief. This is a Wave 0 item in the
       [delivery order](prd_m.md#wave-2-widen).
 - [ ] **Secret entry.** The operator-only surface for entering a secret, with the slot it fills,
       who asked, and the set or not-set state afterwards. It uses the security frame and is
-      hidden from the agent bridge.
+      hidden from the agent bridge. Verify the separate [operator reveal view](prd_l3.md#secret-scope-and-planning-defaults)
+      with a fictional specimen, including remasking after changing context.
 - [ ] In the workflow and change-review screens, show authored and agent-originated text
       (names, descriptions, templates, log lines, proposed values) in the untrusted container
       with a source label, and keep host-derived effect and approval labels visibly distinct

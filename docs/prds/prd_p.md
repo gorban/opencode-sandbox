@@ -38,6 +38,23 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
       stable ID, compatibility range, declared capabilities, and whether a source link must be
       HTTPS. Review the schema and upgrade identity rules before coding.
 
+### Dashboard registration journey
+
+- [ ] Open Settings → Extensions to a compact searchable installed list. Expand a named row
+      with a right/down chevron. Group aligned, attributed **Package says** metadata apart
+      from **Host reports** validation. Omit absent optional fields. Avoid raw manifest dumps.
+- [ ] Start Load unpacked at Choose folder. Preview in place. Show the validation result and
+      recovery through Choose another folder. Only a valid selection offers registration.
+      Demonstrate “Register (starts disabled)” and an announced Registered result. Keep the
+      sample discovery path linked to local loading.
+- [ ] Use a single accessible state/action control per registration. At rest show Enabled
+      with a check or Disabled. On hover or focus offer Disable or Enable respectively.
+      Provide a discoverable touch action. Change state only on activation and announce it.
+- [ ] Expand a named inline confirmation from the trash icon. Place Cancel at the original
+      pointer location and confirmation away from it. A repeated click must neither remove
+      nor toggle the entry. Test pointer coordinates after reflow, Escape, focus return and
+      cancellation. Explain the registration-only scope. Leave data disposition open.
+
 ## Architecture and trust-boundary discovery
 
 - [ ] Inventory candidate extension points and current host-owned behavior before defining an

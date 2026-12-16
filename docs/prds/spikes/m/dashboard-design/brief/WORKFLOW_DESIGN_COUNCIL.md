@@ -16,10 +16,10 @@ the strict self-hosted Content Security Policy including `style-src 'self'`, and
 of private identifiers from URLs.
 
 Offer to serve V0 as a reference-only attempt. Give each designer the same reference and keep V0
-outside blind scoring. External designers receive only the anonymized V0 copy, with synthetic
-fixtures and representative attribution in place of personal credit and real repository
-identifiers. Compare equivalent states using the same busy fixture before scoring. Record what
-changed against V0, which decision authorized it, and any requirement the attempt missed. If
+outside blind scoring. Keep the V0 reference unchanged. Use synthetic fixtures, account details,
+hosts and project data. Preserve the project’s published attribution and license in the candidate.
+Compare equivalent states using the same busy fixture before scoring. Record what changed against
+V0, which decision authorized it, and any requirement the attempt missed. If
 instructions collide, resolve the conflict with the operator before kickoff. Keep, merge or kill
 can select a V0 facet.
 
@@ -42,8 +42,10 @@ the pinned Orchestrator and project groupings visible while collapsing unmatched
   Keep one tree row per sandbox, with a compact Workflow marker and a contextual run link.
   Show Attention and at least one sandbox on the first screen at 320×568 with the shared busy fixture.
 - Give account usage a compact empty state when needed. Add third-party licenses under Operator.
-  Reserve enough space for visible attribution at narrow widths and with a full header. Use
-  representative attribution in anonymized council material and verify the actual credit locally.
+  Keep **Copyright © David Bruck** and the external
+  [github.com/gorban/opencode-sandbox](https://github.com/gorban/opencode-sandbox) link visible
+  in the shell and on sign-in. Check both themes with a full header and at narrow widths. Leave
+  the license verbatim. Show readable synthetic third-party notices in the prototype.
 - Settings contains Extensions and operator-only Secret Entry. Use PRD P's
   [metadata and discovery design](../../../../prd_p.md#metadata-and-discovery-design) for local
   extension search, preview, registration management and the discovery specimen. Package-authored
@@ -60,17 +62,126 @@ the pinned Orchestrator and project groupings visible while collapsing unmatched
 
 | Operator action | What the prototype shows |
 | --- | --- |
-| Find or edit a definition | Open `/workflows.html` with Runs and Definitions tabs. Open a run or follow its definition link to the relevant revision. Expand the edit flow in place and return to the list on cancel. Show global/project scope, copy to project, built-in source and version, and later built-in revisions. Show a view-only stage diagram, effects, limits and plan digest. Label deterministic host actions at step level. Link to the host folder for direct file edits, with validation on save and the last valid definition active after a failed save. In-app edits stage a side-by-side diff and require approval of the exact candidate before activation. |
-| Start or queue a run | Start from the definition, name the run instance, enter its inputs and review the exact lease in the Approval Inbox. Show capacity and blockers on the affected run. Disable Approve & Start Run while prerequisite blockers remain. A queued step with one eligible sandbox also appears in that sandbox. A pool confined to one project can appear in the project queue; a cross-project pool stays at workflow level. |
+| Find or edit a definition | Enter Workflows from the sidebar on Definitions. Keep the direct `/workflows.html` capture on Runs with Ship current. Open a run or follow its definition link to the relevant revision. Expand the edit flow in place and return to the list on cancel. Show global/project scope, copy to project, built-in source and version, and later built-in revisions. Show a view-only stage diagram, effects, limits and plan digest. Label deterministic host actions at step level. Link to the host folder for direct file edits, with validation on save and the last valid definition active after a failed save. In-app edits stage a side-by-side diff and require approval of the exact candidate before activation. |
+| Start or queue a run | Open the [planning wizard](../../../../prd_n4.md) from the definition. Prepare or edit inputs, iterate on the PRD and review the exact lease in the contextual Approval Inbox. Show capacity and blockers on the affected run. Disable Approve & Start Run while prerequisite blockers remain. A queued step with one eligible sandbox also appears in that sandbox. Show a pool confined to one project in its project queue. Keep a cross-project pool at workflow level. |
 | Follow the ship lane and verification | Show stage state, log and evidence, with links to the exact conversation, approval and Human Inbox gate. Distinguish an LLM lane, deterministic host action, and human gate. Return from Extensions to the selected run and stage. |
 | Respond to a blocker or hold | In the Human Inbox, show the requested action with a concise, attributed description and a link to evidence. Reply to the description author, or open the exact blocked conversation. Show the active watcher holding an otherwise ready transition, release from another window, and the Human Inbox item clearing. Give operator messages queued before the transition their turn. |
 | Continue from saved work | Move finished workflow conversations into History, reachable from both run and sandbox. Continue from the handoff with an explicit choice to start fresh or carry context. Show sealed handoffs and live shared folders, with one writer by default and concurrent writing explicitly enabled. Represent several source resources in the same run. |
 | Ask a side question | Nest the child under the parent thread. Choose explicitly between current files and an available dated checkpoint, with current files first. A human-started child builds and tests in an isolated writable copy whose changes stay there. Mark workflow-spawned children with their workflow provenance. Show two labeled buttons or a chevron menu where a human must choose. |
 
+## Interaction checks
+
+Apply the written decisions below when an older screenshot differs. These checks describe
+the canonical design. They do not mark a production feature or accessibility audit complete.
+
+### Locate the work
+
+- Compare the same seven-sandbox busy Fleet before scrolling, including the complete first
+  Attention reason above Account usage at 320×568. Preserve the snapshot clock, local date,
+  count and time zone alignment. Use aligned severity glyphs and compact counts. Keep the busy
+  and crew scenarios separate across navigation, including Health, usage and inbox counts.
+- Show paid fallback and provider 5h and 7d meters with percentages when present. Leave
+  absent quota and Health data compact and empty. Check disclosure focus and legibility.
+- Link unread counts to first unread, approval and human reasons to separate contextual drawers,
+  and a participating sandbox’s small Workflow marker to its actual run. Keep direct Threads.
+  Header buttons open lists. From a gate, open the exact item in place. At narrow widths use
+  the main area. Restore the invoking filter, sort, expanded row, stage, scroll and focus on
+  dismissal or Back. Use aligned linked breadcrumbs. Never infer a return from fixture presence.
+- Scope the tree automatically to a run’s participants, retaining project groups and pinned
+  Root. Combine scope, active filter count and Clear beneath Filters. Check two active runs.
+  Keep Needs attention compact. Avoid strips of action buttons and boxed buttons inside menus.
+  Place actions beside their objects, independent destinations in the selector and simulation
+  controls in Scenarios. Keep product copy free of fixture jargon.
+
+### Understand the workflow
+
+- Use Host-generated and Orchestrator-authored on every run-linked surface and the catalog.
+  Reserve “deterministic” for a host step. Keep individual source labels independent of the
+  surface and the operator who approved it. Show the lock and tray with accessible inbox names
+  and omit internal tier numbers and letters from product copy.
+- Give each definition scope, effective revision, active count including zero, View, Edit,
+  View runs and Start / Queue run. Show matching project copy before Global, preserve source
+  version, offer Edit global, Edit project copy, Copy to project and edit, and a visibly
+  actionable Archive and recopy. Show new seed versions. Existing runs stay pinned.
+- Use the same top-down diagram in definition, both sides of edit and live run. Draw the main
+  forward path and terminal branches. Number stages consistently, with optional attributed
+  names. Use robot, gear and person with accessible step kinds. Differentiate Completed,
+  Rejected and Failed with words and distinct symbols. Write “Can return to Stage 1 · Ship
+  lane”. Omit bare guarded numbers. Keep complete transitions in a compact
+  expandable text view. Show effects, limits, digest, revision, grants and lease changes.
+  Offer Cancel, Stage for approval and operator-only Review and approve now on the exact diff.
+- Give Runs and Project queue matching aligned columns, with labelled stacking on small screens.
+  Keep words intact. Use an obvious Open run and a separate short linked blocker with its inbox
+  symbol. Preserve the named terminal stage and checked Completed status. In the Runs table
+  only, compact the instance and terminal name wells to inline text without a dotted border.
+  Preserve bounded escaped content, isolation, visible control markers and a programmatically
+  associated source. Keep the owner separate. Elsewhere retain the dashed wells.
+- Mark the current stage with a double border, contrasting fill and explicit state. Use a
+  lighter completion label with a check for finished steps. The run can be Running while
+  a lane waits. Use a small static play symbol in the header. Show a separate pause for
+  lease reconfirmation. Distinguish the bold inner
+  Inspecting line from the outer keyboard ring. Give the inspector its stage number and name,
+  full-height divider, aligned stage log including seconds, relevant primary action and linked
+  evidence. Close or Escape restores its exact trigger. Reopen it, including on mobile.
+- Compare [N3’s inbox outcomes](../../../../prd_n3.md#navigation-and-review-outcomes).
+  Keep the pending row target visible and resolved history closed by default. Test stale
+  evidence, oversized and paged decisions, warnings, changed batch membership and unavailable
+  outcomes. A changed or absent result never inherits an old receipt.
+
+### Plan and communicate
+
+- Show Project, the selected recipient and the effective planning workflow above the
+  conversation, with the editable delivery draft below. Demonstrate the [two-step wizard](../../../../prd_n4.md#prepare-the-first-message),
+  a project override, authorized Root fallback and a folder outside Git. Verify Markdown
+  edits survive cancellation of the Back warning. Show research progress, access requests,
+  cancellation and a returned PRD. Walk Request changes → revised proposal → explicit delivery
+  approval. Keep ordinary zero-spend observation separate from scoped planning permission.
+- Give planning and ordinary threads an editable-looking composer, toolbar and caret,
+  Formatted / Markdown views and Copy Markdown. Include a sent message and reply with
+  headings, emphasis, nested lists, quote, table, inline code and a labelled HTML fence.
+  Pair highlighted inert source and Copy source with a separate attributed Preview / Source
+  drawer showing a static Lavish-style milestone plan. Keep raw HTML inert and preserve the
+  draft and focus on close. Static examples suffice for editing and artifact rendering.
+- Keep writer, queue, transcript and side question independently readable above the composer.
+  Apply the [watch and handoff rules](../../../../prd_m3.md#writer-side-questions-and-handoff).
+  Show Holding, Follow only and Release by window. Keep a persistent hold explicit. Expand
+  Ask a side question in place with a blank writable field. Label both sends and restore the
+  parent via the child breadcrumb. Link current step and originating message step separately.
+- Keep Terminal observation separate from Attach. Start compact per-file patches collapsed.
+  Dismiss contextual diffs back to the original thread and tab, including with reduced motion.
+  In Browser put a single accessible connection icon before the address, lock only for observed
+  TLS. Explain it on hover and focus. Live offers Stop on hover, focus and touch, with explicit
+  activation. Center Reconnect below the disconnected message. Put the image above each short
+  separated caption. Match intermediate and final captures across views and distinguish the
+  handoff capture time from the linked checkpoint time.
+
+### Set up the workspace
+
+- Use Settings tabs for Extensions, Secrets, Shared workers, Projects, Resources and access,
+  GitHub and providers, and Side-turn capacity. Project and Root conversations open directly
+  in Threads from the tree. Manage project orchestrators in Projects. Keep the pinned Root.
+- Start project rows collapsed with a chevron, bold name, plain folder path, copy and explorer
+  icons when applicable. Expand aligned fields for folder, resources, setting names only,
+  workflows, skills and orchestrators. Omit absent categories. Show setup help and Open thread.
+  Test adding orchestrators independently to two projects and removing one with confirmation.
+- For Add project, Add secret and Ask a side question, replace the opener with a single
+  keyboard-operable chevron heading. Focus the first input and allow collapse. Keep submit
+  and Cancel distinct. Apply [secret scope and remasking](../../../../prd_l3.md#secret-scope-and-planning-defaults).
+  Use fictional values only. Search fields replace the inset magnifier with a clear action
+  when populated and retain focus on clear. Verify the [extension journey](../../../../prd_p.md#dashboard-registration-journey).
+- Demonstrate Add project → empty project in list and tree. Independently test the
+  [New sandbox flow](../../../../prd_m3.md#new-sandbox) including renamed target, busy worker,
+  refused and successful launches, and navigation from both Fleet and tree to the new thread.
+- Walk the changed paths at 1440×900, 1280×800, 390×844 and 320×568 in both themes.
+  Record start, action, expected and observed state, input method, focus return, engine and
+  unresolved gaps. Test keyboard access, touch targets, contrast, text spacing, status
+  announcements and reflow. A screenshot establishes placement only.
+
 ## Show where later interactions fit
 
-- Show project folder actions, Add Project, New Sandbox, and shared workers under Settings. A
-  project folder can group multiple separately located repositories or other sources.
+- Put compact + Add project and + New sandbox actions below the tree. Add project opens
+  Settings → Projects. New sandbox has its own launch flow. Keep shared workers in Settings.
+  A project folder can group multiple separately located repositories or other sources.
 - Keep the workstation Root Orchestrator and an optional, explicitly added project orchestrator.
   Show a main conversation and separately named `/btw` threads for workflow editing and System-1
   tuning. Running side turns share a workstation-only limit with a configurable default. A

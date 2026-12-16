@@ -292,7 +292,7 @@ bounded ring buffer, e.g., 30 days) with explicit `(run_id, target_addr, target_
 sample_stratum, inclusion_status)` metadata:
 
 1. **Dashboard telemetry (reference verdicts + cap/abstention accounting):** The workflow's
-   `[Deterministic Workflow]` card shows live raw counts against the blind model's **reference
+   `[Host-generated]` card shows live raw counts against the blind model's **reference
    verdict** (`TP`, `FP`, `TN`, `FN`, `class_mismatch`) separated by **explicit sample stratum**
    (`triggered_leading`, `triggered_trailing`, `scheduled_audit_uniform`,
    `scheduled_audit_near_threshold`), alongside **actual inclusion rates, cap-dropped/delayed
