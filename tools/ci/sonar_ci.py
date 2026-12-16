@@ -136,7 +136,7 @@ def output(name, value):
         stream.write(f'{name}={value}\n')
 
 
-BOOTSTRAP_TAG = 'sonar-ce-auth-bootstrap-20261215-a15e4f6d'
+BOOTSTRAP_TAG = 'sonar-ce-auth-bootstrap-20261215-b7c2e941'
 BOOTSTRAP_DEADLINE = '2026-12-17T00:00:00Z'
 BOOTSTRAP_OWNER = 1393236
 BOOTSTRAP_REPOSITORY = 1459197050
@@ -197,9 +197,11 @@ def _tag_repository(row):
 
 
 def _tag_times(run):
+    # Resource creation is not an execution-start clock, including on attempt rows.
     created, started, updated = (_tag_stamp(run.get(key))
                                  for key in ('created_at', 'run_started_at', 'updated_at'))
-    if not created <= started <= updated < _tag_window():
+    deadline = _tag_window()
+    if not (created <= updated < deadline and started < deadline):
         fail('Bootstrap run chronology differs')
     return created, started, updated
 
@@ -364,7 +366,7 @@ def _tag_attempt(run, issuer_created, origin):
             or any(actual.get(key) != run.get(key) for key in fields)):
         fail('Bootstrap producer attempt changed')
     _, started, updated = _tag_times(actual)
-    if updated >= issuer_created:
+    if not started <= updated < issuer_created:
         fail('Bootstrap producer attempt does not predate original issuer')
     return actual, started, updated
 

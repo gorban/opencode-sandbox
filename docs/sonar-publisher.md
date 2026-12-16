@@ -90,13 +90,23 @@ prove its permissions. Measurement and preparation remain token-free.
 
 The temporary code-origin route is separate from ordinary publication. Its only
 proposed ref is the protected lightweight tag
-`sonar-ce-auth-bootstrap-20261215-a15e4f6d`, expiring at
+`sonar-ce-auth-bootstrap-20261215-b7c2e941`, expiring at
 `2026-12-17T00:00:00Z`. A reviewed code commit and workflow are distinct from the
 actual main or PR being measured. The same successful tagged baseline issuer
 must supply both its baseline and validated reports. The original successful
 producer attempt, unique request artifact, digest, expiry and chronology must
 remain bound to that original issuer. Rerunning the producer cannot renew old
 evidence; a fresh checkpoint needs a separate allocation and fresh checks.
+
+The earlier tag `sonar-ce-auth-bootstrap-20261215-a15e4f6d` remains a protected
+historical identity for commit `3aba0f1e619d4f62ad8ead3a6988304c636897ef`
+under rule `29636633`. Do not retarget or delete that tag or weaken its
+protection. Its first B0, run `49680466208`, failed in token-free Measure before
+publication and earned no baseline or successful checkpoint credit. Its
+temporary Environment admission was withdrawn, and complete main-only policy
+was independently read back. Withdrawing admission does not retire the immutable
+tag. The new proposed tag needs fresh source qualification, control checks and
+allocation before use; the failed B0 cannot be retried or renewed as evidence.
 
 Before use, qualify the final source and pins, owner-controlled launches, tag
 protection, exact tag-only Environment admission, credential scope and actual

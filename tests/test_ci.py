@@ -1255,7 +1255,7 @@ class SonarWorkflowTests(unittest.TestCase):
             'github-token': ['${{ github.token }}'],
         })
         self.assertEqual(stripped(step['if']), [
-            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261215-a15e4f6d'",
+            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261215-b7c2e941'",
             "&& steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != ''",
         ])
         baseline = [(step, fields) for step, fields in downloads
@@ -1273,7 +1273,7 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertEqual(by_name['sonar-baseline-${{ github.sha }}']['if'], [
             "${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
         self.assertEqual(stripped(by_name['sonar-baseline-${{ steps.prepare.outputs.main }}']['if']), [
-            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261215-a15e4f6d'",
+            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261215-b7c2e941'",
             "&& steps.scan.outputs.baseline == 'written'",
         ])
         scan = '\n'.join(self.consumer_jobs['scan'])

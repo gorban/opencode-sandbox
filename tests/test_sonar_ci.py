@@ -3133,6 +3133,106 @@ class TaggedCodeOriginHelperTest(unittest.TestCase):
                                        'sha256:' + 'c' * 64, self.MAIN, 1000, '2026-12-15T12:00:00Z'))
             self.assertEqual(ci.tagged_producer(context, 41, expected=witness)[1], witness)
 
+    def test_rerun_attempt_creation_after_start_preserves_the_actual_request_window(self):
+        # Captured A2 timestamp shape, with a synthetic in-progress consumer, not the failed B0.
+        self.now = cloud.stamp('2026-12-16T00:09:00Z')
+        self.current = self.consumer(1001, '2026-12-16T00:07:56Z', False)
+        self.current['updated_at'] = '2026-12-16T00:08:10Z'
+        self.producer.update(run_attempt=2, created_at='2026-12-15T01:03:40Z',
+                             run_started_at='2026-12-15T23:21:38Z', updated_at='2026-12-15T23:21:47Z')
+        self.attempt = copy.deepcopy(self.producer)
+        self.attempt['created_at'] = '2026-12-15T23:21:40Z'
+        self.request.update(created_at='2026-12-15T23:21:45Z', expires_at='2026-12-16T23:21:44Z')
+        with self.doubles() as api:
+            context = ci.tagged_context(self.CODE)
+            try:
+                run, witness = ci.tagged_producer(context, 41)
+                repeated = ci.tagged_producer(context, 41, expected=witness)[1]
+            except PublishError as error:
+                self.fail(f'A valid rerun attempt creation time must not replace its start: {error}')
+            self.assertEqual(run, self.producer)
+            self.assertEqual(witness, (41, 2, '2026-12-15T23:21:38Z', '2026-12-15T23:21:47Z', 12,
+                                       '2026-12-15T23:21:45Z', '2026-12-16T23:21:44Z',
+                                       'sha256:' + 'c' * 64, self.MAIN, 1001, '2026-12-16T00:07:56Z'))
+            self.assertEqual(repeated, witness)
+            self.assertEqual([call.args[0] for call in api.call_args_list].count('actions/runs/41/attempts/2'), 2)
+            self.assertEqual((self.current['status'], self.current['conclusion']), ('in_progress', None))
+
+    def test_attempt_creation_exception_keeps_invalid_and_crossed_bounds_closed(self):
+        cases = (('attempt', 'created_at', None), ('attempt', 'created_at', 'not-a-timestamp'),
+                 ('attempt', 'created_at', '2026-12-17T00:00:01Z'),
+                 ('attempt', 'created_at', '2026-12-15T11:05:01Z'),
+                 ('attempt', 'run_started_at', None), ('attempt', 'updated_at', None),
+                 ('attempt', 'run_started_at', '2026-12-15T11:05:01Z'),
+                 ('attempt', 'updated_at', '2026-12-15T10:59:59Z'),
+                 ('request', 'created_at', '2026-12-15T10:59:59Z'),
+                 ('request', 'created_at', '2026-12-15T11:05:01Z'))
+        for kind, field, value in cases:
+            target = getattr(self, kind)
+            saved = target[field]
+            with self.subTest(kind=kind, field=field, value=value), self.doubles():
+                context = ci.tagged_context(self.CODE)
+                if value is None:
+                    del target[field]
+                else:
+                    target[field] = value
+                with self.assertRaises(PublishError):
+                    ci.tagged_producer(context, 41)
+            target[field] = saved
+        self.producer['updated_at'] = self.current['created_at']
+        self.attempt['updated_at'] = self.current['created_at']
+        with self.doubles():
+            context = ci.tagged_context(self.CODE)
+            with self.assertRaisesRegex(PublishError, 'predate original'):
+                ci.tagged_producer(context, 41)
+
+    def test_resource_creation_does_not_define_execution_start(self):
+        for kind, value in (('producer', '2026-12-15T11:00:01Z'),
+                            ('current', '2026-12-15T12:30:01Z'),
+                            ('issuer', '2026-12-15T12:00:01Z')):
+            target = getattr(self, kind)
+            saved = target['created_at']
+            with self.subTest(kind=kind, boundary='after start'), self.doubles():
+                target['created_at'] = value
+                try:
+                    if kind == 'producer':
+                        context = ci.tagged_context(self.CODE)
+                        self.assertEqual(ci.tagged_producer(context, 41)[0], self.producer)
+                    else:
+                        context = ci.tagged_context(self.CODE, issuer_id=1000 if kind == 'issuer' else None)
+                        self.assertEqual(context[3], value)
+                except PublishError as error:
+                    self.fail(f'Resource creation does not determine execution start for {kind}: {error}')
+            target['created_at'] = saved
+        for kind, value in (('producer', '2026-12-15T11:05:01Z'),
+                            ('current', '2026-12-15T12:35:01Z'),
+                            ('issuer', '2026-12-15T12:05:01Z')):
+            target = getattr(self, kind)
+            saved = target['created_at']
+            with self.subTest(kind=kind, boundary='after update'), self.doubles():
+                target['created_at'] = value
+                with self.assertRaisesRegex(PublishError, 'chronology'):
+                    if kind == 'producer':
+                        context = ci.tagged_context(self.CODE)
+                        ci.tagged_producer(context, 41)
+                    else:
+                        ci.tagged_context(self.CODE, issuer_id=1000 if kind == 'issuer' else None)
+            target['created_at'] = saved
+
+    def test_retired_bootstrap_tag_refuses_before_any_reliance(self):
+        retired = 'sonar-ce-auth-bootstrap-20261215-a15e4f6d'
+        ref = 'refs/tags/' + retired
+        self.env.update(GITHUB_REF=ref,
+                        GITHUB_WORKFLOW_REF=checkout.REPOSITORY + '/' + ci.CONSUMER + '@' + ref)
+        self.event['ref'] = ref
+        self.tag['ref'] = ref
+        self.current['head_branch'] = retired
+        self.issuer['head_branch'] = retired
+        with self.doubles() as api:
+            with self.assertRaises(PublishError):
+                ci.tagged_context(self.CODE)
+            api.assert_not_called()
+
     def test_tag_routing_and_event_corruption_refuse_before_api(self):
         for value in ('refs/tags/other', 'refs/tags/' + ci.BOOTSTRAP_TAG):
             with patch.dict(os.environ, {'GITHUB_REF': value}, clear=True):
