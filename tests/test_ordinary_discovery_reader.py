@@ -9,8 +9,10 @@ import fcntl
 from hashlib import sha256
 import json
 import os
+import signal
 from pathlib import Path
 import socket
+import stat
 import tempfile
 from threading import Event, Lock, Thread, current_thread
 import time
@@ -19,11 +21,13 @@ from typing import cast
 import unittest
 from unittest.mock import Mock, patch
 
+from oc_providers import ordinary_desktop_manager as desktop_manager
 from oc_providers import ordinary_discovery_config as discovery_config
 from oc_providers import ordinary_entry_transport as entry_transport
 from oc_providers import ordinary_initial_authorization as initial_auth
 from oc_providers import ordinary_installed_acquisition as acquisition
 from oc_providers import ordinary_installed_client as installed_client
+from oc_providers import ordinary_manager_status as manager_status
 from oc_providers import ordinary_parent_entry as parent_entry
 from oc_providers.ordinary_entry_codec import encode_ordinary_launch_intent, parse_ordinary_launch_args
 from oc_providers.catalog import (
@@ -3119,6 +3123,8 @@ class ExchangeTests(unittest.TestCase):
         self.ledger_stop = Mock(return_value=True)
         self.registered = self.alive = True
         ledger.stop_exchange = self.ledger_stop
+        ledger.fetch_retirement = Mock(return_value=None)
+        self.ready_source = ledger.foreground_inputs = Mock(return_value=None)
         ledger.allocate_fence = Mock(return_value="unique-fence")
         ledger.ingress.registered = lambda c, m: self.registered and c is ledger.cell and m is ledger.candidate
         ledger.supervisor.held = lambda child, handle: (
@@ -3213,6 +3219,200 @@ class ExchangeTests(unittest.TestCase):
             self.exchange.serve()
         self.ledger_stop.assert_called_once()
 
+    def bootstrap_only(self, **kwargs):
+        # Stop the original Unit A tests at their handoff boundary. All
+        # foreground cases below exercise the unmodified serve path.
+        with patch.object(self.exchange, "_foreground_once") as handoff:
+            self.run_exchange(**kwargs)
+        handoff.assert_called_once_with(self.exchange._pending_foreground)
+
+    def ready_peer(self, **changes):
+        reply = self.remote.recv(2049)
+        self.client.accept_packet(reply, self.now)
+        self.assertTrue(self.client.finish_post(self.proof, self.endpoint, self.now))
+        self.data.close()
+        binding = SimpleNamespace(version=object())
+        resources = SimpleNamespace(control_identity=object())
+        scope = acquisition._ForegroundScope(
+            binding.version, resources.control_identity, self.client._confirmation,
+            "a1" * 32, "b2" * 32, 5000, 4000, 200, 300, 6000, 7000,
+        )
+        state = acquisition._ForegroundExchange(self.client, resources, binding, scope)
+        raw = state.reserve(acquisition._READY, acquisition._COMMIT)
+        if changes:
+            raw = acquisition._exchange_packet(acquisition._READY, {**json.loads(raw), **changes})
+        self.remote.send(raw)
+        return raw
+
+    def exercise_ready(self, *, fault="", changes=None, probe=None):
+        exchange = self.start()
+        seen, checks, requests, sent = [], [], [], []
+        compare = acquisition._issuer_foreground_request
+
+        def inspect(*args, **kwargs):
+            checks.append((args[1], kwargs["observed"]))
+            record = compare(*args, **kwargs)
+            requests.append(record)
+            return record
+
+        def inputs(holder, pending):
+            seen.append((holder is exchange, holder._reader.locked(), self.owner.fence.locked(),
+                         pending is holder._pending_foreground, pending.registration is self.owner.candidate,
+                         pending.transfer is self.stage, holder._loan is acquisition._DataDisposition.LIVE))
+            if probe is not None:
+                probe(holder, pending)
+            if fault == "missing":
+                return None
+            if fault == "crossed":
+                pending = copy(pending)
+            return acquisition._ReadyInputs(pending, "a1" * 32, "b2" * 32)
+
+        self.ready_source.side_effect = inputs
+
+        def after(kind):
+            if kind == "consumed":
+                raw = self.ready_peer(**(changes or {}))
+                sent.append(raw)
+                if fault == "extra":
+                    self.remote.send(raw)
+
+        with patch.object(acquisition, "_issuer_foreground_request", inspect):
+            self.deny(KeyboardInterrupt if fault == "interrupt" else None, after=after)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.writes, ["current", "consumed", "stop"])
+        self.assertFalse(exchange._reader.locked())
+        self.assertIsNotNone(exchange._consumption)
+        stop = json.loads(self.remote.recv(2049))
+        self.assertEqual((stop["state_sequence"], stop["retired_send_fence_sha256"]), (4, acquisition._NO_FENCE))
+        self.assertEqual(seen, [(True,) * 7] if seen else [])
+        return sent[0], seen, checks, requests
+
+    def test_ready_comparison_has_no_commit_or_retirement_authority(self):
+        wire, seen, checks, requests = self.exercise_ready()
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(checks, [(wire, self.now)])
+        self.assertEqual(requests, [json.loads(wire)])
+        self.assertEqual(self.stage.retained.fileno(), self.stage.retained_pin.number)
+        self.assertIs(self.exchange._loan, acquisition._DataDisposition.LIVE)
+        self.assertTrue(self.exchange._ready_started)
+
+    def test_ready_missing_or_crossed_evidence_and_extra_input(self):
+        for fault in ("missing", "crossed", "extra"):
+            with self.subTest(fault=fault):
+                _, seen, checks, requests = self.exercise_ready(fault=fault)
+                self.assertEqual(len(seen), int(fault != "extra"))
+                self.assertEqual((checks, requests), ([], []))
+
+    def test_ready_recommitted_peer_claims_are_not_evidence(self):
+        for key, value in (
+            ("foreground_scope_sha256", "aa" * 32), ("client_data_retirement_sha256", "bb" * 32),
+            ("previous_sha256", "cc" * 32), ("confirmation_sha256", "dd" * 32),
+            ("state_sequence", 4), ("observed_boottime_ns", 101), ("observed_boottime_ns", 103),
+        ):
+            with self.subTest(key=key, value=value):
+                wire, _, checks, requests = self.exercise_ready(changes={key: value})
+                self.assertEqual(checks, [(wire, self.now)])
+                self.assertEqual(requests, [])
+
+    def test_ready_observation_precedes_owner_callback(self):
+        def advance(holder, pending):
+            self.now += 1
+
+        wire, _, checks, requests = self.exercise_ready(changes={"observed_boottime_ns": 103}, probe=advance)
+        self.assertEqual(checks, [(wire, 102)])
+        self.assertEqual(self.now, 103)
+        self.assertEqual(requests, [])
+
+    def test_ready_owner_loss_precedes_codec(self):
+        for fault in ("interrupt", "stop", "expiry", "unregistered", "crossed", "loan"):
+            with self.subTest(fault=fault):
+                def change(holder, pending):
+                    if fault == "interrupt":
+                        raise KeyboardInterrupt()
+                    if fault == "stop":
+                        holder.stop()
+                    if fault == "expiry":
+                        self.now = pending.short_end_ns
+                    if fault == "unregistered":
+                        self.registered = False
+                    if fault == "crossed":
+                        holder._pending_foreground = copy(pending)
+                    if fault == "loan":
+                        holder._loan = acquisition._DataDisposition.UNKNOWN
+
+                _, seen, checks, requests = self.exercise_ready(fault=fault, probe=change)
+                self.assertEqual(len(seen), 1)
+                self.assertEqual((checks, requests), ([], []))
+
+    def test_ready_poll_retains_reader_across_idle_tick(self):
+        poll = acquisition._ControlNative.poll_once
+        ticks = []
+
+        def tick(native, interests, limit):
+            if len(interests) == 1:
+                ticks.append((self.exchange._reader.locked(), self.owner.fence.locked(), limit))
+                if len(ticks) == 1:
+                    self.now += 1
+                    return (0,)
+            return poll(native, interests, limit)
+
+        with patch.object(acquisition._ControlNative, "poll_once", tick):
+            wire, _, checks, requests = self.exercise_ready()
+        self.assertEqual(ticks, [(True, False, 10)] * 2)
+        self.assertEqual(checks, [(wire, 103)])
+        self.assertEqual(requests, [json.loads(wire)])
+
+    def test_ready_poll_and_receive_recheck_before_evidence(self):
+        poll = acquisition._ControlNative.poll_once
+        receive = acquisition._ControlNative.receive_record
+        for fault in ("stalled", "hangup", "poll_stop", "read_late", "read_stop", "read_lost"):
+            with self.subTest(fault=fault):
+                boundaries = []
+
+                def wait(native, interests, limit):
+                    if len(interests) == 1:
+                        boundaries.append("poll")
+                        if fault == "stalled":
+                            return (0,)
+                        if fault == "hangup":
+                            return (acquisition.select.POLLIN | acquisition.select.POLLHUP,)
+                        if fault == "poll_stop":
+                            self.exchange.stop()
+                    return poll(native, interests, limit)
+
+                def take(native, fd, custody, known, *, grant):
+                    packet = receive(native, fd, custody, known, grant=grant)
+                    if not grant and self.exchange._pending_foreground is not None:
+                        boundaries.append("read")
+                        if fault == "read_late":
+                            self.now = self.exchange._pending_foreground.short_end_ns
+                        if fault == "read_stop":
+                            self.exchange.stop()
+                        if fault == "read_lost":
+                            raise OSError()
+                    return packet
+
+                with patch.object(acquisition._ControlNative, "poll_once", wait), patch.object(
+                    acquisition._ControlNative, "receive_record", take,
+                ):
+                    _, seen, checks, requests = self.exercise_ready()
+                self.assertEqual(boundaries, ["poll", "read"] if fault.startswith("read") else ["poll"])
+                self.assertEqual((seen, checks, requests), ([], [], []))
+
+    def test_ready_post_send_sample_can_trail_client_stamp(self):
+        send = acquisition._ControlNative.send_record
+
+        def ack(native, fd, raw):
+            result = send(native, fd, raw)
+            if json.loads(raw)["kind"] == "consumed":
+                self.now += 1
+            return result
+
+        with patch.object(acquisition._ControlNative, "send_record", ack):
+            wire, _, checks, requests = self.exercise_ready(changes={"observed_boottime_ns": 102})
+        self.assertEqual(checks, [(wire, 103)])
+        self.assertEqual(requests, [json.loads(wire)])
+
     def test_real_channels_and_client_confirmation(self):
         for together in (True, False):
             exchange = self.start()
@@ -3229,7 +3429,7 @@ class ExchangeTests(unittest.TestCase):
                 return result
 
             with patch.object(acquisition, "receive_ordinary_request", side_effect=read) as reader:
-                self.run_exchange(armed=self.both if together else lambda: self.data.send(self.raw))
+                self.bootstrap_only(armed=self.both if together else lambda: self.data.send(self.raw))
             reader.assert_called_once()
             self.owner.allocate_fence.assert_called_once_with(self.owner.cell)
             self.assertEqual(self.writes, ["current", "consumed"])
@@ -3246,6 +3446,146 @@ class ExchangeTests(unittest.TestCase):
             self.ledger_stop.assert_called_once()
             exchange.stop()
             self.ledger_stop.assert_called_once()
+
+    def test_definite_consumed_retains_original_pending_foreground(self):
+        exchange = self.start()
+        self.bootstrap_only()
+        wire = self.remote.recv(2049)
+        self.client.accept_packet(wire, self.now)
+        self.assertTrue(self.client.finish_post(self.proof, self.endpoint, self.now))
+        proof = self.client._confirmation
+        pending = getattr(exchange, "_pending_foreground", None)
+        self.assertIsNotNone(pending)
+        self.assertIs(pending.transfer, self.stage)
+        self.assertIs(pending.registration, self.owner.candidate)
+        self.assertIs(pending.registration.cell, self.owner.cell)
+        self.assertIs(pending.wire, exchange._confirmation)
+        self.assertEqual(wire, pending.wire)
+        self.assertEqual(pending.raw_sha256, sha256(wire).hexdigest())
+        self.assertEqual(pending.raw_sha256, proof.raw_sha256)
+        self.assertEqual(pending.confirmation_sha256, proof.confirmation_sha256)
+        self.assertNotEqual(pending.raw_sha256, pending.confirmation_sha256)
+        self.assertEqual(pending.sequence, proof.sequence)
+        self.assertEqual(pending.fence, proof.fence)
+        self.assertEqual(pending.short_end_ns, self.client._cutoff)
+        self.assertLess(pending.short_end_ns, exchange._lease)
+        self.assertEqual(pending.sent_ns, self.now)
+        self.assertIs(exchange._loan, acquisition._DataDisposition.LIVE)
+        self.assertIsNotNone(exchange._consumption)
+        self.assertEqual(self.writes, ["current", "consumed"])
+        self.owner.allocate_fence.assert_called_once_with(self.owner.cell)
+        with self.assertRaises(self.refused):
+            exchange.serve()
+        self.assertIsNone(exchange._pending_foreground)
+        self.assertIsNotNone(exchange._consumption)
+        self.ledger_stop.assert_called_once()
+
+    def test_issuer_preserves_first_callback_end_across_both_sends(self):
+        for point in ("data", "return"):
+            with self.subTest(point=point):
+                exchange = self.start()
+
+                def advance():
+                    self.now = 100 + acquisition._CALLBACK_NS
+                    self.assertEqual(self.now, self.client._cutoff)
+                    self.assertLess(self.now, exchange._lease)
+
+                arm = exchange._arm
+
+                def after_arm():
+                    arm()
+                    if point == "data":
+                        advance()
+
+                def after_send(kind):
+                    if point == "return" and kind == "consumed":
+                        advance()
+
+                with patch.object(exchange, "_arm", after_arm):
+                    self.deny(after=after_send)
+                self.assertIsNone(exchange._pending_foreground)
+                if point == "data":
+                    self.assertEqual(self.writes, ["current", "stop"])
+                    self.assertIsNone(exchange._consumption)
+                else:
+                    self.assertEqual(self.writes, ["current", "consumed"])
+                    self.assertTrue(exchange._write_uncertain)
+                    self.assertIsNotNone(exchange._consumption)
+
+    def test_no_pending_foreground_after_crossed_registration_or_cell(self):
+        for fault in ("registration", "cell"):
+            with self.subTest(fault=fault):
+                exchange = self.start()
+
+                def cross(kind):
+                    if kind == "consumed":
+                        controller = exchange._controller
+                        if fault == "registration":
+                            controller._registration = replace(controller._registration)
+                        else:
+                            controller._cell = acquisition._InvocationCell()
+
+                self.deny(after=cross)
+                self.assertIsNone(exchange._pending_foreground)
+                self.assertIsNotNone(exchange._consumption)
+                self.assertEqual(self.writes, ["current", "consumed", "stop"])
+
+    def test_pending_foreground_records_send_before_final_currentness(self):
+        exchange = self.start()
+        flush = exchange._flush
+        observations = []
+
+        def observe():
+            delivered = flush()
+            if exchange._sequence == 3:
+                observations.append((self.now, exchange._pending_foreground))
+                self.now += 1
+            return delivered
+
+        with patch.object(exchange, "_flush", observe):
+            self.bootstrap_only()
+        self.assertEqual(observations, [(self.now - 1, None)])
+        self.assertEqual(exchange._pending_foreground.sent_ns, self.now - 1)
+        self.assertEqual(exchange._clock.last, self.now)
+        exchange.stop()
+        self.assertIsNone(exchange._pending_foreground)
+
+    def test_confirmed_handoff_requires_exact_ack_and_live_original_reader(self):
+        for fault in ("ack", "late", "stop", "loan", "lost", "replay"):
+            with self.subTest(fault=fault):
+                exchange = self.start()
+                flush, retain = exchange._flush, exchange._retain_pending
+                observed = []
+
+                def acknowledge():
+                    wire, presend, sent = flush()
+                    if exchange._sequence == 3 and fault == "ack":
+                        return memoryview(wire).tobytes(), presend, sent
+                    return wire, presend, sent
+
+                def boundary(pending):
+                    observed.append((exchange._reader.locked(), self.owner.fence.locked()))
+                    if fault == "late":
+                        self.now = pending.short_end_ns
+                    if fault == "stop":
+                        with ThreadPoolExecutor(max_workers=1) as worker:
+                            worker.submit(exchange.stop).result(timeout=1)
+                    if fault == "loan":
+                        exchange._loan = acquisition._DataDisposition.UNKNOWN
+                    retain(pending)
+                    if fault == "lost":
+                        raise KeyboardInterrupt()
+                    if fault == "replay":
+                        retain(pending)
+
+                with patch.object(exchange, "_flush", acknowledge), patch.object(exchange, "_retain_pending", boundary):
+                    self.deny(KeyboardInterrupt if fault == "lost" else None)
+                self.assertEqual(observed, [] if fault == "ack" else [(True, True)])
+                self.assertIsNone(exchange._pending_foreground)
+                self.assertIsNotNone(exchange._consumption)
+                self.assertEqual(self.writes, ["current", "consumed", "stop"])
+                self.assertFalse(exchange._reader.locked())
+                self.owner.allocate_fence.assert_called_once_with(self.owner.cell)
 
     def test_successful_finish_does_not_prove_custody(self):
         for lost in ("registration", "child", "control", "retained", "commit", "current", "policy"):
@@ -3663,7 +4003,7 @@ class ExchangeTests(unittest.TestCase):
 
     def test_consumed_does_not_authorize_second_exchange(self):
         exchange = self.start()
-        self.run_exchange()
+        self.bootstrap_only()
         self.assertTrue(exchange._confirmation)
         with self.assertRaises(self.refused):
             exchange.serve()
@@ -3729,7 +4069,8 @@ class ExchangeTests(unittest.TestCase):
                 self.ledger_stop.assert_called_once()
 
     def test_missing_ports_refuse_before_grant(self):
-        for method in ("registered", "held", "stop_exchange", "exchange_current", "allocate_fence"):
+        for method in ("registered", "held", "stop_exchange", "exchange_current", "allocate_fence", "foreground_inputs",
+                       "fetch_retirement"):
             controller = self.prepare()
             ledger = self.owner
             port = {"registered": ledger.ingress, "held": ledger.supervisor}.get(method, ledger)
@@ -3829,7 +4170,7 @@ class ExchangeTests(unittest.TestCase):
                 self.remote.close()
                 accepted.append(reply)
 
-        self.run_exchange(after=retire)
+        self.bootstrap_only(after=retire)
         self.assertEqual(accepted, [exchange._confirmation])
         self.assertEqual(self.writes, ["current", "consumed"])
         self.ledger_stop.assert_not_called()
@@ -6992,3 +7333,5337 @@ class InstalledUnwindRankingTest(unittest.TestCase):
         self.assertEqual(events, ["arm", "native", "quarantine", "quarantine"])
         self.assertEqual(custody.quarantines, 2)
         self.assertTrue(custody.quarantined)
+
+
+# Registered-child status with injected OS observations.
+_StatusRefused = acquisition.OrdinaryInstalledClientRefused
+_STATUS_BOOT = "12345678-1234-1234-1234-123456789abc"
+_STATUS_EPOCH = "ab" * 32
+
+
+def _status_label(name):
+    return f"system_u:system_r:{name}:s0".encode("ascii")
+
+
+def _status_pin(ino, mode, gid=0):
+    return acquisition._FilesystemPin(1, ino, 2, mode, 0, gid)
+
+
+def _status_generation():
+    policy = manager_status._Policy(
+        18, 19, 20, "11" * 32, _status_label("manager_t"), _status_label("manager_status_sock_t"),
+        _status_label("issuer_sock_t"), _status_label("issuer_t"), ((9, 7),),
+    )
+    image = manager_status._Image("12" * 32, "13" * 32, "14" * 32, "15" * 32, "16" * 32, 3,
+                          (1, 2, 100), ((1, 3), (1, 4), (1, 5), (1, 6)))
+    raw = policy.render()
+    projection = image.render(sha256(raw).hexdigest())
+    files = {"/etc/oc-sandbox/ordinary-launch.toml": raw, "/etc/oc-sandbox/ordinary-runtime": projection}
+    installation = manager_status._Installation.read(policy, image, lambda path, cap: files[path][:cap + 1])
+    directories = tuple(_status_pin(i, stat.S_IFDIR | 0o755) for i in (1, 2, 3))
+    issuer = manager_status._Node(_status_pin(4, stat.S_IFSOCK | 0o620, 20), policy.issuer_endpoint_security + b"\0", 1, True, True)
+    manager = replace(issuer, pin=replace(issuer.pin, inode=5), label=policy.manager_status_endpoint_security + b"\0")
+    return manager_status._Generation(
+        installation, _STATUS_BOOT, _STATUS_EPOCH, (3, 1), directories, issuer, manager,
+        _status_pin(6, stat.S_IFDIR | 0o555), _status_pin(7, stat.S_IFREG | 0o755), (7, 8), (7, 9),
+    ), files, image
+
+
+class _StartupCustody:
+    """Injected custody for the disabled startup unit. No process, socket or file is touched."""
+
+    acquisition = ("incumbents", "placement", "boot", "pin_directories", "bind_issuer", "listen_status",
+                   "channel", "channel", "manager_lifetime", "spawn_issuer", "desktop_endpoint")
+
+    def __init__(self, generation):
+        self.g = generation
+        self.calls = []
+        self.change = {}
+        self.server, self.listener = object(), object()
+        self.ends = {role: (object(), object()) for role in manager_status._STARTUP_ROLES}
+        self.issuer_pidfd, self.manager_pidfd = object(), object()
+        self.desktop = _status_pin(40, stat.S_IFSOCK | 0o620, 20)
+        self.transferred = []
+        policy = generation.installation.policy
+        self.observed = manager_status._IssuerObservation(
+            self.issuer_pidfd, generation.issuer_pidfs, generation.proc, generation.executable,
+            generation.pid_namespace, generation.user_namespace, policy.issuer_peer_security, True, 0)
+
+    def _result(self, name, value):
+        self.calls.append(name)
+        change = self.change.get(name)
+        return value if change is None else change(value)
+
+    def incumbents(self):
+        return self._result("incumbents", ())
+
+    def placement(self, installation):
+        return self._result("placement", installation is self.g.installation)
+
+    def boot(self):
+        return self._result("boot", self.g.boot)
+
+    def pin_directories(self):
+        return self._result("pin_directories", self.g.directories)
+
+    def bind_issuer(self):
+        return self._result("bind_issuer", (self.server, self.g.issuer))
+
+    def listen_status(self):
+        return self._result("listen_status", (self.listener, self.g.manager))
+
+    def channel(self, role):
+        return self._result("channel", self.ends[role])
+
+    def manager_lifetime(self):
+        return self._result("manager_lifetime", self.manager_pidfd)
+
+    def spawn_issuer(self, installation):
+        return self._result("spawn_issuer", self.observed)
+
+    def desktop_endpoint(self):
+        return self._result("desktop_endpoint", self.desktop)
+
+    def transfer(self, inheritance):
+        self.transferred.append(inheritance)
+        return self._result("transfer", True)
+
+    def live(self, pidfd):
+        return self._result("live", pidfd is self.issuer_pidfd)
+
+    def listening(self, listener):
+        return self._result("listening", listener is self.listener)
+
+
+class _StatusKernel:
+    version = 1
+    effective_policy_sha256 = 'ff' * 32
+    clock = 110
+    revoked = False
+
+    def __init__(self, generation):
+        self.generation = generation
+        self.child = manager_status._Process((3, 2), 30, 31, _status_label("fixed_client_t"))
+        self.manager = manager_status._Process((3, 3), 0, 0, _status_label("manager_t") + b"\0")
+        self.connection = object()
+        self.control = manager_status._Process(generation.issuer_pidfs, 18, 19, _status_label("issuer_t"))
+        self.data = self.control
+        self.confirmation = None
+        self.exclusive = True
+        self.roles = []
+        self.retired = {}
+        self.record = generation.records()[1]
+
+    def now(self):
+        return self.clock
+
+    def current(self, generation):
+        return self.generation == generation and not self.revoked
+
+    def live(self, generation, snapshot):
+        return self.current(generation)
+
+    def placed(self, generation, arm):
+        return self.current(generation) and self.child.pidfs == arm.child_pidfs
+
+    def child_peer(self, connection):
+        return self.child if connection is self.connection else None
+
+    def self_pidfs(self):
+        return self.child.pidfs
+
+    def retirement(self, arm, role):
+        return self.retired.get(role)
+
+    def issuer_peer(self, role):
+        if role in self.retired:
+            raise AssertionError("retired peer touched")
+        self.roles.append(role)
+        return {"CONTROL": self.control, "DATA": self.data}[role]
+
+    def single_control(self, arm):
+        return self.exclusive and arm.child_pidfs == self.child.pidfs
+
+    def exclusive_control(self, arm, child, connection):
+        held = self.single_control(arm) or "CONTROL" in self.retired
+        return held and child == self.child and connection == "aa" * 32
+
+    def manager_peer(self):
+        return self.manager
+
+    def read_generation(self, cap, deadline):
+        return self.record[:cap + 1]
+
+
+class ManagerStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.g, self.files, self.image = _status_generation()
+        self.os = _StatusKernel(self.g)
+        self.arm = manager_status._Arm(_STATUS_EPOCH, 5, self.os.child.pidfs, "12" * 32, 2000)
+        self.snapshot = acquisition._InvocationSnapshot(
+            cell=acquisition._InvocationCell(), origin=acquisition._ActionOrigin.ENROLLED_DESKTOP,
+            issuer_identity_sha256="11" * 32, issuer_generation=1, event_ordinal=5,
+            operator_id="operator", session_id="session", seat_id="seat", foreground_generation="fg",
+            boot_id=_STATUS_BOOT, resume_epoch="resume", currentness_epoch="epoch", workspace_id="workspace",
+            workspace_sha256="33" * 32, effective_policy_sha256=self.os.effective_policy_sha256,
+            continuity_sha256="44" * 32, submitted_ns=100, authority_expiry_ns=1000,
+        )
+        self.events = []
+        self.errors = []
+        self.replies = []
+        self.association = SimpleNamespace(acknowledge=self.display, confirm=self.unexpected,
+                                           creator=os.getpid(), owner=current_thread(), clock=object(),
+                                           snapshot=self.snapshot)
+        self.association.manager_rpc = self.os.manager_rpc = SimpleNamespace(
+            record_spend=self.record_spend, confirm_action=self.unexpected)
+        self.supervisor = SimpleNamespace(create_held=self.create, release_exec=self.release, retire=self.retire)
+        self.ingress = SimpleNamespace(candidate=None, take_registered=self.stop_before_issuer, read_once=self.unexpected,
+                                       reconcile=self.reconcile)
+        self.slot = manager_status._IssuerSlot(self.snapshot)
+        self.ledger = manager_status._RegistrationLedger(self.g, self.slot, self.association,
+                                                 self.supervisor, self.ingress, self.os)
+        self.controller = self.ledger.controller()
+        self.during_release = self.round_trip
+
+    def unexpected(self, *args):
+        self.events.append("unexpected")
+        raise AssertionError()
+
+    def record_spend(self, wire, limit):
+        """The manager's staging, ACK and publication, without the desktop supervisor."""
+        self.events.append("consumed")
+        self.assertFalse(self.ledger._fence.locked())
+        staged = self.server.stage_spend(wire, self.os.now())
+        ack = staged.received, staged.digest
+        self.server.publish_spend(staged)
+        return ack
+
+    def display(self, snapshot, intent, cutoff):
+        self.events.append("display")
+        self.association.display = acquisition._InvocationDisplay(snapshot, intent, "11" * 32, "22" * 32)
+        return self.association.display
+
+    def create(self, cell, seal, argv, cutoff):
+        self.events.append("held")
+        self.supervisor.child = acquisition._HeldChild(seal, acquisition._CreationHandle())
+        self.supervisor.registration = self.arm
+        self.supervisor.creation_pidfs = self.os.child.pidfs
+        return self.supervisor.child
+
+    def release(self, child, ack, cutoff):
+        self.events.append("armed")
+        try:
+            self.assertFalse(self.ledger._fence.locked())
+            self.assertIs(ack, self.ledger._ack)
+            ack.verify(child)
+            self.server = manager_status._ManagerStatus(self.g, self.os.child, self.arm, self.os, self.snapshot)
+            self.server.accept(self.os.connection)
+            self.client = manager_status._StatusClient(self.g, self.os, self.transport)
+            self.during_release()
+        except Exception as error:
+            self.errors.append(error)
+            raise
+        return True
+
+    def transport(self, raw, cutoff):
+        self.assertFalse(self.ledger._fence.locked())
+        reply = self.server.exchange(self.os.connection, raw)
+        self.assertFalse(self.ledger._fence.locked())
+        self.replies.append((raw, reply))
+        return reply
+
+    def round_trip(self):
+        self.assertEqual(self.client.check_generation(500), self.arm)
+        self.assertEqual(self.client.query("pre_connect", 500), self.arm)
+        self.events.append("observed")
+
+    def stop_before_issuer(self, *args):
+        self.events.append("no-issuer-connection")
+        raise _StatusRefused()
+
+    def reconcile(self, cell):
+        self.events.append("reconcile")
+        return True
+
+    def retire(self, cell, child, floor, cutoff):
+        self.events.append("retire")
+        return True
+
+    def drive(self):
+        with patch.object(acquisition, "_boottime", self.os.now):
+            with self.assertRaises(_StatusRefused):
+                self.controller.run(())
+        if self.errors:
+            raise self.errors[0]
+        if self.slot.winner is self.ledger:
+            self.assertEqual(self.events[-2:], ["reconcile", "retire"])
+        self.assertFalse(self.ledger.cell_current(self.snapshot.cell))
+
+    def test_original_issuer_registration_to_client(self):
+        self.drive()
+        self.assertEqual(self.events, ["display", "held", "armed", "observed", "no-issuer-connection",
+                                       "reconcile", "retire"])
+        self.assertEqual([json.loads(q)["stage"] for q, _ in self.replies],
+                         ["pre_g3", "post_g3", "pre_connect"])
+        self.assertEqual(len({json.loads(q)["query_nonce"] for q, _ in self.replies}), 3)
+        for q, r in self.replies:
+            self.assertLessEqual(len(q), 256)
+            self.assertLessEqual(len(r), 4096)
+            result = json.loads(r)
+            self.assertEqual(result["query_nonce"], json.loads(q)["query_nonce"])
+            self.assertEqual(result["validity"]["arm_state"], "ARMED")
+            self.assertEqual(result["validity"]["valid_until_boottime_ns"], 1000)
+            self.assertEqual(result["invocation"]["child_pidfs"], [3, 2])
+        with self.assertRaises(_StatusRefused):
+            self.ledger.controller()
+        # No issuer callback exists for the manager to call.
+        self.assertFalse(hasattr(self.ledger, "observe"))
+
+    def test_bad_static_input_or_projection(self):
+        for key in self.files:
+            for bad in (b"", b"x" * 8193, self.files[key] + b"\n", self.files[key][1:]):
+                with self.subTest(key=key, length=len(bad)), self.assertRaises(_StatusRefused):
+                    manager_status._Installation.read(self.g.installation.policy, self.image,
+                                              lambda path, cap: bad if key == path else self.files[path])
+        changed = replace(self.g.installation.policy, issuer_uid=55)
+        with self.assertRaises(_StatusRefused):
+            manager_status._Installation.read(changed, self.image, lambda p, n: self.files[p])
+
+    def test_distinct_socket_and_filesystem_roles(self):
+        policy = self.g.installation.policy
+        for field, label in (("manager_peer_security", policy.manager_status_endpoint_security),
+                             ("issuer_peer_security", policy.issuer_endpoint_security),
+                             ("issuer_endpoint_security", policy.issuer_peer_security)):
+            with self.assertRaises(_StatusRefused):
+                replace(policy, **{field: label}).render()
+        for suffix in (b"\0\0", b"\0x", b"\xff", b"a" * 256):
+            with self.assertRaises(_StatusRefused):
+                replace(self.os.manager, label=self.os.manager.label[:-1] + suffix).manager(policy)
+        replace(self.os.manager, label=self.os.manager.label[:-1]).manager(policy)
+        node = self.g.issuer
+        for other in (replace(node, acl_absent=False), replace(node, default_acl_absent=False),
+                      replace(node, links=2), replace(node, label=node.label + b"\0"),
+                      replace(node, label=node.label[:-1]),
+                      replace(node, pin=replace(node.pin, gid=0)),
+                      replace(node, pin=replace(node.pin, mode=stat.S_IFSOCK | 0o600))):
+            with self.assertRaises(_StatusRefused):
+                replace(self.g, issuer=other).records()
+
+    def test_wrong_child_or_extra_connection_leaves_original_usable(self):
+        def check():
+            with self.assertRaises(_StatusRefused):
+                self.server.accept(object())
+            with self.assertRaises(_StatusRefused):
+                self.server.exchange(object(), manager_status._query("45" * 32, "pre_g3"))
+            self.assertEqual(self.replies, [])
+            self.round_trip()
+        self.during_release = check
+        self.drive()
+        self.assertEqual(len(self.replies), 3)
+
+    def test_child_swapped_before_reply(self):
+        def check():
+            original = self.os.live
+
+            def swap(generation, snapshot):
+                result = original(generation, snapshot)
+                self.os.child = replace(self.os.child, pidfs=(3, 88))
+                return result
+
+            self.os.live = swap
+            self.client.check_generation(500)
+        self.during_release = check
+        with self.assertRaises(_StatusRefused):
+            self.drive()
+        self.assertEqual(self.replies, [])
+        self.assertIn("retire", self.events)
+
+    def test_nonrenewing_client_pins(self):
+        def check():
+            self.client.query("pre_g3", 500)
+            self.os.version += 1
+            self.client.query("post_g3", 500)
+        self.during_release = check
+        with self.assertRaises(_StatusRefused):
+            self.drive()
+        self.assertEqual(len(self.replies), 1)
+
+    def test_generation_and_projection_must_match(self):
+        self.os.record += b"\n"
+        with self.assertRaises(_StatusRefused):
+            self.drive()
+        self.assertEqual(len(self.replies), 1)
+        self.assertNotIn("observed", self.events)
+
+    def test_lost_reply_cannot_retry(self):
+        def check():
+            def lost(raw, cutoff):
+                self.transport(raw, cutoff)
+                raise InterruptedError()
+            self.client._transport = lost
+            with self.assertRaises(InterruptedError):
+                self.client.check_generation(500)
+            with self.assertRaises(_StatusRefused):
+                self.client.check_generation(500)
+        self.during_release = check
+        self.drive()
+        self.assertEqual(len(self.replies), 1)
+
+    def test_wrong_manager_does_not_reach_query(self):
+        self.os.manager = replace(self.os.manager, label=self.g.manager.label)
+        with self.assertRaises(_StatusRefused):
+            self.drive()
+        self.assertFalse(self.replies)
+
+    def test_deadline_rechecked_after_receive(self):
+        def check():
+            def late(raw, cutoff):
+                result = self.transport(raw, cutoff)
+                self.os.clock = cutoff
+                return result
+            self.client._transport = late
+            self.client.check_generation(500)
+        self.during_release = check
+        with self.assertRaises(_StatusRefused):
+            self.drive()
+        self.assertEqual(len(self.replies), 1)
+        self.assertIsNone(self.client._original)
+
+    def test_registration_is_checked_independently(self):
+        def check():
+            def edited(raw, cutoff):
+                reply = json.loads(self.transport(raw, cutoff))
+                reply["registration"]["issuer_pidfs"][1] += 1
+                return manager_status._json(reply)
+            self.client._transport = edited
+            self.client.check_generation(500)
+        self.during_release = check
+        with self.assertRaises(_StatusRefused):
+            self.drive()
+        self.assertIsNone(self.client._original)
+
+    def test_manager_rejects_repeated_query(self):
+        def check():
+            q = manager_status._query("45" * 32, "pre_g3")
+            self.transport(q, 500)
+            with self.assertRaises(_StatusRefused):
+                self.transport(q, 500)
+            with self.assertRaises(_StatusRefused):
+                self.transport(manager_status._query("56" * 32, "post_g3"), 500)
+        self.during_release = check
+        self.drive()
+        self.assertEqual(len(self.replies), 1)
+
+    def test_noncanonical_wire(self):
+        for raw in (b"{}\n", b'{"a":1,"a":2}', b'{"a":1.0}', b'{"a":NaN}', b'[]',
+                    b'{"x":"\\u0061"}', b'{"x":001}', b"x" * 257, b"", b"\xff"):
+            with self.subTest(raw=raw), self.assertRaises(_StatusRefused):
+                manager_status._decode(raw, 256)
+        for nonce in (None, True, "12", "AA" * 32, "00" * 32):
+            with self.assertRaises(_StatusRefused):
+                manager_status._query(nonce, "monitor")
+        for value in (True, -1, 0, 1 << 64):
+            with self.assertRaises(_StatusRefused):
+                replace(self.arm, ordinal=value).fields()
+        with self.assertRaises(_StatusRefused):
+            manager_status._status_reply("44" * 32, {}, self.arm, 1, manager_status._MAX - manager_status._FRESH + 1,
+                                 manager_status._MAX, manager_status._ARMED)
+
+    def test_early_loss_never_releases(self):
+        self.os.revoked = True
+        self.drive()
+        self.assertEqual(self.events, ["reconcile"])
+
+    def test_denial_after_provisional_arm_does_not_release(self):
+        def live(generation, snapshot):
+            if self.ledger._phase == "ARMED":
+                self.ledger.deny(snapshot.cell)
+            return True
+        self.os.live = live
+        self.drive()
+        self.assertEqual(self.events, ["display", "held", "reconcile", "retire"])
+        self.assertIs(self.ledger._child, self.supervisor.child)
+
+    def test_rejected_begin_never_retires_incumbent(self):
+        incumbent = object()
+        self.slot.winner = incumbent
+        self.drive()
+        self.assertIs(self.slot.winner, incumbent)
+        self.assertEqual(self.events, ["reconcile"])
+
+    def test_effective_scope_change_before_arm(self):
+        def changed(cell, seal, argv, cutoff):
+            self.os.effective_policy_sha256 = "88" * 32
+            return self.create(cell, seal, argv, cutoff)
+        self.supervisor.create_held = changed
+        self.drive()
+        self.assertEqual(self.events, ["display", "held", "reconcile", "retire"])
+
+    def _consume_once(self, *, before=None, matched=None, confirmed=None, spent=None, revoked=False, guarded=None):
+        class Endpoint:
+            pass
+
+        endpoint = Endpoint()
+        pin = acquisition._DescriptorPin(8, 101, 202, stat.S_IFSOCK)
+        raw = acquisition._encode_wire(acquisition._BOOTSTRAP_REQUEST, {
+            "version": 1, "request_nonce": "77" * 32,
+            "intent_record": acquisition.encode_ordinary_launch_intent(acquisition.parse_ordinary_launch_args(())).decode("ascii"),
+        })
+        request = acquisition._decode_wire(acquisition._BOOTSTRAP_REQUEST, raw)
+
+        def take(cell, child, cutoff):
+            self.events.append("take")
+            self.ledger.consume_registration(child, self.ledger._ack)
+            if before:
+                before(raw)
+            self.ingress.candidate = acquisition._RegisteredMatch(
+                cell, child, endpoint, pin, "99" * 32, "aa" * 32, self.os.now(),
+            )
+            return self.ingress.candidate
+
+        def confirm(seal, child, match, record, action, cutoff):
+            self.events.append("confirm")
+            self.assertFalse(self.ledger._fence.locked())
+            self.assertIs(record, raw)
+            self.assertEqual(self.ledger._phase, "MATCHING")
+            self.os.confirmation = request["request_sha256"], request["request_nonce"]
+            proof = acquisition._ActionConfirmation(
+                seal, child, match, raw, request["request_sha256"], request["request_nonce"], action,
+            )
+            self.server.retain_confirmation(self.arm, match.connection_sha256, *self.os.confirmation, cutoff)
+            if confirmed:
+                # The manager publishes MATCHING only at its own CONFIRM.
+                confirmed(raw)
+            return proof
+        self.association.confirm = confirm
+        self.ingress.take_registered = take
+
+        def read_once(match, deadline):
+            if matched:
+                matched(raw)
+            return raw
+
+        allocate = self.ledger.allocate
+
+        def before_allocation(command, cutoff):
+            if guarded:
+                guarded(raw)
+            if spent:
+                # Status protocol simulation only. The injected role source
+                # cannot deliver a real grant or enable the refusing allocator.
+                self.assertEqual(self.client.query("guarded", 500), self.arm)
+                self.assertEqual(self.client.query("guarded", 500), self.arm)
+                self.assertNotIn("DATA", self.os.roles)
+                spent(raw)
+            return allocate(command, cutoff)
+
+        self.ledger.allocate = before_allocation
+        self.ingress.read_once = read_once
+        socket_api = SimpleNamespace(socket=Endpoint, socketpair=self.unexpected)
+        with (patch.object(acquisition, "socket", socket_api),
+              patch.object(acquisition, "_pinned_socket", side_effect=lambda e, p: e is endpoint and p is pin),
+              patch.object(acquisition.select, "poll") as poll):
+            poll.return_value.poll.return_value = []
+            self.drive()
+        self.assertIs(self.slot.winner, self.ledger)
+        if revoked:
+            return
+        self.assertEqual(self.ledger._phase, "CONSUMED")
+        self.assertTrue(self.ledger._denied)
+        self.assertTrue(self.ledger._cursor._consumed)
+        self.assertEqual(self.events, ["display", "held", "armed", "observed", "take", "confirm", "consumed",
+                                       "reconcile", "retire"])
+        self.assertFalse(self.ledger.adopt(None))
+        self.assertFalse(self.ledger.authorize(None, None))
+        self.assertFalse(self.ledger.publish(None, None))
+
+    def test_lost_reservation_return_retains_winner_for_cleanup(self):
+        original = self.slot.reserve
+
+        def lose(ledger):
+            original(ledger)
+            raise InterruptedError()
+        self.slot.reserve = lose
+        self.drive()
+        self.assertIs(self.slot.winner, self.ledger)
+        self.assertEqual(self.events, ["reconcile", "retire"])
+
+    def test_short_local_window_is_not_sent_to_manager(self):
+        def check():
+            self.assertEqual(self.client.check_generation(111), self.arm)
+            self.assertEqual(self.client.query("pre_connect", 111), self.arm)
+        self.during_release = check
+        self.drive()
+        self.assertEqual(len(self.replies), 3)
+        for query, reply in self.replies:
+            self.assertEqual(tuple(json.loads(query)), ("version", "query_nonce", "stage"))
+            self.assertEqual(json.loads(reply)["validity"]["valid_until_boottime_ns"], 1000)
+
+    def test_query_reentrancy_latches_even_when_error_is_swallowed(self):
+        def check():
+            def reenter(raw, deadline):
+                with self.assertRaises(_StatusRefused):
+                    self.client.query("pre_g3", deadline)
+                return self.transport(raw, deadline)
+            self.client._transport = reenter
+            self.client.check_generation(500)
+        self.during_release = check
+        with self.assertRaises(_StatusRefused):
+            self.drive()
+        self.assertFalse(self.client._active)
+        self.assertIsNone(self.client._original)
+
+    def test_swapped_child_and_nonnumeric_ids(self):
+        for pidfs in ((False, 2), (3, True), (3, 0), (3, 1 << 64)):
+            with self.assertRaises(_StatusRefused):
+                replace(self.arm, child_pidfs=pidfs).fields()
+        for gid in (0, 20, (1 << 32) - 1, True):
+            with self.assertRaises(_StatusRefused):
+                replace(self.os.child, gid=gid).child(self.g.installation.policy)
+        with self.assertRaises(_StatusRefused):
+            manager_status._ManagerStatus(self.g, self.os.child, replace(self.arm, child_pidfs=(3, 88)),
+                                  self.os, self.snapshot)
+
+    def test_later_pre_connect_cannot_renew_acquisition(self):
+        def check():
+            self.assertEqual(self.client.check_generation(111), self.arm)
+            self.os.clock = 112
+            self.client.query("pre_connect", 500)
+        self.during_release = check
+        with self.assertRaises(_StatusRefused):
+            self.drive()
+        self.assertEqual(len(self.replies), 2)
+        self.assertFalse(self.client._active)
+
+    def test_exact_confirmation_reaches_same_cell_but_cannot_allocate(self):
+        self._consume_once()
+
+    def _pre_send(self, raw):
+        self.assertEqual(self.client.query("post_control_auth", 500), self.arm)
+        self.assertEqual(self.client.query("pre_send", 500, request=raw), self.arm)
+
+    def _post_grant_observations(self, raw):
+        self.assertTrue(self.ledger._cursor._consumed)
+        self.assertEqual(self.client.query("post_grant", 500), self.arm)
+        self.assertEqual(self.client.query("monitor", 500), self.arm)
+        self.assertEqual(self.client.query("monitor", 500), self.arm)
+
+    def _assert_history(self, initial):
+        rows = [json.loads(r)["validity"] for _, r in self.replies]
+        self.assertEqual([r["arm_state"] for r in rows],
+                         ["ARMED"] * 3 + [initial] * 2 + ["SPENT_LINEAGE"] * 5)
+        for req, _ in self.replies:
+            self.assertEqual(tuple(json.loads(req)), ("version", "query_nonce", "stage"))
+        for row in rows[:-5]:
+            self.assertEqual((row["spent_request_sha256"], row["spent_request_nonce"]), ("", ""))
+        for row in rows[-5:]:
+            self.assertEqual(row["match_connection_sha256"], "aa" * 32)
+            self.assertEqual((row["spent_request_sha256"], row["spent_request_nonce"]), self.os.confirmation)
+        self.assertEqual(self.os.roles, ["CONTROL"] * 8 + ["CONTROL", "DATA"] * 6)
+
+    def test_match_first_then_spent(self):
+        self._consume_once(confirmed=self._pre_send, spent=self._post_grant_observations)
+        self._assert_history("MATCHING")
+
+    def test_issuer_match_alone_never_publishes_matching(self):
+        self._consume_once(matched=self._pre_send, spent=self._post_grant_observations)
+        self._assert_history("ARMED")
+
+    def test_first_connection_commitment_after_consume(self):
+        self._consume_once(before=self._pre_send, spent=self._post_grant_observations)
+        self._assert_history("ARMED")
+
+    def test_refuse_crossed_spend(self):
+        for field in ("match_connection_sha256", "spent_request_sha256", "spent_request_nonce"):
+            with self.subTest(field=field):
+                self.setUp()
+
+                def crossed(raw):
+                    def edit(wire, deadline):
+                        reply = json.loads(self.transport(wire, deadline))
+                        reply["validity"][field] = "cd" * 32
+                        return manager_status._json(reply)
+                    self.client._transport = edit
+                    with self.assertRaises(_StatusRefused):
+                        self.client.query("post_grant", 500)
+                    self.assertFalse(self.client._active)
+                self._consume_once(matched=self._pre_send, spent=crossed)
+                self.assertEqual(len(self.replies), 8)
+
+    def test_refuse_status_regression(self):
+        def reverse(raw):
+            self.client.query("post_grant", 500)
+            spent = self.server._lineage
+            # The manager's own lineage cannot be republished or regressed.
+            with self.assertRaises(_StatusRefused):
+                self.server.retain_confirmation(self.arm, "aa" * 32, *self.os.confirmation, 500)
+            with self.assertRaises(_StatusRefused):
+                self.server.publish_spend(self.server._spend)
+            self.assertIs(self.server._lineage, spent)
+
+            def edit(wire, deadline):
+                reply = json.loads(self.transport(wire, deadline))
+                reply["validity"].update(arm_state="MATCHING", spent_request_sha256="", spent_request_nonce="")
+                return manager_status._json(reply)
+            self.client._transport = edit
+            with self.assertRaises(_StatusRefused):
+                self.client.query("monitor", 500)
+        self._consume_once(confirmed=self._pre_send, spent=reverse)
+        self.assertEqual(len(self.replies), 9)
+        self.assertFalse(self.client._active)
+
+    def test_refuse_no_independent_receipt(self):
+        def missing(raw):
+            self.server._confirmation = None
+            with self.assertRaises(_StatusRefused):
+                self.client.query("post_grant", 500)
+            self.assertTrue(self.server._closed)
+        self._consume_once(matched=self._pre_send, spent=missing)
+        self.assertEqual(len(self.replies), 7)
+        self.assertFalse(self.client._active)
+
+    def test_refuse_swapped_data_peer(self):
+        def swap(raw):
+            self.os.data = replace(self.os.control, pidfs=(3, 4))
+            with self.assertRaises(_StatusRefused):
+                self.client.query("post_grant", 500)
+        self._consume_once(before=self._pre_send, spent=swap)
+        self.assertEqual(len(self.replies), 7)
+        self.assertFalse(self.client._active)
+
+    def test_refuse_changed_label_bytes_on_same_process(self):
+        def swap(raw):
+            self.os.data = replace(self.os.control, label=self.os.control.label + bytes(1))
+            with self.assertRaises(_StatusRefused):
+                self.client.query("post_grant", 500)
+        self._consume_once(before=self._pre_send, spent=swap)
+        self.assertEqual(len(self.replies), 7)
+        self.assertFalse(self.client._active)
+
+    def test_claimed_spend_cannot_precede_send(self):
+        def premature(raw):
+            self.client.query("post_control_auth", 500)
+
+            def edit(wire, deadline):
+                reply = json.loads(self.transport(wire, deadline))
+                reply["validity"].update(arm_state="SPENT_LINEAGE", spent_request_sha256="12" * 32,
+                                         spent_request_nonce="77" * 32)
+                return manager_status._json(reply)
+            self.client._transport = edit
+            with self.assertRaises(_StatusRefused):
+                self.client.query("pre_send", 500, request=raw)
+        self._consume_once(matched=premature)
+        self.assertEqual(len(self.replies), 5)
+        self.assertFalse(self.client._active)
+
+    def test_revoke_after_match_before_observation(self):
+        def revoke(raw):
+            self.os.revoked = True
+            with self.assertRaises(_StatusRefused):
+                self.client.query("post_control_auth", 500)
+        self._consume_once(matched=revoke, revoked=True)
+        self.assertEqual(self.ledger._phase, "MATCHING")
+        self.assertTrue(self.ledger._denied)
+        self.assertNotIn("confirm", self.events)
+        self.assertFalse(self.client._active)
+
+    def test_shorter_single_step_preserves_original_ceiling(self):
+        def check():
+            self.client.check_generation(500)
+            self.client.query("pre_connect", 111)
+            self.os.clock = 112
+            self.assertEqual(self.client.query("post_control_auth", 900), self.arm)
+            self.assertEqual(self.client._until, 500)
+        self.during_release = check
+        self.drive()
+        self.assertEqual(len(self.replies), 4)
+
+    def _retire_role(self, role):
+        self.os.retired[role] = manager_status._Retirement(self.arm, role, self.os.control, self.client._lineage)
+
+    def test_retired_handles_are_never_sampled_again(self):
+        def settle(raw):
+            self.client.query("post_grant", 500)
+            self.os.roles.clear()
+            self._retire_role("DATA")
+            self.client.query("monitor", 500)
+            self.assertEqual(self.os.roles, ["CONTROL", "CONTROL"])
+            self.os.roles.clear()
+            self._retire_role("CONTROL")
+            self.os.exclusive = False
+            self.client.query("monitor", 500)
+            self.assertEqual(self.os.roles, [])
+            self.os.revoked = True
+            with self.assertRaises(_StatusRefused):
+                self.client.query("monitor", 500)
+        self._consume_once(matched=self._pre_send, spent=settle)
+        self.assertEqual(len(self.replies), 10)
+        self.assertFalse(self.client._active)
+
+    def test_retirement_is_positive_immutable_and_bound(self):
+        for failure in ("lost", "new", "wrong-arm", "wrong-order"):
+            with self.subTest(failure=failure):
+                self.setUp()
+
+                def settle(raw):
+                    self.client.query("post_grant", 500)
+                    if failure == "wrong-order":
+                        self._retire_role("CONTROL")
+                    else:
+                        self._retire_role("DATA")
+                        self.client.query("monitor", 500)
+                        if failure == "lost":
+                            self.os.retired.clear()
+                        elif failure == "new":
+                            self._retire_role("DATA")
+                        else:
+                            self._retire_role("CONTROL")
+                            proof = self.os.retired["CONTROL"]
+                            self.os.retired["CONTROL"] = replace(proof, arm=replace(self.arm, ordinal=8))
+                    with self.assertRaises(_StatusRefused):
+                        self.client.query("monitor", 500)
+                self._consume_once(matched=self._pre_send, spent=settle)
+                self.assertFalse(self.client._active)
+
+    def test_lost_consumption_observation_never_retries(self):
+        def lose(raw):
+            def dropped(query, deadline):
+                self.transport(query, deadline)
+                raise InterruptedError()
+            self.client._transport = dropped
+            with self.assertRaises(InterruptedError):
+                self.client.query("guarded", 500)
+            with self.assertRaises(_StatusRefused):
+                self.client.query("guarded", 500)
+        self._consume_once(confirmed=self._pre_send, guarded=lose)
+        self.assertEqual(len(self.replies), 6)
+        self.assertEqual(self.ledger._lineage.state, "SPENT_LINEAGE")
+        self.assertEqual(self.client._lineage.state, "MATCHING")
+
+    def test_missing_exclusive_manager_witness(self):
+        def check(raw):
+            self.os.exclusive_control = lambda *args: False
+            with self.assertRaises(_StatusRefused):
+                self.client.query("post_control_auth", 500)
+            self.assertTrue(self.server._closed)
+            raise _StatusRefused()
+        self._consume_once(confirmed=check, revoked=True)
+        self.assertFalse(self.client._active)
+        self.assertTrue(self.ledger._denied)
+        self.assertEqual(self.ledger._phase, "MATCHING")
+        self.assertNotIn("consumed", self.events)
+        self.assertEqual(len(self.replies), 3)
+
+    def test_manager_record_does_not_authorize_early_use(self):
+        def wait(raw):
+            self._pre_send(raw)
+            with self.assertRaises(_StatusRefused):
+                self.client.query("guarded", 500)
+            self.assertEqual(self.client._lineage.state, "MATCHING")
+            raise _StatusRefused()
+        self._consume_once(matched=wait, revoked=True)
+        self.assertFalse(self.client._active)
+        self.assertNotIn("confirm", self.events)
+        self.assertNotIn("DATA", self.os.roles)
+        self.assertEqual(len(self.replies), 6)
+
+    def test_query_limit_refuses_before_another_exchange(self):
+        def check():
+            with patch.object(manager_status, "_MAX_QUERIES", 2):
+                self.client.check_generation(500)
+                with self.assertRaises(_StatusRefused):
+                    self.client.query("pre_connect", 500)
+        self.during_release = check
+        self.drive()
+        self.assertEqual(len(self.replies), 2)
+        self.assertFalse(self.client._active)
+
+
+class _LocalManagerChannel:
+    """Test-only in-memory stand-in for the unimplemented B2 codec. Plain values both ways."""
+
+    def __init__(self, link, lookup=None):
+        self.link = link
+        self.lookup = lookup
+        self.calls = []
+        self.after_send = []
+
+    def confirm_action(self, raw, connection, peer, matched, action):
+        self.calls.append("CONFIRM")
+        return self.link.answer_confirm(bytes(raw), connection, peer, matched, action)
+
+    def record_spend(self, wire, limit):
+        self.calls.append("CONSUMED")
+        sent = []
+
+        def send(ack):
+            sent.append(ack)
+            return True
+
+        try:
+            self.link.supervisor.serve_spend(tuple(wire), send)
+        except BaseException as error:
+            if not sent:
+                raise
+            # Row 8a-2: the full ACK already left the manager before its after-send check.
+            self.after_send.append(error)
+        return sent[0]
+
+    def retirement_record(self, cutoff):
+        if self.lookup is not None:
+            return self.lookup(cutoff)
+        return self.link.supervisor.retirement_record(cutoff)
+
+
+class _DesktopHarness:
+    """In-memory protected enrollment and a single complete-record peer."""
+
+    mode = "full"
+    provider_filter = None
+    challenge = bytes(range(32))
+    epoch = "12" * 32
+    reserved = None
+    live = True
+    start = b"\x01\x01\x00"
+
+    def __init__(self):
+        self.u2 = ManagerStatusTests()
+        self.u2.setUp()
+        self.snapshot = self.u2.snapshot
+        self.effective_policy_sha256 = self.snapshot.effective_policy_sha256
+        self.labels = {"workspace": "A B%|"}
+        self.u2.os.clock = self.snapshot.submitted_ns
+        self.outbound = []
+        self.received = []
+        self.frames = [self.start]
+
+    def reserve(self, association):
+        if self.reserved is not None:
+            raise _StatusRefused()
+        self.reserved = association
+        return self
+
+    def resolve(self, peer, submitted, cutoff):
+        self.u2.assertIs(peer, self)
+        self.u2.assertEqual(submitted, 100)
+        self.u2.assertEqual(cutoff, 5_000_000_100)
+        return self.snapshot
+
+    def current(self, peer, snapshot):
+        self.u2.assertFalse(self.u2.slot.fence.locked())
+        return self.live and peer is self and snapshot is self.snapshot
+
+    def empty(self):
+        return not self.frames
+
+    def receive(self, size, cutoff):
+        self.received.append((size, cutoff))
+        return self.frames.pop(0)
+
+    def fresh_challenge(self, peer):
+        return self.challenge
+
+    def send(self, raw, cutoff):
+        self.u2.assertFalse(self.u2.slot.fence.locked())
+        self.outbound.append(raw)
+        self.frames.append(b"\x01\x03" + self.challenge + sha256(raw).digest())
+        return len(raw)
+
+    def take_input_epoch(self, peer, snapshot, digest):
+        self.u2.assertIs(peer, self)
+        self.u2.assertIs(snapshot, self.snapshot)
+        self.u2.assertEqual(digest, sha256(self.outbound[0]).digest())
+        return self.epoch
+
+    def accept(self, budget=None):
+        h = self.u2
+        with patch.object(acquisition, "_boottime", h.os.now):
+            self.link = desktop_manager._accept_desktop(self, self)
+        self.channel = self.link.manager_rpc = h.os.manager_rpc = _LocalManagerChannel(self.link)
+        h.os.clock = 110
+        h.slot = manager_status._IssuerSlot(self.snapshot, budget=budget)
+        h.ledger = manager_status._RegistrationLedger(
+            h.g, h.slot, self.link, h.supervisor, h.ingress, h.os)
+        self.session = desktop_manager._RetainedForeground(self.link, h.ledger)
+
+    def drive(self, error=_StatusRefused):
+        h = self.u2
+        with patch.object(acquisition, "_boottime", h.os.now), h.assertRaises(error):
+            self.session._run_enrolled_invocation()
+        if h.errors:
+            raise h.errors[0]
+        h.assertIs(self.reserved, self.link)
+        h.assertEqual(self.link.phase, "reconciling")
+        h.assertIsNone(self.session.final_disposition)
+        h.assertIs(self.session.cell, self.snapshot.cell)
+        h.assertIs(self.session.fence, h.slot.fence)
+        h.assertFalse(h.slot.fence.locked())
+        h.assertTrue(all(frame.startswith(b"\x01\x02") for frame in self.outbound))
+
+
+class _DesktopKernel:
+    """Synthetic process observations. No system wait, process or FD operations."""
+
+    def __init__(self, h):
+        self.h = h
+        self.calls = []
+        self.creation = None
+        self.wait_result = os.waitid_result((42, h.os.child.uid, int(signal.SIGCHLD), 0, os.CLD_EXITED))
+
+    def event(self, name):
+        self.h.assertFalse(self.h.slot.fence.locked())
+        self.calls.append(name)
+
+    def create(self, cell, handle, cutoff):
+        self.event("create")
+        self.h.assertIs(cell, self.h.snapshot.cell)
+        self.h.assertIsNone(self.creation)
+        self.creation = desktop_manager._Creation(handle, self.h.os.child, 42, 17, self.h.arm)
+        return self.creation
+
+    def pinned_creation(self, pidfd):
+        self.event("pin")
+        self.h.assertEqual(pidfd, self.creation.pidfd)
+        return self.creation
+
+    def consume_registration(self, creation, child, ack, cutoff):
+        self.event("consume")
+        self.h.assertIs(creation, self.creation)
+        return self.h.ledger.consume_registration(child, ack)
+
+    def release(self, creation, child, ack, cutoff):
+        self.event("release")
+        self.h.assertIs(creation, self.creation)
+        self.h.assertIs(ack, self.h.slot.released)
+        return self.h.release(child, ack, cutoff)
+
+    def stop(self, cell, handle):
+        self.event("stop")
+        self.h.assertIs(cell, self.h.snapshot.cell)
+        self.h.assertIs(handle, self.creation.handle)
+        return True
+
+    def waitid(self, kind, pidfd, flags):
+        self.event("wait")
+        self.h.assertEqual((kind, pidfd, flags), (os.P_PIDFD, 17, os.WEXITED | os.WNOHANG))
+        self.h.os.clock = 118
+        return self.wait_result
+
+
+def _supervised_desktop(budget=None):
+    trial = _DesktopHarness()
+    h = trial.u2
+    trial.kernel = _DesktopKernel(h)
+    h.supervisor = desktop_manager._ChildSupervisor(h.g, h.snapshot, trial.kernel)
+    trial.accept(budget)
+    return trial
+
+
+
+class ForegroundPolicyTests(unittest.TestCase):
+    @staticmethod
+    def desktop():
+        d = _DesktopHarness()
+        h = d.u2
+        d.kernel = k = _DesktopKernel(h)
+        profile = manager_status._LaunchPolicy(
+            1, "ab" * 32, "cd" * 32, manager_status._Limits(980, 700, 50, 90, 990, 999))
+        k.version = h.os.version
+        k.foreground_policy = copy(profile)
+        h.os.foreground_policy = profile
+        d.effective_policy_sha256 = h.os.effective_policy_sha256 = k.effective_policy_sha256 = sha256(
+            profile.preimage(h.g, h.snapshot)).hexdigest()
+        d.snapshot = h.snapshot = replace(h.snapshot, effective_policy_sha256=d.effective_policy_sha256)
+        h.supervisor = desktop_manager._ChildSupervisor(h.g, d.snapshot, k)
+
+        def consume(creation, child, ack, cutoff, *, enrollment):
+            k.event("consume")
+            return h.ledger.consume_registration(child, ack, enrollment=enrollment)
+        k.consume_registration = consume
+        check = h.during_release
+
+        def attach():
+            h.supervisor.retain_status(h.server)
+            check()
+
+        h.during_release = attach
+        d.accept()
+        return d
+
+    def test_original_registration_compares_independent_protected_terms_before_release(self):
+        d = self.desktop()
+        d.drive()
+        h = d.u2
+        self.assertIn("release", d.kernel.calls)
+        self.assertIs(h.slot.released, h.ledger._ack)
+        left, right = h.ledger._enrollment, h.supervisor._enrollment
+        self.assertIsNot(left, right)
+        self.assertIsNot(left.limits, right.limits)
+        self.assertEqual(left.commitment(), right.commitment())
+        self.assertEqual(left.limits.values(), (980, 700, 50, 90, 990, 999))
+        self.assertIsNone(d.session.final_disposition)
+        self.assertFalse(h.ledger.publish(None, None))
+
+    def test_policy_bounds_and_every_earlier_expiry(self):
+        cap = 1_800_000_000_000
+        maximum = 2**64 - 1
+        original = manager_status._Limits(maximum, cap, 125_000_000, 500_000_000, maximum, maximum)
+        self.assertEqual(original.resolve(100, maximum, maximum).values(), (
+            cap + 100, cap, 125_000_000, 500_000_000, cap + 500_000_100, cap + 500_000_100))
+        for arm, expiry in ((999, 700), (700, 999)):
+            result = original.resolve(100, expiry, arm)
+            self.assertEqual((result.active_end_ns, result.custody_end_ns, result.shutdown_ns), (700,) * 3)
+        for name in ("active_end_ns", "custody_end_ns", "shutdown_ns"):
+            short = replace(original, **{name: 800})
+            self.assertEqual(short.resolve(100, 1000, 999).active_end_ns, 800)
+        for field in fields(original):
+            for bad in (False, True, 0, -1, getattr(original, field.name) + 1, 1.0, None):
+                with self.subTest(field=field.name, bad=bad), self.assertRaises(_StatusRefused):
+                    replace(original, **{field.name: bad}).resolve(100, maximum, maximum)
+        with self.assertRaises(_StatusRefused):
+            original.resolve(maximum - cap, maximum, maximum)
+        with self.assertRaises(_StatusRefused):
+            original.resolve(100, maximum, 100)
+
+    def test_registration_lost_or_crossed_manager_confirmation_cannot_retry(self):
+        for fault in ("omitted", "corrupt", "crossed", "revoked", "lost", "duplicate"):
+            d = self.desktop()
+            h, k = d.u2, d.kernel
+            original = k.consume_registration
+
+            def consume(*args, enrollment):
+                self.assertIs(type(enrollment), bytes)
+                if fault == "omitted":
+                    return original(*args, enrollment=None)
+                if fault == "corrupt":
+                    return original(*args, enrollment=enrollment + b" ")
+                if fault == "crossed":
+                    h.os.foreground_policy = copy(h.os.foreground_policy)
+                result = original(*args, enrollment=enrollment)
+                if fault == "revoked":
+                    k.version += 1
+                if fault == "lost":
+                    raise InterruptedError()
+                if fault == "duplicate":
+                    return original(*args, enrollment=enrollment)
+                return result
+
+            k.consume_registration = consume
+            d.drive()
+            self.assertNotIn("release", k.calls)
+            self.assertTrue(h.ledger._release_attempted)
+            with self.assertRaises(_StatusRefused):
+                h.ledger.consume_registration(h.supervisor.child, h.ledger._ack,
+                                              enrollment=h.ledger._enrollment.commitment())
+
+    def test_preimage_rejects_crossed_owner_snapshot_generation_and_arm(self):
+        h = self.desktop().u2
+        owner, snapshot, generation, arm = h.os, h.snapshot, h.g, h.arm
+        profile = owner.foreground_policy
+        for field in fields(profile.limits):
+            bad = replace(profile.limits, **{field.name: getattr(profile.limits, field.name) - 1})
+            owner.foreground_policy = replace(profile, limits=bad)
+            with self.assertRaises(_StatusRefused):
+                manager_status._Enrollment.resolve(owner, generation, snapshot, arm)
+        for other in (None, replace(profile, version=True), replace(profile, clock_sha256="ac" * 32),
+                      replace(profile, recipient_sha256="00" * 32), replace(profile, limits=None)):
+            owner.foreground_policy = other
+            with self.assertRaises(_StatusRefused):
+                manager_status._Enrollment.resolve(owner, generation, snapshot, arm)
+        owner.foreground_policy = profile
+        for changes in (dict(boot_id="x"), dict(issuer_identity_sha256="98" * 32), dict(event_ordinal=8),
+                        dict(operator_id="unknown"), dict(authority_expiry_ns=900), dict(submitted_ns=90)):
+            with self.assertRaises(_StatusRefused):
+                manager_status._Enrollment.resolve(owner, generation, replace(snapshot, **changes), arm)
+        for changes in (dict(epoch="aa" * 32), dict(ordinal=True), dict(expires=100)):
+            with self.assertRaises(_StatusRefused):
+                manager_status._Enrollment.resolve(owner, generation, snapshot, replace(arm, **changes))
+
+
+
+class StartupGenerationTests(unittest.TestCase):
+    """Disabled B1 startup: two separate custody records, one adoption, nothing published."""
+
+    def setUp(self):
+        self.g = _status_generation()[0]
+        self.custody = _StartupCustody(self.g)
+        self.now = 1_000
+        self.step = 1
+        for module, name in ((desktop_manager, "_MANAGER_STARTUP"), (manager_status, "_ISSUER_STARTUP")):
+            patcher = patch.object(module, name, None)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(acquisition, "_boottime", self.boottime)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def boottime(self):
+        self.now += self.step
+        return self.now
+
+    def start(self, cutoff=60_000):
+        return desktop_manager._start_manager_generation(self.g.installation, self.custody, cutoff)
+
+    def adopt(self, inherited, cutoff=50_000):
+        return manager_status._receive_issuer_generation(_status_generation()[0].installation, inherited, cutoff)
+
+    def refused_start(self, error=_StatusRefused, cutoff=60_000):
+        with self.assertRaises(error) as caught:
+            self.start(cutoff)
+        record = desktop_manager._MANAGER_STARTUP
+        self.assertEqual(self.custody.transferred, [] if record is False or record.phase == "closed"
+                         else self.custody.transferred)
+        with self.assertRaises(_StatusRefused):
+            self.start(cutoff)
+        return record, caught.exception
+
+    def handles(self, record):
+        return [handle for _, handle in record.holds]
+
+    def test_injected_path_ends_with_two_separate_disabled_records(self):
+        manager = self.start()
+        self.assertIs(desktop_manager._MANAGER_STARTUP, manager)
+        self.assertEqual(manager.phase, "disabled")
+        self.assertEqual(self.custody.calls, [*_StartupCustody.acquisition, "transfer", "live", "listening",
+                                              "incumbents"])
+        inherited = manager.inheritance
+        self.assertEqual(self.custody.transferred, [inherited])
+        c = self.custody
+        self.assertEqual(self.handles(manager), [
+            c.server, c.listener, *c.ends["manager_rpc"], *c.ends["manager_revoke"], c.manager_pidfd,
+            c.issuer_pidfd])
+        self.assertEqual([kind for kind, _ in manager.holds], [
+            "issuer_server", "status_listener", "manager_rpc:manager", "manager_rpc:issuer",
+            "manager_revoke:manager", "manager_revoke:issuer", "manager_lifetime", "issuer_lifetime"])
+        self.assertFalse(manager.relinquished)
+        self.assertEqual(inherited.bound_ns, manager.clock.limit)
+        self.assertEqual(manager.generation.records()[0]["issuer_pidfs"], self.g.issuer_pidfs)
+        self.assertNotEqual(manager.generation.epoch, self.g.epoch)
+
+        issuer = self.adopt(inherited)
+        self.assertIs(manager_status._ISSUER_STARTUP, issuer)
+        self.assertEqual(issuer.phase, "disabled")
+        self.assertTrue(inherited.adopted)
+        self.assertEqual(issuer.generation.records(), manager.generation.records())
+        self.assertEqual(issuer.clock.limit, 50_000)
+        self.assertEqual(issuer.budget.holds, {})
+        self.assertEqual((issuer.rpc.side, issuer.revoke.side, manager.rpc[0].side), ("issuer", "issuer", "manager"))
+        # No object is shared between the two processes' own custody.
+        own = (manager.rpc[0], manager.revoke[0], manager.rpc[0].handle, manager.revoke[0].handle,
+               manager.listener, manager.issuer.pidfd, manager.clock, manager)
+        theirs = (issuer.rpc, issuer.revoke, issuer.rpc.handle, issuer.revoke.handle, issuer.server,
+                  issuer.manager_lifetime, issuer.clock, issuer.budget, issuer)
+        self.assertEqual({id(x) for x in own} & {id(x) for x in theirs}, set())
+        self.assertEqual(len({id(x) for x in own}), len(own))
+        self.assertEqual(len({id(x) for x in theirs}), len(theirs))
+        # Disabled: no listen, no publication and no second effect.
+        for refused in (issuer.listen, manager.publish, manager.start, lambda: self.start(),
+                        lambda: self.adopt(inherited)):
+            with self.assertRaises(_StatusRefused):
+                refused()
+        self.assertEqual(self.custody.transferred, [inherited])
+        self.assertEqual(self.custody.calls.count("transfer"), 1)
+        self.assertEqual(len(self.custody.calls), len(_StartupCustody.acquisition) + 4)
+        self.assertEqual((manager.phase, issuer.phase), ("disabled", "disabled"))
+
+    def test_each_clock_samples_only_on_its_own_thread(self):
+        manager = self.start()
+        issuer = self.adopt(manager.inheritance)
+        with ThreadPoolExecutor(1) as pool:
+            for clock in (manager.clock, issuer.clock):
+                with self.assertRaises(_StatusRefused):
+                    pool.submit(clock.sample).result()
+        self.assertIsNot(manager.clock, issuer.clock)
+
+    def test_issuer_cutoff_is_its_own_and_only_shortened_by_the_manager(self):
+        manager = self.start(cutoff=40_000)
+        self.assertEqual(manager.inheritance.bound_ns, 40_000)
+        issuer = self.adopt(manager.inheritance, cutoff=50_000)
+        self.assertEqual(issuer.clock.limit, 40_000)
+        for bound, cutoff, limit in ((60_000, 50_000, 50_000), (None, 45_000, 45_000)):
+            with self.subTest(bound=bound):
+                self.setUp()
+                manager = self.start()
+                manager.inheritance.bound_ns = bound
+                self.assertEqual(self.adopt(manager.inheritance, cutoff).clock.limit, limit)
+        for bound in (True, 0, self.now, -1, 1 << 64):
+            with self.subTest(expired=bound):
+                self.setUp()
+                manager = self.start()
+                manager.inheritance.bound_ns = bound
+                with self.assertRaises(_StatusRefused):
+                    self.adopt(manager.inheritance)
+                self.assertTrue(manager.inheritance.adopted)
+                self.assertEqual(manager_status._ISSUER_STARTUP.phase, "adopting")
+
+    def test_missing_expired_unbounded_or_regressing_time_refuses(self):
+        for cutoff in (None, True, 1_001, 900, 1 << 64, 1_001 + manager_status._STARTUP_HORIZON_NS + 1):
+            with self.subTest(cutoff=cutoff):
+                self.setUp()
+                record, _ = self.refused_start(cutoff=cutoff)
+                self.assertIs(record, False)
+                self.assertEqual(self.custody.calls, [])
+        for stage in range(len(_StartupCustody.acquisition)):
+            with self.subTest(regress=stage):
+                self.setUp()
+                calls = self.custody.calls
+
+                def back(value, calls=calls, stage=stage):
+                    if len(calls) == stage + 1:
+                        self.now -= 5
+                    return value
+
+                for name in set(_StartupCustody.acquisition):
+                    self.custody.change[name] = back
+                record, _ = self.refused_start()
+                self.assertEqual(record.phase, "closed")
+                self.assertEqual(len(calls), stage + 1)
+        self.setUp()
+        self.custody.change["bind_issuer"] = lambda value: (setattr(self, "now", 60_000), value)[1]
+        record, _ = self.refused_start()
+        # The late handle is still held.
+        self.assertEqual((record.phase, self.handles(record)), ("closed", [self.custody.server]))
+
+    def acquired(self, stage):
+        """Handles held once the first `stage` acquisition calls have returned."""
+        c = self.custody
+        steps = {4: [c.server], 5: [c.listener], 6: list(c.ends["manager_rpc"]),
+                 7: list(c.ends["manager_revoke"]), 8: [c.manager_pidfd], 9: [c.issuer_pidfd]}
+        return [handle for step in range(stage) for handle in steps.get(step, [])]
+
+    def test_interruption_at_each_acquisition_keeps_every_earlier_hold(self):
+        for stage, name in enumerate(_StartupCustody.acquisition):
+            for after in (False, True):
+                with self.subTest(stage=stage, name=name, late=after):
+                    self.setUp()
+                    first = KeyboardInterrupt()
+                    calls = self.custody.calls
+
+                    def interrupt(value, calls=calls, stage=stage, first=first, after=after):
+                        if len(calls) == stage + 1:
+                            if not after:
+                                raise first
+                            # A late return: the handle arrives, then the trailing check fails.
+                            self.now = 60_000
+                        return value
+
+                    self.custody.change[name] = interrupt
+                    record, error = self.refused_start(_StatusRefused if after else KeyboardInterrupt)
+                    if not after:
+                        self.assertIs(error, first)
+                    self.assertEqual(record.phase, "closed")
+                    self.assertEqual(len(self.custody.calls), stage + 1)
+                    self.assertEqual(self.handles(record), self.acquired(stage + after))
+                    self.assertIsNone(record.inheritance)
+                    self.assertEqual(self.custody.transferred, [])
+
+    def test_stale_incumbent_or_placement_refuses_before_acquiring(self):
+        for name, value in (("incumbents", (object(),)), ("incumbents", None), ("placement", False),
+                            ("placement", 1)):
+            with self.subTest(name=name, value=value):
+                self.setUp()
+                self.custody.change[name] = lambda _, value=value: value
+                record, _ = self.refused_start()
+                self.assertEqual((record.phase, record.holds), ("closed", []))
+
+    def test_invalid_or_aliased_resources_refuse_before_transfer(self):
+        g = self.g
+        cases = {
+            "fd number": ("bind_issuer", lambda c, v: (7, v[1])),
+            "same listener": ("listen_status", lambda c, v: (c.server, v[1])),
+            "same end": ("channel", lambda c, v: (v[0], v[0])),
+            "not a pair": ("channel", lambda c, v: (v[0],)),
+            "digest end": ("channel", lambda c, v: (v[0], "ab" * 32)),
+            "aliased issuer": ("spawn_issuer", lambda c, v: replace(v, aliases=1)),
+            "unverified exec": ("spawn_issuer", lambda c, v: replace(v, exec_verified=False)),
+            "wrong label": ("spawn_issuer", lambda c, v: replace(
+                v, peer_label=g.installation.policy.manager_peer_security)),
+            "flag observation": ("spawn_issuer", lambda c, v: True),
+            "reused pidfd": ("spawn_issuer", lambda c, v: replace(v, pidfd=c.manager_pidfd)),
+            "excluded proc": ("spawn_issuer", lambda c, v: replace(v, proc=replace(v.proc, device=9, inode=7))),
+            "bad boot": ("boot", lambda c, v: v.upper()),
+            "status is issuer": ("listen_status", lambda c, v: (v[0], replace(g.manager, pin=g.issuer.pin))),
+            "desktop is issuer": ("desktop_endpoint", lambda c, v: g.issuer.pin),
+            "desktop is status": ("desktop_endpoint", lambda c, v: g.manager.pin),
+            "desktop node": ("desktop_endpoint", lambda c, v: g.issuer),
+            "one directory": ("pin_directories", lambda c, v: v[:2]),
+        }
+        for label, (name, change) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                custody = self.custody
+                custody.change[name] = lambda v, change=change, custody=custody: change(custody, v)
+                record, _ = self.refused_start()
+                self.assertEqual(record.phase, "closed")
+                self.assertIsNone(record.inheritance)
+                self.assertEqual(len({id(handle) for handle in self.handles(record)}), len(record.holds))
+
+    def test_lost_or_uncertain_transfer_keeps_custody_and_is_never_repeated(self):
+        for name, value in (("transfer", False), ("transfer", None), ("live", False), ("listening", False),
+                            ("incumbents", (object(),))):
+            with self.subTest(name=name, value=value):
+                self.setUp()
+                calls = self.custody.calls
+                acquiring = len(_StartupCustody.acquisition)
+
+                def after(v, value=value, calls=calls):
+                    return value if len(calls) > acquiring else v
+
+                self.custody.change[name] = after
+                with self.assertRaises(_StatusRefused):
+                    self.start()
+                record = desktop_manager._MANAGER_STARTUP
+                self.assertEqual(record.phase, "uncertain")
+                self.assertEqual(len(record.holds), 8)
+                self.assertEqual(len(self.custody.transferred), 1)
+                self.assertFalse(record.relinquished)
+                for retry in (record.start, record.publish, lambda: self.start()):
+                    with self.assertRaises(_StatusRefused):
+                        retry()
+                self.assertEqual(self.custody.calls.count("transfer"), 1)
+        self.setUp()
+        lost = SystemExit()
+        self.custody.change["transfer"] = lambda v: (_ for _ in ()).throw(lost)
+        with self.assertRaises(SystemExit) as caught:
+            self.start()
+        self.assertIs(caught.exception, lost)
+        self.assertEqual(desktop_manager._MANAGER_STARTUP.phase, "uncertain")
+
+    def test_issuer_refuses_crossed_substituted_or_duplicate_bundles(self):
+        def crossed(i, m):
+            i.rpc, i.revoke = i.revoke, i.rpc
+
+        cases = {
+            "duplicate adoption": lambda i, m: setattr(i, "adopted", True),
+            "manager end": lambda i, m: setattr(i, "rpc", m.rpc[0]),
+            "crossed roles": crossed,
+            "substituted holder": lambda i, m: setattr(i, "rpc", manager_status._StartupEnd(
+                "manager_rpc", "issuer", m.creator, i.revoke.handle)),
+            "fd number": lambda i, m: setattr(i, "rpc", manager_status._StartupEnd(
+                "manager_rpc", "issuer", m.creator, 9)),
+            "no owner": lambda i, m: setattr(i, "rpc", manager_status._StartupEnd(
+                "manager_rpc", "issuer", 0, i.rpc.handle)),
+            "shared server": lambda i, m: setattr(i, "server", i.rpc.handle),
+            "no manager lifetime": lambda i, m: setattr(i, "manager_lifetime", None),
+            "other installation": lambda i, m: setattr(i, "installation", replace(
+                i.installation, policy_sha256="23" * 32)),
+            "stale generation": lambda i, m: setattr(i, "generation", replace(
+                i.generation, installation=replace(i.installation, policy_sha256="23" * 32))),
+            "bad generation": lambda i, m: setattr(i, "generation", replace(i.generation, boot="0")),
+            "not a bundle": None,
+        }
+        for label, change in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                manager = self.start()
+                inherited = manager.inheritance
+                if change is None:
+                    inherited = SimpleNamespace(**vars(inherited))
+                else:
+                    change(inherited, manager)
+                with self.assertRaises(_StatusRefused):
+                    self.adopt(inherited)
+                record = manager_status._ISSUER_STARTUP
+                self.assertIn(record.phase, ("adopting",))
+                self.assertIsNone(record.budget)
+                if change is not None:
+                    self.assertTrue(inherited.adopted)
+                with self.assertRaises(_StatusRefused):
+                    self.adopt(manager.inheritance)
+
+    def test_adoption_is_on_the_creator_thread_and_bounded_by_the_issuer_clock(self):
+        manager = self.start()
+        record = manager_status._IssuerGeneration()
+        with ThreadPoolExecutor(1) as pool:
+            with self.assertRaises(_StatusRefused):
+                pool.submit(record.adopt, self.g.installation, manager.inheritance, 50_000).result()
+        self.assertFalse(manager.inheritance.adopted)
+        self.now = 49_999
+        with self.assertRaises(_StatusRefused):
+            record.adopt(self.g.installation, manager.inheritance, 50_000)
+        self.assertTrue(manager.inheritance.adopted)
+        self.assertIsNone(record.budget)
+
+
+class ManagerReportTests(unittest.TestCase):
+    def setUp(self):
+        d = _DesktopHarness()
+        h = d.u2
+        self.h, self.k, self.arm = h, h.os, h.arm
+        self.peer = self.k.connection
+        self.lineage = manager_status._Lineage("SPENT_LINEAGE", "aa" * 32, "33" * 32, "44" * 32)
+        self.raw = b'{"version":2,"query_nonce":"' + b"18" * 32 + (
+            b'","stage":"retired","client_data_retirement_sha256":"' + b"cd" * 32 + b'"}')
+        self.responses = []
+        policy = manager_status._LaunchPolicy(
+            1, "cd" * 32, "cc" * 32, manager_status._Limits(900, 600, 100, 90, 950, 1000))
+        self.k.foreground_policy = policy
+        self.k.effective_policy_sha256 = sha256(policy.preimage(h.g, h.snapshot)).hexdigest()
+        self.snapshot = replace(h.snapshot, effective_policy_sha256=self.k.effective_policy_sha256)
+        self.server = manager_status._ManagerStatus(h.g, self.k.child, h.arm, self.k, self.snapshot)
+        self.server.accept(self.peer)
+
+    def spend(self, until=780):
+        """The manager's own CONFIRM, staged receipt and publication."""
+        lineage, arm = self.lineage, self.arm
+        self.server.retain_confirmation(arm, lineage.connection, lineage.digest, lineage.nonce, until)
+        wire = (arm.epoch, arm.ordinal, arm.arm_id, arm.expires, 1, lineage.connection, lineage.digest,
+                lineage.nonce, self.k.now(), until)
+        self.server.publish_spend(self.server.stage_spend(wire, self.k.now()))
+
+    def enroll(self, spend=True):
+        self.profile = manager_status._Enrollment.resolve(self.k, self.h.g, self.snapshot, self.arm)
+        self.server.enroll(self.h.g, self.snapshot, self.arm, self.profile)
+        if spend:
+            self.spend()
+
+    def ready(self):
+        self.enroll()
+        self.server.exchange(self.peer, manager_status._query("ab" * 32, "post_grant"))
+        self.k.clock = 130
+
+    def send(self, raw, cutoff):
+        self.assertIsNone(self.server._reported)
+        self.assertTrue(self.server._querying)
+        self.assertLess(self.k.now(), cutoff)
+        self.responses.append(raw)
+        self.k.clock += 1
+        return len(raw)
+
+    def report(self, send=None):
+        return self.server.exchange(self.peer, self.raw, send=send or self.send, cutoff=500)
+
+    def confirm(self, cutoff):
+        if self.server._enrolled is None:
+            self.enroll(spend=False)
+        lineage = self.lineage
+        self.server.retain_confirmation(self.arm, lineage.connection, lineage.digest, lineage.nonce, cutoff)
+
+    def wire(self, consumed, until):
+        lineage, arm = self.lineage, self.arm
+        return (arm.epoch, arm.ordinal, arm.arm_id, arm.expires, 1, lineage.connection, lineage.digest,
+                lineage.nonce, consumed, until)
+
+    def refused_at(self, now):
+        self.k.clock = now
+        last = self.server._last
+        with self.assertRaises(_StatusRefused):
+            self.server._observe()
+        self.assertEqual(self.server._last, last)
+
+    def test_manager_ceiling_for_each_published_state(self):
+        self.assertEqual((self.server._bootstrap, self.arm.expires), (1000, 2000))
+        self.enroll(spend=False)
+        self.k.clock = 999
+        self.assertEqual(self.server._observe()[2], 1000)
+        self.server._last = 0
+        self.confirm(700)
+        self.k.clock = 699
+        self.assertEqual(self.server._observe()[1:], (699, 700))
+        self.refused_at(700)
+        self.k.clock = 699
+        self.server.publish_spend(self.server.stage_spend(self.wire(699, 780), 699))
+        self.k.clock = 779
+        self.assertEqual(self.server._observe()[1:], (779, 780))
+        # Never the bootstrap ceiling, and never extended by a later sample.
+        self.refused_at(780)
+        self.refused_at(999)
+
+    def test_staging_is_bounded_by_the_manager_match_deadline(self):
+        self.confirm(700)
+        for received in (700, 779):
+            with self.assertRaises(_StatusRefused):
+                self.server.stage_spend(self.wire(650, 780), received)
+            self.assertIsNone(self.server._staged)
+        self.assertEqual(self.server.stage_spend(self.wire(650, 780), 699).limit, 700)
+
+    def test_matching_publication_caps_and_query_exclusion(self):
+        self.enroll(spend=False)
+        with self.assertRaises(_StatusRefused):
+            self.confirm(1001)
+        self.server._querying = True
+        with self.assertRaises(_StatusRefused):
+            self.confirm(700)
+        self.server._querying = False
+        self.assertFalse(self.server._serial.locked())
+        self.assertIs(self.server._lineage, manager_status._ARMED)
+        self.assertIsNone(self.server._confirmation)
+        self.confirm(1000)
+        self.assertEqual(self.server._matching_until, 1000)
+
+    def test_revoked_manager_never_observes_again(self):
+        self.confirm(700)
+        self.k.clock = 200
+        self.server.revoke()
+        self.refused_at(200)
+        self.assertTrue(self.server._closed)
+
+    def test_publish_after_definite_send_then_one_fetch(self):
+        self.ready()
+        self.assertIsNone(self.report())
+        report = self.server._reported
+        self.assertEqual((report.received, report.observed, report.sent, report.until), (130, 130, 131, 500))
+        expected = sha256(b"oc-sandbox g4 retirement query v1\0[" + self.raw + b"]").hexdigest()
+        self.assertEqual(report.query, expected)
+        terms = json.loads(self.responses[0])["terms"]
+        self.assertEqual(terms["retirement_query_sha256"], expected)
+        self.assertEqual(terms["effective_policy_sha256"], self.k.effective_policy_sha256)
+        self.assertEqual(terms["scope_pins_sha256"], self.profile.pins)
+        self.assertLessEqual(len(self.responses[0]), 4096)
+        observed = self.server.take_report(self.peer, 490)
+        self.assertEqual(json.loads(observed), [
+            self.profile.pins, "aa" * 32, "33" * 32, "44" * 32, "cd" * 32, expected, 130, 130, 131, 500])
+        with self.assertRaises(_StatusRefused):
+            self.server.take_report(self.peer, 490)
+        self.assertTrue(self.server._closed)
+        self.assertIs(self.server._reported, report)
+
+    def test_first_missing_premature_and_invalid_reports(self):
+        self.enroll()
+        with self.assertRaises(_StatusRefused):
+            self.report()
+        for mutation in (lambda r: r + b" ", lambda r: b" " * 257,
+                         lambda r: r.replace(b'"retired"', b'"monitor"'),
+                         lambda r: r.replace(b"cd" * 32, b"00" * 32),
+                         lambda r: r.replace(b"18" * 32, b"ab" * 32),
+                         lambda r: r.replace(b'2,', b'true,', 1)):
+            self.setUp()
+            self.ready()
+            self.raw = mutation(self.raw)
+            with self.assertRaises(_StatusRefused):
+                self.report()
+            self.assertFalse(self.responses)
+            self.assertTrue(self.server._closed)
+        self.setUp()
+        self.ready()
+        with self.assertRaises(_StatusRefused):
+            self.server.take_report(self.peer, 300)
+        with self.assertRaises(_StatusRefused):
+            self.report()
+
+    def test_missing_or_interrupted_send_and_control_loss(self):
+        for fault in ("partial", "raise", "reenter", "regress", "late", "version", "pid", "placement",
+                      "control", "revoked", "policy", "lost"):
+            self.setUp()
+            self.ready()
+
+            def change(raw, cutoff):
+                size = self.send(raw, cutoff)
+                if fault == "partial":
+                    return size - 1
+                if fault == "raise":
+                    raise KeyboardInterrupt()
+                if fault == "reenter":
+                    with self.assertRaises(_StatusRefused):
+                        self.server.take_report(self.peer, 450)
+                elif fault == "regress":
+                    self.k.clock = 120
+                elif fault == "late":
+                    self.k.clock = cutoff
+                elif fault == "version":
+                    self.k.version += 1
+                elif fault == "pid":
+                    self.k.child = replace(self.k.child, pidfs=(7, 99))
+                elif fault == "placement":
+                    self.k.placed = lambda *_: False
+                elif fault == "control":
+                    self.k.exclusive = False
+                elif fault == "revoked":
+                    self.k.live = lambda *_: False
+                elif fault == "policy":
+                    self.k.foreground_policy = copy(self.k.foreground_policy)
+                elif fault == "lost":
+                    raise InterruptedError()
+                return size
+
+            error = {"raise": KeyboardInterrupt, "lost": InterruptedError}.get(fault, _StatusRefused)
+            with self.subTest(fault=fault), self.assertRaises(error):
+                self.report(change)
+            self.assertIsNone(self.server._reported)
+            self.assertTrue(self.server._closed)
+
+    def test_immutable_record_never_reopened(self):
+        for fault in ("duplicate", "replay", "expiry", "revoked", "connection"):
+            self.setUp()
+            self.ready()
+            self.report()
+            saved = self.server._reported
+            with self.subTest(fault=fault), self.assertRaises(_StatusRefused):
+                if fault in ("duplicate", "replay"):
+                    if fault == "duplicate":
+                        self.raw = self.raw.replace(b"18" * 32, b"19" * 32)
+                    self.report()
+                if fault == "expiry":
+                    self.k.clock = saved.until
+                if fault == "revoked":
+                    self.k.revoked = True
+                self.server.take_report(object() if fault == "connection" else self.peer, 800)
+            self.assertIs(self.server._reported, saved)
+            self.assertTrue(self.server._closed)
+            self.assertEqual(len(self.responses), 1)
+
+
+class ClientReportTests(unittest.TestCase):
+    def setUp(self):
+        self.case = fixture.OrdinaryInstalledAcquisitionControlTests()
+        self.case.setUp()
+        self.control = DesktopConfirmationTests()
+        self.control.setUp()
+        self.desktop = self.control.d = ForegroundPolicyTests.desktop()
+        h = self.control.h = self.desktop.u2
+        h.os.control_peer_digest = self.control.peer_digest
+        h.ingress.take_registered = self.control.take
+        h.ingress.read_once = self.control.read_once
+        self.h = h
+        self.calls = []
+
+    def confirmation(self):
+        c = self.case
+        h = self.h
+        request = json.loads(self.control.raw)
+        original = c.grant_fields | dict(request_nonce=request["request_nonce"], request_sha256=request["request_sha256"],
+                                         boot_id=h.g.boot, issuer_identity_sha256=h.snapshot.issuer_identity_sha256)
+        layout = acquisition._BOOTSTRAP_GRANT
+        c.grant = json.loads(c.packet(layout, original))
+        c.lineage = {name: c.grant[name] for name in acquisition._LINEAGE}
+        state = c.state()
+        self.assertIsNotNone(state.begin_pre(c.approval, "77" * 32, 100))
+        current = json.loads(c.current())
+        fence = acquisition._expected_fence(c.grant, current)
+        state.accept_packet(c.current(send_fence_sha256=fence), 115)
+        self.assertTrue(state.publish_armed(116))
+        self.assertTrue(state.finish_pre(c.endpoint, 117))
+        post = json.loads(state.begin_post(c.approval, c.receipt, "88" * 32, 130))
+        consumed = c.consumed(consumed_send_fence_sha256=fence, transfer_receipt_sha256=post["transfer_receipt_sha256"])
+        state.accept_packet(consumed, 145)
+        self.assertTrue(state.finish_post(c.receipt, c.endpoint, 146))
+        self.assertEqual(state._confirmation.raw_sha256, sha256(consumed).hexdigest())
+        return state._confirmation, acquisition._CreatorRetirement(state._confirmation, tuple(c.grant.values()), 500)
+
+    def transport(self, raw, deadline):
+        h = self.h
+        self.assertFalse(h.slot.fence.locked())
+        self.calls.append(raw)
+        frames = []
+
+        def send(reply, limit):
+            self.assertLessEqual(limit, deadline)
+            frames.append(reply)
+            return len(reply)
+
+        h.server.exchange(h.os.connection, raw, send=send, cutoff=deadline)
+        reply, = frames
+        return reply
+
+    def exercise(self, operation):
+        h = self.h
+        original = h.ledger.allocate
+        completed = []
+
+        def spent(command, cutoff):
+            for stage in ("guarded", "guarded", "post_grant"):
+                self.assertEqual(h.client.query(stage, 500), h.arm)
+            h.os.clock = 146
+            confirmation, retirement = self.confirmation()
+            h._retire_role("DATA")
+            h.os.roles.clear()
+            h.client._transport = self.transport
+            operation(h, confirmation, retirement)
+            self.assertNotIn("DATA", h.os.roles)
+            completed.append(True)
+            return original(command, cutoff)
+
+        h.ledger.allocate = spent
+        self.control.drive()
+        self.assertEqual(completed, [True])
+
+    def test_confirmed_retirement_reports_once_on_original_status(self):
+        def run(h, confirmation, retirement):
+            scope, digest, *terms = h.client.report_retirement(confirmation, retirement, 500)
+            self.assertEqual(terms, [980, 700, 50, 90, 990, 999])
+            self.assertNotEqual(scope, digest)
+            self.assertEqual(json.loads(self.calls[0])["client_data_retirement_sha256"], digest)
+            self.assertEqual(json.loads(h.supervisor.retirement_record(500))[4], digest)
+            with self.assertRaises(_StatusRefused):
+                h.client.report_retirement(confirmation, retirement, 500)
+            self.assertFalse(h.client._active)
+            self.assertEqual(len(self.calls), 1)
+        self.exercise(run)
+
+    def test_bad_receipt_and_replayed_or_missing_local_evidence_never_send(self):
+        def run(h, confirmation, retirement):
+            retirement, confirmation = change(h, retirement, confirmation)
+            with self.assertRaises(_StatusRefused):
+                h.client.report_retirement(confirmation, retirement, 500)
+            self.assertFalse(self.calls)
+            self.assertFalse(h.client._active)
+
+        for change in (
+                lambda h, r, c: (r, copy(c)),
+                lambda h, r, c: (replace(r, cutoff_ns=501), c),
+                lambda h, r, c: (replace(r, grant_fields=r.grant_fields[:-1]), c),
+                lambda h, r, c: (replace(r, grant_fields=r.grant_fields[:-1] + ("cc" * 32,)), c),
+                lambda h, r, c: (h.os.retired.clear() or r, c),
+                lambda h, r, c: (h._retire_role("CONTROL") or r, c),
+                lambda h, r, c: (h.client._lock.acquire() and r, c),
+                lambda h, r, c: (setattr(h.os, "clock", 500) or r, c),
+                lambda h, r, c: (setattr(h.os, "exclusive", False) or r, c)):
+            self.setUp()
+            self.exercise(run)
+
+    def test_malformed_lost_or_late_replies_never_retry(self):
+        def run(h, confirmation, retirement):
+            def transport(raw, limit):
+                reply = self.transport(raw, limit)
+                if fault == "interrupted":
+                    raise KeyboardInterrupt()
+                if fault == "late":
+                    h.os.clock = limit
+                if fault == "revoked":
+                    h.os.revoked = True
+                if fault == "lost":
+                    return None
+                if fault == "frame":
+                    return reply + b" "
+                decoded = json.loads(reply)
+                if fault == "observed":
+                    decoded["validity"]["observed_boottime_ns"] -= 1
+                if fault == "expiry":
+                    decoded["validity"]["valid_until_boottime_ns"] += 1
+                if fault == "query":
+                    decoded["terms"]["retirement_query_sha256"] = "aa" * 32
+                if fault == "limit":
+                    decoded["terms"]["quiet_ns"] = 125_000_001
+                if fault == "version":
+                    decoded["version"] = 1
+                if fault == "order":
+                    decoded["version"] = decoded.pop("version")
+                return manager_status._json(decoded)
+            h.client._transport = transport
+            error = KeyboardInterrupt if fault == "interrupted" else _StatusRefused
+            with self.assertRaises(error):
+                h.client.report_retirement(confirmation, retirement, 500)
+            with self.assertRaises(_StatusRefused):
+                h.client.query("monitor", 500)
+            self.assertEqual(len(self.calls), 1)
+
+        for fault in ("late", "interrupted", "revoked", "lost", "frame", "observed", "expiry",
+                      "query", "limit", "version", "order"):
+            self.setUp()
+            with self.subTest(fault=fault):
+                self.exercise(run)
+
+    def test_original_owner_port_yields_corroborated_scope_before_ready_only(self):
+        def run(h, confirmation, retirement):
+            version = h.client._original[1]
+            owner = SimpleNamespace(version=version, foreground_scope=getattr(h.client, "foreground_scope", None))
+            binding = SimpleNamespace(owner=owner, version=version)
+            resources = SimpleNamespace(control_identity=h.client._control)
+            with patch.object(acquisition, "_boottime", return_value=146):
+                scope = acquisition._retained_foreground(binding, resources, confirmation, retirement)
+            self.assertIs(scope.confirmation, confirmation)
+            self.assertIs(scope.control, resources.control_identity)
+            saved = json.loads(h.supervisor.retirement_record(500))
+            self.assertEqual(scope.client_retirement_sha256, saved[4])
+            self.assertEqual(scope.active_end_ns, 980)
+            self.assertEqual(len(self.calls), 1)
+        self.exercise(run)
+
+    def test_changed_evidence_is_refused_before_manager_io(self):
+        def run(h, confirmation, retirement):
+            modified = replace(confirmation, **{field: change(confirmation)})
+            local = replace(retirement, confirmation=modified)
+            with self.assertRaises(_StatusRefused):
+                h.client.report_retirement(modified, local, 500)
+            self.assertFalse(self.calls)
+
+        for field, change in (
+                ("received_ns", lambda c: 147),
+                ("endpoint", lambda c: (0, 99999)),
+                ("issuer_endpoint", lambda c: c.endpoint),
+                ("sequence", lambda c: c.sequence + 1),
+                ("transfer_receipt_sha256", lambda c: "11" * 32),
+                ("confirmation_sha256", lambda c: "00" * 32),
+                ("fence", lambda c: "23" * 32),
+                ("raw_sha256", lambda c: "xyz"),
+                ("receipt", lambda c: replace(c.receipt, attempt_id="88" * 32))):
+            self.setUp()
+            with self.subTest(field=field):
+                self.exercise(run)
+
+
+class IssuerReportTests(unittest.TestCase):
+    """Disposable channels. Only initial authorization, platform and RPC transport are fixtures."""
+
+    refused = _StatusRefused
+    endpoint = ExchangeTests.endpoint
+    packet = ExchangeTests.packet
+    start = ExchangeTests.start
+    respond = ExchangeTests.respond
+    both = ExchangeTests.both
+    run_exchange = ExchangeTests.run_exchange
+    deny = ExchangeTests.deny
+
+    def setUp(self):
+        ExchangeTests.setUp(self)
+        self.fault = ""
+        self.lookups = []
+        self.matches = []
+
+    def prepare(self):
+        self.now = 100
+        h = self.status = ManagerStatusTests()
+        h.setUp()
+        h.os.now = lambda: self.now
+        h.os.manager_rpc = None if self.fault == "absent" else SimpleNamespace(
+            retirement_record=self.lookup, record_spend=self.record_spend)
+        h.association = desktop_manager._DesktopAssociation(object(), 100)
+        h.association.snapshot = h.snapshot
+        h.association.phase, h.association.start = "started", desktop_manager._START
+        h.association.quiet, h.association.acknowledge = Mock(), h.display
+        h.association.manager_rpc = h.os.manager_rpc
+        h.os.foreground_policy = manager_status._LaunchPolicy(
+            1, "41" * 32, "42" * 32, manager_status._Limits(2_000_000_000, 700, 50, 90, 2_000_000_000, 2_000_000_000))
+        h.arm = replace(h.arm, expires=2_000_000_000)
+        h.snapshot = replace(h.snapshot, authority_expiry_ns=3_000_000_000)
+        h.os.effective_policy_sha256 = sha256(h.os.foreground_policy.preimage(h.g, h.snapshot)).hexdigest()
+        h.snapshot = replace(h.snapshot, effective_policy_sha256=h.os.effective_policy_sha256)
+        h.association.snapshot = h.snapshot
+        h.slot = manager_status._IssuerSlot(h.snapshot, budget=manager_status._AdmissionBudget())
+        self.owner = ledger = h.ledger = manager_status._RegistrationLedger(
+            h.g, h.slot, h.association, h.supervisor, h.ingress, h.os)
+        self.session = desktop_manager._RetainedForeground(h.association, ledger)
+        controller = self.session.controller
+        ledger.fence = h.slot.fence
+        self.left, self.remote = fixture.OrdinaryEntryClientTests.pair(self)
+
+        def take(cell, child, cutoff):
+            h.ingress.candidate = acquisition._RegisteredMatch(
+                cell, child, self.left, acquisition._DescriptorPin.capture(self.left.fileno()),
+                "99" * 32, "aa" * 32, self.now)
+            return h.ingress.candidate
+
+        def release():
+            enrollment = manager_status._Enrollment.resolve(h.os, h.g, h.snapshot, h.arm)
+            h.server.enroll(h.g, h.snapshot, h.arm, enrollment)
+            h.supervisor.ack, h.supervisor.status_owner = ledger._ack, h.server
+            h.supervisor.phase, h.supervisor.status_connection = "released", h.os.connection
+            h.supervisor.creation = SimpleNamespace(process=h.os.child, pidfd=object())
+            h.supervisor.last, h.supervisor.cutoff = self.now, h.arm.expires
+            h.supervisor.kernel = SimpleNamespace(pinned_creation=lambda _: h.supervisor.creation)
+            ledger.consume_registration(ledger._child, ledger._ack, enrollment=enrollment.commitment())
+            h.client.check_generation(2_000_000_000)
+            h.client.query("pre_connect", 2_000_000_000)
+
+        def read(match, cutoff):
+            h.client.query("post_control_auth", cutoff)
+            h.client.query("pre_send", cutoff, request=self.request)
+            return self.request
+
+        def confirm(seal, child, match, raw, action, cutoff):
+            request = json.loads(raw)
+            nonce, digest = request["request_nonce"], request["request_sha256"]
+            h.association.phase, h.association.confirmation = "confirmed", action
+            h.server.retain_confirmation(h.arm, match.connection_sha256, digest, nonce, cutoff)
+            return acquisition._ActionConfirmation(seal, child, match, raw, digest, nonce, action)
+
+        def spend_current(wire):
+            # The manager's own synchronous check of its published spend.
+            spend = h.server._spend
+            self.assertEqual(manager_status._spent_digest(wire), spend.digest)
+            h.server._authenticate(h.supervisor.status_connection)
+            h.server._check_pair(spend.lineage)
+            return True
+
+        def spend_held(wire):
+            spend = h.server._spend
+            self.assertEqual(manager_status._spent_digest(wire), spend.digest)
+            self.assertIs(h.server._connection, h.supervisor.status_connection)
+            self.assertFalse(h.server._closed)
+            return h.server._lineage is spend.lineage
+
+        h.during_release = release
+        h.ingress.take_registered, h.ingress.read_once = take, read
+        h.association.confirm = confirm
+        h.supervisor.held = lambda child, handle: child is ledger._child and handle is child.creation_handle
+        h.supervisor.spend_current, h.supervisor.spend_held = spend_current, spend_held
+        self.install_transfer(controller, ledger)
+        return controller
+
+    def install_transfer(self, controller, ledger):
+        adopt = ledger.adopt
+
+        def retain_pair(pair):
+            self.addCleanup(pair.retained.close)
+            self.addCleanup(pair.client.close)
+            return adopt(pair)
+
+        def authorize(binding, pair):
+            ledger.binding = ledger._binding = binding
+            self.exchange = ledger._exchange = acquisition._IssuerExchange(
+                controller, ledger._match, ledger._command, ledger._raw, binding, pair)
+            self.stage = ledger._transfer = self.exchange._transfer
+            ledger._custody = self.exchange._custody
+            ledger._exchange_started = True
+            ledger.spent = ledger._lineage.state == "SPENT_LINEAGE"
+            return True
+
+        ledger.adopt, ledger.authorize = retain_pair, authorize
+        self.ledger_stop = ledger.stop_exchange = Mock(wraps=ledger.stop_exchange)
+
+    def record_spend(self, wire, limit):
+        h = self.status
+        self.assertFalse(h.slot.fence.locked())
+        staged = h.server.stage_spend(wire, self.now)
+        h.server.publish_spend(staged)
+        return staged.received, staged.digest
+
+    def lookup(self, cutoff):
+        h = self.status
+        self.lookups.append((h.slot.fence.locked(), self.exchange._reader.locked(), cutoff))
+        self.pending = self.exchange._pending_foreground
+        wire = h.server.take_report(h.os.connection, cutoff)
+        fault = self.fault
+        if fault == "budget":
+            h.slot.budget.holds.clear()
+        if fault == "handoff":
+            h.ledger._ingress.reconciled_match = None
+        if fault == "drift":
+            h.ledger._confirmation = replace(h.ledger._confirmation, action="81" * 32)
+        if fault == "changed":
+            self.exchange._pending_foreground = copy(self.pending)
+        if fault == "withdrawn":
+            h.slot.registration = None
+        if fault == "revoked":
+            h.os.revoked = True
+        if fault == "crossed":
+            h.association.manager_rpc = copy(h.os.manager_rpc)
+        if fault == "policy":
+            h.os.foreground_policy = copy(h.os.foreground_policy)
+        if fault == "reentered":
+            with self.assertRaises(_StatusRefused):
+                self.owner.fetch_retirement(self.exchange, self.pending, self.now)
+        if fault == "lost_after_send":
+            raise _StatusRefused()
+        if fault == "after":
+            check = self.owner._report_binding
+
+            def final(holder, pending):
+                now = check(holder, pending)
+                if self.owner._compared:
+                    self.now = h.server._reported.until
+                return now
+            self.owner._report_binding = final
+        invalid = {"lost": None, "truncated": wire[:-1], "object": b"{}", "padded": wire + b" ",
+                   "too_big": b"x" * 1025}
+        if fault in invalid:
+            return invalid[fault]
+        row = json.loads(wire)
+        if fault == "order":
+            row[0], row[2] = row[2], row[0]
+        if fault == "new":
+            self.now += 5
+        changes = {
+            "old": (6, row[6] - 1), "new": (6, self.now), "regressed": (7, row[6] - 1),
+            "future": (8, self.now + 1), "expired": (9, self.now), "extended": (9, cutoff + 1),
+            "bool": (6, True), "spent": (3, "44" * 32), "pins": (0, "ba" * 32),
+            "query": (5, "00" * 32), "digest": (4, "bc" * 32),
+        }
+        if fault in changes:
+            index, value = changes[fault]
+            row[index] = value
+        return manager_status._json(row)
+
+    def reply(self, raw, cutoff):
+        h = self.status
+        frames = []
+
+        def send(wire, limit):
+            frames.append(wire)
+            return len(wire)
+
+        h.server.exchange(h.os.connection, raw, send=send, cutoff=cutoff)
+        return frames[0]
+
+    def after(self, kind):
+        if kind != "consumed":
+            return
+        h = self.status
+        self.client.accept_packet(self.remote.recv(2049), self.now)
+        self.assertTrue(self.client.finish_post(self.proof, self.endpoint, self.now))
+        self.data.close()
+        h._retire_role("DATA")
+        h.client._transport = self.reply
+        proof = self.client._confirmation
+        cutoff = self.client._cutoff
+        retirement = acquisition._CreatorRetirement(proof, tuple(json.loads(self.stage.wire).values()), cutoff)
+        terms = h.client.report_retirement(proof, retirement, cutoff)
+        binding = SimpleNamespace(version=object())
+        resources = SimpleNamespace(control_identity=object())
+        scope = acquisition._ForegroundScope(binding.version, resources.control_identity, proof, *terms)
+        state = acquisition._ForegroundExchange(self.client, resources, binding, scope)
+        raw = state.reserve(acquisition._READY, acquisition._COMMIT)
+        self.remote.send(raw)
+        self.now += 1
+
+    def check_join(self):
+        self.start()
+        h = self.status
+        for stage in ("guarded", "guarded", "post_grant"):
+            h.client.query(stage, self.client._cutoff)
+        check = acquisition._issuer_foreground_request
+
+        def compare(*args, **kwargs):
+            record = check(*args, **kwargs)
+            self.matches.append(record)
+            return record
+
+        with patch.object(acquisition, "_issuer_foreground_request", compare):
+            self.deny(after=self.after)
+        self.assertEqual(self.writes, ["current", "consumed", "stop"])
+        stop = json.loads(self.remote.recv(2049))
+        self.assertEqual((stop["state_sequence"], stop["retired_send_fence_sha256"]), (4, acquisition._NO_FENCE))
+        self.assertIs(self.exchange._loan, acquisition._DataDisposition.LIVE)
+
+    def test_handoff_keeps_original_custody_through_unsettled_stop(self):
+        self.check_join()
+        owner = self.owner
+        self.assertIs(owner._handback, self.stage)
+        self.assertIs(owner._published, self.stage)
+        self.assertIs(owner._hold.transfer, self.stage)
+        self.assertIs(owner._hold.loan, acquisition._DataDisposition.LIVE)
+        self.assertIs(owner._hold.custody, self.exchange._custody)
+        self.assertTrue(self.exchange._settlement_pending)
+        self.assertEqual(owner._issued_fence, owner._reserved_fence)
+        self.assertIsNotNone(owner._issued_fence)
+        self.assertIs(owner._slot.registration, owner._ack)
+        self.assertNotIn("retire", self.status.events)
+        self.assertIsNone(owner._closed_control)
+        self.assertIsNone(owner._stop_receipt)
+        with self.assertRaises(_StatusRefused):
+            owner.allocate_fence(owner._snapshot.cell)
+
+    def test_lost_handoff_never_reaps_or_returns_to_unsent(self):
+        for fault in ("reconcile", "post_publish", "lost_publish", "entropy", "closed", "handoff"):
+            with self.subTest(fault=fault):
+                controller = self.prepare()
+                owner = self.owner
+                if fault == "reconcile":
+                    self.status.ingress.reconcile = Mock(return_value=False)
+                original = owner.publish
+
+                def publish(binding, pair):
+                    if fault == "lost_publish":
+                        raise OSError()
+                    result = original(binding, pair)
+                    if fault == "closed":
+                        pair.retained.close()
+                    if fault == "post_publish":
+                        raise OSError()
+                    if fault == "handoff":
+                        self.exchange._handoff = Mock(return_value=False)
+                    return result
+
+                owner.publish = publish
+                entropy = manager_status.secrets.token_hex
+
+                def reserve(n):
+                    if fault == "entropy" and owner._published is not None:
+                        self.assertFalse(owner._fence.locked())
+                        raise KeyboardInterrupt()
+                    return entropy(n)
+
+                with patch.object(manager_status.secrets, "token_hex", reserve):
+                    with self.assertRaises(KeyboardInterrupt if fault == "entropy" else _StatusRefused):
+                        controller.run(())
+                self.assertNotIn("retire", self.status.events)
+                self.assertIs(owner._slot.registration, owner._ack)
+                self.assertIsNone(owner._closed_control)
+                self.assertIsNone(owner._issued_fence)
+                self.assertTrue(owner._denied)
+                self.assertFalse(controller._accepted)
+                self.assertFalse(owner._fence.locked())
+                with self.assertRaises(_StatusRefused):
+                    owner.serve_transfer(controller)
+
+    def test_retained_session_serves_once_outside_lock_even_if_reader_returns(self):
+        controller = self.prepare()
+        observations = []
+
+        def unexpected_return(holder):
+            observations.append((holder, controller._active, controller._accepted, holder._fence.locked()))
+
+        with patch.object(acquisition._IssuerExchange, "serve", unexpected_return):
+            with self.assertRaises(_StatusRefused):
+                self.session._run_enrolled_invocation()
+            self.assertEqual(observations, [(self.exchange, False, True, False)])
+            with self.assertRaises(_StatusRefused):
+                self.owner.serve_transfer(controller)
+        self.assertEqual(len(observations), 1)
+        self.assertTrue(self.owner._denied)
+        self.assertIsNone(self.session.retirement)
+        self.assertIsNone(self.session.final_disposition)
+        self.assertNotIn("retire", self.status.events)
+
+    def test_first_reader_interruption_survives_failed_stop(self):
+        self.start()
+        with patch.object(self.exchange, "serve", side_effect=KeyboardInterrupt()), patch.object(
+                self.exchange, "stop", side_effect=SystemExit()) as stopping:
+            with self.assertRaises(KeyboardInterrupt):
+                self.owner.serve_transfer(self.owner._controller)
+        stopping.assert_called_once_with()
+        self.assertTrue(self.owner._denied)
+        self.assertIsNone(self.owner._stop_receipt)
+
+    def test_reentry_during_reservation_burns_handoff_without_releasing_registration(self):
+        controller = self.prepare()
+        owner = self.owner
+        entropy = manager_status.secrets.token_hex
+        attempts = []
+
+        def reserve(n):
+            if owner._published is not None:
+                attempts.append(n)
+                with self.assertRaises(_StatusRefused):
+                    owner.finish_invocation(owner._snapshot.cell)
+            return entropy(n)
+
+        with patch.object(manager_status.secrets, "token_hex", reserve):
+            with self.assertRaises(_StatusRefused):
+                controller.run(())
+        self.assertEqual(attempts, [32])
+        self.assertFalse(controller._accepted)
+        self.assertIsNone(owner._handback)
+        self.assertIsNotNone(owner._hold)
+        self.assertIs(owner._slot.registration, owner._ack)
+
+    def test_crossed_publication_retains_the_slot_even_after_successful_send(self):
+        controller = self.prepare()
+        owner = self.owner
+        publish = owner.publish
+        sent = []
+
+        def cross(binding, pair):
+            sent.append((pair.client.fileno(), owner._fence.locked()))
+            return publish(replace(binding), pair)
+
+        owner.publish = cross
+        with self.assertRaises(_StatusRefused):
+            controller.run(())
+        self.assertEqual(sent, [(-1, True)])
+        self.assertNotIn("retire", self.status.events)
+        self.assertIs(owner._slot.registration, owner._ack)
+        self.assertIsNone(owner._published)
+        self.assertTrue(owner._denied)
+        self.assertIsNone(owner._closed_control)
+        self.assertIs(owner._uncertain[0], acquisition._IssuerDisposition.PUBLISH_UNCERTAIN)
+
+    def test_receipt_during_send_uses_original_reader_and_remains_provisional(self):
+        self.check_join()
+        self.assertEqual(self.lookups, [(False, True, self.client._cutoff)])
+        self.assertEqual(len(self.matches), 1)
+        report = self.owner._issuer_report
+        self.assertIs(report.pending, self.pending)
+        self.assertEqual(report.report.received, self.pending.presend_ns)
+        self.assertLess(report.report.received, self.pending.sent_ns)
+
+    def test_corrupted_or_late_rpc_witness_has_no_ready_comparison(self):
+        for fault in ("lost", "truncated", "object", "order", "padded", "too_big", "old", "new", "regressed",
+                      "future", "expired", "extended", "bool", "spent", "pins", "query", "digest", "changed",
+                      "withdrawn", "revoked", "crossed", "policy", "reentered", "lost_after_send",
+                      "budget", "handoff", "drift"):
+            with self.subTest(fault=fault):
+                self.lookups.clear()
+                self.fault = fault
+                self.check_join()
+                self.assertFalse(self.matches)
+                self.assertEqual(len(self.lookups), 1)
+                self.assertTrue(self.owner._denied)
+                self.assertFalse(self.owner._fence.locked())
+
+    def test_absent_channel_refuses_before_any_spend(self):
+        self.fault = "absent"
+        with self.assertRaises(_StatusRefused):
+            self.prepare().run(())
+        self.assertEqual(self.owner._phase, "MATCHING")
+        self.assertIsNone(self.owner._spent_receipt)
+        self.assertIsNone(self.owner._spend_ack)
+        self.assertFalse(self.lookups)
+        self.assertIsNone(self.status.server._confirmation)
+
+    def test_expiry_at_final_local_comparison_check_is_late(self):
+        self.fault = "after"
+        self.check_join()
+        self.assertEqual(len(self.lookups), 1)
+        self.assertFalse(self.matches)
+
+    def test_no_second_report_or_second_comparison_after_provisional_stop(self):
+        self.check_join()
+        for call, args in ((self.owner.foreground_inputs, (self.exchange, self.pending)),
+                           (self.owner.fetch_retirement, (self.exchange, self.pending, self.now))):
+            with self.assertRaises(_StatusRefused):
+                call(*args)
+        self.assertEqual(len(self.lookups), 1)
+
+
+class CreatorIssuerReportTests(fixture._ClientIssuerReadyJoin, unittest.TestCase):
+    """Use the real creator and authenticated status exchange, with injected platform and transport."""
+
+    install_transfer = IssuerReportTests.install_transfer
+    reply = IssuerReportTests.reply
+    lookup = IssuerReportTests.lookup
+    record_spend = IssuerReportTests.record_spend
+
+    def _self_issuer_policy(self, native):
+        observed = super()._self_issuer_policy(native)
+        generation, _, _ = _status_generation()
+        return replace(observed, issuer_identity_sha256=generation.installation.policy.issuer_identity_sha256,
+                       policy_sha256=generation.installation.policy_sha256)
+
+    def client(self, *args):
+        bootstrap = super().client(*args)
+        self.registration.foreground_scope = self.retired
+        return bootstrap
+
+    def retired(self, confirmation, retirement, cutoff):
+        bridge = self.adopting[-1]
+        self.reports.append((confirmation, retirement, cutoff, bridge._condition._is_owned(),
+                             bridge._inspection.locked(), bridge._creator_retirement))
+        h = self.status
+        for stage in ("guarded", "guarded", "post_grant"):
+            h.client.query(stage, cutoff)
+        h._retire_role("DATA")
+        h.client._transport = self.reply
+        return h.client.report_retirement(confirmation, retirement, cutoff)
+
+    def serve(self, inputs):
+        self.fault = ""
+        self.lookups = []
+        try:
+            controller = IssuerReportTests.prepare(self)
+            h = self.status
+            read = h.ingress.read_once
+
+            def read_once(match, limit):
+                fixture.select.select([match.control], [], [], 5)
+                self.request = match.control.recv(1025)
+                return read(match, limit)
+            h.ingress.read_once = read_once
+            h.os.now = self.clock
+            self.ingress.set()
+            controller.run(())
+            self.ticking = True
+            self.owner.serve_transfer(controller)
+        except BaseException as error:
+            self.served = error
+        finally:
+            self.ingress.set()
+            if self.exchange is not None:
+                self.exchange.stop()
+
+    def test_real_creator_status_exchange_original_reader_provisional_stop(self):
+        settled = self.join(None)
+        self.assert_refused_join(settled)
+        consumed = json.loads(self.wire("consumed"))
+        fixture.DesktopClientIssuerReadyJoinTests.assert_creator_report(self, settled[0], consumed)
+        self.assertEqual(self.compared, [(self.wire("ready"), json.loads(self.wire("ready")))])
+        self.assertEqual(len(self.lookups), 1)
+        self.assertEqual(self.lookups[0][:2], (False, True))
+        self.assertEqual(self.owner._issuer_report.report.digest, json.loads(
+            self.wire("ready"))["client_data_retirement_sha256"])
+
+
+class EnrolledReportTests(unittest.TestCase):
+    def test_crossed_manager_policy_must_prevent_original_release(self):
+        desktop = _DesktopHarness()
+        h = desktop.u2
+        desktop.kernel = _DesktopKernel(h)
+        desktop.kernel.foreground_policy = object()
+        h.supervisor = desktop_manager._ChildSupervisor(h.g, h.snapshot, desktop.kernel)
+        desktop.accept()
+        desktop.drive()
+        self.assertNotIn("release", desktop.kernel.calls)
+        self.assertIsNone(h.slot.released)
+
+    def test_status_registration_precedes_child_sample(self):
+        d = ForegroundPolicyTests.desktop()
+        h = d.u2
+        h.during_release = h.round_trip
+        d.drive()
+        self.assertNotIn("no-issuer-connection", h.events)
+        self.assertIsNone(h.supervisor.status_owner)
+        d = ForegroundPolicyTests.desktop()
+        h = d.u2
+
+        def late():
+            h.round_trip()
+            h.supervisor.retain_status(h.server)
+
+        h.during_release = late
+        with self.assertRaises(_StatusRefused):
+            d.drive()
+        self.assertIsNone(h.supervisor.status_owner)
+
+    def exercise(self, operation):
+        case = DesktopConfirmationTests()
+        case.setUp()
+        d = ForegroundPolicyTests.desktop()
+        h = d.u2
+        case.d, case.h = d, h
+        h.os.control_peer_digest = case.peer_digest
+        h.ingress.take_registered = case.take
+        h.ingress.read_once = case.read_once
+        original = h.ledger.allocate
+        results = []
+
+        def spent(command, cutoff):
+            self.assertFalse(h.slot.fence.locked())
+            for stage in ("guarded", "guarded", "post_grant"):
+                self.assertEqual(h.client.query(stage, 500), h.arm)
+            self.assertIs(h.supervisor.status_owner, h.server)
+            self.assertIs(h.supervisor.status_connection, h.os.connection)
+            h._retire_role("DATA")
+            h.os.roles.clear()
+            observation = manager_status._retired_query("cc" * 32, "bb" * 32)
+            frames = []
+
+            def send(reply, until):
+                self.assertFalse(h.slot.fence.locked())
+                frames.append(reply)
+                return len(reply)
+
+            h.server.exchange(h.os.connection, observation, send=send, cutoff=500)
+            self.assertEqual(len(frames), 1)
+            operation(h, observation, frames[0])
+            self.assertNotIn("DATA", h.os.roles)
+            results.append(True)
+            return original(command, cutoff)
+
+        h.ledger.allocate = spent
+        case.drive()
+        self.assertEqual(results, [True])
+
+    def test_get_original_report_exactly_once_while_creator_held(self):
+        def fetch(h, request, reply):
+            wire = h.supervisor.retirement_record(500)
+            self.assertEqual(json.loads(wire)[:6], [
+                h.ledger._enrollment.pins, "aa" * 32, h.ledger._lineage.digest,
+                "77" * 32, "bb" * 32, json.loads(reply)["terms"]["retirement_query_sha256"]])
+            with self.assertRaises(_StatusRefused):
+                h.supervisor.retirement_record(500)
+            self.assertTrue(h.server._closed)
+        self.exercise(fetch)
+
+    def test_bad_handoff_retains_first_report_for_settlement_only(self):
+        for fault in ("pin", "expiry", "connection", "lost"):
+            def fetch(h, request, reply):
+                supervisor = h.supervisor
+                first = h.server._reported
+                if fault == "pin":
+                    supervisor.creation = copy(supervisor.creation)
+                if fault == "connection":
+                    supervisor.status_connection = object()
+                if fault == "lost":
+                    original = h.server.take_report
+
+                    def lost(*args):
+                        original(*args)
+                        raise KeyboardInterrupt()
+
+                    h.server.take_report = lost
+                with self.assertRaises(KeyboardInterrupt if fault == "lost" else _StatusRefused):
+                    supervisor.retirement_record(h.os.now() if fault == "expiry" else 500)
+                self.assertTrue(h.server._closed)
+                self.assertIs(h.server._reported, first)
+            with self.subTest(fault=fault):
+                self.exercise(fetch)
+
+
+class DesktopManagerTests(unittest.TestCase):
+    def test_original_status_and_foreground_retained_after_entry_retirement(self):
+        d = _DesktopHarness()
+        d.accept()
+        d.drive()
+        h = d.u2
+        self.assertEqual(h.events, ["held", "armed", "observed", "no-issuer-connection", "reconcile", "retire"])
+        self.assertEqual(len(h.replies), 3)
+        self.assertIs(h.slot.winner, h.ledger)
+        self.assertTrue(h.ledger._finished and h.ledger._denied)
+        self.assertIs(d.session.registration, h.ledger._ack)
+        d.session.registration.verify(h.supervisor.child)
+        content = b"oc-sandbox | Workspace: A%20B%25%7C | Mode: Full | Providers: all eligible subscriptions"
+        packet = b"\x01\x02" + d.challenge + len(content).to_bytes(2, "big") + content
+        self.assertEqual(d.outbound, [packet])
+        self.assertEqual(d.received, [(3, 1000), (66, 1000)])
+        display = h.ledger._seal.display
+        self.assertIs(display, d.link.display)
+        self.assertEqual(display.render_sha256, sha256(packet).hexdigest())
+        self.assertEqual(display.input_epoch_sha256, d.epoch)
+        self.assertEqual(display.intent_record, encode_ordinary_launch_intent(parse_ordinary_launch_args(())))
+        with self.assertRaises(_StatusRefused):
+            d.link.confirm(None, None, None, None, None, None)
+        with self.assertRaises(_StatusRefused):
+            d.accept()
+        d.drive()
+        self.assertEqual(len(d.outbound), 1)
+        self.assertEqual(h.events.count("retire"), 1)
+
+    def test_exact_start_and_no_second_record(self):
+        for frames in (["bad"], [b"\x01\x01"], [b"\x01\x01\x00\x00"], [b"\x01\x02\x00"],
+                       [bytearray(_DesktopHarness.start)], [_DesktopHarness.start] * 2):
+            d = _DesktopHarness()
+            d.frames = frames
+            with self.assertRaises(_StatusRefused):
+                d.accept()
+            self.assertEqual(d.reserved.phase, "pending")
+            self.assertFalse(d.outbound or d.u2.events)
+
+    def test_display_grammar_and_exact_boundaries(self):
+        escape = desktop_manager._escape
+        self.assertEqual(escape("A.\u00e9-_:~/%|"), b"A.%C3%A9-_%3A%7E%2F%25%7C")
+        self.assertNotEqual(escape("e\u0301"), escape("\u00e9"))
+        for size in (1, 4019):
+            d = _DesktopHarness()
+            d.labels["workspace"] = "a" * size
+            d.accept()
+            d.drive()
+            self.assertEqual(len(d.outbound[0]), size + 113)
+        for value in (None, b"a", "", "a" * 4020, " " * 1340, "\x00", "\x7f", "\n", "\u202e",
+                      "\u2028", "\u2029", "\ud800"):
+            with self.assertRaises(_StatusRefused):
+                escape(value)
+
+    def test_ambiguous_workspace_changed_scope_or_invalid_randomness(self):
+        for field, bad in (("labels", {"workspace": "a", "b": "a"}), ("labels", {}),
+                           ("mode", "mini"), ("provider_filter", "google"),
+                           ("effective_policy_sha256", "ab" * 32), ("challenge", bytes(32)),
+                           ("challenge", b"a" * 31), ("challenge", bytearray(32))):
+            d = _DesktopHarness()
+            setattr(d, field, bad)
+            d.accept()
+            d.drive()
+            self.assertFalse(d.outbound)
+            self.assert_burned(d)
+
+    def assert_burned(self, d):
+        h = d.u2
+        self.assertIs(h.slot.winner, h.ledger)
+        self.assertEqual(h.events, ["reconcile", "retire"])
+        self.assertIsNone(d.session.registration)
+        self.assertIsNone(h.ledger._seal)
+        self.assertTrue(h.ledger._finished and h.ledger._denied)
+
+    def test_wrong_challenge_digest_epoch_or_duplicate(self):
+        def inject(raw, cutoff):
+            sent = original(raw, cutoff)
+            change(d.frames)
+            return sent
+
+        for change in (lambda q: q.append(q[0]), lambda q: q.__setitem__(0, q[0][:-1]),
+                       lambda q: q.__setitem__(0, bytearray(q[0])),
+                       lambda q: q.__setitem__(0, b"\x01\x04" + q[0][2:]),
+                       lambda q: q.__setitem__(0, q[0][:2] + b"X" * 32 + q[0][34:]),
+                       lambda q: q.__setitem__(0, q[0][:34] + sha256(d.outbound[0][36:]).digest()),
+                       lambda q: setattr(d, "epoch", "00" * 32)):
+            d = _DesktopHarness()
+            original, d.send = d.send, inject
+            d.accept()
+            d.drive()
+            self.assert_burned(d)
+
+    def test_expiration_rollback_or_peer_loss_across_io(self):
+        for hook in ("fresh_challenge", "send", "receive", "take_input_epoch"):
+            for issue in (1000, 109, None):
+                d = _DesktopHarness()
+                d.accept()
+                original = getattr(d, hook)
+
+                def invalidate(*args):
+                    result = original(*args)
+                    if issue is None:
+                        d.live = False
+                    else:
+                        d.u2.os.clock = issue
+                    return result
+
+                setattr(d, hook, invalidate)
+                d.drive()
+                self.assert_burned(d)
+
+    def test_short_write_interrupt_and_prequeued_input(self):
+        d = _DesktopHarness()
+        d.accept()
+        d.send = Mock(return_value=1)
+        d.drive()
+        self.assert_burned(d)
+        d = _DesktopHarness()
+        d.accept()
+        d.send = Mock(side_effect=KeyboardInterrupt())
+        d.drive(KeyboardInterrupt)
+        self.assert_burned(d)
+        d = _DesktopHarness()
+        d.accept()
+        d.frames.append(b"\x01\x03" + bytes(64))
+        d.drive()
+        self.assertFalse(d.u2.events or d.outbound)
+
+    def test_crossed_original_rejected(self):
+        d = _DesktopHarness()
+        d.accept()
+        with self.assertRaises(_StatusRefused):
+            desktop_manager._RetainedForeground(_DesktopHarness(), d.u2.ledger)
+        with self.assertRaises(_StatusRefused):
+            desktop_manager._RetainedForeground(d.link, d.u2.ledger)
+        d.link.start = b""
+        d.drive()
+        self.assertFalse(d.u2.events or d.outbound)
+
+    def test_normal_entry_return_cannot_complete_desktop(self):
+        d = _DesktopHarness()
+        d.accept()
+        with patch.object(d.session.controller, "run", return_value=None):
+            d.drive()
+        self.assertTrue(d.u2.ledger._denied)
+        self.assertFalse(d.outbound)
+
+    def test_first_reader_and_single_foreground(self):
+        d = _DesktopHarness()
+        d.accept()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.assertRaises(_StatusRefused):
+                pool.submit(d.session._run_enrolled_invocation).result()
+        self.assertEqual(d.link.phase, "started")
+        d.drive()
+        self.assertEqual(len(d.outbound), 1)
+
+    def _retiring(self):
+        d = _DesktopHarness()
+        d.accept()
+        d.drive()
+        h = d.u2
+        child = h.supervisor.child
+        h.os.clock = 130
+        d.reap = desktop_manager._ChildReap(child, child.creation_handle, h.arm, h.arm.child_pidfs, 118)
+        d.release = manager_status._WithdrawnRegistration(h.snapshot.cell, h.ledger._ack, h.arm, 120)
+
+        def witness(name, cell):
+            self.assertIs(cell, d.session.cell)
+            self.assertFalse(h.slot.fence.locked())
+            return getattr(d, name)
+
+        h.supervisor.reaped_child = lambda cell: witness("reap", cell)
+        h.ingress.withdrawn_registration = lambda cell: witness("release", cell)
+        return d
+
+    def test_retirement_of_original_entry_is_not_final_settlement(self):
+        d = _supervised_desktop()
+        d.drive()
+        d.u2.os.clock = 130
+        with patch.object(acquisition, "_boottime", d.u2.os.now):
+            d.session.retain_entry_retirement()
+            with self.assertRaises(_StatusRefused):
+                d.session.retain_entry_retirement()
+        h = d.u2
+        self.assertEqual(d.session.retirement, (h.supervisor.reap, h.slot.withdrawal))
+        self.assertEqual(h.slot.withdrawal.released_ns, 130)
+        self.assertIs(h.slot.withdrawal.registration, h.ledger._ack)
+        self.assertIsNone(h.slot.registration)
+        self.assertIs(h.slot.released, h.ledger._ack)
+        self.assertEqual(d.kernel.calls, ["create", "pin", "pin", "consume", "pin", "release",
+                                          "stop", "pin", "wait"])
+        self.assertIsNone(d.session.final_disposition)
+        self.assertEqual(d.link.phase, "entry-retired")
+        self.assertIs(d.reserved, d.link)
+        self.assertEqual(len(d.outbound), 1)
+        self.assertIs(d.u2.slot.winner, d.u2.ledger)
+
+    def test_no_retirement_from_partial_or_crossed_evidence(self):
+        for changes in (None, {"reaped_ns": 131}, {"reaped_ns": 109}, {"pidfs": (3, 10)},
+                        {"child": object()}, {"creation": acquisition._CreationHandle()}, {"arm": object()}):
+            d = _supervised_desktop()
+            d.drive()
+            supervisor = d.u2.supervisor
+            old = supervisor.reap
+            supervisor.reap = True if changes is None else replace(old, **changes)
+            with patch.object(acquisition, "_boottime", d.u2.os.now):
+                with self.assertRaises(_StatusRefused):
+                    d.session.retain_entry_retirement()
+                supervisor.reap = old
+                with self.assertRaises(_StatusRefused):
+                    d.session.retain_entry_retirement()
+            self.assertIsNone(d.session.final_disposition)
+            self.assertIsNone(d.session.retirement)
+            self.assertIsNone(d.u2.slot.withdrawal)
+            self.assertIs(d.reserved, d.link)
+            self.assertEqual(len(d.outbound), 1)
+
+    def test_one_original_deadline_and_no_clock_reset_at_dispatch(self):
+        d = _DesktopHarness()
+        d.snapshot = replace(d.snapshot, authority_expiry_ns=6_000_000_000)
+        d.accept()
+        d.drive()
+        self.assertEqual(d.received, [(3, 5_000_000_100), (66, 5_000_000_100)])
+        d = _DesktopHarness()
+        original = d.receive
+
+        def take_start(size, limit):
+            result = original(size, limit)
+            d.u2.os.clock = 140
+            return result
+
+        d.receive = take_start
+        d.accept()
+        d.drive()
+        self.assertFalse(d.u2.events or d.outbound)
+        self.assertIsNone(d.u2.slot.winner)
+        self.assertTrue(d.u2.ledger._denied)
+
+    def test_refuse_duplicate_while_original_is_held(self):
+        d = _DesktopHarness()
+        d.accept()
+        original = d.send
+
+        def contend(raw, cutoff):
+            with self.assertRaises(_StatusRefused):
+                desktop_manager._accept_desktop(d, d)
+            with self.assertRaises(_StatusRefused):
+                d.session._run_enrolled_invocation()
+            with self.assertRaises(_StatusRefused):
+                d.link.acknowledge(d.snapshot, b"", cutoff)
+            return original(raw, cutoff)
+
+        d.send = contend
+        d.drive()
+        self.assertEqual(d.u2.events.count("armed"), 1)
+        self.assertEqual(len(d.outbound), 1)
+        self.assertIs(d.reserved, d.link)
+
+
+class DesktopRetirementTests(unittest.TestCase):
+    def test_plausible_callback_pair_cannot_replace_owner_records(self):
+        trial = DesktopManagerTests()._retiring()
+        with patch.object(acquisition, "_boottime", trial.u2.os.now):
+            with self.assertRaises(_StatusRefused):
+                trial.session.retain_entry_retirement()
+        self.assertIsNone(trial.session.retirement)
+        self.assertIsNone(trial.session.final_disposition)
+
+    def assert_held(self, d):
+        with patch.object(acquisition, "_boottime", d.u2.os.now):
+            with self.assertRaises(_StatusRefused):
+                d.session.retain_entry_retirement()
+        self.assertIsNone(d.session.retirement)
+        self.assertIsNone(d.session.final_disposition)
+        self.assertIsNone(d.u2.slot.withdrawal)
+        self.assertIs(d.reserved, d.link)
+        self.assertEqual(len(d.outbound), 1)
+
+    def test_terminal_wait_results_do_not_select_the_outcome(self):
+        for code, value in ((os.CLD_EXITED, 64), (os.CLD_KILLED, 15), (os.CLD_DUMPED, 6)):
+            d = _supervised_desktop()
+            h = d.u2
+            d.kernel.wait_result = os.waitid_result((42, h.os.child.uid, int(signal.SIGCHLD), value, code))
+            d.drive()
+            with patch.object(acquisition, "_boottime", h.os.now):
+                d.session.retain_entry_retirement()
+                self.assertFalse(h.ledger.cell_current(h.snapshot.cell))
+            self.assertEqual(d.session.retirement, (h.supervisor.reap, h.slot.withdrawal))
+            self.assertIsNone(d.session.final_disposition)
+            self.assertIsNone(h.slot.registration)
+            self.assertIs(d.reserved, d.link)
+            self.assertEqual(len(d.outbound), 1)
+            with self.assertRaises(_StatusRefused):
+                h.supervisor.retire(h.snapshot.cell, h.supervisor.child, 118, 1000)
+            self.assertEqual(d.kernel.calls.count("wait"), 1)
+
+    def test_no_registration_advance_on_bad_display(self):
+        d = _supervised_desktop()
+        d.epoch = "00" * 32
+        d.drive()
+        self.assertFalse(d.kernel.calls)
+        self.assertIsNone(d.u2.slot.registration)
+        self.assert_held(d)
+
+    def test_ambiguous_waits_and_nonterminal_notifications_do_not_retire(self):
+        original = (42, 30, int(signal.SIGCHLD), 0, os.CLD_EXITED)
+        cases = [None, True, original]
+        for column, value in ((0, 0), (0, 43), (0, True), (1, 31), (2, 1), (3, 256),
+                              (4, os.CLD_STOPPED), (4, os.CLD_CONTINUED), (4, os.CLD_KILLED)):
+            fields = list(original)
+            fields[column] = value
+            cases.append(os.waitid_result(tuple(fields)))
+        for result in cases:
+            d = _supervised_desktop()
+            d.kernel.wait_result = result
+            d.drive()
+            self.assertEqual(d.kernel.calls.count("wait"), 1)
+            self.assertIsNone(d.u2.supervisor.reap)
+            self.assertIs(d.u2.slot.registration, d.u2.ledger._ack)
+            self.assert_held(d)
+
+    def test_lost_operation_return_never_retries_or_publishes(self):
+        for name in ("create", "consume_registration", "release", "stop", "waitid"):
+            d = _supervised_desktop()
+            original = getattr(d.kernel, name)
+
+            def lose(*args):
+                original(*args)
+                raise OSError()
+
+            setattr(d.kernel, name, lose)
+            d.drive()
+            self.assertEqual(d.kernel.calls.count("stop"), 1)
+            self.assertEqual(d.kernel.calls.count("wait"), int(name == "waitid"))
+            self.assertIsNone(d.u2.supervisor.reap)
+            self.assert_held(d)
+
+    def test_replaced_creation_before_reap_never_waits(self):
+        d = _supervised_desktop()
+        original = d.kernel.pinned_creation
+
+        def swapped(fd):
+            record = original(fd)
+            return replace(record) if "stop" in d.kernel.calls else record
+
+        d.kernel.pinned_creation = swapped
+        d.drive()
+        self.assertNotIn("wait", d.kernel.calls)
+        self.assert_held(d)
+
+    def test_copied_ack_cannot_release_or_withdraw(self):
+        d = _supervised_desktop()
+        d.kernel.consume_registration = lambda creation, child, ack, cutoff: d.u2.ledger.consume_registration(
+            child, replace(ack))
+        d.drive()
+        self.assertNotIn("release", d.kernel.calls)
+        self.assertIsNone(d.u2.slot.released)
+        self.assert_held(d)
+
+    def test_precise_registration_and_original_clock_required(self):
+        for alter in (
+                lambda d, h: setattr(h.slot, "registration", replace(h.ledger._ack)),
+                lambda d, h: setattr(d.session, "cell", acquisition._InvocationCell()),
+                lambda d, h: setattr(h.slot, "released", None),
+                lambda d, h: setattr(h.supervisor, "reap", replace(h.supervisor.reap, arm=replace(h.arm))),
+                lambda d, h: setattr(h.supervisor, "reap", replace(h.supervisor.reap, child=replace(h.supervisor.child))),
+                lambda d, h: setattr(h.ledger, "_phase", "MATCHING"),
+                lambda d, h: setattr(h.ledger, "_match", object()),
+                lambda d, h: setattr(h.slot, "winner", object()),
+                lambda d, h: setattr(h.os, "clock", 117),
+                lambda d, h: setattr(h.os, "clock", 1000),
+                lambda d, h: setattr(h.ledger, "_retired", False)):
+            d = _supervised_desktop()
+            d.drive()
+            alter(d, d.u2)
+            self.assert_held(d)
+
+    def test_no_second_wait_after_primary_interruption(self):
+        d = _supervised_desktop()
+        first = KeyboardInterrupt()
+        d.u2.ingress.take_registered = Mock(side_effect=first)
+        d.kernel.waitid = Mock(side_effect=SystemExit())
+        with patch.object(acquisition, "_boottime", d.u2.os.now), self.assertRaises(KeyboardInterrupt) as caught:
+            d.session._run_enrolled_invocation()
+        self.assertIs(caught.exception, first)
+        self.assert_held(d)
+        d.kernel.waitid.assert_called_once()
+
+    def test_ingress_reconciliation_failure_holds_even_after_reap(self):
+        for missed in (False, None, 1, OSError()):
+            d = _supervised_desktop()
+            d.u2.ingress.reconcile = Mock(side_effect=[missed])
+            d.drive()
+            self.assertIsNotNone(d.u2.supervisor.reap)
+            self.assert_held(d)
+
+    def test_missing_take_return_cannot_hide_a_registered_candidate(self):
+        d = _supervised_desktop()
+        h = d.u2
+
+        def lost(*args):
+            h.ingress.candidate = object()
+            raise OSError()
+
+        h.ingress.take_registered = lost
+        d.drive()
+        self.assertIn("reconcile", h.events)
+        self.assertIsNotNone(h.supervisor.reap)
+        self.assert_held(d)
+
+    def test_foreground_driver_retains_the_original_pair_and_refuses_reuse(self):
+        d = _supervised_desktop()
+        h = d.u2
+        with patch.object(acquisition, "_boottime", h.os.now):
+            for _ in range(2):
+                with self.assertRaises(_StatusRefused) as caught:
+                    d.session.run()
+                self.assertIsNone(caught.exception.__context__)
+        self.assertEqual(d.link.phase, "entry-retired")
+        self.assertIsNotNone(h.slot.withdrawal)
+        self.assertEqual(d.session.retirement, (h.supervisor.reap, h.slot.withdrawal))
+        self.assertEqual(d.kernel.calls.count("wait"), 1)
+        self.assertIsNone(d.session.final_disposition)
+        self.assertIs(d.reserved, d.link)
+        self.assertEqual(len(d.outbound), 1)
+
+    def test_foreground_driver_preserves_primary_control(self):
+        d = _supervised_desktop()
+        h = d.u2
+        first = KeyboardInterrupt()
+        h.ingress.take_registered = Mock(side_effect=first)
+        h.ingress.reconcile = Mock(side_effect=SystemExit())
+        with patch.object(acquisition, "_boottime", h.os.now), self.assertRaises(KeyboardInterrupt) as caught:
+            d.session.run()
+        self.assertIs(caught.exception, first)
+        self.assertIsNotNone(h.supervisor.reap)
+        self.assert_held(d)
+
+    def test_unconfirmed_candidate_absence_never_skips_cleanup(self):
+        for change in ("missing", "new", "cleared"):
+            d = _supervised_desktop()
+            h = d.u2
+            if change == "missing":
+                del h.ingress.candidate
+            elif change == "new":
+                h.ingress.reconcile = Mock(side_effect=lambda cell: setattr(h.ingress, "candidate", object()) or True)
+            else:
+                h.ingress.candidate = object()
+                h.ingress.reconcile = Mock(side_effect=lambda cell: setattr(h.ingress, "candidate", None) or True)
+            h.ingress.reconcile = Mock(wraps=h.ingress.reconcile)
+            d.drive()
+            h.ingress.reconcile.assert_called_once_with(h.snapshot.cell)
+            self.assertIsNotNone(h.supervisor.reap)
+            self.assert_held(d)
+
+    def test_deny_interruption_cannot_replace_primary_or_enable_retirement(self):
+        d = _supervised_desktop()
+        h = d.u2
+        first = KeyboardInterrupt()
+        d.empty = Mock(side_effect=first)
+        h.ledger.deny = Mock(side_effect=SystemExit())
+        with patch.object(acquisition, "_boottime", h.os.now), self.assertRaises(KeyboardInterrupt) as caught:
+            d.session.run()
+        self.assertIs(caught.exception, first)
+        h.ledger.deny.assert_called_once_with(h.snapshot.cell)
+        self.assertIsNone(h.slot.withdrawal)
+        self.assertIsNone(d.session.retirement)
+        self.assertIsNone(d.session.final_disposition)
+        self.assertIs(d.reserved, d.link)
+        self.assertFalse(d.outbound or d.kernel.calls)
+
+
+def _unmatched_desktop():
+    d = _supervised_desktop()
+    h = d.u2
+    d.closed = []
+    h.ingress.take_registered = lambda *_: None
+    prior = h.during_release
+
+    def attach():
+        prior()
+        h.supervisor.retain_status(h.server)
+
+    h.during_release = attach
+
+    def close(name, owned, expected):
+        h.assertFalse(h.slot.fence.locked())
+        h.assertIs(owned, expected)
+        d.closed.append(name)
+
+    h.os.close_status = lambda connection: close("status", connection, h.os.connection)
+    d.kernel.close_creation = lambda creation: close("creation", creation, d.kernel.creation)
+    d.close = lambda: close("desktop", d.link.peer, d)
+    present = d.send
+
+    def write(raw, cutoff):
+        if raw.startswith(b"\x01\x02"):
+            return present(raw, cutoff)
+        h.assertFalse(h.slot.fence.locked())
+        h.assertEqual(d.closed, ["status", "creation"])
+        h.assertEqual(cutoff, 1000)
+        d.outbound.append(raw)
+        return len(raw)
+
+    d.send = write
+    return d
+
+
+class DesktopFinishTests(unittest.TestCase):
+    def drive(self, d, error=_StatusRefused):
+        with patch.object(acquisition, "_boottime", d.u2.os.now), self.assertRaises(error) as caught:
+            d.session.run()
+        self.assertFalse(d.u2.errors)
+        self.assertFalse(d.u2.slot.fence.locked())
+        return caught.exception
+
+    def test_original_unmatched_refusal_settles_only_after_manager_reply(self):
+        d = _unmatched_desktop()
+        self.drive(d)
+        self.assertEqual(d.closed, ["status", "creation", "desktop"])
+        self.assertEqual(d.outbound[1:], [b"\x01\x04\x40"])
+        self.assertEqual(d.link.phase, "finished")
+        self.assertIs(d.session.finished.disposition, d.session.final_disposition)
+        self.assertIs(d.session.final_disposition.withdrawal, d.u2.slot.withdrawal)
+        self.assertIs(d.session.final_disposition.reap, d.u2.supervisor.reap)
+        self.assertTrue(d.session.finished.delivered)
+        self.assertIsNone(d.u2.server._connection)
+        self.assertTrue(d.u2.ledger._denied)
+        self.assertEqual(d.kernel.calls.count("wait"), 1)
+        self.drive(d)
+        self.assertEqual(len(d.outbound), 2)
+        self.assertEqual(len(d.closed), 3)
+
+    def test_definite_non_delivery_is_settled_separately(self):
+        d = _unmatched_desktop()
+        d.u2.ingress.take_registered = lambda *_: setattr(d, "live", False)
+        self.drive(d)
+        self.assertFalse(d.session.finished.delivered)
+        self.assertEqual(len(d.outbound), 1)
+        self.assertEqual(d.closed, ["status", "creation", "desktop"])
+
+    def test_lost_or_ambiguous_completion_holds_even_after_send(self):
+        real = desktop_manager._finish_desktop
+        for result in ("lost", "copied", "stale", "revoked", "crossed", "candidate"):
+            d = _unmatched_desktop()
+            h = d.u2
+
+            def intercept(link, decision):
+                self.assertFalse(h.slot.fence.locked())
+                receipt = real(link, decision)
+                if result == "lost":
+                    raise OSError()
+                if result == "copied":
+                    return replace(receipt)
+                if result == "stale":
+                    h.os.clock = 1000
+                elif result == "revoked":
+                    h.os.revoked = True
+                elif result == "crossed":
+                    h.slot.withdrawal = replace(h.slot.withdrawal)
+                else:
+                    h.ledger._ingress.candidate = object()
+                return receipt
+
+            with patch.object(desktop_manager, "_finish_desktop", intercept):
+                self.drive(d)
+            self.assertIsNone(d.session.finished)
+            self.assertIsNotNone(d.session.final_disposition)
+            self.assertIs(d.reserved, d.link)
+            with self.assertRaises(_StatusRefused):
+                real(d.link, d.session.final_disposition)
+            self.drive(d)
+            self.assertEqual(d.outbound[1:], [b"\x01\x04\x40"])
+            self.assertEqual(d.closed.count("desktop"), 1)
+
+    def test_creation_or_status_close_loss_keeps_unsettled(self):
+        for which in ("creation", "status"):
+            d = _unmatched_desktop()
+            h = d.u2
+            target = d.kernel if which == "creation" else h.os
+            name = "close_" + which
+            close = getattr(target, name)
+
+            def lost(resource):
+                close(resource)
+                raise OSError()
+
+            setattr(target, name, lost)
+            self.drive(d)
+            self.assertEqual(d.closed, ["status", "creation"])
+            self.assertIsNone(d.session.final_disposition)
+            self.assertIsNone(d.session.finished)
+            self.assertEqual(len(d.outbound), 1)
+            with self.assertRaises(_StatusRefused):
+                h.supervisor.dispose_unmatched(h.ledger, h.slot.withdrawal)
+
+    def test_first_close_interruption_preserved_and_other_close_attempted(self):
+        d = _unmatched_desktop()
+        first = KeyboardInterrupt()
+        d.u2.os.close_status = Mock(side_effect=first)
+        d.kernel.close_creation = Mock(side_effect=SystemExit())
+        self.assertIs(self.drive(d, KeyboardInterrupt), first)
+        d.kernel.close_creation.assert_called_once_with(d.kernel.creation)
+        self.assertIsNone(d.session.final_disposition)
+
+    def test_original_status_required_and_no_clock_restart_at_cleanup(self):
+        for mutate in (
+                lambda d, h: setattr(h.server, "_querying", True),
+                lambda d, h: setattr(h.server, "_confirmation", ("aa" * 32, "33" * 32, "44" * 32)),
+                lambda d, h: setattr(h.server, "_staged", object()),
+                lambda d, h: setattr(h.server, "_spend", object()),
+                lambda d, h: setattr(h.server, "_connection", object()),
+                lambda d, h: setattr(h.server, "_version", 2),
+                lambda d, h: setattr(h.os, "version", 2),
+                lambda d, h: setattr(h.os, "clock", 117),
+                lambda d, h: setattr(h.os, "clock", 1000),
+                lambda d, h: setattr(h.os, "effective_policy_sha256", "11" * 32),
+                lambda d, h: setattr(d.session.controller, "_transfer", object())):
+            d = _unmatched_desktop()
+            h = d.u2
+            dispose = h.supervisor.dispose_unmatched
+
+            def before(*args):
+                mutate(d, h)
+                dispose(*args)
+
+            h.supervisor.dispose_unmatched = before
+            self.drive(d)
+            self.assertIsNotNone(h.slot.withdrawal)
+            self.assertIsNone(d.session.final_disposition)
+            self.assertEqual(len(d.outbound), 1)
+
+    def test_missing_or_crossed_status_never_releases(self):
+        d = _unmatched_desktop()
+        d.u2.during_release = d.u2.round_trip
+        self.drive(d)
+        self.assertIsNone(d.session.final_disposition)
+        self.assertEqual(d.closed, ["creation"])
+
+    def test_manager_rechecks_after_commit_and_before_send(self):
+        real = desktop_manager._finish_desktop
+        for mutate in (
+                lambda d, h: d.frames.append(b"extra"),
+                lambda d, h: setattr(d.link, "peer", object()),
+                lambda d, h: setattr(h.os, "clock", 117),
+                lambda d, h: setattr(h.os, "clock", 1000),
+                lambda d, h: setattr(h.os, "revoked", True),
+                lambda d, h: setattr(h.os, "version", 2),
+                lambda d, h: setattr(h.supervisor, "reap", replace(h.supervisor.reap)),
+                lambda d, h: setattr(d, "live", None),
+                lambda d, h: setattr(h.ledger, "_generation", replace(h.g))):
+            d = _unmatched_desktop()
+
+            def before(link, decision):
+                mutate(d, d.u2)
+                return real(link, decision)
+
+            with patch.object(desktop_manager, "_finish_desktop", before):
+                self.drive(d)
+            self.assertIsNotNone(d.session.final_disposition)
+            self.assertIsNone(d.session.finished)
+            self.assertEqual(len(d.outbound), 1)
+
+    def test_partial_lost_or_interrupted_send_never_retries(self):
+        for result in (True, 2, OSError(), KeyboardInterrupt()):
+            d = _unmatched_desktop()
+            write = d.send
+
+            def send(raw, cutoff):
+                size = write(raw, cutoff)
+                if size != 3:
+                    return size
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+
+            d.send = send
+            if isinstance(result, KeyboardInterrupt):
+                d.close = Mock(side_effect=SystemExit())
+                self.assertIs(self.drive(d, KeyboardInterrupt), result)
+                d.close.assert_called_once_with()
+            else:
+                self.drive(d)
+                self.assertEqual(d.closed.count("desktop"), 1)
+            self.drive(d)
+            self.assertIsNone(d.session.finished)
+            self.assertEqual(len(d.outbound), 2)
+
+    def test_crossed_private_operation_or_copied_decision_cannot_send(self):
+        real = desktop_manager._finish_desktop
+        for changed in ("association", "receipt", "foreign"):
+            d = _unmatched_desktop()
+
+            def intercept(link, decision):
+                if changed == "association":
+                    return real(_supervised_desktop().link, decision)
+                if changed == "foreign":
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        return pool.submit(real, link, decision).result()
+                return real(link, replace(decision))
+
+            with patch.object(desktop_manager, "_finish_desktop", intercept):
+                self.drive(d)
+            self.assertIsNone(d.session.finished)
+            self.assertEqual(len(d.outbound), 1)
+            self.assertEqual(d.closed, ["status", "creation"])
+
+    def test_terminal_send_or_close_cannot_mask_invalidated_binding(self):
+        for changed in ("extra", "revoke", "lost-close"):
+            d = _unmatched_desktop()
+            write, close = d.send, d.close
+
+            def send(raw, cutoff):
+                size = write(raw, cutoff)
+                if size == 3:
+                    if changed == "extra":
+                        d.frames.append(b"extra")
+                    if changed == "revoke":
+                        d.u2.os.revoked = True
+                return size
+
+            def closing():
+                close()
+                if changed == "lost-close":
+                    raise OSError()
+
+            d.send, d.close = send, closing
+            self.drive(d)
+            self.drive(d)
+            self.assertEqual(len(d.outbound), 2)
+            self.assertEqual(d.closed.count("desktop"), 1)
+            self.assertIsNone(d.link.reply)
+            self.assertIsNone(d.session.finished)
+
+    def test_lost_request_cannot_arrive_after_issuer_unwinds(self):
+        d = _unmatched_desktop()
+        with patch.object(desktop_manager, "_finish_desktop", side_effect=OSError()) as call:
+            self.drive(d)
+        self.assertIsNone(d.session.finished)
+        self.assertIsNone(d.link.request)
+        self.assertIs(d.reserved, d.link)
+        with self.assertRaises(_StatusRefused):
+            desktop_manager._finish_desktop(*call.call_args.args)
+        self.assertEqual(len(d.outbound), 1)
+        self.assertEqual(d.closed, ["status", "creation"])
+
+
+class DesktopConfirmationTests(unittest.TestCase):
+    """Exercise the enrolled controller with synthetic endpoints and no grant path."""
+
+    def setUp(self):
+        self.d = _supervised_desktop(getattr(self, "budget", None))
+        h = self.d.u2
+        self.h = h
+        self.raw = acquisition._encode_wire(acquisition._BOOTSTRAP_REQUEST, {
+            "version": 1, "request_nonce": "77" * 32,
+            "intent_record": encode_ordinary_launch_intent(parse_ordinary_launch_args(())).decode("ascii"),
+        })
+        self.endpoint = SimpleNamespace()
+        self.pin = acquisition._DescriptorPin(8, 101, 202, stat.S_IFSOCK)
+        self.allocations = []
+        self.reads = []
+        self.client_limit = 500
+        h.os.control_peer_digest = self.peer_digest
+        h.ingress.take_registered = self.take
+        h.ingress.read_once = self.read_once
+        h.during_release = self.release
+        self.reserve = h.ledger.allocate
+        h.ledger.allocate = self.on_consumed
+
+    def release(self):
+        h = self.h
+        self.assertEqual(h.client.check_generation(self.client_limit), h.arm)
+        self.assertEqual(h.client.query("pre_connect", self.client_limit), h.arm)
+        h.supervisor.retain_status(h.server)
+
+    def take(self, cell, child, cutoff):
+        h = self.h
+        h.ingress.candidate = acquisition._RegisteredMatch(
+            cell, child, self.endpoint, self.pin, "99" * 32, "aa" * 32, h.os.now())
+        return h.ingress.candidate
+
+    def read_once(self, match, cutoff):
+        h = self.h
+        self.assertEqual(h.client.query("post_control_auth", self.client_limit), h.arm)
+        self.assertEqual(h.client.query("pre_send", self.client_limit, request=self.raw), h.arm)
+        return self.raw
+
+    def peer_digest(self, generation, arm, child):
+        self.reads.append((generation, arm, child, self.h.slot.fence.locked()))
+        return "99" * 32
+
+    def on_consumed(self, command, cutoff):
+        h = self.h
+        h.client.query("guarded", self.client_limit)
+        self.allocations.append((command, cutoff))
+        return self.reserve(command, cutoff)
+
+    def drive(self, error=_StatusRefused):
+        h = self.h
+        socket_api = SimpleNamespace(socket=type(self.endpoint), socketpair=Mock(side_effect=AssertionError()))
+        with (patch.object(acquisition, "socket", socket_api),
+              patch.object(acquisition, "_boottime", h.os.now),
+              patch.object(acquisition, "_pinned_socket", lambda e, p: e is self.endpoint and p is self.pin),
+              patch.object(acquisition.select, "poll") as poll,
+              self.assertRaises(error) as caught):
+            poll.return_value.poll.return_value = []
+            self.d.session.run()
+        self.assertFalse(h.errors)
+        socket_api.socketpair.assert_not_called()
+        self.assertFalse(h.slot.fence.locked())
+        self.assertTrue(h.ledger._denied)
+        self.assertIsNone(self.d.session.final_disposition)
+        self.assertIsNone(self.d.session.finished)
+        self.assertEqual(len(self.d.outbound), 1)
+        return caught.exception
+
+    def test_original_manager_confirmation_precedes_consume(self):
+        self.drive()
+        h = self.h
+        self.assertEqual(h.ledger._phase, "CONSUMED")
+        self.assertEqual(self.allocations, [(h.ledger._command, 1000)])
+        self.assertEqual(self.reads, [(h.g, h.arm, h.os.child, False)])
+        proof = h.ledger._confirmation
+        self.assertEqual(proof.action, self.d.link.confirmation)
+        self.assertIs(proof.match, h.ingress.candidate)
+        self.assertIs(proof.seal.display, self.d.link.display)
+        self.assertEqual(proof.raw, self.raw)
+        self.assertEqual(proof.request_nonce, "77" * 32)
+        self.assertEqual(proof.request_sha256, json.loads(self.raw)["request_sha256"])
+        self.assertEqual(json.loads(h.replies[-1][1])["validity"]["arm_state"], "SPENT_LINEAGE")
+        self.assertEqual(h.server._lineage, h.ledger._lineage)
+        self.assertEqual(h.events.count("reconcile"), 1)
+
+    def assert_unspent(self):
+        self.assertEqual(self.h.ledger._phase, "MATCHING")
+        self.assertEqual(self.h.ledger._lineage.state, "MATCHING")
+        self.assertFalse(self.h.ledger._cursor._consumed)
+        self.assertIsNone(self.h.ledger._confirmation)
+        self.assertEqual(self.allocations, [])
+
+    def test_missing_independent_peer_or_changed_exclusivity(self):
+        for failure in ("wrong", "missing", "late", "rollback", "replaced", "alias", "closed", "queued"):
+            self.setUp()
+            h, d = self.h, self.d
+
+            def observe(*args):
+                if failure == "wrong":
+                    return "93" * 32
+                if failure == "missing":
+                    raise OSError()
+                if failure == "late":
+                    h.os.clock = 1000
+                if failure == "rollback":
+                    h.os.clock -= 1
+                if failure == "replaced":
+                    h.supervisor.status_connection = object()
+                if failure == "alias":
+                    h.os.exclusive = False
+                if failure == "closed":
+                    h.server._closed = True
+                if failure == "queued":
+                    d.frames.append(b"extra")
+                return "99" * 32
+
+            h.os.control_peer_digest = observe
+            self.drive()
+            self.assert_unspent()
+
+    def test_current_presentation_and_original_child_required(self):
+        for mutate in (
+                lambda d, h: setattr(d, "live", False),
+                lambda d, h: d.labels.update(workspace="crossed"),
+                lambda d, h: setattr(d, "mode", "other"),
+                lambda d, h: setattr(d.link, "display", replace(d.link.display)),
+                lambda d, h: setattr(h.supervisor, "ack", replace(h.ledger._ack, event_ordinal=6)),
+                lambda d, h: setattr(h.supervisor, "creation", replace(h.supervisor.creation)),
+                lambda d, h: setattr(h.supervisor, "creator", -1),
+                lambda d, h: setattr(h.server, "_last", 112),
+                lambda d, h: setattr(h.server, "_querying", True)):
+            self.setUp()
+
+            def read(match, cutoff):
+                raw = self.read_once(match, cutoff)
+                mutate(self.d, self.h)
+                return raw
+
+            self.h.ingress.read_once = read
+            self.drive()
+            self.assert_unspent()
+            self.assertFalse(self.reads)
+
+    def test_corrupt_private_confirmation_never_consumes(self):
+        for field in ("nonce", "bytes", "action", "cutoff", "peer", "connection", "child"):
+            self.setUp()
+            confirm = self.d.link.confirm
+
+            def changed(seal, child, match, raw, action, cutoff):
+                if field == "nonce":
+                    raw = acquisition._encode_wire(acquisition._BOOTSTRAP_REQUEST, {
+                        "version": 1, "request_nonce": "22" * 32,
+                        "intent_record": json.loads(raw)["intent_record"]})
+                if field == "bytes":
+                    raw += b" "
+                if field == "action":
+                    action = "ab" * 32
+                if field == "cutoff":
+                    cutoff += 1
+                if field == "peer":
+                    match = replace(match, peer_sha256="ab" * 32)
+                if field == "connection":
+                    match = replace(match, connection_sha256="cb" * 32)
+                if field == "child":
+                    child = replace(child)
+                return confirm(seal, child, match, raw, action, cutoff)
+
+            self.d.link.confirm = changed
+            self.drive()
+            self.assert_unspent()
+            self.assertIsNone(self.h.server._confirmation)
+
+    def test_lost_readback_and_post_confirmation_changes_keep_match_held(self):
+        for failure in ("lost", "revoked", "registration", "candidate", "seal", "clock", "generation"):
+            self.setUp()
+            h = self.h
+            confirm = self.d.link.confirm
+
+            def change(*args):
+                receipt = confirm(*args)
+                if failure == "lost":
+                    raise OSError()
+                if failure == "revoked":
+                    h.os.revoked = True
+                if failure == "registration":
+                    h.slot.released = replace(h.slot.released)
+                if failure == "candidate":
+                    h.ledger._ingress.candidate = replace(h.ledger._match)
+                if failure == "seal":
+                    h.ledger._seal = replace(h.ledger._seal)
+                if failure == "clock":
+                    h.os.clock = 1000
+                if failure == "generation":
+                    h.os.version += 1
+                return receipt
+
+            self.d.link.confirm = change
+            self.drive()
+            self.assertIsNotNone(h.server._confirmation)
+            self.assert_unspent()
+            self.assertEqual(h.server._lineage.state, "MATCHING")
+            self.assertIsNone(self.d.session.retirement)
+
+    def test_consumption_and_manager_reentry_deny_outer_attempt(self):
+        for which in ("manager", "issuer"):
+            self.setUp()
+            h = self.h
+
+            def nested(*args):
+                with self.assertRaises(_StatusRefused):
+                    if which == "manager":
+                        # The manager's own CONFIRM handler, re-entered on its thread.
+                        self.d.link.answer_confirm(b"", "aa" * 32, "99" * 32, 110, "33" * 32)
+                    else:
+                        h.ledger.consume(h.ledger._command, self.raw, "33" * 32, 1000)
+                return self.peer_digest(*args)
+
+            h.os.control_peer_digest = nested
+            self.drive()
+            self.assert_unspent()
+
+    def test_first_interruption_crosses_the_private_operation(self):
+        first = KeyboardInterrupt()
+        self.h.os.control_peer_digest = Mock(side_effect=first)
+        self.h.ingress.reconcile = Mock(side_effect=SystemExit())
+        self.assertIs(self.drive(KeyboardInterrupt), first)
+        self.assert_unspent()
+        self.h.ingress.reconcile.assert_called_once_with(self.h.snapshot.cell)
+
+    def test_missing_original_ack_refuses_before_read(self):
+        def take(*args):
+            record = self.take(*args)
+            self.h.slot.released = replace(self.h.slot.released)
+            return record
+
+        self.h.ingress.take_registered = take
+        self.h.ingress.read_once = Mock(side_effect=AssertionError())
+        self.drive()
+        self.h.ingress.read_once.assert_not_called()
+        self.assertIsNone(self.h.ledger._match)
+        self.assertFalse(self.reads)
+
+    def test_first_matching_deadline_is_exclusive_even_with_later_action_cutoff(self):
+        for delta in (-1, 0):
+            self.setUp()
+            d, h = self.d, self.h
+            self.client_limit = 600_000_000
+            h.snapshot = d.snapshot = replace(d.snapshot, authority_expiry_ns=800_000_000)
+            h.arm = replace(h.arm, expires=700_000_000)
+            d.frames = [d.start]
+            d.reserved = None
+            h.os.clock = 100
+            h.supervisor = desktop_manager._ChildSupervisor(h.g, h.snapshot, d.kernel)
+            d.accept()
+            self.reserve = h.ledger.allocate
+            h.ledger.allocate = self.on_consumed
+            deadline = 110 + acquisition._MATCH_WINDOW_NS
+
+            def inspect(*args):
+                self.assertEqual(h.ledger._cursor.limit, deadline)
+                h.os.clock = deadline + delta
+                return self.peer_digest(*args)
+
+            h.os.control_peer_digest = inspect
+            self.drive()
+            self.assertEqual(len(self.reads), 1)
+            if delta == 0:
+                self.assert_unspent()
+            else:
+                self.assertTrue(h.ledger._cursor._consumed)
+                self.assertEqual(self.allocations, [(h.ledger._command, 800_000_000)])
+                self.assertEqual(h.ledger._cursor.limit, 800_000_000)
+
+    def test_registration_can_be_armed_at_pre_send(self):
+        def early(cell, child, cutoff):
+            raw = self.read_once(None, cutoff)
+            self.assertEqual(self.h.server._lineage.state, "ARMED")
+            self.h.ingress.read_once = lambda *_: raw
+            return self.take(cell, child, cutoff)
+
+        self.h.ingress.take_registered = early
+        self.drive()
+        self.assertEqual(self.h.ledger._phase, "CONSUMED")
+        self.assertEqual(self.h.server._lineage, self.h.ledger._lineage)
+        self.assertEqual(len(self.allocations), 1)
+
+    def test_confirmation_from_foreign_thread_rejected_before_any_manager_read(self):
+        confirm = self.d.link.confirm
+
+        def intercepted(*args):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(confirm, *args).result()
+
+        self.d.link.confirm = intercepted
+        self.drive()
+        self.assert_unspent()
+        self.assertFalse(self.reads)
+
+    def test_no_second_confirmation_or_read_after_successful_match(self):
+        self.drive()
+        h = self.h
+        proof = h.ledger._confirmation
+        with self.assertRaises(_StatusRefused):
+            self.d.link.confirm(proof.seal, proof.child, proof.match, proof.raw, proof.action, 1000)
+        with self.assertRaises(_StatusRefused):
+            h.server.retain_confirmation(h.arm, proof.match.connection_sha256, proof.request_sha256,
+                                         proof.request_nonce, 1000)
+        self.assertEqual(len(self.reads), 1)
+        self.assertEqual(len(self.allocations), 1)
+        self.assertIsNone(self.d.session.retirement)
+
+
+class ManagerClockTests(unittest.TestCase):
+    window = desktop_manager.entry._MATCH_WINDOW_NS
+
+    def clock(self, *samples):
+        clock = desktop_manager._ManagerClock(100)
+        clock.constrain(600_000_000)
+        for now in samples:
+            self.sample(clock, now)
+        return clock
+
+    def sample(self, clock, now):
+        with patch.object(desktop_manager.entry, "_boottime", return_value=now):
+            return clock.sample()
+
+    def test_narrow_keeps_latest_floor_and_is_one_use(self):
+        clock = self.clock(110, 150)
+        clock.narrow(120, 120 + self.window)
+        self.assertEqual((clock.last, clock.limit, clock._matched), (150, 120 + self.window, 120))
+        with self.assertRaises(_StatusRefused):
+            self.sample(clock, 140)
+        self.assertEqual(self.sample(clock, 151), 151)
+        for first in (120, 130):
+            with self.assertRaises(_StatusRefused):
+                clock.narrow(first, first + self.window)
+        self.assertEqual((clock.limit, clock._matched), (120 + self.window, 120))
+        with self.assertRaises(_StatusRefused):
+            self.sample(clock, 120 + self.window)
+
+    def test_narrow_requires_exact_window_and_order(self):
+        w = self.window
+        for first, cutoff in ((120, 120 + w - 1), (120, 120 + w + 1), (99, 99 + w), (151, 151 + w),
+                              (150, 150), (120, True)):
+            with self.subTest(first=first, cutoff=cutoff):
+                clock = self.clock(150)
+                with self.assertRaises(_StatusRefused):
+                    clock.narrow(first, cutoff)
+                self.assertEqual((clock.last, clock.limit, clock._matched), (150, 600_000_000, None))
+        clock = desktop_manager._ManagerClock(100)
+        with self.assertRaises(_StatusRefused):
+            clock.narrow(100, 100 + w)
+        clock = self.clock(500_000_000)
+        clock.narrow(400_000_000, 600_000_000)
+        self.assertEqual(clock.limit, 600_000_000)
+
+
+class CrossProcessHandoffTests(unittest.TestCase):
+    """R7: separate clocks, the manager's own CONFIRM and the D-bounded CONSUMED receipt."""
+
+    def setUp(self, budget=None):
+        self.case = DesktopConfirmationTests()
+        if budget is not None:
+            self.case.budget = budget
+        self.case.setUp()
+        self.d, self.h = self.case.d, self.case.h
+        self.link, self.channel = self.d.link, self.d.channel
+        self.seen = {}
+
+    def drive(self, error=_StatusRefused):
+        return self.case.drive(error)
+
+    def wrap_spend(self, change):
+        serve = self.h.supervisor.serve_spend
+        self.h.supervisor.serve_spend = lambda wire, send: serve(*change(wire, send))
+
+    def assert_spent_without_ack(self):
+        ledger = self.h.ledger
+        self.assertEqual(ledger._phase, "CONSUMED")
+        self.assertIsNotNone(ledger._spent_receipt)
+        self.assertIsNone(ledger._spend_ack)
+        self.assertTrue(ledger._denied)
+        self.assertFalse(ledger._cursor._consumed)
+        self.assertEqual(self.case.allocations, [])
+        self.assertIsNone(ledger._attempt)
+
+    def assert_manager_unpublished(self, revoked=False):
+        server = self.h.server
+        self.assertEqual(server._lineage.state, "MATCHING")
+        self.assertIsNone(server._spend)
+        self.assertIs(server._revoked, revoked)
+
+    # Contract case 1b: a served query between the match and CONFIRM.
+
+    def timeline(self):
+        case, d, h = self.case, self.d, self.h
+        case.client_limit = 600_000_000
+        h.snapshot = d.snapshot = replace(d.snapshot, authority_expiry_ns=800_000_000)
+        h.arm = replace(h.arm, expires=700_000_000)
+        d.frames = [d.start]
+        d.reserved = None
+        h.os.clock = 100
+        h.supervisor = desktop_manager._ChildSupervisor(h.g, h.snapshot, d.kernel)
+        d.accept()
+        self.link, self.channel = d.link, d.channel
+        case.reserve = h.ledger.allocate
+        h.ledger.allocate = self.at_allocation
+        take, read = h.ingress.take_registered, h.ingress.read_once
+
+        def matched(cell, child, cutoff):
+            h.os.clock = 120
+            return take(cell, child, cutoff)
+
+        def served(match, cutoff):
+            h.os.clock = 140
+            raw = read(match, cutoff)
+            self.seen["queried"] = h.server._last
+            h.os.clock = 150
+            return raw
+
+        h.ingress.take_registered, h.ingress.read_once = matched, served
+
+    def at_allocation(self, command, cutoff):
+        clock = self.link.clock
+        self.seen.update(floor=self.h.supervisor.release_floor_ns, last=clock.last, limit=clock.limit,
+                         first=clock._matched, separate=clock is not self.h.ledger._cursor)
+        return self.case.on_consumed(command, cutoff)
+
+    def test_case_1b_query_between_match_and_confirm(self):
+        self.timeline()
+        self.drive()
+        h = self.h
+        self.assertEqual(self.seen["queried"], 140)
+        self.assertEqual(self.seen["floor"], 110)
+        self.assertEqual(self.seen["first"], 120)
+        self.assertEqual(self.seen["limit"], 250_000_120)
+        self.assertEqual(self.seen["last"], 150)
+        self.assertTrue(self.seen["separate"])
+        self.assertEqual(self.channel.calls, ["CONFIRM", "CONSUMED"])
+        self.assertEqual(h.ledger._phase, "CONSUMED")
+        self.assertEqual(h.server._lineage, h.ledger._lineage)
+        self.assertEqual(len(self.case.allocations), 1)
+        # A second match is refused on the manager clock and by the handler.
+        with self.assertRaises(_StatusRefused):
+            self.link.clock.narrow(120, 250_000_120)
+        with self.assertRaises(_StatusRefused):
+            self.link.answer_confirm(self.case.raw, "aa" * 32, "99" * 32, 120, h.ledger._confirmation.action)
+        self.assertEqual(self.link.clock._matched, 120)
+
+    def test_case_1b_contract_model_counterexamples(self):
+        """Models of the two rejected readings. Not predecessor runtime failures."""
+        self.timeline()
+        self.drive()
+        # r5's literal bound compared the match against the advancing query floor.
+        self.assertGreater(self.seen["queried"], self.seen["first"])
+        # Replaying the historical match into the issuer-side helper refuses the normal path.
+        replay = acquisition._IngressClock(100)
+        with patch.object(acquisition, "_boottime", lambda: 150):
+            replay.constrain(800_000_000)
+            replay.sample()
+        with self.assertRaises(_StatusRefused):
+            replay.matched(120)
+        self.assertEqual(replay.last, 150)
+
+    def test_match_claim_outside_the_release_floor_and_manager_now(self):
+        for change in (lambda m: 109, lambda m: 151, lambda m: True, lambda m: 1 << 64, lambda m: None):
+            with self.subTest(change=change):
+                self.setUp()
+                self.timeline()
+                answer = self.channel.confirm_action
+                self.channel.confirm_action = lambda raw, c, p, matched, a: answer(raw, c, p, change(matched), a)
+                self.drive()
+                self.case.assert_unspent()
+                self.assertIsNone(self.h.server._confirmation)
+                self.assertIsNone(self.link.clock._matched)
+                self.assertEqual(self.channel.calls, ["CONFIRM"])
+
+    def test_missing_release_floor_refuses_confirmation(self):
+        self.timeline()
+        answer = self.channel.confirm_action
+
+        def unfloored(*args):
+            self.h.supervisor.release_floor_ns = None
+            return answer(*args)
+
+        self.channel.confirm_action = unfloored
+        self.drive()
+        self.case.assert_unspent()
+        self.assertIsNone(self.h.server._confirmation)
+
+    def test_release_floor_is_captured_once_before_release(self):
+        release = self.d.kernel.release
+        floors = []
+
+        def observed(creation, child, ack, cutoff):
+            floors.append(self.h.supervisor.release_floor_ns)
+            return release(creation, child, ack, cutoff)
+
+        self.d.kernel.release = observed
+        self.drive()
+        self.assertEqual(floors, [110])
+        self.assertEqual(self.h.supervisor.release_floor_ns, 110)
+
+    def test_release_floor_is_never_replaced(self):
+        self.h.supervisor.release_floor_ns = 105
+        self.drive()
+        self.assertEqual(self.h.supervisor.release_floor_ns, 105)
+        self.assertEqual(self.channel.calls, [])
+        self.assertIsNone(self.h.ledger._confirmation)
+
+    # Separate clocks and the manager's own MATCHING publication.
+
+    def test_manager_and_issuer_clocks_are_separate(self):
+        self.drive()
+        ledger = self.h.ledger
+        self.assertIs(type(self.link.clock), desktop_manager._ManagerClock)
+        self.assertIs(ledger._cursor, self.d.session.controller._clock)
+        self.assertIsNot(self.link.clock, ledger._cursor)
+        self.link.clock = ledger._cursor
+        with self.assertRaises(_StatusRefused):
+            ledger._check_owner()
+
+    def test_publication_refuses_a_query_without_waiting(self):
+        self.drive()
+        server = self.h.server
+        for held in (False, True):
+            with self.subTest(held=held):
+                if held:
+                    server._serial.acquire()
+                server._querying = True
+                with self.assertRaises(_StatusRefused):
+                    server.publish_spend(server._staged)
+                server._querying = False
+                self.assertEqual(server._serial.locked(), held)
+                if held:
+                    server._serial.release()
+
+    def test_matching_publication_refuses_during_a_query(self):
+        observe = self.h.os.control_peer_digest
+
+        def busy(*args):
+            result = observe(*args)
+            self.h.server._querying = True
+            return result
+
+        self.h.os.control_peer_digest = busy
+        self.drive()
+        self.case.assert_unspent()
+        self.assertIsNone(self.h.server._confirmation)
+        self.assertIs(self.h.server._lineage, manager_status._ARMED)
+
+    # The CONSUMED receipt, ACK and publication (section 8 rows 5 to 9).
+
+    def test_receipt_from_trailing_sample_and_publication_after_ack(self):
+        self.drive()
+        h = self.h
+        ledger, server = h.ledger, h.server
+        receipt, ack = ledger._spent_receipt, ledger._spend_ack
+        self.assertIs(ack.receipt, receipt)
+        self.assertIs(receipt.lineage, ledger._lineage)
+        self.assertEqual((receipt.consumed, receipt.until), (110, 1000))
+        self.assertIs(server._spend, server._staged)
+        self.assertEqual(server._spend.digest, manager_status._spent_digest(receipt.wire()))
+        self.assertEqual((server._spend.received, ack.received), (110, 110))
+        self.assertEqual(server._spend.limit, 1000)
+        self.assertEqual(server._lineage, ledger._lineage)
+        self.assertEqual(self.channel.calls, ["CONFIRM", "CONSUMED"])
+
+    def test_crossed_channel_refuses_before_any_spend(self):
+        ledger = self.h.ledger
+        for crossed in (_LocalManagerChannel(self.link), self.h.supervisor):
+            with self.subTest(crossed=type(crossed).__name__):
+                self.setUp()
+                ledger = self.h.ledger
+                answer = self.channel.confirm_action
+
+                def cross(*args, ledger=ledger, crossed=crossed):
+                    reply = answer(*args)
+                    # Every handle agrees on the crossed channel. Only the original differs.
+                    ledger._manager_rpc = ledger._association.manager_rpc = crossed
+                    ledger._barrier.manager_rpc = crossed
+                    return reply
+
+                self.channel.confirm_action = cross
+                self.drive()
+                self.assertIsNone(ledger._spent_receipt)
+                self.assertEqual(self.channel.calls, ["CONFIRM"])
+                self.assert_manager_unpublished()
+
+    def test_second_consumed_handoff_is_refused_and_denies(self):
+        self.drive()
+        ledger = self.h.ledger
+        ack = ledger._spend_ack
+        ledger._denied = False
+        with self.assertRaises(_StatusRefused):
+            ledger._hand_spend()
+        self.assertTrue(ledger._denied)
+        self.assertIs(ledger._spend_ack, ack)
+        self.assertEqual(self.channel.calls, ["CONFIRM", "CONSUMED"])
+
+    def test_failure_after_phase_store_is_ambiguous_without_receipt(self):
+        ledger = self.h.ledger
+        sample = ledger._sample
+
+        def trailing(cell, limit):
+            if ledger._phase == "CONSUMED" and ledger._spent_receipt is None:
+                raise _StatusRefused()
+            return sample(cell, limit)
+
+        ledger._sample = trailing
+        self.drive()
+        self.assertEqual(ledger._phase, "CONSUMED")
+        self.assertTrue(ledger._denied)
+        self.assertIsNone(ledger._spent_receipt)
+        self.assertEqual(self.channel.calls, ["CONFIRM"])
+        self.assert_manager_unpublished()
+
+    def test_send_failure_keeps_spend_and_unpublished_history(self):
+        self.wrap_spend(lambda wire, send: (wire, lambda ack: False))
+        self.drive()
+        self.assert_spent_without_ack()
+        self.assert_manager_unpublished()
+        self.assertIsNotNone(self.h.server._staged)
+        self.assertFalse(self.h.server._closed)
+
+    def test_after_send_deadline_only_leaves_matching_without_revoke(self):
+        def late(wire, send):
+            def deliver(ack):
+                result = send(ack)
+                self.h.os.clock = 1000
+                return result
+            return wire, deliver
+
+        self.wrap_spend(late)
+        self.drive()
+        self.assert_spent_without_ack()
+        self.assert_manager_unpublished()
+        self.assertFalse(self.h.server._closed)
+        self.assertIsNotNone(self.h.server._staged)
+        self.assertEqual(len(self.channel.after_send), 1)
+
+    def test_accepted_ack_with_unpublished_manager_refuses_next_transition(self):
+        calls = []
+
+        def interrupted(staged):
+            calls.append(staged)
+            raise _StatusRefused()
+
+        def pause(wire, send):
+            # The full ACK leaves the manager, then it stops before publication.
+            self.h.server.publish_spend = interrupted
+            return wire, send
+
+        self.wrap_spend(pause)
+        self.drive()
+        ledger = self.h.ledger
+        self.assertIsNotNone(ledger._spend_ack)
+        self.assertTrue(ledger._cursor._consumed)
+        self.assertIsNone(ledger._attempt)
+        self.assertEqual(self.case.allocations, [])
+        self.assertEqual(len(calls), 1)
+        self.assert_manager_unpublished()
+        self.assertFalse(self.h.server._closed)
+        self.assertEqual(len(self.channel.after_send), 1)
+
+    def test_unpublished_spend_at_next_transition_refuses_without_revoke(self):
+        budget = manager_status._AdmissionBudget()
+        self.setUp(budget)
+        checked = []
+        held = self.h.supervisor.spend_held
+
+        def observed(wire):
+            checked.append(self.h.slot.fence.locked())
+            return held(wire)
+
+        def pause(wire, send):
+            self.h.server.publish_spend = Mock(side_effect=_StatusRefused())
+            return wire, send
+
+        self.wrap_spend(pause)
+        self.h.supervisor.spend_held = observed
+        # No client query first, so the issuer's own next transition must refuse.
+        self.h.ledger.allocate = self.case.reserve
+        self.drive()
+        ledger = self.h.ledger
+        self.assertEqual(checked, [False])
+        self.assertIsNotNone(ledger._spend_ack)
+        self.assertIsNone(ledger._attempt)
+        self.assertTrue(ledger._denied)
+        self.assertFalse(budget.holds)
+        self.assert_manager_unpublished()
+        self.assertFalse(self.h.server._closed)
+
+    def test_after_send_loss_revokes_before_any_change(self):
+        for fault in ("exclusive", "connection", "revoked", "peer"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                h = self.h
+
+                def lost(wire, send):
+                    def deliver(ack):
+                        result = send(ack)
+                        if fault == "exclusive":
+                            h.os.exclusive = False
+                        if fault == "connection":
+                            h.supervisor.status_connection = object()
+                        if fault == "revoked":
+                            h.os.revoked = True
+                        if fault == "peer":
+                            h.os.child = replace(h.os.child, pidfs=(3, 88))
+                        return result
+                    return wire, deliver
+
+                self.wrap_spend(lost)
+                self.drive()
+                self.assert_manager_unpublished(revoked=True)
+                self.assertTrue(h.server._closed)
+                self.assertIsNone(h.ledger._attempt)
+                self.assertEqual(self.case.allocations, [])
+
+    def test_loss_before_staging_refuses_without_revoke(self):
+        for fault in ("exclusive", "querying", "closed"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                h = self.h
+
+                def before(wire, send):
+                    if fault == "exclusive":
+                        h.os.exclusive = False
+                    if fault == "querying":
+                        h.server._querying = True
+                    if fault == "closed":
+                        h.server._closed = True
+                    return wire, send
+
+                self.wrap_spend(before)
+                self.drive()
+                self.assert_spent_without_ack()
+                self.assertIsNone(h.server._staged)
+                self.assertFalse(h.server._revoked)
+
+    def test_late_or_malformed_ack_at_issuer_denies_before_allocation(self):
+        for fault in ("late", "digest", "early", "shape"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                h = self.h
+                record = self.channel.record_spend
+
+                def reply(wire, limit):
+                    received, digest = record(wire, limit)
+                    if fault == "late":
+                        h.os.clock = limit
+                    if fault == "digest":
+                        digest = "00" * 32
+                    if fault == "early":
+                        received = wire[8] - 1
+                    if fault == "shape":
+                        return received, digest, digest
+                    return received, digest
+
+                self.channel.record_spend = reply
+                self.drive()
+                self.assert_spent_without_ack()
+                # The manager's history never proves the issuer received the ACK.
+                self.assertIsNotNone(h.server._spend)
+                self.assertEqual(h.server._lineage.state, "SPENT_LINEAGE")
+
+    def test_tampered_receipt_is_refused_before_staging(self):
+        for index, value in ((0, "cc" * 32), (1, 6), (2, "cc" * 32), (3, 1999), (4, 2), (5, "cb" * 32),
+                             (6, "cc" * 32), (7, "cc" * 32), (8, 111), (9, 1001), (9, True)):
+            with self.subTest(index=index, value=value):
+                self.setUp()
+
+                def tamper(wire, send):
+                    changed = list(wire)
+                    changed[index] = value
+                    return tuple(changed), send
+
+                self.wrap_spend(tamper)
+                self.drive()
+                self.assert_spent_without_ack()
+                self.assertIsNone(self.h.server._staged)
+                self.assertFalse(self.h.server._revoked)
+
+
+class DesktopAllocationTests(unittest.TestCase):
+    """Use the real controller and continuation, with only in-memory endpoints."""
+
+    def setUp(self):
+        self.case = DesktopConfirmationTests()
+        self.budget = self.case.budget = manager_status._AdmissionBudget()
+        self.case.setUp()
+        self.h = self.case.h
+        self.ledger = self.h.ledger
+        self.pins = {}
+        self.client, self.retained = self.endpoint(9), self.endpoint(10)
+        self.socket_api = SimpleNamespace(**vars(socket))
+        self.socket_api.socket = SimpleNamespace
+        self.socket_api.socketpair = Mock(side_effect=self.pair)
+        self.sender = Mock()
+        self.stage = Mock(return_value=self.sender)
+        self.authorize = self.ledger.authorize = Mock(wraps=self.ledger.authorize)
+
+    def endpoint(self, number):
+        self.pins[number] = acquisition._DescriptorPin(number, 101, 200 + number, stat.S_IFSOCK)
+        credentials = acquisition._PEER_CREDENTIALS.pack(os.getpid(), os.getuid(), os.getgid())
+        endpoint = SimpleNamespace(fileno=Mock(return_value=number), getsockopt=Mock(return_value=credentials))
+        endpoint.close = Mock(side_effect=lambda: setattr(endpoint.fileno, "return_value", -1))
+        return endpoint
+
+    def pinned(self, endpoint, pin):
+        if endpoint is self.case.endpoint:
+            return pin is self.case.pin
+        return self.pins.get(endpoint.fileno()) is pin
+
+    def pair(self, family, flags):
+        self.assertFalse(self.h.slot.fence.locked())
+        self.assertEqual(self.ledger._phase, "ALLOCATED")
+        self.assertEqual(self.h.client.query("guarded", 500), self.h.arm)
+        return self.client, self.retained
+
+    def drive(self, error=_StatusRefused):
+        with (patch.object(acquisition, "socket", self.socket_api),
+              patch.object(acquisition, "_boottime", self.h.os.now),
+              patch.object(acquisition, "_pinned_socket", self.pinned),
+              patch.object(acquisition._DescriptorPin, "capture", side_effect=self.pins.__getitem__),
+              patch.object(acquisition, "_prepare_issuer_grant", self.stage),
+              patch.object(acquisition, "_ControlNative", side_effect=AssertionError("unexpected native I/O")) as native,
+              patch.object(acquisition.select, "poll") as poll,
+              self.assertRaises(error) as caught):
+            poll.return_value.poll.return_value = []
+            self.case.d.session.run()
+        self.assertFalse(self.h.errors)
+        self.assertFalse(self.h.slot.fence.locked())
+        self.assertTrue(self.ledger._denied)
+        native.assert_not_called()
+        self.sender.assert_not_called()
+        self.assertIsNone(self.case.d.session.final_disposition)
+        self.assertIsNone(self.case.d.session.finished)
+        return caught.exception
+
+    def test_owned_pair_before_grant_and_no_release_without_settlement(self):
+        self.drive()
+        self.socket_api.socketpair.assert_called_once_with(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
+        self.assertEqual(self.ledger._lineage.state, "SPENT_LINEAGE")
+        self.assertEqual(list(self.budget.holds.values()), [self.ledger])
+        self.authorize.assert_called_once()
+        binding, pair = self.authorize.call_args.args
+        self.assertIs(pair, self.ledger._pair)
+        self.assertIs(pair.client, self.client)
+        self.assertIs(pair.retained, self.retained)
+        self.assertEqual(binding.expected_attempt_id, self.ledger._attempt)
+        self.assertEqual(binding.frontend_action_sha256, self.case.d.link.confirmation)
+        self.assertEqual(binding.approval.inode, self.pins[9].inode)
+        self.assertTrue(self.ledger._closed)
+        self.assertIsNone(self.ledger._uncertain)
+        with self.assertRaises(_StatusRefused):
+            self.ledger.abort(acquisition._IssuerDisposition.UNSENT, None)
+        self.client.close.assert_called_once_with()
+        self.retained.close.assert_called_once_with()
+
+    def test_either_capacity_limit_or_contention_refuses_before_pair(self):
+        original = self.budget
+        self.drive()
+        self.assertEqual(len(original.holds), 1)
+        first = self.ledger
+        for kind in ("same", "busy", "other", "full"):
+            with self.subTest(kind=kind):
+                key = "operator" if kind == "same" else kind
+                other = SimpleNamespace(_snapshot=replace(first._snapshot, operator_id=key))
+                if kind == "other":
+                    original.reserve(other, "44" * 32)
+                    continue
+                if kind == "busy":
+                    original.lock.acquire()
+                try:
+                    with self.assertRaises(_StatusRefused):
+                        original.reserve(other, "55" * 32)
+                finally:
+                    if kind == "busy":
+                        original.lock.release()
+        self.assertEqual(len(original.holds), 2)
+        self.assertIs(original.holds["operator", "session"], first)
+
+    def test_fresh_attempt_not_reused_or_exported_on_lost_reservation(self):
+        other = SimpleNamespace(_snapshot=replace(self.h.snapshot, operator_id="second"))
+        self.budget.reserve(other, "55" * 32)
+        with self.assertRaises(_StatusRefused):
+            self.budget.reserve(self.ledger, "55" * 32)
+        reserve = self.budget.reserve
+
+        def lost(ledger, attempt):
+            reserve(ledger, attempt)
+            raise RuntimeError()
+
+        self.budget.reserve = lost
+        self.drive()
+        self.assertIs(self.budget.holds["operator", "session"], self.ledger)
+        self.socket_api.socketpair.assert_not_called()
+
+    def test_lost_owner_or_changed_evidence_before_commit(self):
+        for fault in ("caller", "cutoff", "snapshot", "action", "spent", "clock", "epoch", "substitution",
+                      "candidate", "custody", "budget", "busy", "recursive", "zero"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.original = self.case.reserve
+                self.case.reserve = lambda command, cutoff: self.alter(fault, command, cutoff)
+                self.drive()
+                self.assertEqual(len(self.case.allocations), 1)
+                self.socket_api.socketpair.assert_not_called()
+                self.assertFalse(self.budget.holds)
+                self.assertTrue(self.ledger._aborted)
+
+    def alter(self, fault, command, cutoff):
+        link = self.case.d.link
+        ledger = self.ledger
+        self.change_before_commit(fault, link, ledger, cutoff)
+        if fault == "substitution":
+            command = replace(command)
+        if fault == "cutoff":
+            cutoff += 1
+        if fault == "busy":
+            with self.budget.lock:
+                return self.original(command, cutoff)
+
+        def entropy(size):
+            self.assertFalse(self.h.slot.fence.locked())
+            if fault == "recursive":
+                with self.assertRaises(_StatusRefused):
+                    self.original(command, cutoff)
+            return ("00" if fault == "zero" else "56") * size
+
+        with patch.object(manager_status.secrets, "token_hex", entropy):
+            return self.original(command, cutoff)
+
+    def change_before_commit(self, fault, link, ledger, cutoff):
+        if fault == "caller":
+            link.creator += 1
+        if fault == "snapshot":
+            self.h.slot.snapshot = replace(self.h.snapshot)
+        if fault == "spent":
+            ledger._lineage = replace(ledger._lineage, nonce="88" * 32)
+        if fault == "action":
+            link.confirmation = "33" * 32
+        if fault == "clock":
+            self.h.os.clock = cutoff
+        if fault == "epoch":
+            self.h.os.version += 1
+        if fault == "candidate":
+            ledger._ingress.candidate = None
+        if fault == "custody":
+            self.case.d.live = False
+        if fault == "budget":
+            self.h.slot.budget = manager_status._AdmissionBudget()
+
+    def test_original_status_required_even_after_confirmation(self):
+        for change in (lambda h: setattr(h.server, "_closed", True),
+                       lambda h: setattr(h.server, "_confirmation", None),
+                       lambda h: setattr(h.os, "exclusive", False),
+                       lambda h: setattr(h.supervisor, "status_owner", copy(h.server)),
+                       lambda h: setattr(h.supervisor, "status_connection", object())):
+            with self.subTest(change=change):
+                self.setUp()
+                reserve = self.case.reserve
+
+                def replace_at_commit(command, cutoff):
+                    change(self.h)
+                    return reserve(command, cutoff)
+
+                self.case.reserve = replace_at_commit
+                self.drive()
+                self.assertEqual(len(self.case.allocations), 1)
+                self.socket_api.socketpair.assert_not_called()
+                self.assertFalse(self.budget.holds)
+
+    def test_pre_allocation_loss_is_the_managers_own_revocation(self):
+        for fault in ("connection", "owner", "confirmation", "exclusive"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                h = self.h
+                reserve = self.case.reserve
+
+                def change(command, cutoff):
+                    if fault == "connection":
+                        h.supervisor.status_connection = object()
+                    if fault == "owner":
+                        h.supervisor.status_owner = copy(h.server)
+                    if fault == "confirmation":
+                        h.server._confirmation = None
+                    if fault == "exclusive":
+                        h.os.exclusive = False
+                    return reserve(command, cutoff)
+
+                self.case.reserve = change
+                self.drive()
+                self.assertTrue(h.server._revoked)
+                self.assertTrue(h.server._closed)
+                self.assertIsNotNone(self.ledger._spend_ack)
+                self.assertIsNone(self.ledger._attempt)
+                self.assertFalse(self.budget.holds)
+                self.socket_api.socketpair.assert_not_called()
+
+    def test_ambiguous_adoption_holds_original_objects_without_reclosing(self):
+        for fault in ("lost", "attempt", "reservation", "denied", "again", "closed"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                adopt = self.ledger.adopt
+
+                def interrupt(pair):
+                    if fault == "closed":
+                        self.h.server._closed = True
+                    if fault == "reservation":
+                        self.budget.holds["operator", "session"] = None
+                    if fault == "attempt":
+                        pair = replace(pair, attempt_id="67" * 32)
+                    if fault == "denied":
+                        self.ledger.deny(self.h.snapshot.cell)
+                    adopt(pair)
+                    if fault == "again":
+                        return adopt(pair)
+                    raise RuntimeError()
+
+                self.ledger.adopt = interrupt
+                self.drive()
+                state, pending = self.ledger._uncertain
+                self.assertIs(state, acquisition._IssuerDisposition.PAIR_UNCERTAIN)
+                self.assertIs(pending[0], self.client)
+                self.assertIs(pending[1], self.retained)
+                self.authorize.assert_not_called()
+                self.client.close.assert_not_called()
+                self.retained.close.assert_not_called()
+                self.assertFalse(self.ledger._closed)
+
+    def test_fault_before_adoption_closes_in_continuation(self):
+        self.stage.side_effect = ValueError()
+        self.drive()
+        self.assertIsNone(self.ledger._pair)
+        self.client.close.assert_called_once_with()
+        self.retained.close.assert_called_once_with()
+        self.assertEqual(len(self.budget.holds), 1)
+
+    def test_both_closes_outside_fence_and_first_interruption_retained(self):
+        first = KeyboardInterrupt()
+        locked = []
+
+        def close_client():
+            locked.append(self.h.slot.fence.locked())
+            raise first
+
+        self.client.close.side_effect = close_client
+        self.retained.close.side_effect = SystemExit()
+        self.assertIs(self.drive(KeyboardInterrupt), first)
+        self.assertEqual(locked, [False])
+        self.retained.close.assert_called_once_with()
+        self.assertFalse(self.ledger._closed)
+        self.assertEqual(len(self.budget.holds), 1)
+
+    def test_changed_pin_is_not_closed_by_number(self):
+        def revoke(*args):
+            self.pins.pop(9)
+            return False
+
+        self.authorize.side_effect = revoke
+        self.drive()
+        self.client.close.assert_not_called()
+        self.retained.close.assert_called_once_with()
+        self.assertFalse(self.ledger._closed)
+        self.assertEqual(len(self.budget.holds), 1)
+
+
+class DesktopMatchedRetirementTests(unittest.TestCase):
+    """The matched pre-grant refusal retires an entry, never the foreground."""
+
+    def setUp(self):
+        self.case = DesktopAllocationTests()
+        self.case.setUp()
+        self.h = self.case.h
+        self.d = self.case.case.d
+        self.control = self.case.case.endpoint
+        self.control.fileno = Mock(return_value=8)
+        self.control.close = Mock(side_effect=self.close_control)
+
+    def close_control(self):
+        self.d.kernel.event("control-close")
+        self.control.fileno.return_value = -1
+
+    def assert_held(self):
+        self.assertIsNone(self.d.session.retirement)
+        self.assertIsNone(self.h.slot.withdrawal)
+        self.assertIs(self.h.slot.registration, self.h.ledger._ack)
+        self.assertIsNone(self.d.session.finished)
+        self.assertEqual(len(self.d.outbound), 1)
+
+    def test_original_control_and_child_retire_without_releasing_capacity(self):
+        self.case.drive()
+        h, d = self.h, self.d
+        self.control.close.assert_called_once_with()
+        self.assertEqual([n for n in d.kernel.calls if n in ("stop", "wait", "control-close")],
+                         ["control-close", "stop", "wait"])
+        self.assertIsNotNone(d.session.retirement)
+        self.assertIs(d.session.retirement[0], h.supervisor.reap)
+        self.assertIs(d.session.retirement[1], h.slot.withdrawal)
+        self.assertIs(h.slot.withdrawal.registration, h.ledger._ack)
+        self.assertIsNone(h.slot.registration)
+        self.assertIs(d.reserved, d.link)
+        self.assertEqual(len(d.outbound), 1)
+        self.assertEqual(list(self.case.budget.holds.values()), [h.ledger])
+        with self.assertRaises(_StatusRefused):
+            h.ledger.finish_invocation(h.snapshot.cell)
+        self.control.close.assert_called_once_with()
+        self.assertEqual(d.kernel.calls.count("wait"), 1)
+
+    def test_matched_failure_before_attach_still_owns_control(self):
+        self.h.ingress.read_once = Mock(side_effect=ValueError())
+        self.case.drive()
+        self.assertEqual(self.h.ledger._phase, "MATCHING")
+        self.control.close.assert_called_once_with()
+        self.assertEqual(self.d.kernel.calls.count("wait"), 1)
+        self.assertIsNotNone(self.d.session.retirement)
+        self.case.socket_api.socketpair.assert_not_called()
+
+    def test_first_interruption_in_control_close_survives_wait_failure(self):
+        first = KeyboardInterrupt()
+        self.control.close.side_effect = first
+        self.d.kernel.waitid = Mock(side_effect=SystemExit())
+        self.assertIs(self.case.drive(BaseException), first)
+        self.d.kernel.waitid.assert_called_once()
+        self.assert_held()
+
+    def test_uncertain_control_and_pair_preserve_holds_after_reap(self):
+        for fault in ("lost", "open", "pair", "reconcile", "cross", "pin"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                if fault == "lost":
+                    def lose():
+                        self.close_control()
+                        raise OSError()
+                    self.control.close.side_effect = lose
+                if fault == "open":
+                    self.control.close.side_effect = None
+                if fault == "pair":
+                    self.case.client.close.side_effect = OSError()
+                if fault == "reconcile":
+                    self.h.ingress.reconcile = Mock(return_value=False)
+                if fault == "cross":
+                    def change(cell):
+                        self.h.ingress.candidate = replace(self.h.ingress.candidate)
+                        return True
+                    self.h.ingress.reconcile = change
+                if fault == "pin":
+                    self.case.authorize.side_effect = lambda *_: setattr(self.case.case, "pin", None)
+                self.case.drive()
+                self.assertIsNotNone(self.h.supervisor.reap)
+                self.assert_held()
+                self.assertEqual(self.control.close.call_count, int(fault in ("open", "lost", "pair")))
+                self.assertEqual(len(self.case.budget.holds), 1)
+
+    def test_original_deadline_and_clock_floor_bind_the_consuming_wait(self):
+        for stamp in (109, 1000):
+            self.setUp()
+            def close(stamp=stamp):
+                self.close_control()
+                self.h.os.clock = stamp
+            self.control.close.side_effect = close
+            self.case.drive()
+            self.control.close.assert_called_once_with()
+            self.assertIn("stop", self.d.kernel.calls)
+            self.assertNotIn("wait", self.d.kernel.calls)
+            self.assert_held()
+
+    def test_lost_wait_and_revocation_keep_registration_held(self):
+        for fault in ("lost", "revoked", "incarnation", "generation"):
+            self.setUp()
+            wait = self.d.kernel.waitid
+
+            def finish(*args):
+                result = wait(*args)
+                if fault == "lost":
+                    raise OSError()
+                if fault == "revoked":
+                    self.h.os.revoked = True
+                if fault == "incarnation":
+                    self.h.supervisor.creation = replace(self.d.kernel.creation)
+                if fault == "generation":
+                    self.h.os.version += 1
+                return result
+
+            self.d.kernel.waitid = finish
+            self.case.drive()
+            self.assertEqual(self.d.kernel.calls.count("wait"), 1)
+            self.assert_held()
+
+    def test_constructor_failure_after_attach_still_closes_matched_control(self):
+        with patch.object(acquisition, "_IssuerContinuation", side_effect=ValueError()):
+            self.case.drive()
+        self.assertIsNotNone(self.h.ledger._command)
+        self.assertFalse(self.h.ledger._aborted)
+        self.control.close.assert_called_once_with()
+        self.assertIsNotNone(self.d.session.retirement)
+
+    def test_uncertain_adoption_does_not_release_registration_or_retry(self):
+        real = self.h.ledger.adopt
+
+        def lost(pair):
+            real(pair)
+            raise OSError()
+
+        self.h.ledger.adopt = lost
+        self.case.drive()
+        self.assert_held()
+        self.assertIsNotNone(self.h.supervisor.reap)
+        self.control.close.assert_not_called()
+        self.case.client.close.assert_not_called()
+        self.case.retained.close.assert_not_called()
+
+    def test_lost_abort_keeps_spent_registration_held(self):
+        self.h.ledger.abort = Mock(side_effect=OSError())
+        self.case.drive()
+        self.assert_held()
+        self.control.close.assert_not_called()
+        self.assertIsNotNone(self.h.supervisor.reap)
+
+    def test_issuer_floor_advanced_past_supervisor_blocks_rollback(self):
+        def advance(*args):
+            self.h.os.clock = 117
+            self.h.ledger._cursor.sample()
+            return False
+
+        def regress():
+            self.close_control()
+            self.h.os.clock = 116
+
+        self.case.authorize.side_effect = advance
+        self.control.close.side_effect = regress
+        self.case.drive()
+        self.assert_held()
+        self.assertEqual(self.h.ledger._cursor.last, 117)
+        self.assertIn("stop", self.d.kernel.calls)
+        self.assertNotIn("wait", self.d.kernel.calls)
+
+    def test_unconsumed_match_deadline_stays_tighter_than_authority(self):
+        case, h, d = self.case.case, self.h, self.d
+        h.snapshot = d.snapshot = replace(d.snapshot, authority_expiry_ns=800_000_000)
+        h.arm = replace(h.arm, expires=700_000_000)
+        d.frames = [d.start]
+        d.reserved = None
+        h.os.clock = 100
+        h.supervisor = desktop_manager._ChildSupervisor(h.g, h.snapshot, d.kernel)
+        d.accept()
+        h.ingress.read_once = Mock(side_effect=ValueError())
+
+        def expire():
+            self.close_control()
+            h.os.clock = 110 + acquisition._MATCH_WINDOW_NS
+
+        self.control.close.side_effect = expire
+        case.drive()
+        self.assert_held()
+        self.control.close.assert_called_once_with()
+        self.assertEqual(h.supervisor.cutoff, 110 + acquisition._MATCH_WINDOW_NS)
+        self.assertIn("stop", d.kernel.calls)
+        self.assertNotIn("wait", d.kernel.calls)
+
+
+class _InjectedPicker(_DesktopHarness):
+    """Scripted post-entry deposit, supervisor and peer. No live descriptors or route."""
+
+    def __init__(self):
+        super().__init__()
+        self.supervisor = self
+        self.accept()
+        self.link.phase = "presenting"
+        with patch.object(acquisition, "_boottime", self.u2.os.now):
+            self.link.acknowledge(self.snapshot, encode_ordinary_launch_intent(parse_ordinary_launch_args(())), 1000)
+        self.link.phase = "discovery-ready"
+        self.session.source = self
+        self.floor = self.now = 1500
+        self.pins = desktop_manager._ForegroundPins(
+            "owner", "seat", "endpoint", _STATUS_BOOT, "resume",
+            desktop_manager.composer._BootMoment(180_000_000_000, _STATUS_BOOT, "resume"))
+        self.require_current = self.current_picker
+        self.instances = tuple(desktop_manager.DiscoveryInstance(t.kind, t.label, True, "subscription")
+                               for t in (GOOGLE, CLAUDE, PERSONAL))
+        rows = tuple(DiscoveryRow(
+            replace(t, model=MODEL), f"{t.kind}--{t.label}", f"{MODEL} - {t.kind}/{t.label}",
+            DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE,
+        ) for t in (GOOGLE, CLAUDE, PERSONAL))
+        self.catalog = DiscoveryCatalog(rows, (), None, DiscoverySuggestionStatus.ABSENT)
+        raw = discovery_config._encode_config(self.catalog)
+        self.collected = discovery_config.StockDiscoveryConfig(raw, self.catalog)
+        self.placement_digest = "a" * 64
+        self.context = desktop_manager.route.OrdinarySelectionContext(
+            "picker", sha256(raw).hexdigest(), PLACEMENT, self.placement_digest)
+        held = desktop_manager.route.HeldOrdinaryDiscovery(self.context, self.collected, self.catalog)
+        self.original = desktop_manager._RetainedDiscovery(
+            self.collected, held, self.instances, "workspace", self.snapshot.workspace_sha256,
+            self.labels["workspace"], self.pins, self.require_current)
+        self.created = desktop_manager._PaneCreation(object(), object())
+        self.settlement = desktop_manager._PaneSettlement(
+            self.created, self.created.child, self.created.master, (), False)
+        self.outbound.clear()
+        self.events = []
+        self.traffic = [self.input(b"\x03")]
+        self.keys = []
+        self.sizes = []
+        self.resets = []
+        self.caps = []
+        self.pane_output = b"".join(row.display_label.encode() + b"\n" for row in rows)
+        self.prepare = Mock(side_effect=AssertionError)
+        self.submit = Mock(side_effect=AssertionError)
+
+    @staticmethod
+    def input(data, flags=0, epoch=1):
+        return bytes((1, 20, flags, 0)) + epoch.to_bytes(4, "big") + len(data).to_bytes(2, "big") + data
+
+    def current_picker(self, pins):
+        self.u2.assertIs(pins, self.pins)
+        self.u2.assertFalse(self.session.fence.locked())
+        self.now += 1
+        return replace(pins.expiry, nanoseconds=self.now)
+
+    def take(self, owner):
+        self.u2.assertIs(owner, self.session)
+        self.events.append("take")
+        return self.original
+
+    def create(self, claim, config, limit):
+        self.u2.assertIs(config, self.collected)
+        self.u2.assertIs(claim, self.session.pane)
+        self.events.append("create")
+        self.claim = claim
+        return self.created
+
+    def creation_for(self, claim):
+        self.u2.assertIs(claim, self.claim)
+        return self.created
+
+    def alive(self, child):
+        return child is self.created.child
+
+    def abort(self, claim):
+        self.events.append("abort")
+        self.u2.assertIs(claim, self.claim)
+        return self.settlement
+
+    def read(self, master, size, limit):
+        self.u2.assertIs(master, self.created.master)
+        self.u2.assertEqual(size, 65536)
+        return self.pane_output
+
+    def resize(self, master, rows, cols, limit):
+        self.u2.assertIs(master, self.created.master)
+        self.sizes.append((rows, cols))
+
+    def write(self, master, data, limit):
+        self.u2.assertIs(master, self.created.master)
+        self.keys.append(data)
+        return len(data)
+
+    def connected(self):
+        return self.live
+
+    def wait(self, master, limit):
+        self.u2.assertIs(master, self.created.master)
+        if self.frames:
+            return "input"
+        item = self.traffic.pop(0)
+        if isinstance(item, bytes):
+            self.frames.append(item)
+            return "input"
+        if item == "hangup":
+            self.live = False
+        if item == "timer":
+            self.now = limit
+        return item
+
+    def send(self, raw, limit):
+        if raw[1] == 2:
+            return super().send(raw, limit)
+        self.outbound.append(raw)
+        self.caps.append(limit)
+        if raw[1] == 18:
+            self.resets.append(raw[2])
+            self.frames.append(b"\x01\x13\0\0" + raw[4:12] + b"\0\x18\0\x50")
+        return len(raw)
+
+    def run(self):
+        try:
+            return self.session.run_picker()
+        finally:
+            self.prepare.assert_not_called()
+            self.submit.assert_not_called()
+            self.u2.assertIsNone(self.session.final_disposition)
+
+
+class DesktopPickerProofTests(unittest.TestCase):
+    def test_full_picker_preserves_all_rows_and_only_verified_cancel_finishes(self):
+        d = _InjectedPicker()
+        d.traffic.insert(0, "output")
+        self.assertIs(d.run(), d.settlement)
+        self.assertEqual(d.events, ["take", "create", "abort"])
+        self.assertEqual([r[1] for r in d.outbound], [18, 16, 17, 18, 16])
+        self.assertEqual(d.resets, [1, 5])
+        self.assertEqual(d.outbound[2][10:], d.pane_output)
+        self.assertEqual(len(d.original.held.catalog.rows), 3)
+        self.assertEqual(d.outbound[4][:8], b"\x01\x10\x04\0\0\0\0\x02")
+        self.assertEqual(d.caps[:2], [5_000_000_110] * 2)
+        self.assertEqual(d.caps[2], d.session.exchange.f0 + 120_000_000_000)
+        self.assertEqual(d.caps[-1], d.pins.expiry.nanoseconds)
+        self.assertEqual(d.session.limit, 1000)
+        self.assertEqual(d.session.exchange.reason, "tokenizer-cancel")
+        self.assertEqual(d.link.phase, "picker-refused")
+        self.assertFalse(d.keys)
+        self.assertEqual([s for s, _ in d.received], [3, 66, 1034, 1034, 1034])
+        for attempt in (d.run, d.session.take_discovery, d.session.pane.abort,
+                        lambda: d.session.spawn_pane(d.original)):
+            with self.assertRaises(_StatusRefused):
+                attempt()
+        self.assertEqual(d.events, ["take", "create", "abort"])
+
+    def test_no_final_or_reset_after_disconnect_or_direct_user_cancel(self):
+        for event in ("hangup", b"", b"\x01\x16\x01", b"\x01\x16\x02", b"\x01\x16\x03"):
+            with self.subTest(event=event):
+                d = _InjectedPicker()
+                d.traffic = [event]
+                with self.assertRaises(_StatusRefused):
+                    d.run()
+                self.assertEqual(d.events, ["take", "create", "abort"])
+                self.assertEqual(d.session.pane.state, "aborted")
+                self.assertEqual(d.session.exchange.lost, event in ("hangup", b""))
+                self.assertEqual(d.resets, [1])
+                self.assertEqual(len(d.outbound), 2)
+                self.assertFalse(d.keys)
+
+    def test_custody_loss_or_lost_creation_never_retries(self):
+        for name in ("closed_master", "reaped_child", "creation", "remaining_handles", "relay_live"):
+            with self.subTest(name=name):
+                d = _InjectedPicker()
+                d.settlement = replace(d.settlement, **{name: object()})
+                with self.assertRaises(_StatusRefused):
+                    d.run()
+                self.assertEqual(d.session.pane.state, "uncertain")
+                self.assertEqual(d.resets, [1])
+                self.assertEqual(d.events.count("abort"), 1)
+        d = _InjectedPicker()
+        original = d.create
+        first = KeyboardInterrupt()
+        def lost(*args):
+            original(*args)
+            raise first
+        d.create = lost
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            d.run()
+        self.assertIs(raised.exception, first)
+        self.assertEqual(d.events, ["take", "create", "abort"])
+        self.assertIs(d.session.pane.settlement, d.settlement)
+        self.assertFalse(d.outbound)
+
+    def test_expired_unmatched_or_changed_deposit_never_creates(self):
+        for name in ("floor", "now", "phase", "pins", "workspace", "filter", "catalog", "placement",
+                     "instances", "seat", "label", "current", "origin", "replay", "expiry"):
+            with self.subTest(name=name):
+                d = _InjectedPicker()
+                if name == "floor":
+                    d.now -= 1
+                elif name == "now":
+                    d.now = 5_000_000_109
+                elif name == "phase":
+                    d.link.phase = "entry-retired"
+                elif name == "pins":
+                    d.original = replace(d.original, pins=replace(d.pins))
+                elif name == "workspace":
+                    d.original = replace(d.original, workspace_id="other")
+                elif name == "filter":
+                    d.provider_filter = "google"
+                elif name == "catalog":
+                    d.catalog = replace(d.catalog)
+                elif name == "placement":
+                    d.placement_digest = "b" * 64
+                elif name == "instances":
+                    d.instances = d.instances[:1]
+                    d.original = replace(d.original, instances=d.instances)
+                elif name == "seat":
+                    d.pins = replace(d.pins, seat="elsewhere")
+                elif name == "label":
+                    d.labels["workspace"] = "different"
+                elif name == "current":
+                    d.require_current = lambda pins: True
+                elif name == "origin":
+                    d.link.peer = object()
+                elif name == "replay":
+                    d.take = lambda *_: replace(d.original)
+                else:
+                    d.pins = replace(d.pins, expiry=replace(d.pins.expiry, nanoseconds=d.now + 1))
+                with self.assertRaises(ProviderIntegrityError):
+                    d.run()
+                self.assertNotIn("create", d.events)
+                self.assertFalse(d.outbound)
+
+    def test_relay_and_resize_use_original_custody_and_ignore_stale_resize(self):
+        d = _InjectedPicker()
+        d.pane_output = b"x" * 16384 + b"\x07z"
+        resize = b"\x01\x15\0\0\0\0\0\x01\0\x19\0\x51"
+        d.traffic[:0] = ["output", d.input(b"a"), d.input(b"\r", 1),
+                         resize, resize[:7] + b"\0" + resize[8:], d.input(b"\x1b", 2), "timer"]
+        d.run()
+        self.assertEqual(d.keys, [b"a", b"\r", b"\x1b"])
+        self.assertEqual(d.sizes, [(25, 81)])
+        self.assertEqual([len(p) for p in d.outbound if p[1] == 17], [16394, 11])
+        self.assertEqual(d.outbound[3][-1:], b"z")
+
+    def test_wire_bounds_and_bad_ack_do_not_authorize_any_effect(self):
+        for record in (_InjectedPicker.input(b""), _InjectedPicker.input(b"x", 1),
+                       _InjectedPicker.input(b"x", 2), _InjectedPicker.input(b"x", 3),
+                       _InjectedPicker.input(b"x", epoch=2), _InjectedPicker.input(b"x" * 1025),
+                       b"\x01\x15\0\0\0\0\0\x01\0\0\0\x51", b"\x01\x13" + bytes(14)):
+            with self.subTest(record=record[:12]):
+                d = _InjectedPicker()
+                d.traffic.insert(0, record)
+                with self.assertRaises(_StatusRefused):
+                    d.run()
+                self.assertEqual(d.events.count("abort"), 1)
+                self.assertFalse(d.keys or d.sizes)
+        d = _InjectedPicker()
+        d.frames.append(b"\x01\x13" + bytes(14))
+        with self.assertRaises(_StatusRefused):
+            d.run()
+        self.assertEqual(d.resets, [1])
+
+    def test_exit_reset_never_reopens_closed_tokenizer_or_reuses_ack(self):
+        d = _InjectedPicker()
+        send = d.send
+        def queued(raw, limit):
+            if raw[:3] == b"\x01\x12\x05":
+                d.frames.extend((b"\x01\x15\0\0\0\0\0\x01\0\x18\0\x50", d.input(b"x")))
+            return send(raw, limit)
+        d.send = queued
+        with self.assertRaises(_StatusRefused):
+            d.run()
+        self.assertEqual(d.session.exchange.interaction.stage, "closed")
+        self.assertEqual(d.session.pane.state, "aborted")
+        self.assertEqual(d.outbound[-1][1], 18)
+        self.assertFalse(d.keys or d.sizes)
+        d = _InjectedPicker()
+        send = d.send
+        def replay(raw, limit):
+            if raw[:3] == b"\x01\x12\x05":
+                d.frames.append(b"\x01\x13\0\0\0\0\0\0\0\0\0\x01\0\x18\0\x50")
+            return send(raw, limit)
+        d.send = replay
+        with self.assertRaises(_StatusRefused):
+            d.run()
+        self.assertEqual([r[1] for r in d.outbound], [18, 16, 18])
+        self.assertEqual(d.events.count("abort"), 1)
+
+    def test_reentrant_current_poison_and_swapped_supervisor(self):
+        for scenario in ("reenter", "swap", "revoke"):
+            with self.subTest(scenario=scenario):
+                d = _InjectedPicker()
+                def change(pins):
+                    if scenario == "reenter":
+                        with self.assertRaises(_StatusRefused):
+                            d.session.picker.sample(pins)
+                    if scenario == "swap":
+                        d.supervisor = object()
+                    if scenario == "revoke":
+                        d.u2.ledger._denied = True
+                    return d.current_picker(pins)
+                d.require_current = change
+                d.original = replace(d.original, require_current=change)
+                with self.assertRaises(_StatusRefused):
+                    d.run()
+                self.assertFalse(d.events)
+                self.assertTrue(d.session.picker.failed)
+
+    def test_timer_checks_readable_input_before_dispatching_escape(self):
+        d = _InjectedPicker()
+        d.traffic[:0] = [d.input(b"\x1b"), "timer"]
+        wait = d.wait
+
+        def pending(master, until):
+            event = wait(master, until)
+            if event == "timer":
+                d.frames.append(d.input(b"[1;2R"))
+            return event
+
+        d.wait = pending
+        d.run()
+        self.assertFalse(d.keys)
+        self.assertEqual(d.session.exchange.reason, "tokenizer-cancel")
+
+    def test_late_callback_child_exit_and_lost_output_stop_the_relay(self):
+        for scenario in ("deadline", "dead", "short", "missing", "hup"):
+            with self.subTest(scenario=scenario):
+                d = _InjectedPicker()
+                d.traffic.insert(0, "output")
+                read = d.read
+                def read_once(*args):
+                    result = read(*args)
+                    if scenario == "deadline":
+                        d.now = d.session.exchange.deadline
+                    if scenario == "hup":
+                        d.live = False
+                    return result
+                d.read = read_once
+                if scenario == "dead":
+                    d.alive = lambda *_: False
+                if scenario == "short":
+                    d.send = lambda *_: 1
+                if scenario == "missing":
+                    d.session.source = None
+                with self.assertRaises(_StatusRefused):
+                    d.run()
+                self.assertEqual(d.events.count("abort"), int(scenario != "missing"))
+                self.assertNotIn(17, [r[1] for r in d.outbound])
+
+    def test_first_interrupt_survives_ambiguous_cleanup(self):
+        d = _InjectedPicker()
+        first = SystemExit(2)
+        d.wait = Mock(side_effect=first)
+        d.abort = Mock(side_effect=KeyboardInterrupt())
+        with self.assertRaises(SystemExit) as raised:
+            d.run()
+        self.assertIs(raised.exception, first)
+        d.abort.assert_called_once_with(d.session.pane)
+        self.assertEqual(d.session.pane.state, "uncertain")
+        with self.assertRaises(_StatusRefused):
+            d.session.pane.abort()
+
+    def test_join_real_stream_filters_split_reports_and_alternate_screen(self):
+        d = _InjectedPicker()
+        parts = iter((b"hi\x1b]52;c;", b"secret\x07\x1b[?1049", b"hbye"))
+        d.read = lambda *_: next(parts)
+        d.traffic[:0] = ["output", "output", "output", d.input(b"\x1b[12;"), d.input(b"40R"),
+                         d.input(b"\x1b[200~a\r\nb\x1b[201~"), d.input(b"\x1b"), d.input(b"[A")]
+        d.run()
+        visible = b"".join(packet[10:] for packet in d.outbound if packet[1] == 17)
+        self.assertEqual(visible, b"hi\x1b[?1049hbye")
+        self.assertEqual(d.keys, [b"a  b", b"\x1b[A"])
+        self.assertEqual(d.session.exchange.interaction.stage, "closed")
+        self.assertEqual(d.events.count("abort"), 1)
+
+    def test_partial_escape_discarded_on_disconnect_without_expiry(self):
+        d = _InjectedPicker()
+        d.traffic = [d.input(b"\x1b"), "hangup"]
+        with self.assertRaises(_StatusRefused):
+            d.run()
+        self.assertFalse(d.keys)
+        self.assertTrue(d.session.exchange.lost)
+        self.assertEqual(d.session.exchange.interaction.stage, "closed")
+        self.assertEqual(d.session.pane.state, "aborted")
+
+    def test_oversized_paste_refuses_at_own_deadline_with_no_more_input(self):
+        d = _InjectedPicker()
+        d.traffic = [d.input(b"\x1b[200~" + b"x" * 513), "timer"]
+        waits = []
+        wait = d.wait
+        def timed(master, until):
+            waits.append((d.now, until))
+            return wait(master, until)
+        d.wait = timed
+        with self.assertRaises(_StatusRefused):
+            d.run()
+        self.assertEqual(len(waits), 2)
+        self.assertGreater(waits[1][1], waits[0][0] + 2_000_000_000)
+        self.assertLess(waits[1][1], waits[1][0] + 2_000_000_000)
+        self.assertEqual(d.events.count("abort"), 1)
+        self.assertFalse(d.keys)
+        self.assertEqual(d.resets, [1])
+
+    def test_startup_input_context_and_stale_partial_never_spill(self):
+        d = _InjectedPicker()
+        d.frames.append(d.input(b"x", epoch=0))
+        with self.assertRaises(_StatusRefused):
+            d.run()
+        self.assertIsNone(d.session.exchange.interaction)
+        self.assertFalse(d.keys)
+        for prefix in (b"ignored", b"\x1b", b"\x1b["):
+            with self.subTest(prefix=prefix):
+                d = _InjectedPicker()
+                d.traffic[:0] = [d.input(prefix, epoch=0), d.input(b"A")]
+                if prefix == b"ignored":
+                    self.assertIs(d.run(), d.settlement)
+                    self.assertEqual(d.keys, [b"A"])
+                else:
+                    with self.assertRaises(_StatusRefused):
+                        d.run()
+                    self.assertFalse(d.keys)
+                self.assertEqual(d.events.count("abort"), 1)
+
+    def test_disconnect_before_take_or_before_spawn_holds_no_pane(self):
+        for early in (True, False):
+            with self.subTest(early=early):
+                d = _InjectedPicker()
+                d.connected = Mock(side_effect=[not early, False])
+                with self.assertRaises(_StatusRefused):
+                    d.run()
+                self.assertEqual(d.events, [] if early else ["take"])
+                self.assertIsNone(d.session.pane)
+                self.assertFalse(d.outbound)
+
+    def test_expired_drain_wins_over_ready_pane_output(self):
+        d = _InjectedPicker()
+        d.traffic[:0] = [d.input(b"\x1b[200~" + b"x" * 513), "output"]
+        wait = d.wait
+
+        def due(master, until):
+            event = wait(master, until)
+            if event == "output":
+                d.now = until
+            return event
+
+        d.wait = due
+        with self.assertRaises(_StatusRefused):
+            d.run()
+        self.assertEqual([p[1] for p in d.outbound], [18, 16])
+        self.assertEqual(d.events.count("abort"), 1)
+        self.assertFalse(d.keys)
+
+    def test_already_due_escape_dispatches_before_another_wait(self):
+        d = _InjectedPicker()
+        d.traffic.insert(0, d.input(b"\x1b"))
+        alive = d.alive
+
+        def late(child):
+            if not d.keys and len(d.received) == 4:
+                d.now += 50_000_000
+            return alive(child)
+
+        d.alive = late
+        d.run()
+        self.assertEqual(d.keys, [b"\x1b"])
+        self.assertEqual(d.events.count("abort"), 1)
+
+
+class DesktopRefusalBoundaryTests(unittest.TestCase):
+    """Neither branch may borrow the other's settlement or final handoff."""
+
+    def test_verified_picker_abort_with_no_registration_does_not_commit(self):
+        d = _InjectedPicker()
+        owner = d.session
+        with patch.object(desktop_manager, "_finish_desktop", wraps=desktop_manager._finish_desktop) as finish:
+            self.assertIs(owner.run_picker(), d.settlement)
+            self.assertEqual(owner.exchange.reason, "tokenizer-cancel")
+            self.assertEqual(d.link.phase, "picker-refused")
+            self.assertIs(owner.pane.settlement, d.settlement)
+            self.assertIsNone(owner.ledger._slot.winner)
+            self.assertIsNone(owner.registration)
+            self.assertIsNone(owner.retirement)
+            with self.assertRaises(_StatusRefused):
+                owner._settle_unmatched()
+            finish.assert_not_called()
+        self.assertIsNone(owner.final_disposition)
+        self.assertIsNone(owner.finished)
+        self.assertIsNone(d.link.request)
+        self.assertIsNone(d.link.reply)
+        self.assertEqual([record[1] for record in d.outbound], [18, 16, 18, 16])
+        d.prepare.assert_not_called()
+        d.submit.assert_not_called()
+
+    def test_denial_stops_even_an_injected_deposit_before_use(self):
+        d = _InjectedPicker()
+        owner = d.session
+        with owner.fence:
+            self.assertTrue(owner.ledger.deny(owner.cell))
+        with self.assertRaises(_StatusRefused):
+            d.run()
+        self.assertEqual(d.events, [])
+        self.assertIsNone(owner.discovery)
+        self.assertIsNone(owner.pane)
+        self.assertIsNone(owner.finished)
+        self.assertFalse(d.outbound)
+
+    def test_no_discovery_from_matched_entry_even_with_definite_exit(self):
+        for code, value in ((os.CLD_EXITED, 0), (os.CLD_EXITED, 1), (os.CLD_KILLED, int(signal.SIGTERM))):
+            with self.subTest(code=code, value=value):
+                case = DesktopMatchedRetirementTests()
+                case.setUp()
+                d = case.d
+                owner = d.session
+                original = d.kernel.wait_result
+                d.kernel.wait_result = os.waitid_result(
+                    (original.si_pid, original.si_uid, original.si_signo, value, code))
+                case.case.drive()
+                self.assertTrue(owner.ledger._unsent)
+                self.assertIs(owner.retirement[1], case.h.slot.withdrawal)
+                self.assertIs(owner.retirement[0], case.h.supervisor.reap)
+                self.assertIsNone(owner.source)
+                with self.assertRaises(_StatusRefused):
+                    owner.run_picker()
+                with owner.fence, self.assertRaises(_StatusRefused):
+                    owner.ledger.check_unmatched_end(owner.retirement[1])
+                self.assertEqual(d.kernel.calls.count("wait"), 1)
+                self.assertEqual(list(case.case.budget.holds.values()), [owner.ledger])
+                self.assertIsNone(owner.pane)
+                self.assertIsNone(owner.final_disposition)
+                self.assertIsNone(owner.finished)
+                self.assertEqual([record[1] for record in d.outbound], [2])
+
+
+class DesktopPairHandoffTests(unittest.TestCase):
+    """The actual allocating controller keeps custody even if adoption loses its return."""
+
+    def setUp(self):
+        self.fixture = DesktopMatchedRetirementTests()
+        self.fixture.setUp()
+        self.case = self.fixture.case
+        self.h = self.fixture.h
+        self.ledger = self.h.ledger
+
+    def check_uncertain(self):
+        self.case.drive()
+        self.case.authorize.assert_not_called()
+        state, pending = self.ledger._uncertain
+        self.assertIs(state, acquisition._IssuerDisposition.PAIR_UNCERTAIN)
+        self.assertIs(pending[0], self.case.client)
+        self.assertIs(pending[1], self.case.retained)
+        self.case.client.close.assert_not_called()
+        self.case.retained.close.assert_not_called()
+        self.fixture.control.close.assert_not_called()
+        self.fixture.assert_held()
+        self.assertEqual(list(self.case.budget.holds.values()), [self.ledger])
+
+    def test_equal_creation_or_reconciled_ingress_cannot_replace_live_owner(self):
+        for fault in ("creation", "retiring", "ingress", "fence"):
+            with self.subTest(fault=fault):
+                self.setUp()
+
+                def pair(*args):
+                    result = self.case.pair(*args)
+                    if fault == "creation":
+                        self.h.supervisor.creation = replace(self.h.supervisor.creation)
+                    if fault == "retiring":
+                        self.h.supervisor.disposal_started = True
+                    if fault == "ingress":
+                        self.ledger._ingress.reconciling = True
+                    if fault == "fence":
+                        self.h.slot.fence = Lock()
+                    return result
+
+                self.case.socket_api.socketpair.side_effect = pair
+                self.check_uncertain()
+                self.assertIsNone(self.ledger._pair)
+
+    def test_last_adoption_observation_cannot_lose_custody(self):
+        for fault in ("pin", "owner", "registration", "capacity", "lost"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                ledger = self.ledger
+                sample = ledger._sample
+
+                def change(*args):
+                    now = sample(*args)
+                    if ledger._pair is not None:
+                        if fault == "pin":
+                            self.h.supervisor.creation = replace(self.h.supervisor.creation)
+                        if fault == "owner":
+                            self.h.supervisor.status_connection = object()
+                        if fault == "registration":
+                            ledger._ingress.candidate = replace(ledger._match)
+                        if fault == "capacity":
+                            self.case.budget.holds.clear()
+                        if fault == "lost":
+                            raise RuntimeError()
+                    return now
+
+                ledger._sample = change
+                self.case.drive()
+                self.case.authorize.assert_not_called()
+                self.assertIsNotNone(ledger._pair)
+                state, pending = ledger._uncertain
+                self.assertIs(state, acquisition._IssuerDisposition.PAIR_UNCERTAIN)
+                self.assertIs(ledger._pair.client, pending[0])
+                self.assertIs(ledger._pair.retained, pending[1])
+                self.case.client.close.assert_not_called()
+                self.case.retained.close.assert_not_called()
+                self.fixture.assert_held()
+
+    def test_external_custody_rechecked_after_entropy_before_reservation(self):
+        for fault in ("registration", "pin", "peer"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                observed = []
+
+                def entropy(size):
+                    observed.append(self.h.slot.fence.locked())
+                    if fault == "registration":
+                        self.h.ingress.candidate = replace(self.h.ingress.candidate)
+                    if fault == "pin":
+                        self.fixture.d.kernel.creation = replace(self.fixture.d.kernel.creation)
+                    if fault == "peer":
+                        self.h.os.child_peer = lambda _: None
+                    return "56" * size
+
+                reserve = self.case.case.reserve
+
+                def allocate(command, cutoff):
+                    with patch.object(manager_status.secrets, "token_hex", entropy):
+                        return reserve(command, cutoff)
+
+                self.case.case.reserve = allocate
+                self.case.drive()
+                self.assertEqual(observed, [False])
+                self.assertFalse(self.case.budget.holds)
+                self.case.socket_api.socketpair.assert_not_called()
+
+    def test_original_snapshots_cross_real_adoption_without_a_grant(self):
+        h = self.h
+        ledger = self.ledger
+        ingress = ledger._ingress
+        supervisor = h.supervisor
+        seen = []
+        held = supervisor.held
+        registered = ingress.registered
+
+        def record(child, handle):
+            result = held(child, handle)
+            if h.slot.fence.locked() and ledger._phase == "ALLOCATED":
+                seen.append((ledger._pair, child, handle))
+            return result
+
+        supervisor.held = record
+        self.case.drive()
+        self.case.authorize.assert_called_once()
+        # Before and after adoption, then the original pre-send exchange snapshot.
+        self.assertEqual([item[0] for item in seen], [None, ledger._pair, ledger._pair])
+        for _, child, handle in seen:
+            self.assertIs(child, ledger._child)
+            self.assertIs(handle, supervisor.creation.handle)
+        self.assertTrue(ledger._unsent and ledger._closed)
+        self.assertIsNotNone(h.slot.withdrawal)
+        with self.assertRaises(_StatusRefused):
+            held(ledger._child, supervisor.creation.handle)
+        # Reconciliation preserves the historical match, never a live child.
+        self.assertIs(registered(h.snapshot.cell, ledger._match), True)
+        for cell, match in ((acquisition._InvocationCell(), ledger._match),
+                            (h.snapshot.cell, replace(ledger._match))):
+            with self.assertRaises(_StatusRefused):
+                registered(cell, match)
+        ingress.reconciled_match = None
+        with self.assertRaises(_StatusRefused):
+            registered(h.snapshot.cell, ledger._match)
+
+    def test_supervisor_does_not_accept_copied_child_or_other_creation(self):
+        h = self.h
+        rejected = []
+
+        def pair(*args):
+            child = self.ledger._child
+            for other, handle in ((replace(child), child.creation_handle), (child, acquisition._CreationHandle())):
+                try:
+                    h.supervisor.held(other, handle)
+                except _StatusRefused:
+                    rejected.append(True)
+            return self.case.pair(*args)
+
+        self.case.socket_api.socketpair.side_effect = pair
+        self.case.drive()
+        self.assertEqual(rejected, [True, True])
+        self.case.authorize.assert_called_once()
+
+
+class DesktopExchangeFinishTests(unittest.TestCase):
+    """The original controller must reconcile its own unsent exchange."""
+
+    def setUp(self):
+        self.owner = DesktopMatchedRetirementTests()
+        self.owner.setUp()
+        self.case = self.owner.case
+        self.h = self.owner.h
+        self.ledger = self.h.ledger
+        self.controller = self.owner.d.session.controller
+
+    def test_owner_stops_original_pending_transfer_before_retirement(self):
+        self.case.drive()
+        holder = self.controller._transfer
+        self.assertIsInstance(holder, acquisition._IssuerExchange)
+        binding, pair = self.case.authorize.call_args.args
+        self.assertIs(holder._transfer.binding, binding)
+        self.assertIs(holder._transfer.pair, pair)
+        self.assertIs(holder._controller, self.controller)
+        self.assertIs(holder._ledger, self.ledger)
+        self.assertIs(holder._match, self.h.ingress.candidate)
+        self.assertTrue(holder._stopped and holder._denied)
+        self.assertFalse(holder._staged or holder._used or self.controller._accepted)
+        self.assertIsNone(holder._current)
+        self.assertIsNotNone(self.owner.d.session.retirement)
+        self.assertTrue(self.ledger._closed and self.ledger._unsent)
+
+    def test_unsent_ledger_cannot_supply_foreground_evidence(self):
+        self.case.drive()
+        holder = self.controller._transfer
+        with self.assertRaises(acquisition.OrdinaryInstalledClientRefused):
+            self.ledger.foreground_inputs(holder, None)
+        self.assertTrue(self.ledger._denied)
+        self.assertFalse(holder._ready_started)
+
+    def test_lost_stop_return_or_crossed_loan_withholds_registration(self):
+        for fault in ("lost", "loan", "custody", "holder", "pending", "unknown"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                original = getattr(self.ledger, "stop_exchange", None)
+                calls = []
+
+                def stop(cell, holder, loan, custody):
+                    calls.append(self.h.slot.fence.locked())
+                    if fault == "holder":
+                        holder = copy(holder)
+                    if fault == "loan":
+                        loan = acquisition._DataDisposition.SOCKET_CLOSED
+                    if fault == "custody":
+                        custody = acquisition._ReceiveCustody()
+                    if fault == "pending":
+                        custody.arm()
+                    if fault == "unknown":
+                        holder._loan = loan = acquisition._DataDisposition.UNKNOWN
+                    result = original(cell, holder, loan, custody)
+                    if fault == "lost":
+                        raise OSError()
+                    return result
+
+                self.ledger.stop_exchange = stop
+                self.case.drive()
+                self.owner.assert_held()
+                self.assertEqual(calls, [False])
+                self.assertTrue(self.controller._transfer._settlement_pending)
+                self.assertIsNotNone(self.h.supervisor.reap)
+                self.assertEqual(self.owner.d.kernel.calls.count("wait"), 1)
+                self.case.client.close.assert_called_once_with()
+                self.case.retained.close.assert_called_once_with()
+                self.assertEqual(len(self.case.budget.holds), 1)
+
+    def test_unsent_stop_rejects_residual_foreground_state(self):
+        stop = self.ledger.stop_exchange
+
+        def corrupt(cell, holder, loan, custody):
+            holder._pending_foreground = object()
+            return stop(cell, holder, loan, custody)
+
+        self.ledger.stop_exchange = corrupt
+        self.case.drive()
+        self.owner.assert_held()
+        self.assertTrue(self.controller._transfer._settlement_pending)
+        self.assertIsNone(self.ledger._stop_receipt)
+        self.assertIsNotNone(self.h.supervisor.reap)
+
+    def test_reconciliation_cannot_replace_exchange_or_consuming_wait(self):
+        for fault in ("holder", "reap", "pair"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                retire = self.h.supervisor.retire
+
+                def replace_after_wait(*args):
+                    result = retire(*args)
+                    if fault == "holder":
+                        self.controller._transfer = copy(self.controller._transfer)
+                    if fault == "reap":
+                        self.h.supervisor.reap = replace(self.h.supervisor.reap)
+                    if fault == "pair":
+                        self.ledger._pair = replace(self.ledger._pair)
+                    return result
+
+                self.h.supervisor.retire = replace_after_wait
+                self.case.drive()
+                self.owner.assert_held()
+                self.assertEqual(self.owner.d.kernel.calls.count("wait"), 1)
+                self.owner.control.close.assert_called_once_with()
+
+    def test_no_committed_snapshot_staging_or_fence_during_original_call(self):
+        current = self.ledger.exchange_current
+        refused = []
+
+        def snapshot(holder, transfer, committed):
+            result = current(holder, transfer, committed)
+            for name, call, args in (
+                    ("committed", current, (holder, transfer, True)),
+                    ("copy", current, (holder, replace(transfer), False)),
+                    ("stage", holder.stage, (transfer.binding, transfer.pair)),
+                    ("fence", self.ledger.allocate_fence, (holder._cell,))):
+                try:
+                    call(*args)
+                except (_StatusRefused, acquisition.OrdinaryInstalledClientRefused):
+                    refused.append(name)
+            return result
+
+        self.ledger.exchange_current = snapshot
+        self.case.drive()
+        self.assertEqual(refused, ["committed", "copy", "stage", "fence"])
+        self.assertFalse(self.controller._accepted)
+        self.assertIsNone(self.controller._transfer._native)
+        self.assertIsNone(self.controller._transfer._consumption)
+
+    def test_interrupted_stop_preserves_first_interruption_and_retirement_duties(self):
+        first = KeyboardInterrupt()
+        original = self.ledger.stop_exchange
+
+        def interrupt(*args):
+            original(*args)
+            raise first
+
+        self.ledger.stop_exchange = Mock(side_effect=interrupt)
+        self.assertIs(self.case.drive(KeyboardInterrupt), first)
+        self.ledger.stop_exchange.assert_called_once()
+        self.owner.assert_held()
+        self.assertTrue(self.controller._transfer._settlement_pending)
+        self.assertEqual(self.owner.d.kernel.calls.count("wait"), 1)
+        self.owner.control.close.assert_called_once_with()
+
+    def test_lost_constructor_return_cannot_skip_stop_obligation(self):
+        initialize = acquisition._IssuerExchange.__init__
+
+        def lose(*args, **kwargs):
+            initialize(*args, **kwargs)
+            raise OSError()
+
+        with patch.object(acquisition._IssuerExchange, "__init__", lose):
+            self.case.drive()
+        self.owner.assert_held()
+        self.assertIsNone(self.ledger._exchange)
+        self.assertTrue(self.controller._transfer._settlement_pending)
+        self.assertTrue(self.ledger._closed)
+        self.assertEqual(self.owner.d.kernel.calls.count("wait"), 1)
+
+    def test_stop_refuses_occupied_fence_without_wait_or_second_attempt(self):
+        original = self.ledger.stop_exchange
+
+        def contend(*args):
+            with self.h.slot.fence:
+                return original(*args)
+
+        self.ledger.stop_exchange = Mock(side_effect=contend)
+        self.case.drive()
+        self.ledger.stop_exchange.assert_called_once()
+        self.owner.assert_held()
+        self.assertTrue(self.controller._transfer._settlement_pending)
+        self.assertIsNone(self.ledger._stop_receipt)
+        self.assertEqual(self.owner.d.kernel.calls.count("wait"), 1)

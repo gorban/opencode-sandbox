@@ -10,12 +10,13 @@ from hashlib import sha256
 import json
 import os
 import select
+import signal
 import socket
 import stat
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Event, Lock, Thread, current_thread
+from threading import Condition, Event, Lock, Thread, current_thread
 import time
 from traceback import format_exception
 from types import MethodType, SimpleNamespace
@@ -96,6 +97,10 @@ from oc_providers.prepared_route import (
     project_prepared_route,
 )
 from oc_providers import ordinary_composer as composer
+from oc_providers import ordinary_desktop_entry as desktop_client
+from oc_providers import ordinary_desktop_input as desktop_input
+from oc_providers import ordinary_desktop_interaction as desktop_interaction
+from oc_providers import ordinary_desktop_output as desktop_output
 from oc_providers import ordinary_generation_switch as switch
 from oc_providers import ordinary_installed_acquisition as acquisition
 from oc_providers import ordinary_installed_client as installed_client
@@ -106,6 +111,7 @@ from oc_providers.worker_handoff import (
     receive_original_worker,
     send_original_worker,
 )
+from tests import test_provider_catalog as catalog_tests
 from tests.test_exposure_accounting import _PublicationCase, _ReservationCase
 
 
@@ -9333,6 +9339,16 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         self.assertTrue(bridge._custody.quarantined)
         self.assertFalse(bridge.close())
 
+    @staticmethod
+    def accepted_consumed(bridge, receipt):
+        # The exact evidence _accept_consumed would retain for this bridge's own grant, endpoint and fence.
+        state, fence = bridge._state, "5" * 64
+        state._current = {"send_fence_sha256": fence, "lease_deadline_boottime_ns": state._lease_deadline()}
+        state._confirmation = acquisition._ConsumedEvidence(
+            "aa" * 32, "ab" * 32, receipt, state._endpoint, "88" * 32, 6, fence, 1, 2, 3, 4, (5, 6), "ac" * 32,
+        )
+        return state._confirmation
+
     def test_guard_corroborates_local_close_independently_of_lease_expiry(self):
         for expire_before_peer in (False, True):
             with self.subTest(expire_before_peer=expire_before_peer):
@@ -9341,6 +9357,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                 bridge._state._receipt = receipt
                 bridge._state.phase = acquisition._ControlPhase.CONFIRMED
                 bridge._state._confirmed_reported = True
+                self.accepted_consumed(bridge, receipt)
                 cutoff = bridge._state._lease_deadline()
                 try:
                     sampled = cutoff if expire_before_peer else cutoff - 1
@@ -9354,6 +9371,159 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                         self.assertFalse(bridge.normally_retired(resources.data))
                 finally:
                     self.assertTrue(bridge.close())
+
+    def credited(self, mutate=None, after=None):
+        # A guarded normal close through the actual credit, with the bridge's own accepted evidence.
+        bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        receipt = acquisition._EntryTransferReceipt(scope.expected_attempt_id, scope.approval.approval_sha256)
+        state = bridge._state
+        state._receipt, state.phase, state._confirmed_reported = receipt, acquisition._ControlPhase.CONFIRMED, True
+        self.accepted_consumed(bridge, receipt)
+        if mutate is not None:
+            mutate(bridge, receipt)
+        sampled = bridge._pre_adoption_limit() - 1
+        try:
+            with patch.object(acquisition, "_boottime", return_value=sampled):
+                self.assertTrue(bridge.close_parent(resources.data, scope.approval, receipt, True))
+                self.assertTrue(bridge.socket_closed(resources.data))
+                credited = bridge.normally_retired(resources.data)
+                if after is not None:
+                    after(bridge, receipt, sampled)
+            return bridge, receipt, credited, sampled
+        finally:
+            self.assertTrue(bridge.close())
+
+    def test_creator_record_is_the_accepted_grant_and_consumed_evidence_at_credit(self):
+        bridge, receipt, credited, sampled = self.credited()
+        retirement, state = bridge._creator_retirement, bridge._state
+        self.assertTrue(credited)
+        self.assertIs(type(retirement), acquisition._CreatorRetirement)
+        self.assertIs(retirement.confirmation, state._confirmation)
+        self.assertIs(bridge._retired_receipt, receipt)
+        layout = acquisition._BOOTSTRAP_GRANT
+        self.assertEqual(retirement.grant_fields,
+                         (*(state._grant[name] for name in layout.fields), state._grant["grant_sha256"]))
+        self.assertEqual(len(retirement.grant_fields), 23)
+        self.assertTrue(sampled < retirement.cutoff_ns <= bridge._pre_adoption_limit())
+
+    def test_creator_cutoff_keeps_the_earliest_pre_adoption_limit(self):
+        def shorten(bridge, _receipt):
+            bridge._state._cutoff = bridge._state._lease_deadline() - 5_000
+
+        bridge, _, credited, sampled = self.credited(shorten)
+        self.assertTrue(credited)
+        self.assertEqual(bridge._creator_retirement.cutoff_ns, bridge._state._cutoff)
+        self.assertEqual(bridge._creator_retirement.cutoff_ns, sampled + 1)
+        self.assertLess(bridge._creator_retirement.cutoff_ns, bridge._state._lease_deadline())
+
+    def test_close_without_the_exact_accepted_evidence_credits_nothing(self):
+        def evidence(change):
+            def mutate(bridge, _receipt):
+                bridge._state._confirmation = change(bridge._state._confirmation)
+            return mutate
+
+        def state(change):
+            def mutate(bridge, _receipt):
+                change(bridge._state)
+            return mutate
+
+        other = acquisition._EntryTransferReceipt("other-attempt", "ad" * 32)
+        cases = {
+            "missing": evidence(lambda _: None),
+            "copied": evidence(lambda consumed: SimpleNamespace(
+                **{name: getattr(consumed, name) for name in acquisition._ConsumedEvidence.__slots__})),
+            "receipt": evidence(lambda consumed: replace(consumed, receipt=other)),
+            "endpoint": evidence(lambda consumed: replace(
+                consumed, endpoint=(consumed.endpoint[0], consumed.endpoint[1] + 1))),
+            "fence": state(lambda current: current._current.update(send_fence_sha256="6" * 64)),
+            "unstaged": state(lambda current: setattr(current, "_current", None)),
+            "grant": state(lambda current: current._grant.update(workspace_id="crossed-workspace")),
+            "commitment": state(lambda current: current._grant.update(grant_sha256="f" * 64)),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                bridge, _, credited, _ = self.credited(mutate)
+                self.assertFalse(credited)
+                self.assertIsNone(bridge._creator_retirement)
+                self.assertIsNone(bridge._retired_receipt)
+
+    def test_consumed_report_right_is_never_restaged_by_a_later_credit(self):
+        seen = []
+
+        def again(bridge, receipt, sampled):
+            bridge._creator_retirement = None  # Taken by adoption.
+            bridge._credit_normal_close(True, True, receipt, sampled, sampled + 1_000)
+            seen.append((bridge._normal_retirement, bridge._retired_receipt is receipt, bridge._creator_retirement))
+
+        _, _, credited, _ = self.credited(after=again)
+        self.assertTrue(credited)
+        self.assertEqual(seen, [(True, True, None)])
+
+    def test_adoption_takes_the_report_right_once_whatever_the_owner_answers(self):
+        refused = acquisition.OrdinaryInstalledClientRefused
+        for name, effect in (("refused", refused()), ("interrupted", KeyboardInterrupt("fixture owner interrupt"))):
+            with self.subTest(name=name):
+                outcome = []
+
+                def adopt(bridge, receipt, _sampled):
+                    retirement, invocation = bridge._creator_retirement, bridge._state._grant["invocation_sha256"]
+                    with patch.object(acquisition, "_retained_foreground", side_effect=effect) as retained:
+                        with self.assertRaises(type(effect)) as first:
+                            bridge._adopt(receipt, invocation)
+                        with self.assertRaises(refused):
+                            bridge._adopt(receipt, invocation)
+                    outcome.append((first.exception is effect, retained.call_args_list, retirement,
+                                    bridge._creator_retirement, bridge._binding, bridge._resources))
+
+                bridge, _, _, _ = self.credited(after=adopt)
+                (same, calls, retirement, left, binding, resources), = outcome
+                self.assertTrue(same)
+                self.assertIsNone(left)
+                self.assertEqual(len(calls), 1)
+                args = calls[0].args
+                self.assertEqual(len(args), 4)
+                for actual, expected in zip(args, (binding, resources, bridge._state._confirmation, retirement)):
+                    self.assertIs(actual, expected)
+
+    def test_adoption_refuses_evidence_replaced_after_credit_without_asking_the_owner(self):
+        outcome = []
+
+        def adopt(bridge, receipt, _sampled):
+            bridge._state._confirmation = replace(bridge._state._confirmation)
+            with patch.object(acquisition, "_retained_foreground") as retained, self.assertRaises(
+                acquisition.OrdinaryInstalledClientRefused,
+            ):
+                bridge._adopt(receipt, bridge._state._grant["invocation_sha256"])
+            outcome.append((retained.called, bridge._creator_retirement))
+
+        self.credited(after=adopt)
+        self.assertEqual(outcome, [(False, None)])
+
+    def test_adoption_refuses_a_record_whose_evidence_is_not_the_accepted_type_and_receipt(self):
+        # Defence in depth behind the credit: a record forged after credit, consistent with the state, still refuses
+        # before any owner call and leaves no report right behind.
+        other = acquisition._EntryTransferReceipt("other-attempt", "ad" * 32)
+        cases = {
+            "copied": lambda consumed: SimpleNamespace(
+                **{name: getattr(consumed, name) for name in acquisition._ConsumedEvidence.__slots__}),
+            "receipt": lambda consumed: replace(consumed, receipt=other),
+        }
+        for name, forge in cases.items():
+            with self.subTest(name=name):
+                outcome = []
+
+                def adopt(bridge, receipt, _sampled):
+                    forged = forge(bridge._state._confirmation)
+                    bridge._state._confirmation = forged
+                    bridge._creator_retirement = replace(bridge._creator_retirement, confirmation=forged)
+                    with patch.object(acquisition, "_retained_foreground") as retained, self.assertRaises(
+                        acquisition.OrdinaryInstalledClientRefused,
+                    ):
+                        bridge._adopt(receipt, bridge._state._grant["invocation_sha256"])
+                    outcome.append((retained.called, bridge._creator_retirement))
+
+                self.credited(after=adopt)
+                self.assertEqual(outcome, [(False, None)])
 
     def test_close_actor_drift_cannot_publish_data_retirement(self):
         bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
@@ -20893,6 +21063,1963 @@ class OrdinaryInitialAuthorizationInputsTests(_InitialCutoverFixture, unittest.T
                 self.assertIsNone(self.slot.grant)
                 self.reader.assert_not_called()
                 self.doCleanups()
+
+
+_DESKTOP_CSI = b"\x1b["
+_DESKTOP_ESC_NS = desktop_input.LONE_ESC_NS
+_DESKTOP_NONE, _DESKTOP_SOLO = desktop_input.FLAG_NONE, desktop_input.FLAG_SOLO_CR_QUIESCENT
+
+
+@contextmanager
+def _refused(case, reason):
+    """The desktop session ends with an input refusal carrying exactly `reason`."""
+    with case.assertRaises(desktop_input.InputRefused) as caught:
+        yield
+    case.assertEqual(caught.exception.reason, reason)
+
+
+class DesktopInputTokenizerTests(unittest.TestCase):
+    def feed(self, data, now=0, tokenizer=None):
+        return (tokenizer or desktop_input.InputTokenizer()).feed(data, now)
+
+    def test_keys_cancel_and_other(self):
+        self.assertEqual(self.feed(b"ab\x7f\r"), [desktop_input.Key(b"a"), desktop_input.Key(b"b"), desktop_input.Key(b"\x7f"), desktop_input.Key(b"\r")])
+        for byte in (0x03, 0x04, 0x1C, 0x1A):
+            self.assertEqual(self.feed(bytes((byte,))), [desktop_input.CANCEL])
+        self.assertEqual(self.feed(b"\t\n\x00"), [desktop_input.Other(b"\t"), desktop_input.Other(b"\n"), desktop_input.Other(b"\x00")])
+        self.assertEqual(self.feed("é海😀".encode()),
+                         [desktop_input.Key("é".encode()), desktop_input.Key("海".encode()), desktop_input.Key("😀".encode())])
+        self.assertEqual(self.feed("‮\u0085".encode()), [desktop_input.Other("‮".encode()), desktop_input.Other("\u0085".encode())])
+        self.assertEqual(self.feed(b"\x80\xff"), [desktop_input.Other(b"\x80"), desktop_input.Other(b"\xff")])
+
+    def test_csi_ss3_and_alt_keys(self):
+        self.assertEqual(self.feed(b"\x1b[A\x1b[1;5C\x1bOP\x1bx"),
+                         [desktop_input.Key(b"\x1b[A"), desktop_input.Key(b"\x1b[1;5C"), desktop_input.Key(b"\x1bOP"), desktop_input.Key(b"\x1bx")])
+
+    def test_replies_are_never_keys(self):
+        for sequence in (b"\x1b[12;40R", b"\x1b[?62;22c", b"\x1b[>1;10;0c", b"\x1b[=0c", b"\x1b[0n",
+                         b"\x1b[?2004;1$y", b"\x1b[?1u", b"\x1b[8;24;80t", b"\x1b[<0;10;5M", b"\x1b[<0;10;5m",
+                         b"\x1b[I", b"\x1b[O", b"\x1b]11;rgb:0000/0000/0000\x07", b"\x1b]11;rgb:0/0/0\x1b\\",
+                         b"\x1bP1+r6b62\x1b\\", b"\x1b_x\x1bq\x1b\\", b"\x1b[201~"):
+            with self.subTest(sequence=sequence):
+                self.assertEqual(self.feed(sequence), [desktop_input.REPLY])
+        for sequence in (b"\x1b[1y", b"\x1b[?1y", b"\x1b[1u", b"\x1b[0M", b"\x1b[1I"):
+            with self.subTest(key=sequence):
+                self.assertEqual(self.feed(sequence), [desktop_input.Key(sequence)])
+
+    def test_reply_split_at_every_byte_never_spills(self):
+        for reply in (b"\x1b[?62;22c", b"\x1b[12;40R", b"\x1b]11;rgb:0/0/0\x07"):
+            stream = desktop_input.InputTokenizer()
+            tokens = []
+            for index, byte in enumerate(reply):
+                tokens += stream.feed(bytes((byte,)), index)
+                if index < len(reply) - 1:
+                    self.assertFalse(stream.idle())
+            self.assertEqual(tokens, [desktop_input.REPLY])
+            self.assertTrue(stream.idle())
+
+    def test_reply_tail_never_becomes_enter_or_text(self):
+        stream = desktop_input.InputTokenizer()
+        self.assertEqual(stream.feed(b"\x1b]11;rgb:00", 0), [])
+        self.assertFalse(stream.idle())
+        self.assertEqual(stream.feed(b"00/0000\r\x07", 1), [desktop_input.REPLY])
+        self.assertTrue(stream.idle())
+
+    def test_lone_escape_resolves_only_after_50ms(self):
+        stream = desktop_input.InputTokenizer()
+        self.assertIsNone(stream.escape_deadline())
+        self.assertEqual(stream.feed(b"\x1b", 100), [])
+        self.assertEqual(stream.escape_deadline(), 100 + desktop_input.LONE_ESC_NS)
+        self.assertEqual(stream.expire(100 + desktop_input.LONE_ESC_NS - 1), [])
+        self.assertEqual(stream.expire(100 + desktop_input.LONE_ESC_NS), [desktop_input.ESCAPE])
+        self.assertTrue(stream.idle())
+        self.assertEqual(stream.expire(10 ** 12), [])
+        self.assertEqual(self.feed(b"\x1b\x1b[A"), [desktop_input.ESCAPE, desktop_input.Key(b"\x1b[A")])
+        self.assertEqual(self.feed(b"\x1b\x03"), [desktop_input.ESCAPE, desktop_input.CANCEL])
+        with _refused(self, "input"):
+            stream.expire(1.0)
+
+    def test_split_cursor_key_continues_when_fed_before_expiry(self):
+        stream = desktop_input.InputTokenizer()
+        stream.feed(b"\x1b", 0)
+        # Readable before t0 + 50 ms but only read at the expiry poll: fed first, never ESCAPE.
+        self.assertEqual(stream.feed(b"[A", desktop_input.LONE_ESC_NS + 5), [desktop_input.Key(b"\x1b[A")])
+        self.assertEqual(stream.expire(desktop_input.LONE_ESC_NS + 5), [])
+
+    def test_paste(self):
+        self.assertEqual(self.feed(b"\x1b[200~Reply with exactly: ok\x1b[201~"),
+                         [desktop_input.Paste(b"Reply with exactly: ok")])
+        self.assertEqual(self.feed(b"\x1b[200~a\x1bOb\x1b[201~"), [desktop_input.Paste(b"a\x1bOb")])
+        stream = desktop_input.InputTokenizer()
+        self.assertEqual(stream.feed(b"\x1b[200~x\x1b[2", 0), [])
+        self.assertFalse(stream.idle())
+        self.assertEqual(stream.feed(b"01~y", 1), [desktop_input.Paste(b"x"), desktop_input.Key(b"y")])
+        with _refused(self, "paste"):
+            self.feed(b"\x1b[200~\x1b[201~")
+
+    def test_oversized_or_nested_paste_drains_then_refuses_without_spilling(self):
+        bodies = (b"x" * (desktop_input.PASTE_BOUND + 1) + b"\r", b"a\x1b[200~nested\r",
+                  b"a" * desktop_input.PASTE_BOUND + b"\x1bZ")
+        for body in bodies:
+            with self.subTest(size=len(body)):
+                stream = desktop_input.InputTokenizer()
+                self.assertEqual(stream.feed(b"\x1b[200~" + body + b"more\r\x03", 0), [])
+                with _refused(self, "paste"):
+                    stream.feed(b"tail\x1b[201~", 1)
+        stream = desktop_input.InputTokenizer()
+        stream.feed(b"\x1b[200~" + b"x" * (desktop_input.PASTE_BOUND + 1), 0)
+        self.assertEqual(stream.expire(desktop_input.DRAIN_SECONDS_NS - 1), [])
+        with _refused(self, "paste"):
+            stream.expire(desktop_input.DRAIN_SECONDS_NS)
+        stream = desktop_input.InputTokenizer()
+        stream.feed(b"\x1b[200~" + b"x" * (desktop_input.PASTE_BOUND + 1), 0)
+        with _refused(self, "paste"):
+            stream.feed(b"y", desktop_input.DRAIN_SECONDS_NS)
+        stream = desktop_input.InputTokenizer()
+        stream.feed(b"\x1b[200~" + b"x" * (desktop_input.PASTE_BOUND + 1), 0)
+        with _refused(self, "paste"):
+            stream.feed(b"y" * (desktop_input.DRAIN_BOUND + 1), 1)
+
+    def test_next_deadline_covers_the_lone_escape_and_the_paste_drain(self):
+        stream = desktop_input.InputTokenizer()
+        self.assertIsNone(stream.next_deadline())
+        stream.feed(b"\x1b", 7)
+        self.assertEqual(stream.next_deadline(), 7 + _DESKTOP_ESC_NS)
+        self.assertIsNone(stream.drain_deadline())
+        stream.feed(b"[200~abc", 8)
+        self.assertIsNone(stream.next_deadline())  # A paste body has no time bound of its own.
+        stream.feed(b"x" * desktop_input.PASTE_BOUND, 9)
+        self.assertEqual(stream.drain_deadline(), 9 + desktop_input.DRAIN_SECONDS_NS)
+        self.assertEqual(stream.next_deadline(), 9 + desktop_input.DRAIN_SECONDS_NS)
+        self.assertIsNone(stream.escape_deadline())
+        self.assertEqual(stream.expire(9 + desktop_input.DRAIN_SECONDS_NS - 1), [])
+        with _refused(self, "paste"):
+            stream.expire(9 + desktop_input.DRAIN_SECONDS_NS)
+
+    def test_bounds_and_malformed_sequences_refuse(self):
+        with _refused(self, "bound"):
+            self.feed(b"\x1b[" + b"1;" * 200)
+        with _refused(self, "bound"):
+            self.feed(b"\x1b]" + b"x" * (desktop_input.STRING_BOUND + 1))
+        with _refused(self, "bound"):
+            self.feed(b"\x1bP" + b"x" * (desktop_input.STRING_BOUND + 1))
+        for data, reason in ((b"\x1b[1\x01", "csi"), (b"\x1bO\x01", "ss3"), (b"\xe6\x41", "utf8"),
+                             (b"\x1b\x80", "escape"), (b"\xed\xa0\x80", "utf8")):
+            with self.subTest(data=data), _refused(self, reason):
+                self.feed(data)
+        with _refused(self, "input"):
+            self.feed(bytearray(b"a"))
+        with _refused(self, "input"):
+            desktop_input.InputTokenizer().feed(b"a", 1.0)
+
+    def test_refusal_is_an_integrity_error_without_terminal_bytes(self):
+        error = desktop_input.InputRefused("bound")
+        self.assertIsInstance(error, ProviderIntegrityError)
+        self.assertEqual(str(error), "ordinary_desktop_input_refused")
+        self.assertEqual(error.reason, "bound")
+        self.assertEqual(repr(desktop_input.ENTER), "Enter")
+
+
+class DesktopInputRecordTests(unittest.TestCase):
+    def setUp(self):
+        self.records = desktop_input.RecordTokenizer()
+
+    def feed(self, flags, raw, now=0, *, stale=False):
+        return self.records.feed(flags, raw, now, stale=stale)
+
+    def test_quiescent_solo_cr_with_an_idle_tokenizer_is_enter(self):
+        self.assertTrue(self.records.idle())
+        self.assertEqual(self.feed(desktop_input.FLAG_SOLO_CR_QUIESCENT, b"\r"), [desktop_input.ENTER])
+
+    def test_a_cr_without_the_flag_or_inside_a_sequence_is_never_enter(self):
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b"\r"), [desktop_input.Key(b"\r")])
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b"\r\r"), [desktop_input.Key(b"\r"), desktop_input.Key(b"\r")])
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b"\x1b]11;"), [])
+        self.assertFalse(self.records.idle())
+        self.assertEqual(self.feed(desktop_input.FLAG_SOLO_CR_QUIESCENT, b"\r"), [])
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b"x\x07"), [desktop_input.REPLY])
+        self.assertEqual(self.feed(desktop_input.FLAG_SOLO_CR_QUIESCENT, b"\r"), [desktop_input.ENTER])
+
+    def test_paste_tail_cr_is_never_enter(self):
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b"\x1b[200~abc"), [])
+        self.assertEqual(self.feed(desktop_input.FLAG_SOLO_CR_QUIESCENT, b"\r"), [])
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b"\x1b[201~"), [desktop_input.Paste(b"abc\r")])
+
+    def test_flag_grammar(self):
+        for flags, raw in ((desktop_input.FLAG_SOLO_CR_QUIESCENT, b"x"), (desktop_input.FLAG_SOLO_CR_QUIESCENT, b"\r\r"),
+                           (desktop_input.FLAG_RESERVED_ESC, b"x"), (desktop_input.FLAG_RESERVED_ESC, b"\x1b["), (0x03, b"a"),
+                           (0x04, b"\x1b")):
+            with self.subTest(flags=flags, raw=raw), _refused(self, "flags"):
+                desktop_input.RecordTokenizer().feed(flags, raw, 0, stale=False)
+
+    def test_reserved_esc_flag_is_inert(self):
+        self.assertEqual(self.feed(desktop_input.FLAG_RESERVED_ESC, b"\x1b", 0), [])
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b"[A", 1), [desktop_input.Key(b"\x1b[A")])
+        self.assertEqual(self.feed(desktop_input.FLAG_RESERVED_ESC, b"\x1b", 2), [])
+        self.assertEqual(self.records.expire(2 + desktop_input.LONE_ESC_NS), [desktop_input.ESCAPE])
+
+    def test_record_shape(self):
+        for args in ((desktop_input.FLAG_NONE, b""), (desktop_input.FLAG_NONE, b"x" * (desktop_input.MAX_INPUT_BYTES + 1)),
+                     (desktop_input.FLAG_NONE, bytearray(b"x")), (True, b"x"), (1.0, b"\r")):
+            with self.subTest(args=args[:1]), _refused(self, "input"):
+                desktop_input.RecordTokenizer().feed(*args, 0, stale=False)
+        with _refused(self, "input"):
+            self.records.feed(desktop_input.FLAG_NONE, b"x", 1.0, stale=False)
+        with _refused(self, "input"):
+            self.records.feed(desktop_input.FLAG_NONE, b"x", 0, stale=1)
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b"x" * desktop_input.MAX_INPUT_BYTES), [desktop_input.Key(b"x")] * desktop_input.MAX_INPUT_BYTES)
+
+    def test_stale_records_keep_context_but_never_act(self):
+        self.assertEqual(self.feed(desktop_input.FLAG_SOLO_CR_QUIESCENT, b"\r", stale=True), [])
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b"\x03ab", stale=True), [])
+        self.assertTrue(self.records.idle())
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b"\x1b[?62", stale=True), [])
+        self.assertFalse(self.records.idle())
+        self.assertEqual(self.feed(desktop_input.FLAG_NONE, b";22c", stale=True), [])
+        self.assertTrue(self.records.idle())
+        self.assertEqual(self.feed(desktop_input.FLAG_SOLO_CR_QUIESCENT, b"\r"), [desktop_input.ENTER])
+
+    def test_fresh_input_never_completes_a_stale_prefix(self):
+        self.feed(desktop_input.FLAG_NONE, b"\x1b[200~ab", stale=True)
+        self.assertFalse(self.records.idle())
+        with _refused(self, "stale"):
+            self.feed(desktop_input.FLAG_NONE, b"c\x1b[201~")
+
+    def test_a_stale_lone_escape_refuses_at_expiry(self):
+        self.feed(desktop_input.FLAG_NONE, b"\x1b", 10, stale=True)
+        self.assertEqual(self.records.escape_deadline(), 10 + desktop_input.LONE_ESC_NS)
+        self.assertEqual(self.records.expire(10 + desktop_input.LONE_ESC_NS - 1), [])
+        with _refused(self, "stale"):
+            self.records.expire(10 + desktop_input.LONE_ESC_NS)
+
+    def test_a_fresh_lone_escape_resolves_at_expiry(self):
+        self.feed(desktop_input.FLAG_NONE, b"\x1b", 10)
+        self.assertEqual(self.records.expire(10 + desktop_input.LONE_ESC_NS), [desktop_input.ESCAPE])
+
+    def test_shared_tokenizer_is_used(self):
+        tokenizer = desktop_input.InputTokenizer()
+        records = desktop_input.RecordTokenizer(tokenizer)
+        records.feed(desktop_input.FLAG_NONE, b"\x1b[", 0, stale=False)
+        self.assertFalse(tokenizer.idle())
+
+
+class DesktopOutputFilterTests(unittest.TestCase):
+    def passes(self, data, **options):
+        self.assertEqual(desktop_output._OutputFilter(**options).feed(data), data)
+
+    def drops(self, data, kept=b"", **options):
+        self.assertEqual(desktop_output._OutputFilter(**options).feed(data), kept)
+
+    def test_plain_text_and_permitted_c0_pass(self):
+        self.passes(b"model picker\r\n\tok\x08")
+        self.passes("café 海".encode())
+
+    def test_c0_del_and_raw_c1_are_dropped(self):
+        for byte in (*range(0x00, 0x08), 0x0B, 0x0C, *range(0x0E, 0x1B), *range(0x1C, 0x20), 0x7F):
+            with self.subTest(byte=byte):
+                self.drops(b"a" + bytes((byte,)) + b"b", b"ab")
+        for byte in (0x80, 0x85, 0x8D, 0x9A):
+            with self.subTest(byte=byte):
+                self.drops(b"a" + bytes((byte,)) + b"b", b"ab")
+
+    def test_c1_introducers_consume_their_whole_sequence(self):
+        self.drops(b"a\x9b2Jb", b"ab")
+        self.drops(b"a\x9b?1049hb", b"ab")
+        self.drops(b"a\x9d52;c;SGVsbG8=\x07b", b"ab")
+        self.drops(b"a\x90q\x9cb", b"ab")
+        self.drops(b"a\x9fpayload\x1b\\b", b"ab")
+
+    def test_excluded_scalars_and_invalid_utf8(self):
+        for scalar in ("\u0085", "\u009b", " ", " ", "؜", "‎", "‮", "⁦", "⁩"):
+            with self.subTest(scalar=hex(ord(scalar))):
+                self.drops(f"a{scalar}b".encode(), b"ab")
+        fffd = "�".encode()
+        self.drops(b"a\xc0\xafb", b"a" + fffd + fffd + b"b")  # Overlong.
+        self.drops(b"a\xed\xa0\x80b", b"a" + fffd + fffd + b"b")  # Surrogate; the raw 0x80 is C1.
+        self.drops(b"a\xe2\x82b", b"a" + fffd + b"b")  # Truncated, then a new character.
+
+    def test_utf8_split_across_reads(self):
+        stream = desktop_output._OutputFilter()
+        self.assertEqual(stream.feed(b"\xe6\xb5"), b"")
+        self.assertEqual(stream.feed(b"\xb7!"), "海!".encode())
+
+    def test_allowed_csi(self):
+        for sequence in (b"A", b"3B", b"C", b"D", b"E", b"2F", b"10G", b"5;7H", b"H", b"1;1f", b"4d", b"J",
+                         b"2J", b"1K", b"X", b"3L", b"M", b"@", b"2P", b"1;24r", b"r",
+                         b"?25h", b"?25l", b"?1049h", b"?1049l", b"?25;1049h"):
+            with self.subTest(sequence=sequence):
+                self.passes(_DESKTOP_CSI + sequence)
+
+    def test_dropped_csi(self):
+        for sequence in (b"3J", b"9K", b"6n", b"5n", b"c", b">c", b"=c", b"?2004h", b"?25;2004l",
+                         b"?1049;2026h", b"?1000h", b"?1006h", b"?1004h", b"?2026h", b"?6h", b"20h",
+                         b"?1h", b">u", b"<u", b"=1u", b"?u", b">4;1m", b"?$p", b"1 q", b"!p", b"2*x",
+                         b"0 @", b"18t", b"b", b"1;2:3H", b"?h", b"?25:1h", b"99999999999A"):
+            with self.subTest(sequence=sequence):
+                self.drops(b"<" + _DESKTOP_CSI + sequence + b">", b"<>")
+
+    def test_private_relay_mode_keeps_the_primary_screen(self):
+        self.drops(_DESKTOP_CSI + b"?1049h" + b"reply", b"reply", private_modes=desktop_output._RELAY_PRIVATE_MODES)
+        self.passes(_DESKTOP_CSI + b"?25l", private_modes=desktop_output._RELAY_PRIVATE_MODES)
+
+    def test_sgr_conceal_is_dropped_but_colour_operands_are_not_selectors(self):
+        for sequence in (b"m", b"0m", b"1;31m", b"38;5;8m", b"48;5;8m", b"38:5:8m", b"38;2;0;8;16m",
+                         b"38:2:0:8:16m", b"38:2::0:8:16m", b"1;38;5;8;4m", b"39;49m"):
+            with self.subTest(sequence=sequence):
+                self.passes(_DESKTOP_CSI + sequence)
+        for sequence in (b"8m", b"1;8m", b"8:1m", b"38;5m", b"38;5;8;8m", b"38;2;1;2m", b"38;5;256m",
+                         b"38:5m", b"38:9:1m", b"4:3m", b"58;5;1m", b"38;7;1m", b"38:2:1:2:3:4:5m"):
+            with self.subTest(sequence=sequence):
+                self.drops(b"<" + _DESKTOP_CSI + sequence + b">", b"<>")
+
+    def test_escape_sequences(self):
+        self.passes(b"\x1b7x\x1b8")
+        for sequence in (b"\x1bc", b"\x1b(B", b"\x1b)0", b"\x1b=", b"\x1b>", b"\x1bN", b"\x1b#8", b"\x1b%G"):
+            with self.subTest(sequence=sequence):
+                self.drops(b"<" + sequence + b">", b"<>")
+
+    def test_strings_are_discarded_without_spilling(self):
+        for sequence in (b"\x1b]52;c;SGVsbG8=\x07", b"\x1b]0;title\x1b\\", b"\x1b]104\x1b\\",
+                         b"\x1bPq#0;2;0\x1b\\", b"\x1b_Gf=32\x1b\\", b"\x1b^pm\x1b\\", b"\x1bXsos\x1b\\"):
+            with self.subTest(sequence=sequence):
+                self.drops(b"<" + sequence + b">", b"<>")
+        stream = desktop_output._OutputFilter()
+        self.assertEqual(stream.feed(b"<\x1b]0;" + b"x" * 60000), b"<")
+        self.assertEqual(stream.feed(b"y" * 60000 + b"\x07>"), b">")
+        self.drops(b"<\x1bPdata\x07still\x1b\\>", b"<>")  # BEL does not end a DCS.
+
+    def test_oversized_csi_never_spills_as_text(self):
+        stream = desktop_output._OutputFilter()
+        self.assertEqual(stream.feed(b"<" + _DESKTOP_CSI + b"1;" * 3000), b"<")
+        self.assertEqual(stream.feed(b"1;" * 3000 + b"H>"), b">")
+
+    def test_interrupted_sequences(self):
+        self.drops(b"<" + _DESKTOP_CSI + b"2\x18J>", b"<J>")  # CAN aborts; the final is then text.
+        self.drops(b"<" + _DESKTOP_CSI + b"2\x1b[H>", b"<" + _DESKTOP_CSI + b"H>")
+        self.drops(b"<\x1b\x1b7>", b"<\x1b7>")
+
+    def test_sequences_split_across_reads(self):
+        stream = desktop_output._OutputFilter()
+        self.assertEqual(stream.feed(b"a\x1b"), b"a")
+        self.assertEqual(stream.feed(b"[3"), b"")
+        self.assertEqual(stream.feed(b"1mb"), _DESKTOP_CSI + b"31mb")
+
+    def test_read_bound(self):
+        with self.assertRaises(desktop_output.OutputRefused):
+            desktop_output._OutputFilter().feed(b"x" * (desktop_output.MAX_READ + 1))
+
+    def test_numbers_out_of_range_drop(self):
+        self.drops(b"<" + _DESKTOP_CSI + b"?70000h>", b"<>")
+        self.drops(b"<" + _DESKTOP_CSI + b"70000m>", b"<>")
+        self.drops(b"<" + _DESKTOP_CSI + b"1;70000H>", b"<>")
+        self.drops(b"<" + _DESKTOP_CSI + b"1:2:3m>", b"<>")
+        self.drops(b"<" + _DESKTOP_CSI + b"=5H>", b"<>")
+        self.drops(b"<" + _DESKTOP_CSI + b"2 J>", b"<>")
+        self.drops(b"<" + _DESKTOP_CSI + b"38m>", b"<>")
+        self.drops(b"<\x1b( !B>", b"<>")  # Further intermediates stay inside the designation.
+
+    def test_escape_edge_bytes(self):
+        self.drops(b"<\x1b\x18>", b"<>")
+        self.drops(b"<\x1b\x01>", b"<")  # The C0 is dropped and '>' ends the escape.
+        self.drops(b"<\x1b\x85>", b"<>")
+        self.drops(b"<\x1b(\x01B>", b"<>")
+        self.drops(b"<\x1b(\x1f>", b"<")
+        self.drops(b"<" + _DESKTOP_CSI + b"\x1a>", b"<>")
+        self.drops(b"<" + _DESKTOP_CSI + b"1\x01H>", b"<" + _DESKTOP_CSI + b"1H>")
+        self.drops(b"<" + _DESKTOP_CSI + b"1\x85>", b"<>")
+        self.drops(b"<" + _DESKTOP_CSI + b"1 \x7f>", b"<")  # DEL never ends the sequence; nothing spills.
+        self.drops(b"<\x1b]x\x1bx\x18>", b"<>")
+        self.drops(b"<\x9b1\x18H>", b"<H>")
+        self.drops(b"<\x90x\x9c\xa0>", b"<" + "\ufffd".encode() + b">")
+
+    def test_phase_filters_are_fresh_and_masked(self):
+        picker = desktop_output.output_filter_for(desktop_output.PICKER)
+        self.assertEqual(picker.feed(_DESKTOP_CSI + b"?1049h"), _DESKTOP_CSI + b"?1049h")
+        self.assertEqual(picker.feed(b"\x1b["), b"")
+        worker = desktop_output.output_filter_for(desktop_output.WORKER_VIEW)
+        self.assertEqual(worker.feed(b"1mx"), b"1mx")  # No carried prefix from the picker filter.
+        self.assertEqual(worker.feed(_DESKTOP_CSI + b"?1049h" + _DESKTOP_CSI + b"?25l"), _DESKTOP_CSI + b"?25l")
+        self.assertIsNot(desktop_output.output_filter_for(desktop_output.PICKER), picker)
+        for phase in ("stabilization", "composer", "done", ""):
+            with self.subTest(phase=phase):
+                self.assertIsNone(desktop_output.output_filter_for(phase))
+
+    def test_refusal_carries_no_output(self):
+        for data in (bytearray(b"x"), "x"):
+            with self.subTest(kind=type(data).__name__), self.assertRaises(desktop_output.OutputRefused) as caught:
+                desktop_output._OutputFilter().feed(data)
+            self.assertEqual(str(caught.exception), "ordinary_desktop_output_refused")
+
+
+class _DesktopSession:
+    """Feeds records with strictly advancing receipt samples."""
+
+    def __init__(self, epoch=1, floor=1000):
+        self.interaction = desktop_interaction._ForegroundInteraction(epoch=epoch, prompt=text_delivery._PROMPT, floor=floor)
+        self.now = floor
+        self.epoch = epoch
+
+    def tick(self, step=1):
+        self.now += step
+        return self.now
+
+    def send(self, raw, flags=_DESKTOP_NONE, *, epoch=None, step=1):
+        return self.interaction.on_input(self.epoch if epoch is None else epoch, flags, raw, self.tick(step))
+
+    def enter(self, **options):
+        return self.send(b"\r", _DESKTOP_SOLO, **options)
+
+    def expire(self, step=_DESKTOP_ESC_NS):
+        return self.interaction.on_expiry(self.tick(step))
+
+    def to_composer(self, epoch=2):
+        self.enter()
+        self.interaction.begin_stabilization()
+        self.interaction.begin_composer_reset()
+        self.interaction.begin_composer(epoch)
+        self.epoch = epoch
+
+    def to_enter(self):
+        self.to_composer()
+        self.send(text_delivery._PROMPT)
+        self.interaction.draft_frame_sent()
+        self.interaction.draft_acked()
+
+
+class DesktopPickerRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.session = _DesktopSession()
+
+    def test_keys_are_forwarded_in_order_and_coalesced(self):
+        self.assertEqual(self.session.send(b"ab\x1b[B\x1bOP\x7f\r"), (desktop_interaction.Forward(b"ab\x1b[B\x1bOP\x7f\r"),))
+
+    def test_paste_is_forwarded_without_brackets_and_line_breaks(self):
+        self.assertEqual(self.session.send(b"x\x1b[200~a\r\nb\x1b[201~y"), (desktop_interaction.Forward(b"xa  by"),))
+
+    def test_replies_and_other_controls_are_never_forwarded(self):
+        self.assertEqual(self.session.send(b"\x1b[12;40R\x1b]11;rgb:0/0/0\x07\t\x00\n\xc2\x85"), ())
+        self.assertEqual(self.session.send(b"a\x1b[?62c\tb"), (desktop_interaction.Forward(b"ab"),))
+
+    def test_qualifying_enter_is_a_gesture_candidate(self):
+        moment = self.session.now + 1
+        self.assertEqual(self.session.enter(), (desktop_interaction.PickerEnter(moment),))
+        self.assertEqual(self.session.interaction.stage, desktop_interaction.Stage.PICKER)  # Until the gesture check passes.
+        self.assertEqual(self.session.send(b"\r\r"), (desktop_interaction.Forward(b"\r\r"),))
+
+    def test_ctrl_c_is_a_controlled_refusal_that_closes_the_session(self):
+        # Proof 1 (a): a current-epoch Ctrl-C in PICKER.
+        for byte in (b"\x03", b"\x04", b"\x1c", b"\x1a"):
+            session = _DesktopSession()
+            with self.subTest(byte=byte), _refused(self, "cancel"):
+                session.send(b"ab" + byte)
+            self.assertEqual(session.interaction.stage, desktop_interaction.Stage.CLOSED)
+            self.assertFalse(session.interaction.idle())
+            self.assertIsNone(session.interaction.escape_deadline())
+            with _refused(self, "closed"):
+                session.send(b"a")
+            with _refused(self, "closed"):
+                session.expire()
+            with _refused(self, "closed"):
+                session.interaction.begin_stabilization()
+
+    def test_lone_escape_goes_to_stock_only_after_50ms(self):
+        self.assertEqual(self.session.send(b"\x1b"), ())
+        start = self.session.now
+        self.assertEqual(self.session.interaction.escape_deadline(), start + _DESKTOP_ESC_NS)
+        self.assertEqual(self.session.expire(_DESKTOP_ESC_NS - 1), ())
+        self.assertEqual(self.session.expire(1), (desktop_interaction.Forward(b"\x1b"),))
+        self.assertIsNone(self.session.interaction.escape_deadline())
+        self.assertEqual(self.session.expire(1), ())
+
+    def test_escape_continuation_within_50ms_is_one_key(self):
+        self.assertEqual(self.session.send(b"\x1b"), ())
+        self.assertEqual(self.session.send(b"[A", step=_DESKTOP_ESC_NS - 1), (desktop_interaction.Forward(b"\x1b[A"),))
+        self.assertEqual(self.session.expire(), ())
+
+    def test_continuation_fed_before_the_expiry_check_continues(self):
+        self.session.send(b"\x1b")
+        # Readable before t0 + 50 ms, read at the expiry poll: fed first by the manager.
+        self.assertEqual(self.session.send(b"[A", step=_DESKTOP_ESC_NS + 3), (desktop_interaction.Forward(b"\x1b[A"),))
+        self.assertEqual(self.session.expire(1), ())
+
+    def test_suffix_after_a_resolved_escape_reaches_stock_as_keys(self):
+        self.session.send(b"\x1b")
+        self.assertEqual(self.session.expire(), (desktop_interaction.Forward(b"\x1b"),))
+        self.assertEqual(self.session.send(b"[A"), (desktop_interaction.Forward(b"[A"),))
+
+    def test_split_device_reply_never_spills(self):
+        for index, byte in enumerate(b"\x1b[?62;22c"):
+            self.assertEqual(self.session.send(bytes((byte,)), step=1), ())
+        self.assertTrue(self.session.interaction.idle())
+        self.assertEqual(self.session.expire(), ())
+
+    def test_an_oversized_paste_is_refused_at_its_drain_deadline_without_more_input(self):
+        # The manager wakes at next_deadline() with nothing readable; the refusal never waits for P.
+        session = _DesktopSession(floor=1)
+        self.assertEqual(session.interaction.on_input(1, _DESKTOP_NONE, b"\x1b[200~" + b"a" * 513, 2), ())
+        self.assertIsNone(session.interaction.escape_deadline())
+        deadline = session.interaction.next_deadline()
+        self.assertEqual(deadline, 2 + desktop_input.DRAIN_SECONDS_NS)
+        self.assertEqual(session.interaction.on_expiry(deadline - 1), ())
+        with _refused(self, "paste"):
+            session.interaction.on_expiry(deadline)
+        self.assertIsNone(session.interaction.next_deadline())
+
+    def test_next_deadline_matches_the_escape_deadline_for_a_lone_escape(self):
+        self.session.send(b"\x1b")
+        self.assertEqual(self.session.interaction.next_deadline(), self.session.interaction.escape_deadline())
+
+    def test_escape_and_a_new_escape_in_one_record(self):
+        self.assertEqual(self.session.send(b"\x1b\x1b"), (desktop_interaction.Forward(b"\x1b"),))
+        first = self.session.interaction.escape_deadline()
+        self.assertEqual(self.session.expire(), (desktop_interaction.Forward(b"\x1b"),))
+        self.session.send(b"\x1b")
+        self.assertNotEqual(self.session.interaction.escape_deadline(), first)
+
+
+class DesktopInteractionRecordTests(unittest.TestCase):
+    def test_stale_epoch_records_are_context_only(self):
+        session = _DesktopSession()
+        session.to_composer(epoch=2)
+        self.assertEqual(session.send(b"\x03\r", epoch=1), ())
+        self.assertEqual(session.send(b"\r", _DESKTOP_SOLO, epoch=1), ())
+        self.assertEqual(session.interaction.stage, desktop_interaction.Stage.EDIT)
+
+    def test_a_stale_prefix_refuses_before_fresh_input(self):
+        session = _DesktopSession()
+        session.to_composer(epoch=2)
+        session.send(b"\x1b[200~Reply", epoch=1)
+        with _refused(self, "stale"):
+            session.send(b" with exactly: ok\x1b[201~")
+        self.assertEqual(session.interaction.stage, desktop_interaction.Stage.CLOSED)
+
+    def test_a_stale_lone_escape_refuses_at_expiry(self):
+        session = _DesktopSession()
+        session.to_composer(epoch=2)
+        session.send(b"\x1b", epoch=1)
+        with _refused(self, "stale"):
+            session.expire()
+
+    def test_startup_epoch_records_are_context_only(self):
+        session = _DesktopSession()
+        self.assertEqual(session.send(b"\x03ab", epoch=0), ())
+        self.assertEqual(session.send(b"\r", _DESKTOP_SOLO, epoch=0), ())
+        session.send(b"\x1b[?62", epoch=0)
+        with _refused(self, "stale"):
+            session.send(b";22c")
+
+    def test_epochs_outside_the_known_range_refuse(self):
+        for epoch in (-1, 2, 2 ** 32, True, 1.0):
+            session = _DesktopSession()
+            with self.subTest(epoch=epoch), _refused(self, "epoch"):
+                session.send(b"a", epoch=epoch)
+
+    def test_receipt_samples_strictly_advance(self):
+        session = _DesktopSession(floor=1000)
+        with _refused(self, "clock"):
+            session.interaction.on_input(1, _DESKTOP_NONE, b"a", 1000)
+        session = _DesktopSession(floor=1000)
+        session.interaction.on_input(1, _DESKTOP_NONE, b"a", 1001)
+        with _refused(self, "clock"):
+            session.interaction.on_expiry(1001)
+        with _refused(self, "closed"):
+            session.interaction.on_input(1, _DESKTOP_NONE, b"a", 1002)
+        with _refused(self, "clock"):
+            _DesktopSession().interaction.on_input(1, _DESKTOP_NONE, b"a", 1001.5)
+
+    def test_record_flags_and_shape_refuse(self):
+        session = _DesktopSession()
+        with _refused(self, "flags"):
+            session.send(b"x", desktop_input.FLAG_RESERVED_ESC)
+        with _refused(self, "input"):
+            _DesktopSession().send(b"")
+        self.assertEqual(_DesktopSession().send(b"\x1b", desktop_input.FLAG_RESERVED_ESC), ())
+
+    def test_tokenizer_refusal_closes_the_session(self):
+        session = _DesktopSession()
+        with _refused(self, "bound"):
+            session.send(b"\x1b[" + b"1;" * 200)
+        self.assertEqual(session.interaction.stage, desktop_interaction.Stage.CLOSED)
+
+    def test_constructor_checks(self):
+        for options, reason in (({"epoch": 0}, "epoch"), ({"epoch": 2 ** 32}, "epoch"), ({"epoch": True}, "epoch"),
+                                ({"prompt": b""}, "prompt"), ({"prompt": b"x" * 513}, "prompt"),
+                                ({"prompt": b"a\rb"}, "prompt"), ({"prompt": "ok"}, "prompt"),
+                                ({"floor": -1}, "clock"), ({"floor": 1.0}, "clock")):
+            arguments = {"epoch": 1, "prompt": text_delivery._PROMPT, "floor": 0, **options}
+            with self.subTest(options=options), _refused(self, reason):
+                desktop_interaction._ForegroundInteraction(**arguments)
+        self.assertEqual(desktop_interaction._ForegroundInteraction(epoch=2 ** 32 - 1, prompt=b"x" * 512, floor=0).stage,
+                         desktop_interaction.Stage.PICKER)
+
+
+class DesktopStabilizationRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.session = _DesktopSession()
+        self.session.enter()
+        self.session.interaction.begin_stabilization()
+
+    def test_everything_but_cancel_is_dropped(self):
+        self.assertEqual(self.session.send(b"ab\x1b[A\x1b[200~x\x1b[201~\t"), ())
+        self.assertEqual(self.session.enter(), ())
+        self.session.interaction.begin_composer_reset()
+        self.assertEqual(self.session.send(b"ab"), ())
+        self.assertEqual(self.session.enter(), ())
+
+    def test_cancel_in_stabilization_and_reset_refuses_at_once(self):
+        with _refused(self, "cancel"):
+            self.session.send(b"a\x03")
+        session = _DesktopSession()
+        session.enter()
+        session.interaction.begin_stabilization()
+        session.interaction.begin_composer_reset()
+        with _refused(self, "cancel"):
+            session.send(b"\x1c")
+
+    def test_a_picker_escape_resolving_in_stabilization_is_dropped(self):
+        session = _DesktopSession()
+        session.send(b"\x1b")
+        # The Esc must resolve first: stabilization needs an idle tokenizer.
+        with _refused(self, "stage"):
+            session.interaction.begin_stabilization()
+        session = _DesktopSession()
+        session.enter()
+        session.interaction.begin_stabilization()
+        session.send(b"\x1b")
+        self.assertEqual(session.expire(), ())
+
+    def test_a_pending_escape_never_crosses_a_routing_change(self):
+        # Each routing change refuses while an Esc is pending, so an Esc always resolves in
+        # the phase it arrived in and can never become a composer Cancel or a picker key late.
+        session = _DesktopSession()
+        session.to_composer()
+        session.send(text_delivery._PROMPT + b"\x1b")
+        with _refused(self, "pending"):
+            session.interaction.draft_frame_sent()
+        session = _DesktopSession()
+        session.to_composer()
+        session.send(text_delivery._PROMPT)
+        session.interaction.draft_frame_sent()
+        session.send(b"\x1b")
+        with _refused(self, "pending"):
+            session.interaction.draft_acked()
+        session = _DesktopSession()
+        session.enter()
+        session.interaction.begin_stabilization()
+        session.interaction.begin_composer_reset()
+        session.send(b"\x1b")
+        with _refused(self, "pending"):
+            session.interaction.begin_composer(2)
+
+    def test_composer_needs_an_idle_tokenizer(self):
+        self.session.interaction.begin_composer_reset()
+        self.session.send(b"\x1b[")
+        with _refused(self, "pending"):
+            self.session.interaction.begin_composer(2)
+
+    def test_composer_needs_a_newer_epoch(self):
+        self.session.interaction.begin_composer_reset()
+        with _refused(self, "epoch"):
+            self.session.interaction.begin_composer(1)
+
+    def test_stage_order_is_enforced(self):
+        for call in ("begin_stabilization", "begin_composer", "draft_frame_sent", "draft_acked"):
+            session = _DesktopSession()
+            session.enter()
+            session.interaction.begin_stabilization()
+            with self.subTest(call=call), _refused(self, "stage"):
+                method = getattr(session.interaction, call)
+                method(2) if call == "begin_composer" else method()
+        session = _DesktopSession()
+        with _refused(self, "stage"):
+            session.interaction.begin_composer_reset()
+        session = _DesktopSession()
+        session.send(b"\x1b[")
+        with _refused(self, "stage"):
+            session.interaction.begin_stabilization()
+
+
+class DesktopComposerEditRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.session = _DesktopSession()
+        self.session.to_composer()
+
+    def test_typed_prefix_echoes_and_completes(self):
+        self.assertEqual(self.session.send(b"Rep"), (desktop_interaction.DraftEcho(b"Rep"),))
+        self.assertEqual(self.session.send(b"\x7f\x7f"), (desktop_interaction.DraftEcho(b"R"),))
+        moment = self.session.now + 1
+        self.assertEqual(self.session.send(text_delivery._PROMPT[1:]), (desktop_interaction.DraftReady("replace", moment),))
+        self.assertEqual(self.session.interaction.stage, desktop_interaction.Stage.DRAFTED)
+
+    def test_backspace_on_an_empty_draft_changes_nothing(self):
+        self.assertEqual(self.session.send(b"\x7f"), ())
+        self.assertEqual(self.session.send(b"R\x7f\x7f"), (desktop_interaction.DraftEcho(b""),))
+
+    def test_exact_paste_completes_once(self):
+        moment = self.session.now + 1
+        self.assertEqual(self.session.send(b"\x1b[200~" + text_delivery._PROMPT + b"\x1b[201~"), (desktop_interaction.DraftReady("paste", moment),))
+
+    def test_qualifying_cr_before_the_ack_is_discarded(self):
+        self.assertEqual(self.session.enter(), ())
+        self.session.send(b"Re")
+        self.assertEqual(self.session.enter(), ())
+        self.assertEqual(self.session.interaction.stage, desktop_interaction.Stage.EDIT)
+
+    def test_divergence_and_forbidden_input_refuse(self):
+        for raw in (b"x", b"Rx", b"R\r", b"R\t", b"\x1b[A", b"\x1bx", b"\x1b[200~Reply\x1b[201~",
+                    b"\x1b[200~" + text_delivery._PROMPT + b"\r\x1b[201~", b"R\x1b[200~" + text_delivery._PROMPT + b"\x1b[201~", "é".encode()):
+            session = _DesktopSession()
+            session.to_composer()
+            with self.subTest(raw=raw), _refused(self, "composer"):
+                session.send(raw)
+            self.assertEqual(session.interaction.stage, desktop_interaction.Stage.CLOSED)
+
+    def test_input_after_the_draft_completes_in_the_same_record_refuses(self):
+        with _refused(self, "composer"):
+            self.session.send(text_delivery._PROMPT + b"x")
+
+    def test_cancel_and_escape_refuse_in_the_composer(self):
+        with _refused(self, "cancel"):
+            self.session.send(b"Re\x03")
+        session = _DesktopSession()
+        session.to_composer()
+        session.send(b"Re\x1b")
+        with _refused(self, "cancel"):
+            session.expire()
+
+    def test_escape_continuation_in_the_composer_is_a_key(self):
+        self.session.send(b"\x1b")
+        with _refused(self, "composer"):
+            self.session.send(b"[A", step=_DESKTOP_ESC_NS - 1)
+
+    def test_replies_are_dropped_in_the_composer(self):
+        self.assertEqual(self.session.send(b"\x1b[12;40R"), ())
+        self.assertEqual(self.session.send(b"R\x1b[0n"), (desktop_interaction.DraftEcho(b"R"),))
+
+
+class DesktopComposerDraftRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.session = _DesktopSession()
+        self.session.to_composer()
+        self.session.send(text_delivery._PROMPT)
+
+    def test_quiet_case_makes_a_fresh_cr_after_the_ack_eligible(self):
+        interaction = self.session.interaction
+        self.assertEqual(self.session.enter(), ())  # Before the frame: discarded.
+        interaction.draft_frame_sent()
+        self.assertEqual(self.session.enter(), ())  # Before the ACK: discarded, never counted.
+        interaction.draft_acked()
+        moment = self.session.now + 1
+        self.assertEqual(self.session.enter(), (desktop_interaction.ComposerEnter(moment),))
+        self.assertEqual(interaction.stage, desktop_interaction.Stage.LATCHED)
+        with _refused(self, "latched"):
+            self.session.enter()
+        self.assertEqual(interaction.stage, desktop_interaction.Stage.CLOSED)
+
+    def test_latched_expiry_does_nothing(self):
+        self.session.interaction.draft_frame_sent()
+        self.session.interaction.draft_acked()
+        self.session.enter()
+        self.assertEqual(self.session.expire(), ())
+
+    def test_any_other_token_before_the_ack_refuses(self):
+        for prepare, raw in ((False, b"x"), (True, b"x"), (True, b"\x7f"), (False, b"\x1b[200~a\x1b[201~")):
+            session = _DesktopSession()
+            session.to_composer()
+            session.send(text_delivery._PROMPT)
+            if prepare:
+                session.interaction.draft_frame_sent()
+            with self.subTest(prepare=prepare, raw=raw), _refused(self, "composer"):
+                session.send(raw)
+
+    def test_a_pending_prefix_refuses_the_tagged_frame(self):
+        for raw in (b"\x1b[", b"\x1b[200~abc", b"\x1b"):
+            session = _DesktopSession()
+            session.to_composer()
+            session.send(text_delivery._PROMPT)
+            session.send(raw)
+            with self.subTest(raw=raw), _refused(self, "pending"):
+                session.interaction.draft_frame_sent()
+
+    def test_a_head_before_the_ack_with_its_tail_after_refuses(self):
+        self.session.interaction.draft_frame_sent()
+        self.session.send(b"\x1b[")
+        with _refused(self, "pending"):
+            self.session.interaction.draft_acked()
+
+    def test_only_enter_is_accepted_after_the_ack(self):
+        for raw in (b"x", b"\r\r", b"\x1b[A", b"\x1b[200~x\x1b[201~"):
+            session = _DesktopSession()
+            session.to_enter()
+            with self.subTest(raw=raw), _refused(self, "composer"):
+                session.send(raw)
+        session = _DesktopSession()
+        session.to_enter()
+        self.assertEqual(session.send(b"\x1b[0n"), ())
+        with _refused(self, "cancel"):
+            session.send(b"\x04")
+
+    def test_escape_after_the_ack_is_cancel(self):
+        session = _DesktopSession()
+        session.to_enter()
+        session.send(b"\x1b")
+        with _refused(self, "cancel"):
+            session.expire()
+
+
+class DesktopActionCoalesceTests(unittest.TestCase):
+    def test_only_adjacent_forwards_and_echoes_merge(self):
+        self.assertEqual(desktop_interaction._coalesce([desktop_interaction.Forward(b"a"), desktop_interaction.PickerEnter(1), desktop_interaction.Forward(b"b"), desktop_interaction.Forward(b"c")]),
+                         (desktop_interaction.Forward(b"a"), desktop_interaction.PickerEnter(1), desktop_interaction.Forward(b"bc")))
+        self.assertEqual(desktop_interaction._coalesce([desktop_interaction.DraftEcho(b"a"), desktop_interaction.DraftEcho(b"ab"), desktop_interaction.DraftReady("replace", 2)]),
+                         (desktop_interaction.DraftReady("replace", 2),))
+        self.assertEqual(desktop_interaction._coalesce([desktop_interaction.DraftEcho(b"a"), desktop_interaction.DraftEcho(b"ab")]), (desktop_interaction.DraftEcho(b"ab"),))
+
+
+class _JoinLockstep:
+    """One in-memory SEQPACKET wire between the client and the manager, and one baton.
+
+    Exactly one side runs at a time. A side hands the baton over only when it has nothing to
+    read, so when it gets the baton back with nothing new, the other side is idle too and the
+    waiting side's own clock decides what happens next. Records keep their exact bytes."""
+
+    def __init__(self):
+        self.cond = Condition()
+        self.turn = "client"
+        self.done = set()
+        self.to_client = []
+        self.to_manager = []
+        self.client_closed = False
+
+    @staticmethod
+    def _other(side):
+        return "manager" if side == "client" else "client"
+
+    def hand_over(self, side):
+        with self.cond:
+            if self._other(side) in self.done:
+                return
+            self.turn = self._other(side)
+            self.cond.notify_all()
+            if not self.cond.wait_for(lambda: self.turn == side, timeout=60):
+                raise AssertionError("desktop join stalled")
+
+    def wait_first(self, side):
+        with self.cond:
+            if not self.cond.wait_for(lambda: self.turn == side, timeout=60):
+                raise AssertionError("desktop join never started")
+
+    def finish(self, side):
+        with self.cond:
+            self.done.add(side)
+            self.turn = self._other(side)
+            self.cond.notify_all()
+
+
+class _JoinedPeer:
+    """The manager's peer and pane wait over the shared wire, mixed into queue's injected picker.
+
+    The harness's seeded START and synthesized ACKs are disabled: the actual client's records
+    arrive on the wire. `pane_outputs` counts the pane reads offered before the manager idles."""
+
+    start = None  # Replaced by the client's real START.
+
+    def __init__(self, wire):
+        self.wire = wire
+        self.pane_outputs = 1
+        self.display = None
+        super().__init__()
+
+    def _pull(self):
+        self.frames[:] = [frame for frame in self.frames if frame is not None]
+        while self.wire.to_manager:
+            self.frames.append(self.wire.to_manager.pop(0))
+
+    def _await_frames(self):
+        self._pull()
+        if not self.frames:
+            self.wire.hand_over("manager")
+            self._pull()
+        if not self.frames and (self.wire.client_closed or "client" in self.wire.done):
+            self.live = False
+            self.frames.append(b"")  # The client closed its end: a SEQPACKET end of stream.
+
+    def empty(self):
+        self._pull()
+        return not self.frames
+
+    def receive(self, size, cutoff):
+        self._await_frames()
+        self.received.append((size, cutoff))
+        return self.frames.pop(0)
+
+    def send(self, raw, cutoff):
+        if raw[1] == 2:
+            self.u2.assertFalse(self.u2.slot.fence.locked())
+            self.display = bytes(raw)  # The harness clears outbound after bootstrap.
+        else:
+            self.caps.append(cutoff)
+        if raw[1] == 18:
+            self.resets.append(raw[2])
+        self.outbound.append(raw)
+        self.wire.to_client.append(bytes(raw))
+        return len(raw)
+
+    def connected(self):
+        if self.wire.client_closed:
+            self.live = False
+        return self.live
+
+    def wait(self, master, limit):
+        self.u2.assertIs(master, self.created.master)
+        self._pull()
+        if not self.frames and self.pane_outputs:
+            self.pane_outputs -= 1
+            return "output"
+        if not self.frames:
+            self._await_frames()
+        if self.frames:
+            return "input"
+        self.now = limit
+        return "timer"
+
+
+_JOINED_PICKER = []
+
+
+def _joined_picker(wire):
+    """Queue's injected picker bound to the shared wire. The class is made on first use, because
+    the reader test module imports this module as its fixture while it loads."""
+    if not _JOINED_PICKER:
+        from tests import test_ordinary_discovery_reader as reader_tests
+
+        _JOINED_PICKER.append(type("_JoinedPicker", (_JoinedPeer, reader_tests._InjectedPicker), {}))
+    return _JOINED_PICKER[0](wire)
+
+
+class _JoinedClient:
+    """AGY's fake OS for the actual client, bridged to the same wire. When the picker rows first
+    reach the terminal, `script` runs (a key, a signal or a hostile record). Later terminal reads
+    are released one at a time, each after the previous INPUT record is sent."""
+
+    def __init__(self, wire, script, reads, resize, rows):
+        self.wire, self.script, self.reads, self.resize, self.rows = wire, script, list(reads), resize, rows
+        self.started = []
+        self.fake = fake = catalog_tests._FakeDesktopOS()
+        fake.time_step_ns = 30_000_000
+        self._write = fake.write_fd
+        fake.on_send_seqpacket, fake.on_recv_seqpacket = self._on_send, self._on_recv
+        fake.on_poll_fds, fake.on_socket_status = self._on_poll, self._on_status
+        fake.on_close_socket, fake.write_fd = self._on_close, self._on_write
+
+    def _pull(self):
+        while self.wire.to_client:
+            self.fake.recv_queue.append((self.wire.to_client.pop(0), False, 0))
+
+    def _await_records(self):
+        self._pull()
+        if not self.fake.recv_queue and not self.fake.tty_read_queue:
+            self.wire.hand_over("client")
+            self._pull()
+
+    def _on_send(self, _fake, data):
+        self.wire.to_manager.append(bytes(data))
+        if data[1] == 0x14 and self.reads:
+            self.fake.tty_read_queue.append(self.reads.pop(0))
+
+    def _on_recv(self, _fake, _size):
+        if not self.fake.recv_queue:
+            self._await_records()
+
+    def _on_poll(self, _fake, fd_events, _timeout):
+        sock = self.fake._sock.fileno()
+        if any(fd == sock and events & select.POLLIN for fd, events in fd_events):
+            self._await_records()
+
+    def _on_status(self, _fake):
+        self._pull()
+        return select.POLLIN if self.fake.recv_queue else 0
+
+    def _on_close(self, _fake):
+        self.wire.client_closed = True
+
+    def _on_write(self, fd, data):
+        written = self._write(fd, data)
+        if not self.started and self.rows in bytes(data):
+            self.started.append(True)
+            if self.resize is not None:
+                self.fake.winsize = self.resize
+                self.fake.signal_handlers[signal.SIGWINCH](signal.SIGWINCH, None)
+            self.script(self.fake, self.wire, self.reads)
+        return written
+
+
+def _run_joined_manager(wire, box):
+    try:
+        wire.wait_first("manager")
+        box["picker"] = picker = _joined_picker(wire)
+        box["settlement"] = picker.run()
+    except BaseException as error:  # Reported and checked on the test thread.
+        box["error"] = error
+    finally:
+        wire.finish("manager")
+
+
+class DesktopProof1JoinTests(unittest.TestCase):
+    """The actual client and the actual manager, joined over exact wire records.
+
+    Injected: the client's OS and terminal (AGY's fake), and the manager's deposit, supervisor,
+    pane and clock (queue's harness). No terminal, signal, process, account or native operation,
+    and no FINAL is produced: the picker refusal has no FINAL producer yet."""
+
+    def _join(self, script, *, tty=(), resize=None):
+        wire, box = _JoinLockstep(), {}
+        joined = _JoinedClient(wire, script, tty, resize, b"google")
+        thread = Thread(target=_run_joined_manager, args=(wire, box), daemon=True)
+        thread.start()
+        outcome = desktop_client.DesktopEntryOutcome()
+        try:
+            code = desktop_client.run_desktop_entry(
+                (), os_port=joined.fake, lifecycle_driver=desktop_client.run_interactive_client_session,
+                outcome=outcome)
+        finally:
+            wire.finish("client")
+            thread.join(60)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(joined.started, [True])
+        picker = box["picker"]
+        self._check_common(picker, joined.fake, outcome, code)
+        return code, outcome, joined.fake, picker, box.get("error")
+
+    def _check_common(self, picker, fake, outcome, code):
+        picker.prepare.assert_not_called()
+        picker.submit.assert_not_called()
+        self.assertIsNone(picker.session.final_disposition)
+        self.assertEqual(picker.events, ["take", "create", "abort"])
+        self.assertEqual(picker.session.pane.state, "aborted")
+        self.assertIs(picker.session.pane.settlement, picker.settlement)
+        self.assertNotIn(4, [record[1] for record in picker.outbound])  # No FINAL from any path.
+        written = b"".join(fake.tty_writes)
+        self.assertIn(picker.pane_output, written)  # Every unfiltered row reached the terminal.
+        self.assertTrue(written.endswith(desktop_client.EXIT_RESET_BYTES))
+        self.assertNotIn(desktop_client.STATUS_REFUSED_BYTES, written)
+        self.assertNotIn(desktop_client.STATUS_DELIVERED_BYTES, written)
+        self.assertEqual(outcome.restore_outcome, "done")
+        self.assertEqual(len(fake.termios_history), 2)  # Raw entry and one restore.
+        self.assertEqual(fake.open_fds, {0, 1, 2})
+        self.assertEqual(fake.wakeup_fd, -1)
+        self.assertEqual(outcome.locked_exit_code, code)
+        ack = desktop_client.build_ack_packet(desktop_client.parse_display_packet(picker.display))
+        self.assertEqual(fake.sent_records[:3], [
+            desktop_client.START_RECORD, ack, desktop_client.build_render_ack_record(0, 1, 24, 80)])
+
+    @staticmethod
+    def _ctrl_c(fake, _wire, _reads):
+        fake.tty_read_queue.append(b"\x03")
+
+    def test_proof1_a_ctrl_c_is_a_verified_refusal_through_done(self):
+        code, outcome, fake, picker, error = self._join(self._ctrl_c)
+        self.assertIsNone(error)
+        self.assertEqual(picker.session.exchange.reason, "tokenizer-cancel")
+        self.assertEqual(picker.link.phase, "picker-refused")
+        self.assertEqual(picker.resets, [1, 5])
+        self.assertEqual([record[1] for record in picker.outbound], [18, 16, 17, 18, 16])
+        self.assertEqual(picker.outbound[-1][2], 4)  # PHASE(DONE), epoch 2.
+        self.assertEqual(picker.outbound[-1][4:8], (2).to_bytes(4, "big"))
+        self.assertEqual(picker.keys, [])  # Ctrl-C is never forwarded to the stock pane.
+        self.assertEqual(fake.sent_records[3:], [
+            desktop_client.build_input_record(1, desktop_client.INPUT_FLAG_NONE, b"\x03"),
+            desktop_client.build_render_ack_record(1, 2, 24, 80)])
+        # Without FINAL the client waits out PHASE(DONE) and exits refused with no status line.
+        self.assertEqual(code, desktop_client.EXIT_REFUSED)
+        self.assertFalse(outcome.close_failed or outcome.status_write_failed)
+
+    def test_proof1_b_sigtstp_closes_the_channel_first_and_the_manager_aborts(self):
+        def suspend(fake, _wire, _reads):
+            fake.signal_handlers[signal.SIGTSTP](signal.SIGTSTP, None)
+
+        code, outcome, fake, picker, error = self._join(suspend)
+        self.assertIsInstance(error, ProviderIntegrityError)
+        self.assertTrue(picker.session.exchange.lost)
+        self.assertEqual(picker.resets, [1])  # No exit reset is sent to a closed peer.
+        self.assertEqual([record[1] for record in picker.outbound], [18, 16, 17])
+        self.assertEqual(picker.link.phase, "picker")
+        self.assertEqual(len(fake.sent_records), 3)  # Nothing is sent after the signal.
+        self.assertEqual(code, 128 + signal.SIGTSTP)
+        self.assertEqual(outcome.reset_outcome, "complete")
+
+    def test_proof1_c_direct_user_cancel_in_picker_is_an_invalid_record(self):
+        def hostile(_fake, wire, _reads):
+            wire.to_manager.append(desktop_client.build_cancel_record(desktop_client.CANCEL_USER))
+
+        code, _outcome, fake, picker, error = self._join(hostile)
+        self.assertIsInstance(error, ProviderIntegrityError)
+        self.assertEqual(picker.session.exchange.reason, "invalid-user-cancel")
+        self.assertFalse(picker.session.exchange.lost)
+        self.assertEqual(picker.resets, [1])
+        self.assertEqual([record[1] for record in picker.outbound], [18, 16, 17])
+        self.assertEqual(len(fake.sent_records), 3)
+        self.assertEqual(code, desktop_client.EXIT_REFUSED)  # The client ends at its own deadline.
+
+    def test_picker_resize_reaches_the_pane_and_the_exit_reset_ack(self):
+        code, _outcome, fake, picker, error = self._join(self._ctrl_c, resize=(30, 100))
+        self.assertIsNone(error)
+        self.assertEqual(picker.sizes, [(30, 100)])
+        self.assertEqual(fake.sent_records[3:], [
+            desktop_client.build_resize_record(1, 30, 100),
+            desktop_client.build_input_record(1, desktop_client.INPUT_FLAG_NONE, b"\x03"),
+            desktop_client.build_render_ack_record(1, 2, 30, 100)])
+        self.assertEqual(code, desktop_client.EXIT_REFUSED)
+
+    def test_split_cursor_key_and_quiescent_cr_reach_the_pane_as_keys(self):
+        def keys(fake, _wire, reads):
+            fake.tty_read_queue.append(reads.pop(0))
+
+        code, _outcome, fake, picker, error = self._join(keys, tty=(b"\x1b", b"[A", b"\r", b"\x03"))
+        self.assertIsNone(error)
+        none, solo = desktop_client.INPUT_FLAG_NONE, desktop_client.INPUT_FLAG_SOLO_CR_QUIESCENT
+        self.assertEqual(fake.sent_records[3:7], [
+            desktop_client.build_input_record(1, none, b"\x1b"),
+            desktop_client.build_input_record(1, none, b"[A"),
+            desktop_client.build_input_record(1, solo, b"\r"),
+            desktop_client.build_input_record(1, none, b"\x03")])
+        # The Esc continuation arrived within 50 ms of manager time: one cursor key, never Esc.
+        # The picker Enter has no gesture recognizer in this proof, so it is a key.
+        self.assertEqual(picker.keys, [b"\x1b[A", b"\r"])
+        self.assertEqual(picker.link.phase, "picker-refused")
+        self.assertEqual(code, desktop_client.EXIT_REFUSED)
+
+
+class OrdinaryIssuerForegroundWireTests(unittest.TestCase):
+    """The issuer's six-role wire checks, run opposite the actual client `_ForegroundExchange`.
+
+    All values are inert fixtures and the clock is patched. Nothing here opens a socket, grants
+    authority or produces a terminal or final disposition."""
+
+    BASE = 10_000_000_000
+    FENCE = "f1" * 32
+    CONFIRMATION = "c0" * 32
+    SCOPE = "11" * 32
+    CLIENT_RETIREMENT = "12" * 32
+    ISSUER_RETIREMENT = "13" * 32
+    ACCEPTANCE = "14" * 32
+    CANDIDATE = "15" * 32
+    CUTOFF = BASE + 2_100_000_000
+    MS = 1_000_000
+
+    def setUp(self):
+        self.refused = acquisition.OrdinaryInstalledClientRefused
+        base = self.BASE
+        intent = parse_ordinary_launch_args(())
+        intent_text = encode_ordinary_launch_intent(intent).decode("ascii")
+        approval = parent_entry._EntryApproval(intent, "attempt-fixture", "22" * 32, base + 3_000_000_000, 3, 71)
+        receipt = parent_entry._EntryTransferReceipt(approval.attempt_id, approval.approval_sha256)
+        request = acquisition._encode_wire(acquisition._BOOTSTRAP_REQUEST, {
+            "version": 1, "request_nonce": "21" * 32, "intent_record": intent_text,
+        })
+        self.grant = acquisition._decode_wire(acquisition._BOOTSTRAP_GRANT, acquisition._encode_wire(
+            acquisition._BOOTSTRAP_GRANT, {
+                "version": 1, "request_nonce": "21" * 32, "request_sha256": json.loads(request)["request_sha256"],
+                "attempt_id": approval.attempt_id, "approval_sha256": approval.approval_sha256,
+                "intent_record": intent_text, "workspace_id": "workspace-fixture", "seat_id": "seat-fixture",
+                "foreground_generation": "foreground-fixture", "boot_id": "boot-fixture",
+                "resume_epoch": "resume-fixture", "invocation_sha256": "23" * 32,
+                "deadline_boottime_ns": base + 3_000_000_000, "data_socket_device": 3, "data_socket_inode": 71,
+                "issuer_identity_sha256": "33" * 32, "frontend_action_sha256": "44" * 32,
+                "workspace_sha256": "55" * 32, "continuity_sha256": "66" * 32,
+                "currentness_epoch": "currentness-fixture", "state_sequence": 4,
+                "lease_deadline_boottime_ns": base + 2_000_000_000,
+            }))
+        self.assertIsNotNone(self.grant)
+        state = acquisition._CurrentnessState(approval, self.grant, base + 3_000_000_000, base)
+        state._current = {"send_fence_sha256": self.FENCE, "lease_deadline_boottime_ns": base + 2_000_000_000}
+        state._receipt, state._cutoff = receipt, base + 600 * self.MS
+        state._issuer_at, state._observed_at = base + 140 * self.MS, base + 150 * self.MS
+        state._confirmation = consumed = acquisition._ConsumedEvidence(
+            "aa" * 32, self.CONFIRMATION, receipt, (3, 71), "88" * 32, 6, self.FENCE,
+            base + 100 * self.MS, base + 120 * self.MS, base + 140 * self.MS, base + 145 * self.MS,
+            (5, 6), "ac" * 32,
+        )
+        resources, binding = Mock(), Mock()
+        scope = acquisition._ForegroundScope(
+            binding.version, resources.control_identity, consumed, self.SCOPE, self.CLIENT_RETIREMENT,
+            base + 2_500_000_000, 2_000_000_000, 250 * self.MS, 500 * self.MS, base + 2_900_000_000,
+            base + 2_800_000_000,
+        )
+        self.now = base + 150 * self.MS
+        self.enterContext(patch.object(acquisition, "_boottime", side_effect=lambda: self.now))
+        self.client = acquisition._ForegroundExchange(state, resources, binding, scope)
+        # The issuer's expected identity comes from its own retained grant and evidence, not from the client.
+        self.common = {key: self.grant[key] for key in (*acquisition._LINEAGE, "boot_id", "invocation_sha256")}
+        self.common.update(foreground_scope_sha256=self.SCOPE, confirmation_sha256=self.CONFIRMATION)
+        self.sequence = 6
+        self.previous = self.CONFIRMATION
+        self.earliest = base + 140 * self.MS
+
+    def at(self, ms):
+        self.now = self.BASE + ms * self.MS
+        return self.now
+
+    def request_kwargs(self, layout, **changes):
+        ready = layout is acquisition._READY
+        return {"common": self.common, "sequence": self.sequence, "previous": self.previous,
+                "earliest": self.earliest, "observed": self.now,
+                "client_retirement": self.CLIENT_RETIREMENT if ready else None,
+                "candidate": None if ready else self.CANDIDATE, **changes}
+
+    def reply_kwargs(self, layout, **changes):
+        extras = {
+            acquisition._COMMIT: {"issuer_retirement": self.ISSUER_RETIREMENT, "active_cutoff": self.CUTOFF},
+            acquisition._ACTIVATED: {"activation_acceptance": self.ACCEPTANCE},
+        }.get(layout, {})
+        return {"common": self.common, "sequence": self.sequence, "observed": self.now,
+                "candidate": self.CANDIDATE, **extras, **changes}
+
+    def send(self, request_layout, reply_layout, start):
+        """One client request and issuer reply. Returns the client bytes, the issuer record and the reply."""
+        self.at(start)
+        raw = self.client.reserve(request_layout, reply_layout)
+        self.at(start + 10)
+        record = acquisition._issuer_foreground_request(request_layout, raw, **self.request_kwargs(request_layout))
+        self.at(start + 20)
+        reply = acquisition._issuer_foreground_reply(reply_layout, record, **self.reply_kwargs(reply_layout))
+        return raw, record, reply
+
+    def deliver(self, reply_layout, reply, start):
+        """The actual client stages and accepts the reply; the issuer advances its own expectations."""
+        self.at(start + 30)
+        self.client.stage(reply)
+        staged = self.client.staged
+        self.at(start + 40)
+        self.client.accept(staged)
+        decoded = acquisition._decode_wire(reply_layout, reply)
+        self.sequence += 1
+        self.previous = decoded[reply_layout.commitment]
+        self.earliest = decoded["observed_boottime_ns"]
+        return decoded
+
+    def advance_to(self, layout):
+        """Complete every exchange before `layout` and return the next start time."""
+        steps = ((acquisition._READY, acquisition._COMMIT), (acquisition._ACCEPT, acquisition._OFFER),
+                 (acquisition._ACK, acquisition._ACTIVATED))
+        start = 200
+        for request_layout, reply_layout in steps:
+            if request_layout is layout:
+                return start
+            _, _, reply = self.send(request_layout, reply_layout, start)
+            self.deliver(reply_layout, reply, start)
+            start += 50
+        return start
+
+    @staticmethod
+    def recode(layout, raw, **changes):
+        record = json.loads(raw)
+        fields = {name: record[name] for name in layout.fields}
+        fields.update(changes)
+        return acquisition._encode_wire(layout, fields)
+
+    def test_issuer_half_drives_the_actual_client_through_activation(self):
+        self.assertEqual(self.common, self.client.common)
+        start = 200
+        for request_layout, reply_layout in ((acquisition._READY, acquisition._COMMIT),
+                                             (acquisition._ACCEPT, acquisition._OFFER),
+                                             (acquisition._ACK, acquisition._ACTIVATED)):
+            with self.subTest(request=request_layout.commitment):
+                sequence = self.sequence
+                raw, record, reply = self.send(request_layout, reply_layout, start)
+                self.assertEqual(record, acquisition._decode_wire(request_layout, raw))
+                self.assertEqual(record["state_sequence"], sequence)
+                expected = {
+                    **self.common, "version": 1, "kind": dict(reply_layout.labels)["kind"], "phase": "foreground",
+                    "state_sequence": sequence + 1, "observed_boottime_ns": self.BASE + (start + 20) * self.MS,
+                    "previous_sha256": record[request_layout.commitment], "candidate_sha256": self.CANDIDATE,
+                }
+                if reply_layout is acquisition._COMMIT:
+                    expected.update(issuer_data_retirement_sha256=self.ISSUER_RETIREMENT,
+                                    active_cutoff_boottime_ns=self.CUTOFF)
+                if reply_layout is acquisition._ACTIVATED:
+                    expected.update(activation_acceptance_sha256=self.ACCEPTANCE)
+                self.assertEqual(reply, acquisition._encode_wire(
+                    reply_layout, {name: expected[name] for name in reply_layout.fields}))
+                self.assertLessEqual(len(reply), acquisition._CONTROL_RECORD_MAX)
+                decoded = self.deliver(reply_layout, reply, start)
+                self.assertEqual(self.client.sequence, sequence + 1)
+                self.assertEqual(self.client.issuer_digest, decoded[reply_layout.commitment])
+                start += 50
+        self.assertEqual(self.client.candidate, self.CANDIDATE)
+        self.assertEqual(self.client.active_end, self.CUTOFF)
+        self.assertIsInstance(self.client.adoption, acquisition._ForegroundAdoption)
+        self.assertEqual(self.client.adoption.adopted_ns, self.BASE + 340 * self.MS)
+
+    def request_cases(self, layout, raw):
+        def recode(**changes):
+            return self.recode(layout, raw, **changes)
+
+        record = json.loads(raw)
+        digests = ("_sha256", "_nonce")
+        cases = {f"common {name}": recode(**{name: "77" * 32 if name.endswith(digests) else "other-id"})
+                 for name in self.common}
+        cases.update({
+            "sequence behind": recode(state_sequence=self.sequence - 1),
+            "sequence ahead": recode(state_sequence=self.sequence + 1),
+            "previous": recode(previous_sha256="78" * 32),
+            "zero previous": recode(previous_sha256=acquisition._NO_FENCE),
+            "stamp before earliest": recode(observed_boottime_ns=self.earliest - 1),
+            "stamp after observed": recode(observed_boottime_ns=self.now + 1),
+            "altered without recommit": raw.replace(b'"phase":"foreground"', b'"phase":"foreground" '),
+            "stale commitment": raw.replace(record[layout.commitment].encode(), b"79" * 32),
+            "truncated": raw[:-1],
+            "oversized": raw + b" " * acquisition._CONTROL_RECORD_MAX,
+            "not bytes": raw.decode("ascii"),
+            "extra word": raw[:-1] + b',"extra":1}',
+        })
+        if layout is acquisition._READY:
+            cases["client retirement"] = recode(client_data_retirement_sha256="7a" * 32)
+            cases["zero client retirement"] = recode(client_data_retirement_sha256=acquisition._NO_FENCE)
+        else:
+            cases["candidate"] = recode(candidate_sha256="7b" * 32)
+            cases["zero candidate"] = recode(candidate_sha256=acquisition._NO_FENCE)
+        for other in (acquisition._READY, acquisition._ACCEPT, acquisition._ACK, acquisition._COMMIT):
+            if other is not layout:
+                # A record re-encoded for another role keeps every shared value and its own valid commitment.
+                defaults = {"candidate_sha256": self.CANDIDATE, "active_cutoff_boottime_ns": self.CUTOFF,
+                            "client_data_retirement_sha256": self.CLIENT_RETIREMENT,
+                            "issuer_data_retirement_sha256": self.ISSUER_RETIREMENT}
+                fields = {name: record.get(name, defaults.get(name)) for name in other.fields}
+                fields.update(dict(other.labels))
+                cases[f"crossed {other.commitment}"] = acquisition._encode_wire(other, fields)
+        return cases
+
+    def test_request_refuses_crossed_altered_and_replayed_records(self):
+        for layout, reply_layout in ((acquisition._READY, acquisition._COMMIT),
+                                     (acquisition._ACCEPT, acquisition._OFFER),
+                                     (acquisition._ACK, acquisition._ACTIVATED)):
+            self.setUp()
+            start = self.advance_to(layout)
+            self.at(start)
+            raw = self.client.reserve(layout, reply_layout)
+            self.at(start + 10)
+            kwargs = self.request_kwargs(layout)
+            self.assertIsNotNone(acquisition._issuer_foreground_request(layout, raw, **kwargs))
+            for name, bad in self.request_cases(layout, raw).items():
+                with self.subTest(layout=layout.commitment, case=name):
+                    self.assertIsNotNone(bad, name)
+                    with self.assertRaises(self.refused):
+                        acquisition._issuer_foreground_request(layout, bad, **kwargs)
+            with self.subTest(layout=layout.commitment, case="equal layout copy"), self.assertRaises(self.refused):
+                acquisition._issuer_foreground_request(replace(layout), raw, **kwargs)
+            self.doCleanups()
+
+    def test_request_replayed_after_the_issuer_advanced_refuses(self):
+        self.at(200)
+        ready = self.client.reserve(acquisition._READY, acquisition._COMMIT)
+        self.at(210)
+        record = acquisition._issuer_foreground_request(acquisition._READY, ready,
+                                                       **self.request_kwargs(acquisition._READY))
+        self.at(220)
+        commit = acquisition._issuer_foreground_reply(acquisition._COMMIT, record,
+                                                     **self.reply_kwargs(acquisition._COMMIT))
+        self.deliver(acquisition._COMMIT, commit, 200)
+        self.at(260)
+        for layout in (acquisition._READY, acquisition._ACCEPT):
+            with self.subTest(layout=layout.commitment), self.assertRaises(self.refused):
+                acquisition._issuer_foreground_request(layout, ready, **self.request_kwargs(layout))
+        with self.assertRaises(self.refused):  # The retained READY cannot be answered twice.
+            acquisition._issuer_foreground_reply(acquisition._COMMIT, record, **self.reply_kwargs(acquisition._COMMIT))
+
+    def test_request_refuses_bad_owner_inputs(self):
+        self.at(200)
+        raw = self.client.reserve(acquisition._READY, acquisition._COMMIT)
+        self.at(210)
+        kwargs = self.request_kwargs(acquisition._READY)
+        missing = dict(self.common)
+        missing.pop("boot_id")
+        cases = {
+            "common missing": {"common": missing},
+            "common extra": {"common": {**self.common, "seat_id": "seat-fixture"}},
+            "common not dict": {"common": tuple(self.common.items())},
+            "sequence zero": {"sequence": 0},
+            "sequence bool": {"sequence": True},
+            "sequence max": {"sequence": acquisition._U64_MAX},
+            "previous zero": {"previous": acquisition._NO_FENCE},
+            "previous not hex": {"previous": "z" * 64},
+            "earliest after observed": {"earliest": self.now + 1},
+            "earliest bool": {"earliest": True},
+            "observed overflow": {"observed": acquisition._U64_MAX + 1},
+            "observed float": {"observed": float(self.now)},
+            "observed text": {"observed": "now"},
+            "candidate on READY": {"candidate": self.CANDIDATE},
+            "missing client retirement": {"client_retirement": None},
+            "zero client retirement": {"client_retirement": acquisition._NO_FENCE},
+        }
+        self.assertIsNotNone(acquisition._issuer_foreground_request(acquisition._READY, raw, **kwargs))
+        for name, change in cases.items():
+            with self.subTest(case=name), self.assertRaises(self.refused):
+                acquisition._issuer_foreground_request(acquisition._READY, raw, **{**kwargs, **change})
+        for name, layout in (("reply role", acquisition._COMMIT), ("terminal", acquisition._TERMINAL),
+                             ("stop", acquisition._FOREGROUND_STOP),
+                             ("equal copy", replace(acquisition._READY))):
+            with self.subTest(layout=name), self.assertRaises(self.refused):
+                acquisition._issuer_foreground_request(layout, raw, **kwargs)
+        # A record at the last sequence, or one whose sequence equals a bool, is never answerable.
+        for name, sequence, owner in (("last sequence", acquisition._U64_MAX, acquisition._U64_MAX),
+                                      ("bool sequence", 1, True)):
+            edge = self.recode(acquisition._READY, raw, state_sequence=sequence)
+            with self.subTest(case=name), self.assertRaises(self.refused):
+                acquisition._issuer_foreground_request(acquisition._READY, edge, **{**kwargs, "sequence": owner})
+        # The client refuses any zero commitment, so the issuer does too, even one the owner also holds as zero.
+        zero = self.recode(acquisition._READY, raw, request_sha256=acquisition._NO_FENCE)
+        with self.assertRaises(self.refused):
+            acquisition._issuer_foreground_request(acquisition._READY, zero, **{
+                **kwargs, "common": {**self.common, "request_sha256": acquisition._NO_FENCE}})
+        accept_kwargs = self.request_kwargs(acquisition._ACCEPT)
+        for name, change in (("retirement on ACCEPT", {"client_retirement": self.CLIENT_RETIREMENT}),
+                             ("missing candidate", {"candidate": None}),
+                             ("zero candidate", {"candidate": acquisition._NO_FENCE})):
+            with self.subTest(case=name), self.assertRaises(self.refused):
+                acquisition._issuer_foreground_request(acquisition._ACCEPT, raw, **{**accept_kwargs, **change})
+
+    def retained(self, layout):
+        """The issuer's validated request for `layout`, at the current state."""
+        reply_layout = dict(((acquisition._READY, acquisition._COMMIT), (acquisition._ACCEPT, acquisition._OFFER),
+                             (acquisition._ACK, acquisition._ACTIVATED)))[layout]
+        start = self.advance_to(layout)
+        self.at(start)
+        raw = self.client.reserve(layout, reply_layout)
+        self.at(start + 10)
+        record = acquisition._issuer_foreground_request(layout, raw, **self.request_kwargs(layout))
+        self.at(start + 20)
+        return reply_layout, record
+
+    def test_reply_refuses_noncanonical_or_mismatched_requests(self):
+        for layout in (acquisition._READY, acquisition._ACCEPT, acquisition._ACK):
+            self.setUp()
+            reply_layout, record = self.retained(layout)
+            kwargs = self.reply_kwargs(reply_layout)
+            self.assertIs(type(acquisition._issuer_foreground_reply(reply_layout, record, **kwargs)), bytes)
+            extra = {**record, "extra": 1}
+            cases = {
+                "altered field": {**record, "observed_boottime_ns": record["observed_boottime_ns"] - 1},
+                "altered commitment": {**record, layout.commitment: "7c" * 32},
+                "extra key": extra,
+                "reordered": dict(reversed(list(record.items()))),
+                "not dict": tuple(record.items()),
+                "raw bytes": acquisition._encode_wire(layout, {name: record[name] for name in layout.fields}),
+            }
+            for name, bad in cases.items():
+                with self.subTest(layout=layout.commitment, case=name), self.assertRaises(self.refused):
+                    acquisition._issuer_foreground_reply(reply_layout, bad, **kwargs)
+            changes = {
+                "sequence": {"sequence": self.sequence + 1},
+                "sequence max": {"sequence": acquisition._U64_MAX},
+                "common": {"common": {**self.common, "boot_id": "other-boot"}},
+                "observed before request": {"observed": record["observed_boottime_ns"] - 1},
+                "observed bool": {"observed": True},
+                "observed text": {"observed": "now"},
+                "candidate missing": {"candidate": None},
+                "candidate zero": {"candidate": acquisition._NO_FENCE},
+            }
+            if layout is not acquisition._READY:
+                changes["candidate crossed"] = {"candidate": "7d" * 32}
+            for name, change in changes.items():
+                with self.subTest(layout=layout.commitment, case=name), self.assertRaises(self.refused):
+                    acquisition._issuer_foreground_reply(reply_layout, record, **{**kwargs, **change})
+            for other in (acquisition._COMMIT, acquisition._OFFER, acquisition._ACTIVATED, acquisition._READY,
+                          acquisition._TERMINAL, replace(reply_layout)):
+                if other is reply_layout:
+                    continue
+                with self.subTest(layout=layout.commitment, reply=other.commitment), self.assertRaises(self.refused):
+                    acquisition._issuer_foreground_reply(other, record, **self.reply_kwargs(other))
+            self.doCleanups()
+
+    def test_each_reply_takes_exactly_its_own_owner_evidence(self):
+        options = {"issuer_retirement": self.ISSUER_RETIREMENT, "active_cutoff": self.CUTOFF,
+                   "activation_acceptance": self.ACCEPTANCE}
+        wanted = {acquisition._READY: {"issuer_retirement", "active_cutoff"}, acquisition._ACCEPT: set(),
+                  acquisition._ACK: {"activation_acceptance"}}
+        for layout, own in wanted.items():
+            self.setUp()
+            reply_layout, record = self.retained(layout)
+            base = {"common": self.common, "sequence": self.sequence, "observed": self.now,
+                    "candidate": self.CANDIDATE}
+            good = {name: options[name] for name in own}
+            self.assertIs(type(acquisition._issuer_foreground_reply(reply_layout, record, **base, **good)), bytes)
+            for name in options:
+                change = dict(good)
+                if name in own:
+                    change.pop(name)
+                else:
+                    change[name] = options[name]
+                with self.subTest(layout=layout.commitment, toggled=name), self.assertRaises(self.refused):
+                    acquisition._issuer_foreground_reply(reply_layout, record, **base, **change)
+            bad_values = {"issuer_retirement": (acquisition._NO_FENCE, "zz" * 32),
+                          "active_cutoff": (True, 0, self.now, acquisition._U64_MAX + 1, "later"),
+                          "activation_acceptance": (acquisition._NO_FENCE, b"14" * 32)}
+            for name in own:
+                for value in bad_values[name]:
+                    with self.subTest(layout=layout.commitment, name=name, value=value), \
+                            self.assertRaises(self.refused):
+                        acquisition._issuer_foreground_reply(reply_layout, record, **base, **{**good, name: value})
+            self.doCleanups()
+
+    def test_the_actual_client_refuses_a_reply_to_its_previous_request(self):
+        # The issuer binds `previous` to the exact retained request: a reply to an earlier record is refused.
+        self.at(200)
+        first = self.client.reserve(acquisition._READY, acquisition._COMMIT)
+        self.at(210)
+        record = acquisition._issuer_foreground_request(acquisition._READY, first,
+                                                       **self.request_kwargs(acquisition._READY))
+        other = {**record, "observed_boottime_ns": record["observed_boottime_ns"] - 1}
+        other_raw = acquisition._encode_wire(acquisition._READY, {name: other[name] for name in acquisition._READY.fields})
+        other = acquisition._decode_wire(acquisition._READY, other_raw)
+        self.at(220)
+        stale = acquisition._issuer_foreground_reply(acquisition._COMMIT, other, **self.reply_kwargs(acquisition._COMMIT))
+        self.at(230)
+        with self.assertRaises(self.refused):
+            self.client.stage(stale)
+        self.assertIsNone(self.client.candidate)
+        self.assertEqual(self.client.sequence, 6)
+
+
+_READY_JOIN_SCOPE, _READY_JOIN_RETIREMENT = "a1" * 32, "b2" * 32
+
+
+class CreatorForegroundReportTests(unittest.TestCase):
+    """The creator's one owner call, as C1 checks it. Only the owner's answer is doubled."""
+
+    BASE = 10_000_000_000
+    CUTOFF = BASE + 1_000_000_000
+    refused = acquisition.OrdinaryInstalledClientRefused
+
+    def setUp(self):
+        self.version, self.control = object(), object()
+        self.confirmation = acquisition._ConsumedEvidence(
+            "aa" * 32, "ab" * 32, object(), (3, 71), "88" * 32, 6, "5" * 64, 1, 2, 3, self.BASE, (5, 6), "ac" * 32,
+        )
+        self.retirement = acquisition._CreatorRetirement(self.confirmation, ("grant",), self.CUTOFF)
+        end = self.CUTOFF + 1
+        self.answer = ("c1" * 32, "c2" * 32, end, 1_800_000_000_000, 125_000_000, 500_000_000, end, end)
+        self.owner = SimpleNamespace(version=self.version)
+        self.owner.foreground_scope = Mock(side_effect=lambda *_: self.answer)
+        self.binding = SimpleNamespace(owner=self.owner, version=self.version)
+        self.resources = SimpleNamespace(control_identity=self.control)
+        self.clock = [self.BASE, self.CUTOFF - 1]
+
+    def retained(self, retirement=None, confirmation=None):
+        with patch.object(acquisition, "_boottime", side_effect=list(self.clock)):
+            return acquisition._retained_foreground(
+                self.binding, self.resources, confirmation or self.confirmation, retirement or self.retirement,
+            )
+
+    def refuses(self, *, asked):
+        with self.assertRaises(self.refused):
+            self.retained()
+        self.assertEqual(self.owner.foreground_scope.call_count if callable(self.owner.foreground_scope) else 0,
+                         int(asked))
+
+    def test_one_owner_answer_at_the_caps_becomes_the_exact_scope(self):
+        scope = self.retained()
+        self.assertEqual(tuple(getattr(scope, field.name) for field in fields(acquisition._ForegroundScope)),
+                         (self.version, self.control, self.confirmation, *self.answer))
+        self.assertIs(scope.version, self.version)
+        self.assertIs(scope.control, self.control)
+        self.assertIs(scope.confirmation, self.confirmation)
+        ((confirmation, retirement, cutoff),) = [entry.args for entry in self.owner.foreground_scope.call_args_list]
+        self.assertIs(confirmation, self.confirmation)
+        self.assertIs(retirement, self.retirement)
+        self.assertEqual(cutoff, self.CUTOFF)
+
+    def test_every_single_field_of_the_owner_answer_is_checked(self):
+        u64 = acquisition._U64_MAX
+        bad_digests = ("0" * 64, "C1" * 32, "c1" * 31, "c1" * 32 + "0", 1, None, b"c1" * 32)
+        bad_limits = (0, -1, True, False, u64 + 1, "1", 1.0, None)
+        end = self.CUTOFF + 1
+        answers = [list(self.answer), type("Answer", (tuple,), {})(self.answer), self.answer[:7], (*self.answer, end)]
+        answers += [self.answer[:index] + (bad,) + self.answer[index + 1:]
+                    for index in (0, 1) for bad in bad_digests]
+        answers += [self.answer[:index] + (bad,) + self.answer[index + 1:]
+                    for index in range(2, 8) for bad in bad_limits]
+        over = {3: 1_800_000_000_001, 4: 125_000_001, 5: 500_000_001}
+        answers += [self.answer[:index] + (value,) + self.answer[index + 1:] for index, value in over.items()]
+        answers += [
+            (*self.answer[:2], self.CUTOFF, *self.answer[3:6], self.CUTOFF, self.CUTOFF),  # Equality is late.
+            (*self.answer[:2], self.CUTOFF - 1, *self.answer[3:6], self.CUTOFF - 1, self.CUTOFF - 1),
+            (*self.answer[:6], end - 1, end),  # Past custody.
+            (*self.answer[:6], end, end - 1),  # Past shutdown.
+        ]
+        for answer in answers:
+            with self.subTest(answer=answer):
+                self.owner.foreground_scope.reset_mock()
+                self.answer = answer
+                self.refuses(asked=True)
+
+    def test_creator_preconditions_refuse_before_any_owner_call(self):
+        other = replace(self.confirmation)
+        cases = {
+            "no retirement": lambda: setattr(self, "retirement", object()),
+            "copied retirement": lambda: setattr(self, "retirement", SimpleNamespace(
+                confirmation=self.confirmation, grant_fields=("grant",), cutoff_ns=self.CUTOFF)),
+            "crossed evidence": lambda: setattr(self, "retirement", acquisition._CreatorRetirement(
+                other, ("grant",), self.CUTOFF)),
+            "zero cutoff": lambda: setattr(self, "retirement", replace(self.retirement, cutoff_ns=0)),
+            "boolean cutoff": lambda: setattr(self, "retirement", replace(self.retirement, cutoff_ns=True)),
+            "owner version": lambda: setattr(self.owner, "version", object()),
+            "no interface": lambda: delattr(self.owner, "foreground_scope"),
+            "not callable": lambda: setattr(self.owner, "foreground_scope", "report"),
+            "at cutoff": lambda: setattr(self, "clock", [self.CUTOFF, self.CUTOFF]),
+            "after cutoff": lambda: setattr(self, "clock", [self.CUTOFF + 1, self.CUTOFF + 2]),
+            "before receipt": lambda: setattr(self, "clock", [self.BASE - 1, self.BASE]),
+            "lost sample": lambda: setattr(self, "clock", [None, self.BASE]),
+        }
+        for name, change in cases.items():
+            with self.subTest(name=name):
+                self.setUp()
+                report = self.owner.foreground_scope
+                change()
+                with self.assertRaises(self.refused):
+                    self.retained()
+                report.assert_not_called()
+
+    def test_drift_during_the_owner_call_refuses_its_answer(self):
+        def drift(change):
+            def answer(*_):
+                change()
+                return self.answer
+            return answer
+
+        cases = {
+            "owner version": drift(lambda: setattr(self.owner, "version", object())),
+            "binding version": drift(lambda: setattr(self.binding, "version", object())),
+            "binding owner": drift(lambda: setattr(self.binding, "owner", SimpleNamespace(version=self.version))),
+            "control identity": drift(lambda: setattr(self.resources, "control_identity", object())),
+        }
+        for name, effect in cases.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.owner.foreground_scope.side_effect = effect
+                self.refuses(asked=True)
+        for name, clock in (("late answer", [self.BASE, self.CUTOFF]), ("regressed", [self.BASE + 5, self.BASE + 4]),
+                            ("lost sample", [self.BASE, None])):
+            with self.subTest(name=name):
+                self.setUp()
+                self.clock = clock
+                self.refuses(asked=True)
+
+    def test_owner_exceptions_pass_through_unchanged(self):
+        for error in (self.refused(), KeyboardInterrupt("fixture owner interrupt"), OSError(errno.EIO, "fixture")):
+            with self.subTest(error=type(error).__name__):
+                self.setUp()
+                self.owner.foreground_scope.side_effect = error
+                with self.assertRaises(type(error)) as caught:
+                    self.retained()
+                self.assertIs(caught.exception, error)
+
+
+class _ClientIssuerReadyJoin:
+    """Queue's checkpoint 13 issuer and the actual installed client over one socket pair. The client
+    runs from _InstalledAcquisition.acquire through _run_installed; the issuer runs queue's controller
+    and single exchange reader. Each side gets its own fixture inputs. The registration owner's
+    positive callbacks fail if called. Nothing here commits, accepts, retires or finalizes."""
+
+    endpoint = OrdinaryInstalledAcquisitionControlTests.endpoint
+    packet = OrdinaryInstalledAcquisitionControlTests.packet
+    _filesystem_pin = OrdinaryInstalledAcquisitionControlTests._filesystem_pin
+    _self_issuer_policy = OrdinaryInstalledAcquisitionControlTests._self_issuer_policy
+    refused = installed_client.OrdinaryInstalledClientRefused
+
+    def setUp(self):
+        from tests import test_ordinary_discovery_reader as reader_tests
+
+        self.reader = reader_tests
+        OrdinaryInstalledAcquisitionControlTests.setUp(self)
+        self.clock_lock = Lock()
+        self.enterContext(patch.object(acquisition, "_boottime", side_effect=self.clock))
+        self.enterContext(patch.object(transport.time, "clock_gettime_ns", side_effect=lambda _: self.clock()))
+        self.enterContext(patch.object(acquisition, "_PROCESS_USED", False))
+        self.enterContext(patch.object(acquisition, "_PROCESS_OWNED", None))
+        send = acquisition._ControlNative.send_record
+
+        def record_send(native, fd, raw):
+            self.sent.append((current_thread() is self.issuer, json.loads(raw).get("kind"), raw))
+            return send(native, fd, raw)
+
+        self.enterContext(patch.object(acquisition._ControlNative, "send_record", record_send))
+        self.enterContext(patch.object(acquisition, "_issuer_foreground_request", self.record_compare))
+        self.commit = self.enterContext(patch.object(acquisition, "_issuer_foreground_reply"))
+        self.issuer = None
+        self.addCleanup(self.halt)
+        self.fresh()
+
+    def fresh(self):
+        self.halt()
+        acquisition._PROCESS_USED, acquisition._PROCESS_OWNED = False, None
+        self.now, self.ticking = 100, False
+        self.positive = Mock(side_effect=AssertionError("positive owner authority"))
+        self.sent, self.compared, self.inputs = [], [], []
+        self.issuer, self.served, self.ingress, self.exchange = None, None, Event(), None
+        self.adopting, self.reports, self.answer = [], [], None
+
+    # The issuer and the client share one ticking clock once the bootstrap ledger has finished.
+    def clock(self):
+        with self.clock_lock:
+            self.now += self.ticking
+            return self.now
+
+    compare = staticmethod(acquisition._issuer_foreground_request)
+
+    def record_compare(self, *args, **kwargs):
+        try:
+            record = self.compare(*args, **kwargs)
+        except Exception as error:
+            self.compared.append((args[1], type(error)))
+            raise
+        self.compared.append((args[1], record))
+        return record
+
+    # Queue's ExchangeTests.prepare calls this. Unlike ControllerTests.make, it sends no fixture request:
+    # the ingress waits, boundedly, for the client's own request and keeps the bytes it read.
+    def make(self):
+        self.now = 100
+        left, self.remote = OrdinaryEntryClientTests.pair(self)
+        self.owner = ledger = self.reader.ControllerLedger(self, left)
+        read = ledger.ingress.read_once
+
+        def read_once(match, deadline):
+            select.select([match.control], [], [], 5)
+            ledger.raw = read(match, deadline)
+            return ledger.raw
+
+        ledger.ingress.read_once = read_once
+        return ledger.controller()
+
+    # The issuer thread owns the controller and the exchange. When serve ends for any reason, the
+    # thread stops the exchange as the outside supervisor would; after a refusal that is a no-op.
+    def serve(self, inputs):
+        try:
+            controller = self.reader.ExchangeTests.prepare(self)
+            self.owner.foreground_inputs = Mock(side_effect=inputs)
+            self.ingress.set()
+            controller.run(())
+            self.ticking = True
+            self.exchange.serve()
+        except BaseException as error:
+            self.served = error
+        finally:
+            self.ingress.set()
+            if getattr(self, "exchange", None) is not None:
+                self.exchange.stop()
+
+    def halt(self):
+        if self.issuer is not None and self.issuer.is_alive():
+            self.exchange.stop()
+            self.issuer.join(5)
+
+    @staticmethod
+    def install_pidfd(_fd, pointer):
+        record = pointer._obj
+        record.state, record.fd, record.returned_size = 2, os.pidfd_open(os.getpid()), 4
+
+    def client(self, scope_sha256, retirement_sha256, lose):
+        expectation = self._self_issuer_policy(acquisition._ControlNative())
+        holders = [OrdinaryIssuerPeerBindingTests._bind(self.install_pidfd)[0] for _ in range(2)]
+        positive = self.positive
+        self.registration = SimpleNamespace(
+            version=object(), expectation=expectation, current=Mock(return_value=True),
+            corroborate=positive, adopted=positive, terminal_seal=positive, final_boundary=positive,
+        )
+        self.latch = Mock(return_value=0)
+        binding = acquisition._InstalledBinding(
+            (), self.registration, Mock(side_effect=holders), Mock(return_value=0), Mock(return_value=0), self.latch,
+        )
+
+        def report(confirmation, retirement, cutoff):
+            # The doubled owner answer only; the creator's own record, checks and scope construction are actual.
+            bridge = self.adopting[-1]
+            self.reports.append((confirmation, retirement, cutoff, bridge._condition._is_owned(),
+                                 bridge._inspection.locked(), bridge._creator_retirement))
+            if lose:
+                self.registration.current.return_value = False
+            if self.answer is not None:
+                return self.answer(cutoff)
+            limit = cutoff + (1 << 40)
+            return scope_sha256, retirement_sha256, limit, 1 << 40, 200, 300, limit, limit
+
+        self.registration.foreground_scope = report
+        return acquisition._InstalledAcquisition(expectation, binding.peer, binding=binding)
+
+    def ready_inputs(self, change=None):
+        def inputs(holder, pending):
+            self.inputs.append((holder is self.exchange, pending is holder._pending_foreground))
+            if change is not None:
+                return change(holder, pending)
+            return acquisition._ReadyInputs(pending, _READY_JOIN_SCOPE, _READY_JOIN_RETIREMENT)
+
+        return inputs
+
+    def join(self, inputs, scope_sha256=_READY_JOIN_SCOPE, retirement_sha256=_READY_JOIN_RETIREMENT, *, lose=False):
+        bootstrap = self.client(scope_sha256, retirement_sha256, lose)
+        self.issuer = Thread(target=self.serve, args=(inputs,), name="ready-join-issuer")
+        self.issuer.start()
+        self.assertTrue(self.ingress.wait(5))
+        settled = []
+        settle = installed_client._settle_entry
+
+        def settle_entry(bridge):
+            settled.append(bridge)
+            settled.append(settle(bridge))
+            return settled[-1]
+
+        adopt = acquisition._RemoteEntryCurrentness._adopt
+
+        def adopting(bridge, *args):
+            self.adopting.append(bridge)
+            return adopt(bridge, *args)
+
+        with patch.object(acquisition, "_connect_protected_issuer", return_value=self.remote), patch.object(
+            acquisition._RemoteEntryCurrentness, "_adopt", autospec=True, side_effect=adopting,
+        ), patch.object(installed_client, "_settle_entry", side_effect=settle_entry), self.assertRaises(
+            installed_client.OrdinaryInstalledClientTerminalUncertain,
+        ) as caught:
+            installed_client._run_installed(bootstrap, (), self.latch)
+        self.issuer.join(5)
+        self.assertFalse(self.issuer.is_alive())
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertEqual(len(settled), 2)
+        return settled
+
+    def kinds(self, issuer):
+        return [kind for side, kind, _ in self.sent if side is issuer]
+
+    def wire(self, kind):
+        (raw,) = [raw for _, sent, raw in self.sent if sent == kind]
+        return raw
+
+    def assert_issuer_refused(self, settlement):
+        self.assertIsInstance(self.served, self.refused)
+        self.ledger_stop.assert_called_once()
+        self.assertEqual(self.kinds(True), ["current", "consumed", "stop"])
+        self.assertIs(settlement.data, acquisition._DataDisposition.VOID)
+        self.assertTrue(all((settlement.joined, settlement.control_closed, settlement.control_peer_closed,
+                             settlement.wake_closed)))
+        self.assertFalse(settlement.cancelled)
+        self.positive.assert_not_called()
+        self.commit.assert_not_called()
+
+    def assert_refused_join(self, settled):
+        bridge, settlement = settled
+        self.assert_issuer_refused(settlement)
+        self.assertEqual(self.kinds(False), [None, "challenge", "challenge", "ready"])
+        stop = acquisition._decode_wire(acquisition._STOP, self.wire("stop"))
+        self.assertEqual((stop["state_sequence"], stop["retired_send_fence_sha256"]), (4, acquisition._NO_FENCE))
+        self.assertIs(bridge._state.phase, acquisition._ControlPhase.STOPPED)
+        self.assertIsNone(bridge._foreground.adoption)
+        self.assertIsNone(bridge._foreground.candidate)
+        self.assertIs(self.exchange._loan, acquisition._DataDisposition.LIVE)
+
+
+class DesktopClientIssuerReadyJoinTests(_ClientIssuerReadyJoin, unittest.TestCase):
+    def test_actual_client_ready_meets_the_issuer_comparison_then_stop(self):
+        settled = self.join(self.ready_inputs())
+        self.assert_refused_join(settled)
+        ready, consumed = self.wire("ready"), json.loads(self.wire("consumed"))
+        self.assertEqual(self.inputs, [(True, True)])
+        self.assertEqual(self.compared, [(ready, json.loads(ready))])
+        record = json.loads(ready)
+        self.assertEqual((record["foreground_scope_sha256"], record["client_data_retirement_sha256"]),
+                         (_READY_JOIN_SCOPE, _READY_JOIN_RETIREMENT))
+        self.assertEqual((record["state_sequence"], record["previous_sha256"], record["confirmation_sha256"]),
+                         (consumed["state_sequence"], consumed["confirmation_sha256"], consumed["confirmation_sha256"]))
+        self.assertTrue(self.exchange._ready_started)
+        self.assertEqual(self.owner.audit.count("finish"), 1)
+        self.assert_creator_report(settled[0], consumed)
+
+    def assert_creator_report(self, bridge, consumed):
+        # One owner call, outside every bridge lock, after the single report right was taken, with the creator's own
+        # record of the accepted grant and the exact CONSUMED evidence.
+        ((confirmation, retirement, cutoff, condition, inspection, staged),) = self.reports
+        self.assertEqual((condition, inspection, staged), (False, False, None))
+        self.assertIs(confirmation, bridge._state._confirmation)
+        self.assertIs(type(retirement), acquisition._CreatorRetirement)
+        self.assertIs(retirement.confirmation, confirmation)
+        grant = bridge._state._grant
+        self.assertEqual(retirement.grant_fields,
+                         (*(grant[name] for name in acquisition._BOOTSTRAP_GRANT.fields), grant["grant_sha256"]))
+        self.assertEqual(cutoff, retirement.cutoff_ns)
+        self.assertLessEqual(cutoff, bridge._pre_adoption_limit())
+        self.assertEqual(confirmation.raw_sha256, sha256(self.wire("consumed")).hexdigest())
+        self.assertEqual((confirmation.issuer_endpoint, confirmation.transfer_receipt_sha256), (
+            (consumed["issuer_data_peer_device"], consumed["issuer_data_peer_inode"]),
+            consumed["transfer_receipt_sha256"],
+        ))
+        self.assertEqual(confirmation.endpoint, (consumed["client_endpoint_device"], consumed["client_endpoint_inode"]))
+
+    def test_client_digests_that_differ_from_the_issuer_inputs_are_refused_at_comparison(self):
+        for scope_sha256, retirement_sha256 in (("c3" * 32, _READY_JOIN_RETIREMENT), (_READY_JOIN_SCOPE, "d4" * 32)):
+            with self.subTest(scope=scope_sha256[:2], retirement=retirement_sha256[:2]):
+                self.fresh()
+                settled = self.join(self.ready_inputs(), scope_sha256, retirement_sha256)
+                self.assert_refused_join(settled)
+                self.assertEqual(self.compared, [(self.wire("ready"), self.refused)])
+
+    def test_lost_or_crossed_issuer_evidence_stops_before_comparison(self):
+        def lost(holder, pending):
+            self.registered = False
+            return acquisition._ReadyInputs(pending, _READY_JOIN_SCOPE, _READY_JOIN_RETIREMENT)
+
+        def stopped(holder, pending):
+            holder.stop()
+            return acquisition._ReadyInputs(pending, _READY_JOIN_SCOPE, _READY_JOIN_RETIREMENT)
+
+        for name, change in (
+            ("missing", lambda holder, pending: None),
+            ("crossed", lambda holder, pending: acquisition._ReadyInputs(
+                replace(pending), _READY_JOIN_SCOPE, _READY_JOIN_RETIREMENT)),
+            ("unregistered", lost), ("stopped", stopped),
+        ):
+            with self.subTest(name=name):
+                self.fresh()
+                settled = self.join(self.ready_inputs(change))
+                self.assert_refused_join(settled)
+                self.assertEqual(self.inputs, [(True, True)])
+                self.assertEqual(self.compared, [])
+
+    def test_owner_answers_the_creator_cannot_accept_send_no_ready(self):
+        refused = self.refused
+
+        def answer(change):
+            return lambda cutoff: change((
+                _READY_JOIN_SCOPE, _READY_JOIN_RETIREMENT, cutoff + 1, 1 << 40, 200, 300, cutoff + 1, cutoff + 1,
+            ), cutoff)
+
+        def raise_refused(_cutoff):
+            raise refused()
+
+        for name, owner_answer in (
+            ("late", answer(lambda terms, cutoff: (*terms[:2], cutoff, *terms[3:]))),
+            ("quiet", answer(lambda terms, _: (*terms[:4], 125_000_001, *terms[5:]))),
+            ("boolean", answer(lambda terms, _: (*terms[:5], True, *terms[6:]))),
+            ("digest", answer(lambda terms, _: (acquisition._NO_FENCE, *terms[1:]))),
+            ("list", answer(lambda terms, _: list(terms))),
+            ("refused", raise_refused),
+        ):
+            with self.subTest(name=name):
+                self.fresh()
+                self.answer = owner_answer
+                bridge, settlement = self.join(self.ready_inputs())
+                self.assert_issuer_refused(settlement)
+                self.assertEqual(self.kinds(False), [None, "challenge", "challenge"])
+                self.assertEqual((self.inputs, self.compared), ([], []))
+                self.assertEqual(len(self.reports), 1)
+                self.assertIsNone(bridge._foreground)
+                self.assertIsNone(bridge._creator_retirement)
+
+    def test_client_registration_loss_sends_no_ready_and_the_issuer_never_compares(self):
+        bridge, settlement = self.join(self.ready_inputs(), lose=True)
+        self.assert_issuer_refused(settlement)
+        self.assertEqual(self.kinds(False), [None, "challenge", "challenge"])
+        self.assertEqual((self.inputs, self.compared), ([], []))
+        self.assertIsNone(bridge._foreground)
+        self.assertTrue(self.exchange._ready_started)
 
 
 if __name__ == "__main__":

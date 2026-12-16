@@ -549,6 +549,8 @@ class _CurrentnessState:
             self._challenge["challenge_nonce"], consumed["state_sequence"], consumed["consumed_send_fence_sha256"],
             self._challenge["sent_boottime_ns"], consumed["consumed_at_boottime_ns"],
             consumed["evaluated_boottime_ns"], observed_at,
+            (consumed["issuer_data_peer_device"], consumed["issuer_data_peer_inode"]),
+            consumed["transfer_receipt_sha256"],
         )
         self._record_reply(consumed)
         self.phase = _ControlPhase.CONFIRMED
@@ -2448,6 +2450,31 @@ def _exchange_packet(layout, values):
     return wire
 
 
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _PendingForeground:
+    """Evidence of a definite CONSUMED send only. Both retirement proofs are still outstanding."""
+
+    registration: _RegisteredMatch
+    transfer: _StagedTransfer
+    wire: bytes
+    raw_sha256: str
+    confirmation_sha256: str
+    sequence: int
+    fence: str
+    presend_ns: int
+    sent_ns: int
+    short_end_ns: int
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _ReadyInputs:
+    """Independent ledger comparisons only. Neither field authorizes an effect."""
+
+    pending: _PendingForeground
+    scope_sha256: str
+    client_retirement_sha256: str
+
+
 class _IssuerExchange:
     """One ledger-owned R5 exchange. No discovery or caller-visible success receipt.
 
@@ -2459,7 +2486,7 @@ class _IssuerExchange:
     The external supervisor retains STOP authority and all settlement duties.
     """
 
-    def __init__(self, controller, match, command, raw, binding, pair):
+    def __init__(self, controller, match, command, raw, binding, pair, *, unsent_only=False):
         _issuer_check(type(controller) is _EnrolledController)
         controller._owner()
         _issuer_check(controller._active and controller._transfer is None and controller._fence.locked())
@@ -2484,10 +2511,12 @@ class _IssuerExchange:
         self._registered = controller._ingress.registered
         self._held = controller._supervisor.held
         self._current_attempt = self._ledger.exchange_current
+        self._lookup = self._ledger.fetch_retirement
+        self._ready_inputs = self._ledger.foreground_inputs
         self._stop = self._ledger.stop_exchange
         self._allocate = self._ledger.allocate_fence
         _issuer_check(all(callable(port) for port in (
-            self._registered, self._held, self._current_attempt, self._stop, self._allocate,
+            self._registered, self._held, self._current_attempt, self._lookup, self._ready_inputs, self._stop, self._allocate,
         )))
         _issuer_check(match.cell is self._cell and match.command(self._child.seal) == command)
         match.quiet(self._child)
@@ -2501,8 +2530,13 @@ class _IssuerExchange:
         _issuer_check(binding == expected and command.matched_ns <= binding.issued_boottime_ns)
         self._transfer = _StagedTransfer(binding, pair, wire, pair.client_pin, pair.retained_pin, pair.retained)
         self._grant = _decode_wire(_BOOTSTRAP_GRANT, wire)
-        self._lease = self._limit = binding.lease_deadline_boottime_ns
-        self._native, self._custody = _ControlNative(), _ReceiveCustody()
+        self._lease = binding.lease_deadline_boottime_ns
+        self._limit = min(self._lease, binding.cutoff_boottime_ns, self._clock.limit)
+        # An issuer without handoff authority may retain an unsent exchange
+        # for shutdown only. Never initialize a native transport in that case.
+        _issuer_check(type(unsent_only) is bool)
+        self._native = None if unsent_only else _ControlNative()
+        self._custody = _ReceiveCustody()
         self._staged = self._used = self._denied = False
         self._reader = Lock()
         self._decision = Lock()
@@ -2510,7 +2544,9 @@ class _IssuerExchange:
         self._settlement_pending = False
         self._loan = _DataDisposition.LIVE
         self._sequence, self._outbox = 1, []
-        self._current = self._consumption = self._confirmation = None
+        self._report_until = self._limit
+        self._ready_started = False
+        self._current = self._consumption = self._pending_foreground = None
         controller._transfer = self
 
     def _process(self):
@@ -2538,6 +2574,7 @@ class _IssuerExchange:
         _issuer_check(self._controller._clock is self._clock and self._controller._ledger is self._ledger)
         _issuer_check(not self._denied and not self._controller._denied)
         _issuer_check(self._controller._transfer is self and self._controller._fence is self._fence)
+        _issuer_check(self._controller._registration is self._match and self._controller._cell is self._cell)
 
     def _snapshot(self, port, *args):
         self._live()
@@ -2573,7 +2610,7 @@ class _IssuerExchange:
     def stage(self, binding, pair):
         """Ledger.publish only, under the original fence. No release to a reader yet."""
         self._owner()
-        if self._staged or not self._controller._active:
+        if self._native is None or self._staged or not self._controller._active:
             self._denied = True
             raise OrdinaryInstalledClientRefused()
         self._enter()
@@ -2623,7 +2660,8 @@ class _IssuerExchange:
             _issuer_check(challenge["expected_state_sequence"] == self._sequence + 1)
             sent = challenge["sent_boottime_ns"]
             _issuer_check(earliest <= sent <= observed and sent <= _U64_MAX - _CALLBACK_NS)
-            self._limit = min(self._lease, sent + _CALLBACK_NS)
+            # As on the client, later callbacks may only shorten the original window.
+            self._limit = min(self._limit, sent + _CALLBACK_NS)
             self._quiet()
             self._clock.sample(limit=self._limit)
             return challenge
@@ -2705,27 +2743,54 @@ class _IssuerExchange:
     def _confirm(self):
         challenge = self._challenge(_POST_CHALLENGE, self._current["evaluated_boottime_ns"])
         with self._fence:
-            approval = self._transfer.binding.approval
+            transfer = self._transfer
+            approval = transfer.binding.approval
             receipt = _EntryTransferReceipt(approval.attempt_id, approval.approval_sha256)
             expected = _transfer_commitment(self._grant, self._current, receipt)
             _issuer_check(challenge["transfer_receipt_sha256"] == expected)
             reply = self._reply(_CONSUMED, challenge)
             reply.update(self._consumption)
             wire = _exchange_packet(_CONSUMED, reply)
+            consumed = _decode_wire(_CONSUMED, wire)
             _issuer_check(_valid_consumed(
-                self._grant, self._current, challenge, _decode_wire(_CONSUMED, wire),
+                self._grant, self._current, challenge, consumed,
                 endpoint=(approval.device, approval.inode), observed_at=self._check(), cutoff=self._limit,
             ))
             self._quiet()
             self._enqueue(wire, self._limit)
         cutoff = self._limit
-        self._flush()
+        delivered, presend, sent = self._flush()
         with self._fence:
+            _issuer_check(delivered is wire)
             self._check()
-            self._clock.sample(limit=cutoff)
             # A client can retire both peers immediately upon CONSUMED.
-            # The last quiet check belongs before the irreversible send.
-            self._confirmation = wire
+            # Bind the actual send under the original reader, without another quiet probe.
+            pending = _PendingForeground(
+                self._match, transfer, wire, sha256(wire).hexdigest(), consumed["confirmation_sha256"],
+                consumed["state_sequence"], consumed["consumed_send_fence_sha256"], presend, sent, cutoff,
+            )
+            self._retain_pending(pending)
+            return pending
+
+    @property
+    def _confirmation(self):
+        pending = self._pending_foreground
+        return None if pending is None else pending.wire
+
+    def _retain_pending(self, pending):
+        with self._decision:
+            self._live()
+            _issuer_check(self._reader.locked() and self._fence.locked())
+            _issuer_check(self._pending_foreground is None)
+            _issuer_check(not self._outbox and not self._write_uncertain)
+            _issuer_check(self._controller._accepted and not self._controller._active)
+            _issuer_check(pending.registration is self._match and pending.transfer is self._transfer)
+            _issuer_check(pending.sequence == self._sequence <= _U64_MAX - 4)
+            _issuer_check(pending.fence == self._current["send_fence_sha256"])
+            _issuer_check(self._loan is _DataDisposition.LIVE and not self._custody.quarantined)
+            self._clock.sample(floor=pending.sent_ns, limit=pending.short_end_ns)
+            self._live()
+            self._pending_foreground = pending
 
     def _enqueue(self, wire, limit):
         with self._decision:
@@ -2737,6 +2802,7 @@ class _IssuerExchange:
         # Only the owner drains. Keep the head until both checks acknowledge
         # the single send. A failed send permanently blocks the entire tail.
         self._owner()
+        last = None
         while self._outbox:
             with self._fence:
                 _issuer_check(not self._write_uncertain)
@@ -2744,24 +2810,25 @@ class _IssuerExchange:
                 self._match.verify(self._child)
                 if not self._stopped:
                     self._quiet()
-                self._clock.sample(limit=limit)
+                self._owner()
+                presend = self._clock.sample(limit=limit)
                 self._owner()
                 self._write_uncertain = True
             sent = self._native.send_record(self._pin.number, wire)
             with self._fence:
                 _issuer_check(sent)
                 self._match.verify(self._child)
-                self._clock.sample(limit=limit)
+                last = wire, presend, self._clock.sample(limit=limit)
                 self._outbox.pop(0)
                 self._write_uncertain = False
-        self._limit = self._lease
+        return last
 
     def _retire(self, reason):
         self._owner()
         with self._fence:
             delivered = self._staged or self._controller._accepted
             self._staged = False
-            self._confirmation = None
+            self._pending_foreground = None
             self._limit = self._lease
             if self._outbox or not delivered:
                 return
@@ -2809,12 +2876,90 @@ class _IssuerExchange:
         if interrupted is not None:
             raise interrupted from None
 
+    def _pending_time(self, pending):
+        self._live()
+        _issuer_check(self._reader.locked() and self._fence.locked() and self._used and self._staged)
+        _issuer_check(self._controller._accepted and not self._controller._active)
+        _issuer_check(type(pending) is _PendingForeground and self._pending_foreground is pending)
+        _issuer_check(pending.registration is self._match and pending.transfer is self._transfer)
+        _issuer_check(pending.sequence == self._sequence and pending.fence == self._current["send_fence_sha256"])
+        _issuer_check(self._loan is _DataDisposition.LIVE and not self._custody.quarantined)
+        _issuer_check(not self._write_uncertain and not self._outbox and self._limit == pending.short_end_ns)
+        return self._clock.sample(floor=pending.sent_ns, limit=min(pending.short_end_ns, self._report_until))
+
+    def _ready_time(self, pending):
+        self._pending_time(pending)
+        self._check()
+        return self._pending_time(pending)
+
+    def _wait_ready(self, pending):
+        # The client may already have retired its data peer. Only control is a
+        # request channel. Poll outside the fence, retaining the original reader.
+        watched = ((self._pin.number, select.POLLIN),)
+        while True:
+            with self._fence:
+                start = self._ready_time(pending)
+            remaining = _remaining_poll_ms(start, pending.short_end_ns)
+            events = self._native.poll_once(watched, min(10, remaining))
+            with self._fence:
+                now = self._ready_time(pending)
+                if events == (select.POLLIN,):
+                    return
+                _issuer_check(events == (0,) and now > start)
+
+    def _compare_ready(self, pending, raw, observed):
+        # Never derive either expected digest from the peer's packet.
+        inputs = self._snapshot(self._ready_inputs, self, pending)
+        self._ready_time(pending)
+        _issuer_check(type(inputs) is _ReadyInputs and inputs.pending is pending)
+        _issuer_check(_decode_wire(_BOOTSTRAP_GRANT, pending.transfer.wire) == self._grant)
+        common = {key: self._grant[key] for key in (*_LINEAGE, "boot_id", "invocation_sha256")}
+        common.update(foreground_scope_sha256=_nonzero_hash(inputs.scope_sha256),
+                      confirmation_sha256=pending.confirmation_sha256)
+        consumed = _decode_wire(_CONSUMED, pending.wire)
+        _issuer_check(consumed is not None and pending.raw_sha256 == sha256(pending.wire).hexdigest())
+        _issuer_check(consumed["confirmation_sha256"] == pending.confirmation_sha256)
+        _issuer_foreground_request(
+            _READY, raw, common=common, sequence=pending.sequence, previous=pending.confirmation_sha256,
+            earliest=consumed["evaluated_boottime_ns"], observed=observed,
+            client_retirement=inputs.client_retirement_sha256, candidate=None,
+        )
+
+    def _foreground_once(self, pending):
+        with self._fence:
+            self._pending_time(pending)
+            _issuer_check(not self._ready_started)
+            self._ready_started = True
+        self._wait_ready(pending)
+        known = frozenset((self._pin.number, pending.transfer.retained_pin.number))
+        self._live()
+        packet = self._native.receive_record(self._pin.number, self._custody, known, grant=False)
+        with self._fence:
+            observed = self._pending_time(pending)
+            _issuer_check(type(packet) is _ReceivedRecord and packet._custody is self._custody and packet._raw_fd is None)
+            self._ready_time(pending)
+            self._match.quiet(self._child)
+        # One lookup by the original reader, outside the fence. The peer
+        # cannot choose a key or move the first READY observation forward.
+        self._snapshot(self._lookup, self, pending, observed)
+        with self._fence:
+            self._ready_time(pending)
+            self._match.quiet(self._child)
+            self._compare_ready(pending, packet.payload, observed)
+            self._ready_time(pending)
+            self._match.quiet(self._child)
+            self._pending_time(pending)
+            # A matching request is provisional. Issuer retirement and active
+            # policy bounds are still absent. Retain custody for STOP settlement.
+            raise OrdinaryInstalledClientRefused()
+
     def _exchange_once(self):
         _issuer_check(self._staged and self._controller._accepted)
         self._arm()
         self._consume()
-        self._confirm()
+        pending = self._confirm()
         self._live()
+        return pending
 
     def serve(self):
         self._owner()
@@ -2841,7 +2986,7 @@ class _IssuerExchange:
 
     def _run_guarded(self):
         try:
-            self._exchange_once()
+            self._foreground_once(self._exchange_once())
         except BaseException as error:
             if not isinstance(error, Exception):
                 self._fail("data_uncertain")
@@ -2867,6 +3012,20 @@ class _ConsumedEvidence:
     consumed_ns: int
     evaluated_ns: int
     received_ns: int
+    issuer_endpoint: tuple[int, int]
+    transfer_receipt_sha256: str
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _CreatorRetirement:
+    """The creator's own guarded normal close: owner evidence only, never authority by itself.
+
+    grant_fields are the accepted grant's values in _BOOTSTRAP_GRANT order, then its verified commitment. cutoff_ns
+    is the creator's earliest pre-adoption limit at credit. Nothing here was timed by the child."""
+
+    confirmation: _ConsumedEvidence
+    grant_fields: tuple
+    cutoff_ns: int
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -3100,6 +3259,87 @@ _FOREGROUND_STOP = _role("stop", _CANDIDATE, "reason_code", "retired_send_fence_
 _TERMINAL = _role("terminal", _CANDIDATE, "terminal_kind", "terminal_evidence_sha256", _RETIREMENT)
 
 
+# The issuer's half of the six foreground roles. Each call is a pure wire check: no state, socket, clock,
+# callback or approval. The owner passes its exact retained values and keeps every order and authority decision.
+_ISSUER_FOREGROUND_COMMON = frozenset((*_LINEAGE, "boot_id", "invocation_sha256", "foreground_scope_sha256",
+                                       "confirmation_sha256"))
+_ISSUER_FOREGROUND_ROLES = ((_READY, _COMMIT), (_ACCEPT, _OFFER), (_ACK, _ACTIVATED))
+_ISSUER_FOREGROUND_EXTRAS = ("issuer_data_retirement_sha256", "active_cutoff_boottime_ns",
+                             "activation_acceptance_sha256")
+
+
+def _issuer_foreground_common(common, sequence):
+    _issuer_check(type(common) is dict and common.keys() == _ISSUER_FOREGROUND_COMMON)
+    _issuer_integer(sequence)
+    _issuer_check(sequence < _U64_MAX)  # The reply takes the next sequence.
+
+
+def _issuer_foreground_matches(record, common, sequence, candidate):
+    """The checks that hold for a received request and again for the retained request before a reply."""
+    _issuer_check(all(record[name] == value for name, value in common.items()))
+    _issuer_check(record["state_sequence"] == sequence)
+    _issuer_check(all(value != _NO_FENCE for name, value in record.items() if name.endswith("_sha256")))
+    if _CANDIDATE in record:
+        _issuer_check(record[_CANDIDATE] == _nonzero_hash(candidate))
+
+
+def _issuer_foreground_request(layout, raw, *, common, sequence, previous, earliest, observed, client_retirement,
+                               candidate):
+    """Return the exact canonical client record for `layout`, or refuse."""
+    _issuer_check(any(layout is request for request, _ in _ISSUER_FOREGROUND_ROLES))
+    _issuer_foreground_common(common, sequence)
+    _issuer_integer(earliest)
+    _issuer_integer(observed)
+    # READY precedes COMMIT, so it carries the client's retirement and has no candidate yet.
+    ready = layout is _READY
+    _issuer_check((candidate is None) is ready and (client_retirement is None) is not ready)
+    expected = {"client_data_retirement_sha256": _nonzero_hash(client_retirement)} if ready else {}
+    record = _decode_wire(layout, raw)
+    _issuer_check(record is not None)
+    _issuer_foreground_matches(record, common, sequence, candidate)
+    _issuer_check(record["previous_sha256"] == previous)
+    _issuer_check(earliest <= record["observed_boottime_ns"] <= observed)
+    _issuer_check(all(record[name] == value for name, value in expected.items()))
+    return record
+
+
+def _issuer_foreground_extras(layout, observed, values):
+    wanted = tuple(name for name in _ISSUER_FOREGROUND_EXTRAS if name in layout.fields)
+    _issuer_check(all((value is not None) is (name in wanted) for name, value in values.items()))
+    for name in wanted:
+        if name.endswith("_sha256"):
+            _nonzero_hash(values[name])
+        else:
+            # The client refuses a cutoff at or before the reply's own stamp.
+            _issuer_integer(values[name])
+            _issuer_check(values[name] > observed)
+    return {name: values[name] for name in wanted}
+
+
+def _issuer_foreground_reply(layout, request, *, common, sequence, observed, candidate, issuer_retirement=None,
+                             active_cutoff=None, activation_acceptance=None):
+    """Return the canonical issuer reply to the exact retained request, or refuse."""
+    paired = next((request_layout for request_layout, reply in _ISSUER_FOREGROUND_ROLES if reply is layout), None)
+    _issuer_check(paired is not None)
+    _issuer_foreground_common(common, sequence)
+    _issuer_integer(observed)
+    _nonzero_hash(candidate)
+    _issuer_check(type(request) is dict and tuple(request) == (*paired.fields, paired.commitment))
+    canonical = _encode_wire(paired, {name: request[name] for name in paired.fields})
+    _issuer_check(canonical is not None and _decode_wire(paired, canonical) == request)
+    _issuer_foreground_matches(request, common, sequence, candidate)
+    _issuer_check(request["observed_boottime_ns"] <= observed)
+    extras = _issuer_foreground_extras(layout, observed, {
+        "issuer_data_retirement_sha256": issuer_retirement, "active_cutoff_boottime_ns": active_cutoff,
+        "activation_acceptance_sha256": activation_acceptance,
+    })
+    return _exchange_packet(layout, {
+        **common, **dict(layout.labels), "version": 1, "state_sequence": sequence + 1,
+        "observed_boottime_ns": observed, "previous_sha256": request[paired.commitment], _CANDIDATE: candidate,
+        **extras,
+    })
+
+
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
 class _ForegroundScope:
     version: object
@@ -3127,10 +3367,39 @@ class _TerminalSeal:
     retirement_sha256: str
 
 
-def _retained_foreground(binding, resources, confirmation):
-    # Missing independent retirement, recipient, finalizer and settlement producers.
-    # No positive answer can be derived from a packet or from local socket disposal.
-    raise OrdinaryInstalledClientRefused()
+_G4_ACTIVE_MAX_NS = 1_800_000_000_000
+_G4_QUIET_NS = 125_000_000
+
+
+def _foreground_terms(result, cutoff):
+    # The owner's answer, checked before any use. Caps and ordering are the client's own checks; the owner
+    # still resolves the protected limits independently.
+    _issuer_check(type(result) is tuple and len(result) == 8)
+    scope_sha256, retirement_sha256, *limits = result
+    _nonzero_hash(scope_sha256)
+    _nonzero_hash(retirement_sha256)
+    active_end, active_max, quiet, cleanup, custody_end, shutdown = map(_positive_ns, limits)
+    _issuer_check(active_max <= _G4_ACTIVE_MAX_NS and quiet <= _G4_QUIET_NS and cleanup <= _CALLBACK_NS)
+    _issuer_check(cutoff < active_end <= min(custody_end, shutdown))
+    return result
+
+
+def _retained_foreground(binding, resources, confirmation, retirement):
+    # The creator reports only its own close; the independently authenticated owner corroborates it and answers
+    # once. Nothing is derived from a packet or from local socket disposal.
+    _issuer_check(type(retirement) is _CreatorRetirement and retirement.confirmation is confirmation)
+    cutoff = _positive_ns(retirement.cutoff_ns)
+    owner, version, control = binding.owner, binding.version, resources.control_identity
+    report = getattr(owner, "foreground_scope", None)
+    # No status I/O once S has passed; an owner without the corroboration interface is no independent registration.
+    before = _positive_ns(_boottime())
+    _issuer_check(owner.version is version and callable(report) and confirmation.received_ns <= before < cutoff)
+    result = report(confirmation, retirement, cutoff)
+    _issuer_check(binding.owner is owner and binding.version is version and owner.version is version)
+    _issuer_check(resources.control_identity is control)
+    terms = _foreground_terms(result, cutoff)
+    _issuer_check(before <= _positive_ns(_boottime()) < cutoff)
+    return _ForegroundScope(version, control, confirmation, *terms)
 
 
 class _ForegroundExchange:
@@ -3276,7 +3545,7 @@ class _RemoteEntryCurrentness:
         "_retiring_data", "_normal_retirement", "_data_exported", "_retired_receipt",
         "_binding", "_foreground", "_parent_begun", "_settling", "_start_attempted", "_returned",
         "_phase_wake", "_orderly", "_ack", "_cancel", "_latch_unknown", "_read_end", "_cleanup_end",
-        "_record", "_clock_floor",
+        "_record", "_clock_floor", "_creator_retirement",
     )
 
     def __init__(self, native: _ControlNative, resources: _ControlResources,
@@ -3286,7 +3555,7 @@ class _RemoteEntryCurrentness:
         # Competing procfs opens must not reuse a descriptor before close readback.
         self._inspection = Lock()
         self._binding = binding
-        self._foreground = self._retired_receipt = None
+        self._foreground = self._retired_receipt = self._creator_retirement = None
         self._orderly = self._ack = self._cancel = self._latch_unknown = False
         # Notifications published and not yet consumed: one eventfd read can drain several.
         self._phase_wake = 0
@@ -3458,9 +3727,29 @@ class _RemoteEntryCurrentness:
                 later = self._observed_sample(now)
                 if later is not None:
                     self._state._observed_at = later
-                    if later < limit:
+                    # Staged by the first credit only: a consumed report right is never restaged.
+                    first = later < limit and not self._normal_retirement
+                    retirement = self._creator_record(receipt, limit) if first else None
+                    if retirement is not None:
                         self._normal_retirement = True
                         self._retired_receipt = receipt
+                        self._creator_retirement = retirement
+
+    def _creator_record(self, receipt, cutoff):
+        # Called under the condition at the guarded close's first credit, which precedes adoption, so cutoff is the
+        # close's _pre_adoption_limit. Only the retained accepted grant and the exact accepted CONSUMED evidence
+        # enter it; a record that cannot be formed credits nothing.
+        state = self._state
+        confirmation, grant = state._confirmation, state._grant
+        if type(confirmation) is not _ConsumedEvidence or confirmation.receipt is not receipt:
+            return None
+        current = state._current or {}
+        if confirmation.endpoint != state._endpoint or confirmation.fence != current.get("send_fence_sha256"):
+            return None
+        fields = {name: grant[name] for name in _BOOTSTRAP_GRANT.fields}
+        if _commitment(_BOOTSTRAP_GRANT.domain, _BOOTSTRAP_GRANT.fields, fields) != grant["grant_sha256"]:
+            return None
+        return _CreatorRetirement(confirmation, (*fields.values(), grant["grant_sha256"]), cutoff)
 
     def _freeze_cleanup(self, end):
         with self._condition:
@@ -3951,7 +4240,13 @@ class _RemoteEntryCurrentness:
     def _adopt(self, receipt, invocation):
         self._check_receipt(receipt, invocation)
         _issuer_check(self._foreground is None and self._retired_receipt is receipt)
-        scope = _retained_foreground(self._binding, self._resources, self._state._confirmation)
+        with self._condition:
+            # The single report right: taken once here and never restored, whatever the owner answers.
+            retirement, self._creator_retirement = self._creator_retirement, None
+        confirmation = self._state._confirmation
+        _issuer_check(type(retirement) is _CreatorRetirement and retirement.confirmation is confirmation)
+        _issuer_check(type(confirmation) is _ConsumedEvidence and confirmation.receipt is receipt)
+        scope = _retained_foreground(self._binding, self._resources, confirmation, retirement)
         self._check_control()
         with self._condition:
             phase = _ForegroundExchange(self._state, self._resources, self._binding, scope)
