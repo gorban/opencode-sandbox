@@ -5744,6 +5744,247 @@ class DesktopEntryR4fControlsTests(unittest.TestCase):
                 self.assertLess(sent.index(input_pkt), sent.index(ack4))
                 self.assertEqual(sent.count(input_pkt), 1)
 
+    def test_a_picker_cr_held_behind_a_resize_precedes_every_reset_ack(self):
+        import select
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        cr_pkt = entry.build_input_record(1, entry.INPUT_FLAG_SOLO_CR_QUIESCENT, b"\r")
+        res_pkt = entry.build_resize_record(1, 30, 100)
+        ack_raw = entry.build_render_ack_record(0, 1, 24, 80)
+        ack_reset = entry.build_render_ack_record(1, 2, 30, 100)
+        done = _pack_phase(entry.PHASE_DONE, 2, 5_000_000_000)
+        # The reset that becomes readable while the CR waits behind its RESIZE, and what follows its ACK.
+        resets = {
+            "exit_reset": (_pack_render(entry.RENDER_EXIT_RESET, 1, 2), [done]),
+            "composer_reset": (
+                _pack_render(entry.RENDER_COMPOSER_RESET, 1, 2),
+                [
+                    _pack_phase(entry.PHASE_COMPOSER, 2, 285_000_000_000),
+                    _pack_render(entry.RENDER_EXIT_RESET, 2, 3),
+                    _pack_phase(entry.PHASE_DONE, 3, 5_000_000_000),
+                ],
+            ),
+        }
+        for case, (reset, after) in resets.items():
+            with self.subTest(case=case):
+                fake, raw_disp, _, _ = self._base_fake()
+                fake.recv_queue = [
+                    (raw_disp, False, 0),
+                    (_pack_render(entry.RENDER_ENTER_RAW_RESET, 0, 1), False, 0),
+                    (_pack_phase(entry.PHASE_PICKER, 1, 120_000_000_000), False, 0),
+                ]
+                state = {"cr": True, "resize": True, "full": False}
+                sent: list[bytes] = []
+                orig_send = fake.send_seqpacket
+
+                def send(sock, data, _f=fake, _s=state, _r=reset, _a=after):
+                    if data == cr_pkt and _s["cr"]:
+                        # The qualifying CR blocks while the terminal grows, so it is held behind a RESIZE.
+                        _s["cr"] = False
+                        _f.winsize = (30, 100)
+                        _f.signal_handlers[signal.SIGWINCH](signal.SIGWINCH, None)
+                        return -1
+                    if data == res_pkt and _s["resize"]:
+                        # The RESIZE blocks too, and the reset becomes readable at the same moment.
+                        _s["resize"], _s["full"] = False, True
+                        _f.recv_queue.append((_r, False, 0))
+                        return -1
+                    n = orig_send(sock, data)
+                    sent.append(data)
+                    if data == ack_raw:
+                        _f.tty_read_queue.append(b"\r")
+                    elif data == ack_reset:
+                        _f.recv_queue.extend([(r, False, 0) for r in _a] + [(entry.FINAL_REFUSED, False, 0)])
+                    return n
+
+                def poll(_f, fd_events, timeout_ms, _s=state):
+                    # One wakeup with the reset readable and the send buffer still full.
+                    if _s["full"] and _f._sock is not None:
+                        _s["full"] = False
+                        return {_f._sock.fileno(): select.POLLIN}
+                    return None
+
+                fake.send_seqpacket = send  # type: ignore[method-assign]
+                fake.on_poll_fds = poll
+                rc = entry.run_desktop_entry((), os_port=fake, lifecycle_driver=entry.run_interactive_client_session)
+                self.assertEqual(rc, entry.EXIT_REFUSED)
+                # The RESIZE keeps its priority, the held CR follows exactly once, and only then the reset ACK.
+                ordered = [r for r in sent if r in (res_pkt, cr_pkt, ack_reset)]
+                self.assertEqual(ordered, [res_pkt, cr_pkt, ack_reset])
+                # Nothing is stranded: the next PHASE is accepted and the FINAL record is consumed.
+                self.assertEqual(fake.recv_queue, [])
+
+    def test_composer_input_held_at_a_reset_precedes_it_through_a_resize(self):
+        import select
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        disp_frame = _build_trusted_frame(prompt=b"")
+        input_pkt = entry.build_input_record(2, entry.INPUT_FLAG_NONE, b"\x1b[")
+        ack3 = entry.build_render_ack_record(2, 3, 24, 80)
+        ack4 = entry.build_render_ack_record(2, 4, 30, 100)
+        done3 = _pack_phase(entry.PHASE_DONE, 3, 5_000_000_000)
+        resets = {
+            "worker_reset": (
+                _pack_render(entry.RENDER_WORKER_RESET, 2, 4),
+                [
+                    _pack_phase(entry.PHASE_WORKER_VIEW, 3, 60_000_000_000),
+                    _pack_render(entry.RENDER_EXIT_RESET, 3, 5),
+                    _pack_phase(entry.PHASE_DONE, 4, 5_000_000_000),
+                ],
+            ),
+            "exit_reset": (_pack_render(entry.RENDER_EXIT_RESET, 2, 4), [done3]),
+        }
+        # Where the terminal grows: while the held INPUT is still blocked at the reset boundary, while
+        # the reset bytes are written, while the output drains, and (EXIT_RESET only) while restored.
+        moments = {
+            "worker_reset": ("boundary", "reset", "drain"),
+            "exit_reset": ("boundary", "reset", "drain", "restore"),
+        }
+        for case, (reset, after) in resets.items():
+            for moment in moments[case]:
+                with self.subTest(case=case, moment=moment):
+                    fake, raw_disp, _, _ = self._base_fake()
+                    fake.recv_queue = [
+                        (raw_disp, False, 0),
+                        (_pack_render(entry.RENDER_ENTER_RAW_RESET, 0, 1), False, 0),
+                        (_pack_phase(entry.PHASE_PICKER, 1, 120_000_000_000), False, 0),
+                        (_pack_render(entry.RENDER_COMPOSER_RESET, 1, 2), False, 0),
+                        (_pack_phase(entry.PHASE_COMPOSER, 2, 285_000_000_000), False, 0),
+                        (_pack_render(entry.RENDER_TRUSTED, 2, 3, disp_frame), False, 0),
+                    ]
+                    state = {
+                        "input": 2 if moment == "boundary" else 1,
+                        "full": False,
+                        "armed": False,
+                        "reset": False,
+                        "grown": False,
+                    }
+                    sent: list[bytes] = []
+                    orig_send = fake.send_seqpacket
+                    orig_ioctl = fake.ioctl_int
+
+                    def grow(_f, _s=state):
+                        if _s["reset"] and not _s["grown"]:
+                            _s["grown"] = True
+                            _f.winsize = (30, 100)
+                            _f.signal_handlers[signal.SIGWINCH](signal.SIGWINCH, None)
+
+                    def send(sock, data, _f=fake, _s=state, _r=reset, _a=after):
+                        if data == input_pkt and _s["input"]:
+                            _s["input"] -= 1
+                            if not _s["full"] and not _s["reset"]:
+                                # The INPUT blocks while the reset becomes readable.
+                                _s["full"], _s["reset"] = True, True
+                                _f.recv_queue.append((_r, False, 0))
+                            else:
+                                # It blocks again inside the reset's own drain, as the terminal grows.
+                                grow(_f)
+                            return -1
+                        n = orig_send(sock, data)
+                        sent.append(data)
+                        if data == ack3:
+                            _s["armed"] = True
+                            _f.tty_read_queue.append(b"\x1b[")
+                        elif data == ack4:
+                            _f.recv_queue.extend([(r, False, 0) for r in _a] + [(entry.FINAL_REFUSED, False, 0)])
+                        return n
+
+                    def tty_write(_f, raw, _s=state, _m=moment):
+                        # Only the reset under test: the earlier COMPOSER_RESET writes the same bytes.
+                        if _s["armed"] and _m == "reset" and raw in (entry.ENTRY_RESET_BYTES, entry.EXIT_RESET_BYTES):
+                            grow(_f)
+
+                    def ioctl(fd, request, _f=fake, _m=moment):
+                        if _m == "drain" and request == entry.TIOCOUTQ:
+                            grow(_f)
+                        return orig_ioctl(fd, request)
+
+                    def tcsetattr(_f, _fd, _attrs, _m=moment):
+                        if _m == "restore":
+                            grow(_f)
+
+                    def poll(_f, fd_events, timeout_ms, _s=state):
+                        # One wakeup with the reset readable and the send buffer still full.
+                        if _s["full"] and _f._sock is not None:
+                            _s["full"] = False
+                            return {_f._sock.fileno(): select.POLLIN}
+                        return None
+
+                    fake.send_seqpacket = send  # type: ignore[method-assign]
+                    fake.ioctl_int = ioctl  # type: ignore[method-assign]
+                    fake.on_tty_write = tty_write
+                    fake.on_tcsetattr = tcsetattr
+                    fake.on_poll_fds = poll
+                    rc = entry.run_desktop_entry(
+                        (), os_port=fake, lifecycle_driver=entry.run_interactive_client_session
+                    )
+                    self.assertEqual(rc, entry.EXIT_REFUSED)
+                    self.assertTrue(state["grown"])
+                    # The held INPUT is sent once, before the reset ACK, which reports the new size.
+                    ordered = [r for r in sent if r in (input_pkt, ack4) or r[:2] == b"\x01\x15"]
+                    self.assertEqual(ordered, [input_pkt, ack4])
+                    # No RESIZE after the reset, nothing discarded, and the next phase is accepted.
+                    self.assertFalse(any(r[:2] == b"\x01\x15" for r in sent))
+                    self.assertEqual(fake.recv_queue, [])
+
+    def test_composer_frame_drain_still_refuses_a_resize_before_held_input(self):
+        """Control for the default drain: before a COMPOSER frame, a resize discards held INPUT."""
+        import select
+        import signal
+        from oc_providers import ordinary_desktop_entry as entry
+
+        disp_frame = _build_trusted_frame(prompt=b"")
+        input_pkt = entry.build_input_record(2, entry.INPUT_FLAG_NONE, b"\x1b[")
+        ack3 = entry.build_render_ack_record(2, 3, 24, 80)
+        fake, raw_disp, _, _ = self._base_fake()
+        fake.recv_queue = [
+            (raw_disp, False, 0),
+            (_pack_render(entry.RENDER_ENTER_RAW_RESET, 0, 1), False, 0),
+            (_pack_phase(entry.PHASE_PICKER, 1, 120_000_000_000), False, 0),
+            (_pack_render(entry.RENDER_COMPOSER_RESET, 1, 2), False, 0),
+            (_pack_phase(entry.PHASE_COMPOSER, 2, 285_000_000_000), False, 0),
+            (_pack_render(entry.RENDER_TRUSTED, 2, 3, disp_frame), False, 0),
+        ]
+        state = {"blocks": 0, "full": False}
+        sent: list[bytes] = []
+        orig_send = fake.send_seqpacket
+
+        def send(sock, data, _f=fake, _s=state):
+            if data == input_pkt and _s["blocks"] < 2:
+                _s["blocks"] += 1
+                if _s["blocks"] == 1:
+                    # The INPUT blocks while the next frame becomes readable.
+                    _s["full"] = True
+                    _f.recv_queue.append((_pack_render(entry.RENDER_TRUSTED, 2, 4, disp_frame), False, 0))
+                else:
+                    # It blocks again inside that frame's drain, as the terminal grows.
+                    _f.winsize = (30, 100)
+                    _f.signal_handlers[signal.SIGWINCH](signal.SIGWINCH, None)
+                return -1
+            n = orig_send(sock, data)
+            sent.append(data)
+            if data == ack3:
+                _f.tty_read_queue.append(b"\x1b[")
+            return n
+
+        def poll(_f, fd_events, timeout_ms, _s=state):
+            if _s["full"] and _f._sock is not None:
+                _s["full"] = False
+                return {_f._sock.fileno(): select.POLLIN}
+            return None
+
+        fake.send_seqpacket = send  # type: ignore[method-assign]
+        fake.on_poll_fds = poll
+        rc = entry.run_desktop_entry((), os_port=fake, lifecycle_driver=entry.run_interactive_client_session)
+        self.assertEqual(rc, entry.EXIT_REFUSED)
+        self.assertEqual(state["blocks"], 2)
+        # One newest-size RESIZE, then the local refusal. The held INPUT is never sent.
+        self.assertNotIn(input_pkt, sent)
+        self.assertEqual(sent[-1], entry.build_resize_record(2, 30, 100))
+        self.assertEqual(sum(1 for r in sent if r[:2] == b"\x01\x15"), 1)
+
     def test_resize_priority_picker_composer_and_sigwinch_guard_controls(self):
         import signal
         from oc_providers import ordinary_desktop_entry as entry

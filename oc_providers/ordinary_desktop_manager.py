@@ -1,7 +1,6 @@
 """Inert host desktop intake and issuer-side foreground retention."""
 
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
@@ -277,33 +276,43 @@ class _ManagerSlot:
         try:
             request = self.end.receive((kind,), limit)
         except BaseException:
-            self.terminal = True
+            self._terminal()
             raise
         if kind == "confirm":
             return self._confirm(request, limit)
         return self._consume(request, limit)
 
-    def _refuse(self, kind, limit):
+    def _terminal(self):
+        # A failed or skipped reply closes the end, so no reply stays owed on it (B2 I4, I7).
+        self.terminal = True
+        self.end.closed = True
+
+    def _refuse(self, kind, limit, primary):
         # Terminal before any reply attempt: no re-entry, spend, release credit or new START.
         self.terminal = True
-        # The first exception stays the caller's. A failed refusal only closes the end.
-        with suppress(BaseException):
+        try:
             self.end.send("refused", dict(request_kind=kind), min(limit, self._limit()))
+        except BaseException as fault:
+            self.end.closed = True
+            # The first interruption propagates. An ordinary primary yields to an interrupted
+            # cleanup; an interrupted primary stays primary across any later cleanup fault.
+            if isinstance(primary, Exception) and not isinstance(fault, Exception):
+                raise
 
     def _confirm(self, request, limit):
         try:
             reply = self.association.answer_confirm(
                 request["bootstrap_request"].encode("ascii"), request["connection_sha256"],
                 request["peer_sha256"], request["matched_boottime_ns"], request["action_sha256"])
-        except BaseException:
-            self._refuse("confirm", limit)
+        except BaseException as error:
+            self._refuse("confirm", limit, error)
             raise
         digest, nonce, expected = reply
         try:
             self.end.send("confirmed", dict(
                 request_sha256=digest, request_nonce=nonce, expected_action_sha256=expected), self._limit())
         except BaseException:
-            self.terminal = True
+            self._terminal()
             raise
         self.stage = "confirmed"
         return "confirmed"
@@ -315,11 +324,12 @@ class _ManagerSlot:
         sent = []
         try:
             self.association.supervisor.serve_spend(wire, partial(self._acknowledge, sent))
-        except BaseException:
+        except BaseException as error:
             # Once the ACK send was called, nothing more is sent for this request.
-            if not sent:
-                self._refuse("consumed", limit)
-            self.terminal = True
+            if sent:
+                self._terminal()
+            else:
+                self._refuse("consumed", limit, error)
             raise
         self.stage = "spent"
         return "spent"
@@ -1206,6 +1216,10 @@ class _PickerExchange:
         data = raw[10:]
         _check(len(data) > 0 and int.from_bytes(raw[8:10], "big") == len(data))
         _check(flags == 0 or data == (b"\r" if flags == 1 else b"\x1b"))
+        if resetting:
+            # A well-formed key of the cancelled epoch during EXIT_RESET. The pane is already
+            # aborted: it reaches neither the tokenizer nor the pane, and it does not refuse.
+            return False
         try:
             actions = self.clock.observe(self.interaction.on_input, epoch, flags, data, stamp)
         except InputRefused as refusal:

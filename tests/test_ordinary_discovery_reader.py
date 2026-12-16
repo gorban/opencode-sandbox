@@ -4,7 +4,7 @@ import array
 from collections import Counter
 from copy import copy
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, fields, replace
 from functools import partial
 import fcntl
@@ -9680,12 +9680,37 @@ class CreatorIssuerReportTests(fixture._ClientIssuerReadyJoin, unittest.TestCase
         return replace(observed, issuer_identity_sha256=generation.installation.policy.issuer_identity_sha256,
                        policy_sha256=generation.installation.policy_sha256)
 
+    def setUp(self):
+        super().setUp()
+        self.parked, self.ready_sent = Event(), Event()
+        poll, send = acquisition._ControlNative.poll_once, acquisition._ControlNative.send_record
+
+        # The issuer's READY wait briefly takes the shared fence on every poll, and the status transport double
+        # asserts that fence is free. Park the issuer in its first READY poll, outside the fence, until the
+        # client's READY is sent, so the client's status queries never meet an issuer step.
+        def parked_poll(native, watched, timeout):
+            if (current_thread() is self.issuer and self.exchange is not None and self.exchange._ready_started
+                    and not self.parked.is_set()):
+                self.parked.set()
+                self.assertTrue(self.ready_sent.wait(5))
+            return poll(native, watched, timeout)
+
+        def ready_send(native, fd, raw):
+            sent = send(native, fd, raw)
+            if current_thread() is not self.issuer and json.loads(raw).get("kind") == "ready":
+                self.ready_sent.set()
+            return sent
+
+        self.enterContext(patch.object(acquisition._ControlNative, "poll_once", parked_poll))
+        self.enterContext(patch.object(acquisition._ControlNative, "send_record", ready_send))
+
     def client(self, *args):
         bootstrap = super().client(*args)
         self.registration.foreground_scope = self.retired
         return bootstrap
 
     def retired(self, confirmation, retirement, cutoff):
+        self.assertTrue(self.parked.wait(5))
         bridge = self.adopting[-1]
         self.reports.append((confirmation, retirement, cutoff, bridge._condition._is_owned(),
                              bridge._inspection.locked(), bridge._creator_retirement))
@@ -11425,6 +11450,30 @@ class CrossProcessHandoffTests(unittest.TestCase):
                     self.assertIsNone(h.ledger._attempt)
                     self.assertEqual(self.case.allocations, [])
 
+    def test_unprofiled_effective_digest_loss_after_staging_revokes_first(self):
+        self.unprofiled_digest_loss("staged")
+
+    def test_unprofiled_effective_digest_loss_after_send_revokes_first(self):
+        self.unprofiled_digest_loss("sent")
+
+    def unprofiled_digest_loss(self, at):
+        """The manager's own observation: only the effective digest changes, with no profile."""
+        h = self.h
+
+        def lose():
+            self.assertIsNone(getattr(h.server._kernel, "foreground_policy", None))
+            self.assertIsNone(h.server._enrolled)
+            h.server._kernel.effective_policy_sha256 = "ee" * 32
+
+        order = self.observe_spend(lose, at, False)
+        self.drive()
+        self.assertEqual(len(order), 1)
+        self.assertEqual(order[0][:3], ("revoke", "MATCHING", None))
+        self.assertFalse(order[0][3])
+        self.assert_manager_unpublished(revoked=True)
+        self.assertIsNone(h.ledger._attempt)
+        self.assertEqual(self.case.allocations, [])
+
     def refuse_query(self):
         """A refused query closes the status connection. No loss is observed."""
         h = self.h
@@ -12326,20 +12375,71 @@ class DesktopPickerProofTests(unittest.TestCase):
             d.run()
         self.assertEqual(d.resets, [1])
 
-    def test_exit_reset_never_reopens_closed_tokenizer_or_reuses_ack(self):
+    def exit_reset_with(self, stack, *frames, op=5):
+        """Queue frames ahead of the answer to the reset with this op. Count tokenizer inputs."""
         d = _InjectedPicker()
-        send = d.send
+        send, fed = d.send, []
+        real = desktop_manager.interaction._ForegroundInteraction.on_input
+
+        def counted(interaction, *args):
+            fed.append(args)
+            return real(interaction, *args)
+
         def queued(raw, limit):
-            if raw[:3] == b"\x01\x12\x05":
-                d.frames.extend((b"\x01\x15\0\0\0\0\0\x01\0\x18\0\x50", d.input(b"x")))
+            if raw[:3] == bytes((1, 0x12, op)):
+                d.frames.extend(frames)
             return send(raw, limit)
+
         d.send = queued
-        with self.assertRaises(_StatusRefused):
-            d.run()
-        self.assertEqual(d.session.exchange.interaction.stage, "closed")
-        self.assertEqual(d.session.pane.state, "aborted")
-        self.assertEqual(d.outbound[-1][1], 18)
-        self.assertFalse(d.keys or d.sizes)
+        stack.enter_context(patch.object(desktop_manager.interaction._ForegroundInteraction, "on_input", counted))
+        return d, fed
+
+    def test_exit_reset_skips_cancelled_epoch_input_without_effect(self):
+        resize = b"\x01\x15\0\0\0\0\0\x01\0\x18\0\x50"
+        cases = {"resize, held picker CR": (resize, _InjectedPicker.input(b"\r", flags=1)),
+                 "input": (_InjectedPicker.input(b"x"),),
+                 "resize, input": (resize, _InjectedPicker.input(b"x"))}
+        for case, frames in cases.items():
+            with self.subTest(case=case), ExitStack() as stack:
+                d, fed = self.exit_reset_with(stack, *frames)
+                try:
+                    outcome = d.run()
+                except _StatusRefused as refusal:
+                    outcome = refusal
+                self.assertIs(outcome, d.settlement)
+                # Only the cancel reached the tokenizer. The reset's input fed, forwarded and resized nothing.
+                self.assertEqual(len(fed), 1)
+                self.assertEqual(d.session.exchange.interaction.stage, "closed")
+                self.assertEqual((d.keys, d.sizes, d.frames), ([], [], []))
+                self.assertEqual(d.resets, [1, 5])
+                self.assertEqual(d.session.exchange.reason, "tokenizer-cancel")
+                self.assertEqual(d.link.phase, "picker-refused")
+
+    def test_exit_reset_still_refuses_malformed_input_and_relay_reset_input(self):
+        good = _InjectedPicker.input(b"x")
+        cases = {
+            "length": good[:8] + (2).to_bytes(2, "big") + b"x",
+            "flags": _InjectedPicker.input(b"x", flags=3),
+            "picker CR data": _InjectedPicker.input(b"x", flags=1),
+            "escape data": _InjectedPicker.input(b"x", flags=2),
+            "reserved": good[:3] + b"\x01" + good[4:],
+            "future epoch": _InjectedPicker.input(b"x", epoch=2),
+            "empty": good[:8] + b"\0\0",
+        }
+        for case, frame in cases.items():
+            with self.subTest(case=case), ExitStack() as stack:
+                d, fed = self.exit_reset_with(stack, frame)
+                with self.assertRaises(_StatusRefused):
+                    d.run()
+                self.assertEqual((len(fed), d.keys, d.sizes, d.resets), (1, [], [], [1, 5]))
+                self.assertNotEqual(d.link.phase, "picker-refused")
+        with self.subTest(case="input before the relay reset's answer"), ExitStack() as stack:
+            d, fed = self.exit_reset_with(stack, good, op=1)
+            with self.assertRaises(_StatusRefused):
+                d.run()
+            self.assertEqual((fed, d.keys, d.resets), ([], [], [1]))
+
+    def test_exit_reset_never_reuses_ack(self):
         d = _InjectedPicker()
         send = d.send
         def replay(raw, limit):
@@ -13905,6 +14005,40 @@ class ManagerRpcStartupTests(unittest.TestCase):
         self.clock.now = link.submitted + acquisition_ns
         self.refused_start(issuer, self.resolver(link))
 
+    def test_resolution_is_bounded_by_the_earlier_cutoff(self):
+        """The resolver is independent: its return is checked against the same earlier cutoff."""
+        acquisition_ns = acquisition._ACQUISITION_NS
+        for bound in ("acquisition", "expiry"):
+            for offset, accepted in ((-1, True), (0, False)):
+                with self.subTest(bound=bound, offset=offset):
+                    # Both startup clocks reach well past either cutoff, so only the cutoff refuses.
+                    self.setUp(cutoffs=(4 * acquisition_ns, 3 * acquisition_ns))
+                    manager, issuer = self.ready()
+                    link = self.association(expiry=2 * acquisition_ns if bound == "acquisition" else 10**9)
+                    cutoff = min(link.submitted + acquisition_ns, link.snapshot.authority_expiry_ns)
+                    self.assertEqual(cutoff, link.submitted + (acquisition_ns if bound == "acquisition" else 10**9))
+                    slot = manager.send_start(link)
+                    resolve = self.resolver(link)
+
+                    def late(generation, cell, ordinal):
+                        snapshot = resolve(generation, cell, ordinal)
+                        # The issuer's next clock read is its trailing sample.
+                        self.clock.now = cutoff + offset - 1
+                        return snapshot
+
+                    if accepted:
+                        start = issuer.await_start(late)
+                        self.assertEqual((issuer.phase, start.nonce), ("started", slot.nonce))
+                        self.assertEqual(self.clock.now, cutoff - 1)
+                        self.assertEqual(issuer.rpc_end.association, (slot.nonce, 9))
+                        self.assertEqual(issuer.rpc_end.stage, "started")
+                    else:
+                        self.refused_start(issuer, late)
+                        self.assertEqual(self.clock.now, cutoff)
+                        self.assertEqual((issuer.rpc_end.association, issuer.rpc_end.stage), (None, "startup"))
+                        # The nonce and ordinal are spent: no second START is accepted.
+                        self.assertEqual((issuer.nonces, issuer.ordinal), ({slot.nonce}, 9))
+
     def test_listen_backlog_is_one(self):
         self.ready()
         connected = []
@@ -14105,7 +14239,8 @@ class ManagerRpcStartupTests(unittest.TestCase):
                     manager.serve_one()
                 self.assertIs(caught.exception, first)
                 self.assertTrue(slot.terminal)
-                self.assertEqual(manager.rpc_end.closed, case == "uncertain")
+                # Failed or uncertain, the refusal closes the end, so no reply stays owed (B2 I4).
+                self.assertTrue(manager.rpc_end.closed)
                 self.assertEqual(manager.rpc_end._next, 5)
                 self.refused(manager.serve_one)
 
@@ -14156,9 +14291,106 @@ class ManagerRpcStartupTests(unittest.TestCase):
         with self.assertRaises(_StatusRefused):
             manager.serve_one()
         self.assertTrue(slot.terminal)
-        # The ACK send was called and refused before sending. No refusal follows it.
+        # The ACK send was called and refused before sending. No refusal follows it, and the end closes.
         self.assertIsNone(self.issuer_queued())
-        self.assertFalse(manager.rpc_end.closed)
+        self.assertTrue(manager.rpc_end.closed)
+
+    def test_every_failed_or_skipped_reply_closes_the_end(self):
+        def confirmed_presend(manager, link, end):
+            def answer(*args):
+                # CONFIRMED's own limit has passed: it fails before any send.
+                link.supervisor = SimpleNamespace(cutoff=1)
+                return ("aa" * 32, "bb" * 32, "cc" * 32)
+
+            link.answer_confirm = answer
+            self.unbridged(end, "confirm", self.confirm_values())
+            return ("started", None)
+
+        def receive_presend(manager, link, end):
+            self.unbridged(end, "confirm", self.confirm_values())
+            # Crossed state: a manager that already owes a reply refuses before its end closes itself.
+            manager.rpc_end.owed = "confirm"
+            return ("started", None)
+
+        def after_ack(manager, link, end):
+            def serve(wire, send):
+                send((self.clock.now + 5, "f2" * 32))
+                raise ValueError("after the ACK")
+
+            link.supervisor = SimpleNamespace(cutoff=end._last + 10**7, serve_spend=serve)
+            self.unbridged(end, "consumed", self.consumed_values(end))
+            return ("confirmed", "spent_ack")
+
+        for case, arrange in (("confirmed pre-send", confirmed_presend), ("receive", receive_presend),
+                              ("after an attempted ACK", after_ack)):
+            with self.subTest(case=case):
+                self.setUp()
+                manager, issuer, link, slot, end = self.confirmed() if case.startswith("after") else self.started()
+                stage, reply = arrange(manager, link, end)
+                with self.assertRaises(Exception):
+                    manager.serve_one()
+                self.assertTrue(slot.terminal and manager.rpc_end.closed)
+                self.assertEqual(slot.stage, stage)
+                queued = self.issuer_queued()
+                # Nothing follows the one attempted reply.
+                self.assertEqual(None if queued is None else json.loads(queued)["kind"], reply)
+                self.refused(manager.serve_one)
+
+    def confirm_values(self):
+        return dict(bootstrap_request=_legal_request().decode("ascii"), connection_sha256="d1" * 32,
+                    peer_sha256="d2" * 32, matched_boottime_ns=self.clock.now, action_sha256="d3" * 32)
+
+    def test_refusal_cleanup_keeps_the_first_interruption(self):
+        first_ordinary, first_interrupt = ValueError("first"), KeyboardInterrupt("first")
+        cases = {
+            "ordinary primary, interrupted cleanup": (first_ordinary, KeyboardInterrupt("cleanup"), "cleanup"),
+            "interrupted primary, ordinary cleanup": (first_interrupt, None, "primary"),
+            "interrupted primary, interrupted cleanup": (first_interrupt, KeyboardInterrupt("cleanup"), "primary"),
+            "ordinary primary, ordinary cleanup": (first_ordinary, None, "primary"),
+        }
+        for request in ("confirm", "consumed"):
+            for case, (primary, cleanup, expected) in cases.items():
+                with self.subTest(request=request, case=case):
+                    self.setUp()
+                    if request == "confirm":
+                        manager, issuer, link, slot, end = self.started()
+                        link.answer_confirm = partial(_raise, primary)
+                        self.unbridged(end, "confirm", self.confirm_values())
+                    else:
+                        manager, issuer, link, slot, end = self.confirmed()
+                        link.supervisor = SimpleNamespace(cutoff=end._last + 10**7,
+                                                          serve_spend=partial(_raise, primary))
+                        self.unbridged(end, "consumed", self.consumed_values(end))
+                    fault = (lambda fd, raw: False) if cleanup is None else partial(_raise, cleanup)
+                    manager.rpc_end._native = _Native(manager.rpc_end._native, send_record=fault)
+                    with self.assertRaises(BaseException) as caught:
+                        manager.serve_one()
+                    self.assertIs(caught.exception, primary if expected == "primary" else cleanup)
+                    self.assertTrue(slot.terminal and manager.rpc_end.closed)
+                    self.assertIsNone(self.issuer_queued())
+
+    def test_refusal_names_the_outstanding_request(self):
+        cases = {("confirm", "confirm"): True, ("confirm", "consumed"): False, ("consumed", "confirm"): False,
+                 ("confirm", "bogus"): False, ("consumed", "consumed"): True}
+        for (request, named), valid in cases.items():
+            with self.subTest(request=request, named=named):
+                self.setUp()
+                manager, issuer, link, slot, end = self.started() if request == "confirm" else self.confirmed()
+                values = self.confirm_values() if request == "confirm" else self.consumed_values(end)
+                self.unbridged(end, request, values)
+                end.owed = request
+                limit = end._last + 10**7
+                manager.rpc_end.receive((request,), limit)
+                manager.rpc_end.send("refused", dict(request_kind=named), limit)
+                sequence = end._next
+                if valid:
+                    self.assertEqual(end.receive(("refused",), limit)["request_kind"], named)
+                    self.assertEqual((end.closed, end.owed, end._next), (False, None, sequence + 1))
+                else:
+                    self.refused(end.receive, ("refused",), limit)
+                    # Closed for the generation, with no sequence advance and the request still owed.
+                    self.assertEqual((end.closed, end.owed, end._next), (True, request, sequence))
+                    self.refused(end.receive, ("refused",), limit)
 
     def test_slot_checks_precede_any_read(self):
         manager, issuer, link, slot, end = self.started()

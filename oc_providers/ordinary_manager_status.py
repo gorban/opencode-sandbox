@@ -553,8 +553,10 @@ class _ManagerStatus:
         _check(self._kernel.placed(self._generation, self._arm) is True)
         _check(_number(self._kernel.version) == self._version)
         if self._enrolled is None:
-            # Unprofiled at release, as the supervisor checked. A policy appearing later is a change.
+            # Unprofiled at release, as the supervisor checked. A policy appearing later is a change,
+            # and so is an effective policy other than the original snapshot's (desktop _live_registration).
             _check(getattr(self._kernel, "foreground_policy", None) is None)
+            _check(_digest(self._kernel.effective_policy_sha256) == self._snapshot.effective_policy_sha256)
         else:
             # The enrolled policy, exactly as every report re-checks it.
             _, enrollment, policy = self._enrolled
@@ -1349,6 +1351,9 @@ class _RpcEnd:
         _check(record["service_epoch_sha256"] == self.epoch and record["generation_record_sha256"] == self._record)
         if "association_nonce" in record and record["kind"] != "start":
             _check((record["association_nonce"], record["association_ordinal"]) == self.association)
+        if record["kind"] == "refused":
+            # A refusal names the one outstanding request, from the current closed request table.
+            _check(record["request_kind"] in _RPC_REPLIES and record["request_kind"] == self.owed)
         return record
 
     def _request(self, kind, values, limit):
@@ -1511,8 +1516,9 @@ class _IssuerGeneration:
         self.ordinal = ordinal
         _check(record["desktop_start_sha256"] == sha256(_DESKTOP_START).hexdigest())
         submitted, expiry = record["submitted_boottime_ns"], record["authority_expiry_boottime_ns"]
+        cutoff = min(submitted + entry._ACQUISITION_NS, expiry)
         now = self.clock.sample()
-        _check(self.adopted_ns <= submitted <= now < min(submitted + entry._ACQUISITION_NS, expiry))
+        _check(self.adopted_ns <= submitted <= now < cutoff)
         _check(resolver is not None)
         cell = entry._InvocationCell()
         snapshot = resolver(self.generation, cell, ordinal)
@@ -1522,7 +1528,8 @@ class _IssuerGeneration:
         _check(snapshot.boot_id == self.generation.boot)
         _check(snapshot.issuer_identity_sha256 == self.generation.installation.policy.issuer_identity_sha256)
         _check(_snapshot_commitment(snapshot) == record["snapshot_sha256"])
-        self.clock.sample()
+        # The resolver is independent, so the earlier cutoff is enforced again after it returns.
+        _check(self.clock.sample() < cutoff)
         self.rpc_end.association = (nonce, ordinal)
         self.rpc_end.stage = "started"
         return _IssuerStart(cell, snapshot, nonce, ordinal)

@@ -2898,11 +2898,23 @@ class _InteractiveClientSession:
         ):
             self._composer_resize_refuse()
 
-    def _flush_pending_input_before_barrier(self) -> None:
-        """Send any pending outbound record before a barrier frame/reset; never discard."""
+    def _flush_pending_input_before_barrier(self, *, composer_resize: bool = True) -> None:
+        """Send every held outbound record before a barrier frame/reset, in order; never discard.
+
+        The pending record goes first, so a RESIZE keeps its priority over a picker CR held behind
+        it. The held CR follows. No reset ACK can overtake either one. A reset that is already
+        decided passes composer_resize=False: a resize from then on is reported only by its ACK."""
+        self._send_pending_before_barrier(composer_resize)
+        if self._deferred_cr is not None:
+            self._pending_out = self._deferred_cr
+            self._deferred_cr = None
+            self._send_pending_before_barrier(composer_resize)
+
+    def _send_pending_before_barrier(self, composer_resize: bool) -> None:
         while self._pending_out is not None:
             self._check_live()
-            self._enforce_composer_resize()
+            if composer_resize:
+                self._enforce_composer_resize()
             pending = self._pending_out
             if self._channel.try_send_interactive(pending.data):
                 if pending.kind == "resize" and pending.size is not None:
@@ -3036,10 +3048,6 @@ class _InteractiveClientSession:
             and not self._exit_reset_done
         )
         self._flush_pending_input_before_barrier()
-        if self._deferred_cr is not None:
-            self._pending_out = self._deferred_cr
-            self._deferred_cr = None
-            self._flush_pending_input_before_barrier()
         self._terminal.write_all_bounded(
             ENTRY_RESET_BYTES,
             deadline_ns=self._phase_deadline_ns,
@@ -3111,6 +3119,8 @@ class _InteractiveClientSession:
             and not self._worker_reset_seen
             and not self._exit_reset_done
         )
+        # Held input goes before the reset bytes, at the reset boundary.
+        self._flush_pending_input_before_barrier(composer_resize=False)
         self._terminal.write_all_bounded(
             ENTRY_RESET_BYTES,
             deadline_ns=self._phase_deadline_ns,
@@ -3130,6 +3140,8 @@ class _InteractiveClientSession:
             and rec.epoch == self._epoch
             and not self._exit_reset_done
         )
+        # Held input goes before the reset bytes, at the reset boundary.
+        self._flush_pending_input_before_barrier(composer_resize=False)
         self._terminal.write_all_bounded(
             EXIT_RESET_BYTES,
             deadline_ns=self._phase_deadline_ns,
