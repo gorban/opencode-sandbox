@@ -1079,6 +1079,21 @@ class SonarWorkflowTests(unittest.TestCase):
     def job(self, name):
         return workflow_blocks(self.consumer_jobs[name], 4)
 
+    def artifact_steps(self, action):
+        """Select scan artifact steps by action, keeping each condition beside its destination."""
+        steps = []
+        for line in self.job('scan')['steps']:
+            if line.startswith('      - '):
+                steps.append([line[8:]])
+            elif steps:
+                steps[-1].append(line[8:])
+        result = []
+        for lines in steps:
+            fields = workflow_blocks(lines, 0)
+            if fields.get('uses', [''])[0].startswith('actions/' + action + '-artifact@'):
+                result.append((fields, workflow_blocks(fields['with'], 2)))
+        return result
+
     @staticmethod
     def prose(text):
         """Text with comment marks, emphasis and line wrapping removed."""
@@ -1218,24 +1233,50 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertIn('target: ${{ steps.validate.outputs.target }}', '\n'.join(self.consumer_jobs['validate']))
 
     def test_baseline_receipts_come_only_from_main_scan_runs(self):
-        uploads = [line for line in stripped(self.consumer_text.splitlines()) if line.startswith('name: sonar-')]
-        self.assertEqual(uploads, ['name: sonar-request', 'name: sonar-validated', 'name: sonar-validated',
-                                   'name: sonar-baseline-${{ steps.prepare.outputs.main }}',
-                                   'name: sonar-baseline-${{ github.sha }}'])
-        scan = '\n'.join(self.consumer_jobs['scan'])
-        upload = scan[scan.index('uses: actions/upload-artifact'):]
-        self.assertIn("github.event.workflow_run.event == 'push'", scan[scan.rindex('- if:'):])
-        self.assertIn('retention-days: 90', upload)
+        uploads = self.artifact_steps('upload')
+        self.assertEqual(len(uploads), 2)
+        by_name = {fields['name'][0]: (step, fields) for step, fields in uploads}
+        self.assertEqual(set(by_name), {'sonar-baseline-${{ github.sha }}',
+                                        'sonar-baseline-${{ steps.prepare.outputs.main }}'})
+        for name, (_step, fields) in by_name.items():
+            with self.subTest(artifact=name):
+                self.assertEqual(fields['path'], ['${{ runner.temp }}/baseline-out/'])
+                self.assertEqual(fields['retention-days'], ['90'])
+                self.assertEqual(fields['if-no-files-found'], ['error'])
+        downloads = self.artifact_steps('download')
+        self.assertEqual(len(downloads), 3)
+        evidence = [(step, fields) for step, fields in downloads
+                    if fields['path'] == ['${{ runner.temp }}/baseline-validated']]
+        self.assertEqual(len(evidence), 1)
+        step, fields = evidence[0]
+        self.assertEqual(fields, {
+            'name': ['sonar-validated'], 'path': ['${{ runner.temp }}/baseline-validated'],
+            'run-id': ['${{ steps.prepare.outputs.baseline-run }}'],
+            'github-token': ['${{ github.token }}'],
+        })
+        self.assertEqual(stripped(step['if']), [
+            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261215-b7c2e941'",
+            "&& steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != ''",
+        ])
+        baseline = [(step, fields) for step, fields in downloads
+                    if fields['path'] == ['${{ runner.temp }}/baseline']]
+        self.assertEqual(len(baseline), 1)
+        self.assertEqual(baseline[0][1]['name'], ['sonar-baseline-${{ steps.prepare.outputs.main }}'])
+        self.assertEqual(baseline[0][1]['run-id'], ['${{ steps.prepare.outputs.baseline-run }}'])
         self.assertNotIn('sonar-baseline', '\n'.join(self.consumer_jobs['validate']))
 
     def test_baseline_upload_depends_only_on_a_successful_main_scan(self):
-        # PR #217 review: the upload runs under GitHub's default success() condition, and PR runs
-        # look only for successful main runs. So the main scan step must exit 0 once the analysis
-        # is verified, whatever main's gate says (tests/test_sonar_ci.py covers that exit status).
+        # Each upload uses default success(), preserves its own origin, and never overrides failures.
+        by_name = {fields['name'][0]: step for step, fields in self.artifact_steps('upload')}
+        self.assertEqual(set(by_name), {'sonar-baseline-${{ github.sha }}',
+                                        'sonar-baseline-${{ steps.prepare.outputs.main }}'})
+        self.assertEqual(by_name['sonar-baseline-${{ github.sha }}']['if'], [
+            "${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
+        self.assertEqual(stripped(by_name['sonar-baseline-${{ steps.prepare.outputs.main }}']['if']), [
+            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261215-b7c2e941'",
+            "&& steps.scan.outputs.baseline == 'written'",
+        ])
         scan = '\n'.join(self.consumer_jobs['scan'])
-        upload = scan[scan.rindex('- if:'):]
-        self.assertEqual(stripped([upload.splitlines()[0]]), [
-            "- if: ${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
         self.assertNotIn('continue-on-error', scan)
         self.assertNotIn('always()', scan)
         lookup = (ci.ROOT / 'tools/ci/sonar_ci.py').read_text()

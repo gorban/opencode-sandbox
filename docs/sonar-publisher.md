@@ -4,7 +4,7 @@
 
 The maintainer reviews an exact main or PR revision, then publishes from an
 owner-controlled Linux checkout using rootless Podman. The first publisher
-measures the bridge and controller Python cores. Sonar keeps its existing source
+measures the registered coverage scope. Sonar keeps its existing source
 scope and quality gate. GitHub Actions continues running the advisory coverage
 job without a Sonar token.
 
@@ -79,3 +79,57 @@ the approved PR head. Public attestation requests use the host system trust
 store and direct network access. The publisher verifies imported counters on
 main and on changed measured files Sonar indexes for a PR. The private main
 receipt lives under `~/.local/state/oc-sandbox/sonar-publisher/`.
+
+## Temporary hosted CE compatibility recovery
+
+The hosted recovery candidate keeps both authenticated CE confirmations. It uses
+the existing scanner credential only for the exact project CE endpoint, in a
+bounded child process through standard input. The credential must independently
+qualify for project Browse and analysis; its presence in an Environment does not
+prove its permissions. Measurement and preparation remain token-free.
+
+The temporary code-origin route is separate from ordinary publication. Its only
+proposed ref is the protected lightweight tag
+`sonar-ce-auth-bootstrap-20261215-b7c2e941`, expiring at
+`2026-12-17T00:00:00Z`. A reviewed code commit and workflow are distinct from the
+actual main or PR being measured. The same successful tagged baseline issuer
+must supply both its baseline and validated reports. The original successful
+producer attempt, unique request artifact, digest, expiry and chronology must
+remain bound to that original issuer. Rerunning the producer cannot renew old
+evidence; a fresh checkpoint needs a separate allocation and fresh checks.
+
+The earlier tag `sonar-ce-auth-bootstrap-20261215-a15e4f6d` remains a protected
+historical identity for commit `3aba0f1e619d4f62ad8ead3a6988304c636897ef`
+under rule `29636633`. Do not retarget or delete that tag or weaken its
+protection. Its first B0, run `49680466208`, failed in token-free Measure before
+publication and earned no baseline or successful checkpoint credit. Its
+temporary Environment admission was withdrawn, and complete main-only policy
+was independently read back. Withdrawing admission does not retire the immutable
+tag. The new proposed tag needs fresh source qualification, control checks and
+allocation before use; the failed B0 cannot be retried or renewed as evidence.
+
+Before use, qualify the final source and pins, owner-controlled launches, tag
+protection, exact tag-only Environment admission, credential scope and actual
+attempt/artifact mapping. Record the complete main-only Environment policy and
+confirm that its administrator will remain available for withdrawal. A source
+check cannot distinguish processes sharing the owner account or authenticate an
+external coordination record. Missing controls prevent admission. This section
+does not authorize a tag, configuration change, credential use or dispatch.
+
+Drain old automatic consumers and their retries before each tagged checkpoint
+and any baseline reliance. Preserve their actual failures. Intermediate results
+are bootstrap checkpoints; they do not establish ordinary main health. Keep the
+ordered pin stage and adoption, then prove fresh ordinary main and a real
+ordinary PR before successful return to main-only admission and handback.
+
+Abandonment, uncertain launch control, allocation expiry or the hard deadline
+triggers withdrawal independently of success. Stop new launches and reliance;
+the accountable administrator must remove temporary tag admission and obtain
+independent complete main-only policy readback within five minutes. Account for
+already admitted and queued work under the existing job and cleanup bounds:
+withdrawing admission does not revoke credentials already injected. Unknown or
+late withdrawal, unresolved work or cleanup remains a failure requiring owner
+intervention, with the sole allocation retained. Emergency withdrawal earns no
+success or handback. A renewed window needs a separate disposition; extending
+the literal deadline requires reviewed source and pins. Refusing dormant code
+may remain after retirement; no extra cleanup PR is required solely to remove it.
