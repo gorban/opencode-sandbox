@@ -476,11 +476,11 @@ def acquire_image(store):
     """Acquire only within the caller's already admitted empty JS child store."""
     store.check_pins()
     store.require('pull', '--quiet', '--platform=linux/amd64', f'--authfile={store.root}/auth.json',
-                  IMAGE, timeout=360, limit=131_072)
+                  IMAGE, timeout=360, limit=131_072, label='pull_js')
     store.check_pins()
     observed = store.require('image', 'inspect', IMAGE, '--format',
                              '{{.Digest}}|{{.Id}}|{{.Created}}|{{.Architecture}}|{{.Os}}',
-                             timeout=30, limit=4096)
+                             timeout=30, limit=4096, label='inspect_js')
     if observed.rstrip(b'\n') != IMAGE_INSPECT.encode('ascii') or observed.count(b'\n') > 1:
         raise PublishError('JavaScript coverage image identity differs')
     store.check_pins()
@@ -516,7 +516,7 @@ def run_case(store, source, trusted, mode):
     require(uid > 0 and gid > 0, 'JavaScript coverage requires a non-root caller')
     store.check_pins()
     status, output, errors = store.run(IMAGE, options, ('-ec', RUN, 'js-coverage', mode, *args),
-                                       timeout=45, limit=RESULT_LIMIT, user=f'{uid}:{gid}')
+                                       timeout=45, limit=RESULT_LIMIT, user=f'{uid}:{gid}', label='run_js')
     store.check_pins()
     require(type(status) is int and status == 0 and not errors and type(output) is bytes
             and 0 < len(output) <= RESULT_LIMIT,

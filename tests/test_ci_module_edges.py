@@ -41,7 +41,8 @@ class FakePodman:
         self.calls = []
         self.answers = {}
 
-    def __call__(self, command, *, env, cwd, timeout=30, limit=1_000_000, payload=None, monitor=None):
+    def __call__(self, command, *, env, cwd, timeout=30, limit=1_000_000, payload=None, monitor=None,
+                 label='unknown', origin=None):
         sub = next(part for part in command[1:] if not part.startswith('--') and part not in (
             str(self.store_root / 'graph'), str(self.runtime / 'run'), str(self.runtime / 'tmp')))
         self.calls.append((sub, command, payload))
@@ -468,8 +469,8 @@ class CloudEdgeTests(unittest.TestCase):
         found = {'analyses': [{'key': 'k' * 12, 'revision': 'a' * 40, 'date': NOW.isoformat()}]}
         with patch.object(cloud, 'sonar', _sonar({'project_analyses/search': found})):
             self.assertEqual(cloud.latest_main(), ('k' * 12, 'a' * 40, NOW))
-        with patch.object(cloud, 'sonar', _sonar({'ce/component': {'queue': []}})):
-            self.assertIsNone(cloud.task_snapshot(MAIN, 'task', NOW))
+        with patch.object(cloud, '_ce_component', return_value={'queue': []}):
+            self.assertIsNone(cloud.task_snapshot(MAIN, 'task', NOW, ce_credential=b'synthetic-scanner-credential-12345'))
 
     def test_analysis_identity_matches_the_revision_and_timing(self):
         with patch.object(cloud, 'latest_main', return_value=('an', 'a' * 40, NOW)):
@@ -503,11 +504,11 @@ class CloudEdgeTests(unittest.TestCase):
     def test_confirm_checks_the_receipt_and_the_identity_twice(self):
         for output in ([], ['MAYBE', 'AaH_hkQkkJctEnst8Jf9'], ['OK', 'bad id!']):
             with self.subTest(output=output), self.assertRaisesRegex(PublishError, 'valid task receipt'):
-                cloud.confirm(MAIN, output, NOW, {}, set(), None)
+                cloud.confirm(MAIN, output, NOW, {}, set(), None, ce_credential=b'synthetic-scanner-credential-12345')
         output = ['OK', 'AaH_hkQkkJctEnst8Jf9']
         with patch.object(cloud, 'task_snapshot', return_value=None), \
                 self.assertRaisesRegex(PublishError, 'did not expose the completed'):
-            cloud.confirm(MAIN, output, NOW, {}, set(), None)
+            cloud.confirm(MAIN, output, NOW, {}, set(), None, ce_credential=b'synthetic-scanner-credential-12345')
         gate = {'conditions': [{'metricKey': 'new_coverage', 'actualValue': '100.0'}]}
         with ExitStack() as stack:
             stack.enter_context(patch.object(cloud, 'task_snapshot', return_value=('an', NOW)))
@@ -515,11 +516,11 @@ class CloudEdgeTests(unittest.TestCase):
                                                         return_value=('a' * 40, NOW)))
             stack.enter_context(patch.object(cloud, 'gate_for', return_value=gate))
             stack.enter_context(patch.object(cloud, 'verify_metrics', return_value={'f.py': {}}))
-            result = cloud.confirm(MAIN, output, NOW, {}, set(), None)
+            result = cloud.confirm(MAIN, output, NOW, {}, set(), None, ce_credential=b'synthetic-scanner-credential-12345')
             self.assertEqual((result['gate'], result['new_coverage'], result['check']), ('OK', '100.0', None))
             identity.side_effect = [('a' * 40, NOW), ('a' * 40, NOW + timedelta(seconds=1))]
             with self.assertRaisesRegex(PublishError, 'identity changed during verification'):
-                cloud.confirm(MAIN, output, NOW, {}, set(), None)
+                cloud.confirm(MAIN, output, NOW, {}, set(), None, ce_credential=b'synthetic-scanner-credential-12345')
 
 
 class _Response:

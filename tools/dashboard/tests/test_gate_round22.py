@@ -286,8 +286,10 @@ class TheAdvisoryNamesTheListing(unittest.TestCase):
 
     def test_the_pin_table_findings_are_still_named(self):
         text = GATE_SOURCE.decode()
-        old = gate.SONAR_CODE_PINS['tools/ci/sonar_exec.py'][0][0]
-        found = advisory(self.base(), self.head_with("(('%s', '100644'), None)" % old, "(('%s', '100644'), None)" % ('c' * 64)))
+        path = 'tools/ci/sonar_exec.py'
+        old = gate.SONAR_CODE_PINS[path]
+        new = (('c' * 64, old[0][1]), old[1])
+        found = advisory(self.base(), self.head_with(f'{path!r}: {old!r}', f'{path!r}: {new!r}'))
         self.assertTrue(any(m.startswith('the pin table:') for _p, m in found), found)
         self.assertNotEqual(text, '')
 

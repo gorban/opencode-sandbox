@@ -485,10 +485,12 @@ class TheAdvisoryNamesThePinnedCode(unittest.TestCase):
 
     def test_a_change_of_the_accepted_versions_in_the_table_is_named(self):
         text = GATE_SOURCE.decode()
-        old = gate.SONAR_CODE_PINS['tools/ci/sonar_exec.py'][0][0]
+        path = 'tools/ci/sonar_exec.py'
+        old = gate.SONAR_CODE_PINS[path]
         base = dict(REAL, **{'tools/dashboard/gate.py': ('100644', GATE_SOURCE)})
-        # the next version added
-        changed = text.replace("'tools/ci/sonar_exec.py': (('%s', '100644'), None)" % old, "'tools/ci/sonar_exec.py': (('%s', '100644'), ('%s', '100644'))" % (old, 'a' * 64), 1)
+        # A successor may be added or replaced without changing the current version.
+        new = (old[0], ('a' * 64, '100644'))
+        changed = text.replace(f'{path!r}: {old!r}', f'{path!r}: {new!r}', 1)
         self.assertNotEqual(changed, text)
         found = advisory(base, dict(REAL, **{'tools/dashboard/gate.py': ('100644', changed.encode())}))
         self.assertEqual([p for p, _m in found], ['tools/ci/sonar_exec.py'])
