@@ -89,14 +89,18 @@ _FENCE = (
     "send_fence_id", "data_socket_device", "data_socket_inode", "invocation_sha256", "intent_sha256",
 )
 _TRANSFER_RECEIPT = (*_LINEAGE, "send_fence_sha256", "receipt_attempt_id", "receipt_approval_sha256")
-_DEVICE_FIELDS = {"data_socket_device", "client_endpoint_device", "issuer_data_peer_device"}
+_DEVICE_FIELDS = {"data_socket_device", "client_endpoint_device", "issuer_data_peer_device", "server_socket_device"}
 _POSITIVE_INTEGER_FIELDS = {
     "deadline_boottime_ns", "data_socket_inode", "state_sequence", "lease_deadline_boottime_ns",
     "expected_state_sequence", "sent_boottime_ns", "evaluated_boottime_ns", "consumed_at_boottime_ns",
     "client_endpoint_inode", "issuer_data_peer_inode", "stopped_boottime_ns",
     "observed_boottime_ns", "active_cutoff_boottime_ns",
+    # Manager RPC records. Each name is used by no earlier layout.
+    "rpc_sequence", "association_ordinal", "submitted_boottime_ns", "authority_expiry_boottime_ns",
+    "matched_boottime_ns", "arm_expiry_boottime_ns", "policy_version", "spent_boottime_ns",
+    "spend_until_boottime_ns", "received_boottime_ns", "server_socket_inode",
 }
-_NONCE_FIELDS = {"request_nonce", "challenge_nonce"}
+_NONCE_FIELDS = {"request_nonce", "challenge_nonce", "association_nonce"}
 _STOP_REASONS = {
     "approval_revoked", "foreground_lost", "seat_lost", "workspace_lost", "continuity_lost",
     "deadline", "issuer_shutdown", "data_uncertain",
@@ -167,6 +171,12 @@ def _valid_intent(value: object) -> bool:
     return True
 
 
+def _valid_request(value: object) -> bool:
+    if type(value) is not str or not value.isascii():
+        return False
+    return _decode_wire(_BOOTSTRAP_REQUEST, value.encode("ascii")) is not None
+
+
 def _valid_wire_field(name: str, value: object) -> bool:
     if name == "version":
         return type(value) is int and value == 1
@@ -180,6 +190,9 @@ def _valid_wire_field(name: str, value: object) -> bool:
         return _digest(value)
     if name == "intent_record":
         return _valid_intent(value)
+    if name == "bootstrap_request":
+        # One whole canonical request, nested like the intent record.
+        return _valid_request(value)
     if name == "reason_code":
         return type(value) is str and value in _STOP_REASONS
     return _opaque_id(value)

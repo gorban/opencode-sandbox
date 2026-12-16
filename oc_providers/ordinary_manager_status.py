@@ -6,6 +6,8 @@ import json
 import os
 import re
 import secrets
+import select
+import socket
 import stat
 from threading import Lock, current_thread
 
@@ -1147,6 +1149,215 @@ class _StartupEnd:
         return self
 
 
+_TO_ISSUER, _TO_MANAGER = "manager_to_issuer", "issuer_to_manager"
+_RPC_STARTUP = ("version", "kind", "phase", "service_epoch_sha256", "generation_record_sha256", "rpc_sequence")
+_RPC_ASSOCIATION = (*_RPC_STARTUP, "association_nonce", "association_ordinal")
+_DESKTOP_START = b"\x01\x01\x00"
+_SNAPSHOT_FIELDS = (
+    "issuer_identity_sha256", "issuer_generation", "event_ordinal", "operator_id", "session_id", "seat_id",
+    "foreground_generation", "boot_id", "resume_epoch", "currentness_epoch", "workspace_id", "workspace_sha256",
+    "effective_policy_sha256", "continuity_sha256", "submitted_ns", "authority_expiry_ns",
+)
+
+
+def _rpc_layout(kind, direction, fields, limit, envelope=_RPC_ASSOCIATION):
+    return entry._WireLayout((*envelope, *fields), "rpc_sha256", b"manager rpc " + kind.encode("ascii"), limit,
+                             (("kind", kind), ("phase", direction)))
+
+
+# The admitted acquisition codec, unchanged. Only these layouts and their field names are new.
+_RPC_LAYOUTS = {layout.labels[0][1]: layout for layout in (
+    _rpc_layout("relinquished", _TO_ISSUER, ("server_socket_device", "server_socket_inode"), 512, _RPC_STARTUP),
+    _rpc_layout("listening", _TO_MANAGER, (), 512, _RPC_STARTUP),
+    _rpc_layout("start", _TO_ISSUER, (
+        "desktop_start_sha256", "submitted_boottime_ns", "authority_expiry_boottime_ns", "snapshot_sha256"), 1024),
+    _rpc_layout("confirm", _TO_MANAGER, (
+        "bootstrap_request", "connection_sha256", "peer_sha256", "matched_boottime_ns", "action_sha256"), 2048),
+    _rpc_layout("confirmed", _TO_ISSUER, ("request_sha256", "request_nonce", "expected_action_sha256"), 1024),
+    _rpc_layout("consumed", _TO_MANAGER, (
+        "arm_id_sha256", "arm_expiry_boottime_ns", "policy_version", "connection_sha256", "request_sha256",
+        "request_nonce", "spent_boottime_ns", "spend_until_boottime_ns"), 1024),
+    _rpc_layout("spent_ack", _TO_ISSUER, ("received_boottime_ns", "spent_receipt_sha256"), 1024),
+    _rpc_layout("refused", _TO_ISSUER, ("request_kind",), 1024),
+)}
+# One reply per issuer request. Nothing else follows START from the manager.
+_RPC_REPLIES = {"confirm": ("confirmed", "refused"), "consumed": ("spent_ack", "refused")}
+# What each side may receive while it owes or awaits nothing.
+_RPC_INBOUND = {"manager": ("listening", "confirm", "consumed"), "issuer": ("relinquished", "start")}
+
+
+def _snapshot_commitment(snapshot):
+    """A commitment over the manager's snapshot. It carries no value the issuer could adopt."""
+    entry._record(snapshot, entry._InvocationSnapshot)
+    values = {name: getattr(snapshot, name) for name in _SNAPSHOT_FIELDS}
+    return entry._commitment(b"manager rpc snapshot", _SNAPSHOT_FIELDS, values)
+
+
+def _rpc_socket(handle):
+    # The original exclusive end itself: a connected, nonblocking, non-inheritable SEQPACKET socket.
+    _check(type(handle) is socket.socket)
+    fd = handle.fileno()
+    _check(entry._native_fd(fd) and handle.getblocking() is False and handle.gettimeout() == 0)
+    _check(os.get_blocking(fd) is False and os.get_inheritable(fd) is False)
+    _check(handle.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) == socket.AF_UNIX)
+    _check(handle.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_SEQPACKET)
+    _check(handle.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 0)
+    handle.getpeername()
+    return fd
+
+
+def _witness_fd(handle):
+    # A retained lifetime or revocation witness, polled beside the channel and never read.
+    fd = handle.fileno()
+    _check(entry._native_fd(fd))
+    return fd
+
+
+class _RpcEnd:
+    """One process's framed end of the original manager_rpc channel. No resend and no resync."""
+
+    def __init__(self, end, side, generation, witnesses):
+        self.owner, self.creator = current_thread(), os.getpid()
+        _check(type(end) is _StartupEnd and side in ("manager", "issuer"))
+        end.check("manager_rpc", side)
+        _check(type(witnesses) is tuple and len(witnesses) == (2 if side == "issuer" else 1))
+        self._fd = _rpc_socket(end.handle)
+        self._witnesses = tuple(_witness_fd(handle) for handle in witnesses)
+        _check(len({self._fd, *self._witnesses}) == 1 + len(witnesses))
+        self.side = side
+        self._send_phase, self._receive_phase = (
+            (_TO_ISSUER, _TO_MANAGER) if side == "manager" else (_TO_MANAGER, _TO_ISSUER))
+        self.epoch = _digest(generation.epoch)
+        self._record = _digest(generation.records()[0]["generation_record_sha256"])
+        self._native = entry._ControlNative()
+        self._next, self._last = 1, 0
+        self.association = self.owed = None
+        self.stage = "startup"
+        self.closed = False
+
+    def _own(self):
+        _check(self.owner is current_thread() and self.creator == os.getpid() and not self.closed)
+
+    def _sample(self, limit):
+        now = entry._boottime()
+        _check(type(now) is int and self._last <= now < limit)
+        self._last = now
+        return now
+
+    def _fields(self, layout, values):
+        record = dict(version=1, kind=layout.labels[0][1], phase=layout.labels[1][1],
+                      service_epoch_sha256=self.epoch, generation_record_sha256=self._record,
+                      rpc_sequence=self._next)
+        if "association_nonce" in layout.fields:
+            nonce, ordinal = self.association
+            record.update(association_nonce=nonce, association_ordinal=ordinal)
+        return {**record, **values}
+
+    def send(self, kind, values, limit):
+        """A failure before the native send is known. Any later failure is an uncertain attempt."""
+        self._own()
+        layout = _RPC_LAYOUTS[kind]
+        _check(layout.labels[1][1] == self._send_phase)
+        self._permit(kind)
+        raw = entry._encode_wire(layout, self._fields(layout, values))
+        _check(raw is not None)
+        self._sample(limit)
+        # The end closes before the attempt and reopens only after a definite, timely send.
+        self.closed = True
+        _check(self._native.send_record(self._fd, raw) is True)
+        self._sample(limit)
+        self._next += 1
+        # The issuer now awaits exactly one reply. The manager has answered what it owed.
+        self.owed = kind if self.side == "issuer" and kind in _RPC_REPLIES else None
+        if kind == "start":
+            self.stage = "started"
+        self.closed = False
+
+    def _permit(self, kind):
+        if kind in ("relinquished", "listening", "start"):
+            _check(self.stage == "startup" and self.owed is None)
+        elif self.side == "manager":
+            # After START the manager only answers the one request it owes.
+            _check(kind in _RPC_REPLIES.get(self.owed, ()))
+        else:
+            # One outstanding issuer request, and only inside an association.
+            _check(self.owed is None and self.association is not None)
+
+    def _expect(self, kinds):
+        if self.side == "issuer" and self.owed is not None:
+            allowed = _RPC_REPLIES[self.owed]
+        else:
+            _check(self.owed is None)
+            allowed = _RPC_INBOUND[self.side]
+        _check(all(kind in allowed for kind in kinds))
+
+    def receive(self, kinds, limit):
+        """One whole record of an expected kind, or the end closes for the generation."""
+        self._own()
+        self._expect(kinds)
+        self.closed = True
+        before = self._sample(limit)
+        remaining = entry._remaining_poll_ms(before, limit)
+        _check(remaining is not None)
+        watched = ((self._fd, select.POLLIN), *((fd, select.POLLIN) for fd in self._witnesses))
+        quiet = (0,) * len(self._witnesses)
+        _check(self._native.poll_once(watched, remaining) == (select.POLLIN, *quiet))
+        custody = entry._ReceiveCustody()
+        record = self._native.receive_record(self._fd, custody, frozenset(self._witnesses), grant=False)
+        _check(record is not None and not custody.quarantined)
+        decoded = self._decode(record.payload, kinds)
+        # A second queued record is late or crossed data.
+        _check(self._native.poll_once(watched, 0) == (0, *quiet))
+        self._sample(limit)
+        self._next += 1
+        # A manager now owes one reply. An issuer's reply settles its one outstanding request.
+        self.owed = decoded["kind"] if self.side == "manager" and decoded["kind"] in _RPC_REPLIES else None
+        self.closed = False
+        return decoded
+
+    def _decode(self, payload, kinds):
+        decoded = [entry._decode_wire(_RPC_LAYOUTS[kind], payload) for kind in kinds]
+        matches = [record for record in decoded if record is not None]
+        _check(len(matches) == 1)
+        record = matches[0]
+        _check(record["phase"] == self._receive_phase and record["rpc_sequence"] == self._next)
+        _check(record["service_epoch_sha256"] == self.epoch and record["generation_record_sha256"] == self._record)
+        if "association_nonce" in record and record["kind"] != "start":
+            _check((record["association_nonce"], record["association_ordinal"]) == self.association)
+        return record
+
+    def _request(self, kind, values, limit):
+        # The issuer is the only requester. One request is outstanding at a time.
+        _check(self.side == "issuer" and self.association is not None)
+        self.send(kind, values, limit)
+        return self.receive(_RPC_REPLIES[kind], limit)
+
+    def confirm_action(self, raw, connection, peer, matched, action, cutoff):
+        """Issuer CONFIRM. Plain values only, bounded by the caller's D."""
+        _check(self.stage == "started" and type(raw) is bytes and raw.isascii())
+        self.stage = "confirming"
+        reply = self._request("confirm", dict(
+            bootstrap_request=raw.decode("ascii"), connection_sha256=connection, peer_sha256=peer,
+            matched_boottime_ns=matched, action_sha256=action), cutoff)
+        _check(reply["kind"] == "confirmed")
+        self.stage = "confirmed"
+        return reply["request_sha256"], reply["request_nonce"], reply["expected_action_sha256"]
+
+    def record_spend(self, wire, limit):
+        """Issuer CONSUMED. The receipt's epoch and ordinal must be this channel's own."""
+        _check(self.stage == "confirmed" and type(wire) is tuple and len(wire) == 10)
+        self.stage = "spending"
+        epoch, ordinal, arm_id, expires, version, connection, digest, nonce, consumed, until = wire
+        _check(epoch == self.epoch and ordinal == self.association[1])
+        reply = self._request("consumed", dict(
+            arm_id_sha256=arm_id, arm_expiry_boottime_ns=expires, policy_version=version,
+            connection_sha256=connection, request_sha256=digest, request_nonce=nonce,
+            spent_boottime_ns=consumed, spend_until_boottime_ns=until), limit)
+        _check(reply["kind"] == "spent_ack")
+        self.stage = "spent"
+        return reply["received_boottime_ns"], reply["spent_receipt_sha256"]
+
+
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
 class _IssuerObservation:
     """The manager's original observation of the issuer it created, retained across handoff."""
@@ -1180,6 +1391,9 @@ class _IssuerGeneration:
         self.phase = "fresh"
         self.clock = self.generation = self.budget = None
         self.rpc = self.revoke = self.server = self.manager_lifetime = None
+        self.rpc_end = self.adopted_ns = None
+        self.ordinal = 0
+        self.nonces = set()
 
     def adopt(self, installation, inherited, cutoff_ns):
         _check(self.owner is current_thread() and self.creator == os.getpid() and self.phase == "fresh")
@@ -1202,13 +1416,99 @@ class _IssuerGeneration:
         self.server, self.manager_lifetime = inherited.server, inherited.manager_lifetime
         # One host budget for every later invocation. Never replaced to forget a hold.
         self.budget = _AdmissionBudget()
-        self.clock.sample()
+        self.adopted_ns = self.clock.sample()
         self.phase = "disabled"
         return self
 
+    def _owner(self, phase):
+        _check(self.owner is current_thread() and self.creator == os.getpid() and self.phase == phase)
+
+    def _check_server(self, record):
+        server = self.server
+        _check(type(server) is socket.socket)
+        info = os.fstat(server.fileno())
+        _check((info.st_dev, info.st_ino) == (record["server_socket_device"], record["server_socket_inode"]))
+        _check(server.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) == socket.AF_UNIX)
+        _check(server.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_SEQPACKET)
+        _check(server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 0)
+        _check(server.getsockname() == _PATHS["issuer_path"])
+        return server
+
     def listen(self):
-        """Refused. The manager's verified relinquishment of every alias is B2."""
-        _check(False)
+        """Listen only after the manager's RELINQUISHED names this exact server."""
+        self._owner("disabled")
+        self.phase = "relinquishing"
+        try:
+            witnesses = (self.revoke.handle, self.manager_lifetime)
+            end = self.rpc_end = _RpcEnd(self.rpc, "issuer", self.generation, witnesses)
+            self.clock.sample()
+            server = self._check_server(end.receive(("relinquished",), self.clock.limit))
+            self.clock.sample()
+        except BaseException:
+            # Never listen without a decoded, matching relinquishment.
+            self.phase = "closed"
+            raise
+        self.phase = "listening"
+        try:
+            # Backlog 1 is a routine choice. Exclusive control is never derived from it (B4).
+            server.listen(1)
+            self.clock.sample()
+            end.send("listening", {}, self.clock.limit)
+        except BaseException:
+            self.phase = "uncertain"
+            raise
+        return self
+
+    def await_start(self, resolver):
+        """One ordered START. The issuer resolves its own snapshot. B3 constructs the rest."""
+        self._owner("listening")
+        self.phase = "awaiting"
+        end = self.rpc_end
+        try:
+            # The injected startup clock bounds this idle wait. It is not a production timer.
+            record = end.receive(("start",), self.clock.limit)
+            start = self._start(record, resolver)
+        except BaseException:
+            # A refusal after codec success also closes this end. A fresh incarnation is needed.
+            end.closed = True
+            self.phase = "closed"
+            raise
+        self.phase = "started"
+        return start
+
+    def _start(self, record, resolver):
+        nonce, ordinal = record["association_nonce"], record["association_ordinal"]
+        # Digest syntax alone admits zero. Each nonce and ordinal is spent once, refused or not.
+        _check(int(nonce, 16) != 0 and nonce not in self.nonces and ordinal > self.ordinal)
+        self.nonces.add(nonce)
+        self.ordinal = ordinal
+        _check(record["desktop_start_sha256"] == sha256(_DESKTOP_START).hexdigest())
+        submitted, expiry = record["submitted_boottime_ns"], record["authority_expiry_boottime_ns"]
+        now = self.clock.sample()
+        _check(self.adopted_ns <= submitted <= now < min(submitted + entry._ACQUISITION_NS, expiry))
+        _check(resolver is not None)
+        cell = entry._InvocationCell()
+        snapshot = resolver(self.generation, cell, ordinal)
+        entry._record(snapshot, entry._InvocationSnapshot)
+        snapshot.validate(cell, submitted)
+        _check(snapshot.authority_expiry_ns == expiry and snapshot.event_ordinal == ordinal)
+        _check(snapshot.boot_id == self.generation.boot)
+        _check(snapshot.issuer_identity_sha256 == self.generation.installation.policy.issuer_identity_sha256)
+        _check(_snapshot_commitment(snapshot) == record["snapshot_sha256"])
+        self.clock.sample()
+        self.rpc_end.association = (nonce, ordinal)
+        self.rpc_end.stage = "started"
+        return _IssuerStart(cell, snapshot, nonce, ordinal)
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _IssuerStart:
+    """The issuer's own validated START. No ledger, slot or authority exists until B3."""
+
+    cell: object
+    snapshot: object
+    nonce: str
+    ordinal: int
 
 
 _ISSUER_STARTUP = None

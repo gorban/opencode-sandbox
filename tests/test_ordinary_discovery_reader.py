@@ -1,10 +1,12 @@
 """Exercise the reader with real protected files and simulated local authorities."""
 
+import array
 from collections import Counter
 from copy import copy
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, fields, replace
+from functools import partial
 import fcntl
 from hashlib import sha256
 import json
@@ -12,6 +14,7 @@ import os
 import signal
 from pathlib import Path
 import socket
+import sys
 import stat
 import tempfile
 from threading import Event, Lock, Thread, current_thread
@@ -8186,10 +8189,12 @@ class _LocalManagerChannel:
         self.link = link
         self.lookup = lookup
         self.calls = []
+        self.cutoffs = []
         self.after_send = []
 
-    def confirm_action(self, raw, connection, peer, matched, action):
+    def confirm_action(self, raw, connection, peer, matched, action, cutoff):
         self.calls.append("CONFIRM")
+        self.cutoffs.append(cutoff)
         return self.link.answer_confirm(bytes(raw), connection, peer, matched, action)
 
     def record_spend(self, wire, limit):
@@ -8564,7 +8569,8 @@ class StartupGenerationTests(unittest.TestCase):
         self.assertEqual(self.custody.transferred, [inherited])
         self.assertEqual(self.custody.calls.count("transfer"), 1)
         self.assertEqual(len(self.custody.calls), len(_StartupCustody.acquisition) + 4)
-        self.assertEqual((manager.phase, issuer.phase), ("disabled", "disabled"))
+        # B2: listening without a decoded RELINQUISHED closes the issuer record.
+        self.assertEqual((manager.phase, issuer.phase), ("disabled", "closed"))
 
     def test_each_clock_samples_only_on_its_own_thread(self):
         manager = self.start()
@@ -10999,7 +11005,8 @@ class CrossProcessHandoffTests(unittest.TestCase):
                 self.setUp()
                 self.timeline()
                 answer = self.channel.confirm_action
-                self.channel.confirm_action = lambda raw, c, p, matched, a: answer(raw, c, p, change(matched), a)
+                self.channel.confirm_action = lambda raw, c, p, matched, a, cut: answer(
+                    raw, c, p, change(matched), a, cut)
                 self.drive()
                 self.case.assert_unspent()
                 self.assertIsNone(self.h.server._confirmation)
@@ -12667,3 +12674,1265 @@ class DesktopExchangeFinishTests(unittest.TestCase):
         self.assertTrue(self.controller._transfer._settlement_pending)
         self.assertIsNone(self.ledger._stop_receipt)
         self.assertEqual(self.owner.d.kernel.calls.count("wait"), 1)
+
+
+# B2: the manager_rpc record codec on real in-process AF_UNIX pairs. No path is bound by the
+# channel tests, and no host, service or Podman resource is touched.
+
+_RPC_SOCKETS = []
+# Bound once, before any test patches the module name.
+_Namespace = SimpleNamespace
+
+
+def _rpc_pair():
+    pair = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
+    _RPC_SOCKETS.extend(pair)
+    return pair
+
+
+def _close_rpc_sockets():
+    while _RPC_SOCKETS:
+        _RPC_SOCKETS.pop().close()
+
+
+def _rpc_ends(generation, association=None):
+    """Two framed ends over one real pair, with real witness sockets that stay quiet."""
+    manager_sock, issuer_sock = _rpc_pair()
+    revoke, revoke_peer = _rpc_pair()
+    lifetime, lifetime_peer = _rpc_pair()
+    issuer_pidfd, issuer_pidfd_peer = _rpc_pair()
+    pid = os.getpid()
+    manager = manager_status._RpcEnd(
+        manager_status._StartupEnd("manager_rpc", "manager", pid, manager_sock), "manager", generation,
+        (issuer_pidfd,))
+    issuer = manager_status._RpcEnd(
+        manager_status._StartupEnd("manager_rpc", "issuer", pid, issuer_sock), "issuer", generation,
+        (revoke, lifetime))
+    if association is not None:
+        manager.association = issuer.association = association
+        manager.stage = issuer.stage = "started"
+    peers = SimpleNamespace(manager=manager_sock, issuer=issuer_sock, revoke=revoke_peer,
+                            lifetime=lifetime_peer, issuer_pidfd=issuer_pidfd_peer)
+    return manager, issuer, peers
+
+
+class _BridgedRpc:
+    """Test-only bridge: the issuer's real end and the manager's real slot on one thread.
+
+    Each issuer request is served by the manager slot before the issuer reads its reply,
+    so both real codec directions and the real socket pair are exercised in order.
+    """
+
+    def __init__(self, link, lookup=None):
+        self.link, self.lookup = link, lookup
+        self.calls, self.cutoffs, self.after_send = [], [], []
+        ordinal = link.snapshot.event_ordinal
+        association = ("5a" * 32, ordinal)
+        manager, self.end, self.peers = _rpc_ends(_status_generation()[0], association)
+        self.slot = desktop_manager._ManagerSlot(manager, link, association[0], ordinal)
+        send = self.end.send
+
+        def bridged(kind, values, limit):
+            send(kind, values, limit)
+            try:
+                self.slot.serve_one()
+            except BaseException as error:
+                self.after_send.append(error)
+
+        self.end.send = bridged
+
+    def confirm_action(self, raw, connection, peer, matched, action, cutoff):
+        self.calls.append("CONFIRM")
+        self.cutoffs.append(cutoff)
+        return self.end.confirm_action(raw, connection, peer, matched, action, cutoff)
+
+    def record_spend(self, wire, limit):
+        self.calls.append("CONSUMED")
+        return self.end.record_spend(tuple(wire), limit)
+
+    def retirement_record(self, cutoff):
+        if self.lookup is not None:
+            return self.lookup(cutoff)
+        return self.link.supervisor.retirement_record(cutoff)
+
+
+class RpcHandoffTests(CrossProcessHandoffTests):
+    """Every R7 cross-process case again, through the real B2 codec and one real channel."""
+
+    def setUp(self, budget=None):
+        patcher = patch.object(sys.modules[__name__], "_LocalManagerChannel", _BridgedRpc)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(_close_rpc_sockets)
+        super().setUp(budget)
+
+    def test_confirm_wait_is_the_callers_d(self):
+        self.timeline()
+        self.drive()
+        # D = min(A + acquisition, E, match + window) = 120 + 250 ms here, passed through unchanged.
+        self.assertEqual(self.channel.cutoffs, [250_000_120])
+
+    def drive(self, error=_StatusRefused):
+        # The harness stubs the acquisition socket module during a drive. The real native
+        # record calls still need their flag constants, and nothing else from it.
+        def namespace(**fields):
+            if "socketpair" in fields:
+                fields.update({name: getattr(socket, name) for name in (
+                    "MSG_DONTWAIT", "MSG_NOSIGNAL", "MSG_CMSG_CLOEXEC", "MSG_EOR")})
+            return _Namespace(**fields)
+
+        with patch.object(sys.modules[__name__], "SimpleNamespace", namespace):
+            return super().drive(error)
+
+
+# B2 manager RPC unit tests. Real in-process AF_UNIX pairs, a scratch-bound server and injected
+# custody only. The real /run/oc-sandbox path is never bound, listened on or touched.
+
+_OLD_LAYOUTS = ("_BOOTSTRAP_REQUEST", "_BOOTSTRAP_GRANT", "_PRE_CHALLENGE", "_POST_CHALLENGE", "_CURRENT",
+                "_CONSUMED", "_STOP")
+
+
+def _legal_request():
+    intent = acquisition.encode_ordinary_launch_intent(acquisition.parse_ordinary_launch_args(()))
+    return acquisition._encode_wire(acquisition._BOOTSTRAP_REQUEST, {
+        "version": 1, "request_nonce": "77" * 32, "intent_record": intent.decode("ascii")})
+
+
+def _wire_value(name, index):
+    if name == "version":
+        return 1
+    if name in acquisition._DEVICE_FIELDS:
+        return 7 + index
+    if name in acquisition._POSITIVE_INTEGER_FIELDS:
+        return 1000 + index
+    if name in acquisition._NONCE_FIELDS or name.endswith("_sha256"):
+        return f"{index + 1:02x}" * 32
+    if name == "intent_record":
+        return acquisition.encode_ordinary_launch_intent(acquisition.parse_ordinary_launch_args(())).decode("ascii")
+    if name == "bootstrap_request":
+        return _legal_request().decode("ascii")
+    if name == "reason_code":
+        return "deadline"
+    return f"id-{index}"
+
+
+def _vector(layout):
+    """One deterministic canonical record per layout. Labels keep their fixed values."""
+    values = {name: _wire_value(name, index) for index, name in enumerate(layout.fields)}
+    values.update(layout.labels)
+    if "request_kind" in values:
+        values["request_kind"] = "confirm"
+    return acquisition._encode_wire(layout, values)
+
+
+# Known bytes computed on 514245dd for the seven admitted layouts. B2 must leave them unchanged.
+_BASE_VECTORS = {
+    "_BOOTSTRAP_REQUEST": (287, "b2e338730fa8239d346d05e7b7278698a97960534659767a815b2432ad0bbbe4"),
+    "_BOOTSTRAP_GRANT": (1189, "2760ee028723cfb449a28e72bb5e60e5e648cd0de0c7bfcb37e74ddcfb8808ed"),
+    "_PRE_CHALLENGE": (777, "0ea6089b3ef2903989b969ce51d5fa7c75b5796b65043a20348d4b4bf1ba6503"),
+    "_POST_CHALLENGE": (967, "2c9e01da3709710e48daa16db89b2c99e6c3a7ebcdb74244524fc498a7bd9ccf"),
+    "_CURRENT": (912, "5c43b196f94a5b075a929cded1a28d8bddd78e2182cf744db4813f92119e8018"),
+    "_CONSUMED": (1239, "7d26c76c672e3fc83ab45848d359d9a9bde59fd2903aa5e279a10a3b93ca1edf"),
+    "_STOP": (794, "80371c446946629244074b3fc14ab89c9172c2922be0ac5c59e98fcf3278bbfc"),
+}
+_RPC_VECTORS = {
+    "relinquished": (400, 512, "b0c40f33156da8c62cff7d9b39b5039b011c42503d4055b2c97fee0ea66e1881"),
+    "listening": (344, 512, "846dee333d61555f4df8d59c7e5b81f3e61efe024fc57f0790546a78984a64fc"),
+    "start": (694, 1024, "8ccc8eb88a35b96881865ca99fb529ad4809d0d967243aff6078d4725c2097e5"),
+    "confirm": (1082, 2048, "9e66364a84aa90171a789138d038041876dc59742ea6fa38871ff5c8d5726ebd"),
+    "confirmed": (717, 1024, "12ce6e1fd070b787db568be237f5f1b8f86fd0da48465adaad94e87f928a2094"),
+    "consumed": (902, 1024, "a412f16b876970148b8eb9cfd60f000851c6d59d65f61344c2ebc2e97e1bf9d1"),
+    "spent_ack": (576, 1024, "0b657f0201b2ae0808c1f2e898094ef1caeaee0204b0518f508e3febe03ed326"),
+    "refused": (481, 1024, "9c7a5403cdde0c3114744c122bb991e0b6f4efbc065ce67d98e1e23818db81ae"),
+}
+_RPC_NONCE = "5a" * 32
+
+
+def _rpc_raw(layout, values):
+    # A record built outside the codec: the codec's own commitment, canonical JSON, no validation.
+    record = {**values, layout.commitment: acquisition._commitment(layout.domain, layout.fields, values)}
+    return json.dumps(record, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+class _RpcClock:
+    """A fake BOOTTIME that steps on every read, or replays scripted values first."""
+
+    def __init__(self, now=1_000, step=1):
+        self.now, self.step, self.script = now, step, []
+
+    def __call__(self):
+        if self.script:
+            self.now = self.script.pop(0)
+        else:
+            self.now += self.step
+        return self.now
+
+
+class ManagerRpcCodecTests(unittest.TestCase):
+    """T1 and T2: exact layouts, unchanged admitted vectors and codec refusals."""
+
+    def test_admitted_layout_vectors_are_unchanged(self):
+        for name, (size, digest) in _BASE_VECTORS.items():
+            with self.subTest(layout=name):
+                layout = getattr(acquisition, name)
+                raw = _vector(layout)
+                self.assertEqual((len(raw), sha256(raw).hexdigest()), (size, digest))
+                self.assertEqual(acquisition._decode_wire(layout, raw), json.loads(raw))
+
+    def test_rpc_layout_vectors_caps_and_commitment_domains(self):
+        self.assertEqual(tuple(manager_status._RPC_LAYOUTS), tuple(_RPC_VECTORS))
+        request = _legal_request()
+        self.assertEqual(len(request), 287)
+        for kind, (size, cap, digest) in _RPC_VECTORS.items():
+            with self.subTest(kind=kind):
+                layout = manager_status._RPC_LAYOUTS[kind]
+                self.assertEqual((layout.limit, layout.domain), (cap, b"manager rpc " + kind.encode("ascii")))
+                self.assertEqual(layout.labels[0], ("kind", kind))
+                self.assertEqual(layout.commitment, "rpc_sha256")
+                raw = _vector(layout)
+                self.assertEqual((len(raw), sha256(raw).hexdigest()), (size, digest))
+                decoded = acquisition._decode_wire(layout, raw)
+                self.assertEqual(decoded, json.loads(raw))
+                # Exactly one layout accepts each record.
+                self.assertEqual([other for other, candidate in manager_status._RPC_LAYOUTS.items()
+                                  if acquisition._decode_wire(candidate, raw) is not None], [kind])
+        nested = json.loads(_vector(manager_status._RPC_LAYOUTS["confirm"]))["bootstrap_request"]
+        self.assertEqual(nested.encode("ascii"), request)
+        self.assertEqual(manager_status._RPC_LAYOUTS["relinquished"].fields[:6], manager_status._RPC_STARTUP)
+        self.assertNotIn("association_nonce", manager_status._RPC_LAYOUTS["listening"].fields)
+        for kind in ("start", "confirm", "confirmed", "consumed", "spent_ack", "refused"):
+            self.assertEqual(manager_status._RPC_LAYOUTS[kind].fields[:8], manager_status._RPC_ASSOCIATION)
+
+    def test_largest_values_stay_inside_each_cap(self):
+        top = 2**64 - 1
+        for kind, layout in manager_status._RPC_LAYOUTS.items():
+            with self.subTest(kind=kind):
+                values = json.loads(_vector(layout))
+                del values[layout.commitment]
+                for name in layout.fields:
+                    if type(values[name]) is int and name != "version":
+                        values[name] = top
+                    elif name.endswith("_sha256") or name in acquisition._NONCE_FIELDS:
+                        values[name] = "f" * 64
+                    elif name == "request_kind":
+                        values[name] = "consumed"
+                raw = acquisition._encode_wire(layout, values)
+                self.assertIsNotNone(raw)
+                self.assertLessEqual(len(raw), layout.limit)
+
+    def test_codec_refusals(self):
+        for kind, layout in manager_status._RPC_LAYOUTS.items():
+            raw = _vector(layout)
+            values = json.loads(raw)
+            del values[layout.commitment]
+            with self.subTest(kind=kind):
+                decode = partial(acquisition._decode_wire, layout)
+                self.assertIsNone(decode(raw + b" "))
+                self.assertIsNone(decode(b"{" + b" " * layout.limit))
+                self.assertIsNone(decode(raw.replace(b'{"version":1,', b'{ "version":1,')))
+                reordered = dict(reversed(list(json.loads(raw).items())))
+                self.assertIsNone(decode(json.dumps(reordered, separators=(",", ":")).encode("ascii")))
+                self.assertIsNone(decode(raw.replace(values["service_epoch_sha256"].encode(), b"ee" * 32)))
+                for label, other in (("kind", "refused" if kind != "refused" else "start"),
+                                     ("phase", "manager_to_issuer" if values["phase"] != "manager_to_issuer"
+                                      else "issuer_to_manager")):
+                    self.assertIsNone(decode(_rpc_raw(layout, {**values, label: other})))
+                    self.assertIsNone(acquisition._encode_wire(layout, {**values, label: other}))
+                self.assertIsNone(acquisition._encode_wire(layout, {**values, "version": 2}))
+                self.assertIsNone(acquisition._encode_wire(layout, {**values, "rpc_sequence": 0}))
+        # A record one byte over its cap is refused even when otherwise canonical.
+        start = manager_status._RPC_LAYOUTS["start"]
+        values = json.loads(_vector(start))
+        del values[start.commitment]
+        values["snapshot_sha256"] = "f" * 64
+        raw = _rpc_raw(start, values)
+        tight = replace(start, limit=len(raw) - 1)
+        self.assertIsNone(acquisition._decode_wire(tight, raw))
+        self.assertIsNone(acquisition._encode_wire(tight, values))
+
+    def test_nested_request_must_be_one_whole_canonical_request(self):
+        confirm = manager_status._RPC_LAYOUTS["confirm"]
+        values = json.loads(_vector(confirm))
+        del values[confirm.commitment]
+        request = _legal_request().decode("ascii")
+        for bad in (request + " ", request.replace('"version":1', '"version":2'), request[:-1], "",
+                    request.encode("ascii"), 7, None, request.replace("7777", "é777"),
+                    json.dumps(json.loads(request), indent=1)):
+            with self.subTest(bad=repr(bad)[:40]):
+                self.assertFalse(acquisition._valid_request(bad))
+                self.assertIsNone(acquisition._encode_wire(confirm, {**values, "bootstrap_request": bad}))
+                if type(bad) is str and bad.isascii():
+                    self.assertIsNone(acquisition._decode_wire(
+                        confirm, _rpc_raw(confirm, {**values, "bootstrap_request": bad})))
+        self.assertTrue(acquisition._valid_request(request))
+
+    def test_all_zero_association_nonce_passes_the_codec_so_i2_refuses_it(self):
+        start = manager_status._RPC_LAYOUTS["start"]
+        values = json.loads(_vector(start))
+        del values[start.commitment]
+        self.assertIsNotNone(acquisition._encode_wire(start, {**values, "association_nonce": "0" * 64}))
+
+    def test_admitted_field_sets_only_grow(self):
+        added = {"rpc_sequence", "association_ordinal", "submitted_boottime_ns", "authority_expiry_boottime_ns",
+                 "matched_boottime_ns", "arm_expiry_boottime_ns", "policy_version", "spent_boottime_ns",
+                 "spend_until_boottime_ns", "received_boottime_ns", "server_socket_inode"}
+        old = set().union(*(getattr(acquisition, name).fields for name in _OLD_LAYOUTS))
+        self.assertEqual(added & old, set())
+        self.assertLessEqual(added, acquisition._POSITIVE_INTEGER_FIELDS)
+        self.assertIn("server_socket_device", acquisition._DEVICE_FIELDS)
+        self.assertIn("association_nonce", acquisition._NONCE_FIELDS)
+        self.assertEqual(acquisition._valid_wire_field("server_socket_device", 0), True)
+        self.assertEqual(acquisition._valid_wire_field("server_socket_inode", 0), False)
+
+
+class ManagerRpcSyntaxTests(unittest.TestCase):
+    """T2 continued: JSON forms the canonical codec never accepts, for every new layout."""
+
+    def test_duplicate_float_nan_and_non_ascii_refuse(self):
+        for kind, layout in manager_status._RPC_LAYOUTS.items():
+            raw = _vector(layout)
+            with self.subTest(kind=kind):
+                decode = partial(acquisition._decode_wire, layout)
+                self.assertIsNone(decode(raw.replace(b'{"version":1,', b'{"version":1,"version":1,')))
+                self.assertIsNone(decode(raw.replace(b'"rpc_sequence":', b'"rpc_sequence":1.0,"x":')))
+                self.assertIsNone(decode(raw.replace(b'"version":1', b'"version":1.0')))
+                self.assertIsNone(decode(raw.replace(b'"version":1', b'"version":NaN')))
+                self.assertIsNone(decode(raw.replace(b'"version":1', b'"version":true')))
+                self.assertIsNone(decode(raw.replace(b'"kind":"', b'"kind":"\xc3\xa9')))
+                self.assertIsNone(decode(raw.replace(b'"kind":"', '"kind":"\u00e9'.encode())))
+                self.assertIsNone(decode(raw[:-1]))
+                self.assertIsNone(decode(raw + raw))
+
+
+class _Native:
+    """Delegates to the real native calls, with one call replaceable per test."""
+
+    def __init__(self, real, **overrides):
+        self.real, self.overrides = real, overrides
+
+    def __getattr__(self, name):
+        return self.overrides.get(name, getattr(self.real, name))
+
+
+class ManagerRpcEndTests(unittest.TestCase):
+    """T3, T3a and T8 on one real in-process pair with quiet real witnesses."""
+
+    def setUp(self):
+        self.clock = _RpcClock()
+        patcher = patch.object(acquisition, "_boottime", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(_close_rpc_sockets)
+        self.generation = _status_generation()[0]
+        self.manager, self.issuer, self.peers = _rpc_ends(self.generation, (_RPC_NONCE, 9))
+        self.limit = 50_000_000
+
+    def forge(self, kind, sequence=1, **changes):
+        end = self.issuer if manager_status._RPC_LAYOUTS[kind].labels[1][1] == "issuer_to_manager" else self.manager
+        layout = manager_status._RPC_LAYOUTS[kind]
+        values = json.loads(_vector(layout))
+        del values[layout.commitment]
+        values.update(service_epoch_sha256=end.epoch, generation_record_sha256=end._record, rpc_sequence=sequence)
+        if "association_nonce" in values:
+            values.update(association_nonce=_RPC_NONCE, association_ordinal=9)
+        values.update(changes)
+        return _rpc_raw(layout, values)
+
+    def refused_receive(self, end, kinds=("confirm",)):
+        with self.assertRaises(_StatusRefused):
+            end.receive(kinds, self.limit)
+        self.assertTrue(end.closed)
+        with self.assertRaises(_StatusRefused):
+            end.receive(kinds, self.limit)
+
+    def confirm_values(self):
+        values = json.loads(self.forge("confirm"))
+        return {name: values[name] for name in manager_status._RPC_LAYOUTS["confirm"].fields[8:]}
+
+    def test_one_ordered_exchange_in_each_direction(self):
+        values = self.confirm_values()
+        self.issuer.send("confirm", values, self.limit)
+        self.assertEqual(self.issuer.owed, "confirm")
+        record = self.manager.receive(("confirm",), self.limit)
+        self.assertEqual({name: record[name] for name in values}, values)
+        self.assertEqual((self.manager.owed, self.manager._next, self.issuer._next), ("confirm", 2, 2))
+        self.manager.send("refused", dict(request_kind="confirm"), self.limit)
+        reply = self.issuer.receive(("confirmed", "refused"), self.limit)
+        self.assertEqual((reply["kind"], reply["rpc_sequence"]), ("refused", 2))
+        self.assertEqual((self.manager.owed, self.issuer.owed, self.manager.closed, self.issuer.closed),
+                         (None, None, False, False))
+        # The witnesses were polled, never read.
+        for peer in (self.peers.revoke, self.peers.lifetime, self.peers.issuer_pidfd):
+            with self.assertRaises(BlockingIOError):
+                peer.recv(1, socket.MSG_DONTWAIT)
+
+    def test_sequence_skip_replay_and_cross_close_the_end(self):
+        cases = {
+            "skip": [self.forge("confirm", 2)],
+            "zero": [self.forge("confirm", 1, rpc_sequence=1).replace(b'"rpc_sequence":1', b'"rpc_sequence":0')],
+            "epoch": [self.forge("confirm", service_epoch_sha256="ee" * 32)],
+            "record": [self.forge("confirm", generation_record_sha256="ee" * 32)],
+            "nonce": [self.forge("confirm", association_nonce="5b" * 32)],
+            "ordinal": [self.forge("confirm", association_ordinal=10)],
+            "direction": [self.forge("confirmed")],
+            "other kind": [self.forge("consumed")],
+            "extra": [self.forge("confirm"), self.forge("confirm", 2)],
+            "empty": [],
+            "oversize": [b"x" * 2049],
+            "garbage": [b"\xff" * 40],
+        }
+        for case, records in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                for raw in records:
+                    self.peers.issuer.send(raw)
+                self.refused_receive(self.manager)
+        # A replayed record is refused at the next sequence.
+        self.setUp()
+        raw = self.forge("confirm")
+        self.peers.issuer.send(raw)
+        self.manager.receive(("confirm",), self.limit)
+        self.manager.owed = None
+        self.peers.issuer.send(raw)
+        self.refused_receive(self.manager)
+
+    def test_rights_are_quarantined_closed_and_refused(self):
+        left, right = _rpc_pair()
+        before = set(os.listdir("/proc/self/fd"))
+        self.peers.issuer.sendmsg([self.forge("confirm")], [
+            (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [left.fileno()]))])
+        self.refused_receive(self.manager)
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_a_quarantined_receipt_refuses_even_with_a_record(self):
+        real = self.manager._native
+        returned = []
+
+        def quarantined(fd, custody, known, *, grant):
+            record = real.receive_record(fd, custody, known, grant=grant)
+            returned.append(record)
+            custody.quarantine()
+            return record
+
+        self.manager._native = _Native(real, receive_record=quarantined)
+        self.peers.issuer.send(self.forge("confirm"))
+        self.refused_receive(self.manager)
+        self.assertIsNotNone(returned[0])
+
+    def test_late_or_witness_readiness_refuses_without_reading_the_witness(self):
+        for name in ("revoke", "lifetime"):
+            with self.subTest(witness=name):
+                self.setUp()
+                raw = self.forge("refused", request_kind="confirm")
+                self.peers.manager.send(raw)
+                self.issuer.owed = "confirm"
+                getattr(self.peers, name).send(b"!")
+                self.refused_receive(self.issuer, ("confirmed", "refused"))
+                # Readiness is seen before any read: the record is still queued.
+                self.assertEqual(self.peers.issuer.recv(4096, socket.MSG_DONTWAIT), raw)
+                # Revocation stays its own channel: the byte is still unread.
+                fd = self.issuer._witnesses[("revoke", "lifetime").index(name)]
+                ours = [s for s in _RPC_SOCKETS if s.fileno() == fd]
+                self.assertEqual(ours[0].recv(1, socket.MSG_DONTWAIT), b"!")
+        self.setUp()
+        raw = self.forge("confirm")
+        self.peers.issuer.send(raw)
+        self.peers.issuer_pidfd.send(b"!")
+        self.refused_receive(self.manager)
+        self.assertEqual(self.peers.manager.recv(4096, socket.MSG_DONTWAIT), raw)
+        self.setUp()
+        self.peers.issuer.close()
+        self.refused_receive(self.manager)
+
+    def test_one_outstanding_record_and_owed_replies_only(self):
+        values = self.confirm_values()
+        refusals = [
+            lambda: self.manager.send("confirmed", dict(
+                request_sha256="aa" * 32, request_nonce="bb" * 32, expected_action_sha256="cc" * 32), self.limit),
+            lambda: self.manager.send("relinquished", dict(server_socket_device=1, server_socket_inode=2),
+                                      self.limit),
+            lambda: self.issuer.send("listening", {}, self.limit),
+            lambda: self.issuer.receive(("confirmed", "refused"), self.limit),
+            lambda: self.manager.receive(("confirmed",), self.limit),
+            lambda: self.issuer.receive(("listening",), self.limit),
+            lambda: self.issuer.send("start", {}, self.limit),
+            lambda: self.issuer.send("confirmed", {}, self.limit),
+        ]
+        for index, refused in enumerate(refusals):
+            with self.subTest(index=index):
+                with self.assertRaises(_StatusRefused):
+                    refused()
+                self.assertFalse(self.manager.closed or self.issuer.closed)
+        self.issuer.send("confirm", values, self.limit)
+        with self.assertRaises(_StatusRefused):
+            self.issuer.send("confirm", values, self.limit)
+        with self.assertRaises(_StatusRefused):
+            self.issuer.receive(("start",), self.limit)
+        self.manager.receive(("confirm",), self.limit)
+        with self.assertRaises(_StatusRefused):
+            self.manager.receive(("consumed",), self.limit)
+        with self.assertRaises(_StatusRefused):
+            self.manager.send("spent_ack", dict(received_boottime_ns=1, spent_receipt_sha256="aa" * 32),
+                              self.limit)
+        self.issuer.association = None
+        self.issuer.owed = None
+        with self.assertRaises(_StatusRefused):
+            self.issuer.send("confirm", values, self.limit)
+
+    def test_known_pre_send_failure_keeps_the_end_open(self):
+        values = self.confirm_values()
+        for case in ("encode", "permit", "expired", "regressed"):
+            with self.subTest(case=case):
+                self.setUp()
+                sent = []
+                self.issuer._native = _Native(self.issuer._native, send_record=lambda fd, raw: sent.append(raw))
+                if case == "encode":
+                    call = partial(self.issuer.send, "confirm", {**values, "peer_sha256": "00"}, self.limit)
+                elif case == "permit":
+                    self.issuer.owed = "confirm"
+                    call = partial(self.issuer.send, "confirm", values, self.limit)
+                elif case == "expired":
+                    call = partial(self.issuer.send, "confirm", values, self.clock.now)
+                else:
+                    self.issuer._last = 1 << 40
+                    call = partial(self.issuer.send, "confirm", values, self.limit)
+                with self.assertRaises(_StatusRefused):
+                    call()
+                self.assertEqual((sent, self.issuer.closed, self.issuer._next), ([], False, 1))
+
+    def test_attempted_send_failure_is_uncertain_and_closes_the_end(self):
+        values = self.confirm_values()
+        for case in ("false", "raised", "late"):
+            with self.subTest(case=case):
+                self.setUp()
+                real = self.issuer._native
+                if case == "false":
+                    self.issuer._native = _Native(real, send_record=lambda fd, raw: False)
+                elif case == "raised":
+                    self.issuer._native = _Native(real, send_record=Mock(side_effect=OSError("boom")))
+                else:
+                    self.clock.script = [self.clock.now + 1, self.limit]
+                with self.assertRaises((_StatusRefused, OSError)):
+                    self.issuer.send("confirm", values, self.limit)
+                self.assertTrue(self.issuer.closed)
+                self.assertEqual(self.issuer._next, 1)
+                with self.assertRaises(_StatusRefused):
+                    self.issuer.send("confirm", values, self.limit)
+
+    def test_receive_clock_rules(self):
+        self.peers.issuer.send(self.forge("confirm"))
+        self.clock.script = [self.clock.now + 1, self.limit]
+        self.refused_receive(self.manager)
+        self.setUp()
+        self.peers.issuer.send(self.forge("confirm"))
+        self.refused_receive_at(self.manager, self.clock.now)
+
+    def refused_receive_at(self, end, limit):
+        with self.assertRaises(_StatusRefused):
+            end.receive(("confirm",), limit)
+        self.assertTrue(end.closed)
+
+    def test_owner_thread_and_process(self):
+        with ThreadPoolExecutor(1) as pool:
+            with self.assertRaises(_StatusRefused):
+                pool.submit(self.manager.receive, ("confirm",), self.limit).result()
+        with patch.object(manager_status.os, "getpid", return_value=os.getpid() + 1):
+            with self.assertRaises(_StatusRefused):
+                self.manager.receive(("confirm",), self.limit)
+        self.assertFalse(self.manager.closed)
+
+    def test_construction_requires_the_original_exclusive_end(self):
+        g = self.generation
+        pid = os.getpid()
+        good, _ = _rpc_pair()
+        witness, _ = _rpc_pair()
+        blocking, _ = _rpc_pair()
+        blocking.setblocking(True)
+        inheritable, _ = _rpc_pair()
+        inheritable.set_inheritable(True)
+        # Nonblocking at the descriptor, but a Python timeout makes the socket object block.
+        timed, _ = _rpc_pair()
+        timed.settimeout(5)
+        stream, _ = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK)
+        _RPC_SOCKETS.extend((stream, _))
+        unconnected = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK)
+        _RPC_SOCKETS.append(unconnected)
+        end = partial(manager_status._StartupEnd, "manager_rpc", "manager", pid)
+        cases = [
+            (end(object()), (witness,)),
+            (end(blocking), (witness,)),
+            (end(inheritable), (witness,)),
+            (end(timed), (witness,)),
+            (end(stream), (witness,)),
+            (end(unconnected), (witness,)),
+            (manager_status._StartupEnd("manager_revoke", "manager", pid, good), (witness,)),
+            (end(good), (good,)),
+            (end(good), (witness, witness)),
+            (end(good), [witness]),
+            (end(good), (object(),)),
+        ]
+        for index, (startup, witnesses) in enumerate(cases):
+            with self.subTest(index=index):
+                with self.assertRaises((_StatusRefused, AttributeError, OSError)):
+                    manager_status._RpcEnd(startup, "manager", g, witnesses)
+        with self.assertRaises(_StatusRefused):
+            manager_status._RpcEnd(end(good), "other", g, (witness,))
+        listening = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
+        _RPC_SOCKETS.append(listening)
+        with tempfile.TemporaryDirectory() as scratch:
+            listening.bind(os.path.join(scratch, "x.sock"))
+            listening.listen(1)
+            with self.assertRaises(_StatusRefused):
+                manager_status._RpcEnd(end(listening), "manager", g, (witness,))
+
+
+class _RpcCustody(_StartupCustody):
+    """Startup custody with real in-process sockets and the four injected B2 relinquish calls.
+
+    The issuer server is bound in a scratch directory only. In one test process the manager's
+    and the issuer's copies are the same object, so the injected close only reports its result.
+    """
+
+    def __init__(self, generation, server):
+        super().__init__(generation)
+        self.server = server
+        self.ends = {role: _rpc_pair() for role in manager_status._STARTUP_ROLES}
+        self.manager_pidfd, self.lifetime_peer = _rpc_pair()
+        self.issuer_pidfd, self.pidfd_peer = _rpc_pair()
+        self.observed = replace(self.observed, pidfd=self.issuer_pidfd)
+
+    def identity(self):
+        info = os.fstat(self.server.fileno())
+        return info.st_dev, info.st_ino
+
+    def accepting(self):
+        return self.server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+
+    def socket_identity(self, server):
+        return self._result("socket_identity", self.identity() if server is self.server else None)
+
+    def close_issuer_server(self, server):
+        return self._result("close_issuer_server", server is self.server)
+
+    def issuer_aliases(self, identity):
+        return self._result("issuer_aliases", 0 if identity == self.identity() else 1)
+
+    def listening_issuer(self, identity):
+        return self._result("listening_issuer", identity == self.identity() and self.accepting() == 1)
+
+
+def _unix_server(path, kind=socket.SOCK_SEQPACKET):
+    server = socket.socket(socket.AF_UNIX, kind | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
+    _RPC_SOCKETS.append(server)
+    server.bind(path)
+    return server
+
+
+def _raise(error, *_):
+    raise error
+
+
+class ManagerRpcStartupTests(unittest.TestCase):
+    """T4 to T7: relinquish before listen, one START, and the served requests, all in-process."""
+
+    def setUp(self, cutoffs=(60_000_000, 50_000_000)):
+        self.cutoffs = cutoffs
+        self.clock = _RpcClock()
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = scratch.name
+        self.path = os.path.join(self.scratch, "issuer.sock")
+        self.assertNotEqual(self.path, acquisition._ISSUER_ENDPOINT)
+        # Both installations are read before the scratch path is patched in.
+        self.g, self.issuer_installation = _status_generation()[0], _status_generation()[0].installation
+        self.custody = _RpcCustody(self.g, _unix_server(self.path))
+        for target in (patch.object(desktop_manager, "_MANAGER_STARTUP", None),
+                       patch.object(manager_status, "_ISSUER_STARTUP", None),
+                       patch.object(acquisition, "_boottime", self.clock),
+                       patch.dict(manager_status._PATHS, issuer_path=self.path)):
+            target.start()
+            self.addCleanup(target.stop)
+        self.addCleanup(_close_rpc_sockets)
+
+    def start(self):
+        manager = desktop_manager._start_manager_generation(self.g.installation, self.custody, self.cutoffs[0])
+        issuer = manager_status._receive_issuer_generation(
+            self.issuer_installation, manager.inheritance, self.cutoffs[1])
+        return manager, issuer
+
+    def ready(self):
+        manager, issuer = self.start()
+        manager.relinquish()
+        issuer.listen()
+        manager.await_listening()
+        return manager, issuer
+
+    def refused(self, call, *args):
+        with self.assertRaises((_StatusRefused, OSError)):
+            call(*args)
+
+    # T4: RELINQUISHED before listen.
+
+    def test_relinquish_listen_and_verified_listener(self):
+        manager, issuer = self.start()
+        manager.relinquish()
+        self.assertEqual((manager.phase, manager.relinquished, self.custody.accepting()), ("relinquished", True, 0))
+        self.assertIn(("issuer_server:relinquished", self.custody.server), manager.holds)
+        self.assertNotIn("issuer_server", [kind for kind, _ in manager.holds])
+        issuer.listen()
+        self.assertEqual((issuer.phase, self.custody.accepting()), ("listening", 1))
+        manager.await_listening()
+        self.assertEqual(manager.phase, "listening-verified")
+        self.assertEqual(self.custody.calls[-4:], [
+            "socket_identity", "close_issuer_server", "issuer_aliases", "listening_issuer"])
+        self.assertEqual(manager.identity, self.custody.identity())
+        for end in (manager.rpc_end, issuer.rpc_end):
+            self.assertEqual((end._next, end.owed, end.closed, end.stage), (3, None, False, "startup"))
+        for refused in (manager.relinquish, issuer.listen, manager.await_listening, manager.publish):
+            self.refused(refused)
+
+    def test_listen_before_relinquished_closes_the_issuer(self):
+        manager, issuer = self.start()
+        self.refused(issuer.listen)
+        self.assertEqual((issuer.phase, self.custody.accepting()), ("closed", 0))
+        manager.relinquish()
+        self.refused(issuer.listen)
+        self.refused(manager.await_listening)
+        self.assertEqual(manager.phase, "uncertain")
+
+    def test_manager_custody_failures_never_send_relinquished(self):
+        cases = {
+            "alias": ("issuer_aliases", lambda value: 1),
+            "unknown aliases": ("issuer_aliases", lambda value: None),
+            "close false": ("close_issuer_server", lambda value: False),
+            "close raised": ("close_issuer_server", partial(_raise, OSError("close"))),
+            "identity shape": ("socket_identity", lambda value: (value[0],)),
+            "identity type": ("socket_identity", lambda value: list(value)),
+            "identity device": ("socket_identity", lambda value: (-1, value[1])),
+            "identity inode": ("socket_identity", lambda value: (value[0], 0)),
+        }
+        for case, (name, change) in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                manager, issuer = self.start()
+                self.custody.change[name] = change
+                self.refused(manager.relinquish)
+                self.assertEqual(manager.phase, "uncertain")
+                self.assertEqual(manager.rpc_end._next, 1)
+                self.refused(manager.relinquish)
+                self.refused(issuer.listen)
+                self.assertEqual((issuer.phase, self.custody.accepting()), ("closed", 0))
+
+    def test_relinquished_send_failure_is_uncertain(self):
+        manager, issuer = self.start()
+        with patch.object(manager_status._RpcEnd, "send", partial(_raise, OSError("send"))):
+            self.refused(manager.relinquish)
+        self.assertEqual((manager.phase, manager.relinquished), ("uncertain", True))
+        self.refused(issuer.listen)
+
+    def substitute(self, server):
+        # The manager names the substitute, so only the issuer's own checks can refuse it.
+        info = os.fstat(server.fileno())
+        self.custody.change.update(socket_identity=lambda value: (info.st_dev, info.st_ino),
+                                   issuer_aliases=lambda value: 0)
+
+    def test_issuer_refuses_any_server_other_than_the_named_unlistened_one(self):
+        def other():
+            return os.path.join(self.scratch, "other.sock")
+
+        cases = {
+            "inode": lambda issuer: self.custody.change.update(
+                socket_identity=lambda value: (value[0], value[1] + 1), issuer_aliases=lambda value: 0),
+            "device": lambda issuer: self.custody.change.update(
+                socket_identity=lambda value: (value[0] + 1, value[1]), issuer_aliases=lambda value: 0),
+            "not a socket": lambda issuer: setattr(issuer, "server", self.custody.lifetime_peer.dup()),
+            "stream": lambda issuer: (setattr(issuer, "server", _unix_server(other(), socket.SOCK_STREAM)),
+                                      self.substitute(issuer.server),
+                                      manager_status._PATHS.update(issuer_path=other())),
+            "datagram": lambda issuer: (setattr(issuer, "server", _unix_server(other(), socket.SOCK_DGRAM)),
+                                        self.substitute(issuer.server),
+                                        manager_status._PATHS.update(issuer_path=other())),
+            "inet": lambda issuer: (setattr(issuer, "server", socket.socket(socket.AF_INET, socket.SOCK_STREAM)),
+                                    _RPC_SOCKETS.append(issuer.server), self.substitute(issuer.server)),
+            "listening": lambda issuer: self.custody.server.listen(1),
+            "path": lambda issuer: manager_status._PATHS.update(issuer_path=other()),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                manager, issuer = self.start()
+                change(issuer)
+                if case == "not a socket":
+                    _RPC_SOCKETS.append(issuer.server)
+                    issuer.server = object()
+                manager.relinquish()
+                self.refused(issuer.listen)
+                self.assertEqual(issuer.phase, "closed")
+                self.assertEqual(self.custody.accepting(), 1 if case == "listening" else 0)
+                self.refused(manager.await_listening)
+
+    def test_witness_readiness_and_late_data_refuse_listen(self):
+        cases = {
+            "revoke": lambda: self.custody.ends["manager_revoke"][0].send(b"!"),
+            "lifetime": lambda: self.custody.lifetime_peer.send(b"!"),
+        }
+        for case, ready in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                manager, issuer = self.start()
+                manager.relinquish()
+                ready()
+                self.refused(issuer.listen)
+                self.assertEqual((issuer.phase, self.custody.accepting()), ("closed", 0))
+
+    def test_listening_send_failure_is_uncertain_after_listen(self):
+        manager, issuer = self.start()
+        manager.relinquish()
+        send = manager_status._RpcEnd.send
+
+        def failing(end, kind, values, limit):
+            if kind == "listening":
+                raise OSError("send")
+            return send(end, kind, values, limit)
+
+        with patch.object(manager_status._RpcEnd, "send", failing):
+            self.refused(issuer.listen)
+        self.assertEqual((issuer.phase, self.custody.accepting()), ("uncertain", 1))
+        self.refused(manager.await_listening)
+        self.assertEqual(manager.phase, "uncertain")
+
+    def test_listening_alone_verifies_nothing(self):
+        for case in ("observation", "pidfd", "late"):
+            with self.subTest(case=case):
+                self.setUp()
+                manager, issuer = self.start()
+                manager.relinquish()
+                issuer.listen()
+                if case == "observation":
+                    self.custody.change["listening_issuer"] = lambda value: False
+                elif case == "pidfd":
+                    self.custody.pidfd_peer.send(b"!")
+                else:
+                    self.custody.ends["manager_rpc"][1].send(b"late")
+                self.refused(manager.await_listening)
+                self.assertEqual(manager.phase, "uncertain")
+                self.refused(manager.send_start, None)
+
+    def test_each_record_is_owned_by_its_creating_thread(self):
+        manager, issuer = self.start()
+        with ThreadPoolExecutor(1) as pool:
+            for call in (manager.relinquish, issuer.listen):
+                with self.assertRaises(_StatusRefused):
+                    pool.submit(call).result()
+        self.assertEqual((manager.phase, issuer.phase), ("disabled", "disabled"))
+
+    # T5: one START.
+
+    def association(self, ordinal=9, expiry=1_000_000_000, submitted=None):
+        submitted = self.clock.now if submitted is None else submitted
+        link = desktop_manager._DesktopAssociation(None, submitted)
+        link.snapshot = acquisition._InvocationSnapshot(
+            cell=acquisition._InvocationCell(), origin=acquisition._ActionOrigin.ENROLLED_DESKTOP,
+            issuer_identity_sha256=self.g.installation.policy.issuer_identity_sha256, issuer_generation=3,
+            event_ordinal=ordinal, operator_id="operator", session_id="session", seat_id="seat",
+            foreground_generation="foreground", boot_id=_STATUS_BOOT, resume_epoch="resume",
+            currentness_epoch="current", workspace_id="workspace", workspace_sha256="21" * 32,
+            effective_policy_sha256="22" * 32, continuity_sha256="23" * 32, submitted_ns=submitted,
+            authority_expiry_ns=submitted + expiry)
+        link.phase, link.start = "started", desktop_manager._START
+        return link
+
+    def resolver(self, link, **changes):
+        def resolve(generation, cell, ordinal):
+            self.resolved = (generation, cell, ordinal)
+            return replace(link.snapshot, cell=cell, **changes)
+        return resolve
+
+    def test_one_start_from_manager_to_issuer(self):
+        manager, issuer = self.ready()
+        link = self.association()
+        slot = manager.send_start(link)
+        start = issuer.await_start(self.resolver(link))
+        self.assertEqual((issuer.phase, start.ordinal, start.nonce), ("started", 9, slot.nonce))
+        self.assertIs(start.snapshot.cell, start.cell)
+        self.assertIsNot(start.cell, link.snapshot.cell)
+        self.assertEqual(self.resolved, (issuer.generation, start.cell, 9))
+        self.assertEqual(replace(start.snapshot, cell=link.snapshot.cell), link.snapshot)
+        self.assertEqual((manager.ordinal, issuer.ordinal, issuer.nonces), (9, 9, {slot.nonce}))
+        self.assertEqual(manager.rpc_end.association, issuer.rpc_end.association)
+        self.assertEqual((manager.rpc_end.stage, issuer.rpc_end.stage), ("started", "started"))
+        self.assertNotEqual(int(slot.nonce, 16), 0)
+        for refused in (partial(manager.send_start, link), partial(issuer.await_start, self.resolver(link)),
+                        issuer.listen):
+            self.refused(refused)
+
+    def forge_start(self, manager, link, nonce="5c" * 32, ordinal=9, **changes):
+        values = dict(desktop_start_sha256=sha256(desktop_manager._START).hexdigest(),
+                      submitted_boottime_ns=link.submitted,
+                      authority_expiry_boottime_ns=link.snapshot.authority_expiry_ns,
+                      snapshot_sha256=manager_status._snapshot_commitment(link.snapshot))
+        manager.rpc_end.association = (nonce, ordinal)
+        manager.rpc_end.send("start", {**values, **changes}, manager.clock.limit)
+
+    def refused_start(self, issuer, resolver):
+        self.refused(issuer.await_start, resolver)
+        self.assertEqual(issuer.phase, "closed")
+        self.assertTrue(issuer.rpc_end.closed)
+        self.refused(issuer.await_start, resolver)
+
+    def test_start_refusals_close_the_issuer_end(self):
+        def spent(issuer):
+            issuer.nonces.add("5c" * 32)
+
+        def ordinal(issuer):
+            issuer.ordinal = 9
+
+        cases = {
+            "zero nonce": (dict(nonce="0" * 64), None, {}),
+            "spent nonce": ({}, spent, {}),
+            "spent ordinal": ({}, ordinal, {}),
+            "desktop start": (dict(desktop_start_sha256="ee" * 32), None, {}),
+            "commitment": (dict(snapshot_sha256="ee" * 32), None, {}),
+            "expiry field": (dict(authority_expiry_boottime_ns=10**15), None, {}),
+            "future": ("future", None, {}),
+            "before adoption": ("early", None, {}),
+            "expired": ("expired", None, {}),
+            "at expiry": ("at expiry", None, {}),
+            "resolver ordinal": ({}, None, dict(event_ordinal=10)),
+            "resolver boot": ({}, None, dict(boot_id="other-boot")),
+            "resolver identity": ({}, None, dict(issuer_identity_sha256="98" * 32)),
+            "resolver origin": ({}, None, dict(origin=acquisition._ActionOrigin.ENROLLED_DESKTOP.__class__(
+                next(iter(set(acquisition._ActionOrigin) - {acquisition._ActionOrigin.ENROLLED_DESKTOP}))))),
+            "resolver submitted": ({}, None, dict(submitted_ns=1)),
+            "resolver expiry": ({}, None, dict(authority_expiry_ns=10**15)),
+        }
+        for case, (changes, prepare, resolved) in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                manager, issuer = self.ready()
+                # Window cases keep the snapshot, the record and the commitment consistent,
+                # so only the window itself can refuse.
+                window = {"future": dict(submitted=10**12), "early": dict(submitted=issuer.adopted_ns - 1),
+                          "expired": dict(expiry=1), "at expiry": dict(expiry=3)}
+                if type(changes) is str:
+                    link, changes = self.association(**window[changes]), {}
+                else:
+                    link = self.association()
+                if prepare is not None:
+                    prepare(issuer)
+                if resolved:
+                    # START commits to the resolver's own snapshot, so only the named field refuses.
+                    changes = dict(changes, snapshot_sha256=manager_status._snapshot_commitment(
+                        replace(link.snapshot, **resolved)))
+                self.forge_start(manager, link, **changes)
+                self.refused_start(issuer, self.resolver(link, **resolved))
+        for case, resolver in (("absent", None), ("other cell", lambda g, cell, o: self.association().snapshot),
+                               ("not a snapshot", lambda g, cell, o: object()),
+                               ("raised", partial(_raise, OSError("resolver")))):
+            with self.subTest(case=case):
+                self.setUp()
+                manager, issuer = self.ready()
+                self.forge_start(manager, self.association())
+                self.refused_start(issuer, resolver)
+                self.assertEqual((issuer.nonces, issuer.ordinal), ({"5c" * 32}, 9))
+
+    def test_start_window_is_bounded_by_the_acquisition_horizon(self):
+        acquisition_ns = acquisition._ACQUISITION_NS
+        self.setUp(cutoffs=(4 * acquisition_ns, 3 * acquisition_ns))
+        manager, issuer = self.ready()
+        link = self.association(expiry=2 * acquisition_ns)
+        self.forge_start(manager, link)
+        self.clock.now = link.submitted + acquisition_ns
+        self.refused_start(issuer, self.resolver(link))
+
+    def test_listen_backlog_is_one(self):
+        self.ready()
+        connected = []
+        for _ in range(4):
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
+            _RPC_SOCKETS.append(client)
+            try:
+                client.connect(self.path)
+            except BlockingIOError:
+                break
+            connected.append(client)
+        # Linux admits backlog + 1 pending connections.
+        self.assertEqual(len(connected), 2)
+
+    def test_idle_start_wait_expires_and_needs_a_fresh_incarnation(self):
+        manager, issuer = self.ready()
+        self.refused_start(issuer, None)
+        self.refused(issuer.listen)
+
+    def test_manager_start_refusals(self):
+        manager, issuer = self.start()
+        link = self.association()
+        self.refused(manager.send_start, link)
+        cases = {
+            "type": lambda link: SimpleNamespace(**vars(link)),
+            "phase": lambda link: setattr(link, "phase", "pending") or link,
+            "start bytes": lambda link: setattr(link, "start", b"\x01\x01\x01") or link,
+            "owner": lambda link: setattr(link, "owner", object()) or link,
+            "ordinal": lambda link: setattr(link, "snapshot", replace(link.snapshot, event_ordinal=0)) or link,
+            "boot": lambda link: setattr(link, "snapshot", replace(link.snapshot, boot_id="other-boot")) or link,
+            "repeat ordinal": lambda link: setattr(self.manager, "ordinal", 9) or link,
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                self.manager, issuer = self.ready()
+                link = change(self.association())
+                self.refused(self.manager.send_start, link)
+                self.assertEqual((self.manager.phase, self.manager.slot), ("listening-verified", None))
+                self.assertEqual((self.manager.rpc_end._next, self.manager.rpc_end.association), (3, None))
+        self.setUp()
+        manager, issuer = self.ready()
+        with patch.object(desktop_manager.secrets, "token_hex", return_value="0" * 64):
+            self.refused(manager.send_start, self.association())
+        self.assertIsNone(manager.slot)
+
+    def test_known_and_attempted_start_failures(self):
+        manager, issuer = self.ready()
+        link = self.association()
+        link.clock._limit = self.clock.now
+        self.refused(manager.send_start, link)
+        self.assertEqual((manager.phase, manager.slot, manager.rpc_end.association, manager.rpc_end.closed),
+                         ("listening-verified", None, None, False))
+        self.refused_start(issuer, self.resolver(link))
+        self.setUp()
+        manager, issuer = self.ready()
+        manager.rpc_end._native = _Native(manager.rpc_end._native, send_record=lambda fd, raw: False)
+        self.refused(manager.send_start, self.association())
+        self.assertEqual(manager.phase, "uncertain")
+        self.assertTrue(manager.slot.terminal)
+        self.assertEqual(manager.ordinal, 0)
+        self.refused(manager.serve_one)
+        self.refused(manager.slot.serve_one)
+
+    # T6 and T7: served requests through the manager record.
+
+    def started(self):
+        manager, issuer = self.ready()
+        link = self.association()
+        slot = manager.send_start(link)
+        issuer.await_start(self.resolver(link))
+        end = issuer.rpc_end
+        send = end.send
+
+        self.manager_errors = []
+
+        def bridged(kind, values, limit):
+            send(kind, values, limit)
+            # The manager is another process: its exception never reaches the issuer's call.
+            try:
+                manager.serve_one()
+            except Exception as error:
+                self.manager_errors.append(error)
+
+        end.send = bridged
+        return manager, issuer, link, slot, end
+
+    def test_confirm_and_spend_through_the_manager_record(self):
+        manager, issuer, link, slot, end = self.started()
+        raw = _legal_request()
+        answered, spent = [], []
+        link.answer_confirm = lambda *args: answered.append(args) or ("aa" * 32, "bb" * 32, "cc" * 32)
+        reply = end.confirm_action(raw, "d1" * 32, "d2" * 32, self.clock.now, "d3" * 32, end._last + 10**7)
+        self.assertEqual(reply, ("aa" * 32, "bb" * 32, "cc" * 32))
+        self.assertEqual(answered, [(raw, "d1" * 32, "d2" * 32, answered[0][3], "d3" * 32)])
+        self.assertEqual((slot.stage, end.stage), ("confirmed", "confirmed"))
+        cutoff = end._last + 10**7
+
+        def serve(wire, send):
+            spent.append(wire)
+            return send((self.clock.now + 5, "f2" * 32))
+
+        link.supervisor = SimpleNamespace(cutoff=cutoff, serve_spend=serve)
+        wire = (end.epoch, 9, "e1" * 32, 777, 3, "d1" * 32, "aa" * 32, "bb" * 32, 40, 50)
+        received, receipt = end.record_spend(wire, cutoff)
+        self.assertEqual(receipt, "f2" * 32)
+        self.assertEqual(spent, [wire])
+        self.assertEqual((slot.stage, end.stage, slot.terminal), ("spent", "spent", False))
+        self.refused(manager.serve_one)
+        self.refused(end.record_spend, wire, cutoff)
+
+    def test_refused_confirm_makes_the_slot_terminal(self):
+        manager, issuer, link, slot, end = self.started()
+        self.refused(end.confirm_action, _legal_request(), "d1" * 32, "d2" * 32, self.clock.now, "d3" * 32,
+                     end._last + 10**7)
+        self.assertTrue(slot.terminal)
+        self.assertEqual(end.stage, "confirming")
+        self.refused(manager.serve_one)
+        self.refused(end.confirm_action, _legal_request(), "d1" * 32, "d2" * 32, self.clock.now, "d3" * 32,
+                     end._last + 10**7)
+
+    def test_spend_receipt_must_name_this_channel(self):
+        manager, issuer, link, slot, end = self.started()
+        link.answer_confirm = lambda *args: ("aa" * 32, "bb" * 32, "cc" * 32)
+        end.confirm_action(_legal_request(), "d1" * 32, "d2" * 32, self.clock.now, "d3" * 32, end._last + 10**7)
+        base = (end.epoch, 9, "e1" * 32, 777, 3, "d1" * 32, "aa" * 32, "bb" * 32, 40, 50)
+        for wire in ((("ee" * 32,) + base[1:]), (base[0], 10) + base[2:], base[:9], list(base)):
+            with self.subTest(wire=str(wire)[:20]):
+                sequence = end._next
+                self.refused(end.record_spend, wire, end._last + 10**7)
+                # Refused before CONSUMED is encoded: nothing was sent and the manager saw nothing.
+                self.assertEqual((end._next, end.closed, self.manager_errors), (sequence, False, []))
+                self.assertIsNone(self.queued())
+                end.stage = "confirmed"
+        self.assertEqual(slot.stage, "confirmed")
+
+    def test_served_receive_or_reply_failure_makes_the_slot_terminal(self):
+        manager, issuer, link, slot, end = self.started()
+        # Nothing is queued: the wait ends at the supervisor cutoff, here about 2 ms of fake time.
+        link.supervisor = SimpleNamespace(cutoff=self.clock.now + 2_000_000)
+        self.refused(manager.serve_one)
+        self.assertTrue(slot.terminal and manager.rpc_end.closed)
+        self.refused(manager.serve_one)
+        self.setUp()
+        manager, issuer, link, slot, end = self.started()
+        answered = []
+        link.answer_confirm = lambda *args: answered.append(args) or ("aa" * 32, "bb" * 32, "cc" * 32)
+        manager.rpc_end._native = _Native(manager.rpc_end._native, send_record=lambda fd, raw: False)
+        self.refused(end.confirm_action, _legal_request(), "d1" * 32, "d2" * 32, self.clock.now, "d3" * 32,
+                     end._last + 10**7)
+        self.assertEqual(len(answered), 1)
+        self.assertTrue(slot.terminal and manager.rpc_end.closed)
+        self.assertEqual(slot.stage, "started")
+        self.refused(manager.serve_one)
+
+    def test_late_custody_return_is_uncertain(self):
+        def late(value):
+            self.clock.now = 10**12
+            return value
+
+        for name in ("socket_identity", "close_issuer_server", "issuer_aliases"):
+            with self.subTest(call=name):
+                self.setUp()
+                manager, issuer = self.start()
+                self.custody.change[name] = late
+                self.refused(manager.relinquish)
+                self.assertEqual(manager.phase, "uncertain")
+                self.assertEqual(manager.rpc_end._next, 1)
+
+    def test_confirm_requires_the_caller_cutoff(self):
+        manager, issuer, link, slot, end = self.started()
+        with self.assertRaises(TypeError):
+            end.confirm_action(_legal_request(), "d1" * 32, "d2" * 32, self.clock.now, "d3" * 32)
+        self.assertEqual((end.stage, end._next, slot.stage), ("started", 4, "started"))
+
+    def test_failed_refusal_keeps_the_first_exception_and_the_terminal_slot(self):
+        for case in ("uncertain", "pre-send"):
+            with self.subTest(case=case):
+                self.setUp()
+                manager, issuer, link, slot, end = self.started()
+                first = ValueError("first")
+
+                def answer(*args):
+                    if case == "pre-send":
+                        # The refusal's limit has passed, so nothing is sent at all.
+                        link.supervisor = SimpleNamespace(cutoff=1)
+                    raise first
+
+                link.answer_confirm = answer
+                if case == "uncertain":
+                    manager.rpc_end._native = _Native(manager.rpc_end._native, send_record=lambda fd, raw: False)
+                # The issuer request without the bridge, so serve_one is driven here.
+                manager_status._RpcEnd.send(end, "confirm", dict(
+                    bootstrap_request=_legal_request().decode("ascii"), connection_sha256="d1" * 32,
+                    peer_sha256="d2" * 32, matched_boottime_ns=self.clock.now, action_sha256="d3" * 32),
+                    end._last + 10**7)
+                with self.assertRaises(ValueError) as caught:
+                    manager.serve_one()
+                self.assertIs(caught.exception, first)
+                self.assertTrue(slot.terminal)
+                self.assertEqual(manager.rpc_end.closed, case == "uncertain")
+                self.assertEqual(manager.rpc_end._next, 5)
+                self.refused(manager.serve_one)
+
+    def unbridged(self, end, kind, values):
+        # One issuer request without the bridge, so the manager is driven by the test.
+        end.owed = None
+        manager_status._RpcEnd.send(end, kind, values, end._last + 10**7)
+
+    def consumed_values(self, end):
+        return dict(arm_id_sha256="e1" * 32, arm_expiry_boottime_ns=777, policy_version=3,
+                    connection_sha256="d1" * 32, request_sha256="aa" * 32, request_nonce="bb" * 32,
+                    spent_boottime_ns=40, spend_until_boottime_ns=50)
+
+    def confirmed(self):
+        manager, issuer, link, slot, end = self.started()
+        link.answer_confirm = lambda *args: ("aa" * 32, "bb" * 32, "cc" * 32)
+        end.confirm_action(_legal_request(), "d1" * 32, "d2" * 32, self.clock.now, "d3" * 32, end._last + 10**7)
+        return manager, issuer, link, slot, end
+
+    def queued(self):
+        # What the manager's end has not read, without reading anything else.
+        theirs = self.custody.ends["manager_rpc"][0]
+        try:
+            return theirs.recv(4096, socket.MSG_DONTWAIT | socket.MSG_PEEK)
+        except BlockingIOError:
+            return None
+
+    def issuer_queued(self):
+        try:
+            return self.custody.ends["manager_rpc"][1].recv(4096, socket.MSG_DONTWAIT | socket.MSG_PEEK)
+        except BlockingIOError:
+            return None
+
+    def test_refused_consumed_settles_nothing_at_the_issuer(self):
+        manager, issuer, link, slot, end = self.confirmed()
+        link.supervisor = SimpleNamespace(cutoff=end._last + 10**7, serve_spend=partial(_raise, ValueError("spend")))
+        wire = (end.epoch, 9, "e1" * 32, 777, 3, "d1" * 32, "aa" * 32, "bb" * 32, 40, 50)
+        self.refused(end.record_spend, wire, end._last + 10**7)
+        self.assertEqual((end.stage, slot.terminal, end.closed), ("spending", True, False))
+        self.assertEqual([type(error) for error in self.manager_errors], [ValueError])
+        self.refused(end.record_spend, wire, end._last + 10**7)
+
+    def test_nothing_follows_an_attempted_spend_ack(self):
+        manager, issuer, link, slot, end = self.confirmed()
+        link.supervisor = SimpleNamespace(cutoff=end._last + 10**7,
+                                          serve_spend=lambda wire, send: send((self.clock.now + 5, "not a digest")))
+        self.unbridged(end, "consumed", self.consumed_values(end))
+        with self.assertRaises(_StatusRefused):
+            manager.serve_one()
+        self.assertTrue(slot.terminal)
+        # The ACK send was called and refused before sending. No refusal follows it.
+        self.assertIsNone(self.issuer_queued())
+        self.assertFalse(manager.rpc_end.closed)
+
+    def test_slot_checks_precede_any_read(self):
+        manager, issuer, link, slot, end = self.started()
+        manager.rpc_end.association = ("5d" * 32, 9)
+        self.unbridged(end, "confirm", dict(
+            bootstrap_request=_legal_request().decode("ascii"), connection_sha256="d1" * 32, peer_sha256="d2" * 32,
+            matched_boottime_ns=self.clock.now, action_sha256="d3" * 32))
+        with self.assertRaises(_StatusRefused):
+            manager.serve_one()
+        self.assertFalse(slot.terminal or manager.rpc_end.closed)
+        self.assertIsNotNone(self.queued())
+
+    def test_terminal_slot_reads_nothing_more(self):
+        manager, issuer, link, slot, end = self.started()
+        self.refused(end.confirm_action, _legal_request(), "d1" * 32, "d2" * 32, self.clock.now, "d3" * 32,
+                     end._last + 10**7)
+        self.assertTrue(slot.terminal)
+        self.assertFalse(manager.rpc_end.closed)
+        self.unbridged(end, "confirm", dict(
+            bootstrap_request=_legal_request().decode("ascii"), connection_sha256="d1" * 32, peer_sha256="d2" * 32,
+            matched_boottime_ns=self.clock.now, action_sha256="d3" * 32))
+        with self.assertRaises(_StatusRefused):
+            manager.serve_one()
+        self.assertIsNotNone(self.queued())
+
+    def test_served_wait_is_bounded_by_the_supervisor_cutoff(self):
+        manager, issuer, link, slot, end = self.started()
+        answered = []
+        link.answer_confirm = lambda *args: answered.append(args) or ("aa" * 32, "bb" * 32, "cc" * 32)
+        self.unbridged(end, "confirm", dict(
+            bootstrap_request=_legal_request().decode("ascii"), connection_sha256="d1" * 32, peer_sha256="d2" * 32,
+            matched_boottime_ns=self.clock.now, action_sha256="d3" * 32))
+        link.supervisor = SimpleNamespace(cutoff=self.clock.now)
+        with self.assertRaises(_StatusRefused):
+            manager.serve_one()
+        self.assertEqual(answered, [])
+        self.assertTrue(slot.terminal)

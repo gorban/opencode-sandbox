@@ -1,6 +1,7 @@
 """Inert host desktop intake and issuer-side foreground retention."""
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
@@ -63,6 +64,8 @@ class _ManagerGeneration:
         self.generation = self.listener = self.issuer = self.inheritance = None
         self.rpc = self.revoke = None
         self.relinquished = False
+        self.rpc_end = self.slot = self.identity = None
+        self.ordinal = 0
 
     def _call(self, name, *args, keep=None):
         # Each boundary is bracketed by the manager's own clock and the earliest cutoff.
@@ -158,8 +161,173 @@ class _ManagerGeneration:
         _check(self._call("incumbents") == ())
 
     def publish(self):
-        """Refused. Relinquishment, the issuer listener and live producers are B2 and B4."""
+        """Refused. The issuer listener and live producers are B4."""
         _check(False)
+
+    def _owned(self, phase):
+        _check(self.owner is current_thread() and self.creator == os.getpid() and self.phase == phase)
+
+    def _relinquished_hold(self, server):
+        # The original hold stays in place with its disposition. It is never dropped.
+        index = next(i for i, (_, handle) in enumerate(self.holds) if handle is server)
+        _check(self.holds[index][0] == "issuer_server")
+        self.holds[index] = ("issuer_server:relinquished", server)
+
+    def relinquish(self):
+        """Close and verify the manager's issuer.sock copy, then say so on the original channel."""
+        self._owned("disabled")
+        _check(self.relinquished is False and self.rpc_end is None)
+        self.phase = "relinquishing"
+        try:
+            end = self.rpc_end = status._RpcEnd(self.rpc[0], "manager", self.generation, (self.issuer.pidfd,))
+            server = self.inheritance.server
+            identity = self.identity = self._call("socket_identity", server)
+            _check(type(identity) is tuple and len(identity) == 2)
+            device, inode = status._number(identity[0], 0), status._number(identity[1])
+            _check(self._call("close_issuer_server", server) is True)
+            _check(self._call("issuer_aliases", identity) == 0)
+            self._relinquished_hold(server)
+            self.relinquished = True
+            end.send("relinquished", dict(server_socket_device=device, server_socket_inode=inode), self.clock.limit)
+        except BaseException:
+            # An alias may remain, the close is ambiguous or the send uncertain. The issuer never listens.
+            self.phase = "uncertain"
+            raise
+        self.phase = "relinquished"
+        return self
+
+    def await_listening(self):
+        """LISTENING alone verifies nothing. An independent observation is required (B4)."""
+        self._owned("relinquished")
+        self.phase = "awaiting-listener"
+        try:
+            self.clock.sample()
+            self.rpc_end.receive(("listening",), self.clock.limit)
+            self.clock.sample()
+            _check(self._call("listening_issuer", self.identity) is True)
+        except BaseException:
+            self.phase = "uncertain"
+            raise
+        self.phase = "listening-verified"
+        return self
+
+    def send_start(self, association):
+        """One ordered START for the one retained association. No snapshot value is sent."""
+        self._owned("listening-verified")
+        end = self.rpc_end
+        _check(self.slot is None and end.stage == "startup")
+        _check(type(association) is _DesktopAssociation and association.owner is self.owner)
+        _check(association.phase == "started" and association.start == _START)
+        snapshot = association.snapshot
+        ordinal = status._number(snapshot.event_ordinal)
+        _check(ordinal > self.ordinal and snapshot.boot_id == self.generation.boot)
+        nonce = secrets.token_hex(32)
+        _check(int(nonce, 16) != 0)
+        values = dict(desktop_start_sha256=sha256(association.start).hexdigest(),
+                      submitted_boottime_ns=association.submitted,
+                      authority_expiry_boottime_ns=snapshot.authority_expiry_ns,
+                      snapshot_sha256=status._snapshot_commitment(snapshot))
+        slot = self.slot = _ManagerSlot(end, association, nonce, ordinal)
+        end.association = (nonce, ordinal)
+        try:
+            association.clock.sample()
+            end.send("start", values, association.clock.limit)
+        except BaseException:
+            if end.closed:
+                # Attempted: the issuer may hold START. Terminal and closed, never resent.
+                slot.terminal = True
+                self.phase = "uncertain"
+            else:
+                # Known before the send: nothing left this process.
+                self.slot = end.association = None
+            raise
+        self.ordinal = ordinal
+        return slot
+
+    def serve_one(self):
+        """One issuer request on the original channel. B2 serves CONFIRM and CONSUMED only."""
+        self._owned("listening-verified")
+        _check(self.slot is not None)
+        return self.slot.serve_one()
+
+
+class _ManagerSlot:
+    """The one retained association on the manager's rpc end. Replies only, never routes by payload."""
+
+    def __init__(self, end, association, nonce, ordinal):
+        self.end, self.association = end, association
+        self.nonce, self.ordinal = nonce, ordinal
+        self.stage = "started"
+        self.terminal = False
+
+    def _limit(self):
+        link = self.association
+        supervisor = link.supervisor
+        return link.clock.limit if supervisor is None else min(link.clock.limit, supervisor.cutoff)
+
+    def serve_one(self):
+        link = self.association
+        _check(not self.terminal and self.stage in ("started", "confirmed"))
+        _check(link.owner is current_thread() and link.creator == os.getpid())
+        _check(self.end.association == (self.nonce, self.ordinal))
+        limit = self._limit()
+        kind = "confirm" if self.stage == "started" else "consumed"
+        try:
+            request = self.end.receive((kind,), limit)
+        except BaseException:
+            self.terminal = True
+            raise
+        if kind == "confirm":
+            return self._confirm(request, limit)
+        return self._consume(request, limit)
+
+    def _refuse(self, kind, limit):
+        # Terminal before any reply attempt: no re-entry, spend, release credit or new START.
+        self.terminal = True
+        # The first exception stays the caller's. A failed refusal only closes the end.
+        with suppress(BaseException):
+            self.end.send("refused", dict(request_kind=kind), min(limit, self._limit()))
+
+    def _confirm(self, request, limit):
+        try:
+            reply = self.association.answer_confirm(
+                request["bootstrap_request"].encode("ascii"), request["connection_sha256"],
+                request["peer_sha256"], request["matched_boottime_ns"], request["action_sha256"])
+        except BaseException:
+            self._refuse("confirm", limit)
+            raise
+        digest, nonce, expected = reply
+        try:
+            self.end.send("confirmed", dict(
+                request_sha256=digest, request_nonce=nonce, expected_action_sha256=expected), self._limit())
+        except BaseException:
+            self.terminal = True
+            raise
+        self.stage = "confirmed"
+        return "confirmed"
+
+    def _consume(self, request, limit):
+        wire = (self.end.epoch, self.ordinal, request["arm_id_sha256"], request["arm_expiry_boottime_ns"],
+                request["policy_version"], request["connection_sha256"], request["request_sha256"],
+                request["request_nonce"], request["spent_boottime_ns"], request["spend_until_boottime_ns"])
+        sent = []
+        try:
+            self.association.supervisor.serve_spend(wire, partial(self._acknowledge, sent))
+        except BaseException:
+            # Once the ACK send was called, nothing more is sent for this request.
+            if not sent:
+                self._refuse("consumed", limit)
+            self.terminal = True
+            raise
+        self.stage = "spent"
+        return "spent"
+
+    def _acknowledge(self, sent, reply):
+        _check(type(reply) is tuple and len(reply) == 2)
+        received, digest = reply
+        sent.append(reply)
+        self.end.send("spent_ack", dict(received_boottime_ns=received, spent_receipt_sha256=digest), self._limit())
+        return True
 
 
 _MANAGER_STARTUP = None
@@ -269,7 +437,8 @@ class _DesktopAssociation:
             snapshot.submitted_ns + entry._ACQUISITION_NS, snapshot.authority_expiry_ns,
             match.matched_ns + entry._MATCH_WINDOW_NS))
         # Keep the accepted control and its descriptor pin on the issuer side.
-        reply = rpc.confirm_action(raw, match.connection_sha256, match.peer_sha256, match.matched_ns, action)
+        reply = rpc.confirm_action(
+            raw, match.connection_sha256, match.peer_sha256, match.matched_ns, action, cutoff)
         _check(type(reply) is tuple and len(reply) == 3)
         digest, nonce, expected = reply
         return entry._ActionConfirmation(seal, child, match, raw, digest, nonce, expected)
