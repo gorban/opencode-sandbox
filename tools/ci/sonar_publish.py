@@ -140,17 +140,21 @@ def stage_modules(code, opts):
 
 
 def token_from_terminal():
+    value = None
     try:
-        with open('/dev/tty', 'w', encoding='utf-8') as tty, warnings.catch_warnings():
-            if not tty.isatty():
-                raise OSError('Not a terminal')
-            warnings.simplefilter('error', GetPassWarning)
-            value = getpass('SonarCloud analysis-only token (hidden): ', stream=tty)
-    except (OSError, EOFError, GetPassWarning) as error:
-        raise ValueError('A local terminal with hidden input is required') from error
-    if not re.fullmatch(r'[A-Za-z0-9_-]{25,128}', value):
-        raise ValueError('Unexpected token format')
-    return value.encode('ascii')
+        try:
+            with open('/dev/tty', 'w', encoding='utf-8') as tty, warnings.catch_warnings():
+                if not tty.isatty():
+                    raise OSError('Not a terminal')
+                warnings.simplefilter('error', GetPassWarning)
+                value = getpass('SonarCloud analysis-only token (hidden): ', stream=tty)
+        except (OSError, EOFError, GetPassWarning) as error:
+            raise ValueError('A local terminal with hidden input is required') from error
+        if type(value) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{25,128}', value):
+            raise ValueError('Unexpected token format')
+        return value.encode('ascii')
+    finally:
+        del value
 
 
 def parse_args(argv):
@@ -297,23 +301,23 @@ def publish(opts, root, state, config):
 
     scan = root / 'scan'
     hashes, staged = stage_reports(scan, report, config, receipt)
-    with sandbox.private_store(root / sandbox.SCAN_STORE) as store:
-        store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
-        verify_admission(opts, revision, checkout, cloud, state, identity, policy, exact_scope=exact_scope)
-        print(f'Ready to publish {revision.head} to SonarCloud.', flush=True)
-        token = token_from_terminal()
-        try:
+    token = None
+    try:
+        with sandbox.private_store(root / sandbox.SCAN_STORE) as store:
+            store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
+            verify_admission(opts, revision, checkout, cloud, state, identity, policy, exact_scope=exact_scope)
+            print(f'Ready to publish {revision.head} to SonarCloud.', flush=True)
+            token = token_from_terminal()
             verify_admission(opts, revision, checkout, cloud, state, identity, policy, exact_scope=exact_scope)
             previous_check_id = cloud.native_check_id(revision) if revision.number else None
             since = cloud.now()
             if generic and sandbox.scanner_inputs(scan, hashes) != staged:
                 raise PublishError('The prepared scanner input identities changed')
             result = sandbox.scanner(store, source, scan, scanner_properties(revision, cloud, generic=generic), token)
-        finally:
-            del token
-
-    outcome = cloud.confirm(revision, result, since, report.metrics, required, previous_check_id,
-                            receipt.get('new_coverable'))
+        outcome = cloud.confirm(revision, result, since, report.metrics, required, previous_check_id,
+                                receipt.get('new_coverable'), ce_credential=token)
+    finally:
+        del token
     verify_admission(opts, revision, checkout, cloud, state, identity, policy, exact_scope=exact_scope)
     receipt.update(policy=policy, result=outcome, phase='published', previous_check_id=previous_check_id)
     if revision.number is None:
