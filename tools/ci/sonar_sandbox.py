@@ -192,8 +192,9 @@ class Store:
             raise PublishError('Podman did not select the expected private rootless store')
 
     def cleanup(self):
-        labels = retire_labels(self.root.name)
         try:
+            # Even the label lookup is inside, so an interruption here still releases the pins.
+            labels = retire_labels(self.root.name)
             # Each engine command rechecks the held paths through invoke.
             self.require('rm', '--force', '--all', timeout=45, label=labels['rm'])
             if self.require('ps', '--all', '--quiet', label=labels['ps']).strip():

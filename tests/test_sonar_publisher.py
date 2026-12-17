@@ -2070,6 +2070,59 @@ class StoreBindingTest(unittest.TestCase):
         self.assertFalse(self.store.retired)
         self.assertTrue(self.root.is_dir())
 
+    def fresh_store(self):
+        parent = Path(self.enterContext(TemporaryDirectory()))
+        root, runtime = parent / 'store', parent / 'runtime'
+        for path in (root, runtime):
+            path.mkdir(mode=0o700)
+        store = sandbox.Store(root, runtime)
+        self.addCleanup(store.release)
+        return store
+
+    def interrupted_label_lookup(self, store, run):
+        # The label lookup is the first step of retirement. Interrupt it with one exact object.
+        held = sorted(store.pins.values())
+        self.assertEqual(len(held), 2)
+        interrupt = KeyboardInterrupt('fixture interruption')
+        with patch.object(sandbox, 'retire_labels', side_effect=interrupt) as labels, \
+             patch.object(sandbox, 'capture', side_effect=AssertionError('engine called')) as engine, \
+             patch.object(sandbox.shutil, 'rmtree', side_effect=AssertionError('removed')) as rmtree, \
+             patch.object(sandbox.os, 'close', wraps=os.close) as close:
+            escaped = run()
+        labels.assert_called_once_with('store')
+        engine.assert_not_called()
+        rmtree.assert_not_called()
+        self.assertEqual(store.pins, {})
+        self.assertEqual(sorted(entry.args[0] for entry in close.call_args_list), held)
+        self.assertFalse(store.retired)
+        self.assertTrue((store.root / 'graph').is_dir())
+        self.assertTrue(store.runtime.is_dir())
+        return escaped, interrupt
+
+    def test_an_interrupted_label_lookup_still_releases_both_pins(self):
+        store = self.fresh_store()
+
+        def run():
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                store.cleanup()
+            return raised.exception
+        escaped, interrupt = self.interrupted_label_lookup(store, run)
+        self.assertIs(escaped, interrupt)
+
+    def test_an_interrupted_label_lookup_under_a_primary_failure_keeps_the_primary(self):
+        for primary in (PublishError('fixture measurement failed'), KeyboardInterrupt('fixture primary')):
+            with self.subTest(primary=type(primary).__name__):
+                store = self.fresh_store()
+
+                def run():
+                    with self.assertRaises(type(primary)) as raised, \
+                         sandbox.preserve_failure(store.cleanup, 'Private Podman store cleanup failed'):
+                        raise primary
+                    return raised.exception
+                escaped, _ = self.interrupted_label_lookup(store, run)
+                self.assertIs(escaped, primary)
+                self.assertEqual(primary.__notes__, ['Private Podman store cleanup failed (KeyboardInterrupt)'])
+
     def test_primary_interruption_survives_secondary_cleanup_failure(self):
         primary = KeyboardInterrupt('measurement interrupted')
         cleanup = Mock(side_effect=PublishError('cleanup refused'))

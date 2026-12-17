@@ -5991,7 +5991,7 @@ SONAR_CODE_PINS = {
     'tools/ci/sonar_r5_roles.py': (('d37747174121a2b1013eba48ba44e1e92f41fe16bf9dd5ad778ec3f038002f2b', '100644'), None),
     'tools/ci/sonar_r5_source.py': (('fd51aaea1d563adfd924fad9c197eecfb52443de124852f6b6c4385e628a0cd1', '100644'), None),
     'tools/ci/sonar_r5_stage.py': (('f116a53797f19f566c6b9397f1aefa69eae2c3c7255b6bfe61df8b51fdafb78f', '100644'), None),
-    'tools/ci/sonar_sandbox.py': (('aef827c1547a74b1b5d3ddace220158e515664305684344187c3db02d8a8f37c', '100644'), ('e4545b6362110c9bbdaf3c76990590aa2f02b09ef2a9740d10f3550098ba7da6', '100644')),
+    'tools/ci/sonar_sandbox.py': (('aef827c1547a74b1b5d3ddace220158e515664305684344187c3db02d8a8f37c', '100644'), ('395aa882a83fe0eb1f2d730b1f26b32510ab2a24118d3dda6db3f60dd4aad39a', '100644')),
     'tools/ci/sonar_state.py': (('eac284548590435f79357117d1e63b6efc85e4bb26e4e43b122f8748e58c9ea8', '100644'), None),
 }
 MIRROR_CODE_PINS = {
