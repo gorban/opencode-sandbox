@@ -2,6 +2,7 @@
 """Run the portable CI checks against the current working files."""
 
 import argparse
+import ast
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -43,11 +44,15 @@ WORKER_STOP_GRACE = 4.0
 WORKER_TIMEOUT_SLACK = 30
 WORKER_POLL_INTERVAL = 0.025
 PLAN_PHASE = 'plan-tests'
+COHORT_PHASE = 'plan-cohort'
 PLAN_TIMEOUT = 15
 PLAN_OUTPUT_LIMIT = 128 * 1024
 PLAN_PATH_LIMIT = 1024
 PLAN_PATH_BYTES = 4096
 PLAN_FILE_LIMIT = 4 * 1024 * 1024
+PLAN_BLOB_BUDGET = 16 * 1024 * 1024
+SUITE_INDEX_TOKEN = re.compile(r'[0-9]+', re.ASCII)
+PLAN_BLOB_SIZE = re.compile(rb'[0-9]+\n')
 PLAN_SHA = re.compile(rb'[0-9a-f]{40}')
 PLAN_NULL_ID = b'0' * 40
 PLAN_TREE_ROW = re.compile(rb'(100644|100755) blob ([0-9a-f]{40})')
@@ -69,6 +74,91 @@ PLAN_GIT_ENV = {
     'GIT_PROTOCOL_FROM_USER': '0',
 }
 ORDINARY_DUAL_PROVIDER_SPIKE = 'docs/prds/spikes/i4f/ordinary-dual-provider'
+COHORT_MANDATORY_INTEGRATION_PATHS = frozenset({
+    'tests/security.sh',
+    'tests/test_provider_contracts.py',
+    'tests/test_prepared_provider_route.py',
+    'tests/test_mixed_provider_launch.py',
+    f'{ORDINARY_DUAL_PROVIDER_SPIKE}/test_two_turn_lifecycle.py',
+    f'{ORDINARY_DUAL_PROVIDER_SPIKE}/test_fake_pair_controller.py',
+})
+COHORT_MANDATORY_SMOKE_PATH = 'tests/e2e/test_stock_worker_tools_turns.py'
+COHORT_MANDATORY_SMOKE_TESTS = (
+    'SocketHandoffTests.test_durable_pending_precedes_every_byte_and_submission_precedes_continuation',
+    'SocketHandoffTests.test_partial_socket_submission_never_qualifies_batch',
+    'FixtureTurnsTests.test_cumulative_prefix_comparison_and_exact_one_suffix_per_durable_claim',
+)
+_COHORT_FAMILY1_SUITES = (
+    'tests/test_google_text_adapter.py',
+    'tests/test_prepared_provider_route.py',
+    'tests/test_ordinary_discovery_reader.py',
+    'tests/test_mixed_provider_launch.py',
+    'tests/test_exposure_accounting.py',
+    'tests/test_openai_session_admission.py',
+    'tests/test_google_text_relay.py',
+    'tests/test_google_module_edges.py',
+)
+_COHORT_FAMILY2_SUITES = (
+    'tests/test_ordinary_discovery_reader.py',
+    'tests/test_prepared_provider_route.py',
+    'tests/test_mixed_provider_launch.py',
+    'tests/test_openai_session_admission.py',
+    'tests/test_root_entry_points.py',
+    f'{ORDINARY_DUAL_PROVIDER_SPIKE}/test_attempt_closure.py',
+)
+_COHORT_FAMILY3_SUITES = (
+    'tests/test_prepared_provider_route.py',
+    'tests/test_ordinary_discovery_reader.py',
+    'tests/test_openai_session_admission.py',
+    'tests/test_exposure_accounting.py',
+    'tests/test_mixed_provider_launch.py',
+    f'{ORDINARY_DUAL_PROVIDER_SPIKE}/test_attempt_closure.py',
+)
+_COHORT_FAMILY4_SUITES = (
+    'tests/test_exposure_accounting.py',
+    'tests/test_prepared_provider_route.py',
+    'tests/test_ordinary_discovery_reader.py',
+    'tests/test_mixed_provider_launch.py',
+)
+COHORT_MODULE_SUITES = {
+    PLAN_ELIGIBLE_PATH: (PLAN_ELIGIBLE_PATH,),
+    **dict.fromkeys((
+        'oc_google/text_adapter.py',
+        'oc_google/text_protocol.py',
+        'oc_google/text_turn.py',
+        'oc_google/text_relay.py',
+        'oc_google/text_delivery.py',
+        'oc_google/tool_continuation.py',
+    ), _COHORT_FAMILY1_SUITES),
+    **dict.fromkeys((
+        'oc_providers/ordinary_initial_authorization.py',
+        'oc_providers/ordinary_installed_acquisition.py',
+        'oc_providers/ordinary_installed_client.py',
+        'oc_providers/ordinary_entry_transport.py',
+        'oc_providers/ordinary_discovery_reader.py',
+        'oc_providers/ordinary_parent_entry.py',
+    ), _COHORT_FAMILY2_SUITES),
+    **dict.fromkeys((
+        'oc_providers/ordinary_composer.py',
+        'oc_providers/ordinary_first_dispatch.py',
+        'oc_providers/ordinary_first_request.py',
+        'oc_providers/ordinary_first_read_capture.py',
+        'oc_providers/ordinary_generation_switch.py',
+        'oc_providers/ordinary_initial_cutover.py',
+        'oc_providers/ordinary_selected_route.py',
+        'oc_providers/ordinary_text_delivery.py',
+        'oc_providers/ordinary_text_result.py',
+        'oc_providers/ordinary_gemini_tool_ingress.py',
+        'oc_providers/prepared_route.py',
+        'oc_providers/worker_handoff.py',
+    ), _COHORT_FAMILY3_SUITES),
+    **dict.fromkeys((
+        'oc_providers/ordinary_charge_publication.py',
+        'oc_providers/ordinary_charged_candidate.py',
+        'oc_providers/ordinary_exposure_reservation.py',
+        'oc_providers/exposure_accounting.py',
+    ), _COHORT_FAMILY4_SUITES),
+}
 
 
 @dataclass(frozen=True)
@@ -808,14 +898,21 @@ def run_suites(suites, supervisor):
                 raise CheckError(f'{suite.name} did not report a positive unittest count')
 
 
-def tests(supervisor, *, jobs=1):
+def tests(supervisor, *, jobs=1, selected=None):
     if jobs < 1 or jobs > MAX_WORKERS:
         raise CheckError(f'Invalid worker count {jobs}; expected 1..{MAX_WORKERS}')
     require_tools()
+    if selected is not None:
+        print(
+            f'NOTICE selected diagnostic cohort ({len(selected)}/{len(SUITES)} suites); '
+            'full suite remains authoritative',
+            flush=True,
+        )
     if jobs == 1:
-        run_suites(SUITES, supervisor)
+        target = SUITES if selected is None else tuple(SUITES[index] for index in selected)
+        run_suites(target, supervisor)
     else:
-        run_parallel_tests(supervisor, jobs)
+        run_parallel_tests(supervisor, jobs, indices=selected)
     print('SKIP real Podman security checks (portable profile has no configured isolated fixture)')
     print('SKIP real Postgres acceptance (portable profile has no configured isolated fixture)')
     print('SKIP SELinux/Wayland acceptance (portable profile has no configured isolated fixture)')
@@ -1059,14 +1156,15 @@ def _cleanup_parallel_failure(active, completed, parallel_indices, next_pos, fai
             flush_pending_on_failure(completed, parallel_indices, next_pos, failure, exc)
 
 
-def run_parallel_tests(supervisor, jobs):
-    for entry in SUITES:
-        file_required(entry.path)
+def run_parallel_tests(supervisor, jobs, *, indices=None):
+    chosen = tuple(range(len(SUITES))) if indices is None else tuple(indices)
+    for index in chosen:
+        file_required(SUITES[index].path)
     python = tool_required('python3', SYSTEM_PATH)
     script_path = str(Path(__file__).resolve())
     env = worker_environment()
-    parallel_indices = [index for index, suite in enumerate(SUITES) if not suite.serial]
-    serial_suites = [suite for suite in SUITES if suite.serial]
+    parallel_indices = [index for index in chosen if not SUITES[index].serial]
+    serial_suites = [SUITES[index] for index in chosen if SUITES[index].serial]
     pending = deque(dispatch_order(parallel_indices))
     active = {}
     completed = {}
@@ -1172,6 +1270,24 @@ def suite_index(value):
     return index
 
 
+def suite_indices(value):
+    if not value:
+        raise argparse.ArgumentTypeError('Suite index list must not be empty')
+    parsed = []
+    seen = set()
+    for part in value.split(','):
+        if not SUITE_INDEX_TOKEN.fullmatch(part):
+            raise argparse.ArgumentTypeError(f'Invalid suite index {part!r}')
+        index = int(part)
+        if index >= len(SUITES):
+            raise argparse.ArgumentTypeError(f'Suite index must be between 0 and {len(SUITES) - 1}')
+        if index in seen:
+            raise argparse.ArgumentTypeError(f'Duplicate suite index {index}')
+        seen.add(index)
+        parsed.append(index)
+    return tuple(sorted(parsed))
+
+
 class PlanError(RuntimeError):
     pass
 
@@ -1194,6 +1310,7 @@ class _PlanGit:
         self.supervisor = supervisor
         self.deadline = time.monotonic() + PLAN_TIMEOUT
         self.budget = PLAN_OUTPUT_LIMIT
+        self.blob_budget = PLAN_BLOB_BUDGET
 
     def remaining(self):
         self.supervisor.check_interrupted()
@@ -1209,7 +1326,20 @@ class _PlanGit:
             source.seek(0)
             return self._execute(args, source)
 
-    def _execute(self, args, source):
+    def read_blob(self, oid):
+        size_raw = self('cat-file', '-s', oid)
+        if not PLAN_BLOB_SIZE.fullmatch(size_raw):
+            raise PlanError()
+        size = int(size_raw[:-1])
+        if size > PLAN_FILE_LIMIT or size > self.blob_budget:
+            return None
+        self.remaining()
+        with tempfile.TemporaryFile(dir='/tmp') as source:
+            data = self._execute(('cat-file', 'blob', oid), source, limit=min(PLAN_FILE_LIMIT, self.blob_budget))
+        self.blob_budget -= len(data)
+        return data
+
+    def _execute(self, args, source, *, limit=None):
         process = None
         self.supervisor.drained = False
         try:
@@ -1217,7 +1347,7 @@ class _PlanGit:
                 (*PLAN_GIT, *args), cwd=ROOT, env=PLAN_GIT_ENV, stdin=source,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
             )
-            output = self._collect(process)
+            output = self._collect(process, limit=limit)
             self._wait(process)
             if process.returncode != 0:
                 raise PlanError()
@@ -1233,22 +1363,25 @@ class _PlanGit:
                 if not self.supervisor.drained:
                     self.supervisor.drain(process)
 
-    def _collect(self, process):
+    def _collect(self, process, *, limit=None):
         output = bytearray()
+        remaining = self.budget if limit is None else limit
         with selectors.DefaultSelector() as poller:
             poller.register(process.stdout, selectors.EVENT_READ, output)
             poller.register(process.stderr, selectors.EVENT_READ)
             while poller.get_map():
                 for key, _ in poller.select(min(self.remaining(), WORKER_POLL_INTERVAL)):
-                    chunk = os.read(key.fd, min(PIPE_READ_CHUNK, self.budget + 1))
+                    chunk = os.read(key.fd, min(PIPE_READ_CHUNK, remaining + 1))
                     if not chunk:
                         poller.unregister(key.fileobj)
                         continue
-                    self.budget -= len(chunk)
-                    if self.budget < 0:
+                    remaining -= len(chunk)
+                    if remaining < 0:
                         raise PlanError()
                     if key.data is not None:
                         key.data.extend(chunk)
+        if limit is None:
+            self.budget = remaining
         return bytes(output)
 
     def _wait(self, process):
@@ -1450,10 +1583,11 @@ def _plan_body(status, before, after):
     return same_type and before[0] == after[0] == b'100644'
 
 
-def _parse_plan_diff(raw):
+def _parse_plan_diff_entries(raw):
     entries = _plan_records(raw, width=2)
     changes = {}
     objects = {}
+    pairs = {}
     for descriptor, raw_path in zip(entries[::2], entries[1::2]):
         matched = PLAN_DIFF_ROW.fullmatch(descriptor)
         if not matched:
@@ -1465,35 +1599,49 @@ def _parse_plan_diff(raw):
             raise PlanError()
         changes[path] = _plan_body(status, before, after)
         _plan_record_objects(objects, (before, after))
+        pairs[path] = (old_oid.decode('ascii'), new_oid.decode('ascii'))
+    return changes, objects, pairs
+
+
+def _parse_plan_diff(raw):
+    changes, objects, _ = _parse_plan_diff_entries(raw)
     return changes, objects
 
 
-def _plan_changes(git, args, merge_base):
+def _plan_changes_with_pairs(git, args, merge_base):
     changes = {}
     objects = {}
+    pairs_by_leg = []
     for left, right in ((merge_base, args.head), (args.base, args.merge)):
         raw = git('diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff',
                   '--no-textconv', '--no-relative', '--ignore-submodules=none', left, right, '--')
-        paths, blobs = _parse_plan_diff(raw)
+        paths, blobs, pairs = _parse_plan_diff_entries(raw)
         objects.update(blobs)
+        pairs_by_leg.append(pairs)
         for path, body in paths.items():
             changes[path] = changes.get(path, True) and body
     if len(changes) > PLAN_PATH_LIMIT:
         raise PlanError()
     _plan_objects(git, objects)
+    return changes, pairs_by_leg
+
+
+def _plan_changes(git, args, merge_base):
+    changes, _ = _plan_changes_with_pairs(git, args, merge_base)
     return changes
 
 
-def _plan_suite_indices():
-    indices = [index for index, suite in enumerate(SUITES) if suite.path in PLAN_SUITE_PATHS]
+def _plan_suite_indices(suite_paths=PLAN_SUITE_PATHS):
+    expected = frozenset(suite_paths)
+    indices = [index for index, suite in enumerate(SUITES) if suite.path in expected]
     paths = {SUITES[index].path for index in indices}
-    if len(indices) != len(PLAN_SUITE_PATHS) or paths != PLAN_SUITE_PATHS:
+    if len(indices) != len(expected) or paths != expected:
         raise PlanError()
     return indices
 
 
-def _plan_shadow_suites(git, tree):
-    remaining = set(PLAN_SUITE_PATHS)
+def _plan_tree_blobs(git, tree, required_paths):
+    remaining = set(required_paths)
     objects = {}
     raw = git('ls-tree', '-r', '-z', '--full-tree', tree, '--', *sorted(remaining))
     for record in _plan_records(raw):
@@ -1507,6 +1655,110 @@ def _plan_shadow_suites(git, tree):
     if remaining:
         raise PlanError()
     _plan_objects(git, objects)
+
+
+def _plan_shadow_suites(git, tree):
+    _plan_tree_blobs(git, tree, PLAN_SUITE_PATHS)
+
+
+def _ast_import_signature(tree):
+    imports = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases = tuple(sorted((alias.name, alias.asname or '') for alias in node.names))
+            imports.append(('import', aliases))
+        elif isinstance(node, ast.ImportFrom):
+            aliases = tuple(sorted((alias.name, alias.asname or '') for alias in node.names))
+            imports.append(('from', node.level, node.module or '', aliases))
+    return tuple(sorted(imports))
+
+
+def _ast_dynamic_imports(tree):
+    calls = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id == '__import__':
+            calls.append(ast.dump(node))
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == 'importlib':
+            calls.append(ast.dump(node))
+    return tuple(sorted(calls))
+
+
+def _ast_scrub_bodies(node):
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            child.body = [ast.Pass()]
+        else:
+            _ast_scrub_bodies(child)
+
+
+def _ast_structural_signature(raw):
+    try:
+        tree = ast.parse(raw.decode('utf-8', 'strict'))
+    except (SyntaxError, ValueError, RecursionError, UnicodeDecodeError):
+        return None
+    imports = _ast_import_signature(tree)
+    dynamic = _ast_dynamic_imports(tree)
+    _ast_scrub_bodies(tree)
+    return (imports, dynamic, ast.dump(tree))
+
+
+def _plan_cohort_structure_unchanged(git, pairs_by_leg):
+    cache = {}
+    for pairs in pairs_by_leg:
+        for before_oid, after_oid in pairs.values():
+            for oid in (before_oid, after_oid):
+                if oid not in cache:
+                    raw = git.read_blob(oid)
+                    cache[oid] = None if raw is None else _ast_structural_signature(raw)
+            if cache[before_oid] is None or cache[before_oid] != cache[after_oid]:
+                return False
+    return True
+
+
+def _plan_cohort(git, args):
+    mandatory_indices = _plan_suite_indices(COHORT_MANDATORY_INTEGRATION_PATHS)
+    _plan_repository(git)
+    _plan_clean_tree(git)
+    tree, merge_base = _plan_preview(git, args)
+    changes, pairs_by_leg = _plan_changes_with_pairs(git, args, merge_base)
+    reasons = []
+    if not changes:
+        reasons.append('no_changes')
+    if not all(changes.values()):
+        reasons.append('non_body_change')
+    if changes.keys() - COHORT_MODULE_SUITES.keys():
+        reasons.append('unmapped_path')
+    if not reasons and not _plan_cohort_structure_unchanged(git, pairs_by_leg):
+        reasons.append('structural_change')
+    selected_paths = set(COHORT_MANDATORY_INTEGRATION_PATHS)
+    if not reasons:
+        for path in changes:
+            selected_paths.update(COHORT_MODULE_SUITES[path])
+    _plan_tree_blobs(git, tree, selected_paths | {COHORT_MANDATORY_SMOKE_PATH})
+    selected_indices = [] if reasons else _plan_suite_indices(selected_paths)
+    return {
+        'schema': 1,
+        'authoritative_mode': 'full',
+        'skip_authority': False,
+        'base': args.base,
+        'head': args.head,
+        'merge': args.merge,
+        'merge_base': merge_base,
+        'tree': tree,
+        'changed_paths': sorted(changes),
+        'mode': 'full' if reasons else 'advisory_cohort',
+        'reasons': reasons,
+        'mandatory_integration_suites': mandatory_indices,
+        'mandatory_smoke': {
+            'path': COHORT_MANDATORY_SMOKE_PATH,
+            'tests': list(COHORT_MANDATORY_SMOKE_TESTS),
+        },
+        'selected_suites': selected_indices,
+        'registered_suite_count': len(SUITES),
+    }
 
 
 def _plan_tests(git, args):
@@ -1537,7 +1789,7 @@ def _run_plan(args):
     try:
         with supervise() as supervisor:
             git = _PlanGit(supervisor)
-            result = _plan_tests(git, args)
+            result = _plan_cohort(git, args) if args.phase == COHORT_PHASE else _plan_tests(git, args)
             output = json.dumps(result, sort_keys=True, separators=(',', ':')) + '\n'
             if len(output) > PLAN_OUTPUT_LIMIT:
                 raise PlanError()
@@ -1552,22 +1804,25 @@ def _run_plan(args):
 
 def parse_args(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] == PLAN_PHASE:
-        plan = argparse.ArgumentParser(prog=f'{Path(sys.argv[0]).name} {PLAN_PHASE}', allow_abbrev=False)
+    if argv and argv[0] in (PLAN_PHASE, COHORT_PHASE):
+        phase = argv[0]
+        plan = argparse.ArgumentParser(prog=f'{Path(sys.argv[0]).name} {phase}', allow_abbrev=False)
         for flag in ('base', 'head', 'merge'):
             plan.add_argument('--' + flag, type=_plan_sha, action=_OncePlanOption, required=True)
-        return plan.parse_args(argv[1:], namespace=argparse.Namespace(phase=PLAN_PHASE))
+        return plan.parse_args(argv[1:], namespace=argparse.Namespace(phase=phase))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase', choices=('tests', 'quality'))
     parser.add_argument('--jobs', type=positive_jobs, default=None,
                         help=f'parallel worker processes for tests (1..{MAX_WORKERS} or auto)')
     parser.add_argument('--suite', type=suite_index, default=None,
                         help='run a single suite by index (internal worker mode)')
+    parser.add_argument('--suites', type=suite_indices, default=None,
+                        help='run selected suites by comma-separated indices (advisory cohort)')
     args = parser.parse_args(argv)
-    if args.phase != 'tests' and (args.jobs is not None or args.suite is not None):
-        parser.error('--jobs and --suite apply only to the tests phase')
-    if args.suite is not None and args.jobs is not None:
-        parser.error('--suite cannot be combined with --jobs')
+    if args.phase != 'tests' and (args.jobs is not None or args.suite is not None or args.suites is not None):
+        parser.error('--jobs, --suite, and --suites apply only to the tests phase')
+    if args.suite is not None and (args.jobs is not None or args.suites is not None):
+        parser.error('--suite cannot be combined with --jobs or --suites')
     if args.phase == 'tests' and args.suite is None and args.jobs is None:
         args.jobs = 1
     return args
@@ -1575,12 +1830,14 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
-    if args.phase == PLAN_PHASE:
+    if args.phase in (PLAN_PHASE, COHORT_PHASE):
         return _run_plan(args)
     if args.phase == 'quality':
         return run_supervised(quality)
     if args.suite is not None:
         return run_supervised(lambda supervisor: single_suite(supervisor, args.suite))
+    if args.suites is not None:
+        return run_supervised(lambda supervisor: tests(supervisor, jobs=args.jobs, selected=args.suites))
     return run_supervised(lambda supervisor: tests(supervisor, jobs=args.jobs))
 
 

@@ -2803,5 +2803,399 @@ class PrdStatusTests(unittest.TestCase):
         self.assertIn('every `Bidi_Control` code point', text)
 
 
+class SelectedSuitesTests(unittest.TestCase):
+    """Advisory --suites selection stays strictly validated and reuses the parallel runner."""
+
+    def test_suite_indices_parser_accepts_sorted_ascii_and_rejects_malformed(self):
+        self.assertEqual(ci.suite_indices('0'), (0,))
+        self.assertEqual(ci.suite_indices('5,2,0'), (0, 2, 5))
+        self.assertEqual(ci.suite_indices(f'{len(ci.SUITES) - 1},1'), (1, len(ci.SUITES) - 1))
+        for bad in (
+            '', ',', '1,', ',1', '1,,2', '-1', '+1', ' 1', '1 ', '1, 2',
+            'abc', '1,1', '01,1', str(len(ci.SUITES)), '\u0661',
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ci.argparse.ArgumentTypeError):
+                    ci.suite_indices(bad)
+
+    def test_suites_cli_rules_and_main_dispatch(self):
+        serial_args = ci.parse_args(['tests', '--suites', '4,1'])
+        self.assertEqual((serial_args.phase, serial_args.jobs, serial_args.suite, serial_args.suites),
+                         ('tests', 1, None, (1, 4)))
+        parallel_args = ci.parse_args(['tests', '--jobs', '2', '--suites', '3,0'])
+        self.assertEqual((parallel_args.phase, parallel_args.jobs, parallel_args.suite, parallel_args.suites),
+                         ('tests', 2, None, (0, 3)))
+        for argv in (
+            ['quality', '--suites', '0'],
+            ['tests', '--suite', '0', '--suites', '0'],
+            ['tests', '--suites', ''],
+            ['tests', '--suites', '1,1'],
+            ['plan-tests', '--suites', '0'],
+            ['plan-cohort', '--suites', '0'],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit) as error, \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    ci.parse_args(argv)
+                self.assertEqual(error.exception.code, 2)
+
+        calls = []
+        with patch.object(sys, 'argv', ['run.py', 'tests', '--jobs', '2', '--suites', '5,1']), \
+                patch.object(ci, 'tests', side_effect=lambda sup, *, jobs, selected: calls.append((jobs, selected))):
+            self.assertEqual(ci.main(), 0)
+        self.assertEqual(calls, [(2, (1, 5))])
+
+    def test_tests_selected_serial_and_parallel_notice_and_scope(self):
+        fake_suites = (
+            ci.Suite('first', 'tests/a.py', ('python3',)),
+            ci.Suite('second', 'tests/b.py', ('python3',)),
+            ci.Suite('third', 'tests/c.py', ('python3',), serial=True),
+            ci.Suite('fourth', 'tests/d.py', ('python3',)),
+        )
+        ran_serial = []
+        with patch.object(ci, 'SUITES', fake_suites), \
+                patch.object(ci, 'run_suites', side_effect=lambda suites, sup: ran_serial.extend(s.name for s in suites)), \
+                redirect_stdout(io.StringIO()) as stdout:
+            ci.tests(Supervisor(), jobs=1, selected=(0, 2))
+        self.assertEqual(ran_serial, ['first', 'third'])
+        self.assertIn('NOTICE selected diagnostic cohort (2/4 suites); full suite remains authoritative',
+                      stdout.getvalue())
+
+        dispatched = []
+        ran_after_parallel = []
+
+        class FakeProc:
+            def __init__(self, pid):
+                self.pid = pid
+                self.returncode = 0
+
+            def poll(self):
+                return 0
+
+        def fake_spawn(python, script_path, index, env, supervisor):
+            dispatched.append(index)
+            proc = FakeProc(1000 + index)
+            return ci.ActiveWorker(index=index, suite=fake_suites[index], proc=proc, pipe_fd=None,
+                                   output=bytearray(f'PASS {fake_suites[index].name}\n'.encode()),
+                                   deadline=ci.time.monotonic() + 30)
+
+        with patch.object(ci, 'SUITES', fake_suites), \
+                patch.object(ci, 'file_required', side_effect=lambda path: Path(path)), \
+                patch.object(ci, 'tool_required', return_value='/usr/bin/python3'), \
+                patch.object(ci, 'worker_environment', return_value={'PATH': '/usr/bin:/bin'}), \
+                patch.object(ci, 'spawn_worker', side_effect=fake_spawn), \
+                patch.object(ci, 'confirm_drained'), \
+                patch.object(ci, 'run_suites', side_effect=lambda suites, sup: ran_after_parallel.extend(s.name for s in suites)), \
+                redirect_stdout(io.StringIO()) as stdout:
+            ci.tests(Supervisor(), jobs=2, selected=(0, 2, 3))
+        self.assertEqual(dispatched, [0, 3])
+        self.assertEqual(ran_after_parallel, ['third'])
+        self.assertIn('NOTICE selected diagnostic cohort (3/4 suites); full suite remains authoritative',
+                      stdout.getvalue())
+
+
+class CohortPlanTests(unittest.TestCase):
+    """Advisory module-cohort planning fails closed on structural, unmapped, or trust changes."""
+
+    LEAF = ci.PLAN_ELIGIBLE_PATH
+    CONTROLLER = 'tests/test_controller_core.py'
+    SAMPLE_PY = (
+        '"""Sample module."""\n'
+        'import os as operating_system\n'
+        'from . import helper\n'
+        'from pathlib import Path as P\n'
+        '\n'
+        'CONST = 1\n'
+        'TYPED_CONST: int = 2\n'
+        '\n'
+        'def top_fn(x, y=1):\n'
+        '    return x + y\n'
+        '\n'
+        'async def async_top(z):\n'
+        '    return z\n'
+        '\n'
+        'class Sample(object):\n'
+        '    VALUE = 1\n'
+        '    class Nested:\n'
+        '        def inner(self):\n'
+        '            return 1\n'
+        '    def method(self, a):\n'
+        '        return a + 1\n'
+        '    async def async_method(self):\n'
+        '        return 2\n'
+    )
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.root = base / 'repo'
+        self.home = base / 'home'
+        self.home.mkdir()
+        self.root.mkdir()
+        self.git_env = {
+            **ci.PLAN_GIT_ENV, 'HOME': str(self.home),
+            'GIT_AUTHOR_NAME': 'CI Test', 'GIT_AUTHOR_EMAIL': 'ci@example.invalid',
+            'GIT_COMMITTER_NAME': 'CI Test', 'GIT_COMMITTER_EMAIL': 'ci@example.invalid',
+            'GIT_AUTHOR_DATE': '1700000000 +0000', 'GIT_COMMITTER_DATE': '1700000000 +0000',
+        }
+        self.git('init', '--quiet', '--template=')
+        initial = {
+            'tools/ci/run.py': (ci.ROOT / 'tools/ci/run.py').read_text(encoding='utf-8'),
+            'tools/ci/supervisor.py': (ci.ROOT / 'tools/ci/supervisor.py').read_text(encoding='utf-8'),
+            self.CONTROLLER: self.SAMPLE_PY,
+            'oc_providers/ordinary_desktop_entry.py': self.SAMPLE_PY,
+            'oc_providers/ordinary_issuer_peer.py': self.SAMPLE_PY,
+            ci.COHORT_MANDATORY_SMOKE_PATH: self.SAMPLE_PY,
+        }
+        for path in ci.COHORT_MANDATORY_INTEGRATION_PATHS:
+            initial[path] = self.SAMPLE_PY
+        for path, suites in ci.COHORT_MODULE_SUITES.items():
+            initial[path] = self.SAMPLE_PY
+            for suite_path in suites:
+                initial[suite_path] = self.SAMPLE_PY
+        self.write_files(initial)
+        self.base = self.commit('Base fixture')
+        self.head = self.branch(self.base, {self.LEAF: self.SAMPLE_PY.replace('return a + 1', 'return a + 2')})
+        self.merge = self.preview(self.base, self.head)
+
+    def git(self, *args, input=None, directory=None):
+        result = subprocess.run(
+            ('/usr/bin/git', *args), cwd=self.root if directory is None else directory,
+            env=self.git_env, input=input, check=True, capture_output=True, timeout=20,
+        )
+        return result.stdout.decode().rstrip('\n')
+
+    def write_files(self, files):
+        for rel, content in files.items():
+            path = self.root / rel
+            if content is None:
+                path.unlink()
+            elif isinstance(content, bytes):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding='utf-8')
+
+    def commit(self, message):
+        self.git('add', '--all')
+        self.git('commit', '--quiet', '--allow-empty', '-m', message)
+        return self.git('rev-parse', 'HEAD')
+
+    def branch(self, start, files, message='Fixture change'):
+        self.git('checkout', '--quiet', '--detach', start)
+        self.write_files(files)
+        return self.commit(message)
+
+    def preview(self, base, head, *, tree=None):
+        if tree is None:
+            tree = self.git('merge-tree', '--write-tree', base, head).splitlines()[0]
+        return self.git('commit-tree', tree, '-p', base, '-p', head, '-m', 'Preview merge')
+
+    def argv(self, **pins):
+        values = {'base': self.base, 'head': self.head, 'merge': self.merge, **pins}
+        return [ci.COHORT_PHASE, '--base', values['base'], '--head', values['head'], '--merge', values['merge']]
+
+    def invoke(self, argv=None, *, root=None):
+        argv = self.argv() if argv is None else argv
+        with patch.object(ci, 'ROOT', self.root if root is None else root), \
+                patch.object(sys, 'argv', ['run.py', *argv]), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            status = ci.main()
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def plan(self, **pins):
+        status, stdout, stderr = self.invoke(self.argv(**pins))
+        self.assertEqual((status, stderr), (0, ''))
+        self.assertTrue(stdout.endswith('\n'))
+        self.assertEqual(stdout.count('\n'), 1)
+        return json.loads(stdout)
+
+    def no_plan(self, argv=None, *, root=None):
+        status, stdout, stderr = self.invoke(argv, root=root)
+        self.assertEqual((status, stdout), (1, ''))
+        self.assertEqual(stderr, 'FAIL test planning unavailable\n')
+
+    def indices_for(self, paths):
+        wanted = set(paths)
+        return [index for index, suite in enumerate(ci.SUITES) if suite.path in wanted]
+
+    def test_leaf_change_selects_exact_seven_suite_comparator_and_omits_controller_core(self):
+        tree = self.git('rev-parse', self.merge + '^{tree}')
+        expected_mandatory = self.indices_for(ci.COHORT_MANDATORY_INTEGRATION_PATHS)
+        expected_selected = self.indices_for(ci.COHORT_MANDATORY_INTEGRATION_PATHS | {self.LEAF})
+        self.assertEqual(len(expected_mandatory), 6)
+        self.assertEqual(len(expected_selected), 7)
+        self.assertEqual(ci.SUITES[0].path, self.CONTROLLER)
+        self.assertNotIn(0, expected_selected)
+        expected = {
+            'schema': 1,
+            'authoritative_mode': 'full',
+            'skip_authority': False,
+            'base': self.base,
+            'head': self.head,
+            'merge': self.merge,
+            'merge_base': self.base,
+            'tree': tree,
+            'changed_paths': [self.LEAF],
+            'mode': 'advisory_cohort',
+            'reasons': [],
+            'mandatory_integration_suites': expected_mandatory,
+            'mandatory_smoke': {
+                'path': ci.COHORT_MANDATORY_SMOKE_PATH,
+                'tests': list(ci.COHORT_MANDATORY_SMOKE_TESTS),
+            },
+            'selected_suites': expected_selected,
+            'registered_suite_count': len(ci.SUITES),
+        }
+        self.assertEqual(self.plan(), expected)
+        canonical = json.dumps(expected, sort_keys=True, separators=(',', ':')) + '\n'
+        self.assertEqual(self.invoke()[1], canonical)
+        result = subprocess.run(
+            (sys.executable, '-B', str(self.root / 'tools/ci/run.py'), *self.argv()),
+            env=self.git_env, check=True, capture_output=True, timeout=20,
+        )
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(result.stdout, canonical.encode())
+
+    def test_families_one_through_four_select_expected_cohorts(self):
+        samples = (
+            'oc_google/text_adapter.py',
+            'oc_providers/ordinary_discovery_reader.py',
+            'oc_providers/prepared_route.py',
+            'oc_providers/exposure_accounting.py',
+        )
+        body_edit = self.SAMPLE_PY.replace('return x + y', 'return x + y + 0')
+        for module_path in samples:
+            with self.subTest(module_path=module_path):
+                head = self.branch(self.base, {module_path: body_edit})
+                merge = self.preview(self.base, head)
+                data = self.plan(head=head, merge=merge)
+                expected_paths = set(ci.COHORT_MANDATORY_INTEGRATION_PATHS) | set(ci.COHORT_MODULE_SUITES[module_path])
+                self.assertEqual(data['mode'], 'advisory_cohort')
+                self.assertEqual(data['reasons'], [])
+                self.assertIs(data['skip_authority'], False)
+                self.assertEqual(data['authoritative_mode'], 'full')
+                self.assertEqual(data['selected_suites'], self.indices_for(expected_paths))
+
+    def test_ast_structural_guard_forces_full_on_imports_signatures_targets_and_unparseable(self):
+        structural_variants = {
+            'added_import': self.SAMPLE_PY + '\nimport json\n',
+            'changed_from_import': self.SAMPLE_PY.replace('from . import helper', 'from . import other_helper'),
+            'renamed_method': self.SAMPLE_PY.replace('def method(self, a):', 'def method_v2(self, a):'),
+            'changed_args': self.SAMPLE_PY.replace('def top_fn(x, y=1):', 'def top_fn(x, y=1, z=2):'),
+            'added_decorator': self.SAMPLE_PY.replace('def top_fn(x, y=1):', '@staticmethod\ndef top_fn(x, y=1):'),
+            'changed_assign_target': self.SAMPLE_PY.replace('CONST = 1', 'CONST_V2 = 1'),
+            'changed_assign_value': self.SAMPLE_PY.replace('CONST = 1', 'CONST = 2'),
+            'changed_annassign_target': self.SAMPLE_PY.replace('TYPED_CONST: int = 2', 'TYPED_V2: int = 2'),
+            'added_top_level_expr': self.SAMPLE_PY + '\nlen([])\n',
+            'changed_class_attr': self.SAMPLE_PY.replace('VALUE = 1', 'VALUE = 2'),
+            'dynamic_dunder_import': self.SAMPLE_PY.replace('return x + y', 'return __import__("os")'),
+            'dynamic_importlib': self.SAMPLE_PY.replace('return x + y', 'return importlib.import_module("os")'),
+            'syntax_error': 'def broken(:\n',
+            'invalid_utf8': b'\xff\xfe\xfd\n',
+            'null_byte': b'x = 1\x00\n',
+        }
+        for label, content in structural_variants.items():
+            with self.subTest(label=label):
+                head = self.branch(self.base, {self.LEAF: content})
+                merge = self.preview(self.base, head)
+                data = self.plan(head=head, merge=merge)
+                self.assertEqual(data['mode'], 'full')
+                self.assertEqual(data['reasons'], ['structural_change'])
+                self.assertEqual(data['selected_suites'], [])
+                self.assertIs(data['skip_authority'], False)
+
+        # Oversized blob (> PLAN_FILE_LIMIT) or cumulative PLAN_BLOB_BUDGET exhaustion returns None.
+        blob_oid = self.git('rev-parse', f'{self.head}:{self.LEAF}')
+        with patch.object(ci, 'ROOT', self.root), patch.object(ci, 'PLAN_FILE_LIMIT', 16):
+            self.assertIsNone(ci._PlanGit(Supervisor()).read_blob(blob_oid))
+        with patch.object(ci, 'ROOT', self.root), patch.object(ci, 'PLAN_BLOB_BUDGET', 32):
+            self.assertIsNone(ci._PlanGit(Supervisor()).read_blob(blob_oid))
+        with patch.object(ci._PlanGit, 'read_blob', return_value=None):
+            data = self.plan()
+        self.assertEqual(data['mode'], 'full')
+        self.assertEqual(data['reasons'], ['structural_change'])
+        self.assertEqual(data['selected_suites'], [])
+
+    def test_unmapped_modules_and_controller_core_force_full(self):
+        body_edit = self.SAMPLE_PY.replace('return a + 1', 'return a + 3')
+        for path in (
+            self.CONTROLLER,
+            'oc_providers/ordinary_desktop_entry.py',
+            'oc_providers/ordinary_issuer_peer.py',
+        ):
+            with self.subTest(path=path):
+                head = self.branch(self.base, {path: body_edit})
+                merge = self.preview(self.base, head)
+                data = self.plan(head=head, merge=merge)
+                self.assertEqual(data['mode'], 'full')
+                self.assertEqual(data['reasons'], ['unmapped_path'])
+                self.assertEqual(data['selected_suites'], [])
+                self.assertEqual(data['changed_paths'], [path])
+
+    def test_no_changes_non_body_dirty_shallow_and_missing_smoke_refusal(self):
+        empty = self.branch(self.base, {})
+        data = self.plan(head=empty, merge=self.preview(self.base, empty))
+        self.assertEqual((data['mode'], data['reasons'], data['selected_suites']), ('full', ['no_changes'], []))
+
+        self.git('checkout', '--quiet', '--detach', self.base)
+        (self.root / self.LEAF).chmod(0o755)
+        mode_commit = self.commit('Mode bit change')
+        data = self.plan(head=mode_commit, merge=self.preview(self.base, mode_commit))
+        self.assertEqual((data['mode'], data['reasons']), ('full', ['non_body_change']))
+
+        deleted = self.branch(self.base, {self.LEAF: None})
+        data = self.plan(head=deleted, merge=self.preview(self.base, deleted))
+        self.assertEqual((data['mode'], data['reasons']), ('full', ['non_body_change']))
+
+        renamed = self.branch(self.base, {self.LEAF: None, 'tests/renamed_leaf.py': self.SAMPLE_PY})
+        data = self.plan(head=renamed, merge=self.preview(self.base, renamed))
+        self.assertEqual((data['mode'], data['reasons']), ('full', ['non_body_change', 'unmapped_path']))
+
+        # Missing mandatory smoke test file in preview tree refuses to emit a plan.
+        missing_smoke = self.branch(self.base, {ci.COHORT_MANDATORY_SMOKE_PATH: None})
+        self.no_plan(self.argv(head=missing_smoke, merge=self.preview(self.base, missing_smoke)))
+
+        # Dirty planner tree and shallow repository refuse to emit a plan.
+        self.git('checkout', '--quiet', '--detach', self.base)
+        shallow = self.root / '.git/shallow'
+        shallow.write_text(self.base + '\n', encoding='utf-8')
+        try:
+            self.no_plan()
+        finally:
+            shallow.unlink()
+
+        run_path = self.root / 'tools/ci/run.py'
+        original_run = run_path.read_bytes()
+        run_path.write_bytes(original_run + b'# dirty\n')
+        try:
+            self.no_plan()
+        finally:
+            run_path.write_bytes(original_run)
+
+        # Malformed cat-file -s output fails closed via PlanError.
+        git_helper = ci._PlanGit(Supervisor())
+        with patch.object(ci._PlanGit, '__call__', return_value=b'not-a-size\n'):
+            with self.assertRaises(ci.PlanError):
+                git_helper.read_blob('a' * 40)
+
+    def test_plan_cohort_cli_usage_errors(self):
+        for argv in (
+            self.argv()[:-2],
+            self.argv() + ['--jobs', '1'],
+            self.argv() + ['--suites', '0'],
+            self.argv() + ['--base', self.base],
+            self.argv(head='A' * 40),
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit) as error, patch.object(sys, 'argv', ['run.py', *argv]), \
+                        redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                    ci.main()
+                self.assertEqual((error.exception.code, stdout.getvalue()), (2, ''))
+                self.assertIn('usage:', stderr.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()
