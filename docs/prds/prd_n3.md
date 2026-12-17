@@ -289,7 +289,8 @@ approving a workflow does not turn its text into host text.
 
 - **Workflow list & synchronized Fleet / Left-Nav filtering.** Available workflows and active
   runs, with owner (operator or `-o`), mode, autonomy level, status and lease state. Entering
-  Workflows from the selector opens Definitions. View runs scopes the Runs tab to that workflow.
+  Workflows from the selector opens Definitions, the first tab. Runs comes second.
+  View runs scopes the Runs tab to that workflow. Preserve explicit links into Runs.
   Keep direct links to a run, stage or revision. Put matching project queue rows below Runs.
   Give Fleet and the tree common Status, Workers, Projects and Workflows filters with an
   active count, readable scope summary and Clear. Filter state stays sticky and synchronized
@@ -305,12 +306,9 @@ approving a workflow does not turn its text into host text.
   gate. Beside it sit the reachable effects, the limits, the plan digest, and a clickable link
   opening the workflow file's host folder in the system file explorer for out-of-band editing.
   The host watches the file on disk and validates every save fail-closed, surfacing inline
-  validation errors without activating an invalid definition. Operator-requested edits or workflow
-  controls run through a `/btw` fork of the orchestrator context whose workflow-edit and
-  workflow-control tools go through explicit approval requests: staged edits switch the definition
-  view into a side-by-side diff view that continues accepting iterative follow-up prompts until
-  approved (and returns to diff view if subsequent prompts again diverge from the approved copy).
-  Approved changes notify the main orchestrator context.
+  validation errors without activating an invalid definition. Use the nested
+  [workflow editor](#editing-a-workflow-with-the-orchestrator) for in-app changes.
+  Workflow controls and definition changes retain their separate approval requests.
 - **Workflow run (Option A — diagram canvas + right-hand Node Inspector drawer).** The same
   diagram with the run's current position, per-lane state, and a right-hand Node Inspector drawer
   showing the selected stage's step log, status, and linked artifacts. Each lane links to its
@@ -348,8 +346,52 @@ approving a workflow does not turn its text into host text.
 
 ---
 
+#### Editing a workflow with the orchestrator
+
+- [ ] On Definitions, show a summary card and an aligned table of scope, source version,
+      effective revision, usage and actions. Identify the effective copy for the selected
+      project. View opens the exact definition and revision named in that row. Keep a
+      historical run’s pinned definition distinct from the copy used for new starts.
+- [ ] Offer Edit global, Edit project copy or Copy to project and edit as applicable.
+      For a new copy, select the destination and create a private working draft from the
+      chosen source before editing. Show source and destination separately. The seed stays
+      immutable. Publishing a new override or replacing a copy requires approval. Existing
+      effective definitions stay active until then.
+- [ ] Open **Workflows / Definitions / PRD delivery pipeline / Edit** as a nested page.
+      Keep Start / Queue run on the definition page and out of Edit. Show the edit target,
+      current revision and recipient above a dedicated `/btw` conversation. Use an authorized
+      project orchestrator for its project or an authorized workstation orchestrator for
+      the selected scope. Editing a workflow never starts a [planning workflow](prd_n4.md).
+- [ ] Attach the target before every message as visible, read-only context supplied by the
+      host. For example, **Edit PRD delivery pipeline · Project crew-demo · Base revision 4**.
+      The operator edits only the request, such as “Ask for review again after a failed retry.”
+      Bind the workflow identity, scope, base revision and current draft to the tool request
+      independently of prompt text. Recheck permissions and target on every proposal.
+      Text in a message cannot retarget the draft. Changing scope requires explicit selection
+      and a separate edit context. If the base changes, stop and compare before continuing.
+- [ ] Show the conversation and cumulative Before / After diff on the same page. Update the
+      comparison below the conversation after each successful edit against the original base.
+      Preserve the last valid diff on failure and explain which request failed. Include stages,
+      transitions, prompts, effects, limits, grants and leases. On narrow screens preserve
+      both views and return focus when moving between them. Elsewhere in Threads, show the
+      same conversation with compact tool results and a link to the current comparison.
+- [ ] Stage for approval defers review. Review and approve now opens the same bound change
+      in the protected Approval Inbox pane. Follow the change review rules above. Every
+      changed candidate invalidates the previous review. Cancel returns to the initiating
+      definition or row without publishing. Approval updates the effective revision and
+      notifies the main orchestrator. Further edits start from the newly approved base.
+- [ ] Verify a new project copy, a Global edit, two follow-up requests, a failed edit,
+      a conflicting external save, a stale approval and a successful resubmission. Check
+      that an existing run keeps its original revision throughout.
+
 #### Navigation and review outcomes
 
+- [ ] Place breadcrumbs above the title to show the object hierarchy. Show **Return to**
+      only for an actual detour, including a prefiltered primary view reached from another
+      section. Ordinary top-level navigation and tab switches create no return link.
+      In a sandbox’s Workflow tab, place one Open active step action beside the stage name.
+      Return restores the originating sandbox or thread and tab. Breadcrumbs still lead up
+      through the run, workflow and Definitions.
 - [ ] Keep the header lists distinct from scoped entry. From Fleet, a run row, thread or stage,
       select the exact request or gate. For several matches show a scoped list. For absent
       identifiers explain unavailable details. Restore the invoking row or message, filters,
@@ -359,9 +401,11 @@ approving a workflow does not turn its text into host text.
       effects and security changes. In a refreshed batch rebuild eligible and excluded runs,
       reasons, counts, heads and identity together. A superseded card cannot be re-enabled
       on the same stale evidence. Route a single paused gate to its own lease.
-- [ ] On Human Inbox items keep the requested action, author, warning severity and evidence
-      together. Reply goes to the author. Open conversation goes to the blocked step. Explain
-      a two-nudge advisory separately from a decision. Require all distinct evidence pages
+- [ ] Expand each Human Inbox item directly below its row. Show the requested action,
+      author, warning severity, evidence summary and Full evidence link. Put base commit,
+      commit, tree, digests and review pin in Full evidence. Keep the exact evidence available
+      before deciding. Reply goes to the author. Open conversation goes to the blocked step.
+      Explain a two-nudge advisory separately from a decision. Require all distinct evidence pages
       before a positive decision. For oversized evidence offer only allowed negative actions
       and explain how to request a smaller submission. An artifact link cannot unlock approval.
       A replacement revision resets viewed evidence. Show success only for the matching

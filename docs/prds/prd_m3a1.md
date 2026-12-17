@@ -65,6 +65,11 @@ these jobs in priority order:
       header. Keep the provider quota meters and paid fallback in a dedicated Account usage
       bottom strip. Layout changes, orchestrator overlays and `oc-ui@1` surfaces can never
       move, cover or restyle either region ([I1](prd_i1.md#dashboard)).
+- [ ] When the latest valid snapshot contains no Health notices, keep a compact line in
+      the header, for example **No health notices 21:58 UTC**. Use the same snapshot time
+      and zone as Fleet overview, even on Workflow definitions. Opening another view does
+      not advance the timestamp. Replace the line with notices when present. Distinguish
+      stale or unavailable data from a confirmed empty result.
 - [ ] Make the default landing screen a dense **Fleet overview**: a sortable table of sandboxes
       with status, attention, model and variant, last meaningful activity, health signal and
       active grants. Prefer tables and lists over card grids. Filters, sort and selected tab
@@ -210,6 +215,10 @@ changes in the council brief. This is a Wave 0 item in the
       across the same dashboard. Include the [planning wizard](prd_n4.md), a revision after
       feedback, scoped project and sandbox creation and the return to each initiating control.
       Use synthetic examples for later capabilities. Keep delivery and formal audit gates open.
+- [ ] Keep **Busy fleet** in Scenarios as a required example in every revision. Exercise
+      populated Health notices, provider meters and competing attention reasons in this
+      scenario. Also verify the timestamped empty Health state in the crew journey. Keep
+      design version and comparison details in the review records.
 - [ ] **Workflow list.** Available workflows and active runs, with owner, status and the run
       lease state. The locked "Workflows" page is a specimen sheet of the eight `oc-ui@1`
       surfaces. It stays as the catalog and does not stand in for this.

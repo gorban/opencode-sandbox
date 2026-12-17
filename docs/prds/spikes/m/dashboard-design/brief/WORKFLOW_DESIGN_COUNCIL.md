@@ -18,10 +18,9 @@ of private identifiers from URLs.
 Offer to serve V0 as a reference-only attempt. Give each designer the same reference and keep V0
 outside blind scoring. Keep the V0 reference unchanged. Use synthetic fixtures, account details,
 hosts and project data. Preserve the project’s published attribution and license in the candidate.
-Compare equivalent states using the same busy fixture before scoring. Record what changed against
-V0, which decision authorized it, and any requirement the attempt missed. If
-instructions collide, resolve the conflict with the operator before kickoff. Keep, merge or kill
-can select a V0 facet.
+Compare equivalent states using **Busy fleet** before scoring. Record the reference revision,
+what changed, which decision authorized each change and any missed requirements. Resolve
+conflicts with the operator before kickoff. Keep, merge or kill can select a V0 facet.
 
 - Preserve the sortable, dense Fleet, Attention, compact sandbox tree, live threads, terminal
   observation and explicit Attach, and file diffs with their return paths.
@@ -40,7 +39,7 @@ the pinned Orchestrator and project groupings visible while collapsing unmatched
 - Use one sidebar selector that shows the current destination and a chevron. It contains Fleet,
   Workflows, Settings, Browser and the design views, including the existing `oc-ui@1` catalog.
   Keep one tree row per sandbox, with a compact Workflow marker and a contextual run link.
-  Show Attention and at least one sandbox on the first screen at 320×568 with the shared busy fixture.
+  Show Attention and at least one sandbox on the first screen at 320×568 in **Busy fleet**.
 - Give account usage a compact empty state when needed. Add third-party licenses under Operator.
   Keep **Copyright © David Bruck** and the external
   [github.com/gorban/opencode-sandbox](https://github.com/gorban/opencode-sandbox) link visible
@@ -62,7 +61,7 @@ the pinned Orchestrator and project groupings visible while collapsing unmatched
 
 | Operator action | What the prototype shows |
 | --- | --- |
-| Find or edit a definition | Enter Workflows from the sidebar on Definitions. Keep the direct `/workflows.html` capture on Runs with Ship current. Open a run or follow its definition link to the relevant revision. Expand the edit flow in place and return to the list on cancel. Show global/project scope, copy to project, built-in source and version, and later built-in revisions. Show a view-only stage diagram, effects, limits and plan digest. Label deterministic host actions at step level. Link to the host folder for direct file edits, with validation on save and the last valid definition active after a failed save. In-app edits stage a side-by-side diff and require approval of the exact candidate before activation. |
+| Find or edit a definition | Enter Workflows on Definitions, the first tab. Put Runs second. Keep the direct `/workflows.html` capture on Runs with Ship current. Open a run or follow its definition link to the relevant revision. Choose the copy and open the [nested Edit page](../../../../prd_n3.md#editing-a-workflow-with-the-orchestrator). Cancel returns to the originating definition or list row. Show global/project scope, copy to project, built-in source and version, and later built-in revisions. Show a view-only stage diagram, effects, limits and plan digest. Label deterministic host actions at step level. Link to the host folder for direct file edits, with validation on save and the last valid definition active after a failed save. In-app edits stage a side-by-side diff and require approval of the exact candidate before activation. |
 | Start or queue a run | Open the [planning wizard](../../../../prd_n4.md) from the definition. Prepare or edit inputs, iterate on the PRD and review the exact lease in the contextual Approval Inbox. Show capacity and blockers on the affected run. Disable Approve & Start Run while prerequisite blockers remain. A queued step with one eligible sandbox also appears in that sandbox. Show a pool confined to one project in its project queue. Keep a cross-project pool at workflow level. |
 | Follow the ship lane and verification | Show stage state, log and evidence, with links to the exact conversation, approval and Human Inbox gate. Distinguish an LLM lane, deterministic host action, and human gate. Return from Extensions to the selected run and stage. |
 | Respond to a blocker or hold | In the Human Inbox, show the requested action with a concise, attributed description and a link to evidence. Reply to the description author, or open the exact blocked conversation. Show the active watcher holding an otherwise ready transition, release from another window, and the Human Inbox item clearing. Give operator messages queued before the transition their turn. |
@@ -76,20 +75,37 @@ the canonical design. They do not mark a production feature or accessibility aud
 
 ### Locate the work
 
-- Compare the same seven-sandbox busy Fleet before scrolling, including the complete first
-  Attention reason above Account usage at 320×568. Preserve the snapshot clock, local date,
-  count and time zone alignment. Use aligned severity glyphs and compact counts. Keep the busy
-  and crew scenarios separate across navigation, including Health, usage and inbox counts.
-- Show paid fallback and provider 5h and 7d meters with percentages when present. Leave
-  absent quota and Health data compact and empty. Check disclosure focus and legibility.
+- Name the scenario **Busy fleet** in every revision. Omit version numbers and comparison
+  qualifiers from the label. Include this seven-sandbox scenario in every walkthrough to
+  exercise active Health notices, competing attention reasons and populated Account usage.
+  Keep the crew journey separate across navigation, including Health, usage and inbox counts.
+- At 320×568, check the complete first Attention reason above Account usage before scrolling.
+  Preserve the snapshot clock, local date, count and time zone alignment. Use aligned severity
+  glyphs and compact counts. Show paid fallback and provider 5h and 7d meters with percentages
+  when present. Keep absent quota data compact. Check disclosure focus and legibility.
+- With a successful snapshot and zero notices, show **No health notices 21:58 UTC** in the
+  Health ribbon, substituting the actual Fleet snapshot time and zone. Verify the time matches
+  on Fleet and stays visible on Definitions. Switch to a later snapshot and check that the
+  time updates. Switch to Busy fleet and check the actual notices replace the empty state.
+  Test stale and unavailable states separately. Never infer an empty result from missing data.
 - Link unread counts to first unread, approval and human reasons to separate contextual drawers,
   and a participating sandbox’s small Workflow marker to its actual run. Keep direct Threads.
   Header buttons open lists. From a gate, open the exact item in place. At narrow widths use
   the main area. Restore the invoking filter, sort, expanded row, stage, scroll and focus on
   dismissal or Back. Use aligned linked breadcrumbs. Never infer a return from fixture presence.
+- Give the Fleet sandbox name its glyph and an inline Open link with the workflow symbol
+  and name. Repeat the workflow symbol and direct link in the tree. Combine each inbox
+  glyph, count and reason into one vertically aligned link. Open the matching inbox item.
+  Keep expanded sandbox details compact, with space above the Sandbox source label. Rotate
+  right-pointing chevrons down when expanded, matching the tree.
+- Place breadcrumbs at the top of child views. Follow [origin and return rules](../../../../prd_n3.md#navigation-and-review-outcomes).
+  In the sandbox Workflow tab vertically center Open active step beside the stage. Give it
+  one destination. Verify Return to thread restores the exact tab and work context.
 - Scope the tree automatically to a run’s participants, retaining project groups and pinned
-  Root. Combine scope, active filter count and Clear beneath Filters. Check two active runs.
-  Keep Needs attention compact. Avoid strips of action buttons and boxed buttons inside menus.
+  Root. Put the active count in parentheses after Filters. Show the values and Clear below.
+  Omit the extra scope banner. Group options in a bordered area and align Needs attention
+  with the other options. Check two active runs. Keep Needs attention compact. Avoid strips
+  of action buttons and boxed buttons inside menus.
   Place actions beside their objects, independent destinations in the selector and simulation
   controls in Scenarios. Keep product copy free of fixture jargon.
 
@@ -99,13 +115,21 @@ the canonical design. They do not mark a production feature or accessibility aud
   Reserve “deterministic” for a host step. Keep individual source labels independent of the
   surface and the operator who approved it. Show the lock and tray with accessible inbox names
   and omit internal tier numbers and letters from product copy.
+- Use a definition summary card above a scope table with revision, usage and actions.
+  Demonstrate [editing with the orchestrator](../../../../prd_n3.md#editing-a-workflow-with-the-orchestrator).
+  Show the locked target above an editable message, two iterations and the cumulative
+  comparison. From Threads show a compact edit result linking to the same diff. Show
+  Start / Queue run on the definition page. Demonstrate distinct View destinations for each copy.
 - Give each definition scope, effective revision, active count including zero, View, Edit,
-  View runs and Start / Queue run. Show matching project copy before Global, preserve source
-  version, offer Edit global, Edit project copy, Copy to project and edit, and a visibly
-  actionable Archive and recopy. Show new seed versions. Existing runs stay pinned.
-- Use the same top-down diagram in definition, both sides of edit and live run. Draw the main
-  forward path and terminal branches. Number stages consistently, with optional attributed
-  names. Use robot, gear and person with accessible step kinds. Differentiate Completed,
+  and View runs. Keep Start / Queue run available for the effective definition. Show the
+  matching project copy before Global and preserve its source version. Offer Edit global,
+  Edit project copy, Copy to project and edit, and a visibly actionable Archive and recopy.
+  Show new seed versions. Existing runs stay pinned.
+- Use the same top-down diagram in definition, both sides of edit and live run. Use arrows
+  along the forward path and links from the last stage to each terminal state. Mark each
+  destination Terminal in its details. Omit the horizontal divider above terminal outcomes.
+  Number stages consistently, with optional attributed names. Use robot, gear and person
+  with accessible step kinds. Differentiate Completed,
   Rejected and Failed with words and distinct symbols. Write “Can return to Stage 1 · Ship
   lane”. Omit bare guarded numbers. Keep complete transitions in a compact
   expandable text view. Show effects, limits, digest, revision, grants and lease changes.
@@ -124,7 +148,10 @@ the canonical design. They do not mark a production feature or accessibility aud
   full-height divider, aligned stage log including seconds, relevant primary action and linked
   evidence. Close or Escape restores its exact trigger. Reopen it, including on mobile.
 - Compare [N3’s inbox outcomes](../../../../prd_n3.md#navigation-and-review-outcomes).
-  Keep the pending row target visible and resolved history closed by default. Test stale
+  Expand the selected Human Inbox item directly under its row. Align labels and inset
+  values while keeping evidence blocks full width. Underline the entire sandbox link,
+  including its separator. Put technical identifiers under Full evidence. Keep the pending
+  target visible and resolved history closed by default. Test stale
   evidence, oversized and paged decisions, warnings, changed batch membership and unavailable
   outcomes. A changed or absent result never inherits an old receipt.
 
@@ -200,5 +227,5 @@ the canonical design. They do not mark a production feature or accessibility aud
   lane; siblings continue.
 - Use synthetic fixtures. Retain distinct trusted labels and attributed authored content, and add
   state and hostile-content coverage. At desktop and narrow widths, check keyboard navigation
-  and focus, the busy Fleet state, the crew path from definition through completed run, and
+  and focus, **Busy fleet**, the crew path from definition through completed run, and
   restoration of the run after the Extensions detour.
