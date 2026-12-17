@@ -1220,6 +1220,8 @@ class SandboxTest(unittest.TestCase):
                 args = command[len(store.flags):]
                 commands.append(args)
                 output = f'{root}/graph|{runtime}/run|vfs|true\n'.encode() if args[0] == 'info' else b''
+                if args == ['images', '--quiet', '--no-trunc']:
+                    output = f'sha256:{"c" * 64}\n'.encode()
                 return 0, output, b''
 
             try:
@@ -1229,8 +1231,10 @@ class SandboxTest(unittest.TestCase):
                     store.cleanup()
             finally:
                 store.release()
-            self.assertEqual([args[0] for args in commands], ['info', 'pull', 'rm', 'ps', 'rmi', 'images', 'unshare'])
+            self.assertEqual([args[0] for args in commands],
+                             ['info', 'pull', 'rm', 'ps', 'images', 'rmi', 'images', 'unshare'])
             self.assertEqual(commands[1], ['pull', '--quiet', sandbox.SCANNER])
+            self.assertEqual(commands[5], ['rmi', '--force', f'sha256:{"c" * 64}'])
 
     def test_only_active_measurement_configures_mounts_before_store_verification(self):
         for active in (False, True):
@@ -3080,6 +3084,55 @@ class TimeoutRecordTest(unittest.TestCase):
                 record = sonar_exec._Timing('run_go', 0, 30, origin).record('drain', 31, 3, None)
                 self.assertEqual((record.origin_budget_ms, record.origin_elapsed_ms), (None, None))
 
+    def test_drain_expiry_observes_an_exited_child_without_reaping_it(self):
+        # The direct child exits at once; its background job keeps both pipes, so the drain expires.
+        states = []
+        real_killpg = os.killpg
+
+        def killpg(pgid, signum):
+            # At the kill the child must still be an unreaped zombie, so its pid and group are reserved.
+            states.append(Path(f'/proc/{pgid}/stat').read_text().rsplit(')', 1)[1].split()[0])
+            return real_killpg(pgid, signum)
+        with patch.object(sonar_exec.os, 'killpg', side_effect=killpg) as kill:
+            error = expired_capture('sleep 5 & exit 0', timeout=0.5, label='retire_rmi')
+        record = error.timeout_record
+        self.assertEqual((record.expiry, record.open, record.child), ('drain', 3, 'exited'))
+        self.assertEqual(states, ['Z'])
+        kill.assert_called_once()
+
+    def test_a_running_or_unobservable_child_stays_unknown(self):
+        error = expired_capture('exec sleep 5', timeout=0.25, label='retire_rmi')
+        self.assertEqual((error.timeout_record.open, error.timeout_record.child), (3, 'unknown'))
+        for failure in (OSError('fixture'), ChildProcessError('fixture'), ValueError('fixture')):
+            with self.subTest(failure=type(failure).__name__), \
+                 patch.object(sonar_exec.os, 'waitid', side_effect=failure), \
+                 patch.object(sonar_exec.os, 'killpg', wraps=os.killpg) as kill:
+                error = expired_capture('sleep 5 & exit 0', timeout=0.25, label='retire_rmi')
+                self.assertEqual(str(error), 'Command timed out')
+                self.assertEqual(error.timeout_record.child, 'unknown')
+                kill.assert_called_once()
+
+    def test_the_observation_reports_only_this_childs_exit(self):
+        process = Mock(pid=4242, returncode=None)
+        for observed, expected in ((None, None), (SimpleNamespace(si_pid=4243, si_status=0), None),
+                                   (SimpleNamespace(si_pid=4242, si_status=None), None),
+                                   (SimpleNamespace(si_pid=4242, si_status=0), 0),
+                                   (SimpleNamespace(si_pid=4242, si_status=9), 9)):
+            with self.subTest(observed=observed), patch.object(sonar_exec.os, 'waitid', return_value=observed) as waitid:
+                self.assertEqual(sonar_exec._observed_exit(process), expected)
+                waitid.assert_called_once_with(os.P_PID, 4242, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        process.returncode = 3
+        with patch.object(sonar_exec.os, 'waitid') as waitid:
+            self.assertEqual(sonar_exec._observed_exit(process), 3)
+        waitid.assert_not_called()
+
+    def test_an_interruption_while_observing_is_not_masked_and_still_tears_down(self):
+        with patch.object(sonar_exec.os, 'waitid', side_effect=KeyboardInterrupt), \
+             patch.object(sonar_exec.os, 'killpg', wraps=os.killpg) as kill:
+            error = expired_capture('sleep 5 & exit 0', timeout=0.25, label='retire_rmi')
+        self.assertIs(type(error), KeyboardInterrupt)
+        kill.assert_called_once()
+
     def test_a_record_that_cannot_be_built_is_left_out(self):
         timing = sonar_exec._Timing('run_go', 0, 30, None)
         with patch.object(sonar_exec, 'TimeoutRecord', side_effect=RuntimeError('broken')):
@@ -3276,7 +3329,7 @@ class TimeoutLabelTest(unittest.TestCase):
             store.runtime = Path('/unused-runtime')
             sandbox.Store.cleanup(store)
         self.assertEqual([entry.kwargs['label'] for entry in store.require.call_args_list],
-                         ['retire_rm', 'retire_ps', 'retire_rmi', 'retire_images', 'retire_unshare'])
+                         ['retire_rm', 'retire_ps', 'retire_inventory', 'retire_images', 'retire_unshare'])
         store = bound_store(real=('verify',))
         store.runtime = Path('/unused-runtime')
         store.require.return_value = b'/unused-test-path/graph|/unused-runtime/run|vfs|true'
@@ -3323,6 +3376,233 @@ class TimeoutLabelTest(unittest.TestCase):
             used |= set(re.findall(r"label='([a-z_]+)'", (sources / name).read_text()))
         self.assertTrue(used)
         self.assertLessEqual(used, sonar_exec.LABELS)
+
+
+class StoreRetirementRoleTest(unittest.TestCase):
+    """Each fixed store leaf names its role in every retirement label; any other leaf stays generic."""
+
+    def retire(self, leaf, inventory=b''):
+        store = bound_store(real=('cleanup',))
+        store.root = Path('/unused-test-path') / leaf
+        store.runtime = Path('/unused-runtime')
+        store.require.side_effect = lambda *args, **kwargs: inventory if '--no-trunc' in args else b''
+        with patch.object(sandbox.shutil, 'rmtree'), patch.object(Path, 'lstat', side_effect=FileNotFoundError):
+            sandbox.Store.cleanup(store)
+        return [entry.kwargs['label'] for entry in store.require.call_args_list]
+
+    def test_every_fixed_store_leaf_names_its_role(self):
+        image = f'sha256:{"a" * 64}\n'.encode()
+        for leaf, role in (('measure-store', 'measure'), ('measure-go-store', 'go'),
+                           ('measure-js-store', 'js'), ('scan-store', 'scan')):
+            with self.subTest(leaf=leaf):
+                self.assertEqual(self.retire(leaf, image), [
+                    f'retire_rm_{role}', f'retire_ps_{role}', f'retire_inventory_{role}', f'retire_rmi_{role}',
+                    f'retire_images_{role}', f'retire_unshare_{role}'])
+
+    def test_any_other_leaf_keeps_the_generic_labels(self):
+        for leaf in ('store', 'python-copy', 'measure-store-2'):
+            with self.subTest(leaf=leaf):
+                self.assertEqual(self.retire(leaf), ['retire_rm', 'retire_ps', 'retire_inventory',
+                                                     'retire_images', 'retire_unshare'])
+        for leaf in (None, b'measure-store', 7):
+            with self.subTest(leaf=leaf):
+                self.assertEqual(sandbox.retire_labels(leaf)['rmi'], 'retire_rmi')
+
+    def test_the_role_tables_are_closed_and_agree(self):
+        self.assertEqual(sorted(sandbox.RETIRE_ROLES.values()), sorted(sonar_exec.RETIRE_ROLES))
+        self.assertEqual(set(sandbox.RETIRE_ROLES), set(sandbox.STORE_LEAVES) - {sandbox.PYTHON_COPY})
+        every = {label for leaf in (*sandbox.RETIRE_ROLES, 'store') for label in sandbox.retire_labels(leaf).values()}
+        self.assertEqual(len(every), len(sonar_exec.RETIRE_STEPS) * (len(sonar_exec.RETIRE_ROLES) + 1))
+        self.assertLessEqual(every, sonar_exec.LABELS)
+        self.assertTrue(all(re.fullmatch(r'[a-z_]+', label) for label in sonar_exec.LABELS))
+
+    def test_a_role_label_reaches_the_one_safe_notice(self):
+        error = PublishError('Command timed out')
+        error.timeout_record = sonar_exec._Timing('retire_rmi_measure', 0.0, 45.0, None).record('drain', 45.001, 3, None)
+        self.assertEqual(sonar_exec.timeout_notice(error),
+                         '::notice::measure-timeout v1 label=retire_rmi_measure expiry=drain budget_ms=45000 '
+                         'elapsed_ms=45001 spawn_ms=0 payload_ms=0 origin_budget_ms=none origin_elapsed_ms=none '
+                         'open=3 child=unknown')
+
+
+class StoreImageRetirementTest(unittest.TestCase):
+    """Images leave a store one bounded command per distinct full ID, or retirement stops."""
+
+    A, B = f'sha256:{"a" * 64}', 'b' * 64
+
+    def store(self, inventory, *, failing=None, remaining=b'', leaf='measure-store'):
+        store = bound_store(real=('cleanup',))
+        store.root = Path('/unused-test-path') / leaf
+        store.runtime = Path('/unused-runtime')
+        store.retired = False
+
+        def require(*args, **kwargs):
+            if args == failing:
+                raise failing_error
+            if args == ('images', '--quiet', '--no-trunc'):
+                return inventory
+            if args == ('images', '--quiet'):
+                return remaining
+            return b''
+        failing_error = PublishError('Command timed out')
+        store.require.side_effect = require
+        store.error = failing_error
+        return store
+
+    def cleanup(self, store):
+        with patch.object(sandbox.shutil, 'rmtree') as rmtree, patch.object(Path, 'lstat', side_effect=FileNotFoundError):
+            try:
+                sandbox.Store.cleanup(store)
+            except BaseException as error:  # the test inspects whatever escaped
+                return error, rmtree
+        return None, rmtree
+
+    def calls(self, store):
+        return [(entry.args, entry.kwargs) for entry in store.require.call_args_list]
+
+    def test_each_distinct_image_is_removed_once_by_its_full_id(self):
+        store = self.store(f'{self.B}\n{self.A}\n{self.A}\nsha256:{self.B}\n'.encode())
+        error, rmtree = self.cleanup(store)
+        self.assertIsNone(error)
+        self.assertEqual(self.calls(store), [
+            (('rm', '--force', '--all'), {'timeout': 45, 'label': 'retire_rm_measure'}),
+            (('ps', '--all', '--quiet'), {'label': 'retire_ps_measure'}),
+            (('images', '--quiet', '--no-trunc'), {'limit': 4096, 'label': 'retire_inventory_measure'}),
+            (('rmi', '--force', self.A), {'timeout': 45, 'label': 'retire_rmi_measure'}),
+            (('rmi', '--force', self.B), {'timeout': 45, 'label': 'retire_rmi_measure'}),
+            (('images', '--quiet'), {'label': 'retire_images_measure'}),
+            (('unshare', '/usr/bin/rm', '-rf', '--', '/unused-test-path/measure-store/graph'),
+             {'timeout': 45, 'label': 'retire_unshare_measure'})])
+        self.assertTrue(store.retired)
+        self.assertEqual(rmtree.call_count, 2)
+        store.release.assert_called_once_with()
+
+    def test_an_empty_inventory_removes_nothing_and_still_checks_and_retires(self):
+        store = self.store(b'')
+        self.assertIsNone(self.cleanup(store)[0])
+        self.assertEqual([args[0] for args, _ in self.calls(store)], ['rm', 'ps', 'images', 'images', 'unshare'])
+        self.assertTrue(store.retired)
+
+    def test_a_failed_removal_stops_every_later_step(self):
+        inventory = f'{self.A}\n{self.B}\n'.encode()
+        for failing, removed in ((('rmi', '--force', self.A), [self.A]), (('rmi', '--force', self.B), [self.A, self.B])):
+            with self.subTest(failing=failing[2][:12]):
+                store = self.store(inventory, failing=failing)
+                error, rmtree = self.cleanup(store)
+                self.assertIs(error, store.error)
+                self.assertEqual([args[2] for args, _ in self.calls(store) if args[0] == 'rmi'], removed)
+                self.assertNotIn(('images', '--quiet'), [args for args, _ in self.calls(store)])
+                self.assertNotIn('unshare', [args[0] for args, _ in self.calls(store)])
+                rmtree.assert_not_called()
+                self.assertFalse(store.retired)
+                store.release.assert_called_once_with()
+
+    def test_a_refused_inventory_removes_no_image(self):
+        long = f'{self.A}\n'.encode() * 80
+        cases = {
+            'no final newline': self.A.encode(),
+            'blank record': f'{self.A}\n\n'.encode(),
+            'short id': f'{"a" * 63}\n'.encode(),
+            'long id': f'{"a" * 65}\n'.encode(),
+            'upper case': f'{"A" * 64}\n'.encode(),
+            'option-like': b'--all\n',
+            'name': b'docker.io/library/python:3.12\n',
+            'prefix only': b'sha256:\n',
+            'other digest': f'sha512:{"a" * 64}\n'.encode(),
+            'spaces': f' {self.A}\n'.encode(),
+            'carriage return': f'{self.A}\r\n'.encode(),
+            'three images': ''.join(f'{c * 64}\n' for c in 'abc').encode(),
+        }
+        for name, inventory in cases.items():
+            with self.subTest(name=name):
+                store = self.store(inventory)
+                error, rmtree = self.cleanup(store)
+                self.assertIsInstance(error, PublishError)
+                self.assertRegex(str(error), 'image inventory is malformed|more images than expected')
+                self.assertEqual([args[0] for args, _ in self.calls(store)], ['rm', 'ps', 'images'])
+                rmtree.assert_not_called()
+                self.assertFalse(store.retired)
+        # Duplicates of two images stay within the bound however often they are listed.
+        self.assertEqual(sandbox.image_inventory(long + f'{self.B}\n'.encode(), 2), [self.A, self.B])
+
+    def test_each_fixed_store_refuses_more_images_than_its_role_pulls(self):
+        two = f'{self.A}\n{self.B}\n'.encode()
+        for leaf in ('measure-go-store', 'measure-js-store', 'scan-store'):
+            with self.subTest(leaf=leaf):
+                store = self.store(two, leaf=leaf)
+                error, rmtree = self.cleanup(store)
+                self.assertRegex(str(error), 'more images than expected')
+                self.assertEqual([args[0] for args, _ in self.calls(store)], ['rm', 'ps', 'images'])
+                rmtree.assert_not_called()
+                self.assertFalse(store.retired)
+                store = self.store(f'{self.B}\n{self.B}\n'.encode(), leaf=leaf)
+                self.assertIsNone(self.cleanup(store)[0])
+                self.assertEqual([args[2] for args, _ in self.calls(store) if args[0] == 'rmi'], [self.B])
+        # Any other leaf, such as the scanner store of the hosted job, keeps the Python measurement bound.
+        for leaf in ('sonar-store', 'sonar-measure-store'):
+            with self.subTest(leaf=leaf):
+                store = self.store(two, leaf=leaf)
+                self.assertIsNone(self.cleanup(store)[0])
+                self.assertEqual([args[2] for args, _ in self.calls(store) if args[0] == 'rmi'], [self.A, self.B])
+                store = self.store(two + f'{"c" * 64}\n'.encode(), leaf=leaf)
+                self.assertRegex(str(self.cleanup(store)[0]), 'more images than expected')
+                self.assertNotIn('rmi', [args[0] for args, _ in self.calls(store)])
+        self.assertEqual(sandbox.RETIRE_IMAGES, {'measure-store': 2, 'measure-go-store': 1,
+                                                 'measure-js-store': 1, 'scan-store': 1})
+
+    def test_an_inventory_failure_or_timeout_stops_before_any_removal(self):
+        store = self.store(b'', failing=('images', '--quiet', '--no-trunc'))
+        error, rmtree = self.cleanup(store)
+        self.assertIs(error, store.error)
+        self.assertEqual([args[0] for args, _ in self.calls(store)], ['rm', 'ps', 'images'])
+        self.assertFalse(store.retired)
+        rmtree.assert_not_called()
+
+    def test_an_image_left_after_removal_still_refuses_retirement(self):
+        store = self.store(f'{self.A}\n'.encode(), remaining=b'abc\n')
+        error, rmtree = self.cleanup(store)
+        self.assertRegex(str(error), 'An image remains')
+        self.assertNotIn('unshare', [args[0] for args, _ in self.calls(store)])
+        self.assertFalse(store.retired)
+        rmtree.assert_not_called()
+
+    def test_a_remaining_container_stops_before_the_inventory(self):
+        store = bound_store(real=('cleanup',))
+        store.root = Path('/unused-test-path/measure-store')
+        store.retired = False
+        store.require.side_effect = lambda *args, **kwargs: b'abc\n' if args[0] == 'ps' else b''
+        error, _ = self.cleanup(store)
+        self.assertRegex(str(error), 'A container remains')
+        self.assertEqual([entry.args[0] for entry in store.require.call_args_list], ['rm', 'ps'])
+
+    def test_an_interruption_during_a_removal_is_not_converted(self):
+        store = self.store(f'{self.A}\n'.encode())
+        interrupt = KeyboardInterrupt()
+        store.require.side_effect = lambda *args, **kwargs: (
+            (_ for _ in ()).throw(interrupt) if args[0] == 'rmi' else
+            f'{self.A}\n'.encode() if '--no-trunc' in args else b'')
+        error, rmtree = self.cleanup(store)
+        self.assertIs(error, interrupt)
+        self.assertFalse(store.retired)
+        rmtree.assert_not_called()
+        store.release.assert_called_once_with()
+
+    def test_the_retirement_clock_grows_by_one_inventory_and_one_removal_per_extra_image(self):
+        # Worst case: every command uses its whole cap and the store holds its most distinct images.
+        # The previous single bulk removal was rm 45, ps 30, rmi --all 45, images 30, unshare 45 = 195.
+        two = f'{self.A}\n{self.B}\n'.encode()
+        for leaf, caps in (('measure-store', [45, 30, 30, 45, 45, 30, 45]),
+                           ('measure-go-store', [45, 30, 30, 45, 30, 45]),
+                           ('measure-js-store', [45, 30, 30, 45, 30, 45]),
+                           ('scan-store', [45, 30, 30, 45, 30, 45]),
+                           ('sonar-store', [45, 30, 30, 45, 45, 30, 45])):
+            with self.subTest(leaf=leaf):
+                store = self.store(two if sandbox.RETIRE_IMAGES.get(leaf, 2) == 2 else f'{self.A}\n'.encode(), leaf=leaf)
+                self.assertIsNone(self.cleanup(store)[0])
+                spent = [kwargs.get('timeout', sonar_exec.DEFAULT_TIMEOUT) for _, kwargs in self.calls(store)]
+                self.assertEqual(spent, caps)
+                self.assertEqual(sum(spent) - 195, 75 if len(caps) == 7 else 30)
+        self.assertEqual(sandbox.RETIRE_IMAGE_LIMIT, 2)
 
 
 class InventoryOriginTest(unittest.TestCase):

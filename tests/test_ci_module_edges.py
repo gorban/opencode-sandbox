@@ -94,13 +94,22 @@ class SandboxEdgeTests(unittest.TestCase):
         with self.assertRaisesRegex(PublishError, 'expected private rootless store'):
             store.verify()
 
+    IMAGES = f'sha256:{"a" * 64}\nsha256:{"b" * 64}\n'.encode()
+
+    def listing(self, inventory, remaining=b''):
+        # The bounded full-ID inventory and the final empty check are both `images` calls.
+        return lambda command: (0, inventory if '--no-trunc' in command else remaining, b'')
+
     def test_cleanup_removes_everything_and_refuses_a_swapped_or_dirty_store(self):
         store = self.store()
+        self.podman.answers['images'] = self.listing(self.IMAGES)
         store.cleanup()
         self.assertFalse(self.root.exists())
         self.assertFalse(self.runtime.exists())
         for sub in ('rm', 'ps', 'rmi', 'images', 'unshare'):
             self.assertIn(sub, [call[0] for call in self.podman.calls])
+        self.assertEqual([call[1][-1] for call in self.podman.calls if call[0] == 'rmi'],
+                         [f'sha256:{"a" * 64}', f'sha256:{"b" * 64}'])
 
     def fresh(self, **answers):
         for path in (self.root, self.runtime, self.base / 'old-runtime'):
@@ -122,11 +131,14 @@ class SandboxEdgeTests(unittest.TestCase):
         self.runtime.mkdir()
         with self.assertRaisesRegex(PublishError, 'runtime identity changed'):
             store.cleanup()
-        for sub, message in (('ps', 'A container remains'), ('images', 'An image remains')):
-            with self.subTest(sub=sub):
-                store = self.fresh(**{sub: (0, b'abc\n', b'')})
+        for sub, answer, message in (('ps', (0, b'abc\n', b''), 'A container remains'),
+                                     ('images', self.listing(b'', b'abc\n'), 'An image remains'),
+                                     ('images', self.listing(b'abc\n'), 'image inventory is malformed')):
+            with self.subTest(sub=sub, message=message):
+                store = self.fresh(**{sub: answer})
                 with self.assertRaisesRegex(PublishError, message):
                     store.cleanup()
+                self.assertNotIn('unshare', self.destructive_calls())
 
     def destructive_calls(self):
         return [call[0] for call in self.podman.calls if call[0] in ('rm', 'rmi', 'unshare')]
@@ -169,7 +181,7 @@ class SandboxEdgeTests(unittest.TestCase):
         # Podman is given paths, so the pins are checked again before each destructive call.
         for during, stopped in (('rm', ['rmi', 'unshare']), ('rmi', ['unshare'])):
             with self.subTest(during=during):
-                store = self.fresh()
+                store = self.fresh(images=self.listing(self.IMAGES))
                 graph = self.root / 'graph'
 
                 def swap(command, graph=graph):
@@ -182,6 +194,8 @@ class SandboxEdgeTests(unittest.TestCase):
                     store.cleanup()
                 called = self.destructive_calls()
                 self.assertEqual(called[-1], during)
+                # A swap during the first image's removal stops the second one too.
+                self.assertLessEqual(called.count('rmi'), 1)
                 for sub in stopped:
                     self.assertNotIn(sub, called)
                 self.assertEqual(store.pins, {})

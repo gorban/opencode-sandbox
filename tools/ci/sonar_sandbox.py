@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import stat
 import sys
@@ -16,7 +17,7 @@ import core_coverage as coverage_wheel
 import sonar_cloud as cloud
 import sonar_coverage as coverage
 from sonar_coverage import REPORT_LIMIT, merge_reports
-from sonar_exec import DEFAULT_LIMIT, DEFAULT_TIMEOUT, UNKNOWN, PublishError, capture
+from sonar_exec import DEFAULT_LIMIT, DEFAULT_TIMEOUT, RETIRE_STEPS, UNKNOWN, PublishError, capture
 from sonar_state import owner_directory
 
 
@@ -108,6 +109,15 @@ CHILD_STORES = {'go': 'measure-go-store', 'js': 'measure-js-store'}
 # Fixed timeout labels for the two Python measurement images, by image.
 PYTHON_LABELS = {PYTHON: ('pull_py_root', 'run_py_root'), PYTHON_OWN: ('pull_py_own', 'run_py_own')}
 STORE_LEAVES = (MEASURE_STORE, *CHILD_STORES.values(), SCAN_STORE, PYTHON_COPY)
+# Each fixed store leaf names its role in the retirement labels. Any other leaf keeps the generic ones.
+RETIRE_ROLES = {MEASURE_STORE: 'measure', CHILD_STORES['go']: 'go', CHILD_STORES['js']: 'js', SCAN_STORE: 'scan'}
+# The most distinct images each fixed store can hold. The shared Python and C store has PYTHON (which
+# is also the C image) and PYTHON_OWN; the Go, JavaScript and scanner stores each pull one image. Any
+# other leaf may hold the two of a Python measurement. Anything beyond the bound is refused.
+RETIRE_IMAGES = {MEASURE_STORE: 2, CHILD_STORES['go']: 1, CHILD_STORES['js']: 1, SCAN_STORE: 1}
+RETIRE_IMAGE_LIMIT = 2
+RETIRE_INVENTORY_LIMIT = 4096
+IMAGE_ID = re.compile(rb'(?:sha256:)?([0-9a-f]{64})')
 EMPTY_STORE_TIMEOUT = 30
 
 
@@ -182,16 +192,22 @@ class Store:
             raise PublishError('Podman did not select the expected private rootless store')
 
     def cleanup(self):
+        labels = retire_labels(self.root.name)
         try:
             # Each engine command rechecks the held paths through invoke.
-            self.require('rm', '--force', '--all', timeout=45, label='retire_rm')
-            if self.require('ps', '--all', '--quiet', label='retire_ps').strip():
+            self.require('rm', '--force', '--all', timeout=45, label=labels['rm'])
+            if self.require('ps', '--all', '--quiet', label=labels['ps']).strip():
                 raise PublishError('A container remains in the private Podman store')
-            self.require('rmi', '--force', '--all', timeout=45, label='retire_rmi')
-            if self.require('images', '--quiet', label='retire_images').strip():
+            # One bounded command per distinct image, instead of one for all of them. No retry: the
+            # first failure stops retirement here, and the store stays unretired.
+            inventory = self.require('images', '--quiet', '--no-trunc', limit=RETIRE_INVENTORY_LIMIT,
+                                     label=labels['inventory'])
+            for image in image_inventory(inventory, RETIRE_IMAGES.get(self.root.name, RETIRE_IMAGE_LIMIT)):
+                self.require('rmi', '--force', image, timeout=45, label=labels['rmi'])
+            if self.require('images', '--quiet', label=labels['images']).strip():
                 raise PublishError('An image remains in the private Podman store')
             self.require('unshare', '/usr/bin/rm', '-rf', '--', str(self.root / 'graph'), timeout=45,
-                         label='retire_unshare')
+                         label=labels['unshare'])
             shutil.rmtree(self.runtime)
             shutil.rmtree(self.root)
             for path in (self.runtime, self.root):
@@ -233,6 +249,32 @@ class Store:
                 raise failure from None
             raise
         return result
+
+
+def retire_labels(leaf):
+    """The fixed retirement labels of a store leaf: role-specific for a known leaf, generic otherwise."""
+    role = RETIRE_ROLES.get(leaf) if type(leaf) is str else None
+    return {step: f'retire_{step}' if role is None else f'retire_{step}_{role}' for step in RETIRE_STEPS}
+
+
+def image_inventory(output, limit):
+    """The distinct full image IDs of one listing, in a fixed order, each exactly as Podman printed it.
+
+    Every record is one full ID and a newline. Anything else, or more than limit distinct images, is
+    refused before any image is removed.
+    """
+    records = output.split(b'\n')
+    if records.pop() != b'':
+        raise PublishError('Private Podman image inventory is malformed')
+    images = {}
+    for record in records:
+        match = IMAGE_ID.fullmatch(record)
+        if match is None:
+            raise PublishError('Private Podman image inventory is malformed')
+        images.setdefault(match.group(1), record.decode('ascii'))
+    if len(images) > limit:
+        raise PublishError('Private Podman store holds more images than expected')
+    return [images[digest] for digest in sorted(images)]
 
 
 @contextmanager

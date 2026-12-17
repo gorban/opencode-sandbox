@@ -3221,18 +3221,18 @@ class TaggedCodeOriginHelperTest(unittest.TestCase):
             target['created_at'] = saved
 
     def test_retired_bootstrap_tag_refuses_before_any_reliance(self):
-        retired = 'sonar-ce-auth-bootstrap-20261215-a15e4f6d'
-        ref = 'refs/tags/' + retired
-        self.env.update(GITHUB_REF=ref,
-                        GITHUB_WORKFLOW_REF=checkout.REPOSITORY + '/' + ci.CONSUMER + '@' + ref)
-        self.event['ref'] = ref
-        self.tag['ref'] = ref
-        self.current['head_branch'] = retired
-        self.issuer['head_branch'] = retired
-        with self.doubles() as api:
-            with self.assertRaises(PublishError):
-                ci.tagged_context(self.CODE)
-            api.assert_not_called()
+        for retired in ('sonar-ce-auth-bootstrap-20261215-a15e4f6d', 'sonar-ce-auth-bootstrap-20261218-a3fbc26d'):
+            ref = 'refs/tags/' + retired
+            self.env.update(GITHUB_REF=ref,
+                            GITHUB_WORKFLOW_REF=checkout.REPOSITORY + '/' + ci.CONSUMER + '@' + ref)
+            self.event['ref'] = ref
+            self.tag['ref'] = ref
+            self.current['head_branch'] = retired
+            self.issuer['head_branch'] = retired
+            with self.subTest(retired=retired), self.doubles() as api:
+                with self.assertRaises(PublishError):
+                    ci.tagged_context(self.CODE)
+                api.assert_not_called()
 
     def test_tag_routing_and_event_corruption_refuse_before_api(self):
         for value in ('refs/tags/other', 'refs/tags/' + ci.BOOTSTRAP_TAG):

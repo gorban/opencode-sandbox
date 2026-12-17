@@ -22,7 +22,13 @@ LABELS = frozenset({
     'retire_rm', 'retire_ps', 'retire_rmi', 'retire_images', 'retire_unshare',
     'pull_py_root', 'run_py_root', 'pull_py_own', 'run_py_own',
     'inspect_c', 'run_c', 'pull_go', 'inspect_go', 'run_go', 'pull_js', 'inspect_js', 'run_js',
+    'retire_inventory',
 })
+# Store retirement names its fixed store role. The roles and steps are closed tables, so these
+# labels are as fixed as the ones above.
+RETIRE_STEPS = ('rm', 'ps', 'inventory', 'rmi', 'images', 'unshare')
+RETIRE_ROLES = ('measure', 'go', 'js', 'scan')
+LABELS = LABELS | {f'retire_{step}_{role}' for step in RETIRE_STEPS for role in RETIRE_ROLES}
 EXPIRIES = ('drain', 'wait')
 CHILD_STATES = ('exited', 'unknown')
 MILLISECONDS_CAP = 1_000_000_000
@@ -109,7 +115,25 @@ def _drain_record(timing, now, selector, process):
         open_streams = (1 if process.stdout in registered else 0) | (2 if process.stderr in registered else 0)
     except Exception:
         return None
-    return timing.record('drain', now, open_streams, process.returncode)
+    return timing.record('drain', now, open_streams, _observed_exit(process))
+
+
+def _observed_exit(process):
+    """The direct child's status if it has already exited, else None. Never reaps it.
+
+    WNOWAIT leaves the exit pending, so the pid and its process group stay reserved for the kill
+    and wait that follow. None means only "not observed to have exited", never "still running".
+    An exited child with a pipe still registered does not show who holds the pipe.
+    """
+    if process.returncode is not None:
+        return process.returncode
+    try:
+        observed = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except Exception:
+        return None
+    if observed is None or observed.si_pid != process.pid or type(observed.si_status) is not int:
+        return None
+    return observed.si_status
 
 
 def timeout_notice(error):

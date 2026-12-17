@@ -218,17 +218,24 @@ class CoverageTests(unittest.TestCase):
         from tools.ci import sonar_coverage, sonar_sandbox
 
         containers = 1 + len(core_coverage.OWN_SUITES)
+        # Store retirement: rm 45, ps 30, one image inventory 30, one 45-second removal per distinct
+        # image the store may hold, the final image check 30 and unshare 45.
+        retire = {leaf: 45 + 30 + 30 + 45 * images + 30 + 45 for leaf, images in sonar_sandbox.RETIRE_IMAGES.items()}
+        self.assertEqual(retire, {'measure-store': 270, 'measure-go-store': 225, 'measure-js-store': 225,
+                                  'scan-store': 225})
+        # The Python store's retirement was 195 seconds of its 600-second allowance; it now needs 75 more.
         python = containers * (sonar_sandbox.PULL_TIMEOUT + sonar_sandbox.MEASURE_TIMEOUT) + 600
-        self.assertEqual(python, 4200)
+        python += retire[sonar_sandbox.MEASURE_STORE] - 195
+        self.assertEqual(python, 4275)
         # C uses the Python store. Each of Go and JavaScript needs a new store with separate
         # verification, one deadline for both empty inventories, and bounded verified cleanup.
-        child_store = 30 + 30 + 195
+        child_stores = sum(30 + 30 + retire[leaf] for leaf in sonar_sandbox.CHILD_STORES.values())
         c = 20 + 75 + 45 + 30
         go = 360 + 30 + 2 * (130 + 75)
         javascript = 750  # Includes the shared 120-second source custody budget.
-        joint = python + c + go + javascript + 2 * child_store
-        self.assertEqual(joint, 6430)
-        self.assertEqual(115 * 60 - joint, 470)
+        joint = python + c + go + javascript + child_stores
+        self.assertEqual(joint, 6565)
+        self.assertEqual(115 * 60 - joint, 335)
 
         active = bool(sonar_coverage.generic_paths())
         expected, worst = (115, joint) if active else (75, python)
@@ -1255,7 +1262,7 @@ class SonarWorkflowTests(unittest.TestCase):
             'github-token': ['${{ github.token }}'],
         })
         self.assertEqual(stripped(step['if']), [
-            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261218-a3fbc26d'",
+            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261218-8e5cf2a9'",
             "&& steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != ''",
         ])
         baseline = [(step, fields) for step, fields in downloads
@@ -1273,7 +1280,7 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertEqual(by_name['sonar-baseline-${{ github.sha }}']['if'], [
             "${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
         self.assertEqual(stripped(by_name['sonar-baseline-${{ steps.prepare.outputs.main }}']['if']), [
-            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261218-a3fbc26d'",
+            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261218-8e5cf2a9'",
             "&& steps.scan.outputs.baseline == 'written'",
         ])
         scan = '\n'.join(self.consumer_jobs['scan'])
