@@ -128,6 +128,10 @@ def timeout_notice(error):
             or any(value is not None and (type(value) is not int or not 0 <= value <= MILLISECONDS_CAP)
                    for value in origins)):
         return None
+    # A wait expiry follows a fully drained read, and a drain expiry leaves a pipe open. The outer
+    # budget and its elapsed share come together or not at all.
+    if (open_streams == 0) != (expiry == 'wait') or (origins[0] is None) != (origins[1] is None):
+        return None
     rendered = ['none' if value is None else str(value) for value in values]
     return '::notice::measure-timeout v1 ' + ' '.join(
         f'{name}={value}' for name, value in zip(NOTICE_FIELDS, rendered, strict=True))

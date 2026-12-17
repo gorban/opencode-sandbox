@@ -4854,7 +4854,8 @@ class MeasureTimeoutNoticeTest(unittest.TestCase):
     @staticmethod
     def expired(label, expiry='drain'):
         error = ci.PublishError('Command timed out')
-        error.timeout_record = sonar_exec._Timing(label, 10.0, 55.0, None).record(expiry, 55.25, 1, None)
+        error.timeout_record = sonar_exec._Timing(label, 10.0, 55.0, None).record(
+            expiry, 55.25, 0 if expiry == 'wait' else 1, None)
         return error
 
     def run_main(self, phase, failure, stdout=None):

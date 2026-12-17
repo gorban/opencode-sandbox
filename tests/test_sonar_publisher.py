@@ -2956,7 +2956,9 @@ def expired_capture(command, *, timeout, monitor=None, label=None, origin=None):
 
 def timeout_error(label, expiry='drain'):
     error = PublishError('Command timed out')
-    error.timeout_record = sonar_exec._Timing(label, 100.0, 145.0, None).record(expiry, 145.5, 0, None)
+    # A wait expiry leaves no pipe open, and a drain expiry leaves at least one.
+    error.timeout_record = sonar_exec._Timing(label, 100.0, 145.0, None).record(
+        expiry, 145.5, 0 if expiry == 'wait' else 3, None)
     return error
 
 
@@ -3115,6 +3117,29 @@ class TimeoutRecordTest(unittest.TestCase):
                 self.assertIsNone(sonar_exec.timeout_notice(error))
         self.assertIsNone(sonar_exec.timeout_notice(PublishError('Command timed out')))
         self.assertIsNone(sonar_exec.timeout_notice(ValueError(ARGV_CANARY)))
+
+    def test_notice_refuses_fields_that_cannot_occur_together(self):
+        good = dict(label='run_c', expiry='wait', budget_ms=1, elapsed_ms=1, spawn_ms=0, payload_ms=0,
+                    origin_budget_ms=None, origin_elapsed_ms=None, open=0, child='unknown')
+        error = PublishError('Command timed out')
+        for expiry, mask in (('wait', 0), ('drain', 1), ('drain', 2), ('drain', 3)):
+            for origin in ((None, None), (30_000, 30_001)):
+                with self.subTest(expiry=expiry, open=mask, origin=origin):
+                    error.timeout_record = sonar_exec.TimeoutRecord(**{
+                        **good, 'expiry': expiry, 'open': mask,
+                        'origin_budget_ms': origin[0], 'origin_elapsed_ms': origin[1]})
+                    budget, elapsed = ('none', 'none') if origin[0] is None else origin
+                    self.assertEqual(sonar_exec.timeout_notice(error),
+                                     f'::notice::measure-timeout v1 label=run_c expiry={expiry} budget_ms=1 '
+                                     f'elapsed_ms=1 spawn_ms=0 payload_ms=0 origin_budget_ms={budget} '
+                                     f'origin_elapsed_ms={elapsed} open={mask} child=unknown')
+        # Each case breaks one rule of an otherwise valid record.
+        for change in ({'open': 1}, {'open': 2}, {'open': 3}, {'expiry': 'drain'},
+                       {'origin_budget_ms': 30_000}, {'origin_elapsed_ms': 30_001},
+                       {'expiry': 'drain', 'open': 3, 'origin_elapsed_ms': 30_001}):
+            with self.subTest(**change):
+                error.timeout_record = sonar_exec.TimeoutRecord(**{**good, **change})
+                self.assertIsNone(sonar_exec.timeout_notice(error))
 
 
 def bound_store(**methods):
