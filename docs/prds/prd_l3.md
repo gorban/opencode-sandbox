@@ -68,6 +68,10 @@ Parent: [L](prd_l.md) · related: [host settings editor](prd_j.md#later-configur
       Identify the slot, requester and set status. Leave lists masked. An explorer action
       can open an available configuration folder. Never promise a readable secret file.
       [Storage selection](prd_i3.md#open-choices) remains open.
+      Use the Extensions-style expandable summary in both states: the whole summary toggles
+      one keyboard disclosure and announces expansion, while reveal, add, copy, explorer and
+      removal controls remain independent. Keep secondary help light. Collapsing or changing
+      scope remasks any revealed value before the new context is shown.
 - [ ] Allow one explicit reveal in a separate trusted operator-only view. Re-mask before
       revealing another item, on scope change, folder collapse, closing or leaving the view.
       Back must return masked. Apply [M3’s operator boundary](prd_m3.md#7-settings-proposed-changes-and-operator-only-secret-entry)
@@ -78,6 +82,11 @@ Parent: [L](prd_l.md) · related: [host settings editor](prd_j.md#later-configur
       project-specific skills, named MCP integrations and GitHub resource grants to supply
       context. A setting selects a planner. Only [scoped permission](prd_n1.md#scoped-planning-permission)
       authorizes automatic planning. Keep the general scalar precedence decision separate.
+      In Settings, Planning contains Global instructions and the default, with a direct
+      Set planning instructions in Projects link. Each project's override, instructions and
+      inherited source appear only under that project in Projects. Preserve the separate
+      request → project → Global → seed planner selection; selecting an override grants no
+      additional planning or configuration authority.
 
 ## Skill sets
 

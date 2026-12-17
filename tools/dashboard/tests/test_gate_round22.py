@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from tools.dashboard import gate  # noqa: E402
-from tools.dashboard.tests.gate_support import neg  # noqa: E402
+from tools.dashboard.tests.gate_support import neg, sonar_mirror_slot  # noqa: E402
 from tools.dashboard.tests.test_gate_round21 import (  # noqa: E402
     GATE_SOURCE, NEXT_TEMPLATE, R5_MODULES, REAL, SONAR_CI, advisory, real_ci, tree,
 )
@@ -40,6 +40,14 @@ def red(files, path):
 
 def with_paths(*paths, kind='100644'):
     return real_ci(**{'tools/ci/' + p: (kind, b'x = 1\n') for p in paths})
+
+
+def independent_code_pins():
+    """Model listing-only maintenance without simultaneously staging a different entry version."""
+    pins = dict(gate.SONAR_CODE_PINS)
+    entry = pins[SONAR_CI]
+    pins[SONAR_CI] = entry[sonar_mirror_slot()] or entry[0], None
+    return pins
 
 
 def require_closed_listing(test, observed, declared=None, code_pins=None):
@@ -166,16 +174,17 @@ class TheProbes(unittest.TestCase):
         extra = real_ci(**{SONAR_CI: ('100644', REAL[SONAR_CI][1] + b'\nimport zzmodule\n')})
         extra['tools/ci/zzmodule.py'] = ('100644', b'x = 1\n')
         listing = {**gate.SONAR_CI_LISTING, 'zzmodule.py': ('file', None)}
+        independent = independent_code_pins()
         rep = gate.Report()
-        gate.check_ci_listing(tree(extra), rep, listing)                         # listed, but the entry imports it and the table does not pin it
+        gate.check_ci_listing(tree(extra), rep, listing, independent)            # listed, but the entry imports it and the table does not pin it
         self.assertEqual([f[1] for f in rep.findings], ['tools/ci/zzmodule.py'])
-        pins = {**gate.SONAR_CODE_PINS, 'tools/ci/zzmodule.py': (('0' * 64, '100644'), None)}
+        pins = {**independent, 'tools/ci/zzmodule.py': (('0' * 64, '100644'), None)}
         rep = gate.Report()
         gate.check_ci_listing(tree(extra), rep, listing, pins)                   # pinned (and listed): an ordinary file
         self.assertEqual(rep.findings, [])
         rep = gate.Report()
         extra2 = real_ci(**{SONAR_CI: ('100644', REAL[SONAR_CI][1] + b'\nimport zzmodule\n'), 'tools/ci/zzmodule/__init__.py': ('100644', b'')})
-        gate.check_ci_listing(tree(extra2), rep, {**gate.SONAR_CI_LISTING, 'zzmodule/__init__.py': ('file', None)})
+        gate.check_ci_listing(tree(extra2), rep, {**gate.SONAR_CI_LISTING, 'zzmodule/__init__.py': ('file', None)}, independent)
         self.assertEqual(len(rep.findings), 1, rep.findings)                    # a package directory of that name is not
         self.assertIn('the pinned code imports', rep.findings[0][2])
 
@@ -237,7 +246,9 @@ class TheListingIsTheWayIn(unittest.TestCase):
     def test_existing_non_code_path_keeps_an_independent_type_transition(self):
         listing = self.listing(**{'mise.lock': ('file', 'symlink')})
         linked = real_ci(**{'tools/ci/mise.lock': ('120000', b'fixture-target')})
-        self.assertEqual(self.check(linked, listing).findings, [])
+        rep = gate.Report()
+        gate.check_ci_listing(tree(linked), rep, listing, independent_code_pins())
+        self.assertEqual(rep.findings, [])
 
     def test_a_type_the_listing_does_not_have_is_red(self):
         listing = self.listing(**{'helper.py': ('file', None)})

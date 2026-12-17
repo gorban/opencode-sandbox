@@ -15,8 +15,27 @@ CI_BASELINES = (ROOT / gate.CI_BASELINES_PATH).read_bytes()
 
 
 def with_ci_baselines(files):
-    """Supply the current baseline for a complete synthetic workflow set."""
-    return {gate.CI_BASELINES_PATH: CI_BASELINES} | files
+    """Supply the real baseline and its selected Sonar code bundle; explicit test mutations win."""
+    bundle = {}
+    if gate.SONAR_CODE_PINS[gate.SONAR_CODE_ENTRY][1] is not None:
+        real = gate.DirTree(ROOT)
+        for path in gate.SONAR_CODE_PINS:
+            entry = real.get(path)
+            if entry is not None:
+                bundle[path] = (entry.mode, real.read(entry))
+    return bundle | {gate.CI_BASELINES_PATH: CI_BASELINES} | files
+
+
+def write_ci_baseline_fixture(root):
+    """Materialize the same complete workflow fixture only inside a test's owned scratch directory."""
+    for path, value in with_ci_baselines({}).items():
+        mode, payload = value if isinstance(value, tuple) else ('100644', value)
+        if mode not in ('100644', '100755'):
+            raise ValueError('the workflow fixture requires regular pinned code')
+        leaf = root / path
+        leaf.parent.mkdir(parents=True, exist_ok=True)
+        leaf.write_bytes(payload)
+        leaf.chmod(int(mode[-3:], 8))
 
 
 def scratch_repo_of(testcase, source=ROOT, files=None):

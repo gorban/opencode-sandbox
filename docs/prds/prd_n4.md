@@ -112,10 +112,54 @@ run together. Clarification can happen several times without launching delivery.
       queue position or blocker. Disable approval while prerequisites remain unmet.
 - [ ] **Request changes** accepts feedback in the review pane. Retire the old proposal before
       resubmission, route the feedback to the same planning conversation and show what changed.
+      Reconcile supported requests into the actual PRD against its original base, preserving
+      unrelated manual edits. Keep the free-text feedback in conversation; appending it alone
+      does not revise the PRD. Retire stale proposals in every window and require fresh review.
+      Unsupported requests remain outstanding for manual reconciliation or clarification
+      before resubmission; never silently mark them applied.
       Preserve the manual edit path without requiring a planner. Recheck the current revision
       and show the actual outcome if another window already decided it. **Reject** ends that
       proposal. Only explicit approval of the current bound request permits delivery. Keep
       feedback separate from the existing code-review gate and from configuration approval.
+
+## Review a delivery pull request
+
+This is the resulting code-review step, presented through the
+[N3 review view](prd_n3.md#4-workflow-views-and-change-review) and separate from planning-proposal
+feedback above. These are target interaction requirements; they do not grant review, repository
+or merge authority.
+
+- [ ] Show repository and PR identity, the exact current head, checks, distinct human reviewers
+      and the attributed QA recommendation with its evidence. Keep a recommendation separate
+      from a submitted review or a permission grant. Unavailable or stale evidence stays visible.
+- [ ] Put file and line comments beside the changed file, retaining their file, line and head
+      context. Choose **Comment** by default, with **Request changes** and **Approve** as separate
+      review choices and one contextual **Submit review** action. Show which choice, comments
+      and exact head will be submitted, then the actual head-bound outcome. Review selection
+      alone submits nothing and confers no merge rights.
+- [ ] Verify the exact head and its required current evidence before submission. A changed head
+      invalidates prior current-head evidence and decisions and returns the view to **Verify**.
+      Preserve authored feedback with its old-head context for reconciliation; never silently
+      retarget a line comment or represent an old review as approval of new bytes. Keep head
+      change simulation under design Scenarios, separate from real repository state.
+- [ ] Put the relevant **Human Inbox** link beside missing human review or escalation authority.
+      Keep the exact head, request, evidence and originating thread connected. Replies belong
+      in conversation; the access request belongs beside the permission it needs. Only
+      **Approval Inbox** can authorize new access. A human reply, QA recommendation or PR review
+      is not a merge grant. Merge rights require their own applicable approval and current-head
+      verification before the merge path can proceed.
+- [ ] Present repository permissions as aligned **Permission / Current access / Action** rows.
+      Show actual effective scope and state, distinguish missing, denied, required and optional
+      access, and link a pending request to its exact protected review. Keep scopes and grants
+      separate rather than presenting several competing blanket grant buttons.
+
+| Permission | Current access | Action |
+| --- | --- | --- |
+| Repository read | Effective repository/source scope and access state | Open available evidence or request the missing read access. |
+| Push | Effective repository/ref scope and access state | Request push access for the intended target when needed. |
+| Force push | Its own effective scope and access state | Request separately when needed; ordinary push does not imply it. |
+| Branch deletion | Its own effective branch scope and access state | Request separately for the identified branch when needed. |
+| Merge | Applicable merge grant and its target/head constraints | Open the exact pending approval or request the missing merge authority; review approval alone is insufficient. |
 
 ## Acceptance checks
 
@@ -129,3 +173,7 @@ run together. Clarification can happen several times without launching delivery.
 - [ ] Demonstrate a complete synthetic wizard → conversation → PRD → Request changes →
       revised approval → delivery path in the next design pass. Track production support
       separately from the prototype and preserve the existing rollout gates.
+- [ ] Demonstrate file/line comments and each review choice, with Comment initially selected;
+      submit one exact-head review, then change the head and return to Verify. Show missing
+      merge authority, its Human Inbox context and separate protected permission request.
+      Verify that conversation replies and PR approval cannot enable merge by themselves.

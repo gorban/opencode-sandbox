@@ -313,6 +313,7 @@ SHELL_FILES = (
     'tests/bridge-manager-fixture.sh',
     'tests/security.sh',
     'tests/worktrees.sh',
+    'tools/desktop-entry/oc-sandbox',
     'tools/ordinary-entry/oc-sandbox',
 )
 
@@ -404,6 +405,7 @@ PYTHON_FILES = (
     'oc_providers/ordinary_charge_publication.py',
     'oc_providers/ordinary_charged_candidate.py',
     'oc_providers/ordinary_composer.py',
+    'oc_providers/ordinary_desktop_entry.py',
     'oc_providers/ordinary_discovery_config.py',
     'oc_providers/ordinary_discovery_reader.py',
     'oc_providers/ordinary_entry_client.py',
@@ -419,6 +421,7 @@ PYTHON_FILES = (
     'oc_providers/ordinary_initial_cutover.py',
     'oc_providers/ordinary_installed_acquisition.py',
     'oc_providers/ordinary_installed_client.py',
+    'oc_providers/ordinary_issuer_peer.py',
     'oc_providers/ordinary_parent_entry.py',
     'oc_providers/ordinary_selected_route.py',
     'oc_providers/ordinary_text_delivery.py',

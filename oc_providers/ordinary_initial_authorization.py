@@ -9,6 +9,7 @@ import os
 import threading
 import time
 
+from oc_claude.text_protocol import native_packet
 from oc_google.text_protocol import prompt_packet
 
 from . import ordinary_first_dispatch as dispatch
@@ -63,6 +64,88 @@ class _Inputs:
 
     def __repr__(self):
         return "_Inputs(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False, kw_only=True)
+class _IssuerAuthorityInputs:
+    approval: PreparedSelectionApproval
+    expected: delivery._Authority
+    cell: dispatch._FirstWriteScopeCell
+    read_before_issue: Callable[[cutover._Scope, cutover._Released], delivery._Authority]
+    clock: Callable[[], _BootMoment]
+
+    def __repr__(self):
+        return "_IssuerAuthorityInputs(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False, kw_only=True)
+class _RootTurnInputs:
+    target: request.FirstWorkerTextTarget
+    transfer_id: str
+    session: str
+    application_observer: str
+    native_observer: str
+    usage_observer: str
+    disposal_observer: str
+    association: str
+    max_input: int
+    max_output: int
+    claude: delivery._ClaudeNative | None
+    prepare: Callable
+    accepted_spend: Callable
+    observe_turn: Callable
+    complete: Callable
+    observe_submission: Callable
+
+    def __repr__(self):
+        return "_RootTurnInputs(<redacted>)"
+
+
+def _derive_fixed_inputs(issuer_inputs, root_inputs):
+    _require(type(issuer_inputs) is _IssuerAuthorityInputs and type(root_inputs) is _RootTurnInputs)
+    delivery._authority(issuer_inputs.expected)
+    provider = issuer_inputs.expected.binding.registration.provider
+    _require(provider in ("google", "claude"))
+    google = provider == "google"
+    _require(delivery.number(root_inputs.max_input) and delivery.number(root_inputs.max_output))
+    usage_policy = delivery.result._UsagePolicy(
+        delivery._TOKENS, root_inputs.max_input, root_inputs.max_output, google,
+    )
+    if google:
+        _require(root_inputs.claude is None and _opaque_id(root_inputs.session))
+        packet = prompt_packet(root_inputs.session, _literal(delivery._PROMPT))
+    else:
+        claude = root_inputs.claude
+        _require(type(claude) is delivery._ClaudeNative)
+        packet = native_packet(
+            _literal(delivery._PROMPT),
+            session=root_inputs.session,
+            challenge=claude.challenge,
+            pipe_buf=delivery._CLAUDE_PIPE_BUF,
+        )
+    return _Inputs(
+        approval=issuer_inputs.approval,
+        target=root_inputs.target,
+        transfer_id=root_inputs.transfer_id,
+        expected=issuer_inputs.expected,
+        cell=issuer_inputs.cell,
+        session=root_inputs.session,
+        packet_sha256=sha256(packet).hexdigest(),
+        application_observer=root_inputs.application_observer,
+        native_observer=root_inputs.native_observer,
+        usage_observer=root_inputs.usage_observer,
+        disposal_observer=root_inputs.disposal_observer,
+        association=root_inputs.association,
+        usage_policy=usage_policy,
+        claude=root_inputs.claude,
+        prepare=root_inputs.prepare,
+        accepted_spend=root_inputs.accepted_spend,
+        observe_turn=root_inputs.observe_turn,
+        complete=root_inputs.complete,
+        observe_submission=root_inputs.observe_submission,
+        clock=issuer_inputs.clock,
+        read_before_issue=issuer_inputs.read_before_issue,
+    )
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -179,12 +262,12 @@ class _InitialAuthorization:
         _require(self._state not in (_State.ISSUED, _State.FAILED))
         self._busy = True
 
-    def bind(self, job, scope, released, inputs):
-        """Called inside the parent's prepare port after the generation guards are released."""
+    def _bind_with(self, job, scope, released, make_inputs):
         self._enter()
         prepared = False
         try:
             _require(self._state is _State.EMPTY and type(job) is dispatch._FirstDispatch)
+            inputs = make_inputs()
             _require(type(inputs) is _Inputs and type(inputs.cell) is dispatch._FirstWriteScopeCell)
             bound = _Bound(job, job._state, scope, released, inputs, _copy_approval(inputs.approval), inputs.cell.state)
             self._bound = bound
@@ -199,6 +282,10 @@ class _InitialAuthorization:
             self._state = _State.PREPARED if prepared and not self._poisoned else _State.FAILED
             self._busy = False
         raise ProviderIntegrityError(_REFUSAL) from None
+
+    def bind(self, job, scope, released, inputs):
+        """Called inside the parent's prepare port after the generation guards are released."""
+        self._bind_with(job, scope, released, lambda: inputs)
 
     def _guard(self, bound):
         self._actor()
@@ -279,3 +366,10 @@ class _InitialAuthorization:
                 self._state = _State.FAILED
             self._busy = False
         raise ProviderIntegrityError(_REFUSAL) from None
+
+
+def _bind_prepared_release(slot, job, scope, released, *, issuer_inputs, root_inputs):
+    """Derive fixed-turn inputs and bind one prepared release under the slot owner's transaction."""
+    _require(type(slot) is _InitialAuthorization)
+    slot._bind_with(job, scope, released, lambda: _derive_fixed_inputs(issuer_inputs, root_inputs))
+    return released

@@ -37,7 +37,9 @@ the pinned Orchestrator and project groupings visible while collapsing unmatched
 ## Approved changes for this pass
 
 - Use one sidebar selector that shows the current destination and a chevron. It contains Fleet,
-  Workflows, Settings, Browser and the design views, including the existing `oc-ui@1` catalog.
+  Workflows, Settings, Browser, then Metrics and the design views. Metrics contains Overview,
+  System-1 and Workflow. Keep the existing `oc-ui@1` Surface catalog under design examples;
+  it is neither an operational metrics view nor a substitute for actual run-bound surfaces.
   Keep one tree row per sandbox, with a compact Workflow marker and a contextual run link.
   Show Attention and at least one sandbox on the first screen at 320×568 in **Busy fleet**.
 - Give account usage a compact empty state when needed. Add third-party licenses under Operator.
@@ -93,14 +95,27 @@ the canonical design. They do not mark a production feature or accessibility aud
   Header buttons open lists. From a gate, open the exact item in place. At narrow widths use
   the main area. Restore the invoking filter, sort, expanded row, stage, scroll and focus on
   dismissal or Back. Use aligned linked breadcrumbs. Never infer a return from fixture presence.
-- Give the Fleet sandbox name its glyph and an inline Open link with the workflow symbol
-  and name. Repeat the workflow symbol and direct link in the tree. Combine each inbox
+- Give the latest explicit context one pane: stage, evidence, lease approval and inbox content
+  replace one another rather than competing beside each other. Exercise both directions and
+  Lease pending → Definitions, hold item → Browser, Human Inbox → Projects and one project's
+  lease → another project. Also test thread, artifact and mobile changes. Preserve drafts by
+  target, current versus selected stage, filters and scroll on a genuine return. Close or Escape
+  restores the latest opener; ordinary navigation focuses the selected destination. Switching
+  never approves, cancels, loses a draft or silently releases a persistent hold. Remask secrets
+  before leaving scope.
+- Give the Fleet sandbox name its glyph and one compact attributed inline workflow symbol
+  and underlined name, without visible Open. Keep the Built-in source label in its attributed
+  well, allow natural wrapping and preserve the accessible action and contextual return.
+  Repeat this workflow link in the tree. Separate complete Attention icon-and-reason links
+  with an 8 px gap and wrap between groups. Combine each inbox
   glyph, count and reason into one vertically aligned link. Open the matching inbox item.
   Keep expanded sandbox details compact, with space above the Sandbox source label. Rotate
   right-pointing chevrons down when expanded, matching the tree.
 - Place breadcrumbs at the top of child views. Follow [origin and return rules](../../../../prd_n3.md#navigation-and-review-outcomes).
   In the sandbox Workflow tab vertically center Open active step beside the stage. Give it
   one destination. Verify Return to thread restores the exact tab and work context.
+  Align proportional links, separators, source labels and monospaced names. Align Health and
+  its empty-state timestamp, while keeping populated, loading, stale and unavailable states distinct.
 - Scope the tree automatically to a run’s participants, retaining project groups and pinned
   Root. Put the active count in parentheses after Filters. Show the values and Clear below.
   Omit the extra scope banner. Group options in a bordered area and align Needs attention
@@ -115,7 +130,9 @@ the canonical design. They do not mark a production feature or accessibility aud
   Reserve “deterministic” for a host step. Keep individual source labels independent of the
   surface and the operator who approved it. Show the lock and tray with accessible inbox names
   and omit internal tier numbers and letters from product copy.
-- Use a definition summary card above a scope table with revision, usage and actions.
+- Use multiple initially collapsed Extensions-style definition rows with attributed name,
+  effective revision and active count when supplied. Expand in place for the description,
+  scope table, usage and actions; a single open definition must not dominate the collection.
   Demonstrate [editing with the orchestrator](../../../../prd_n3.md#editing-a-workflow-with-the-orchestrator).
   Show the locked target above an editable message, two iterations and the cumulative
   comparison. From Threads show a compact edit result linking to the same diff. Show
@@ -144,7 +161,9 @@ the canonical design. They do not mark a production feature or accessibility aud
   lighter completion label with a check for finished steps. The run can be Running while
   a lane waits. Use a small static play symbol in the header. Show a separate pause for
   lease reconfirmation. Distinguish the bold inner
-  Inspecting line from the outer keyboard ring. Give the inspector its stage number and name,
+  inspected treatment from the outer keyboard ring, without visible Inspect or Inspecting
+  text on the stage nodes. Keep accessible names, pointer, hover, pressed and touch activation.
+  Give the inspector its stage number and name,
   full-height divider, aligned stage log including seconds, relevant primary action and linked
   evidence. Close or Escape restores its exact trigger. Reopen it, including on mobile.
 - Compare [N3’s inbox outcomes](../../../../prd_n3.md#navigation-and-review-outcomes).
@@ -163,6 +182,12 @@ the canonical design. They do not mark a production feature or accessibility aud
   edits survive cancellation of the Back warning. Show research progress, access requests,
   cancellation and a returned PRD. Walk Request changes → revised proposal → explicit delivery
   approval. Keep ordinary zero-spend observation separate from scoped planning permission.
+- Reconcile Request changes into the actual PRD in that same planning thread. Demonstrate
+  Verification · Build only → Verification · Build and tests, preserving unrelated manual
+  edits and comparing the revised PRD with the original. Retire the previous proposal in
+  every window and require fresh review. Keep free-text feedback in conversation, distinct
+  from the final PRD. Unsupported changes stay outstanding for manual reconciliation or
+  clarification before resubmission; appending feedback alone never claims the PRD was updated.
 - Give planning and ordinary threads an editable-looking composer, toolbar and caret,
   Formatted / Markdown views and Copy Markdown. Include a sent message and reply with
   headings, emphasis, nested lists, quote, table, inline code and a labelled HTML fence.
@@ -177,20 +202,40 @@ the canonical design. They do not mark a production feature or accessibility aud
 - Keep Terminal observation separate from Attach. Start compact per-file patches collapsed.
   Dismiss contextual diffs back to the original thread and tab, including with reduced motion.
   In Browser put a single accessible connection icon before the address, lock only for observed
-  TLS. Explain it on hover and focus. Live offers Stop on hover, focus and touch, with explicit
-  activation. Center Reconnect below the disconnected message. Put the image above each short
+  TLS. Explain it on hover and focus. Name a genuine detour Return to Workspace Browser and
+  restore its capture and position. Show green play with Live, changing to red square with
+  Stop on hover or keyboard focus, plus a discoverable touch equivalent. Only explicit
+  activation stops observation. Center Reconnect below the disconnected message. Put the image above each short
   separated caption. Match intermediate and final captures across views and distinguish the
   handoff capture time from the linked checkpoint time.
 
 ### Set up the workspace
 
 - Use Settings tabs for Extensions, Secrets, Shared workers, Projects, Resources and access,
-  GitHub and providers, and Side-turn capacity. Project and Root conversations open directly
+  Planning, GitHub and providers, and Side-turn capacity. Omit repeated Settings and tab
+  breadcrumbs on primary tabs; keep nested breadcrumbs and genuine Return to detours.
+  Project and Root conversations open directly
   in Threads from the tree. Manage project orchestrators in Projects. Keep the pinned Root.
+- Replace a generic Projects shortcut beside Filters with a right-aligned hammer per project,
+  named Edit project plus its name. It opens Settings → Projects with that project expanded,
+  focused and visible. Folder expansion remains separate. Return to the initiating project
+  control with its prior view and filters.
 - Start project rows collapsed with a chevron, bold name, plain folder path, copy and explorer
   icons when applicable. Expand aligned fields for folder, resources, setting names only,
-  workflows, skills and orchestrators. Omit absent categories. Show setup help and Open thread.
-  Test adding orchestrators independently to two projects and removing one with confirmation.
+  workflows, skills and orchestrators. Omit absent categories. Link underlined Root and project
+  orchestrator names directly to their threads; omit a separate Open thread action. Keep setup
+  help light. Test adding orchestrators independently to two projects. For removal use the
+  Extensions trash action and an inline confirmation below the row naming its target. Put
+  Cancel at the original pointer position and focus it first, support Escape and announce
+  the outcome. Root stays pinned.
+- Apply the same whole-summary disclosure and spacing as Extensions to Definitions, Projects
+  and secret folders, in both expanded and collapsed states. Use one keyboard disclosure with
+  announced expansion; links, inputs, copy, explorer, state and trash controls remain independent.
+  Keep help, transitions, logs and secondary evidence light, and comparisons tabular.
+- Keep Global instructions and the default planner under Planning. Link Set planning instructions
+  in Projects to Projects. Each project override, instructions and inherited source belong only
+  under that project. Preserve request → project → Global → seed precedence and separate scoped
+  planning permissions. Demonstration controls belong on Start under Scenarios.
 - For Add project, Add secret and Ask a side question, replace the opener with a single
   keyboard-operable chevron heading. Focus the first input and allow collapse. Keep submit
   and Cancel distinct. Apply [secret scope and remasking](../../../../prd_l3.md#secret-scope-and-planning-defaults).
@@ -202,7 +247,54 @@ the canonical design. They do not mark a production feature or accessibility aud
 - Walk the changed paths at 1440×900, 1280×800, 390×844 and 320×568 in both themes.
   Record start, action, expected and observed state, input method, focus return, engine and
   unresolved gaps. Test keyboard access, touch targets, contrast, text spacing, status
-  announcements and reflow. A screenshot establishes placement only.
+  announcements, reflow and header/footer clearance. Check HTTP, CSP, errors, all existing
+  entry routes and new links against the assigned preview. Record actual outcomes and limitations;
+  local simulations and screenshots do not replace the separate formal audit.
+
+### Review PRs and scoped permissions
+
+- Show PR identity, the exact head, checks, distinct human reviewers and an attributed QA
+  recommendation. Put file and line comments next to a synthetic changed file. Choose Comment
+  by default, Request changes or Approve, then use one contextual Submit review action with
+  a head-bound outcome. Keep head simulation in Scenarios. A changed head invalidates old
+  evidence and review decisions and returns to Verify; it never inherits an old approval.
+- Keep review choice, review submission, merge recommendation and merge authority separate.
+  Show the Human Inbox link beside missing authority, with the exact head, request, evidence
+  and conversation connected. Replies stay in conversation. A grant request sits beside its
+  permission and only the protected Approval Inbox can authorize new access; a review never
+  grants merge rights.
+- Resources and access uses aligned Permission, Current access and Action rows for repository
+  read, push, force push, branch deletion and merge. Link a pending request to its exact review
+  and distinguish denied, required and optional outcomes. Preserve existing safety restrictions
+  on each operation; presenting a permission row grants nothing.
+
+### Inspect Metrics and System-1
+
+- Metrics follows Browser in the current-view selector, with Overview, System-1 and Workflow.
+  Show only authorized, available host activity, usage, worker health, errors and spend; use
+  synthetic examples in the prototype. Browse existing run-bound surfaces by project and
+  workflow with a genuine return to the run. Preserve host versus orchestrator provenance,
+  limited overlay navigation and run-specific permissions. Keep Surface catalog design-only.
+- Use a labelled synthetic supervisor example separate from crew and Busy fleet. Select
+  project, supervisor, revision, run, period and sample group. Compare alert/no-alert decisions
+  against intervention/healthy reference verdicts, including TP/FP/TN/FN, class mismatches,
+  audited examples, trends, sampling coverage, delays, dropped checks, abstentions and costs.
+  Distinguish triggered leading, trailing, uniform and near-threshold samples. Explain
+  exclusions and unavailable data instead of inventing observations or estimates.
+- Distinguish false share among alerts FP/(TP+FP), which the existing calibration `fp_rate`
+  reports, from Type I FP/(FP+TN), Type II FN/(FN+TP), precision TP/(TP+FP) and recall
+  TP/(TP+FN). Show eligible paired samples and denominators. A missing denominator or
+  incompatible sample group is Unavailable. Label adjusted estimates separately; document
+  missing data or contract needs rather than fabricating operational metrics.
+- Show the effective read-only prompt, source, signals, supplied weights, metrics, output
+  choices and trigger mapping. Show missing settings explicitly. Discuss with orchestrator
+  opens a scoped `/btw` tuning thread with the selected evidence and a genuine classifier diff,
+  not the delivery Verify example. No arbitrary metric creation or unsupported weight controls.
+- Show advisory drift in Human Inbox, a proposed candidate, protected replay request bound to
+  exact rubric, samples, scope and cost, and a before/after scorecard. A separate protected
+  revision approval shows security changes before activation. Demonstrate rejection and stale
+  recovery. No alert, conversation, overlay or replay activates a revision. Follow
+  [N2's calibration requirements](../../../../prd_n2.md) and retain all existing authority boundaries.
 
 ## Show where later interactions fit
 

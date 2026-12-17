@@ -291,6 +291,15 @@ Paired verification records persist in `$STATE/registry.sqlite` (`supervision_ca
 bounded ring buffer, e.g., 30 days) with explicit `(run_id, target_addr, target_incarnation_id,
 sample_stratum, inclusion_status)` metadata:
 
+**Metrics navigation (target design, not production availability):** Add **Metrics** after
+**Browser** in the existing current-view selector, with **Overview**, **System-1** and
+**Workflow** views. Overview shows authorized host activity, usage, worker health, errors and
+spend. System-1 provides the inspection and tuning path below. Workflow browses actual existing
+run-bound surfaces by project and workflow, with a contextual return to the originating run.
+Keep **Surface catalog** under design examples: a specimen is not a surface published by a real
+run. Preserve host versus orchestrator provenance, run-specific read permissions and the limited
+overlay navigation defined in [N3](prd_n3.md); changing views grants no additional access.
+
 1. **Dashboard telemetry (reference verdicts + cap/abstention accounting):** The workflow's
    `[Host-generated]` card shows live raw counts against the blind model's **reference
    verdict** (`TP`, `FP`, `TN`, `FN`, `class_mismatch`) separated by **explicit sample stratum**
@@ -337,15 +346,61 @@ sample_stratum, inclusion_status)` metadata:
      **separate Tier-A `Approval Inbox`** grant displaying both `security_delta` (including
      `workflow_rubric_or_predicate_changed`, `workflow_template_changed`, and
      `workflow_excerpt_disclosure_changed`) and the stratified replay scorecard.
-4. **System-1 error-rate inspection and `/btw` tuning surface (Wave 2/3, visual layout with
-   [Dashboard design](prd_m3a1.md)):** Keep System-1 strictly non-authoritative (it only requests
-   real-agent health checks, bounded nudges, or Human Inbox escalations). Give the operator a
-   dedicated calibration inspection view showing Type I (`FP`) and Type II (`FN`) error rates
-   (confusion matrix, precision/recall/FPR/FNR trends by sample stratum, and recent audited
-   examples) alongside a read-only view of the active System-1 configuration—its prompt/rubric,
-   signal/stat weights, input metric set, output wording/class enum, and trigger-to-action
-   mapping—plus a button to fork a `/btw` orchestrator side conversation to discuss and stage
-   candidate adjustments through the Tier-A revision approval flow above.
+4. **System-1 inspection and `/btw` tuning surface (Wave 2/3, visual layout with
+   [Dashboard design](prd_m3a1.md)):** Keep System-1 strictly non-authoritative under §2–4; an
+   inspection view or conversation adds no execution authority. Select project, supervisor,
+   revision, run, period and sample group. Show alert/no-alert predictions against the blind
+   model's intervention/healthy **reference verdicts**, not assumed ground truth. Show
+   `TP / FP / TN / FN`, class mismatches, recent audited examples and trends alongside sampling
+   coverage, actual inclusion rates, delays, dropped checks, abstentions and comparative cost.
+   Keep triggered leading, triggered trailing, uniform and near-threshold groups separate;
+   display labels map to the existing runtime strata (`triggered_leading`, `triggered_trailing`,
+   `uniform_scheduled`, `near_threshold`). Preserve §4's trailing/shadow-score exclusions.
+   The `scheduled_audit_*` names in §5.1 describe the design's groups, not a claim that those
+   spellings are current runtime wire values. Reconcile that contract at implementation review;
+   this documentation change does not rename persisted strata or authorize a migration.
+
+   **Rate labels and denominators:** The current
+   [calibration read model](../../oc_workflow/calibration.py) calls `FP / (TP + FP)` `fp_rate`.
+   Label it **False share among alerts**, including in drift notices; it is not the Type I
+   false-positive rate. The inspection labels are:
+
+   | Measure | Denominator and formula |
+   | --- | --- |
+   | False share among alerts | Predicted alerts: `FP / (TP + FP)` |
+   | Precision | Predicted alerts: `TP / (TP + FP)` |
+   | Type I false-positive rate | Healthy reference verdicts: `FP / (FP + TN)` |
+   | Type II false-negative rate | Intervention reference verdicts: `FN / (FN + TP)` |
+   | Recall | Intervention reference verdicts: `TP / (TP + FN)` |
+
+   Use eligible paired records from the selected scope and compatible revision, period and
+   sampling population; show each numerator, denominator and exclusions. Do not pool triggered
+   alerts with selectively sampled unalerted audits to manufacture Type I/II rates or recall.
+   A zero/missing denominator, incompatible groups or unavailable inputs yields **Unavailable**
+   with a reason. Keep abstentions, unpaired trailing checks and class mismatches visible in
+   their own categories. Inclusion-adjusted estimates such as `FN_hat` and `fn_hat_rate` are
+   labelled separately with their sampling basis; the existing uniform-audit miss estimate is
+   not the Type II denominator above. Distinguish measured cost, estimates and spend limits.
+
+   **Read-only configuration and contextual discussion:** Show the effective prompt/rubric,
+   source and revision, available signals and supplied weights, input metrics, output
+   wording/class choices and trigger mapping. Missing settings remain explicitly unavailable;
+   do not invent weights, enable unsupported weight controls or offer a custom metric editor.
+   **Discuss with orchestrator** opens a scoped `/btw` side thread carrying the selected
+   authorized evidence and configuration context, rather than an unrelated delivery example.
+   Show the proposed classifier diff as a candidate. The conversation does not mutate the
+   active revision or authorize paid calls. Follow §5.3's exact protected replay proposal,
+   before/after scorecard and **separate** protected revision approval, including security
+   changes. Rejection retains the candidate for editing; changed samples, scope, rubric or
+   revision make the corresponding proposal stale and require the applicable fresh approval.
+
+   **Contract and data gaps remain visible:** The current read model provides per-record
+   authorized run/stratum queries, counts, precision, false share among alerts and uniform-audit
+   adjusted estimates. It does not by itself establish the dashboard's project/supervisor/
+   revision/period selectors, compatible Type I/II populations, trend/cost joins or `/btw`
+   navigation. Track those UI/read-contract additions through the existing implementation
+   gates; show unavailable data rather than treating omitted or unauthorized records as zero.
+   Any clearly labelled synthetic supervisor demonstration stays separate from real fleet data.
 
 ### 6. Clean-room `firstmate` pattern extraction matrix
 
@@ -404,8 +459,9 @@ Wave 3 (live nudging, calibration and replay; Gate 1 design in [WAVE3A_GATE1_WAL
         `HubWorkflowCoordinationAdapter` and `OrchestratorSubtreeAuthorizerPort` before enabling
         live nudging/wakes in production.
 - [x] **(Wave 3)** Calibration drift alerts (`FP`, `FN`, and uniform-stratum `FN_hat`),
-      per-record `calibration_examples_query`, the System-1 Type I / Type II error-rate and
-      rubric/signal/trigger inspection read model (UI view + `/btw` orchestrator fork stay with
+      per-record `calibration_examples_query`, the System-1 stratified counts, false share among
+      alerts, inclusion-adjusted miss estimates and rubric/signal/trigger inspection read model
+      (UI view + `/btw` orchestrator fork stay with
       the dashboard lane), and the rubric-digest-bound `CalibrationReplayGrant`-gated
       `workflow_calibration_replay` with per-record authorization and controller-verified approval
       minting *(branch `prd-n-wave3a`; excerpt control uses control-char stripping, tag

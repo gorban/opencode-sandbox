@@ -100,6 +100,13 @@ def messages(rep, path=None):
     return [f[2] for f in rep.findings if f[0] == 'SA-CODE' and (path is None or f[1] == path)]
 
 
+def mismatched_pin(rep, path):
+    expected = ['differs from the versions main accepts']
+    if path == ENTRY and gate.SONAR_CODE_PINS[ENTRY][1] is not None:
+        expected.append('does not identify a current or successor Sonar code bundle')
+    return any(reason in message for message in messages(rep, path) for reason in expected)
+
+
 def plus(source, extra):
     return (source[0], source[1] + extra.encode())
 
@@ -108,7 +115,7 @@ REAL = real_ci()
 SONAR_CI = 'tools/ci/sonar_ci.py'
 
 
-STAGED_CODE_PATHS = frozenset({'tools/ci/core_coverage.py'})
+STAGED_CODE_PATHS = frozenset()
 
 
 def require_pin_row(test, path, row, transitioning, staged_paths=()):
@@ -217,15 +224,14 @@ class Probes(unittest.TestCase):
         files = real_ci(**{SONAR_CI: plus(REAL[SONAR_CI], '\nprint(token)\n')})
         rep = gate.Report()
         gate.check_name_spoofing(tree(dict(files, **{'.github/workflows/pr.yml': 'name: pr\non:\n  push:\n    branches: [main]\npermissions: {}\njobs: {}\n'})), rep)
-        found = messages(rep, SONAR_CI)
-        self.assertTrue(any('differs from the versions main accepts' in m for m in found), rep.findings)
+        self.assertTrue(mismatched_pin(rep, SONAR_CI), rep.findings)
         return rep
 
     def test_an_edit_to_each_pinned_file_is_red(self):
         for path in sorted(gate.sonar_code_table(gate.DirTree(ROOT))):
             with self.subTest(path):
                 rep = code(real_ci(**{path: plus(REAL[path], '\n')}))
-                self.assertTrue(any('differs from the versions main accepts' in m for m in messages(rep, path)), rep.findings)
+                self.assertTrue(mismatched_pin(rep, path), rep.findings)
 
     def test_a_mode_change_a_symlink_and_a_submodule_are_red(self):
         for mode in ('100755', '120000', '160000'):
@@ -245,7 +251,12 @@ class Probes(unittest.TestCase):
         rep = gate.Report()
         gate.plan(tree({}), tree({}), rep)
         self.assertEqual(messages(rep), [])
-        self.assertEqual(code({}).findings, [])
+        if gate.SONAR_CODE_PINS[ENTRY][1] is None:
+            self.assertEqual(code({}).findings, [])
+        else:
+            self.assertEqual(code({}).findings, [
+                ('SA-CODE', ENTRY, 'does not identify a current or successor Sonar code bundle'),
+            ])
 
     def test_a_new_import_of_an_unpinned_module_is_red(self):
         new = plus(REAL[SONAR_CI], '\nimport sonar_extra\n')

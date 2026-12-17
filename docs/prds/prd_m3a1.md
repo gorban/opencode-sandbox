@@ -65,11 +65,16 @@ these jobs in priority order:
       header. Keep the provider quota meters and paid fallback in a dedicated Account usage
       bottom strip. Layout changes, orchestrator overlays and `oc-ui@1` surfaces can never
       move, cover or restyle either region ([I1](prd_i1.md#dashboard)).
+- [ ] Put Metrics immediately after Browser in the current-view selector. Provide Overview,
+      System-1 and Workflow surfaces under the existing read permissions and provenance rules.
+      Keep the design-only Surface catalog separate from operational metrics and from actual
+      run-bound surfaces; follow [N2 §5](prd_n2.md) for calibration data and tuning authority.
 - [ ] When the latest valid snapshot contains no Health notices, keep a compact line in
       the header, for example **No health notices 21:58 UTC**. Use the same snapshot time
       and zone as Fleet overview, even on Workflow definitions. Opening another view does
       not advance the timestamp. Replace the line with notices when present. Distinguish
       stale or unavailable data from a confirmed empty result.
+      Align the Health label and its timestamp on the same baseline, including the empty state.
 - [ ] Make the default landing screen a dense **Fleet overview**: a sortable table of sandboxes
       with status, attention, model and variant, last meaningful activity, health signal and
       active grants. Prefer tables and lists over card grids. Filters, sort and selected tab
@@ -77,7 +82,13 @@ these jobs in priority order:
       project, sandbox, branch and other private identifiers out of URLs and history.
 - [ ] Open the sandbox detail as tabs: Threads, Diff & Checkpoints, Terminals, and later
       Browser. Keep tab state above the panels so switching tabs cannot discard typed input.
-- [ ] Use a right-hand drawer for diffs and Human Inbox items, so the thread stays visible.
+- [ ] Use one contextual pane for inspection, evidence, lease approval or an inbox item, so the
+      thread stays visible. The latest explicit selection replaces unrelated pane content across
+      tabs, projects, threads, artifacts and mobile layouts. Preserve drafts by their exact target,
+      the genuine origin and focus; selection is never approval, cancellation or release of a
+      persistent hold. Dismissing a detour restores its latest opener; selecting another primary
+      destination moves focus there. Remask secrets before leaving their scope. Follow
+      [N3's return rules](prd_n3.md#navigation-and-review-outcomes).
 
 ### Trusted Chrome visual language (anti-spoofing)
 
@@ -215,6 +226,25 @@ changes in the council brief. This is a Wave 0 item in the
       across the same dashboard. Include the [planning wizard](prd_n4.md), a revision after
       feedback, scoped project and sandbox creation and the return to each initiating control.
       Use synthetic examples for later capabilities. Keep delivery and formal audit gates open.
+- [ ] Reconcile Request changes into the actual PRD in the same planning conversation. Show the
+      revised PRD against its original base, preserve unrelated manual edits, retire stale
+      proposals across windows and require fresh review. Free-text feedback remains conversation
+      history, not proof that the PRD changed. Unsupported requests remain visible for manual
+      reconciliation or clarification before resubmission.
+- [ ] Use the Extensions expandable-summary pattern for Definitions, Projects and secret
+      folders: the whole summary toggles one accessible disclosure, with controls inside it
+      independently operable. Start collection rows collapsed; keep secondary help and evidence
+      light. A project's own hammer opens that project expanded and focused in Settings.
+      Primary Settings tabs have no repeated Settings breadcrumbs. Project planning overrides
+      belong under Projects; Global instructions and the default remain under Planning.
+- [ ] Link Root and project orchestrator names directly to their conversations. For removable
+      entries, show an inline target-naming confirmation with Cancel at the original pointer
+      position and focused first; support Escape and announce the outcome. Root remains pinned.
+- [ ] Show PR identity, exact head and checks, distinct human reviewers and an attributed QA
+      recommendation. Separate the review choice from its one Submit review action, place file
+      and line comments beside the diff and return changed heads to verification. Keep review,
+      permission requests, human escalation and separately approved merge rights distinct;
+      display grants in a permissions table ([N4](prd_n4.md)).
 - [ ] Keep **Busy fleet** in Scenarios as a required example in every revision. Exercise
       populated Health notices, provider meters and competing attention reasons in this
       scenario. Also verify the timestamped empty Health state in the crew journey. Keep

@@ -32,7 +32,7 @@ Workspace (Trusted Host Chrome)
  ├── Sidebar                  [Pinned Root Orchestrator and project tree]
  ├── Tier A: Approval Inbox   [RED / LOCK   · Blocking cryptographic oc_controller grants ONLY]
  ├── Tier B: Human Inbox      [AMBER / BLUE · Non-blocking PRD gates, holds, escalations, drift]
- ├── View selector            [Fleet, Workflows, Settings, Browser and design views]
+ ├── View selector            [Fleet, Workflows, Settings, Browser, Metrics and design views]
  ├── Tier C: Health Ribbon    [Inline auto-clearing telemetry & auto-nudge status pills]
  ├── Browser Wall (PiP, Optional)
  └── Account usage            [Separate bottom strip · 5h + 7d meters + Paid-Fallback lock]
@@ -299,6 +299,9 @@ approving a workflow does not turn its text into host text.
   pinned, top-level project groupings remain visible, and hosts/remotes with no matching entries
   collapse out. Clicking a sandbox or thread displays its active workflow instance in detail with
   a direct link to the run view.
+  Use a compact attributed inline workflow symbol and underlined name without a visible Open
+  prefix; preserve its accessible action name and contextual return. Keep complete Attention
+  icon-and-reason links separated by an 8 px gap, wrapping between complete groups.
 - **Workflow definition (Option C — view-only diagram + disk file link + `/btw` staged edits).**
   A view-only diagram the host generates from the compiled plan
   ([prd_n1](prd_n1.md#authoring-surface-and-authored-deterministic-steps)): stages, lanes, gates
@@ -316,6 +319,9 @@ approving a workflow does not turn its text into host text.
   appear here with their provenance pills. Let the operator close and reopen the inspector.
   Distinguish current position, inspected stage and keyboard focus. Return focus to the stage
   on dismissal. Keep a complete, expandable text view of transitions.
+  Omit visible Inspect and Inspecting labels on stage nodes. Retain stage names and accessible
+  names, pointer/hover/pressed feedback and a visibly selected inspector node. The current-stage
+  double border and independent keyboard focus remain distinguishable, including on touch.
 - **Start / Queue Run.** Use a dedicated [planning and draft page](prd_n4.md) with the
   protected approval in context. Let Request changes return feedback to the same planning
   thread. Retire the old request and require fresh review for changed inputs. Support multiple concurrent
@@ -348,9 +354,12 @@ approving a workflow does not turn its text into host text.
 
 #### Editing a workflow with the orchestrator
 
-- [ ] On Definitions, show a summary card and an aligned table of scope, source version,
-      effective revision, usage and actions. Identify the effective copy for the selected
-      project. View opens the exact definition and revision named in that row. Keep a
+- [ ] On Definitions, initially show multiple collapsed Extensions-style rows, with attributed
+      name, effective revision and active count when supplied. Toggle from the whole summary in
+      either state with one keyboard disclosure and announced expansion; independent controls
+      do not toggle it. Expand in place for the description and aligned scope table, source
+      version, usage and actions. Keep help and secondary evidence light. Identify the effective
+      copy for the selected project. View opens the exact definition and revision named in that row. Keep a
       historical run’s pinned definition distinct from the copy used for new starts.
 - [ ] Offer Edit global, Edit project copy or Copy to project and edit as applicable.
       For a new copy, select the destination and create a private working draft from the
@@ -392,6 +401,26 @@ approving a workflow does not turn its text into host text.
       In a sandbox’s Workflow tab, place one Open active step action beside the stage name.
       Return restores the originating sandbox or thread and tab. Breadcrumbs still lead up
       through the run, workflow and Definitions.
+      Omit repeated Settings and tab breadcrumbs on primary Settings tabs; keep nested
+      destinations and genuine detours. Align proportional breadcrumb links, separators,
+      source labels and monospaced names, and align Health with its snapshot timestamp.
+- [ ] Use a single contextual pane for stage inspection, evidence, lease approval and inbox
+      content. A new explicit selection replaces unrelated content in either direction. On
+      tab, project, thread, artifact or inbox changes, dismiss stale context and focus the new
+      destination. Preserve unsent drafts by exact target, selected versus current stage,
+      filters and scroll on a genuine return. Close or Escape restores the latest opener.
+      Switching never approves, cancels or releases a persistent hold. Remask secret values
+      before scope changes, including mobile panes.
+- [ ] Give each project a right-aligned hammer named Edit project plus the project name.
+      It opens Settings → Projects with that project expanded, focused and visible; it does
+      not toggle the project folder. Return to that initiating control with its prior view
+      and filters. Use whole-summary disclosures for project rows with independent copy,
+      explorer and other controls. Link orchestrator names directly to their threads and
+      keep pinned Root separate from safely confirmed removable project entries.
+- [ ] Name a genuine Browser detour Return to Workspace Browser and restore its capture and
+      position. Show a green play with Live, changing to a red square with Stop on hover or
+      keyboard focus and offering a discoverable touch equivalent. Only explicit activation
+      stops observation; preserve reconnect, provenance and checkpoint links.
 - [ ] Keep the header lists distinct from scoped entry. From Fleet, a run row, thread or stage,
       select the exact request or gate. For several matches show a scoped list. For absent
       identifiers explain unavailable details. Restore the invoking row or message, filters,
