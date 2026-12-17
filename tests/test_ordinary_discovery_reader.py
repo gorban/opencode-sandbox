@@ -1,6 +1,7 @@
 """Exercise the reader with real protected files and simulated local authorities."""
 
 import array
+import ctypes
 from collections import Counter
 from copy import copy
 from concurrent.futures import ThreadPoolExecutor
@@ -13076,6 +13077,12 @@ def _rpc_ends(generation, association=None):
     return manager, issuer, peers
 
 
+def _enter_released(end, slot):
+    """Test-only: enter the stage after the creation records. There is no production setter."""
+    assert (end.stage, slot.stage, slot.terminal) == ("started", "started", False)
+    end.stage = slot.stage = "released"
+
+
 class _BridgedRpc:
     """Test-only bridge: the issuer's real end and the manager's real slot on one thread.
 
@@ -13089,7 +13096,8 @@ class _BridgedRpc:
         ordinal = link.snapshot.event_ordinal
         association = ("5a" * 32, ordinal)
         manager, self.end, self.peers = _rpc_ends(_status_generation()[0], association)
-        self.slot = desktop_manager._ManagerSlot(manager, link, association[0], ordinal)
+        self.slot = desktop_manager._ManagerSlot(
+            manager, link, association[0], ordinal, partial(_raise, AssertionError("no creation over the bridge")))
         send = self.end.send
 
         def bridged(kind, values, limit):
@@ -13104,6 +13112,10 @@ class _BridgedRpc:
     def confirm_action(self, raw, connection, peer, matched, action, cutoff):
         self.calls.append("CONFIRM")
         self.cutoffs.append(cutoff)
+        if self.end.stage == "started" and getattr(self.link.supervisor, "phase", None) == "released":
+            # The in-process supervisor created and released the child. Creation over the
+            # channel is covered by B3a U3 to U6 only.
+            _enter_released(self.end, self.slot)
         return self.end.confirm_action(raw, connection, peer, matched, action, cutoff)
 
     def record_spend(self, wire, limit):
@@ -13204,6 +13216,11 @@ _RPC_VECTORS = {
     "consumed": (902, 1024, "a412f16b876970148b8eb9cfd60f000851c6d59d65f61344c2ebc2e97e1bf9d1"),
     "spent_ack": (576, 1024, "0b657f0201b2ae0808c1f2e898094ef1caeaee0204b0518f508e3febe03ed326"),
     "refused": (481, 1024, "9c7a5403cdde0c3114744c122bb991e0b6f4efbc065ce67d98e1e23818db81ae"),
+    # B3a creation records (frozen design DATA, computed by B2's own vector method).
+    "create_held": (541, 1024, "918097796f0cfdba8994b3ccc7bbaee766e47ab554991b5c28707ade13f675a3"),
+    "held": (701, 1024, "783355c7c177ba712746297aea3a8a825fe638a8a2a64e54805fcfd050027b09"),
+    "release_exec": (550, 1024, "9eea66cb7712d908867b384a52e7227818a3c324de430c45c711bf4dbe1a76e4"),
+    "released": (574, 1024, "1c0c3cbad89161585c1eb9404912d7f27e14343478c66a31945a2cc5107f9b03"),
 }
 _RPC_NONCE = "5a" * 32
 
@@ -13343,6 +13360,41 @@ class ManagerRpcCodecTests(unittest.TestCase):
         self.assertIn("association_nonce", acquisition._NONCE_FIELDS)
         self.assertEqual(acquisition._valid_wire_field("server_socket_device", 0), True)
         self.assertEqual(acquisition._valid_wire_field("server_socket_inode", 0), False)
+
+
+    def test_b3a_field_additions_tables_and_refused_maxima(self):
+        self.assertLessEqual({"child_pidfs_device"}, acquisition._DEVICE_FIELDS)
+        self.assertLessEqual({"child_pidfs_inode", "released_boottime_ns"}, acquisition._POSITIVE_INTEGER_FIELDS)
+        old = set().union(*(getattr(acquisition, name).fields for name in _OLD_LAYOUTS))
+        new = {"child_pidfs_device", "child_pidfs_inode", "released_boottime_ns", "seal_sha256",
+               "placement_sha256", "registration_sha256"}
+        self.assertEqual(new & old, set())
+        self.assertEqual(manager_status._RPC_REPLIES["create_held"], ("held", "refused"))
+        self.assertEqual(manager_status._RPC_REPLIES["release_exec"], ("released", "refused"))
+        self.assertEqual(manager_status._RPC_INBOUND["issuer"], ("relinquished", "start"))
+        self.assertEqual(manager_status._RPC_INBOUND["manager"][-2:], ("create_held", "release_exec"))
+        layout = manager_status._RPC_LAYOUTS["refused"]
+        values = json.loads(_vector(layout))
+        del values[layout.commitment]
+        for name in layout.fields:
+            if type(values[name]) is int and name != "version":
+                values[name] = 2**64 - 1
+            elif name.endswith("_sha256") or name in acquisition._NONCE_FIELDS:
+                values[name] = "f" * 64
+        for kind, size in (("confirm", 513), ("consumed", 514), ("create_held", 517), ("release_exec", 518)):
+            with self.subTest(kind=kind):
+                self.assertEqual(len(acquisition._encode_wire(layout, {**values, "request_kind": kind})), size)
+        for kind, size in (("create_held", 573), ("held", 783), ("release_exec", 582), ("released", 622)):
+            with self.subTest(kind=kind):
+                layout = manager_status._RPC_LAYOUTS[kind]
+                values = json.loads(_vector(layout))
+                del values[layout.commitment]
+                for name in layout.fields:
+                    if type(values[name]) is int and name != "version":
+                        values[name] = 2**64 - 1
+                    elif name.endswith("_sha256") or name in acquisition._NONCE_FIELDS:
+                        values[name] = "f" * 64
+                self.assertEqual(len(acquisition._encode_wire(layout, values)), size)
 
 
 class ManagerRpcSyntaxTests(unittest.TestCase):
@@ -13690,6 +13742,39 @@ def _unix_server(path, kind=socket.SOCK_SEQPACKET):
 
 def _raise(error, *_):
     raise error
+
+
+def _fd_count():
+    return len(os.listdir("/proc/self/fd"))
+
+
+class _CreationKernel:
+    """An injected manager kernel for B3a: create, pin and release. No process is created."""
+
+    def __init__(self, build, **changes):
+        self.build, self.changes = build, changes
+        self.creation = None
+        self.calls = []
+
+    def create(self, cell, handle, cutoff):
+        self.calls.append("create")
+        self.creation = self.build(handle)
+        return self.creation
+
+    def pinned_creation(self, pidfd):
+        self.calls.append("pin")
+        if "pinned_creation" in self.changes:
+            return self.changes["pinned_creation"](pidfd)
+        return self.creation if pidfd == self.creation.pidfd else None
+
+    def consume_registration(self, *args, **terms):
+        raise AssertionError("the remote release consumes through the issuer's registration")
+
+    def release(self, creation, child, ack, cutoff):
+        self.calls.append("release")
+        if "release" in self.changes:
+            return self.changes["release"](creation)
+        return creation is self.creation
 
 
 class ManagerRpcStartupTests(unittest.TestCase):
@@ -14105,7 +14190,7 @@ class ManagerRpcStartupTests(unittest.TestCase):
 
     # T6 and T7: served requests through the manager record.
 
-    def started(self):
+    def started(self, prefix=True):
         manager, issuer = self.ready()
         link = self.association()
         slot = manager.send_start(link)
@@ -14124,7 +14209,73 @@ class ManagerRpcStartupTests(unittest.TestCase):
                 self.manager_errors.append(error)
 
         end.send = bridged
+        if prefix:
+            self.creation_prefix(manager, link, end)
         return manager, issuer, link, slot, end
+
+    def test_confirm_before_the_creation_records_refuses(self):
+        """B3a U4, the single credited behavioural old-red: CONFIRM in stage started."""
+        manager, issuer, link, slot, end = self.started(prefix=False)
+        answered = []
+        link.answer_confirm = lambda *args: answered.append(args) or ("aa" * 32, "bb" * 32, "cc" * 32)
+        self.refused(end.confirm_action, _legal_request(), "d1" * 32, "d2" * 32, self.clock.now, "d3" * 32,
+                     end._last + 10**7)
+        # Refused before CONFIRM is encoded: nothing was sent, answered or advanced.
+        self.assertEqual((answered, end.stage, slot.stage, end._next, slot.terminal, end.closed),
+                         ([], "started", "started", 4, False, False))
+        self.assertIsNone(self.queued())
+
+    def creation_prefix(self, manager, link, end):
+        """B3a: the four creation records through the real issuer end and the manager's H2 and H6.
+
+        Disclosed injections, after send_start and before any test body: the association is
+        acknowledged with a display (B3-assoc), the manager supervisor runs on an injected kernel
+        with no foreground profile, the placement attestation is injected custody, and the right is
+        a real pipe end, not a pidfd, with injected pidfs validator results. The issuer port and
+        ledger are not exercised: the test supplies the verify, the custody and the sink.
+        """
+        before = _fd_count()
+        read, write = os.pipe2(os.O_CLOEXEC)
+        info = os.fstat(read)
+        pidfs = (info.st_dev, info.st_ino)
+        process = manager_status._Process(pidfs, 30, 31, _status_label("fixed_client_t"))
+        arm = manager_status._Arm(manager.generation.epoch, link.snapshot.event_ordinal, pidfs, "12" * 32,
+                                  link.submitted + 900_000_000)
+        kernel = _CreationKernel(lambda handle: desktop_manager._Creation(handle, process, 42, read, arm))
+        intent = acquisition.encode_ordinary_launch_intent(acquisition.parse_ordinary_launch_args(()))
+        link.phase = "acknowledged"
+        link.display = acquisition._InvocationDisplay(link.snapshot, intent, "31" * 32, "32" * 32)
+        link.supervisor = desktop_manager._ChildSupervisor(manager.generation, link.snapshot, kernel)
+        self.custody.attest_placement = lambda creation: "33" * 32
+        seal = manager_status._seal_commitment(acquisition._InvocationSeal(link.snapshot, link.display))
+
+        def verify(decoded, record):
+            # The same comparisons as the port's H3 check, against the injected objects.
+            fd = record.unadopted_fd()
+            observed = os.fstat(fd)
+            manager_status._check((observed.st_dev, observed.st_ino) == (
+                decoded["child_pidfs_device"], decoded["child_pidfs_inode"]) == pidfs)
+            manager_status._check(end._native.poll_once(((fd, acquisition.select.POLLIN),), 0) == (0,))
+            manager_status._check(acquisition._boottime() < decoded["arm_expiry_boottime_ns"] == arm.expires)
+
+        sink = manager_status._IssuerCreation(acquisition._CreationHandle())
+        with patch.object(acquisition, "_filesystem_magic", return_value=acquisition._PIDFS_MAGIC):
+            end.create_held_request(seal, end._last + 10**7, verify, acquisition._ReceiveCustody(), sink)
+        registration = manager_status._registration_commitment(arm, "33" * 32, seal, None)
+        end.release_exec_request(registration, end._last + 10**7)
+        self.assertEqual((end.stage, link.supervisor.phase, end._next, self.manager_errors),
+                         ("released", "released", 8, []))
+        # Exactly the pipe and the one received right are open: nothing else crossed or leaked.
+        self.assertEqual(_fd_count(), before + 3)
+
+        def teardown():
+            # Tests may re-run setUp, so the count is checked across this teardown alone.
+            opened = _fd_count()
+            for fd in (sink.pidfd, read, write):
+                os.close(fd)
+            self.assertEqual(_fd_count(), opened - 3)
+
+        self.addCleanup(teardown)
 
     def test_confirm_and_spend_through_the_manager_record(self):
         manager, issuer, link, slot, end = self.started()
@@ -14191,7 +14342,7 @@ class ManagerRpcStartupTests(unittest.TestCase):
                      end._last + 10**7)
         self.assertEqual(len(answered), 1)
         self.assertTrue(slot.terminal and manager.rpc_end.closed)
-        self.assertEqual(slot.stage, "started")
+        self.assertEqual(slot.stage, "released")
         self.refused(manager.serve_one)
 
     def test_late_custody_return_is_uncertain(self):
@@ -14212,7 +14363,7 @@ class ManagerRpcStartupTests(unittest.TestCase):
         manager, issuer, link, slot, end = self.started()
         with self.assertRaises(TypeError):
             end.confirm_action(_legal_request(), "d1" * 32, "d2" * 32, self.clock.now, "d3" * 32)
-        self.assertEqual((end.stage, end._next, slot.stage), ("started", 4, "started"))
+        self.assertEqual((end.stage, end._next, slot.stage), ("released", 8, "released"))
 
     def test_failed_refusal_keeps_the_first_exception_and_the_terminal_slot(self):
         for case in ("uncertain", "pre-send"):
@@ -14241,7 +14392,7 @@ class ManagerRpcStartupTests(unittest.TestCase):
                 self.assertTrue(slot.terminal)
                 # Failed or uncertain, the refusal closes the end, so no reply stays owed (B2 I4).
                 self.assertTrue(manager.rpc_end.closed)
-                self.assertEqual(manager.rpc_end._next, 5)
+                self.assertEqual(manager.rpc_end._next, 9)
                 self.refused(manager.serve_one)
 
     def unbridged(self, end, kind, values):
@@ -14304,13 +14455,14 @@ class ManagerRpcStartupTests(unittest.TestCase):
 
             link.answer_confirm = answer
             self.unbridged(end, "confirm", self.confirm_values())
-            return ("started", None)
+            # B3a: CONFIRM follows the creation records, so the slot is in stage released.
+            return ("released", None)
 
         def receive_presend(manager, link, end):
             self.unbridged(end, "confirm", self.confirm_values())
             # Crossed state: a manager that already owes a reply refuses before its end closes itself.
             manager.rpc_end.owed = "confirm"
-            return ("started", None)
+            return ("released", None)
 
         def after_ack(manager, link, end):
             def serve(wire, send):
@@ -14428,3 +14580,1356 @@ class ManagerRpcStartupTests(unittest.TestCase):
             manager.serve_one()
         self.assertEqual(answered, [])
         self.assertTrue(slot.terminal)
+
+
+# B3a: the rights-bearing creation handoff on the manager_rpc tables. The issuer's real port, ledger
+# and controller, and the manager's real slot and supervisor, over one real in-process pair. The
+# kernel and the placement attestation are injected. The right is a real pipe end, not a pidfd, and
+# the pidfs filesystem check is an injected native result. No process is created.
+
+
+class _Interrupt(BaseException):
+    """An asynchronous interruption, as a signal handler or a thread interrupt would raise it."""
+
+
+def _Sink(handle, plan=()):
+    """The port's creation record, with interruptions injected at chosen pidfd stores."""
+    return _sink_class()(handle, plan)
+
+
+def _sink_class():
+    # Built on first use, so the predecessor run imports this file without the B3a names.
+    global _SINK
+    if _SINK is None:
+        class Sink(manager_status._IssuerCreation):
+            __slots__ = ("plan", "stores")
+
+            def __init__(self, handle, plan=()):
+                object.__setattr__(self, "plan", {})
+                object.__setattr__(self, "stores", 0)
+                super().__init__(handle)
+                object.__setattr__(self, "stores", 0)
+                object.__setattr__(self, "plan", dict(plan))
+
+            def __setattr__(self, name, value):
+                if name != "pidfd":
+                    return super().__setattr__(name, value)
+                stores = self.stores + 1
+                object.__setattr__(self, "stores", stores)
+                when = self.plan.get(stores)
+                if when == "before":
+                    raise _Interrupt("before the store")
+                super().__setattr__(name, value)
+                if when == "after":
+                    raise _Interrupt("after the store")
+
+        _SINK = Sink
+    return _SINK
+
+
+_SINK = None
+
+
+class _Closes:
+    """Counts each close of a descriptor number through the custody's raw close."""
+
+    def __init__(self, test):
+        self.numbers = []
+        real = acquisition._close_raw
+
+        def counted(fd, custody, **options):
+            self.numbers.append(fd)
+            return real(fd, custody, **options)
+
+        test.enterContext(patch.object(acquisition, "_close_raw", counted))
+
+
+def _closed(fd):
+    try:
+        os.fstat(fd)
+    except OSError:
+        return True
+    return False
+
+
+# Absent before B3a: the predecessor run then fails only the tests that use it.
+_REAL_FILESYSTEM_MAGIC = getattr(acquisition, "_filesystem_magic", None)
+
+
+class B3aCreationTests(unittest.TestCase):
+    """B3a U2 to U8 through the real issuer port and the real manager slot."""
+
+    def setUp(self, expires=2000):
+        _sink_class()  # before any test replaces the port's creation type
+        self.addCleanup(_close_rpc_sockets)
+        self.g = _status_generation()[0]
+        self.os = _StatusKernel(self.g)
+        self.snapshot = acquisition._InvocationSnapshot(
+            cell=acquisition._InvocationCell(), origin=acquisition._ActionOrigin.ENROLLED_DESKTOP,
+            issuer_identity_sha256="11" * 32, issuer_generation=1, event_ordinal=5,
+            operator_id="operator", session_id="session", seat_id="seat", foreground_generation="fg",
+            boot_id=_STATUS_BOOT, resume_epoch="resume", currentness_epoch="epoch", workspace_id="workspace",
+            workspace_sha256="33" * 32, effective_policy_sha256=self.os.effective_policy_sha256,
+            continuity_sha256="44" * 32, submitted_ns=100, authority_expiry_ns=1000,
+        )
+        self.events = []
+        self.association = SimpleNamespace(acknowledge=self.display, confirm=self.unexpected,
+                                           creator=os.getpid(), owner=current_thread(), clock=object(),
+                                           snapshot=self.snapshot)
+        self.association.manager_rpc = self.os.manager_rpc = SimpleNamespace(
+            record_spend=self.unexpected, confirm_action=self.unexpected)
+        self.ingress = SimpleNamespace(candidate=None, take_registered=self.stop, read_once=self.unexpected,
+                                       reconcile=self.reconcile)
+        self.manager_end, self.end, self.peers = _rpc_ends(self.g, (_RPC_NONCE, 5))
+        self.read, self.write = os.pipe2(os.O_CLOEXEC)
+        self.addCleanup(self.close_pipe)
+        info = os.fstat(self.read)
+        self.pidfs = (info.st_dev, info.st_ino)
+        self.arm = manager_status._Arm(_STATUS_EPOCH, 5, self.pidfs, "12" * 32, expires)
+        self.process = manager_status._Process(self.pidfs, 30, 31, _status_label("fixed_client_t"))
+        self.kernel = _CreationKernel(self.creation)
+        self.link = desktop_manager._DesktopAssociation(None, 100)
+        self.link.snapshot = replace(self.snapshot, cell=acquisition._InvocationCell())
+        self.intent = acquisition.encode_ordinary_launch_intent(acquisition.parse_ordinary_launch_args(()))
+        self.link.display = acquisition._InvocationDisplay(self.link.snapshot, self.intent, "11" * 32, "22" * 32)
+        self.link.phase = "acknowledged"
+        self.supervisor = self.link.supervisor = desktop_manager._ChildSupervisor(
+            self.g, self.link.snapshot, self.kernel)
+        self.placement = "33" * 32
+        self.attested = []
+        self.slot = desktop_manager._ManagerSlot(self.manager_end, self.link, _RPC_NONCE, 5, self.call)
+        self.manager_errors = []
+        self.serve = self.slot.serve_one
+        send = self.end.send
+
+        def bridged(kind, values, limit):
+            send(kind, values, limit)
+            try:
+                self.serve()
+            except Exception as error:
+                self.manager_errors.append(error)
+
+        self.end.send = bridged
+        # Section 5.1's order: port, ledger, one bind, then the controller.
+        self.port = manager_status._IssuerCreationPort(self.end, self.snapshot, self.end.epoch, 5, current_thread())
+        self.islot = manager_status._IssuerSlot(self.snapshot)
+        self.ledger = manager_status._RegistrationLedger(
+            self.g, self.islot, self.association, self.port, self.ingress, self.os)
+        self.port.bind_ledger(self.ledger)
+        self.controller = self.ledger.controller()
+        for target in (patch.object(acquisition, "_boottime", self.os.now),
+                       patch.object(acquisition, "_filesystem_magic", return_value=acquisition._PIDFS_MAGIC)):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def close_pipe(self):
+        for fd in (self.read, self.write):
+            with suppress(OSError):
+                os.close(fd)
+
+    def creation(self, handle):
+        return desktop_manager._Creation(handle, self.process, 42, self.read, self.arm)
+
+    def call(self, name, creation):
+        self.attested.append((name, creation))
+        return self.placement
+
+    def display(self, snapshot, intent, cutoff):
+        self.events.append("display")
+        self.association.display = acquisition._InvocationDisplay(snapshot, intent, "11" * 32, "22" * 32)
+        return self.association.display
+
+    def unexpected(self, *args):
+        self.events.append("unexpected")
+        raise AssertionError()
+
+    def stop(self, *args):
+        self.events.append("stop")
+        raise _StatusRefused()
+
+    def reconcile(self, cell):
+        self.events.append("reconcile")
+        return True
+
+    def run_controller(self, error=_StatusRefused):
+        with self.assertRaises(error) as caught:
+            self.controller.run(())
+        return caught.exception
+
+    def received(self):
+        return self.port.creation.pidfd
+
+    def assert_disposed(self, before):
+        """Refused or interrupted before phase held: the right is gone and nothing else changed."""
+        creation = self.port.creation
+        self.assertEqual(self.port.phase, "creating")
+        self.assertIsNone(creation.pidfd)
+        self.assertIsNone(self.port._custody.record)
+        self.assertEqual(_fd_count(), before)
+        self.assertIsNone(self.ledger._arm)
+        self.assertFalse(_closed(self.read), "the manager keeps its own pidfd")
+
+    # The whole exchange.
+
+    def test_creation_and_release_over_the_channel(self):
+        before = _fd_count()
+        self.run_controller()
+        port, end = self.port, self.end
+        self.assertEqual((port.phase, end.stage, self.slot.stage, self.supervisor.phase),
+                         ("released", "released", "released", "released"))
+        self.assertEqual((end._next, self.manager_end._next, self.manager_errors), (5, 5, []))
+        self.assertEqual(self.kernel.calls.count("create"), 1)
+        self.assertEqual(self.kernel.calls.count("release"), 1)
+        self.assertEqual(self.attested, [("attest_placement", self.supervisor.creation)])
+        # The issuer holds one more descriptor, the received right, observed to be the same file.
+        self.assertEqual(_fd_count(), before + 1)
+        received = os.fstat(self.received())
+        self.assertEqual((received.st_dev, received.st_ino), self.pidfs)
+        self.assertNotEqual(self.received(), self.read)
+        self.assertEqual((port.creation.pidfs, port.creation.placement), (self.pidfs, self.placement))
+        self.assertEqual(port.registration, replace(self.arm, epoch=self.end.epoch))
+        self.assertIs(self.ledger._arm, port.registration)
+        self.assertIs(self.islot.released, self.ledger._ack)
+        self.assertIs(port.ack, self.ledger._ack)
+        self.assertIs(port.child.seal, self.ledger._seal)
+        self.assertIs(port.creation_pidfs, port.creation.pidfs)
+        self.assertEqual(port.cutoff, 1000)
+        self.assertEqual(self.events[:2], ["display", "stop"])
+        os.close(self.received())
+
+    # U2 and U3: a forged manager answer, with the rights chosen by the test.
+
+    def held_values(self, **changes):
+        device, inode = self.pidfs
+        return {**dict(child_pidfs_device=device, child_pidfs_inode=inode, arm_id_sha256=self.arm.arm_id,
+                       arm_expiry_boottime_ns=self.arm.expires, placement_sha256=self.placement), **changes}
+
+    def forged(self, kind="held", rights=None, raw=None, extra=None, **changes):
+        """Serve CREATE_HELD with a forged answer. rights defaults to one right, the manager's own."""
+        def serve():
+            self.manager_end.receive(("create_held",), 10**6)
+            layout = manager_status._RPC_LAYOUTS[kind]
+            values = self.held_values(**changes) if kind == "held" else dict(request_kind="create_held")
+            record = raw if raw is not None else acquisition._encode_wire(
+                layout, self.manager_end._fields(layout, values))
+            socket.send_fds(self.peers.manager, [record], [self.read] if rights is None else rights)
+            if extra is not None:
+                self.peers.manager.send(extra)
+
+        self.serve = serve
+
+    def refused_creation(self, error=_StatusRefused):
+        before = _fd_count()
+        self.run_controller(error)
+        self.assert_disposed(before)
+        self.assertTrue(self.end.closed)
+        self.assertEqual(self.end.stage, "creating")
+        return before
+
+    def test_held_rights_refuse_before_adoption(self):
+        alias = socket.socket(fileno=os.dup(self.peers.revoke.fileno()))
+        self.addCleanup(alias.close)
+        regular = tempfile.TemporaryFile()
+        self.addCleanup(regular.close)
+        cases = {
+            "no right": dict(rights=[]),
+            "two rights": dict(rights=[self.read, self.write]),
+            "refused with a right": dict(kind="refused"),
+            "socket right": dict(rights=[alias.fileno()]),
+            "pipe right": dict(rights=[self.write]),
+            "regular file right": dict(rights=[regular.fileno()]),
+        }
+        for case, forged in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                self.forged(**forged)
+                with ExitStack() as stack:
+                    if case.endswith(" right") and case != "refused with a right":
+                        # The real filesystem check refuses each of these.
+                        stack.enter_context(patch.object(acquisition, "_filesystem_magic", _REAL_FILESYSTEM_MAGIC))
+                    self.refused_creation()
+
+    def test_injected_pidfd_checks_refuse_before_adoption(self):
+        def change(name, result):
+            return lambda stack: stack.enter_context(patch.object(acquisition, name, return_value=result))
+
+        def inheritable(stack):
+            real = os.get_inheritable
+            received = []
+
+            def check(fd):
+                # Only the received right reports inheritable. Every other descriptor is real.
+                if fd > self.write and fd not in self.end._witnesses and fd != self.end._fd:
+                    received.append(fd)
+                    return True
+                return real(fd)
+
+            stack.enter_context(patch.object(acquisition.os, "get_inheritable", check))
+            stack.callback(lambda: self.assertTrue(received))
+
+        def alias(stack):
+            self.forged(rights=[self.peers.revoke.fileno()])
+
+        def mismatch(stack):
+            self.forged(child_pidfs_inode=self.pidfs[1] + 1)
+
+        def readable(stack):
+            os.write(self.write, b"x")
+
+        def expired(stack):
+            self.forged(arm_expiry_boottime_ns=self.os.clock)
+
+        cases = {"not pidfs": change("_filesystem_magic", acquisition._PROC_SUPER_MAGIC),
+                 "no magic": change("_filesystem_magic", None),
+                 "thread": change("_status_flags", os.O_EXCL),
+                 "inheritable": inheritable, "protected alias": alias, "fstat mismatch": mismatch,
+                 "readable": readable, "expired arm": expired}
+        for case, inject in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                self.forged()
+                with ExitStack() as stack:
+                    inject(stack)
+                    self.refused_creation()
+
+    def test_malformed_held_disposes_its_right(self):
+        layout = manager_status._RPC_LAYOUTS["held"]
+        base = self.manager_end._fields(layout, self.held_values())
+        base["rpc_sequence"] = 2
+        raw = acquisition._encode_wire(layout, base)
+        values = dict(base)
+        cases = {
+            "over the cap": raw[:-1] + b" " * (layout.limit + 1 - len(raw)) + b"}",
+            "2049 byte probe": b"{" + b" " * 2048,
+            "spacing": raw.replace(b'{"version":1,', b'{ "version":1,'),
+            "key order": json.dumps(dict(reversed(list(json.loads(raw).items()))),
+                                    separators=(",", ":")).encode("ascii"),
+            "duplicate key": raw.replace(b'{"version":1,', b'{"version":1,"version":1,'),
+            "float": raw.replace(b'"version":1', b'"version":1.0'),
+            "nan": raw.replace(b'"version":1', b'"version":NaN'),
+            "bool": raw.replace(b'"version":1', b'"version":true'),
+            "non-ascii": raw.replace(b'"kind":"', '"kind":"\u00e9'.encode()),
+            "truncated": raw[:-1],
+            "doubled": raw + raw,
+            "wrong kind label": _rpc_raw(layout, {**values, "kind": "refused"}),
+            "wrong phase label": _rpc_raw(layout, {**values, "phase": "issuer_to_manager"}),
+            "crossed sequence": acquisition._encode_wire(layout, {**base, "rpc_sequence": 3}),
+            "other association": acquisition._encode_wire(layout, {**base, "association_ordinal": 6}),
+        }
+        for case, record in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                self.forged(raw=record)
+                self.refused_creation()
+        with self.subTest(case="queued extra record"):
+            self.setUp()
+            self.forged(extra=raw)
+            self.refused_creation()
+
+    def test_refused_answer_raises_without_a_right(self):
+        self.link.phase = "started"
+        before = _fd_count()
+        self.run_controller()
+        self.assert_disposed(before)
+        self.assertTrue(self.slot.terminal and self.end.closed)
+        self.assertEqual((self.end._next, self.supervisor.phase), (3, "empty"))
+
+    # U3: interruptions at each boundary, all disposed through the port's custody.
+
+    def interrupted(self, closes=1):
+        counted = _Closes(self)
+        before = _fd_count()
+        self.run_controller(_Interrupt)
+        self.assert_disposed(before)
+        self.assertTrue(self.port._custody.quarantined)
+        received = [fd for fd in counted.numbers if fd not in (self.read, self.write)]
+        self.assertEqual(len(received), closes)
+        self.assertEqual(len(set(received)), len(received))
+        return received
+
+    def test_interruption_at_each_boundary_closes_once(self):
+        def in_verify(stack):
+            stack.enter_context(patch.object(self.port, "_verify_held", side_effect=_Interrupt()))
+
+        def wrap(name):
+            def inject(stack):
+                real = getattr(self.end, name)
+
+                def interrupted(*args, **options):
+                    real(*args, **options)
+                    raise _Interrupt(name)
+
+                stack.enter_context(patch.object(self.end, name, interrupted))
+            return inject
+
+        def sink(plan):
+            return lambda stack: stack.enter_context(patch.object(
+                manager_status, "_IssuerCreation", lambda handle: _Sink(handle, plan)))
+
+        cases = {
+            "inside verify": in_verify,
+            "at receive_held's return": wrap("receive_held"),
+            "adoption before the store": sink({1: "before"}),
+            "adoption after the store": sink({1: "after"}),
+            "at create_held_request's return": wrap("create_held_request"),
+            "in the port's completion": self.interrupt_completion,
+        }
+        for case, inject in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                with ExitStack() as stack:
+                    inject(stack)
+                    self.interrupted()
+                # Before create_held_request returns, its guard closes the end. After it, the end stays open.
+                self.assertEqual(self.end.closed, not case.startswith(("at create_held", "in the port")))
+
+    def interrupt_completion(self, stack):
+        # The manager builds its own held child first. The port's completion builds the second.
+        real, built = acquisition._HeldChild, []
+
+        def held_child(*args):
+            built.append(args)
+            if len(built) == 2:
+                raise _Interrupt("completion")
+            return real(*args)
+
+        stack.enter_context(patch.object(acquisition, "_HeldChild", held_child))
+
+    def test_completion_failure_after_return_leaves_the_end_open_and_the_port_terminal(self):
+        with ExitStack() as stack:
+            self.interrupt_completion(stack)
+            self.interrupted()
+        self.assertEqual((self.end.stage, self.end.closed, self.port.phase), ("held", False, "creating"))
+        self.assertTrue(self.port._custody.quarantined)
+        with self.assertRaises(_StatusRefused):
+            self.port.release_exec(None, None, self.port.bootstrap)
+
+    def test_nested_interruption_inside_the_adoption_handler_closes_once(self):
+        # The store lands, then the handler's own clear is interrupted: both holders are set.
+        self.enterContext(patch.object(
+            manager_status, "_IssuerCreation", lambda handle: _Sink(handle, {1: "after", 2: "before"})))
+        self.interrupted()
+
+
+    # U4: order.
+
+    def held_port(self):
+        """Run the issuer to phase held only: the controller stops at its ledger arm."""
+        with patch.object(self.ledger, "arm", side_effect=_StatusRefused()):
+            self.run_controller()
+        self.assertEqual((self.port.phase, self.end.stage, self.slot.stage), ("held", "held", "held"))
+
+    def test_create_held_before_acknowledged_refuses(self):
+        self.link.phase = "started"
+        self.run_controller()
+        self.assertTrue(self.slot.terminal)
+        self.assertEqual((self.supervisor.phase, self.kernel.calls, self.attested), ("empty", [], []))
+        self.assertEqual([type(error) for error in self.manager_errors], [_StatusRefused])
+
+    def test_second_create_held_and_early_release_refuse(self):
+        self.held_port()
+        self.refused_call(self.end.create_held_request, "11" * 32, 10**6, None, None, None)
+        manager_status._RpcEnd.send(self.end, "create_held", dict(seal_sha256="11" * 32), 10**6)
+        with self.assertRaises(_StatusRefused):
+            self.slot.serve_one()
+        self.assertTrue(self.slot.terminal)
+        self.assertEqual(self.supervisor.phase, "held")
+        self.assertNotIn("release", self.kernel.calls)
+
+    def test_release_exec_before_held_refuses(self):
+        self.refused_call(self.end.release_exec_request, "11" * 32, 10**6)
+        self.assertEqual((self.end.stage, self.end._next), ("started", 1))
+        self.end.owed = None
+        manager_status._RpcEnd.send(self.end, "release_exec", dict(registration_sha256="11" * 32), 10**6)
+        with self.assertRaises(_StatusRefused):
+            self.slot.serve_one()
+        self.assertTrue(self.slot.terminal)
+        self.assertEqual((self.supervisor.phase, self.kernel.calls), ("empty", []))
+
+    def test_confirm_in_stage_started_refuses(self):
+        # The single intended old-red: CONFIRM before the creation records.
+        self.refused_call(self.end.confirm_action, _legal_request(), "d1" * 32, "d2" * 32, 110, "d3" * 32, 10**6)
+        self.assertEqual((self.end.stage, self.end._next, self.end.closed), ("started", 1, False))
+        manager_status._RpcEnd.send(self.end, "confirm", dict(
+            bootstrap_request=_legal_request().decode("ascii"), connection_sha256="d1" * 32, peer_sha256="d2" * 32,
+            matched_boottime_ns=110, action_sha256="d3" * 32), 10**6)
+        with self.assertRaises(_StatusRefused):
+            self.slot.serve_one()
+        self.assertTrue(self.slot.terminal)
+
+    def test_release_exec_after_a_refused_create_held_refuses(self):
+        self.link.phase = "started"
+        self.run_controller()
+        self.refused_call(self.port.release_exec, self.port.child, None, self.port.bootstrap)
+        self.refused_call(self.end.release_exec_request, "11" * 32, 10**6)
+        self.assertEqual((self.port.phase, self.end.stage), ("creating", "creating"))
+
+    def refused_call(self, call, *args):
+        with self.assertRaises(_StatusRefused):
+            call(*args)
+
+    # U5: commitments.
+
+    def test_one_field_seal_mutation_refuses(self):
+        cases = {
+            "snapshot": lambda: setattr(self.link, "snapshot", replace(self.link.snapshot, seat_id="other")),
+            "render": lambda: setattr(self.link, "display", replace(self.link.display, render_sha256="51" * 32)),
+            "input epoch": lambda: setattr(self.link, "display", replace(
+                self.link.display, input_epoch_sha256="52" * 32)),
+            "intent": lambda: setattr(self.link, "display", replace(self.link.display, intent_record=b"{}")),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                change()
+                self.supervisor.snapshot = self.link.snapshot
+                self.run_controller()
+                self.assertTrue(self.slot.terminal)
+                self.assertEqual((self.supervisor.phase, self.kernel.calls), ("empty", []))
+                self.assertEqual(self.port.phase, "creating")
+
+    def registration_values(self, **changes):
+        device, inode = self.pidfs
+        seal = manager_status._seal_commitment(self.port._seal)
+        values = dict(service_epoch_sha256=self.end.epoch, association_ordinal=5, arm_id_sha256=self.arm.arm_id,
+                      child_pidfs_device=device, child_pidfs_inode=inode, arm_expiry_boottime_ns=self.arm.expires,
+                      placement_sha256=self.placement, seal_sha256=seal, enrollment_sha256="0" * 64)
+        values.update(changes)
+        return acquisition._commitment(b"manager rpc registration", manager_status._REGISTRATION_FIELDS, values)
+
+    def test_one_field_registration_mutation_refuses_without_release(self):
+        self.held_port()
+        self.assertEqual(self.registration_values(), manager_status._registration_commitment(
+            self.port.registration, self.placement, self.port._seal_sha256, None))
+        changes = dict(service_epoch_sha256="61" * 32, association_ordinal=6, arm_id_sha256="62" * 32,
+                       child_pidfs_device=self.pidfs[0] + 1, child_pidfs_inode=self.pidfs[1] + 1,
+                       arm_expiry_boottime_ns=self.arm.expires + 1, placement_sha256="63" * 32,
+                       seal_sha256="64" * 32, enrollment_sha256="65" * 32)
+        base = (self.end._next, self.end.stage)
+        for name, value in changes.items():
+            with self.subTest(field=name):
+                self.setUp()
+                self.held_port()
+                self.refused_call(self.end.release_exec_request, self.registration_values(**{name: value}), 10**6)
+                self.assertTrue(self.slot.terminal)
+                self.assertNotIn("release", self.kernel.calls)
+                self.assertIsNone(self.supervisor.release_floor_ns)
+                self.assertEqual(self.supervisor.phase, "releasing")
+        self.assertEqual(base, (3, "held"))
+
+    def test_expired_arm_with_equal_commitments_refuses(self):
+        self.setUp(expires=self.os.clock)
+        self.run_controller()
+        self.assertEqual(self.port.phase, "creating")
+
+    # U6: release.
+
+    def test_consumption_runs_once_before_the_send_and_outside_the_fence(self):
+        order = []
+        consume = self.ledger.consume_registration
+
+        def consumed(*args, **terms):
+            order.append("consume")
+            self.assertFalse(self.ledger._fence.locked())
+            return consume(*args, **terms)
+
+        request = self.end.release_exec_request
+
+        def released(*args):
+            order.append("send")
+            self.assertFalse(self.ledger._fence.locked())
+            return request(*args)
+
+        with patch.object(self.ledger, "consume_registration", consumed), \
+                patch.object(self.end, "release_exec_request", released):
+            self.run_controller()
+        self.assertEqual(order, ["consume", "send"])
+        self.assertEqual(self.port.phase, "released")
+        os.close(self.received())
+
+    def test_no_retry_after_consumption(self):
+        self.supervisor.release_held_remote = Mock(side_effect=_StatusRefused())
+        self.run_controller()
+        self.assertEqual(self.port.phase, "releasing")
+        self.assertTrue(self.ledger._release_attempted)
+        self.refused_call(self.port.release_exec, self.port.child, self.ledger._ack, self.port.bootstrap)
+
+    def test_remote_consume_receives_the_kernel_arguments_and_returns_own_ack(self):
+        seen = []
+        release = self.supervisor._release
+
+        def spy(child, ack, cutoff, consume):
+            def recorded(*args, **terms):
+                result = consume(*args, **terms)
+                seen.append((args, terms, result))
+                return result
+            return release(child, ack, cutoff, recorded)
+
+        self.supervisor._release = spy
+        self.run_controller()
+        (args, terms, result), = seen
+        self.assertEqual(len(args), 4)
+        self.assertIs(args[0], self.supervisor.creation)
+        self.assertIs(args[1], self.supervisor.child)
+        self.assertIs(result, args[2])
+        self.assertEqual((args[3], terms), (self.supervisor.cutoff, {}))
+        os.close(self.received())
+
+    def test_any_other_consume_result_refuses_before_release(self):
+        self.held_port()
+        supervisor = self.supervisor
+        child = supervisor.child
+        ack = acquisition._RegistrationAck(self.link.snapshot.cell, 1, 5, child.seal, child, child.creation_handle)
+        self.refused_call(supervisor._release, child, ack, supervisor.bootstrap, lambda *args, **terms: object())
+        self.assertNotIn("release", self.kernel.calls)
+        self.assertIsNone(supervisor.release_floor_ns)
+
+    def test_release_floor_is_captured_once(self):
+        self.run_controller()
+        floor = self.supervisor.release_floor_ns
+        self.assertEqual(floor, self.os.clock)
+        self.refused_call(self.supervisor.release_held_remote, self.supervisor.child, None, "11" * 32, 1000)
+        self.assertEqual(self.supervisor.release_floor_ns, floor)
+        os.close(self.received())
+
+    def test_failure_after_kernel_release_sends_nothing(self):
+        self.kernel.changes["release"] = lambda creation: None
+        self.run_controller()
+        self.assertTrue(self.slot.terminal)
+        self.assertIsNotNone(self.supervisor.release_floor_ns)
+        self.assertIsNone(_peek(self.peers.issuer))
+        self.assertEqual((self.port.phase, self.end.closed), ("releasing", True))
+
+    def test_attempted_or_lost_released_denies(self):
+        self.manager_end._native = _Native(self.manager_end._native, send_record=lambda fd, raw: False)
+        self.run_controller()
+        self.assertEqual((self.port.phase, self.end.closed, self.slot.terminal), ("releasing", True, True))
+        self.assertEqual(self.supervisor.phase, "released")
+        os.close(self.received())
+
+    def test_mismatched_or_late_released_claim_refuses(self):
+        # The fake clock is fixed, so t0 == t1 == 110 and any other claim lies outside them.
+        for case in ("registration", "early", "late"):
+            with self.subTest(case=case):
+                self.setUp()
+                sent = []
+
+                def serve():
+                    if self.slot.stage == "started":
+                        return self.slot.serve_one()
+                    request = self.manager_end.receive(("release_exec",), 10**6)
+                    registration = request["registration_sha256"] if case != "registration" else "71" * 32
+                    claim = {"early": 109, "late": 111}.get(case, 110)
+                    self.manager_end.send("released", dict(
+                        registration_sha256=registration, released_boottime_ns=claim), 10**6)
+                    sent.append(case)
+
+                self.serve = serve
+                self.run_controller()
+                self.assertEqual((self.port.phase, sent, self.end.stage), ("releasing", [case], "released"))
+                self.assertIsNone(self.port.ack)
+                os.close(self.received())
+
+    # U7: custody.
+
+    def test_held_makes_no_syscall_and_b3c_operations_refuse(self):
+        forbidden = Mock(side_effect=AssertionError("forbidden pidfd call"))
+        with patch.object(os, "waitid", forbidden), patch.object(signal, "pidfd_send_signal", forbidden), \
+                patch.object(os, "pidfd_open", forbidden):
+            self.run_controller()
+        port = self.port
+        with patch.object(os, "fstat", side_effect=AssertionError("syscall")), \
+                patch.object(acquisition._ControlNative, "poll_once", side_effect=AssertionError("syscall")):
+            self.assertTrue(port.held(port.child, port.creation.handle))
+        for call in (partial(port.spend_held, None), partial(port.spend_current, None), port.retire,
+                     port.dispose_unmatched, partial(getattr, port, "reap")):
+            self.refused_call(call)
+        self.refused_call(port.held, port.child, acquisition._CreationHandle())
+        self.assertIs(port.pinned_creation(port.creation.pidfd), port.creation)
+        self.refused_call(port.pinned_creation, self.read)
+        self.assertFalse(_closed(self.read))
+        os.write(self.write, b"x")
+        self.refused_call(port.pinned_creation, port.creation.pidfd)
+        os.close(self.received())
+
+    def test_changed_right_identity_after_creation_refuses_with_no_right_sent(self):
+        self.kernel.changes["pinned_creation"] = lambda pidfd: (
+            self.kernel.creation if self.kernel.calls.count("pin") < 2 else None)
+        before = _fd_count()
+        self.run_controller()
+        self.assert_disposed(before)
+        self.assertTrue(self.slot.terminal)
+        self.assertEqual(self.supervisor.phase, "held")
+
+    def test_construction_order_and_one_bind(self):
+        self.refused_call(self.port.bind_ledger, self.ledger)
+        port = manager_status._IssuerCreationPort(self.end, self.snapshot, self.end.epoch, 5, current_thread())
+        self.refused_call(port.bind_ledger, self.ledger)
+        self.refused_call(port.create_held, self.snapshot.cell, None, (), port.bootstrap)
+        for args in ((self.end, self.snapshot, "ee" * 32, 5), (self.end, self.snapshot, self.end.epoch, 6),
+                     (self.manager_end, self.snapshot, self.end.epoch, 5),
+                     (self.end, replace(self.snapshot, event_ordinal=6), self.end.epoch, 6)):
+            with self.subTest(args=str(args[2:])):
+                self.refused_call(manager_status._IssuerCreationPort, *args, current_thread())
+        self.refused_call(manager_status._IssuerCreationPort, self.end, self.snapshot, self.end.epoch, 5, object())
+
+    # Each guard operand refuses on its own, before any effect.
+
+    def foreign_thread(self, module=manager_status):
+        return patch.object(module, "current_thread", return_value=object())
+
+    def foreign_process(self):
+        return patch.object(manager_status.os, "getpid", return_value=os.getpid() + 1)
+
+    def test_port_guards_refuse_each_operand(self):
+        port, end = self.port, self.end
+        make = partial(manager_status._IssuerCreationPort, end, self.snapshot, end.epoch, 5, current_thread())
+        self.refused_call(manager_status._IssuerCreationPort, SimpleNamespace(side="issuer"), self.snapshot,
+                          end.epoch, 5, current_thread())
+        association, end.association = end.association, None
+        self.refused_call(make)
+        end.association = association
+        fresh = make()
+        own = manager_status._RegistrationLedger(self.g, self.islot, self.association, fresh, self.ingress, self.os)
+        for guard in (self.foreign_thread, self.foreign_process):
+            with self.subTest(bind=guard.__name__), guard():
+                self.refused_call(fresh.bind_ledger, own)
+        self.refused_call(fresh.bind_ledger, SimpleNamespace(_supervisor=fresh))
+        self.assertIsNone(fresh._ledger)
+        seal = acquisition._InvocationSeal(self.snapshot, self.display(self.snapshot, self.intent, 0))
+        other = acquisition._InvocationSeal(replace(self.snapshot, cell=acquisition._InvocationCell()),
+                                            self.association.display)
+        cases = {
+            "thread": (self.foreign_thread, (self.snapshot.cell, seal, (), 1000)),
+            "process": (self.foreign_process, (self.snapshot.cell, seal, (), 1000)),
+            "cell": (None, (acquisition._InvocationCell(), seal, (), 1000)),
+            "seal snapshot": (None, (self.snapshot.cell, other, (), 1000)),
+            "argv type": (None, (self.snapshot.cell, seal, [], 1000)),
+            "argv": (None, (self.snapshot.cell, seal, ("x",), 1000)),
+            "cutoff type": (None, (self.snapshot.cell, seal, (), 1000.0)),
+            "narrowed": ("narrowed", (self.snapshot.cell, seal, (), 1000)),
+        }
+        for case, (guard, args) in cases.items():
+            with self.subTest(create=case), ExitStack() as stack:
+                if guard == "narrowed":
+                    stack.callback(setattr, port, "cutoff", port.cutoff)
+                    port.cutoff = 999
+                elif guard is not None:
+                    stack.enter_context(guard())
+                self.refused_call(port.create_held, *args)
+        self.assertEqual((port.phase, port.creation, end.stage, self.kernel.calls), ("empty", None, "started", []))
+        self.refused_call(port.pinned_creation, self.read)
+        for now in (port.last - 1, port.cutoff):
+            with self.subTest(now=now), patch.object(acquisition, "_boottime", return_value=now):
+                self.refused_call(port._now)
+        self.assertEqual(port.last, self.snapshot.submitted_ns)
+        self.held_port()
+        received = self.received()
+        port.creation.pidfd = None
+        self.refused_call(port.pinned_creation, received)
+        port.creation.pidfd = received
+        child = port.child
+        ack = acquisition._RegistrationAck(self.snapshot.cell, 1, 5, child.seal, child, child.creation_handle)
+        self.refused_call(port.release_exec, acquisition._HeldChild(child.seal, child.creation_handle), ack, 1000)
+        self.refused_call(port.release_exec, child, ack, 1000.0)
+        for guard in (self.foreign_thread, self.foreign_process):
+            with self.subTest(release=guard.__name__), guard():
+                self.refused_call(port.release_exec, child, ack, 1000)
+        self.assertEqual((port.phase, self.kernel.calls.count("release")), ("held", 0))
+        self.refused_call(port.held, child, child.creation_handle)
+        self.run_released(port)
+        for guard in (self.foreign_thread, self.foreign_process):
+            with self.subTest(held=guard.__name__), guard():
+                self.refused_call(port.held, child, child.creation_handle)
+        self.refused_call(port.held, acquisition._HeldChild(child.seal, child.creation_handle), child.creation_handle)
+        foreign = acquisition._HeldChild(child.seal, acquisition._CreationHandle())
+        port.child = foreign
+        self.refused_call(port.held, foreign, port.creation.handle)
+        port.child = child
+        self.assertTrue(port.held(child, child.creation_handle))
+        os.close(received)
+
+    def run_released(self, port):
+        child = port.child
+        ack = acquisition._RegistrationAck(self.snapshot.cell, 1, 5, child.seal, child, child.creation_handle)
+        # held_port stops before the ledger arms, so the ledger's own consumption is stubbed here.
+        with patch.object(self.ledger, "consume_registration",
+                          lambda held, registration, *, enrollment=None: registration):
+            self.assertTrue(port.release_exec(child, ack, port.bootstrap))
+        self.assertEqual((port.phase, self.end.stage), ("released", "released"))
+
+    def test_end_guards_refuse_each_operand(self):
+        self.refused_call(self.manager_end.create_held_request, "aa" * 32, 1000, None, None, None)
+        self.held_port()
+        received = self.received()
+        self.refused_call(self.end.create_held_request, "aa" * 32, 1000, None, None, None)
+        self.assertEqual((self.end.stage, self.end.closed), ("held", False))
+        self.run_released(self.port)
+        for raw in ("text", b"\xe9"):
+            with self.subTest(raw=raw):
+                self.refused_call(self.end.confirm_action, raw, "d1" * 32, "d2" * 32, 1, "d3" * 32, 10**7)
+                self.assertEqual(self.end.stage, "released")
+        self.assertIsNone(_peek(self.peers.manager))
+        os.close(received)
+
+    def test_manager_guards_refuse_each_operand(self):
+        cases = {
+            "no supervisor": lambda: setattr(self.link, "supervisor", None),
+            "other snapshot": lambda: setattr(self.supervisor, "snapshot", replace(self.link.snapshot)),
+        }
+        for case, change in cases.items():
+            with self.subTest(create=case):
+                self.setUp()
+                change()
+                before = _fd_count()
+                self.run_controller()
+                self.assert_disposed(before)
+                self.assertTrue(self.slot.terminal)
+                self.assertEqual((self.kernel.calls, self.attested), ([], []))
+        with self.subTest(create="held send fails"):
+            self.setUp()
+            with patch.object(self.manager_end, "send_with_right", side_effect=OSError("send")):
+                before = _fd_count()
+                self.run_controller()
+            # The manager created and holds its child. Nothing reached the issuer, and no refusal follows.
+            self.assertTrue(self.slot.terminal)
+            self.assertEqual((self.slot.stage, self.supervisor.phase), ("started", "held"))
+            self.assertEqual([type(error) for error in self.manager_errors], [OSError])
+            self.assertTrue(self.end.closed and self.manager_end.closed)
+            self.assertEqual(_fd_count(), before)
+        with self.subTest(release="released send fails"):
+            self.setUp()
+            self.held_port()
+            received = self.received()
+            child = self.port.child
+            ack = acquisition._RegistrationAck(self.snapshot.cell, 1, 5, child.seal, child, child.creation_handle)
+            send = self.manager_end.send
+
+            def failing(kind, values, limit):
+                if kind == "released":
+                    raise OSError("released")
+                return send(kind, values, limit)
+
+            with patch.object(self.ledger, "consume_registration",
+                              lambda held, registration, *, enrollment=None: registration), \
+                    patch.object(self.manager_end, "send", failing):
+                self.refused_call(self.port.release_exec, child, ack, self.port.bootstrap)
+            # The kernel release ran. Its record failed, so nothing follows and the manager's end closes.
+            self.assertEqual(self.kernel.calls.count("release"), 1)
+            self.assertTrue(self.slot.terminal and self.manager_end.closed)
+            self.assertEqual([type(error) for error in self.manager_errors], [OSError])
+            self.assertIsNone(_peek(self.peers.issuer))
+            os.close(received)
+        for case in ("no supervisor", "not held"):
+            with self.subTest(release=case):
+                self.setUp()
+                self.held_port()
+                received = self.received()
+                if case == "no supervisor":
+                    self.link.supervisor = None
+                else:
+                    self.supervisor.phase = "releasing"
+                child = self.port.child
+                ack = acquisition._RegistrationAck(self.snapshot.cell, 1, 5, child.seal, child, child.creation_handle)
+                with patch.object(self.ledger, "consume_registration",
+                                  lambda held, registration, *, enrollment=None: registration):
+                    self.refused_call(self.port.release_exec, child, ack, self.port.bootstrap)
+                # Refused before any kernel release, so the manager answers REFUSED.
+                self.assertTrue(self.slot.terminal)
+                self.assertEqual((self.kernel.calls.count("release"), self.port.phase), (0, "releasing"))
+                self.assertIsNone(self.port.ack)
+                os.close(received)
+
+    # The end on its own, without the port's second disposal.
+
+    def end_create(self, verify=None):
+        custody = acquisition._ReceiveCustody()
+        creation = manager_status._IssuerCreation(acquisition._CreationHandle())
+        verified = []
+
+        def recorded(decoded, record):
+            verified.append(decoded["kind"])
+            if verify is not None:
+                verify()
+
+        return custody, creation, verified, partial(
+            self.end.create_held_request, "aa" * 32, 1000, recorded, custody, creation)
+
+    def test_pairing_and_kind_refuse_before_verify_or_adoption(self):
+        cases = {"refused with a right": dict(kind="refused"), "held without a right": dict(rights=[]),
+                 "refused without a right": dict(kind="refused", rights=[])}
+        for case, forged in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                self.forged(**forged)
+                custody, creation, verified, create = self.end_create()
+                before = _fd_count()
+                with patch.object(acquisition._ReceivedRecord, "adopt_pidfd", side_effect=AssertionError("adopted")):
+                    self.refused_call(create)
+                self.assertEqual(verified, [])
+                self.assertEqual((creation.pidfd, custody.record, _fd_count()), (None, None, before))
+                self.assertTrue(self.end.closed)
+
+    def test_end_alone_disposes_on_refusal_and_quarantines_on_interruption(self):
+        for case, error in (("refused", _StatusRefused), ("interrupted", _Interrupt)):
+            with self.subTest(case=case):
+                self.setUp()
+                self.forged()
+                custody, creation, verified, create = self.end_create(partial(_raise, error()))
+                before = _fd_count()
+                with self.assertRaises(error):
+                    create()
+                self.assertEqual(verified, ["held"])
+                # The received right is closed by the end itself, and an interruption quarantines.
+                self.assertEqual((creation.pidfd, custody.record, _fd_count()), (None, None, before))
+                self.assertIs(custody.quarantined, case == "interrupted")
+                self.assertTrue(self.end.closed)
+                self.assertFalse(_closed(self.read))
+
+    def test_plain_send_and_receive_refuse_the_held_exchange(self):
+        self.serve = lambda: None
+        self.end.send("create_held", dict(seal_sha256="aa" * 32), 1000)
+        layout = manager_status._RPC_LAYOUTS["held"]
+        self.manager_end.receive(("create_held",), 10**6)
+        # HELD is now owed, and only the send with its one right may carry it.
+        self.refused_call(self.manager_end.send, "held", self.held_values(), 10**6)
+        self.assertIsNone(_peek(self.peers.issuer))
+        self.peers.manager.send(acquisition._encode_wire(layout, self.manager_end._fields(layout, self.held_values())))
+        # A plain receive cannot take HELD: the record stays queued, unread.
+        self.refused_call(self.end.receive, ("held",), 1000)
+        self.assertIsNotNone(_peek(self.peers.issuer))
+
+    def replaced(self):
+        """Put a different, quiet file at the received right's number. Its writer stays open."""
+        received = self.received()
+        other, writer = os.pipe2(os.O_CLOEXEC)
+        os.dup2(other, received, inheritable=False)
+        os.close(other)
+        self.addCleanup(os.close, writer)
+        return received
+
+    def test_pin_refuses_a_replaced_number(self):
+        self.held_port()
+        received = self.replaced()
+        self.refused_call(self.port.pinned_creation, received)
+        os.close(received)
+
+    def test_release_refuses_an_unpinned_right_before_consuming(self):
+        for case in ("replaced", "readable"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.held_port()
+                received = self.replaced() if case == "replaced" else self.received()
+                if case == "readable":
+                    os.write(self.write, b"x")
+                child, consumed = self.port.child, []
+                ack = acquisition._RegistrationAck(self.snapshot.cell, 1, 5, child.seal, child, child.creation_handle)
+                with patch.object(self.ledger, "consume_registration",
+                                  lambda held, registration, *, enrollment=None: consumed.append(1) or registration):
+                    self.refused_call(self.port.release_exec, child, ack, self.port.bootstrap)
+                self.assertEqual((consumed, self.kernel.calls.count("release"), self.port.phase), ([], 0, "held"))
+                self.assertEqual(self.end.stage, "held")
+                os.close(received)
+
+    def test_placement_is_recorded_once_by_the_owner_in_phase_held(self):
+        supervisor = self.supervisor
+        self.refused_call(supervisor.record_placement, self.placement)
+        self.held_port()
+        self.assertEqual(supervisor.placement_sha256, manager_status._digest(self.placement))
+        self.refused_call(supervisor.record_placement, "44" * 32)
+        supervisor.placement_sha256 = None
+        with self.foreign_thread(desktop_manager):
+            self.refused_call(supervisor.record_placement, "44" * 32)
+        self.assertIsNone(supervisor.placement_sha256)
+        os.close(self.received())
+
+    # U8: clocks.
+
+    def test_cutoff_is_bootstrap_at_create_and_release(self):
+        self.assertEqual(self.port.bootstrap, 1000)
+        seal = acquisition._InvocationSeal(self.snapshot, self.display(self.snapshot, self.intent, 0))
+        self.refused_call(self.port.create_held, self.snapshot.cell, seal, (), 999)
+        self.assertEqual(self.port.phase, "empty")
+        self.held_port()
+        self.refused_call(self.port.release_exec, self.port.child, None, 999)
+
+    def test_narrowed_cutoff_only_shortens(self):
+        for expires, cutoff in ((900, 900), (2000, 1000)):
+            with self.subTest(expires=expires):
+                self.setUp(expires=expires)
+                self.held_port()
+                self.assertEqual(self.port.cutoff, cutoff)
+
+    def test_profiled_registration_carries_the_enrollment_terms(self):
+        self.held_port()
+        terms = SimpleNamespace(commitment=lambda: b"terms")
+        self.kernel.foreground_policy = self.supervisor._profile = object()
+        self.ledger._profile, self.ledger._enrollment = object(), terms
+        child = self.port.child
+        ack = acquisition._RegistrationAck(self.snapshot.cell, 1, 5, child.seal, child, child.creation_handle)
+        consumed = []
+
+        def consume(held, registration, *, enrollment=None):
+            # The ledger's own profiled consumption is unchanged B2 code. This records its terms.
+            consumed.append(enrollment)
+            return registration
+
+        with patch.object(desktop_manager._ChildSupervisor, "_resolve_enrollment", return_value=terms), \
+                patch.object(self.ledger, "consume_registration", consume):
+            self.refused_call(self.port.release_exec, child, ack, self.port.bootstrap)
+        # Equal terms on both sides: the kernel release runs. Without a status owner (B4) the
+        # profiled release then refuses, and nothing follows it.
+        self.assertEqual(consumed, [b"terms"])
+        self.assertEqual(self.kernel.calls.count("release"), 1)
+        # After the kernel release no record follows, and the manager's end closes.
+        self.assertTrue(self.slot.terminal and self.manager_end.closed)
+        self.assertIsNone(_peek(self.peers.issuer))
+        self.assertEqual(self.port.phase, "releasing")
+        os.close(self.received())
+
+
+class B3aDisposalTests(unittest.TestCase):
+    """B3a U3: one fd custody from the read to adoption, including nested interruptions."""
+
+    def setUp(self):
+        self.closes = _Closes(self)
+        self.custody = acquisition._ReceiveCustody()
+        self.fd = os.pipe2(os.O_CLOEXEC)
+        self.addCleanup(lambda: [os.close(fd) for fd in self.fd if not _closed(fd)])
+        self.number = os.dup(self.fd[0])
+        self.record = acquisition._ReceivedRecord(b"held", self.number, self.custody)
+        self.custody.record = self.record
+        self.before = _fd_count()
+
+    def sink(self, plan=()):
+        return _Sink(acquisition._CreationHandle(), plan)
+
+    def dispose(self, sink):
+        manager_status._dispose_held(self.custody, sink)
+
+    def assert_closed_once(self, sink):
+        self.assertEqual(self.closes.numbers, [self.number])
+        self.assertTrue(_closed(self.number))
+        self.assertEqual(_fd_count(), self.before - 1)
+        self.assertIsNone(sink.pidfd)
+        self.assertIsNone(self.custody.record)
+        self.assertIsNone(self.record.unadopted_fd())
+
+    def test_unadopted_fd_reads_only(self):
+        self.assertEqual(self.record.unadopted_fd(), self.number)
+        self.assertEqual(self.record.unadopted_fd(), self.number)
+        self.assertFalse(self.custody.quarantined)
+        self.assertIs(self.custody.record, self.record)
+        self.assertEqual(self.closes.numbers, [])
+
+    def test_adoption_preconditions_leave_no_pending_custody(self):
+        taken = self.sink()
+        taken.pidfd = 99
+        self.assertFalse(self.record.adopt_pidfd(taken))
+        empty = acquisition._ReceivedRecord(b"held", None, self.custody)
+        self.assertFalse(empty.adopt_pidfd(self.sink()))
+        other = acquisition._ReceivedRecord(b"held", self.number, self.custody)
+        self.assertFalse(other.adopt_pidfd(self.sink()))
+        self.assertFalse(self.custody.quarantined)
+        self.assertEqual((taken.pidfd, self.record.unadopted_fd(), self.custody.record), (99, self.number, self.record))
+        self.custody.quarantine()
+        sink = self.sink()
+        self.assertFalse(self.record.adopt_pidfd(sink))
+        self.assertIsNone(sink.pidfd)
+
+    def test_adoption_moves_the_number_and_settles(self):
+        sink = self.sink()
+        self.assertTrue(self.record.adopt_pidfd(sink))
+        self.assertEqual((sink.pidfd, self.record.unadopted_fd(), self.custody.record), (self.number, None, None))
+        self.assertFalse(self.custody.quarantined)
+        self.assertFalse(self.record.adopt_pidfd(self.sink()))
+        self.dispose(sink)
+        self.assert_closed_once(sink)
+        self.dispose(sink)
+        self.assert_closed_once(sink)
+
+    def test_unadopted_record_is_closed_through_close_unclaimed(self):
+        sink = self.sink()
+        self.dispose(sink)
+        self.assert_closed_once(sink)
+        self.assertFalse(self.custody.quarantined)
+
+    def test_interrupted_adoption_leaves_exactly_one_holder(self):
+        for when, holder in (("before", "record"), ("after", "record")):
+            with self.subTest(when=when):
+                self.setUp()
+                sink = self.sink({1: when})
+                with self.assertRaises(_Interrupt):
+                    self.record.adopt_pidfd(sink)
+                self.assertTrue(self.custody.quarantined)
+                self.assertEqual((sink.pidfd, self.record.unadopted_fd()), (None, self.number))
+                self.dispose(sink)
+                self.assert_closed_once(sink)
+
+    def test_adoption_interrupted_after_the_move_leaves_only_the_sink(self):
+        sink = self.sink()
+        with patch.object(acquisition._ReceiveCustody, "settled", side_effect=_Interrupt()), \
+                self.assertRaises(_Interrupt):
+            self.record.adopt_pidfd(sink)
+        self.assertTrue(self.custody.quarantined)
+        # The number already moved, so the handler leaves it with the sink alone.
+        self.assertEqual((sink.pidfd, self.record.unadopted_fd(), self.custody.record), (self.number, None, None))
+        self.dispose(sink)
+        self.assert_closed_once(sink)
+
+    def test_nested_handler_interruption_with_both_holders_closes_once(self):
+        sink = self.sink({1: "after", 2: "before"})
+        with self.assertRaises(_Interrupt):
+            self.record.adopt_pidfd(sink)
+        self.assertEqual((sink.pidfd, self.record.unadopted_fd()), (self.number, self.number))
+        self.dispose(sink)
+        self.assert_closed_once(sink)
+        self.dispose(sink)
+        self.assert_closed_once(sink)
+
+    def both_holders(self):
+        sink = self.sink()
+        sink.pidfd = self.number
+        self.custody.quarantine()
+        return sink
+
+    def test_identity_read_interrupted_then_second_disposal_closes_once(self):
+        # Both holders N. Step 2 is interrupted before it records the identity: no close in step 3.
+        sink = self.both_holders()
+        with patch.object(acquisition._ReceivedRecord, "unadopted_fd", side_effect=[_Interrupt()]):
+            self.dispose(sink)
+        self.assertEqual(self.closes.numbers, [])
+        self.assertFalse(_closed(self.number))
+        self.assertEqual((sink.pidfd, self.record.unadopted_fd()), (None, self.number))
+        self.assertTrue(self.custody.quarantined)
+        # The port's second disposal closes N once, through close_unclaimed.
+        self.dispose(sink)
+        self.assert_closed_once(sink)
+        self.assertTrue(self.custody.quarantined)
+
+    def test_holder_clear_interrupted_then_second_disposal_closes_once(self):
+        # Step 1 binds taken = N, and the clear of the sink is interrupted.
+        for case in ("adopted", "both holders"):
+            with self.subTest(case=case):
+                self.setUp()
+                if case == "adopted":
+                    sink = self.sink()
+                    self.assertTrue(self.record.adopt_pidfd(sink))
+                    self.custody.quarantine()
+                else:
+                    sink = self.both_holders()
+                stores = sink.stores
+                object.__setattr__(sink, "plan", {stores + 1: "before"})
+                self.dispose(sink)
+                self.assertEqual(self.closes.numbers, [])
+                self.assertFalse(_closed(self.number))
+                self.assertEqual(sink.pidfd, self.number)
+                self.assertTrue(self.custody.quarantined)
+                self.dispose(sink)
+                self.assert_closed_once(sink)
+                self.dispose(sink)
+                self.assert_closed_once(sink)
+
+    def test_interrupted_close_inside_disposal_never_closes_twice(self):
+        sink = self.sink()
+        self.assertTrue(self.record.adopt_pidfd(sink))
+        with patch.object(acquisition, "_close_raw", side_effect=_Interrupt()):
+            self.dispose(sink)
+        self.assertTrue(self.custody.quarantined)
+        self.assertIsNone(sink.pidfd)
+        # Left open under quarantine. A second disposal finds nothing to close.
+        self.dispose(sink)
+        self.assertEqual(self.closes.numbers, [])
+        self.assertFalse(_closed(self.number))
+        os.close(self.number)
+
+    def test_uncertain_close_quarantines(self):
+        sink = self.sink()
+        self.assertTrue(self.record.adopt_pidfd(sink))
+        with patch.object(acquisition, "_closed_fd", return_value=False):
+            self.dispose(sink)
+        self.assertTrue(self.custody.quarantined)
+        self.assertTrue(_closed(self.number))
+
+
+class B3aNativeTests(unittest.TestCase):
+    """B3a native helpers: one kernel call each, refusing malformed arguments first."""
+
+    def setUp(self):
+        self.addCleanup(_close_rpc_sockets)
+        self.native = acquisition._ControlNative()
+        self.ours, self.theirs = _rpc_pair()
+        self.read, self.write = os.pipe2(os.O_CLOEXEC)
+        self.addCleanup(lambda: [os.close(fd) for fd in (self.read, self.write) if not _closed(fd)])
+
+    def test_send_with_right_refuses_before_any_call(self):
+        fd = self.ours.fileno()
+        with patch.object(self.native, "_sendmsg", side_effect=AssertionError("called")):
+            for args in ((-1, b"x", self.read), (fd, b"x", -1), (fd, b"x", fd), (fd, b"", self.read),
+                         (fd, b"x" * 2049, self.read), (fd, "x", self.read), (fd, b"x", True)):
+                with self.subTest(args=str(args)[:30]):
+                    self.assertFalse(self.native.send_record_with_right(*args))
+        self.assertIsNone(_peek(self.theirs))
+
+    def test_one_right_crosses_with_the_record(self):
+        self.assertTrue(self.native.send_record_with_right(self.ours.fileno(), b"record", self.read))
+        custody = acquisition._ReceiveCustody()
+        with patch.object(acquisition, "_filesystem_magic", return_value=acquisition._PIDFS_MAGIC):
+            record = self.native.receive_pidfd_record(self.theirs.fileno(), custody, frozenset())
+        self.assertEqual(record.payload, b"record")
+        received = record.unadopted_fd()
+        self.assertEqual(os.path.samestat(os.fstat(received), os.fstat(self.read)), True)
+        self.assertFalse(os.get_inheritable(received))
+        self.assertIs(custody.record, record)
+        record.close_unclaimed()
+        self.assertTrue(_closed(received))
+
+    def test_record_without_a_right_and_refusals(self):
+        custody = acquisition._ReceiveCustody()
+        self.assertIsNone(self.native.receive_pidfd_record(self.theirs.fileno(), custody, frozenset()))
+        self.assertFalse(custody.quarantined)
+        self.ours.send(b"plain")
+        record = self.native.receive_pidfd_record(self.theirs.fileno(), custody, frozenset())
+        self.assertEqual((record.payload, record.unadopted_fd(), custody.record), (b"plain", None, None))
+        self.assertIsNone(self.native.receive_pidfd_record(-1, custody, frozenset()))
+        custody.quarantine()
+        self.assertIsNone(self.native.receive_pidfd_record(self.theirs.fileno(), custody, frozenset()))
+        pending = acquisition._ReceiveCustody()
+        pending.record = object()
+        self.assertIsNone(self.native.receive_pidfd_record(self.theirs.fileno(), pending, frozenset()))
+
+    def test_received_pidfd_validator(self):
+        pidfd = os.pidfd_open(os.getpid())
+        self.addCleanup(os.close, pidfd)
+        protected = frozenset({0, 1, 2})
+        self.assertEqual(acquisition._filesystem_magic(pidfd), acquisition._PIDFS_MAGIC)
+        self.assertTrue(acquisition._valid_received_pidfd(pidfd, protected))
+        alias = os.dup(pidfd)
+        self.addCleanup(os.close, alias)
+        self.assertFalse(acquisition._valid_received_pidfd(pidfd, protected | {alias}))
+        self.assertFalse(acquisition._valid_received_pidfd(self.read, protected))
+        with patch.object(acquisition, "_status_flags", return_value=os.O_EXCL):
+            self.assertFalse(acquisition._valid_received_pidfd(pidfd, protected))
+        os.set_inheritable(pidfd, True)
+        self.assertFalse(acquisition._valid_received_pidfd(pidfd, protected))
+        self.assertIsNone(acquisition._filesystem_magic(-1))
+
+    def test_interrupted_read_disposes_a_received_right(self):
+        socket.send_fds(self.ours, [b"record"], [self.read])
+        custody = acquisition._ReceiveCustody()
+        closes = _Closes(self)
+        before = _fd_count()
+        with patch.object(acquisition, "_filesystem_magic", return_value=acquisition._PIDFS_MAGIC), \
+                patch.object(acquisition, "_ReceivedRecord", side_effect=_Interrupt()), \
+                self.assertRaises(_Interrupt):
+            self.native.receive_pidfd_record(self.theirs.fileno(), custody, frozenset())
+        self.assertTrue(custody.quarantined)
+        self.assertEqual(len(closes.numbers), 1)
+        self.assertEqual(_fd_count(), before)
+
+    def test_truncated_or_named_or_failed_reads_refuse(self):
+        custody = acquisition._ReceiveCustody()
+        self.ours.send(b"x" * 2049)
+        self.assertIsNone(self.native.receive_pidfd_record(self.theirs.fileno(), custody, frozenset()))
+        with patch.object(self.native, "_recvmsg", return_value=-2):
+            self.assertIsNone(self.native.receive_pidfd_record(self.theirs.fileno(), custody, frozenset()))
+        self.assertTrue(custody.quarantined)
+        for name, result in (("_collect_rights", None),):
+            custody = acquisition._ReceiveCustody()
+            socket.send_fds(self.ours, [b"record"], [self.read])
+            with patch.object(acquisition, name, return_value=result):
+                self.assertIsNone(self.native.receive_pidfd_record(self.theirs.fileno(), custody, frozenset()))
+        custody = acquisition._ReceiveCustody()
+        socket.send_fds(self.ours, [b"record"], [self.read, self.read])
+        with patch.object(acquisition, "_filesystem_magic", return_value=acquisition._PIDFS_MAGIC):
+            self.assertIsNone(self.native.receive_pidfd_record(self.theirs.fileno(), custody, frozenset()))
+        custody = acquisition._ReceiveCustody()
+        socket.send_fds(self.ours, [b"record"], [self.read])
+        with patch.object(acquisition, "_filesystem_magic", return_value=acquisition._PIDFS_MAGIC):
+            self.assertIsNone(self.native.receive_pidfd_record(
+                self.theirs.fileno(), custody, frozenset({self.read})))
+        with patch.object(acquisition, "_valid_received_pidfd", side_effect=OSError()):
+            socket.send_fds(self.ours, [b"record"], [self.read])
+            self.assertIsNone(self.native.receive_pidfd_record(
+                self.theirs.fileno(), acquisition._ReceiveCustody(), frozenset()))
+
+    def test_each_parse_refusal_retires_its_exposed_rights(self):
+        """The pidfd reader's copied parse rules, each refusing on its own with no record."""
+        fd = self.theirs.fileno()
+        spare = os.dup(self.read)
+        self.addCleanup(lambda: _closed(spare) or os.close(spare))
+
+        def read(count=7, control_length=None, flags=0, name=0, name_length=0, rights=(), ancillary=True):
+            def receive(_fd, record, _flags):
+                header = ctypes.cast(record, ctypes.POINTER(acquisition._MessageHeader)).contents
+                if control_length is not None:
+                    header.control_length = control_length
+                header.flags, header.name, header.name_length = flags, name, name_length
+                return count
+
+            def collect(_control, exposed):
+                exposed.extend(rights)
+                return ancillary
+
+            return receive, collect
+
+        cases = {
+            "control beyond the buffer": read(control_length=acquisition._CONTROL_SPACE + 1),
+            "out of range right": read(rights=(-1,)),
+            "protected right": read(rights=(fd,)),
+            "duplicate right": read(rights=(spare, spare)),
+            "unsupported control": read(ancillary=False),
+            "truncated flag": read(flags=socket.MSG_TRUNC),
+            "named": read(name=1),
+            "name length": read(name_length=1),
+            "empty payload": read(count=0),
+            "full payload": read(count=acquisition._CONTROL_RECORD_MAX + 1),
+        }
+        for case, (receive, collect) in cases.items():
+            with self.subTest(case=case):
+                custody = acquisition._ReceiveCustody()
+                with patch.object(self.native, "_recvmsg", side_effect=receive), \
+                        patch.object(acquisition, "_collect_rights", side_effect=collect):
+                    self.assertIsNone(self.native.receive_pidfd_record(fd, custody, frozenset()))
+                self.assertIsNone(custody.record)
+                self.assertFalse(_closed(fd))
+                if case == "duplicate right":
+                    # The first copy is closed once, and the repeat quarantines.
+                    self.assertTrue(_closed(spare) and custody.quarantined)
+        self.assertFalse(_closed(self.read))
+
+    def test_interruption_after_the_record_is_held_closes_its_right_once(self):
+        class Custody(acquisition._ReceiveCustody):
+            __slots__ = ()
+
+            def __setattr__(self, name, value):
+                super().__setattr__(name, value)
+                if name == "record" and value is not None:
+                    raise _Interrupt("after the record is held")
+
+        closes = _Closes(self)
+        for nested in (False, True):
+            with self.subTest(nested=nested), ExitStack() as stack:
+                socket.send_fds(self.ours, [b"record"], [self.read])
+                custody = Custody()
+                closes.numbers.clear()
+                before = _fd_count()
+                stack.enter_context(patch.object(acquisition, "_filesystem_magic", return_value=acquisition._PIDFS_MAGIC))
+                if nested:
+                    # A second interruption inside the handler, after the close, is absorbed.
+                    stack.enter_context(patch.object(acquisition, "_retire_exposed", side_effect=_Interrupt("nested")))
+                with self.assertRaises(_Interrupt) as caught:
+                    self.native.receive_pidfd_record(self.theirs.fileno(), custody, frozenset())
+                self.assertEqual(str(caught.exception), "after the record is held")
+                self.assertTrue(custody.quarantined)
+                self.assertEqual(len(closes.numbers), 1)
+                self.assertIsNone(custody.record)
+                self.assertEqual(_fd_count(), before)
+                self.assertNotIn(self.read, closes.numbers)
+
+
+def _peek(sock):
+    try:
+        return sock.recv(4096, socket.MSG_DONTWAIT | socket.MSG_PEEK)
+    except BlockingIOError:
+        return None

@@ -1206,11 +1206,32 @@ _RPC_LAYOUTS = {layout.labels[0][1]: layout for layout in (
         "request_nonce", "spent_boottime_ns", "spend_until_boottime_ns"), 1024),
     _rpc_layout("spent_ack", _TO_ISSUER, ("received_boottime_ns", "spent_receipt_sha256"), 1024),
     _rpc_layout("refused", _TO_ISSUER, ("request_kind",), 1024),
+    # B3a: the creation handoff. HELD alone carries one right, the child pidfd.
+    _rpc_layout("create_held", _TO_MANAGER, ("seal_sha256",), 1024),
+    _rpc_layout("held", _TO_ISSUER, (
+        "child_pidfs_device", "child_pidfs_inode", "arm_id_sha256", "arm_expiry_boottime_ns", "placement_sha256"),
+        1024),
+    _rpc_layout("release_exec", _TO_MANAGER, ("registration_sha256",), 1024),
+    _rpc_layout("released", _TO_ISSUER, ("registration_sha256", "released_boottime_ns"), 1024),
 )}
 # One reply per issuer request. Nothing else follows START from the manager.
-_RPC_REPLIES = {"confirm": ("confirmed", "refused"), "consumed": ("spent_ack", "refused")}
+_RPC_REPLIES = {
+    "confirm": ("confirmed", "refused"), "consumed": ("spent_ack", "refused"),
+    "create_held": ("held", "refused"), "release_exec": ("released", "refused"),
+}
 # What each side may receive while it owes or awaits nothing.
-_RPC_INBOUND = {"manager": ("listening", "confirm", "consumed"), "issuer": ("relinquished", "start")}
+_RPC_INBOUND = {
+    "manager": ("listening", "confirm", "consumed", "create_held", "release_exec"),
+    "issuer": ("relinquished", "start"),
+}
+_SEAL_FIELDS = ("snapshot_sha256", "render_sha256", "input_epoch_sha256", "intent_sha256")
+_REGISTRATION_FIELDS = (
+    "service_epoch_sha256", "association_ordinal", "arm_id_sha256", "child_pidfs_device", "child_pidfs_inode",
+    "arm_expiry_boottime_ns", "placement_sha256", "seal_sha256", "enrollment_sha256",
+)
+_NO_ENROLLMENT = "0" * 64
+# Disposal has not yet read the record's identity. Never None and never an int.
+_UNREAD = object()
 
 
 def _snapshot_commitment(snapshot):
@@ -1218,6 +1239,63 @@ def _snapshot_commitment(snapshot):
     entry._record(snapshot, entry._InvocationSnapshot)
     values = {name: getattr(snapshot, name) for name in _SNAPSHOT_FIELDS}
     return entry._commitment(b"manager rpc snapshot", _SNAPSHOT_FIELDS, values)
+
+
+def _seal_commitment(seal):
+    """The seal each side computes on its own. It detects divergence and is not a MAC."""
+    entry._record(seal, entry._InvocationSeal)
+    display = seal.display
+    entry._record(display, entry._InvocationDisplay)
+    _check(type(display.intent_record) is bytes)
+    values = dict(snapshot_sha256=_snapshot_commitment(seal.snapshot), render_sha256=_digest(display.render_sha256),
+                  input_epoch_sha256=_digest(display.input_epoch_sha256),
+                  intent_sha256=sha256(display.intent_record).hexdigest())
+    return entry._commitment(b"manager rpc seal", _SEAL_FIELDS, values)
+
+
+def _registration_commitment(arm, placement, seal_sha256, enrollment):
+    """The registration each side computes from its own arm, placement, seal and enrollment terms."""
+    entry._record(arm, _Arm)
+    device, inode = _pair(arm.child_pidfs)
+    _check(enrollment is None or type(enrollment) is bytes)
+    values = dict(service_epoch_sha256=_digest(arm.epoch), association_ordinal=_number(arm.ordinal),
+                  arm_id_sha256=_digest(arm.arm_id), child_pidfs_device=device, child_pidfs_inode=inode,
+                  arm_expiry_boottime_ns=_number(arm.expires), placement_sha256=_digest(placement),
+                  seal_sha256=_digest(seal_sha256),
+                  enrollment_sha256=_NO_ENROLLMENT if enrollment is None else sha256(enrollment).hexdigest())
+    return entry._commitment(b"manager rpc registration", _REGISTRATION_FIELDS, values)
+
+
+def _dispose_held(custody, creation):
+    """Dispose of a received pidfd held by the record or the sink. Never closes one number twice.
+
+    No number is closed while another holder may still name it. Step 2 runs only once the
+    sink's holder is actually clear. Step 3 closes the sink's number only when the record's
+    identity was actually read, which implies that clear, and differs from it. Otherwise the
+    number stays open under the quarantined custody, with no closure claimed, and a later call
+    may close it once.
+    """
+    taken = None
+    closed = _UNREAD
+    try:
+        taken, creation.pidfd = creation.pidfd, None
+    except BaseException:
+        custody.quarantine()
+    try:
+        if creation.pidfd is None:
+            record = custody.record
+            if record is None:
+                closed = None
+            else:
+                closed = record.unadopted_fd()
+                record.close_unclaimed()
+    except BaseException:
+        custody.quarantine()
+    try:
+        if taken is not None and closed is not _UNREAD and taken != closed:
+            entry._close_raw(taken, custody)
+    except BaseException:
+        custody.quarantine()
 
 
 def _rpc_socket(handle):
@@ -1283,6 +1361,17 @@ class _RpcEnd:
     def send(self, kind, values, limit):
         """A failure before the native send is known. Any later failure is an uncertain attempt."""
         self._own()
+        # HELD carries the child pidfd and has its own rights-bearing path.
+        _check(kind != "held")
+        self._send(kind, values, limit, None)
+
+    def send_with_right(self, kind, values, limit, right_fd):
+        """HELD only: the same send, with exactly one SCM_RIGHTS descriptor."""
+        self._own()
+        _check(kind == "held")
+        self._send(kind, values, limit, right_fd)
+
+    def _send(self, kind, values, limit, right_fd):
         layout = _RPC_LAYOUTS[kind]
         _check(layout.labels[1][1] == self._send_phase)
         self._permit(kind)
@@ -1291,7 +1380,10 @@ class _RpcEnd:
         self._sample(limit)
         # The end closes before the attempt and reopens only after a definite, timely send.
         self.closed = True
-        _check(self._native.send_record(self._fd, raw) is True)
+        if right_fd is None:
+            _check(self._native.send_record(self._fd, raw) is True)
+        else:
+            _check(self._native.send_record_with_right(self._fd, raw, right_fd) is True)
         self._sample(limit)
         self._next += 1
         # The issuer now awaits exactly one reply. The manager has answered what it owed.
@@ -1321,6 +1413,8 @@ class _RpcEnd:
     def receive(self, kinds, limit):
         """One whole record of an expected kind, or the end closes for the generation."""
         self._own()
+        # HELD is received only through receive_held, which keeps its right.
+        _check(self.owed != "create_held")
         self._expect(kinds)
         self.closed = True
         before = self._sample(limit)
@@ -1342,6 +1436,38 @@ class _RpcEnd:
         self.closed = False
         return decoded
 
+    def receive_held(self, limit, verify, custody):
+        """HELD with exactly one pidfd, or REFUSED with none. Every check runs before adoption.
+
+        The caller owns the custody. Any right stays reachable through custody.record, and the
+        caller's guard disposes of it on every exit. This never adopts.
+        """
+        _check(self.owed == "create_held")
+        self._own()
+        kinds = _RPC_REPLIES["create_held"]
+        self._expect(kinds)
+        self.closed = True
+        before = self._sample(limit)
+        remaining = entry._remaining_poll_ms(before, limit)
+        _check(remaining is not None)
+        watched = ((self._fd, select.POLLIN), *((fd, select.POLLIN) for fd in self._witnesses))
+        quiet = (0,) * len(self._witnesses)
+        _check(self._native.poll_once(watched, remaining) == (select.POLLIN, *quiet))
+        record = self._native.receive_pidfd_record(self._fd, custody, frozenset(self._witnesses))
+        _check(record is not None and not custody.quarantined)
+        # Pairing: HELD has exactly one pidfd and REFUSED has none.
+        held = entry._decode_wire(_RPC_LAYOUTS["held"], record.payload) is not None
+        _check(held is (record.unadopted_fd() is not None))
+        decoded = self._decode(record.payload, kinds)
+        _check(self._native.poll_once(watched, 0) == (0, *quiet))
+        if held:
+            verify(decoded, record)
+        self._sample(limit)
+        self._next += 1
+        self.owed = None
+        self.closed = False
+        return decoded, record
+
     def _decode(self, payload, kinds):
         decoded = [entry._decode_wire(_RPC_LAYOUTS[kind], payload) for kind in kinds]
         matches = [record for record in decoded if record is not None]
@@ -1362,9 +1488,36 @@ class _RpcEnd:
         self.send(kind, values, limit)
         return self.receive(_RPC_REPLIES[kind], limit)
 
+    def create_held_request(self, seal_sha256, cutoff, verify, custody, creation):
+        """Issuer CREATE_HELD. The caller owns the custody and the creation sink."""
+        _check(self.side == "issuer" and self.stage == "started")
+        self.stage = "creating"
+        self.send("create_held", dict(seal_sha256=seal_sha256), cutoff)
+        try:
+            decoded, record = self.receive_held(cutoff, verify, custody)
+            _check(decoded["kind"] == "held")
+            _check(record.adopt_pidfd(creation) is True)
+            self.stage = "held"
+        except BaseException as error:
+            if not isinstance(error, Exception):
+                custody.quarantine()
+            _dispose_held(custody, creation)
+            self.closed = True
+            raise
+        return decoded
+
+    def release_exec_request(self, registration_sha256, cutoff):
+        """Issuer RELEASE_EXEC, after the issuer's own single consumption."""
+        _check(self.stage == "held")
+        self.stage = "releasing"
+        reply = self._request("release_exec", dict(registration_sha256=registration_sha256), cutoff)
+        _check(reply["kind"] == "released")
+        self.stage = "released"
+        return reply
+
     def confirm_action(self, raw, connection, peer, matched, action, cutoff):
         """Issuer CONFIRM. Plain values only, bounded by the caller's D."""
-        _check(self.stage == "started" and type(raw) is bytes and raw.isascii())
+        _check(self.stage == "released" and type(raw) is bytes and raw.isascii())
         self.stage = "confirming"
         reply = self._request("confirm", dict(
             bootstrap_request=raw.decode("ascii"), connection_sha256=connection, peer_sha256=peer,
@@ -1386,6 +1539,149 @@ class _RpcEnd:
         _check(reply["kind"] == "spent_ack")
         self.stage = "spent"
         return reply["received_boottime_ns"], reply["spent_receipt_sha256"]
+
+
+class _IssuerCreation:
+    """The issuer's observation-only record of the manager's held child. Never signals or waits."""
+
+    __slots__ = ("handle", "pidfd", "pidfs", "arm", "placement")
+
+    def __init__(self, handle):
+        self.handle = handle
+        self.pidfd = self.pidfs = self.arm = self.placement = None
+
+
+class _IssuerCreationPort:
+    """The issuer's supervisor for one association: creation and release over manager_rpc.
+
+    It owns the received pidfd's custody from before CREATE_HELD is sent. The manager stays
+    the sole creator, releaser and consuming waiter. B3c and B4 operations refuse here.
+    """
+
+    def __init__(self, end, snapshot, epoch, ordinal, owner):
+        _check(owner is current_thread() and type(end) is _RpcEnd and end.side == "issuer")
+        entry._record(snapshot, entry._InvocationSnapshot)
+        _check(end.association is not None and epoch == end.epoch)
+        _check(ordinal == end.association[1] == snapshot.event_ordinal)
+        self.end, self.snapshot, self.epoch, self.ordinal = end, snapshot, epoch, ordinal
+        self.owner, self.creator = owner, os.getpid()
+        self._ledger = self._custody = self._seal = self._seal_sha256 = self._observed = None
+        self.child = self.registration = self.creation = self.ack = None
+        self.phase = "empty"
+        self.last = snapshot.submitted_ns
+        self.bootstrap = min(self.last + entry._ACQUISITION_NS, snapshot.authority_expiry_ns)
+        self.cutoff = self.bootstrap
+        # The local pin is the port's own fstat and poll. There is no kernel port here.
+        self.kernel = self
+
+    @property
+    def creation_pidfs(self):
+        return self.creation.pidfs
+
+    def bind_ledger(self, ledger):
+        _check(self.owner is current_thread() and self.creator == os.getpid())
+        _check(type(ledger) is _RegistrationLedger and ledger._supervisor is self and self._ledger is None)
+        self._ledger = ledger
+
+    def _own(self, phase):
+        _check(self.owner is current_thread() and self.creator == os.getpid() and self.phase == phase)
+
+    def _now(self):
+        now = entry._positive_ns(entry._boottime())
+        _check(self.last <= now < self.cutoff)
+        self.last = now
+        return now
+
+    def create_held(self, cell, seal, argv, cutoff):
+        """H1 and H3. The received right is disposed of on every exit before phase held."""
+        self._own("empty")
+        _check(self._ledger is not None and cell is self.snapshot.cell and seal.snapshot is self.snapshot)
+        _check(type(argv) is tuple and not argv and type(cutoff) is int and cutoff == self.bootstrap == self.cutoff)
+        self.phase = "creating"
+        self._seal, self._seal_sha256 = seal, _seal_commitment(seal)
+        custody = self._custody = entry._ReceiveCustody()
+        creation = self.creation = _IssuerCreation(entry._CreationHandle())
+        try:
+            decoded = self.end.create_held_request(
+                self._seal_sha256, self.cutoff, self._verify_held, custody, creation)
+            arm = _Arm(self.epoch, self.ordinal, self._observed, decoded["arm_id_sha256"],
+                       decoded["arm_expiry_boottime_ns"])
+            creation.pidfs, creation.arm, creation.placement = self._observed, arm, decoded["placement_sha256"]
+            self.child = entry._HeldChild(seal, creation.handle)
+            self.registration = arm
+            self.cutoff = min(self.bootstrap, arm.expires)
+            self.phase = "held"
+        except BaseException as error:
+            if not isinstance(error, Exception):
+                custody.quarantine()
+            _dispose_held(custody, creation)
+            raise
+        return self.child
+
+    def _verify_held(self, decoded, record):
+        """H3 on the still-unadopted fd: identity, not yet readable, and a live arm."""
+        fd = record.unadopted_fd()
+        _check(entry._native_fd(fd))
+        info = os.fstat(fd)
+        observed = (info.st_dev, info.st_ino)
+        _check(observed == (decoded["child_pidfs_device"], decoded["child_pidfs_inode"]))
+        _check(self.end._native.poll_once(((fd, select.POLLIN),), 0) == (0,))
+        _check(self._now() < decoded["arm_expiry_boottime_ns"])
+        self._observed = observed
+
+    def pinned_creation(self, pidfd):
+        """A local fstat and poll, used only outside the fence. The port's creation or a refusal."""
+        creation = self.creation
+        _check(type(creation) is _IssuerCreation and creation.pidfd is not None and pidfd == creation.pidfd)
+        info = os.fstat(pidfd)
+        _check((info.st_dev, info.st_ino) == creation.pidfs)
+        _check(self.end._native.poll_once(((pidfd, select.POLLIN),), 0) == (0,))
+        return creation
+
+    def release_exec(self, child, ack, cutoff):
+        """H5 and H7. One consumption, before the send and outside the fence. No retry."""
+        self._own("held")
+        _check(child is self.child and type(cutoff) is int and cutoff == self.bootstrap)
+        entry._record(ack, entry._RegistrationAck)
+        ack.verify(child)
+        _check(self.pinned_creation(self.creation.pidfd) is self.creation)
+        self.phase = "releasing"
+        ledger = self._ledger
+        enrollment = None if ledger._profile is None else ledger._enrollment.commitment()
+        _check(ledger.consume_registration(child, ack, enrollment=enrollment) is ack)
+        registration = _registration_commitment(
+            self.registration, self.creation.placement, self._seal_sha256, enrollment)
+        first = self._now()
+        reply = self.end.release_exec_request(registration, self.cutoff)
+        last = self._now()
+        _check(reply["registration_sha256"] == registration)
+        _check(first <= reply["released_boottime_ns"] <= last)
+        self.ack = ack
+        self.phase = "released"
+        return True
+
+    def held(self, child, handle):
+        """Local attributes only. No syscall, so it is safe under the issuer fence."""
+        _check(self.creator == os.getpid() and self.owner is current_thread() and self.phase == "released")
+        _check(child is self.child and handle is self.creation.handle and child.creation_handle is handle)
+        self.ack.verify(child)
+        return True
+
+    @property
+    def reap(self):
+        _check(False)  # B4: reaping stays with the manager.
+
+    def spend_held(self, wire):
+        _check(False)  # B3c
+
+    def spend_current(self, wire):
+        _check(False)  # B3c
+
+    def retire(self, *args):
+        _check(False)  # B3c
+
+    def dispose_unmatched(self, *args):
+        _check(False)  # B3c
 
 
 @dataclass(frozen=True, slots=True, repr=False, eq=False)

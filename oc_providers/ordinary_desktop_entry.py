@@ -2903,19 +2903,36 @@ class _InteractiveClientSession:
 
         The pending record goes first, so a RESIZE keeps its priority over a picker CR held behind
         it. The held CR follows. No reset ACK can overtake either one. A reset that is already
-        decided passes composer_resize=False: a resize from then on is reported only by its ACK."""
-        self._send_pending_before_barrier(composer_resize)
-        if self._deferred_cr is not None:
-            self._pending_out = self._deferred_cr
-            self._deferred_cr = None
+        decided passes composer_resize=False: a resize from then on is reported only by its ACK.
+        In the picker the drain keeps the picker rule: the newest size is reported before the CR."""
+        while self._pending_out is not None or self._deferred_cr is not None:
+            if self._pending_out is None:
+                self._pending_out = self._deferred_cr
+                self._deferred_cr = None
             self._send_pending_before_barrier(composer_resize)
 
+    def _picker_barrier_record(self, pending: _PendingOutbound) -> _PendingOutbound:
+        """Apply the picker resize rule to a record held at a barrier, before each send attempt.
+
+        A held RESIZE is refreshed to the newest latched size. A qualifying CR waits behind a
+        new RESIZE whenever the latch or the live size says one is needed, including on a retry."""
+        if self._phase != PHASE_PICKER or self._composer_reset_seen or self._exit_reset_done:
+            return pending
+        if pending.kind == "resize":
+            return self._refresh_pending_picker_resize(pending)
+        if not (pending.is_qualifying_cr and self._resize_needed()):
+            return pending
+        _require(self._deferred_cr is None)
+        self._deferred_cr = pending
+        return self._hold_newest_picker_resize()
+
     def _send_pending_before_barrier(self, composer_resize: bool) -> None:
-        while self._pending_out is not None:
+        # Called only with a held record; it returns once that record (or its RESIZE) is sent.
+        while True:
             self._check_live()
             if composer_resize:
                 self._enforce_composer_resize()
-            pending = self._pending_out
+            pending = self._picker_barrier_record(self._pending_out)
             if self._channel.try_send_interactive(pending.data):
                 if pending.kind == "resize" and pending.size is not None:
                     self._last_reported_size = pending.size
@@ -2956,6 +2973,10 @@ class _InteractiveClientSession:
     def _refresh_pending_picker_resize(self, pending: _PendingOutbound) -> _PendingOutbound:
         if not self._signals.resize_latched():
             return pending
+        return self._hold_newest_picker_resize()
+
+    def _hold_newest_picker_resize(self) -> _PendingOutbound:
+        """Hold a RESIZE for the newest size. Clear before sampling, so a newer SIGWINCH survives."""
         self._signals.clear_winch_pending()
         rows, cols = self._terminal.sample_winsize()
         refreshed = _PendingOutbound(

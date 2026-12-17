@@ -228,7 +228,7 @@ class _ManagerGeneration:
                       submitted_boottime_ns=association.submitted,
                       authority_expiry_boottime_ns=snapshot.authority_expiry_ns,
                       snapshot_sha256=status._snapshot_commitment(snapshot))
-        slot = self.slot = _ManagerSlot(end, association, nonce, ordinal)
+        slot = self.slot = _ManagerSlot(end, association, nonce, ordinal, self._call)
         end.association = (nonce, ordinal)
         try:
             association.clock.sample()
@@ -255,9 +255,14 @@ class _ManagerGeneration:
 class _ManagerSlot:
     """The one retained association on the manager's rpc end. Replies only, never routes by payload."""
 
-    def __init__(self, end, association, nonce, ordinal):
+    # One request per stage, in B2 r3 section 3.3's order, then B3a's creation stages first.
+    _SERVED = {"started": "create_held", "held": "release_exec", "released": "confirm", "confirmed": "consumed"}
+
+    def __init__(self, end, association, nonce, ordinal, call):
         self.end, self.association = end, association
         self.nonce, self.ordinal = nonce, ordinal
+        # The manager generation's bracketed custody call, for the placement attestation (B4).
+        self.call = call
         self.stage = "started"
         self.terminal = False
 
@@ -268,19 +273,77 @@ class _ManagerSlot:
 
     def serve_one(self):
         link = self.association
-        _check(not self.terminal and self.stage in ("started", "confirmed"))
+        _check(not self.terminal and self.stage in self._SERVED)
         _check(link.owner is current_thread() and link.creator == os.getpid())
         _check(self.end.association == (self.nonce, self.ordinal))
         limit = self._limit()
-        kind = "confirm" if self.stage == "started" else "consumed"
+        kind = self._SERVED[self.stage]
         try:
             request = self.end.receive((kind,), limit)
         except BaseException:
             self._terminal()
             raise
-        if kind == "confirm":
-            return self._confirm(request, limit)
-        return self._consume(request, limit)
+        handler = {"create_held": self._create, "release_exec": self._release,
+                   "confirm": self._confirm, "consumed": self._consume}[kind]
+        return handler(request, limit)
+
+    def _create(self, request, limit):
+        """H2: the unchanged create_held, then HELD with the manager's pidfd as its one right."""
+        link = self.association
+        try:
+            _check(link.phase == "acknowledged")
+            supervisor = link.supervisor
+            _check(type(supervisor) is _ChildSupervisor and supervisor.snapshot is link.snapshot)
+            _check(supervisor.phase == "empty")
+            seal = entry._InvocationSeal(link.snapshot, link.display)
+            _check(status._seal_commitment(seal) == request["seal_sha256"])
+            supervisor.create_held(link.snapshot.cell, seal, (), supervisor.cutoff)
+            creation = supervisor.creation
+            supervisor.record_placement(self.call("attest_placement", creation))
+            arm = creation.arm
+            device, inode = status._pair(arm.child_pidfs)
+            values = dict(child_pidfs_device=device, child_pidfs_inode=inode, arm_id_sha256=arm.arm_id,
+                          arm_expiry_boottime_ns=arm.expires, placement_sha256=supervisor.placement_sha256)
+            send_limit = self._limit()
+            # The last step before the send: the right's identity is still the original creation.
+            supervisor._verify_pin()
+        except BaseException as error:
+            self._refuse("create_held", limit, error)
+            raise
+        try:
+            self.end.send_with_right("held", values, send_limit, creation.pidfd)
+        except BaseException:
+            self._terminal()
+            raise
+        self.stage = "held"
+        return "held"
+
+    def _release(self, request, limit):
+        """H6: the extracted release body, with the issuer's registration checked before consuming."""
+        link = self.association
+        supervisor = link.supervisor
+        try:
+            _check(type(supervisor) is _ChildSupervisor and supervisor.phase == "held")
+            snapshot, child = link.snapshot, supervisor.child
+            own_ack = entry._RegistrationAck(snapshot.cell, snapshot.issuer_generation, supervisor.creation.arm.ordinal,
+                                             child.seal, child, child.creation_handle)
+            supervisor.release_held_remote(child, own_ack, request["registration_sha256"], supervisor.bootstrap)
+            values = dict(registration_sha256=request["registration_sha256"],
+                          released_boottime_ns=supervisor.last)
+        except BaseException as error:
+            # Once kernel.release may have run, no record follows (B2 I7).
+            if type(supervisor) is _ChildSupervisor and supervisor.release_floor_ns is not None:
+                self._terminal()
+            else:
+                self._refuse("release_exec", limit, error)
+            raise
+        try:
+            self.end.send("released", values, self._limit())
+        except BaseException:
+            self._terminal()
+            raise
+        self.stage = "released"
+        return "released"
 
     def _terminal(self):
         # A failed or skipped reply closes the end, so no reply stays owed on it (B2 I4, I7).
@@ -571,6 +634,7 @@ class _ChildSupervisor:
         self._wait_receipt = None
         self.disposal_started = self.disposed = False
         self.release_floor_ns = self._spend_server = None
+        self.placement_sha256 = None
         self.phase = "empty"
         self.last = snapshot.submitted_ns
         self.bootstrap = min(self.last + entry._ACQUISITION_NS, snapshot.authority_expiry_ns)
@@ -624,7 +688,27 @@ class _ChildSupervisor:
         self.phase = "held"
         return self.child
 
+    def record_placement(self, placement):
+        """The attested placement of the held child, recorded once before HELD is sent (B3a H2)."""
+        _check(self.owner is current_thread() and self.phase == "held" and self.placement_sha256 is None)
+        self.placement_sha256 = status._digest(placement)
+
     def release_exec(self, child, ack, cutoff):
+        return self._release(child, ack, cutoff, self.kernel.consume_registration)
+
+    def release_held_remote(self, child, ack, registration_sha256, cutoff):
+        """H6: the same release body. Its consume checks the issuer's registration and returns ack."""
+        own_seal = status._seal_commitment(child.seal)
+
+        def consume(creation, held, own_ack, limit, *, enrollment=None):
+            expected = status._registration_commitment(
+                creation.arm, self.placement_sha256, own_seal, enrollment)
+            _check(registration_sha256 == expected)
+            return own_ack
+
+        return self._release(child, ack, cutoff, consume)
+
+    def _release(self, child, ack, cutoff, consume):
         _check(self.owner is current_thread() and self.phase == "held")
         self.phase = "releasing"
         _check(child is self.child and type(cutoff) is int and cutoff == self.bootstrap)
@@ -635,11 +719,11 @@ class _ChildSupervisor:
         args = self.creation, child, ack, self.cutoff
         _check(getattr(self.kernel, "foreground_policy", None) is self._profile)
         if self._profile is None:
-            _check(self.kernel.consume_registration(*args) is ack)
+            _check(consume(*args) is ack)
         else:
             self._enrollment = self._resolve_enrollment()
             self._verify_pin()
-            _check(self.kernel.consume_registration(*args, enrollment=self._enrollment.commitment()) is ack)
+            _check(consume(*args, enrollment=self._enrollment.commitment()) is ack)
             self._verify_pin()
             _check(self._enrollment == self._resolve_enrollment())
         self.ack = ack

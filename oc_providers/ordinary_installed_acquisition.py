@@ -7,6 +7,7 @@ from dataclasses import dataclass, fields as dataclass_fields
 import ctypes
 from enum import Enum, auto
 import errno
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -76,6 +77,9 @@ _PEER_CREDENTIALS = Struct("@iII")
 _SO_PEERSEC = 31  # Linux SOL_SOCKET, including Python builds that omit the symbol.
 _PROC_READ_MAX = 4096
 _PROC_SUPER_MAGIC = 0x9FA0
+_PIDFS_MAGIC = 0x50494446
+# PIDFD_THREAD shares the O_EXCL bit in the pidfd file status flags.
+_PIDFD_THREAD = os.O_EXCL
 
 _LINEAGE = (
     "request_nonce", "request_sha256", "grant_sha256", "attempt_id",
@@ -89,7 +93,10 @@ _FENCE = (
     "send_fence_id", "data_socket_device", "data_socket_inode", "invocation_sha256", "intent_sha256",
 )
 _TRANSFER_RECEIPT = (*_LINEAGE, "send_fence_sha256", "receipt_attempt_id", "receipt_approval_sha256")
-_DEVICE_FIELDS = {"data_socket_device", "client_endpoint_device", "issuer_data_peer_device", "server_socket_device"}
+_DEVICE_FIELDS = {
+    "data_socket_device", "client_endpoint_device", "issuer_data_peer_device", "server_socket_device",
+    "child_pidfs_device",
+}
 _POSITIVE_INTEGER_FIELDS = {
     "deadline_boottime_ns", "data_socket_inode", "state_sequence", "lease_deadline_boottime_ns",
     "expected_state_sequence", "sent_boottime_ns", "evaluated_boottime_ns", "consumed_at_boottime_ns",
@@ -99,6 +106,8 @@ _POSITIVE_INTEGER_FIELDS = {
     "rpc_sequence", "association_ordinal", "submitted_boottime_ns", "authority_expiry_boottime_ns",
     "matched_boottime_ns", "arm_expiry_boottime_ns", "policy_version", "spent_boottime_ns",
     "spend_until_boottime_ns", "received_boottime_ns", "server_socket_inode",
+    # Manager RPC creation records (B3a).
+    "child_pidfs_inode", "released_boottime_ns",
 }
 _NONCE_FIELDS = {"request_nonce", "challenge_nonce", "association_nonce"}
 _STOP_REASONS = {
@@ -766,6 +775,33 @@ class _ReceivedRecord:
             if self._custody.record is self:
                 self._custody.record = None
 
+    def unadopted_fd(self) -> int | None:
+        """Read-only: the still-unadopted descriptor number, if any. No arm, transfer or close."""
+        return self._raw_fd
+
+    def adopt_pidfd(self, sink) -> bool:
+        """Move one received pidfd into its sink.
+
+        A normal exit leaves exactly one holder. An interruption quarantines the custody, and a
+        nested interruption inside its handler may leave both holders naming the same number.
+        The caller's disposal then closes that number once.
+        """
+        fd = self._raw_fd
+        if fd is None or sink.pidfd is not None or not self._custody.arm(self):
+            return False
+        try:
+            sink.pidfd = fd
+            self._raw_fd = None
+            self._custody.record = None
+            self._custody.settled()
+        except BaseException as interruption:
+            self._custody.quarantine()
+            if self._raw_fd is not None:
+                sink.pidfd = None
+            interruption.__suppress_context__ = True
+            raise
+        return True
+
     def adopt(self) -> socket.socket | None:
         fd = self._raw_fd
         if fd is None or not self._custody.arm(self):
@@ -848,6 +884,27 @@ def _valid_received_fd(fd: int, protected: frozenset[int]) -> bool:
     return stat.S_ISSOCK(info.st_mode) and not any(os.path.samestat(info, os.fstat(owner)) for owner in protected)
 
 
+def _filesystem_magic(fd: int) -> int | None:
+    # The x86-64 glibc structure begins with the filesystem type (a native long).
+    fstatfs = ctypes.CDLL("libc.so.6", use_errno=True).fstatfs
+    fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
+    fstatfs.restype = ctypes.c_int
+    fields = (ctypes.c_long * 32)()
+    return fields[0] if fstatfs(fd, ctypes.byref(fields)) == 0 else None
+
+
+def _status_flags(fd: int) -> int:
+    return fcntl.fcntl(fd, fcntl.F_GETFL)
+
+
+def _valid_received_pidfd(fd: int, protected: frozenset[int]) -> bool:
+    """One process pidfd: not inheritable, on pidfs, not PIDFD_THREAD, not a protected alias."""
+    if os.get_inheritable(fd) or _filesystem_magic(fd) != _PIDFS_MAGIC or _status_flags(fd) & _PIDFD_THREAD:
+        return False
+    info = os.fstat(fd)
+    return not any(os.path.samestat(info, os.fstat(owner)) for owner in protected)
+
+
 def _native_fd(fd: object) -> bool:
     return type(fd) is int and 0 <= fd <= _INT_MAX
 
@@ -855,7 +912,9 @@ def _native_fd(fd: object) -> bool:
 class _ControlNative:
     """Linux I/O primitives that make exactly one kernel call per operation."""
 
-    __slots__ = ("_send", "_recvmsg", "_poll", "_eventfd", "_read", "_write", "_statx", "_connect", "_fstatfs")
+    __slots__ = (
+        "_send", "_recvmsg", "_poll", "_eventfd", "_read", "_write", "_statx", "_connect", "_fstatfs", "_sendmsg",
+    )
 
     def __init__(self):
         self._send, self._recvmsg = _native_calls()
@@ -885,11 +944,32 @@ class _ControlNative:
         self._fstatfs = libc.fstatfs
         self._fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
         self._fstatfs.restype = ctypes.c_int
+        self._sendmsg = libc.sendmsg
+        self._sendmsg.argtypes = (ctypes.c_int, ctypes.POINTER(_MessageHeader), ctypes.c_int)
+        self._sendmsg.restype = ctypes.c_ssize_t
 
     def send_record(self, fd: int, raw: bytes) -> bool:
         if not _native_fd(fd) or type(raw) is not bytes or not 0 < len(raw) <= _CONTROL_RECORD_MAX:
             return False
         result = self._send(fd, raw, len(raw), socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+        return result == len(raw)
+
+    def send_record_with_right(self, fd: int, raw: bytes, right_fd: int) -> bool:
+        """One sendmsg carrying exactly one SCM_RIGHTS descriptor. Only the full length succeeds."""
+        if (
+            not _native_fd(fd) or not _native_fd(right_fd) or right_fd == fd
+            or type(raw) is not bytes or not 0 < len(raw) <= _CONTROL_RECORD_MAX
+        ):
+            return False
+        payload = ctypes.create_string_buffer(raw, len(raw))
+        control = ctypes.create_string_buffer(socket.CMSG_SPACE(_NATIVE_FD.size))
+        _CMSG_HEADER.pack_into(control, 0, socket.CMSG_LEN(_NATIVE_FD.size), socket.SOL_SOCKET, socket.SCM_RIGHTS)
+        _NATIVE_FD.pack_into(control, _CMSG_HEADER.size, right_fd)
+        iov = _Iovec(ctypes.addressof(payload), len(raw))
+        header = _MessageHeader(
+            iov=ctypes.pointer(iov), iov_length=1, control=ctypes.addressof(control), control_length=len(control),
+        )
+        result = self._sendmsg(fd, ctypes.byref(header), socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
         return result == len(raw)
 
     def poll_once(self, watched: tuple[tuple[int, int], ...], timeout_ms: int) -> tuple[int, ...] | None:
@@ -1015,6 +1095,68 @@ class _ControlNative:
             return None
         record = _ReceivedRecord(payload.raw[:count], received_fd, custody)
         if grant:
+            custody.record = record
+        exposed.clear()
+        return record
+
+    def receive_pidfd_record(
+        self, fd: int, custody: _ReceiveCustody, known_fds: frozenset[int],
+    ) -> _ReceivedRecord | None:
+        """receive_record's rules, accepting zero or one right, which must be a process pidfd."""
+        if not _native_fd(fd) or custody.quarantined:
+            return None
+        payload = ctypes.create_string_buffer(_CONTROL_RECORD_MAX + 1)
+        control = ctypes.create_string_buffer(_CONTROL_SPACE)
+        iov = _Iovec(ctypes.addressof(payload), len(payload))
+        header = _MessageHeader(
+            iov=ctypes.pointer(iov), iov_length=1, control=ctypes.addressof(control), control_length=len(control),
+        )
+        protected = known_fds | {0, 1, 2, fd}
+        exposed: list[int] = []
+        if not custody.arm():
+            return None
+        try:
+            record = self._read_pidfd_armed(fd, custody, protected, payload, control, header, exposed)
+        except OSError:
+            record = None
+        except BaseException as interruption:
+            custody.quarantine()
+            with suppress(BaseException):
+                if custody.record is not None:
+                    exposed.clear()
+                    custody.record.close_unclaimed()
+                _retire_exposed(exposed, protected, custody)
+            interruption.__suppress_context__ = True
+            raise
+        _retire_exposed(exposed, protected, custody)
+        if custody.quarantined:
+            custody.quarantine()
+        return record
+
+    def _read_pidfd_armed(self, fd, custody, protected, payload, control, header, exposed):
+        flags = socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC
+        count = self._recvmsg(fd, ctypes.byref(header), flags)
+        if count == -1:
+            custody.settled()
+            return None
+        if count < 0 or header.control_length > len(control):
+            return None
+        ancillary = _collect_rights(control.raw[:header.control_length], exposed)
+        if ancillary is None or any(not 0 <= fd <= _INT_MAX or fd in protected for fd in exposed):
+            return None
+        if len(set(exposed)) != len(exposed):
+            return None
+        allowed = socket.MSG_CMSG_CLOEXEC | socket.MSG_EOR
+        custody.settled()
+        if not ancillary or header.flags & ~allowed or header.name or header.name_length or not 0 < count < len(payload):
+            return None
+        if len(exposed) > 1:
+            return None
+        received_fd = exposed[0] if exposed else None
+        if received_fd is not None and not _valid_received_pidfd(received_fd, protected):
+            return None
+        record = _ReceivedRecord(payload.raw[:count], received_fd, custody)
+        if received_fd is not None:
             custody.record = record
         exposed.clear()
         return record
