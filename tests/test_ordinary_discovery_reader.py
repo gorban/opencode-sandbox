@@ -14652,6 +14652,31 @@ def _closed(fd):
     return False
 
 
+def _pipe_end(fd):
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino, fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+
+
+def _owned_pipe(test):
+    """A pipe whose cleanup is bound to these two descriptors, not to fixture attributes.
+
+    A fixture may run setUp again and replace its attributes. Each cleanup then still closes the
+    descriptors its own setUp made, once each, and only while the number still names the same
+    pipe end, so a number the kernel reused for another file is left alone.
+    """
+    ends = os.pipe2(os.O_CLOEXEC)
+    owned = [(fd, _pipe_end(fd)) for fd in ends]
+
+    def close():
+        for fd, end in owned:
+            with suppress(OSError):
+                if _pipe_end(fd) == end:
+                    os.close(fd)
+
+    test.addCleanup(close)
+    return ends
+
+
 # Absent before B3a: the predecessor run then fails only the tests that use it.
 _REAL_FILESYSTEM_MAGIC = getattr(acquisition, "_filesystem_magic", None)
 
@@ -14681,8 +14706,7 @@ class B3aCreationTests(unittest.TestCase):
         self.ingress = SimpleNamespace(candidate=None, take_registered=self.stop, read_once=self.unexpected,
                                        reconcile=self.reconcile)
         self.manager_end, self.end, self.peers = _rpc_ends(self.g, (_RPC_NONCE, 5))
-        self.read, self.write = os.pipe2(os.O_CLOEXEC)
-        self.addCleanup(self.close_pipe)
+        self.read, self.write = _owned_pipe(self)
         info = os.fstat(self.read)
         self.pidfs = (info.st_dev, info.st_ino)
         self.arm = manager_status._Arm(_STATUS_EPOCH, 5, self.pidfs, "12" * 32, expires)
@@ -14721,11 +14745,6 @@ class B3aCreationTests(unittest.TestCase):
                        patch.object(acquisition, "_filesystem_magic", return_value=acquisition._PIDFS_MAGIC)):
             target.start()
             self.addCleanup(target.stop)
-
-    def close_pipe(self):
-        for fd in (self.read, self.write):
-            with suppress(OSError):
-                os.close(fd)
 
     def creation(self, handle):
         return desktop_manager._Creation(handle, self.process, 42, self.read, self.arm)
@@ -15668,8 +15687,7 @@ class B3aDisposalTests(unittest.TestCase):
     def setUp(self):
         self.closes = _Closes(self)
         self.custody = acquisition._ReceiveCustody()
-        self.fd = os.pipe2(os.O_CLOEXEC)
-        self.addCleanup(lambda: [os.close(fd) for fd in self.fd if not _closed(fd)])
+        self.fd = _owned_pipe(self)
         self.number = os.dup(self.fd[0])
         self.record = acquisition._ReceivedRecord(b"held", self.number, self.custody)
         self.custody.record = self.record
@@ -15833,8 +15851,7 @@ class B3aNativeTests(unittest.TestCase):
         self.addCleanup(_close_rpc_sockets)
         self.native = acquisition._ControlNative()
         self.ours, self.theirs = _rpc_pair()
-        self.read, self.write = os.pipe2(os.O_CLOEXEC)
-        self.addCleanup(lambda: [os.close(fd) for fd in (self.read, self.write) if not _closed(fd)])
+        self.read, self.write = _owned_pipe(self)
 
     def test_send_with_right_refuses_before_any_call(self):
         fd = self.ours.fileno()
@@ -16000,6 +16017,67 @@ class B3aNativeTests(unittest.TestCase):
                 self.assertIsNone(custody.record)
                 self.assertEqual(_fd_count(), before)
                 self.assertNotIn(self.read, closes.numbers)
+
+
+class B3aFixtureCleanupTests(unittest.TestCase):
+    """B3a fixtures that run setUp again close every pipe each setUp made, exactly once."""
+
+    def test_repeated_setup_closes_each_original_pipe_once(self):
+        cases = ((B3aCreationTests, "test_a_port_made_after_a_fork_is_held_in_that_process",
+                  lambda case: (case.read, case.write)),
+                 (B3aDisposalTests, "test_unadopted_fd_reads_only", lambda case: case.fd),
+                 (B3aNativeTests, "test_send_with_right_refuses_before_any_call",
+                  lambda case: (case.read, case.write)))
+        real_close = os.close
+        for fixture, name, pipe in cases:
+            with self.subTest(fixture=fixture.__name__):
+                before = _fd_count()
+                case = fixture(name)
+                made = []
+                for _ in range(2):
+                    case.setUp()
+                    made.extend(pipe(case))
+                    with suppress(AttributeError):
+                        real_close(case.number)  # the disposal fixture's custody copy, owned by its test
+                ends = {fd: _pipe_end(fd) for fd in made}
+                self.assertEqual(len(ends), 4)
+                closes = []
+
+                def counted(fd):
+                    closes.append(fd)
+                    real_close(fd)
+
+                with patch.object(os, "close", counted):
+                    case.doCleanups()
+                self.assertEqual(sorted(fd for fd in closes if fd in ends), sorted(made))
+                self.assertTrue(all(_closed(fd) or _pipe_end(fd) != end for fd, end in ends.items()))
+                self.assertEqual(_fd_count(), before)
+
+
+    def test_cleanup_leaves_a_reused_number_alone(self):
+        for reuse in ("another pipe", "the other end"):
+            with self.subTest(reuse=reuse):
+                case = B3aNativeTests("test_send_with_right_refuses_before_any_call")
+                case.setUp()
+                read, write = case.read, case.write
+                if reuse == "another pipe":
+                    other = os.pipe2(os.O_CLOEXEC)
+                    os.dup2(other[0], read, inheritable=False)
+                    os.dup2(other[1], write, inheritable=False)
+                    for fd in other:
+                        os.close(fd)
+                    kept = (read, write)
+                else:
+                    os.dup2(write, read, inheritable=False)  # read now names the write end
+                    kept = (read,)
+                state = lambda: {fd: None if _closed(fd) else _pipe_end(fd) for fd in kept}
+                expected = state()
+                case.doCleanups()
+                self.assertEqual(state(), expected)
+                for fd in kept:
+                    os.close(fd)
+                if reuse == "the other end":
+                    self.assertTrue(_closed(write))
 
 
 def _peek(sock):

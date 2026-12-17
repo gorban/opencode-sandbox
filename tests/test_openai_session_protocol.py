@@ -1761,49 +1761,74 @@ class OrdinaryProjectorTests(unittest.TestCase):
         self.assertEqual(_decode_frames(frames)[-1]["type"], "response.completed")
 
     def test_commit_detects_entry_and_lru_changes_during_the_hop(self):
-        local_a, handle_a = self.vault.store("rs_a", "CIPHERA", _GPT_MODEL)
-        self.vault.store("rs_b", "CIPHERB", _GPT_MODEL)
+        def order(vault):
+            return [entry.upstream_item_id for entry in vault._entries.values()]
 
-        def replace():
+        def fresh_vault():
+            # A is stored first, so it is the least recently used entry, not the last.
+            self.vault = ReasoningVault()
+            local_a, handle_a = self.vault.store("rs_a", "CIPHERA", _GPT_MODEL)
+            self.vault.store("rs_b", "CIPHERB", _GPT_MODEL)
+            self.assertEqual(order(self.vault), ["rs_a", "rs_b"])
+            return local_a, handle_a
+
+        def replace(local_a, handle_a):
             self.vault.commit(local_a, "rs_a", handle_a, "CIPHERA2", _GPT_MODEL)
 
-        def reorder():
+        def reorder(local_a, handle_a):
             self.vault.resolve(handle_a, local_a, _GPT_MODEL)
 
-        def allocate():
+        def allocate(local_a, handle_a):
             self.vault.next_local_id()
 
-        def store():
+        def store(local_a, handle_a):
             self.vault.store("rs_c", "CIPHERC", _GPT_MODEL)
 
+        def entries(vault):
+            return {entry.upstream_item_id: entry.ciphertext for entry in vault._entries.values()}
+
+        # The exact change each subcase must make, checked before commit is tried.
+        expected = {
+            replace: (0, ["rs_b", "rs_a"], {"rs_a": "CIPHERA2", "rs_b": "CIPHERB"}),
+            reorder: (0, ["rs_b", "rs_a"], {"rs_a": "CIPHERA", "rs_b": "CIPHERB"}),
+            allocate: (1, ["rs_a", "rs_b"], {"rs_a": "CIPHERA", "rs_b": "CIPHERB"}),
+            store: (1, ["rs_a", "rs_b", "rs_c"], {"rs_a": "CIPHERA", "rs_b": "CIPHERB", "rs_c": "CIPHERC"}),
+        }
         for change in (replace, reorder, allocate, store):
             for after_verify in (False, True):
-                projector = self._continuation_hop()
-                events = _response_events("resp_up1", reasoning=("rs_up1", "CIPHER1"), message="ok")
                 with self.subTest(change=change.__name__, after_verify=after_verify):
+                    handles = fresh_vault()
+                    projector = self._continuation_hop()
+                    events = _response_events("resp_up1", reasoning=("rs_up1", "CIPHER1"), message="ok")
                     for event in events[:-1]:
                         projector.feed(event)
+                    counter = self.vault._counter
                     if not after_verify:
-                        change()
+                        change(*handles)
                     projector.feed(events[-1])
                     projector.finalize_verified()
                     if after_verify:
-                        change()
+                        change(*handles)
+                    counter_step, expected_order, expected_entries = expected[change]
+                    self.assertEqual(self.vault._counter, counter + counter_step)
+                    self.assertEqual(order(self.vault), expected_order)
+                    self.assertEqual(entries(self.vault), expected_entries)
                     before = _vault_snapshot(self.vault)
                     with self.assertRaises(StreamAborted) as error:
                         projector.commit_vault()
                     self.assertEqual(error.exception.code, "vault_changed")
                     self.assertEqual(_vault_snapshot(self.vault), before)
                     self.assertEqual(projector._staged_vault, {})
+        fresh_vault()
         projector = self._continuation_hop()
         for event in _response_events("resp_up1", reasoning=("rs_up1", "CIPHER1"), message="ok"):
             projector.feed(event)
         projector.finalize_verified()
-        counter, entries = _vault_snapshot(self.vault)
+        counter, before = _vault_snapshot(self.vault)
         projector.commit_vault()
-        after_counter, after_entries = _vault_snapshot(self.vault)
-        self.assertEqual((after_counter, after_entries[:-1]), (counter + 1, entries))
-        self.assertEqual(after_entries[-1][1].upstream_item_id, "rs_up1")
+        after_counter, after = _vault_snapshot(self.vault)
+        self.assertEqual((after_counter, after[:-1]), (counter + 1, before))
+        self.assertEqual(order(self.vault), ["rs_a", "rs_b", "rs_up1"])
 
     def test_for_ordinary_binds_request_policy_and_transcript(self):
         parsed, transcript, _ = self._first_turn()
