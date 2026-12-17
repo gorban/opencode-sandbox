@@ -733,8 +733,10 @@ def _vault_snapshot(vault):
     return vault._counter, list(vault._entries.items())
 
 
-def _completed(response_id, output, usage=True):
+def _completed(response_id, output, usage=True, model=_GPT_MODEL):
     response = {"id": response_id, "status": "completed", "output": output}
+    if model is not None:
+        response["model"] = model
     if usage:
         response["usage"] = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
     return {"type": "response.completed", "response": response}
@@ -1224,9 +1226,29 @@ class OrdinaryParserTests(unittest.TestCase):
             with self.subTest(code=code, new=new):
                 self._refused(code, raw, cont)
         ok = [fco("c2", [{"type": "input_text", "text": "x", "annotations": []}], id="fco_2", status="completed"),
-              fco("c1", status=None)]
+              fco("c1")]
         parsed = self._parse(_http_req("POST", "/v1/responses", _ordinary_body(history + ok)), cont)
         self.assertEqual(parsed.body["input"][-2]["output"], [{"type": "input_text", "text": "x", "annotations": []}])
+
+
+    def test_explicit_null_optional_call_fields_are_refused(self):
+        call = EmittedToolCall("c1", "read", "{}")
+        user = _sanitized_user("hi")
+        cont = _continuation([user], (call,))
+        output = {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+        for field in ("id", "status"):
+            echoed = dict(_sanitized_call(call), **{field: None})
+            answered = dict(output, **{field: None})
+            for items in ([user, echoed, output], [user, _sanitized_call(call), answered]):
+                raw = _http_req("POST", "/v1/responses", _ordinary_body(items))
+                with self.subTest(field=field, kind=items[1]["type"] if items[1] is echoed else "output"):
+                    self._refused("invalid_request", raw, cont)
+        # Present and valid, or omitted, both stay accepted.
+        present = [user, dict(_sanitized_call(call), id="fc_1", status="completed"),
+                   dict(output, id="fco_1", status="completed")]
+        for items in (present, [user, _sanitized_call(call), output]):
+            parsed = self._parse(_http_req("POST", "/v1/responses", _ordinary_body(items)), cont)
+            self.assertEqual(parsed.body["input"][-1]["call_id"], "c1")
 
     def test_history_must_match_committed_prefix_and_assistant_block(self):
         call = EmittedToolCall("c1", "read", '{"path": "a"}')
@@ -1363,6 +1385,9 @@ class OrdinaryParserTests(unittest.TestCase):
 
 def _sanitized_user(text):
     return {"type": "message", "role": "user", "content": text}
+
+
+_ABSENT = object()
 
 
 def _response_events(response_id, *, reasoning=None, message=None, calls=(), usage=True):
@@ -1685,6 +1710,100 @@ class OrdinaryProjectorTests(unittest.TestCase):
         with self.assertRaises(StreamAborted) as error:
             projector.commit_vault()
         self.assertEqual(error.exception.code, "vault_changed")
+
+
+    def test_finalize_requires_upstream_identity_model_and_positive_usage(self):
+        self.vault.store("rs_old", "OLDCIPHER", _GPT_MODEL)
+
+        def events(response_id="resp_up1", **completed):
+            built = _response_events(response_id, reasoning=("rs_up1", "CIPHER1"), message="ok")
+            built[-1]["response"].update(completed)
+            for key in [key for key, value in completed.items() if value is _ABSENT]:
+                del built[-1]["response"][key]
+            return built
+
+        zero = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        no_input = {"input_tokens": 0, "output_tokens": 5, "total_tokens": 5}
+        no_output = {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10}
+        created_conflict = events()
+        created_conflict[0]["response"]["model"] = "gpt-6.2-mini"
+        cases = (
+            (events(model=_ABSENT), "upstream_model_mismatch"),
+            (events(model=None), "upstream_model_mismatch"),
+            (events(model="gpt-6.2-mini"), "upstream_model_mismatch"),
+            (created_conflict, "upstream_model_mismatch"),
+            (events("chatcmpl_up1"), "invalid_response_id"),
+            (events("up1"), "invalid_response_id"),
+            (events(id=_ABSENT)[2:], "missing_response_created"),
+            (events(usage=zero), "nonpositive_usage"),
+            (events(usage=no_input), "nonpositive_usage"),
+            (events(usage=no_output), "nonpositive_usage"),
+        )
+        for built, code in cases:
+            projector = self._continuation_hop()
+            with self.subTest(code=code, response=built[-1]["response"]):
+                self._aborted(projector, built, code, finalize=True)
+                with self.assertRaises(StreamAborted) as later:
+                    projector.commit_vault()
+                self.assertEqual(later.exception.code, "ordinary_lifecycle")
+        projector = self._continuation_hop()
+        for event in events():
+            projector.feed(event)
+        self.assertTrue(projector.finalize_verified())
+        projector.commit_vault()
+        # The legacy projector keeps accepting what it accepted before.
+        legacy = SessionStreamProjector(model=_GPT_MODEL, local_response_id="resp_local_9", vault=ReasoningVault())
+        frames = []
+        for event in events("up1", model=_ABSENT, usage=zero):
+            frames.extend(legacy.feed(event))
+        frames.extend(legacy.finalize())
+        self.assertEqual(legacy.usage, (0, 0, 0))
+        self.assertEqual(_decode_frames(frames)[-1]["type"], "response.completed")
+
+    def test_commit_detects_entry_and_lru_changes_during_the_hop(self):
+        local_a, handle_a = self.vault.store("rs_a", "CIPHERA", _GPT_MODEL)
+        self.vault.store("rs_b", "CIPHERB", _GPT_MODEL)
+
+        def replace():
+            self.vault.commit(local_a, "rs_a", handle_a, "CIPHERA2", _GPT_MODEL)
+
+        def reorder():
+            self.vault.resolve(handle_a, local_a, _GPT_MODEL)
+
+        def allocate():
+            self.vault.next_local_id()
+
+        def store():
+            self.vault.store("rs_c", "CIPHERC", _GPT_MODEL)
+
+        for change in (replace, reorder, allocate, store):
+            for after_verify in (False, True):
+                projector = self._continuation_hop()
+                events = _response_events("resp_up1", reasoning=("rs_up1", "CIPHER1"), message="ok")
+                with self.subTest(change=change.__name__, after_verify=after_verify):
+                    for event in events[:-1]:
+                        projector.feed(event)
+                    if not after_verify:
+                        change()
+                    projector.feed(events[-1])
+                    projector.finalize_verified()
+                    if after_verify:
+                        change()
+                    before = _vault_snapshot(self.vault)
+                    with self.assertRaises(StreamAborted) as error:
+                        projector.commit_vault()
+                    self.assertEqual(error.exception.code, "vault_changed")
+                    self.assertEqual(_vault_snapshot(self.vault), before)
+                    self.assertEqual(projector._staged_vault, {})
+        projector = self._continuation_hop()
+        for event in _response_events("resp_up1", reasoning=("rs_up1", "CIPHER1"), message="ok"):
+            projector.feed(event)
+        projector.finalize_verified()
+        counter, entries = _vault_snapshot(self.vault)
+        projector.commit_vault()
+        after_counter, after_entries = _vault_snapshot(self.vault)
+        self.assertEqual((after_counter, after_entries[:-1]), (counter + 1, entries))
+        self.assertEqual(after_entries[-1][1].upstream_item_id, "rs_up1")
 
     def test_for_ordinary_binds_request_policy_and_transcript(self):
         parsed, transcript, _ = self._first_turn()

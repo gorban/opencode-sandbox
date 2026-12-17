@@ -15239,6 +15239,7 @@ class B3aCreationTests(unittest.TestCase):
             self.run_controller()
         port = self.port
         with patch.object(os, "fstat", side_effect=AssertionError("syscall")), \
+                patch.object(os, "getpid", side_effect=AssertionError("syscall")), \
                 patch.object(acquisition._ControlNative, "poll_once", side_effect=AssertionError("syscall")):
             self.assertTrue(port.held(port.child, port.creation.handle))
         for call in (partial(port.spend_held, None), partial(port.spend_current, None), port.retire,
@@ -15251,6 +15252,75 @@ class B3aCreationTests(unittest.TestCase):
         os.write(self.write, b"x")
         self.refused_call(port.pinned_creation, port.creation.pidfd)
         os.close(self.received())
+
+    def test_held_refuses_in_a_forked_child_without_a_syscall(self):
+        self.run_controller()
+        port = self.port
+        handle = port.creation.handle
+        with patch.object(manager_status, "_FORK_GENERATION", list(manager_status._FORK_GENERATION)):
+            manager_status._count_fork()
+            with patch.object(os, "getpid", side_effect=AssertionError("syscall")):
+                self.refused_call(port.held, port.child, handle)
+        self.assertTrue(port.held(port.child, handle))
+        # A real fork runs the registered hook in the child, so the copied port refuses there.
+        read, write = os.pipe2(os.O_CLOEXEC)
+        pid = os.fork()
+        if pid == 0:
+            result = b"error"
+            try:
+                try:
+                    port.held(port.child, handle)
+                    result = b"held"
+                except _StatusRefused:
+                    result = b"refused"
+            finally:
+                os.write(write, result)
+                os._exit(0)
+        os.close(write)
+        try:
+            result = os.read(read, 16)
+        finally:
+            os.close(read)
+            os.waitpid(pid, 0)
+        self.assertEqual(result, b"refused")
+        self.assertTrue(port.held(port.child, handle))
+        os.close(self.received())
+
+    def test_a_port_made_after_a_fork_is_held_in_that_process(self):
+        with patch.object(manager_status, "_FORK_GENERATION", [manager_status._FORK_GENERATION[0] + 3]):
+            self.setUp()
+            self.run_controller()
+            port = self.port
+            self.assertTrue(port.held(port.child, port.creation.handle))
+            os.close(self.received())
+
+    def test_held_send_without_a_right_sends_nothing_and_does_not_advance(self):
+        end = self.manager_end
+        original = end.send_with_right
+        native = type(end._native)
+        seen = []
+
+        def without_right(kind, values, limit, right_fd):
+            # A missing right, a negative number and a bool are not descriptors.
+            for bad in (None, -1, True):
+                state = (end._next, end.owed, end.closed, end.stage)
+                with patch.object(native, "send_record", side_effect=AssertionError("plain send")) as plain, \
+                        patch.object(native, "send_record_with_right", side_effect=AssertionError("rights")) as rights:
+                    with self.assertRaises(_StatusRefused):
+                        original(kind, values, limit, bad)
+                seen.append((kind, bad, plain.call_count, rights.call_count,
+                             (end._next, end.owed, end.closed, end.stage) == state))
+            raise _StatusRefused()
+
+        before = _fd_count()
+        with patch.object(end, "send_with_right", without_right):
+            self.run_controller()
+        self.assertEqual(seen, [("held", None, 0, 0, True), ("held", -1, 0, 0, True), ("held", True, 0, 0, True)])
+        self.assertTrue(self.slot.terminal)
+        self.assertEqual([type(error) for error in self.manager_errors], [_StatusRefused])
+        self.assertEqual(self.port.phase, "creating")
+        self.assertIsNone(self.port.creation.pidfd)
+        self.assertEqual(_fd_count(), before)
 
     def test_changed_right_identity_after_creation_refuses_with_no_right_sent(self):
         self.kernel.changes["pinned_creation"] = lambda pidfd: (
@@ -15280,6 +15350,10 @@ class B3aCreationTests(unittest.TestCase):
 
     def foreign_process(self):
         return patch.object(manager_status.os, "getpid", return_value=os.getpid() + 1)
+
+    def forked(self):
+        # held() reads no pid under the fence. A copy in a forked child is refused by the fork count.
+        return patch.object(manager_status, "_FORK_GENERATION", [manager_status._FORK_GENERATION[0] + 1])
 
     def test_port_guards_refuse_each_operand(self):
         port, end = self.port, self.end
@@ -15338,7 +15412,7 @@ class B3aCreationTests(unittest.TestCase):
         self.assertEqual((port.phase, self.kernel.calls.count("release")), ("held", 0))
         self.refused_call(port.held, child, child.creation_handle)
         self.run_released(port)
-        for guard in (self.foreign_thread, self.foreign_process):
+        for guard in (self.foreign_thread, self.forked):
             with self.subTest(held=guard.__name__), guard():
                 self.refused_call(port.held, child, child.creation_handle)
         self.refused_call(port.held, acquisition._HeldChild(child.seal, child.creation_handle), child.creation_handle)

@@ -131,6 +131,8 @@ class ReasoningVault:
         self._max_entries = max_entries
         self._entries: OrderedDict[str, _VaultEntry] = OrderedDict()
         self._counter = 0
+        # Advances on every entry or LRU-order change; an ordinary hop commits only if it is unchanged.
+        self._revision = 0
 
     def next_local_id(self) -> str:
         self._counter += 1
@@ -149,6 +151,7 @@ class ReasoningVault:
             raise StreamAborted("invalid_reasoning_ciphertext")
 
     def _insert(self, handle: str, entry: _VaultEntry) -> None:
+        self._revision += 1
         self._entries[handle] = entry
         self._entries.move_to_end(handle)
         while len(self._entries) > self._max_entries:
@@ -159,15 +162,18 @@ class ReasoningVault:
         self._check_entry(local_item_id, upstream_item_id, handle, ciphertext)
         self._insert(handle, _VaultEntry(ciphertext, upstream_item_id, local_item_id, model))
 
-    def _commit_ordinary(self, base: int, allocated: int, entries: list, model: str) -> None:
-        """Apply one settled hop: the counter and every entry change together, or nothing does."""
-        if self._counter != base:
+    def _commit_ordinary(self, base: tuple[int, int], allocated: int, entries: list, model: str) -> None:
+        """Apply one settled hop: the counter and every entry change together, or nothing does.
+
+        base is the (counter, revision) pair seen when the hop started; any change since refuses.
+        """
+        if (self._counter, self._revision) != base:
             raise StreamAborted("vault_changed")
         for local_item_id, upstream_item_id, handle, ciphertext in entries:
             self._check_entry(local_item_id, upstream_item_id, handle, ciphertext)
             if handle in self._entries:
                 raise StreamAborted("vault_changed")
-        self._counter = base + allocated
+        self._counter = base[0] + allocated
         for local_item_id, upstream_item_id, handle, ciphertext in entries:
             self._insert(handle, _VaultEntry(ciphertext, upstream_item_id, local_item_id, model))
 
@@ -187,6 +193,7 @@ class ReasoningVault:
 
     def resolve(self, handle: str, local_item_id: str, model: str) -> tuple[str, str]:
         resolved = self._peek(handle, local_item_id, model)
+        self._revision += 1
         self._entries.move_to_end(handle)
         return resolved
 
@@ -536,6 +543,9 @@ _HOP_LIMIT = "tool_hop_limit_exceeded"
 _CALL_LIMIT = "tool_call_limit_exceeded"
 _MISSING_POLICY = "missing_ordinary_policy"
 _COMMITTED = "committed"
+_MODEL_MISMATCH = "upstream_model_mismatch"
+# The upstream Responses identifier namespace, as the fixed-proof path also requires.
+_ORDINARY_RESPONSE_ID_RE = re.compile(r"resp_[A-Za-z0-9_-]{1,123}\Z", re.ASCII)
 
 
 def ordinary_wave1_tools(model: str) -> frozenset[str]:
@@ -1010,7 +1020,6 @@ def _sanitize_ordinary_output(output) -> str | list:
 
 def _sanitize_ordinary_call_output_item(raw: dict) -> dict:
     _require_req(set(raw) <= _ALLOWED_CALL_OUTPUT_KEYS and _valid_id(raw.get("call_id")) and "output" in raw)
-    _require_req(raw.get("status") is None or raw["status"] in _CALL_STATUSES)
     return {"type": "function_call_output", "call_id": raw["call_id"],
             "output": _sanitize_ordinary_output(raw["output"])}
 
@@ -1023,6 +1032,10 @@ def _sanitize_ordinary_input(items, model: str, view: _VaultPeekView) -> list[di
         # Validate an optional item ID even where the sanitized item does not carry it.
         _require_req(raw.get("id") is None or _valid_id(raw["id"]))
         kind = raw.get("type", "message")
+        if kind in ("function_call", "function_call_output"):
+            # A present id or status must be valid: an explicit null is not an omission.
+            _require_req(("id" not in raw or _valid_id(raw["id"]))
+                         and ("status" not in raw or raw["status"] in _CALL_STATUSES))
         if kind == "message":
             cleaned.append(_sanitize_message_item(raw))
         elif kind == "function_call":
@@ -2034,6 +2047,7 @@ class SessionStreamProjector:
     def _feed_ordinary(self, event: dict) -> list[bytes]:
         hop = self._ordinary_state("open")
         try:
+            self._check_ordinary_envelope(event, hop)
             frames = self._feed_event(event)
             self._check_ordinary_call_budget(hop)
             for frame in frames:
@@ -2045,6 +2059,16 @@ class SessionStreamProjector:
             self._abort_ordinary()
             raise StreamAborted("ordinary_stream_failed") from None
         return []
+
+    def _check_ordinary_envelope(self, event, hop: "_OrdinaryHop") -> None:
+        """A response envelope may name only the bound model; the completed one must name it."""
+        response = event.get("response") if type(event) is dict else None
+        if type(response) is not dict:
+            return
+        if "model" in response and response["model"] != self.model:
+            raise StreamAborted(_MODEL_MISMATCH)
+        if event.get("type") == _EVENT_COMPLETED:
+            hop.upstream_model = response.get("model")
 
     def _check_ordinary_call_budget(self, hop: "_OrdinaryHop") -> None:
         indices = (self._buffered_tool_added.keys() | self._buffered_tool_done.keys()
@@ -2077,8 +2101,15 @@ class SessionStreamProjector:
     def _verified_ordinary_calls(self, hop: "_OrdinaryHop") -> tuple:
         if self._saw_refusal:
             raise StreamAborted("ordinary_refusal")
+        # response.created already set a str ID; a completed response must carry the same one.
+        if not _ORDINARY_RESPONSE_ID_RE.fullmatch(self.upstream_response_id):
+            raise StreamAborted("invalid_response_id")
+        if hop.upstream_model != self.model:
+            raise StreamAborted(_MODEL_MISMATCH)
         if self.usage is None:
             raise StreamAborted("missing_usage")
+        if self.usage[0] < 1 or self.usage[1] < 1:
+            raise StreamAborted("nonpositive_usage")
         # The per-event budget check already counted every completed call.
         calls = [self._completed_tool_calls[idx] for idx in sorted(self._completed_tool_calls)]
         call_ids = [call["call_id"] for call in calls]
@@ -2117,7 +2148,7 @@ class SessionStreamProjector:
         entries = [(local_id, upstream_id, handle, ciphertext)
                    for upstream_id, (local_id, handle, ciphertext) in self._staged_vault.items()]
         try:
-            self.vault._commit_ordinary(hop.vault_base, hop.allocated, entries, self.model)
+            self.vault._commit_ordinary((hop.vault_base, hop.vault_revision), hop.allocated, entries, self.model)
         except StreamAborted:
             self._abort_ordinary()
             raise
@@ -2138,7 +2169,7 @@ class _OrdinaryHop:
     """Per-hop limits and lifecycle for an ordinary projector."""
 
     __slots__ = ("max_tool_calls", "limit_code", "max_arguments_bytes", "forbidden_call_ids",
-                 "vault_base", "allocated", "state", "calls", "expected")
+                 "vault_base", "vault_revision", "allocated", "state", "calls", "expected", "upstream_model")
 
     def __init__(self, policy: "OrdinaryToolPolicy", transcript: "OrdinaryTranscriptState", vault: ReasoningVault):
         final_hop = transcript.hop_index >= policy.max_hops_per_turn
@@ -2148,10 +2179,12 @@ class _OrdinaryHop:
         self.max_arguments_bytes = policy.max_tool_arguments_bytes
         self.forbidden_call_ids = transcript.settled_call_ids | {call.call_id for call in transcript.pending_calls}
         self.vault_base = vault._counter
+        self.vault_revision = vault._revision
         self.allocated = 0
         self.state = "open"
         self.calls: tuple = ()
         self.expected: tuple = ()
+        self.upstream_model = None
 
 
 def _check_ordinary_projector_inputs(parsed_request, local_response_id, vault, tool_policy, transcript) -> None:

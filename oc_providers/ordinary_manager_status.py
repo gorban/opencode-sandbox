@@ -1368,7 +1368,8 @@ class _RpcEnd:
     def send_with_right(self, kind, values, limit, right_fd):
         """HELD only: the same send, with exactly one SCM_RIGHTS descriptor."""
         self._own()
-        _check(kind == "held")
+        # A missing right never falls through to the plain send.
+        _check(kind == "held" and type(right_fd) is int and right_fd >= 0)
         self._send(kind, values, limit, right_fd)
 
     def _send(self, kind, values, limit, right_fd):
@@ -1551,6 +1552,18 @@ class _IssuerCreation:
         self.pidfd = self.pidfs = self.arm = self.placement = None
 
 
+# A fork copies every issuer port into the child. held() runs under the issuer fence and makes no
+# syscall, so it cannot ask for the pid there. This counter marks every port that crossed a fork.
+_FORK_GENERATION = [0]
+
+
+def _count_fork():
+    _FORK_GENERATION[0] += 1
+
+
+os.register_at_fork(after_in_child=_count_fork)
+
+
 class _IssuerCreationPort:
     """The issuer's supervisor for one association: creation and release over manager_rpc.
 
@@ -1564,7 +1577,7 @@ class _IssuerCreationPort:
         _check(end.association is not None and epoch == end.epoch)
         _check(ordinal == end.association[1] == snapshot.event_ordinal)
         self.end, self.snapshot, self.epoch, self.ordinal = end, snapshot, epoch, ordinal
-        self.owner, self.creator = owner, os.getpid()
+        self.owner, self.creator, self.forks = owner, os.getpid(), _FORK_GENERATION[0]
         self._ledger = self._custody = self._seal = self._seal_sha256 = self._observed = None
         self.child = self.registration = self.creation = self.ack = None
         self.phase = "empty"
@@ -1661,8 +1674,12 @@ class _IssuerCreationPort:
         return True
 
     def held(self, child, handle):
-        """Local attributes only. No syscall, so it is safe under the issuer fence."""
-        _check(self.creator == os.getpid() and self.owner is current_thread() and self.phase == "released")
+        """Local attributes only. No syscall, so it is safe under the issuer fence.
+
+        release_exec checked the process outside the fence before phase released, and a fork since
+        construction refuses here.
+        """
+        _check(self.forks == _FORK_GENERATION[0] and self.owner is current_thread() and self.phase == "released")
         _check(child is self.child and handle is self.creation.handle and child.creation_handle is handle)
         self.ack.verify(child)
         return True
