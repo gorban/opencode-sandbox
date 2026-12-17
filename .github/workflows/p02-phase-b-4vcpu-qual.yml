@@ -1,0 +1,162 @@
+name: Phase B unified public 4-vCPU qualification
+
+# OFFLINE WORKFLOW DEFINITION FOR GATE 2 REVIEW ONLY.
+# MUST NOT be placed under .github/workflows/ on any source-review branch push.
+# Only moves to .github/workflows/p02-phase-b-4vcpu-qual.yml on codex/p02-phase-b-4vcpu-qual-v1
+# after independent S/G amendment+source CLEAR on proposed DB anchor db932fce and separate queue operating allocation.
+
+on:
+  push:
+    branches:
+      - codex/p02-phase-b-4vcpu-qual-v1
+
+permissions: {}
+
+concurrency:
+  group: p02-phase-b-4vcpu-qual
+  cancel-in-progress: false
+
+jobs:
+  serial:
+    name: Phase B serial arm (public 4-vCPU)
+    if: >-
+      github.repository == 'gorban/opencode-sandbox'
+      && github.event_name == 'push'
+      && github.ref == 'refs/heads/codex/p02-phase-b-4vcpu-qual-v1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch and verify pinned source revision
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = gorban/opencode-sandbox
+          bash p02_phase_b_qual/prepare.sh "$RUNNER_TEMP/benchmark-source"
+      - name: Run Phase B serial arm
+        run: |
+          mkdir -m 0700 "$RUNNER_TEMP/benchmark-scratch" "$RUNNER_TEMP/arm-out"
+          wf_sha=$(sha256sum .github/workflows/p02-phase-b-4vcpu-qual.yml | awk '{print $1}')
+          python3 -IB p02_phase_b_qual/measure.py serial \
+            --git "$RUNNER_TEMP/benchmark-source" \
+            --scratch "$RUNNER_TEMP/benchmark-scratch" \
+            --out "$RUNNER_TEMP/arm-out" \
+            --workflow-sha256 "$wf_sha"
+      - name: Upload serial arm artifact (including refusal receipt on failure)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase-b-serial-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/arm-out
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: false
+
+  candidate:
+    name: Phase B candidate arm (public 4-vCPU)
+    if: >-
+      github.repository == 'gorban/opencode-sandbox'
+      && github.event_name == 'push'
+      && github.ref == 'refs/heads/codex/p02-phase-b-4vcpu-qual-v1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch and verify pinned source revision
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = gorban/opencode-sandbox
+          bash p02_phase_b_qual/prepare.sh "$RUNNER_TEMP/benchmark-source"
+      - name: Run Phase B candidate arm
+        run: |
+          mkdir -m 0700 "$RUNNER_TEMP/benchmark-scratch" "$RUNNER_TEMP/arm-out"
+          wf_sha=$(sha256sum .github/workflows/p02-phase-b-4vcpu-qual.yml | awk '{print $1}')
+          python3 -IB p02_phase_b_qual/measure.py candidate \
+            --git "$RUNNER_TEMP/benchmark-source" \
+            --scratch "$RUNNER_TEMP/benchmark-scratch" \
+            --out "$RUNNER_TEMP/arm-out" \
+            --candidate-sandbox p02_phase_b_qual/candidate_sonar_sandbox.py \
+            --candidate-sha256 814d353d77addf10da50e7e084f33a3ee54e77a1b2e77fe53dcbe28cfbe1776f \
+            --expected-root-controller-sha256 766dadf6789a61f0f36e025b68cf589a24c89d41ebde6126d2c5c8ae1bbc56e6 \
+            --expected-root-bootstrap-sha256 6a22b2a30b5ce795a5c4e2c193f18061ea212c54e46f7e8cd9157bc636f1c044 \
+            --workflow-sha256 "$wf_sha"
+      - name: Upload candidate arm artifact (including refusal receipt on failure)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase-b-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/arm-out
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: false
+
+  compare:
+    name: Phase B AST-only canonical parity compare
+    needs: [serial, candidate]
+    if: >-
+      github.repository == 'gorban/opencode-sandbox'
+      && github.event_name == 'push'
+      && github.ref == 'refs/heads/codex/p02-phase-b-4vcpu-qual-v1'
+      && needs.serial.result == 'success'
+      && needs.candidate.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch and verify pinned source revision
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = gorban/opencode-sandbox
+          bash p02_phase_b_qual/prepare.sh "$RUNNER_TEMP/benchmark-source"
+      - name: Prepare private non-linked comparison directories
+        run: |
+          mkdir -m 0700 "$RUNNER_TEMP/arm-serial" "$RUNNER_TEMP/arm-candidate" "$RUNNER_TEMP/compare-out"
+          for d in "$RUNNER_TEMP/arm-serial" "$RUNNER_TEMP/arm-candidate" "$RUNNER_TEMP/compare-out"; do
+            test -d "$d" && test ! -L "$d"
+            test "$(stat -c '%a' "$d")" = 700
+          done
+      - name: Download serial arm artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: phase-b-serial-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/arm-serial
+          merge-multiple: false
+      - name: Download candidate arm artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: phase-b-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/arm-candidate
+          merge-multiple: false
+      - name: Run AST-only canonical parity comparison
+        run: |
+          wf_sha=$(sha256sum .github/workflows/p02-phase-b-4vcpu-qual.yml | awk '{print $1}')
+          python3 -IB p02_phase_b_qual/fanin.py \
+            --git "$RUNNER_TEMP/benchmark-source" \
+            --serial "$RUNNER_TEMP/arm-serial" \
+            --candidate "$RUNNER_TEMP/arm-candidate" \
+            --candidate-sandbox p02_phase_b_qual/candidate_sonar_sandbox.py \
+            --serial-sandbox-sha256 aef827c1547a74b1b5d3ddace220158e515664305684344187c3db02d8a8f37c \
+            --expected-candidate-sha256 814d353d77addf10da50e7e084f33a3ee54e77a1b2e77fe53dcbe28cfbe1776f \
+            --expected-root-controller-sha256 766dadf6789a61f0f36e025b68cf589a24c89d41ebde6126d2c5c8ae1bbc56e6 \
+            --expected-root-bootstrap-sha256 6a22b2a30b5ce795a5c4e2c193f18061ea212c54e46f7e8cd9157bc636f1c044 \
+            --workflow-sha256 "$wf_sha" \
+            --out "$RUNNER_TEMP/compare-out"
+      - name: Upload compare receipt artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase-b-compare-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compare-out/compare-receipt.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: false
