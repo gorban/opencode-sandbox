@@ -14657,15 +14657,15 @@ def _pipe_end(fd):
     return info.st_dev, info.st_ino, fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
 
 
-def _owned_pipe(test):
-    """A pipe whose cleanup is bound to these two descriptors, not to fixture attributes.
+def _bind_cleanup(test, fds):
+    """Register a cleanup bound to these descriptors, not to fixture attributes.
 
     A fixture may run setUp again and replace its attributes. Each cleanup then still closes the
     descriptors its own setUp made, once each, and only while the number still names the same
-    pipe end, so a number the kernel reused for another file is left alone.
+    pipe end, so a number that is already closed, or that the kernel reused for another file, is
+    left alone.
     """
-    ends = os.pipe2(os.O_CLOEXEC)
-    owned = [(fd, _pipe_end(fd)) for fd in ends]
+    owned = [(fd, _pipe_end(fd)) for fd in fds]
 
     def close():
         for fd, end in owned:
@@ -14674,7 +14674,24 @@ def _owned_pipe(test):
                     os.close(fd)
 
     test.addCleanup(close)
+
+
+def _owned_pipe(test):
+    ends = os.pipe2(os.O_CLOEXEC)
+    _bind_cleanup(test, ends)
     return ends
+
+
+def _owned_copy(test, fd):
+    """A duplicate whose fallback cleanup runs after the test's own custody assertions.
+
+    The code under test is expected to close the copy, and the tests check that it did before
+    cleanup runs, so the fallback cannot hide a missing close. It only closes a copy that a test
+    left undisposed, for example the one a repeated setUp replaced.
+    """
+    copy = os.dup(fd)
+    _bind_cleanup(test, (copy,))
+    return copy
 
 
 # Absent before B3a: the predecessor run then fails only the tests that use it.
@@ -15688,7 +15705,7 @@ class B3aDisposalTests(unittest.TestCase):
         self.closes = _Closes(self)
         self.custody = acquisition._ReceiveCustody()
         self.fd = _owned_pipe(self)
-        self.number = os.dup(self.fd[0])
+        self.number = _owned_copy(self, self.fd[0])
         self.record = acquisition._ReceivedRecord(b"held", self.number, self.custody)
         self.custody.record = self.record
         self.before = _fd_count()
@@ -16024,23 +16041,22 @@ class B3aFixtureCleanupTests(unittest.TestCase):
 
     def test_repeated_setup_closes_each_original_pipe_once(self):
         cases = ((B3aCreationTests, "test_a_port_made_after_a_fork_is_held_in_that_process",
-                  lambda case: (case.read, case.write)),
-                 (B3aDisposalTests, "test_unadopted_fd_reads_only", lambda case: case.fd),
+                  lambda case: (case.read, case.write), 4),
+                 (B3aDisposalTests, "test_unadopted_fd_reads_only",
+                  lambda case: (*case.fd, case.number), 6),
                  (B3aNativeTests, "test_send_with_right_refuses_before_any_call",
-                  lambda case: (case.read, case.write)))
+                  lambda case: (case.read, case.write), 4))
         real_close = os.close
-        for fixture, name, pipe in cases:
+        for fixture, name, owned, count in cases:
             with self.subTest(fixture=fixture.__name__):
                 before = _fd_count()
                 case = fixture(name)
                 made = []
                 for _ in range(2):
                     case.setUp()
-                    made.extend(pipe(case))
-                    with suppress(AttributeError):
-                        real_close(case.number)  # the disposal fixture's custody copy, owned by its test
+                    made.extend(owned(case))
                 ends = {fd: _pipe_end(fd) for fd in made}
-                self.assertEqual(len(ends), 4)
+                self.assertEqual(len(ends), count)
                 closes = []
 
                 def counted(fd):
@@ -16053,6 +16069,38 @@ class B3aFixtureCleanupTests(unittest.TestCase):
                 self.assertTrue(all(_closed(fd) or _pipe_end(fd) != end for fd, end in ends.items()))
                 self.assertEqual(_fd_count(), before)
 
+    def test_disposal_copy_fallback_leaves_a_disposed_or_reused_number_alone(self):
+        real_close = os.close
+        for after in ("disposed", "disposed and reused"):
+            with self.subTest(after=after):
+                before = _fd_count()
+                case = B3aDisposalTests("test_unadopted_fd_reads_only")
+                case.setUp()
+                number = case.number
+                case.record.close_unclaimed()
+                self.assertEqual(case.closes.numbers, [number])
+                self.assertTrue(_closed(number))
+                kept = ()
+                if after == "disposed and reused":
+                    other = os.pipe2(os.O_CLOEXEC)  # usually lands on the freed number already
+                    if other[0] != number:
+                        os.dup2(other[0], number, inheritable=False)
+                        real_close(other[0])
+                    kept = (number, other[1])
+                expected = {fd: _pipe_end(fd) for fd in kept}
+                closes = []
+
+                def counted(fd):
+                    closes.append(fd)
+                    real_close(fd)
+
+                with patch.object(os, "close", counted):
+                    case.doCleanups()
+                self.assertNotIn(number, closes)
+                self.assertEqual({fd: _pipe_end(fd) for fd in kept}, expected)
+                for fd in kept:
+                    real_close(fd)
+                self.assertEqual(_fd_count(), before)
 
     def test_cleanup_leaves_a_reused_number_alone(self):
         for reuse in ("another pipe", "the other end"):
