@@ -1147,6 +1147,18 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertIn('three dispatched retries could not use a newer `main`', runbook)
         self.assertIn('The branch need not be updated', table)
 
+    def test_tag_admission_is_withdrawn_at_the_end_of_each_checkpoint(self):
+        # PR #404 review: a successful tagged checkpoint must not leave temporary tag admission
+        # open while the later ordinary main and PR proofs are pending. The runtime cutoff does
+        # not remove the Environment permission.
+        runbook = self.prose((ci.ROOT / 'docs/sonar-publisher.md').read_text())
+        self.assertNotIn('before successful return to main-only admission', runbook)
+        self.assertIn('At the end of each tagged checkpoint, remove temporary tag admission and '
+                      'independently confirm the full main-only policy.', runbook)
+        self.assertIn('verify fresh automatic publication on main and a real ordinary PR before '
+                      'declaring recovery complete', runbook)
+        self.assertIn('independent complete main-only policy readback within five minutes', runbook)
+
     def test_producer_checks_out_nothing_and_only_names_the_revision(self):
         self.assertEqual(self.producer['name'], ['oc-sandbox sonar coverage'])
         self.assertEqual(stripped(self.producer['on']), [

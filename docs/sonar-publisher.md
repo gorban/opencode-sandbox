@@ -132,8 +132,11 @@ does not authorize a tag, configuration change, credential use or dispatch.
 Drain old automatic consumers and their retries before each tagged checkpoint
 and any baseline reliance. Preserve their actual failures. Intermediate results
 are bootstrap checkpoints; they do not establish ordinary main health. Keep the
-ordered pin stage and adoption, then prove fresh ordinary main and a real
-ordinary PR before successful return to main-only admission and handback.
+ordered pin stage and adoption. At the end of each tagged checkpoint, remove
+temporary tag admission and independently confirm the full main-only policy.
+Withdraw earlier on failure or uncertainty under the rules below. After
+adoption, verify fresh automatic publication on main and a real ordinary PR
+before declaring recovery complete and handing back.
 
 Abandonment, uncertain launch control, allocation expiry or the hard deadline
 triggers withdrawal independently of success. Stop new launches and reliance;
