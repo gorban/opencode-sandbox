@@ -64,8 +64,11 @@ class TheAdvisoryNamesTheRetryHashes(unittest.TestCase):
 
     def test_the_line_is_named_beside_a_table_change_and_beside_a_file_that_does_not_parse(self):
         text = GATE_SOURCE.decode()
-        old = gate.SONAR_CODE_PINS['tools/ci/sonar_exec.py'][0][0]
-        both = text.replace(LINE, "SONAR_RETRY_JOB_HASHES = ('%s', '%s')" % (CURRENT, 'e' * 64), 1).replace("(('%s', '100644'), None)" % old, "(('%s', '100644'), None)" % ('c' * 64), 1)
+        path = 'tools/ci/sonar_exec.py'
+        old = gate.SONAR_CODE_PINS[path]
+        new = (('c' * 64, old[0][1]), old[1])
+        self.assertIn(f'{path!r}: {old!r}', text)
+        both = text.replace(LINE, "SONAR_RETRY_JOB_HASHES = ('%s', '%s')" % (CURRENT, 'e' * 64), 1).replace(f'{path!r}: {old!r}', f'{path!r}: {new!r}', 1)
         found = advisory(base(), dict(REAL, **{'tools/dashboard/gate.py': ('100644', both.encode())}))
         self.assertEqual(len(retry_lines(found)), 1, found)
         self.assertTrue([1 for _p, m in found if m.startswith('the pin table:')], found)
