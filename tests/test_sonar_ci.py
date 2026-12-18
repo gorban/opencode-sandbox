@@ -3221,7 +3221,10 @@ class TaggedCodeOriginHelperTest(unittest.TestCase):
             target['created_at'] = saved
 
     def test_retired_bootstrap_tag_refuses_before_any_reliance(self):
-        for retired in ('sonar-ce-auth-bootstrap-20261215-a15e4f6d', 'sonar-ce-auth-bootstrap-20261218-a3fbc26d'):
+        for retired in ('sonar-ce-auth-bootstrap-20261215-a15e4f6d',
+                        'sonar-ce-auth-bootstrap-20261215-b7c2e941',
+                        'sonar-ce-auth-bootstrap-20261218-a3fbc26d',
+                        'sonar-ce-auth-bootstrap-20261218-8e5cf2a9'):
             ref = 'refs/tags/' + retired
             self.env.update(GITHUB_REF=ref,
                             GITHUB_WORKFLOW_REF=checkout.REPOSITORY + '/' + ci.CONSUMER + '@' + ref)
@@ -3318,6 +3321,31 @@ class TaggedCodeOriginHelperTest(unittest.TestCase):
                 self.current['created_at'] = value
                 with self.doubles(), self.assertRaisesRegex(PublishError, 'timestamp'):
                     ci.tagged_context(self.CODE)
+
+    def test_successor_bootstrap_window_and_normal_mode(self):
+        self.assertEqual(ci.BOOTSTRAP_TAG, 'sonar-ce-auth-bootstrap-20261225-6b8712d4')
+        deadline = cloud.stamp(ci.BOOTSTRAP_DEADLINE)
+        self.assertEqual(ci.BOOTSTRAP_TAG.split('-')[4], ci.BOOTSTRAP_DEADLINE[:10].replace('-', ''))
+        self.assertTrue(ci.BOOTSTRAP_DEADLINE.endswith('T00:00:00Z'))
+        second = CE_BASE_datetime.timedelta(seconds=1)
+        self.now = deadline - second
+        with self.doubles():
+            self.assertEqual(ci.tagged_context(self.CODE),
+                             (self.CODE, self.MAIN, 1001, self.current['created_at']))
+        for instant in (deadline, deadline + second):
+            self.now = instant
+            with self.subTest(instant=instant), self.doubles() as api:
+                with self.assertRaisesRegex(PublishError, 'expired'):
+                    ci.tagged_context(self.CODE)
+                api.assert_not_called()
+        with patch.dict(os.environ, {'GITHUB_REF': 'refs/heads/main', 'GITHUB_REF_TYPE': 'branch'}, clear=True), \
+                patch.object(cloud, 'now', return_value=deadline + second):
+            self.assertFalse(ci.tagged_mode())
+            ci.tagged_checkpoint(self.MAIN)
+        workflow = (REPO / '.github/workflows/sonar-analysis.yml').read_text()
+        template = (REPO / 'tools/dashboard/sonar-analysis.yml.template.next').read_text()
+        self.assertEqual(workflow, template)
+        self.assertEqual(workflow.count(f"github.ref == 'refs/tags/{ci.BOOTSTRAP_TAG}'"), 2)
 
     def test_original_b_not_later_c_bounds_producer_rerun(self):
         self.producer.update(run_attempt=2, run_started_at='2026-12-15T12:10:00Z',

@@ -90,10 +90,11 @@ prove its permissions. Measurement and preparation remain token-free.
 
 The temporary code-origin route is separate from ordinary publication. Its only
 proposed ref is the protected lightweight tag
-`sonar-ce-auth-bootstrap-20261218-8e5cf2a9`, expiring at
-`2026-12-18T00:00:00Z`. The earlier tag
-`sonar-ce-auth-bootstrap-20261218-a3fbc26d` stays on its original commit and is
-not moved or reused. The earlier proposed tag
+`sonar-ce-auth-bootstrap-20261225-6b8712d4`, expiring at
+`2026-12-25T00:00:00Z`. The earlier tags
+`sonar-ce-auth-bootstrap-20261218-8e5cf2a9` (expired at `2026-12-18T00:00:00Z`)
+and `sonar-ce-auth-bootstrap-20261218-a3fbc26d` stay on their original commits
+and are not moved or reused. The earlier proposed tag
 `sonar-ce-auth-bootstrap-20261215-b7c2e941` and its `2026-12-17T00:00:00Z`
 expiry are historical and are not reused. A reviewed code commit and workflow are distinct from the
 actual main or PR being measured. The same successful tagged baseline issuer

@@ -137,8 +137,8 @@ def output(name, value):
         stream.write(f'{name}={value}\n')
 
 
-BOOTSTRAP_TAG = 'sonar-ce-auth-bootstrap-20261218-8e5cf2a9'
-BOOTSTRAP_DEADLINE = '2026-12-18T00:00:00Z'
+BOOTSTRAP_TAG = 'sonar-ce-auth-bootstrap-20261225-6b8712d4'
+BOOTSTRAP_DEADLINE = '2026-12-25T00:00:00Z'
 BOOTSTRAP_OWNER = 1393236
 BOOTSTRAP_REPOSITORY = 1459197050
 

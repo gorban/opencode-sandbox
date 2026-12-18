@@ -1261,8 +1261,10 @@ class SonarWorkflowTests(unittest.TestCase):
             'run-id': ['${{ steps.prepare.outputs.baseline-run }}'],
             'github-token': ['${{ github.token }}'],
         })
+        from tools.ci import sonar_ci
+        self.assertEqual(sonar_ci.BOOTSTRAP_TAG, 'sonar-ce-auth-bootstrap-20261225-6b8712d4')
         self.assertEqual(stripped(step['if']), [
-            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261218-8e5cf2a9'",
+            '>-', f"github.ref == 'refs/tags/{sonar_ci.BOOTSTRAP_TAG}'",
             "&& steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != ''",
         ])
         baseline = [(step, fields) for step, fields in downloads
@@ -1279,8 +1281,10 @@ class SonarWorkflowTests(unittest.TestCase):
                                         'sonar-baseline-${{ steps.prepare.outputs.main }}'})
         self.assertEqual(by_name['sonar-baseline-${{ github.sha }}']['if'], [
             "${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
+        from tools.ci import sonar_ci
+        self.assertEqual(sonar_ci.BOOTSTRAP_TAG, 'sonar-ce-auth-bootstrap-20261225-6b8712d4')
         self.assertEqual(stripped(by_name['sonar-baseline-${{ steps.prepare.outputs.main }}']['if']), [
-            '>-', "github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261218-8e5cf2a9'",
+            '>-', f"github.ref == 'refs/tags/{sonar_ci.BOOTSTRAP_TAG}'",
             "&& steps.scan.outputs.baseline == 'written'",
         ])
         scan = '\n'.join(self.consumer_jobs['scan'])
