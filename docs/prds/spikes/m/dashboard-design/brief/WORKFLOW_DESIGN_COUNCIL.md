@@ -16,8 +16,11 @@ the strict self-hosted Content Security Policy including `style-src 'self'`, and
 of private identifiers from URLs.
 
 Offer to serve V0 as a reference-only attempt. Give each designer the same reference and keep V0
-outside blind scoring. Keep the V0 reference unchanged. Use synthetic fixtures, account details,
-hosts and project data. Preserve the project’s published attribution and license in the candidate.
+outside blind scoring. Keep the local V0 reference unchanged. External designers receive only an
+anonymized V0 copy, with synthetic fixtures, account details, hosts and project data and
+representative attribution in place of personal credit and real repository identifiers, including
+in prompts and screenshots. Verify the actual credit, project link and verbatim license locally.
+Withhold any artifact whose required notices cannot be shared under this rule.
 Compare equivalent states using **Busy fleet** before scoring. Record the reference revision,
 what changed, which decision authorized each change and any missed requirements. Resolve
 conflicts with the operator before kickoff. Keep, merge or kill can select a V0 facet.
@@ -43,10 +46,11 @@ the pinned Orchestrator and project groupings visible while collapsing unmatched
   Keep one tree row per sandbox, with a compact Workflow marker and a contextual run link.
   Show Attention and at least one sandbox on the first screen at 320×568 in **Busy fleet**.
 - Give account usage a compact empty state when needed. Add third-party licenses under Operator.
-  Keep **Copyright © David Bruck** and the external
-  [github.com/gorban/opencode-sandbox](https://github.com/gorban/opencode-sandbox) link visible
-  in the shell and on sign-in. Check both themes with a full header and at narrow widths. Leave
-  the license verbatim. Show readable synthetic third-party notices in the prototype.
+  Keep the ownership note from the [locked design](../DESIGN.md) visible in the shell and on
+  sign-in. Check both themes with a full header and at narrow widths. Use representative
+  attribution in anonymized council material and verify the actual copyright line and project
+  link locally. Leave the license verbatim. Show readable synthetic third-party notices in the
+  prototype.
 - Settings contains Extensions and operator-only Secret Entry. Use PRD P's
   [metadata and discovery design](../../../../prd_p.md#metadata-and-discovery-design) for local
   extension search, preview, registration management and the discovery specimen. Package-authored
@@ -258,15 +262,19 @@ the canonical design. They do not mark a production feature or accessibility aud
   by default, Request changes or Approve, then use one contextual Submit review action with
   a head-bound outcome. Keep head simulation in Scenarios. A changed head invalidates old
   evidence and review decisions and returns to Verify; it never inherits an old approval.
+  Check reviewer eligibility at submission and when counting approvals. An Approve counts only
+  from a reviewer independent of the PR author and only for the verified head. The author's
+  comments stay visible, but the author's own review never satisfies required review.
 - Keep review choice, review submission, merge recommendation and merge authority separate.
   Show the Human Inbox link beside missing authority, with the exact head, request, evidence
   and conversation connected. Replies stay in conversation. A grant request sits beside its
   permission and only the protected Approval Inbox can authorize new access; a review never
   grants merge rights.
 - Resources and access uses aligned Permission, Current access and Action rows for repository
-  read, push, force push, branch deletion and merge. Link a pending request to its exact review
-  and distinguish denied, required and optional outcomes. Preserve existing safety restrictions
-  on each operation; presenting a permission row grants nothing.
+  read, push, force push, branch deletion, PR review and merge. Show PR review allowed with merge
+  denied. Link a pending request to its exact review and distinguish denied, required and
+  optional outcomes. Preserve existing safety restrictions on each operation; presenting a
+  permission row grants nothing.
 
 ### Inspect Metrics and System-1
 

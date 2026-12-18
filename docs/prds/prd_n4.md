@@ -137,6 +137,10 @@ or merge authority.
       review choices and one contextual **Submit review** action. Show which choice, comments
       and exact head will be submitted, then the actual head-bound outcome. Review selection
       alone submits nothing and confers no merge rights.
+- [ ] Check reviewer eligibility at submission and again when counting approvals. An **Approve**
+      counts only from an eligible reviewer independent of the PR author, and only for the
+      verified current head. The author's comments and replies stay visible and attributed, but
+      the author's own review never satisfies a required review.
 - [ ] Verify the exact head and its required current evidence before submission. A changed head
       invalidates prior current-head evidence and decisions and returns the view to **Verify**.
       Preserve authored feedback with its old-head context for reconciliation; never silently
@@ -159,6 +163,7 @@ or merge authority.
 | Push | Effective repository/ref scope and access state | Request push access for the intended target when needed. |
 | Force push | Its own effective scope and access state | Request separately when needed; ordinary push does not imply it. |
 | Branch deletion | Its own effective branch scope and access state | Request separately for the identified branch when needed. |
+| PR review | Effective review scope, reviewer eligibility and access state | Open the exact protected request for missing review access; review access never implies merge. |
 | Merge | Applicable merge grant and its target/head constraints | Open the exact pending approval or request the missing merge authority; review approval alone is insufficient. |
 
 ## Acceptance checks
@@ -177,3 +182,6 @@ or merge authority.
       submit one exact-head review, then change the head and return to Verify. Show missing
       merge authority, its Human Inbox context and separate protected permission request.
       Verify that conversation replies and PR approval cannot enable merge by themselves.
+      Show that the PR author's own Approve cannot satisfy review, that an eligible independent
+      review counts only for the verified head, and that PR review allowed with merge denied
+      cannot merge.
