@@ -3470,6 +3470,204 @@ class TaggedCodeOriginHelperTest(unittest.TestCase):
             with self.assertRaisesRegex(PublishError, 'predate original'):
                 ci.tagged_producer(context, 41)
 
+    def _setup_held_a3_split(self):
+        """Minimal fixture reproducing the observed A3 update split and Q3 timing."""
+        main_sha = 'db932fce2b5f72f056ce2c87fe5fbad369098649'
+        self.main = {'ref': 'refs/heads/main', 'object': {'type': 'commit', 'sha': main_sha}}
+        self.now = cloud.stamp('2026-12-18T04:16:00Z')
+        self.current = self.consumer(1001, '2026-12-18T04:15:00Z', False)
+        self.current['updated_at'] = '2026-12-18T04:15:05Z'
+        self.producer = {
+            'id': 49730996153, 'run_attempt': 3, 'path': ci.PRODUCER, 'event': 'push',
+            'head_sha': main_sha, 'head_branch': 'main',
+            'repository': copy.deepcopy(self.repo), 'status': 'completed', 'conclusion': 'success',
+            'created_at': '2026-12-16T06:00:00Z',
+            'run_started_at': '2026-12-18T04:07:24Z', 'updated_at': '2026-12-18T04:07:38Z',
+        }
+        self.attempt = copy.deepcopy(self.producer)
+        self.attempt['updated_at'] = '2026-12-18T04:07:39Z'
+        self.request = {
+            'id': 17194645216, 'name': 'sonar-request', 'expired': False,
+            'digest': 'sha256:92c5b22bbf45ffcd657e93fadd999f112e3c960c22ab2850925f295d02e1eb40',
+            'created_at': '2026-12-18T04:07:36Z', 'expires_at': '2026-12-19T04:07:35Z',
+            'workflow_run': {'id': 49730996153, 'repository_id': 1459197050,
+                             'head_sha': main_sha, 'head_branch': 'main'},
+        }
+        self.inventory = {'total_count': 1, 'artifacts': [self.request]}
+        self.event['inputs']['producer_run'] = '49730996153'
+        return main_sha
+
+    def _a3_api(self, endpoint):
+        if endpoint == 'actions/runs/49730996153':
+            return copy.deepcopy(self.producer)
+        if endpoint == 'actions/runs/49730996153/attempts/3':
+            return copy.deepcopy(self.attempt)
+        if endpoint == 'actions/runs/49730996153/artifacts?name=sonar-request&per_page=100':
+            return copy.deepcopy(self.inventory)
+        return self.api(endpoint)
+
+    def test_split_attempt_resource_clock_accepts_held_a3_and_both_orders(self):
+        main_sha = self._setup_held_a3_split()
+        expected_witness = (
+            49730996153, 3, '2026-12-18T04:07:24Z', '2026-12-18T04:07:39Z',
+            17194645216, '2026-12-18T04:07:36Z', '2026-12-19T04:07:35Z',
+            'sha256:92c5b22bbf45ffcd657e93fadd999f112e3c960c22ab2850925f295d02e1eb40',
+            main_sha, 1001, '2026-12-18T04:15:00Z',
+        )
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api) as api:
+            context = ci.tagged_context(self.CODE)
+            api.reset_mock()
+            run, witness = ci.tagged_producer(context, 49730996153)
+            self.assertEqual(run, self.producer)
+            self.assertEqual(witness, expected_witness)
+            # Zero extra API calls: run, attempt, artifact list, fresh run recheck.
+            self.assertEqual(
+                [call.args[0] for call in api.call_args_list],
+                ['actions/runs/49730996153', 'actions/runs/49730996153/attempts/3',
+                 'actions/runs/49730996153/artifacts?name=sonar-request&per_page=100',
+                 'actions/runs/49730996153'],
+            )
+            self.assertEqual(ci.tagged_producer(context, 49730996153, expected=witness)[1], witness)
+
+        # Reverse order: attempt.updated_at < run.updated_at; witness keeps attempt.updated_at.
+        self.producer['updated_at'] = '2026-12-18T04:07:39Z'
+        self.attempt['updated_at'] = '2026-12-18T04:07:38Z'
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            context = ci.tagged_context(self.CODE)
+            _, rev_witness = ci.tagged_producer(context, 49730996153)
+            self.assertEqual(rev_witness[3], '2026-12-18T04:07:38Z')
+            self.assertEqual(ci.tagged_producer(context, 49730996153, expected=rev_witness)[1], rev_witness)
+
+        # Equal-clock historical shape (A1/A2) remains accepted identically.
+        self.producer['updated_at'] = '2026-12-18T04:07:38Z'
+        self.attempt['updated_at'] = '2026-12-18T04:07:38Z'
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            context = ci.tagged_context(self.CODE)
+            _, eq_witness = ci.tagged_producer(context, 49730996153)
+            self.assertEqual(eq_witness[3], '2026-12-18T04:07:38Z')
+
+    def test_split_attempt_clock_bounds_and_drift_remain_closed(self):
+        self._setup_held_a3_split()
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            context = ci.tagged_context(self.CODE)
+            _, held_witness = ci.tagged_producer(context, 49730996153)
+
+        # Malformed, before-start, at-or-after-issuer, and at-or-after-deadline updated_at on either endpoint.
+        deadline = ci.BOOTSTRAP_DEADLINE
+        clock_cases = (
+            ('producer', 'not-a-timestamp', 'timestamp'),
+            ('attempt', 'not-a-timestamp', 'timestamp'),
+            ('producer', None, 'timestamp'),
+            ('attempt', None, 'timestamp'),
+            ('producer', '2026-12-18T04:07:23Z', 'predate original'),
+            ('attempt', '2026-12-18T04:07:23Z', 'predate original'),
+            ('producer', self.current['created_at'], 'predate original'),
+            ('attempt', self.current['created_at'], 'predate original'),
+            ('producer', '2026-12-18T04:15:01Z', 'predate original'),
+            ('attempt', '2026-12-18T04:15:01Z', 'predate original'),
+            ('producer', deadline, 'chronology'),
+            ('attempt', deadline, 'chronology'),
+        )
+        for kind, value, regex in clock_cases:
+            self._setup_held_a3_split()
+            target = getattr(self, kind)
+            if value is None:
+                del target['updated_at']
+            else:
+                target['updated_at'] = value
+            with self.subTest(kind=kind, value=value), self.doubles(), \
+                    patch.object(cloud, 'github', side_effect=self._a3_api):
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, regex):
+                    ci.tagged_producer(context, 49730996153)
+
+        # Artifact created_at must lie inside the intersection [start, min(run.updated_at, attempt.updated_at)].
+        for run_u, att_u, q_created in (
+            ('2026-12-18T04:07:38Z', '2026-12-18T04:07:39Z', '2026-12-18T04:07:39Z'),
+            ('2026-12-18T04:07:39Z', '2026-12-18T04:07:38Z', '2026-12-18T04:07:39Z'),
+            ('2026-12-18T04:07:38Z', '2026-12-18T04:07:39Z', '2026-12-18T04:07:23Z'),
+        ):
+            self._setup_held_a3_split()
+            self.producer['updated_at'] = run_u
+            self.attempt['updated_at'] = att_u
+            self.request['created_at'] = q_created
+            with self.subTest(run_u=run_u, att_u=att_u, q_created=q_created), self.doubles(), \
+                    patch.object(cloud, 'github', side_effect=self._a3_api):
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, 'chronology or expiry'):
+                    ci.tagged_producer(context, 49730996153)
+
+        # Identity, attempt, start clock, and origin mismatches between run and attempt remain refused.
+        mismatch_cases = (
+            ('run_attempt', 2, 'attempt changed'),
+            ('path', '.github/workflows/other.yml', 'did not succeed'),
+            ('event', 'pull_request', 'attempt changed'),
+            ('head_sha', self.HEAD, 'attempt changed'),
+            ('head_branch', 'other-branch', 'attempt changed'),
+            ('run_started_at', '2026-12-18T04:07:25Z', 'attempt changed'),
+            ('head_repository', {'id': FORK_ID, 'full_name': FORK}, 'repository'),
+        )
+        for field, value, regex in mismatch_cases:
+            self._setup_held_a3_split()
+            self.attempt[field] = value
+            if field == 'event':
+                self.attempt['head_repository'] = copy.deepcopy(self.repo)
+            with self.subTest(mismatch=field), self.doubles(), \
+                    patch.object(cloud, 'github', side_effect=self._a3_api):
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, regex):
+                    ci.tagged_producer(context, 49730996153)
+
+        # Same-endpoint run.updated_at drift mid-call is refused by _tag_producer_unchanged.
+        self._setup_held_a3_split()
+        calls = []
+        def racing_run_updated(endpoint):
+            row = self._a3_api(endpoint)
+            if endpoint == 'actions/runs/49730996153':
+                calls.append(endpoint)
+                if len(calls) == 2:
+                    row['updated_at'] = '2026-12-18T04:07:39Z'
+            return row
+        with self.doubles(), patch.object(cloud, 'github', side_effect=racing_run_updated):
+            context = ci.tagged_context(self.CODE)
+            with self.assertRaisesRegex(PublishError, 'changed during'):
+                ci.tagged_producer(context, 49730996153)
+
+        # Held witness refuses attempt.updated_at change across checkpoints.
+        self._setup_held_a3_split()
+        self.attempt['updated_at'] = '2026-12-18T04:07:40Z'
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            context = ci.tagged_context(self.CODE)
+            with self.assertRaisesRegex(PublishError, 'witness changed'):
+                ci.tagged_producer(context, 49730996153, expected=held_witness)
+
+        # Cross-checkpoint run.updated_at moving past issuer or before Q.created_at is refused.
+        for shifted, regex in (
+            (self.current['created_at'], 'predate original'),
+            ('2026-12-18T04:07:35Z', 'chronology or expiry'),
+        ):
+            self._setup_held_a3_split()
+            self.producer['updated_at'] = shifted
+            with self.subTest(shifted_run_updated=shifted), self.doubles(), \
+                    patch.object(cloud, 'github', side_effect=self._a3_api):
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, regex):
+                    ci.tagged_producer(context, 49730996153, expected=held_witness)
+
+        # Expiry still refuses on the split A3 fixture (request expiry and bootstrap deadline).
+        self._setup_held_a3_split()
+        self.now = cloud.stamp(self.request['expires_at'])
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            context = ci.tagged_context(self.CODE)
+            with self.assertRaisesRegex(PublishError, 'chronology or expiry'):
+                ci.tagged_producer(context, 49730996153)
+
+        self._setup_held_a3_split()
+        self.now = cloud.stamp(ci.BOOTSTRAP_DEADLINE)
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            with self.assertRaisesRegex(PublishError, 'expired'):
+                ci.tagged_context(self.CODE)
+
 
     def test_twenty_digit_dispatch_id_refuses_before_any_api_read(self):
         self.event['inputs']['producer_run'] = '1' * 20

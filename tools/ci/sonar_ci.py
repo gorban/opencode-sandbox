@@ -362,14 +362,18 @@ def _tag_attempt(run, issuer_created, origin):
     number, attempt = run['id'], run['run_attempt']
     actual = cloud.github(f'actions/runs/{number}/attempts/{attempt}')
     _tag_producer_row(actual, number)
-    fields = ('run_attempt', 'path', 'event', 'head_sha', 'head_branch', 'run_started_at', 'updated_at')
+    # updated_at is each endpoint's own resource clock, not attempt identity: the run and attempt
+    # rows can record the same finished attempt at different seconds. Validate each clock against
+    # the attempt start, deadline, and original issuer, and intersect them for Q.created_at.
+    fields = ('run_attempt', 'path', 'event', 'head_sha', 'head_branch', 'run_started_at')
     if (_tag_producer_origin(actual) != origin
             or any(actual.get(key) != run.get(key) for key in fields)):
         fail('Bootstrap producer attempt changed')
+    _, run_started, run_updated = _tag_times(run)
     _, started, updated = _tag_times(actual)
-    if not started <= updated < issuer_created:
+    if not (run_started <= run_updated < issuer_created and started <= updated < issuer_created):
         fail('Bootstrap producer attempt does not predate original issuer')
-    return actual, started, updated
+    return actual, started, min(run_updated, updated)
 
 
 def _tag_request_list(run):
@@ -439,11 +443,11 @@ def tagged_producer(context, producer_id, expected=None, *, origin=None):
         fail('Bootstrap original producer source changed')
     if run['event'] == 'push' and (run['head_branch'] != 'main' or run['head_sha'] != main):
         fail('Bootstrap push is not the exact current main')
-    actual, started, updated = _tag_attempt(run, original, observed_origin)
+    actual, started, upper = _tag_attempt(run, original, observed_origin)
     request = _tag_request_list(run)
     _tag_request_identity(request, run)
     created, expires = _tag_stamp(request.get('created_at')), _tag_stamp(request.get('expires_at'))
-    if not started <= created <= updated < original or created >= expires or cloud.now() >= expires:
+    if not started <= created <= upper < original or created >= expires or cloud.now() >= expires:
         fail('Bootstrap request chronology or expiry differs')
     _tag_producer_unchanged(run, observed_origin)
     witness = (run['id'], actual['run_attempt'], actual['run_started_at'], actual['updated_at'], request['id'],
