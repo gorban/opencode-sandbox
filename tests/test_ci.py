@@ -218,17 +218,24 @@ class CoverageTests(unittest.TestCase):
         from tools.ci import sonar_coverage, sonar_sandbox
 
         containers = 1 + len(core_coverage.OWN_SUITES)
+        # Store retirement: rm 45, ps 30, one image inventory 30, one 45-second removal per distinct
+        # image the store may hold, the final image check 30 and unshare 45.
+        retire = {leaf: 45 + 30 + 30 + 45 * images + 30 + 45 for leaf, images in sonar_sandbox.RETIRE_IMAGES.items()}
+        self.assertEqual(retire, {'measure-store': 270, 'measure-go-store': 225, 'measure-js-store': 225,
+                                  'scan-store': 225})
+        # The Python store's retirement was 195 seconds of its 600-second allowance; it now needs 75 more.
         python = containers * (sonar_sandbox.PULL_TIMEOUT + sonar_sandbox.MEASURE_TIMEOUT) + 600
-        self.assertEqual(python, 4200)
+        python += retire[sonar_sandbox.MEASURE_STORE] - 195
+        self.assertEqual(python, 4275)
         # C uses the Python store. Each of Go and JavaScript needs a new store with separate
         # verification, one deadline for both empty inventories, and bounded verified cleanup.
-        child_store = 30 + 30 + 195
+        child_stores = sum(30 + 30 + retire[leaf] for leaf in sonar_sandbox.CHILD_STORES.values())
         c = 20 + 75 + 45 + 30
         go = 360 + 30 + 2 * (130 + 75)
         javascript = 750  # Includes the shared 120-second source custody budget.
-        joint = python + c + go + javascript + 2 * child_store
-        self.assertEqual(joint, 6430)
-        self.assertEqual(115 * 60 - joint, 470)
+        joint = python + c + go + javascript + child_stores
+        self.assertEqual(joint, 6565)
+        self.assertEqual(115 * 60 - joint, 335)
 
         active = bool(sonar_coverage.generic_paths())
         expected, worst = (115, joint) if active else (75, python)
@@ -844,7 +851,7 @@ class CoverageTests(unittest.TestCase):
                 patch.object(check.sandbox.coverage, 'canonical_report', return_value='report') as canonical:
             scratch = Path(directory)
             self.assertEqual(check.measure(ci.ROOT, scratch), 'report')
-        download.assert_called_once_with(check.wheel.WHEEL, 300_000, mode='wheel')
+        download.assert_called_once_with(check.wheel.WHEEL, 300_000, mode='wheel', label='wheel')
         self.assertEqual(inputs.call_args.args[:2], (scratch / 'tooling', check.wheel))
         self.assertEqual(calls['store'], (scratch / 'store', False))
         self.assertEqual(calls['measure'], (Store, ci.ROOT, check.wheel))
@@ -1079,6 +1086,21 @@ class SonarWorkflowTests(unittest.TestCase):
     def job(self, name):
         return workflow_blocks(self.consumer_jobs[name], 4)
 
+    def artifact_steps(self, action):
+        """Select scan artifact steps by action, keeping each condition beside its destination."""
+        steps = []
+        for line in self.job('scan')['steps']:
+            if line.startswith('      - '):
+                steps.append([line[8:]])
+            elif steps:
+                steps[-1].append(line[8:])
+        result = []
+        for lines in steps:
+            fields = workflow_blocks(lines, 0)
+            if fields.get('uses', [''])[0].startswith('actions/' + action + '-artifact@'):
+                result.append((fields, workflow_blocks(fields['with'], 2)))
+        return result
+
     @staticmethod
     def prose(text):
         """Text with comment marks, emphasis and line wrapping removed."""
@@ -1218,24 +1240,54 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertIn('target: ${{ steps.validate.outputs.target }}', '\n'.join(self.consumer_jobs['validate']))
 
     def test_baseline_receipts_come_only_from_main_scan_runs(self):
-        uploads = [line for line in stripped(self.consumer_text.splitlines()) if line.startswith('name: sonar-')]
-        self.assertEqual(uploads, ['name: sonar-request', 'name: sonar-validated', 'name: sonar-validated',
-                                   'name: sonar-baseline-${{ steps.prepare.outputs.main }}',
-                                   'name: sonar-baseline-${{ github.sha }}'])
-        scan = '\n'.join(self.consumer_jobs['scan'])
-        upload = scan[scan.index('uses: actions/upload-artifact'):]
-        self.assertIn("github.event.workflow_run.event == 'push'", scan[scan.rindex('- if:'):])
-        self.assertIn('retention-days: 90', upload)
+        uploads = self.artifact_steps('upload')
+        self.assertEqual(len(uploads), 2)
+        by_name = {fields['name'][0]: (step, fields) for step, fields in uploads}
+        self.assertEqual(set(by_name), {'sonar-baseline-${{ github.sha }}',
+                                        'sonar-baseline-${{ steps.prepare.outputs.main }}'})
+        for name, (_step, fields) in by_name.items():
+            with self.subTest(artifact=name):
+                self.assertEqual(fields['path'], ['${{ runner.temp }}/baseline-out/'])
+                self.assertEqual(fields['retention-days'], ['90'])
+                self.assertEqual(fields['if-no-files-found'], ['error'])
+        downloads = self.artifact_steps('download')
+        self.assertEqual(len(downloads), 3)
+        evidence = [(step, fields) for step, fields in downloads
+                    if fields['path'] == ['${{ runner.temp }}/baseline-validated']]
+        self.assertEqual(len(evidence), 1)
+        step, fields = evidence[0]
+        self.assertEqual(fields, {
+            'name': ['sonar-validated'], 'path': ['${{ runner.temp }}/baseline-validated'],
+            'run-id': ['${{ steps.prepare.outputs.baseline-run }}'],
+            'github-token': ['${{ github.token }}'],
+        })
+        from tools.ci import sonar_ci
+        self.assertEqual(sonar_ci.BOOTSTRAP_TAG, 'sonar-ce-auth-bootstrap-20261225-6b8712d4')
+        self.assertEqual(stripped(step['if']), [
+            '>-', f"github.ref == 'refs/tags/{sonar_ci.BOOTSTRAP_TAG}'",
+            "&& steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != ''",
+        ])
+        baseline = [(step, fields) for step, fields in downloads
+                    if fields['path'] == ['${{ runner.temp }}/baseline']]
+        self.assertEqual(len(baseline), 1)
+        self.assertEqual(baseline[0][1]['name'], ['sonar-baseline-${{ steps.prepare.outputs.main }}'])
+        self.assertEqual(baseline[0][1]['run-id'], ['${{ steps.prepare.outputs.baseline-run }}'])
         self.assertNotIn('sonar-baseline', '\n'.join(self.consumer_jobs['validate']))
 
     def test_baseline_upload_depends_only_on_a_successful_main_scan(self):
-        # PR #217 review: the upload runs under GitHub's default success() condition, and PR runs
-        # look only for successful main runs. So the main scan step must exit 0 once the analysis
-        # is verified, whatever main's gate says (tests/test_sonar_ci.py covers that exit status).
+        # Each upload uses default success(), preserves its own origin, and never overrides failures.
+        by_name = {fields['name'][0]: step for step, fields in self.artifact_steps('upload')}
+        self.assertEqual(set(by_name), {'sonar-baseline-${{ github.sha }}',
+                                        'sonar-baseline-${{ steps.prepare.outputs.main }}'})
+        self.assertEqual(by_name['sonar-baseline-${{ github.sha }}']['if'], [
+            "${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
+        from tools.ci import sonar_ci
+        self.assertEqual(sonar_ci.BOOTSTRAP_TAG, 'sonar-ce-auth-bootstrap-20261225-6b8712d4')
+        self.assertEqual(stripped(by_name['sonar-baseline-${{ steps.prepare.outputs.main }}']['if']), [
+            '>-', f"github.ref == 'refs/tags/{sonar_ci.BOOTSTRAP_TAG}'",
+            "&& steps.scan.outputs.baseline == 'written'",
+        ])
         scan = '\n'.join(self.consumer_jobs['scan'])
-        upload = scan[scan.rindex('- if:'):]
-        self.assertEqual(stripped([upload.splitlines()[0]]), [
-            "- if: ${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
         self.assertNotIn('continue-on-error', scan)
         self.assertNotIn('always()', scan)
         lookup = (ci.ROOT / 'tools/ci/sonar_ci.py').read_text()

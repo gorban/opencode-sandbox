@@ -253,11 +253,11 @@ def run_profiles(store, scratch, parent, stage, inputs, user):
     check_inputs(scratch, parent, stage, inputs)
     store.check_pins()
     store.require('pull', '--quiet', '--platform=linux/amd64', f'--authfile={store.root}/auth.json',
-                  IMAGE, timeout=PULL_TIMEOUT, limit=131_072)
+                  IMAGE, timeout=PULL_TIMEOUT, limit=131_072, label='pull_go')
     store.check_pins()
     actual = store.require('image', 'inspect', IMAGE, '--format',
                            '{{.Digest}}|{{.Id}}|{{.Created}}|{{.Architecture}}|{{.Os}}',
-                           timeout=INSPECT_TIMEOUT, limit=4096)
+                           timeout=INSPECT_TIMEOUT, limit=4096, label='inspect_go')
     if actual != (IMAGE_INSPECT + '\n').encode('ascii'):
         raise PublishError('Unexpected Go coverage image identity')
     options = [
@@ -275,7 +275,7 @@ def run_profiles(store, scratch, parent, stage, inputs, user):
         check_inputs(scratch, parent, stage, inputs)
         store.check_pins()
         status, stdout, _ = store.run(IMAGE, options, ('-ec', RUN, 'go-coverage', pattern),
-                                      timeout=RUN_TIMEOUT, limit=32_768, user=user)
+                                      timeout=RUN_TIMEOUT, limit=32_768, user=user, label='run_go')
         if status:
             raise PublishError(f'Go coverage test slot failed (exit {status})')
         return stdout

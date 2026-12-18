@@ -81,7 +81,7 @@ def read_rows(status, output, source_lines):
 def verify_image(store):
     fields = store.require('image', 'inspect', '--format',
                            '{{.Id}}|{{.Digest}}|{{.Architecture}}|{{.Os}}|{{json .RepoDigests}}',
-                           IMAGE, timeout=20, limit=4096)
+                           IMAGE, timeout=20, limit=4096, label='inspect_c')
     try:
         config, digest, architecture, system, aliases = fields.decode('ascii').rstrip('\n').split('|', 4)
         names = json.loads(aliases)
@@ -118,7 +118,8 @@ def measure(store, read_source, read_asset, stage):
                 '--volume', f'{inputs}:/inputs:ro,Z', '--env=HOME=/proof-home',
             ]
             entry = ['-ec', 'exec /usr/local/bin/python -IB /inputs/tooling/c_native_namespace.py --export-rows']
-            status, output, _ = store.run(IMAGE, options, entry, timeout=75, limit=LIMIT, user='1000:1000')
+            status, output, _ = store.run(IMAGE, options, entry, timeout=75, limit=LIMIT, user='1000:1000',
+                                          label='run_c')
         return read_rows(status, output, len(source.splitlines()))
     except OSError as error:
         raise PublishError('Native C coverage input custody or execution failed') from error

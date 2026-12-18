@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import stat
 import sys
@@ -16,7 +17,7 @@ import core_coverage as coverage_wheel
 import sonar_cloud as cloud
 import sonar_coverage as coverage
 from sonar_coverage import REPORT_LIMIT, merge_reports
-from sonar_exec import PublishError, capture
+from sonar_exec import DEFAULT_LIMIT, DEFAULT_TIMEOUT, RETIRE_STEPS, UNKNOWN, PublishError, capture
 from sonar_state import owner_directory
 
 
@@ -105,7 +106,18 @@ MEASUREMENT_SCRATCH = 'measurement'
 SCAN_STORE = 'scan-store'
 PYTHON_COPY = 'python-copy'
 CHILD_STORES = {'go': 'measure-go-store', 'js': 'measure-js-store'}
+# Fixed timeout labels for the two Python measurement images, by image.
+PYTHON_LABELS = {PYTHON: ('pull_py_root', 'run_py_root'), PYTHON_OWN: ('pull_py_own', 'run_py_own')}
 STORE_LEAVES = (MEASURE_STORE, *CHILD_STORES.values(), SCAN_STORE, PYTHON_COPY)
+# Each fixed store leaf names its role in the retirement labels. Any other leaf keeps the generic ones.
+RETIRE_ROLES = {MEASURE_STORE: 'measure', CHILD_STORES['go']: 'go', CHILD_STORES['js']: 'js', SCAN_STORE: 'scan'}
+# The most distinct images each fixed store can hold. The shared Python and C store has PYTHON (which
+# is also the C image) and PYTHON_OWN; the Go, JavaScript and scanner stores each pull one image. Any
+# other leaf may hold the two of a Python measurement. Anything beyond the bound is refused.
+RETIRE_IMAGES = {MEASURE_STORE: 2, CHILD_STORES['go']: 1, CHILD_STORES['js']: 1, SCAN_STORE: 1}
+RETIRE_IMAGE_LIMIT = 2
+RETIRE_INVENTORY_LIMIT = 4096
+IMAGE_ID = re.compile(rb'(?:sha256:)?([0-9a-f]{64})')
 EMPTY_STORE_TIMEOUT = 30
 
 
@@ -157,12 +169,18 @@ class Store:
             with suppress(OSError):
                 os.close(fd)
 
-    def invoke(self, *args, **limits):
+    def invoke(self, *args, timeout=DEFAULT_TIMEOUT, limit=DEFAULT_LIMIT, payload=None, label=UNKNOWN, origin=None):
         self.check_pins()
-        return capture([*self.flags, *args], env=self.env, cwd=self.root, **limits)
+        command = [*self.flags, *args]
+        if payload is None:
+            # No stdin channel at all for engine commands that take no input.
+            return capture(command, env=self.env, cwd=self.root, timeout=timeout, limit=limit,
+                           label=label, origin=origin)
+        return capture(command, env=self.env, cwd=self.root, timeout=timeout, limit=limit, payload=payload,
+                       label=label, origin=origin)
 
-    def require(self, *args, **limits):
-        status, out, _ = self.invoke(*args, **limits)
+    def require(self, *args, timeout=DEFAULT_TIMEOUT, limit=DEFAULT_LIMIT, label=UNKNOWN, origin=None):
+        status, out, _ = self.invoke(*args, timeout=timeout, limit=limit, label=label, origin=origin)
         if status:
             raise PublishError(f'Private Podman {args[0]} failed (exit {status})')
         return out
@@ -170,19 +188,27 @@ class Store:
     def verify(self):
         expected = f'{self.root}/graph|{self.runtime}/run|vfs|true'
         template = '{{.Store.GraphRoot}}|{{.Store.RunRoot}}|{{.Store.GraphDriverName}}|{{.Host.Security.Rootless}}'
-        if self.require('info', '--format', template).decode().strip() != expected:
+        if self.require('info', '--format', template, label='store_info').decode().strip() != expected:
             raise PublishError('Podman did not select the expected private rootless store')
 
     def cleanup(self):
         try:
+            # Even the label lookup is inside, so an interruption here still releases the pins.
+            labels = retire_labels(self.root.name)
             # Each engine command rechecks the held paths through invoke.
-            self.require('rm', '--force', '--all', timeout=45)
-            if self.require('ps', '--all', '--quiet').strip():
+            self.require('rm', '--force', '--all', timeout=45, label=labels['rm'])
+            if self.require('ps', '--all', '--quiet', label=labels['ps']).strip():
                 raise PublishError('A container remains in the private Podman store')
-            self.require('rmi', '--force', '--all', timeout=45)
-            if self.require('images', '--quiet').strip():
+            # One bounded command per distinct image, instead of one for all of them. No retry: the
+            # first failure stops retirement here, and the store stays unretired.
+            inventory = self.require('images', '--quiet', '--no-trunc', limit=RETIRE_INVENTORY_LIMIT,
+                                     label=labels['inventory'])
+            for image in image_inventory(inventory, RETIRE_IMAGES.get(self.root.name, RETIRE_IMAGE_LIMIT)):
+                self.require('rmi', '--force', image, timeout=45, label=labels['rmi'])
+            if self.require('images', '--quiet', label=labels['images']).strip():
                 raise PublishError('An image remains in the private Podman store')
-            self.require('unshare', '/usr/bin/rm', '-rf', '--', str(self.root / 'graph'), timeout=45)
+            self.require('unshare', '/usr/bin/rm', '-rf', '--', str(self.root / 'graph'), timeout=45,
+                         label=labels['unshare'])
             shutil.rmtree(self.runtime)
             shutil.rmtree(self.root)
             for path in (self.runtime, self.root):
@@ -197,20 +223,59 @@ class Store:
 
     def remove_container(self):
         # Also removes a container whose client timed out or whose pipe was closed.
-        self.require('rm', '--force', '--ignore', 'sonar-publisher', timeout=45)
-        if self.require('ps', '--all', '--quiet').strip():
+        self.require('rm', '--force', '--ignore', 'sonar-publisher', timeout=45, label='container_remove')
+        if self.require('ps', '--all', '--quiet', label='container_remove').strip():
             raise PublishError('Podman did not confirm that the container was removed')
 
-    def run(self, image, args, entry, *, limit, timeout, payload=None, user='0'):
-        with preserve_failure(self.remove_container, 'Private container removal failed'):
-            options = ['run', '--rm', '--pull=never', '--name=sonar-publisher', f'--user={user}',
-                       '--pid=private', '--ipc=private', '--uts=private', '--cgroupns=private',
-                       '--cap-drop=all', '--security-opt=no-new-privileges', '--log-driver=none',
-                       '--no-healthcheck', '--image-volume=ignore', '--read-only', '--read-only-tmpfs=false',
-                       '--ulimit=core=0:0', '--entrypoint=/bin/sh']
-            if payload is not None:
-                options.append('--interactive')
-            return self.invoke(*options, *args, image, *entry, limit=limit, timeout=timeout, payload=payload)
+    def run(self, image, args, entry, *, limit, timeout, payload=None, user='0', label=UNKNOWN):
+        result = None
+        try:
+            with preserve_failure(self.remove_container, 'Private container removal failed'):
+                options = ['run', '--rm', '--pull=never', '--name=sonar-publisher', f'--user={user}',
+                           '--pid=private', '--ipc=private', '--uts=private', '--cgroupns=private',
+                           '--cap-drop=all', '--security-opt=no-new-privileges', '--log-driver=none',
+                           '--no-healthcheck', '--image-volume=ignore', '--read-only', '--read-only-tmpfs=false',
+                           '--ulimit=core=0:0', '--entrypoint=/bin/sh']
+                if payload is not None:
+                    options.append('--interactive')
+                result = self.invoke(*options, *args, image, *entry, limit=limit, timeout=timeout, payload=payload,
+                                     label=label)
+        except Exception as cleanup_error:
+            # Reached with a result only when the run returned and its removal then failed.
+            status = result[0] if type(result) is tuple and len(result) == 3 else None
+            if type(status) is int and status != 0:
+                # The run's own failure comes first; the removal stays failed and unverified.
+                failure = PublishError(f'Private container run failed (exit {status})')
+                failure.add_note(f'Private container removal failed ({type(cleanup_error).__name__})')
+                raise failure from None
+            raise
+        return result
+
+
+def retire_labels(leaf):
+    """The fixed retirement labels of a store leaf: role-specific for a known leaf, generic otherwise."""
+    role = RETIRE_ROLES.get(leaf) if type(leaf) is str else None
+    return {step: f'retire_{step}' if role is None else f'retire_{step}_{role}' for step in RETIRE_STEPS}
+
+
+def image_inventory(output, limit):
+    """The distinct full image IDs of one listing, in a fixed order, each exactly as Podman printed it.
+
+    Every record is one full ID and a newline. Anything else, or more than limit distinct images, is
+    refused before any image is removed.
+    """
+    records = output.split(b'\n')
+    if records.pop() != b'':
+        raise PublishError('Private Podman image inventory is malformed')
+    images = {}
+    for record in records:
+        match = IMAGE_ID.fullmatch(record)
+        if match is None:
+            raise PublishError('Private Podman image inventory is malformed')
+        images.setdefault(match.group(1), record.decode('ascii'))
+    if len(images) > limit:
+        raise PublishError('Private Podman store holds more images than expected')
+    return [images[digest] for digest in sorted(images)]
 
 
 @contextmanager
@@ -269,12 +334,13 @@ def private_store(root, *, generic_measurement=False):
 def generic_child_store(root, role):
     """Open one fixed token-free child and configure it after empty-inventory checks."""
     with private_store(root / CHILD_STORES[role]) as store:
-        deadline = time.monotonic() + EMPTY_STORE_TIMEOUT
+        start = time.monotonic()
+        deadline = start + EMPTY_STORE_TIMEOUT
         for command in (('images', '--quiet'), ('ps', '--all', '--quiet')):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise PublishError('Generic Podman store inventory timed out')
-            if store.require(*command, timeout=remaining).strip():
+            if store.require(*command, timeout=remaining, label='store_inventory', origin=(start, deadline)).strip():
                 raise PublishError('Generic Podman store is not empty')
         if time.monotonic() >= deadline:
             raise PublishError('Generic Podman store inventory timed out')
@@ -324,7 +390,7 @@ def mounts(source, inputs, scratch, tmpdir=None):
 
 def prepare_tooling(tooling):
     tooling.mkdir(mode=0o700)
-    wheel_data = cloud.download(coverage_wheel.WHEEL, 300_000, mode='wheel')
+    wheel_data = cloud.download(coverage_wheel.WHEEL, 300_000, mode='wheel', label='wheel')
     measurement_inputs(tooling, coverage_wheel, wheel_data)
 
 
@@ -421,10 +487,11 @@ cat /measure/coverage.xml
                        [job for job in jobs if job[1] == '.']))
     outputs = []
     for image, group_options, group_jobs in groups:
-        store.require('pull', '--quiet', image, timeout=PULL_TIMEOUT)
+        pull_label, run_label = PYTHON_LABELS[image]
+        store.require('pull', '--quiet', image, timeout=PULL_TIMEOUT, label=pull_label)
         entry = ['-ec', test_script, 'measure', *(argument for job in group_jobs for argument in job)]
         status, out, _ = store.run(image, group_options, entry, limit=REPORT_LIMIT, timeout=MEASURE_TIMEOUT,
-                                   user=f'{MEASURE_USER}:{MEASURE_USER}')
+                                   user=f'{MEASURE_USER}:{MEASURE_USER}', label=run_label)
         if status:
             raise PublishError(f'Coverage measurement failed (container exit {status})')
         outputs.append(out)

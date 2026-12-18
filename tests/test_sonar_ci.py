@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 import base64
+import copy
 import io
 import json
 import os
@@ -17,6 +18,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+import copy as CE_BASE_copy
+import datetime as CE_BASE_datetime
+import tempfile as CE_BASE_tempfile
+from pathlib import Path as CE_BASE_Path
+from types import SimpleNamespace as CE_BASE_Namespace
+import unittest as CE_BASE_unittest
+from unittest.mock import patch as CE_BASE_patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
@@ -30,14 +38,21 @@ import sonar_r5_python_copy as python_copy
 import sonar_r5_roles as roles
 import sonar_r5_source as held_source
 import sonar_r5_stage as native_stage
+import sonar_exec
 from sonar_exec import PublishError
 import sonar_http as http
+import sonar_ci as CE_BASE_ci
+import sonar_cloud as CE_BASE_cloud
+import sonar_checkout as CE_BASE_checkout
 
 
+
+SCANNER_TOKEN = 'synthetic-scanner-credential-12345'
 MAIN = 'a' * 40
 HEAD = 'b' * 40
 OLD = 'c' * 40
 FORK = 'fork/opencode-sandbox'
+FORK_ID = 2000001
 PR_REVISION = checkout.Revision(HEAD, MAIN, 7, 'fix/core', FORK)
 MAIN_REVISION = checkout.Revision(MAIN, MAIN)
 REPO = Path(__file__).resolve().parents[1]
@@ -58,7 +73,7 @@ def assert_context_refused(test, manager, reason):
 def producer_run(**changes):
     run = {'id': 41, 'path': ci.PRODUCER, 'event': 'pull_request', 'conclusion': 'success',
            'head_sha': HEAD, 'head_branch': 'fix/core', 'repository': {'full_name': checkout.REPOSITORY},
-           'head_repository': {'full_name': FORK}}
+           'head_repository': {'id': FORK_ID, 'full_name': FORK}}
     run.update(changes)
     return run
 
@@ -502,11 +517,11 @@ class GeneratorAdapterTest(unittest.TestCase):
             if command[0] == 'pull':
                 self.assertEqual(command, ('pull', '--quiet', '--platform=linux/amd64',
                                            '--authfile=/held/js-store/auth.json', js.IMAGE))
-                self.assertEqual(limits, {'timeout': 360, 'limit': 131_072})
+                self.assertEqual(limits, {'timeout': 360, 'limit': 131_072, 'label': 'pull_js'})
             else:
                 self.assertEqual(command, ('image', 'inspect', js.IMAGE, '--format',
                                            '{{.Digest}}|{{.Id}}|{{.Created}}|{{.Architecture}}|{{.Os}}'))
-                self.assertEqual(limits, {'timeout': 30, 'limit': 4096})
+                self.assertEqual(limits, {'timeout': 30, 'limit': 4096, 'label': 'inspect_js'})
             self.events.append(command[0])
             return js.IMAGE_INSPECT.encode('ascii') + b'\n' if identity is None else identity
 
@@ -514,7 +529,7 @@ class GeneratorAdapterTest(unittest.TestCase):
             mode = entry[3]
             self.events.append(mode)
             self.assertEqual(image, js.IMAGE)
-            self.assertEqual(limits, {'timeout': 45, 'limit': js.RESULT_LIMIT, 'user': '111:112'})
+            self.assertEqual(limits, {'timeout': 45, 'limit': js.RESULT_LIMIT, 'user': '111:112', 'label': 'run_js'})
             self.assertIn('--network=none', options)
             self.assertIn('-v=/held/repo:/work/repo:ro,Z', options)
             self.assertIn('-v=/held/assets/resolv.conf:/etc/resolv.conf:ro,Z', options)
@@ -1967,13 +1982,13 @@ class BaselineTest(unittest.TestCase):
         value.update(changes)
         return value
 
-    def verify(self, record, latest=('A' * 12, MAIN)):
-        with actions_env() as root:
-            directory = validated(root)
+    def verify(self, record, latest=('A' * 12, MAIN), *, trusted_sha=MAIN, receipt_base=MAIN):
+        with actions_env(sha=trusted_sha) as root:
+            directory = validated(root, base=receipt_base)
             work = root / 'work'
             work.mkdir()
             ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'base': MAIN,
-                                                'identity': {'trusted': MAIN}, 'policy': {'gate': 1},
+                                                'identity': {'trusted': trusted_sha}, 'policy': {'gate': 1},
                                                 'baseline_run': 9, 'baseline': None})
             (root / 'baseline').mkdir()
             ci.write_json(root / 'baseline/baseline.json', record)
@@ -2192,7 +2207,7 @@ class LateBindingTest(unittest.TestCase):
     def test_a_skipped_older_main_run_does_not_reach_the_scanner(self):
         with actions_env(producer_run(event='push', head_sha=NEWER, head_branch='main',
                                       head_repository={'full_name': checkout.REPOSITORY})) as root:
-            os.environ['SONAR_TOKEN'] = 'secret-value'
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
             directory = validated(root, event='push', head=NEWER, base=NEWER, pr=None, branch='main',
                                   repository=checkout.REPOSITORY, merge_base=NEWER, new_coverable=None)
             work = root / 'work'
@@ -2604,7 +2619,7 @@ class TrustedMeasurementTest(unittest.TestCase):
         work.mkdir()
         ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'base': MAIN, 'identity': {}, 'policy': {'gate': 1},
                                             'baseline_run': 9, 'baseline': 'A' * 12})
-        return SimpleNamespace(input=directory, work=work, output=root / 'baseline-out')
+        return SimpleNamespace(trusted=REPO, input=directory, work=work, output=root / 'baseline-out')
 
     @contextmanager
     def store(self, *_args):
@@ -2619,7 +2634,7 @@ class TrustedMeasurementTest(unittest.TestCase):
             return ['OK', 'T' * 12]
 
         with actions_env() as root:
-            os.environ['SONAR_TOKEN'] = 'secret-value'
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
             opts = self.scan_setup(root)
             with patch.object(ci.sandbox, 'private_store', self.store), \
                     patch.object(ci.sandbox, 'scanner', side_effect=scanner), \
@@ -2627,17 +2642,18 @@ class TrustedMeasurementTest(unittest.TestCase):
                     patch.object(cloud, 'native_check_id', return_value=5), \
                     patch.object(cloud, 'confirm', return_value={'gate': 'OK'}) as confirm:
                 self.assertEqual(ci.scan(opts), 0)
-        self.assertEqual(seen['token'], b'secret-value')
+        self.assertEqual(seen['token'], SCANNER_TOKEN.encode('ascii'))
+        self.assertEqual(confirm.call_args.kwargs, {'ce_credential': SCANNER_TOKEN.encode('ascii')})
         self.assertNotIn('SONAR_TOKEN', seen['env'])
         self.assertEqual(seen['inputs'], ['coverage.xml', 'sonar-project.properties'])
         args = confirm.call_args.args
         self.assertEqual((args[4], args[5], args[6]), ({'oc_controller.py'}, 5, 2))
 
-    def scan_with_gate(self, gate, main, generic=None):
+    def scan_with_gate(self, gate, main, generic=None, *, trusted_sha=MAIN):
         with actions_env(producer_run(event='push', head_sha=MAIN, head_branch='main',
                                       head_repository={'full_name': checkout.REPOSITORY})
-                         if main else None) as root:
-            os.environ['SONAR_TOKEN'] = 'secret-value'
+                         if main else None, sha=trusted_sha) as root:
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
             opts = self.scan_setup(root)
             counts = {'oc_controller.py': CORE_COUNTS}
             generic_digest = None
@@ -2693,7 +2709,7 @@ class TrustedMeasurementTest(unittest.TestCase):
                 if change == 'receipt replaced':
                     shared = opts.input / 'receipt.json'
                     shared.write_bytes(shared.read_bytes() + b' ')
-                os.environ['SONAR_TOKEN'] = 'secret-value'
+                os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
                 with patch.object(ci.sandbox, 'private_store', self.store), \
                         patch.object(ci.sandbox, 'scanner', return_value=['OK', 'T' * 12]) as scanner, \
                         patch.object(coverage.XML, 'fromstring', side_effect=AssertionError('parsed during scan')), \
@@ -2734,7 +2750,7 @@ class TrustedMeasurementTest(unittest.TestCase):
     @patch.object(coverage, 'GENERIC_COHORTS', ())
     def test_moved_revision_skips_without_scanning(self):
         with actions_env() as root:
-            os.environ['SONAR_TOKEN'] = 'secret-value'
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
             opts = self.scan_setup(root)
             with patch.object(ci.sandbox, 'private_store', self.store), \
                     patch.object(ci.sandbox, 'scanner', side_effect=AssertionError('scanned')), \
@@ -2750,7 +2766,7 @@ class TrustedMeasurementTest(unittest.TestCase):
     @patch.object(coverage, 'GENERIC_COHORTS', ())
     def test_pr_scan_requires_a_verified_baseline(self):
         with actions_env() as root:
-            os.environ['SONAR_TOKEN'] = 'secret-value'
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
             opts = self.scan_setup(root)
             state = json.loads((opts.work / 'state.json').read_text())
             ci.write_json(opts.work / 'state.json', {**state, 'baseline': None})
@@ -2872,7 +2888,7 @@ class ConsumerEdgeTests(unittest.TestCase):
                 patch.object(ci, 'current_policy', return_value={'gate': 2}), \
                 self.assertRaisesRegex(PublishError, 'gate policy changed'):
             ci.admitted(producer_run(), {'pr': 7}, state, PR_REVISION)
-        with actions_env() as root, patch.dict(os.environ, {'SONAR_TOKEN': 'token'}), \
+        with actions_env() as root, patch.dict(os.environ, {'SONAR_TOKEN': SCANNER_TOKEN}), \
                 patch.object(ci, 'workflow_run', return_value=producer_run()), \
                 patch.object(ci, 'load_receipt', return_value=receipt(report_sha256='0' * 64, pr=None)), \
                 patch.object(ci, 'read_json', return_value={'run_id': 41, 'base': MAIN}), \
@@ -2889,7 +2905,7 @@ class ConsumerEdgeTests(unittest.TestCase):
             self.assertEqual(ci.main(['validate', '--input', 'x', '--output', 'y']), 0)
         self.assertIn('Skipped: newer run', printed.getvalue())
         stderr = StringIO()
-        with patch.dict(os.environ, {'SONAR_TOKEN': 'token'}, clear=True), \
+        with patch.dict(os.environ, {'SONAR_TOKEN': SCANNER_TOKEN}, clear=True), \
                 patch.object(sys, 'argv', ['sonar_ci.py', 'validate', '--input', 'x', '--output', 'y']), \
                 patch('sys.stderr', stderr), self.assertRaises(SystemExit) as exited:
             runpy.run_path(ci.__file__, run_name='__main__')
@@ -2965,6 +2981,2178 @@ class NativeRoleAdmissionTest(unittest.TestCase):
                 patch.object(roles.js, 'measure_prepared', return_value=js_report), \
                 self.assertRaisesRegex(PublishError, 'overlaps Python'):
             roles.collect_roles(source, scratch, None, assets, None)
+
+
+class CEScanCredentialLifetimeTest(unittest.TestCase):
+    def test_scan_closes_store_before_auth_confirmation_and_clears_token_on_every_exit(self):
+        for phase in ('success', 'scanner', 'cleanup', 'confirm', 'interrupt'):
+            with self.subTest(phase=phase), actions_env() as root, patch.object(coverage, 'GENERIC_COHORTS', ()):
+                os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
+                opts = TrustedMeasurementTest().scan_setup(root)
+                events, frames = [], []
+                failure = KeyboardInterrupt() if phase == 'interrupt' else PublishError('synthetic refusal')
+
+                @contextmanager
+                def store(_path):
+                    try:
+                        yield Mock()
+                    finally:
+                        events.append('closed')
+                        if phase == 'cleanup':
+                            raise failure
+
+                def scanner(*args):
+                    frame = sys._getframe()
+                    while frame.f_code is not ci.scan.__code__:
+                        frame = frame.f_back
+                    frames.append(frame)
+                    self.assertEqual(args[-1], SCANNER_TOKEN.encode('ascii'))
+                    self.assertNotIn('SONAR_TOKEN', os.environ)
+                    if phase == 'scanner':
+                        raise failure
+                    return ['OK', 'T' * 12]
+
+                def confirm(*_args, **kwargs):
+                    self.assertEqual(events, ['closed'])
+                    self.assertEqual(kwargs.get('ce_credential'), SCANNER_TOKEN.encode('ascii'))
+                    events.append('confirmed')
+                    if phase in ('confirm', 'interrupt'):
+                        raise failure
+                    return {'gate': 'OK'}
+
+                with patch.object(ci.sandbox, 'private_store', store), patch.object(ci.sandbox, 'scanner', side_effect=scanner), \
+                        patch.object(ci, 'admitted'), patch.object(ci, 'scanner_properties', return_value=[]), \
+                        patch.object(cloud, 'native_check_id', return_value=5), \
+                        patch.object(cloud, 'confirm', side_effect=confirm), redirect_stdout(StringIO()):
+                    if phase == 'success':
+                        self.assertEqual(ci.scan(opts), 0)
+                    else:
+                        with self.assertRaises(type(failure)) as caught:
+                            ci.scan(opts)
+                        self.assertIs(caught.exception, failure)
+                self.assertNotIn('token', frames[0].f_locals)
+                self.assertEqual('confirmed' in events, phase not in ('scanner', 'cleanup'))
+
+    def test_bad_raw_token_is_removed_without_encoding_or_secret_exception(self):
+        for raw in ('short', 'x' * 129, 'x' * 24 + '\n', '\u00e9' * 30):
+            with self.subTest(length=len(raw)), actions_env(), patch.dict(os.environ, {'SONAR_TOKEN': raw}), \
+                    patch.object(ci, 'workflow_run', side_effect=AssertionError('read before validation')):
+                try:
+                    ci.scan(SimpleNamespace())
+                except PublishError as error:
+                    self.assertRegex(str(error), 'credential format')
+                    self.assertNotIn(raw, str(error))
+                    frames = []
+                    tb = error.__traceback__
+                    while tb:
+                        if tb.tb_frame.f_code is ci.scan.__code__:
+                            frames.append(tb.tb_frame)
+                        tb = tb.tb_next
+                    self.assertEqual(len(frames), 1)
+                    self.assertNotIn('token', frames[0].f_locals)
+                else:
+                    self.fail('Invalid credential reached scan')
+                self.assertNotIn('SONAR_TOKEN', os.environ)
+
+
+class TaggedCodeOriginHelperTest(unittest.TestCase):
+    """Pure API/event doubles. No request download, process, Git or scanner is entered."""
+
+    CODE = 'd' * 40
+    MAIN = 'a' * 40
+    HEAD = 'b' * 40
+
+    def setUp(self):
+        self.repo = {'id': 1459197050, 'full_name': checkout.REPOSITORY, 'owner': {'id': 1393236}}
+        self.current = self.consumer(1001, '2026-12-15T12:30:00Z', False)
+        self.issuer = self.consumer(1000, '2026-12-15T12:00:00Z', True)
+        self.producer = {
+            'id': 41, 'run_attempt': 1, 'path': ci.PRODUCER, 'event': 'push', 'head_sha': self.MAIN,
+            'head_branch': 'main', 'repository': copy.deepcopy(self.repo), 'status': 'completed',
+            'conclusion': 'success', 'created_at': '2026-12-15T11:00:00Z',
+            'run_started_at': '2026-12-15T11:00:00Z', 'updated_at': '2026-12-15T11:05:00Z'}
+        self.attempt = copy.deepcopy(self.producer)
+        self.request = {
+            'id': 12, 'name': 'sonar-request', 'expired': False, 'digest': 'sha256:' + 'c' * 64,
+            'created_at': '2026-12-15T11:02:00Z', 'expires_at': '2026-12-16T11:02:00Z',
+            'workflow_run': {'id': 41, 'repository_id': 1459197050,
+                             'head_sha': self.MAIN, 'head_branch': 'main'}}
+        self.inventory = {'total_count': 1, 'artifacts': [self.request]}
+        self.tag = {'ref': 'refs/tags/' + ci.BOOTSTRAP_TAG, 'object': {'type': 'commit', 'sha': self.CODE}}
+        self.main = {'ref': 'refs/heads/main', 'object': {'type': 'commit', 'sha': self.MAIN}}
+        self.workflow = {'id': 9, 'path': ci.CONSUMER, 'state': 'active'}
+        self.event = {'ref': 'refs/tags/' + ci.BOOTSTRAP_TAG, 'repository': copy.deepcopy(self.repo),
+                      'sender': {'id': 1393236}, 'inputs': {'producer_run': '41', 'attempt': '1'}}
+        self.env = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REF_TYPE': 'tag',
+                    'GITHUB_REF': self.event['ref'], 'GITHUB_REPOSITORY': checkout.REPOSITORY,
+                    'GITHUB_SHA': self.CODE, 'GITHUB_WORKFLOW_SHA': self.CODE, 'GITHUB_RUN_ID': '1001',
+                    'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_EVENT_PATH': '/unused/event.json',
+                    'GITHUB_WORKFLOW_REF': checkout.REPOSITORY + '/' + ci.CONSUMER + '@' + self.event['ref']}
+        self.now = cloud.stamp('2026-12-15T12:40:00Z')
+        self.branch_error = HTTPError('https://api.github.com/unused', 404, 'missing', None, None)
+
+    def consumer(self, number, created, completed):
+        return {'id': number, 'path': ci.CONSUMER, 'event': 'workflow_dispatch', 'workflow_id': 9,
+                'run_attempt': 1, 'head_branch': ci.BOOTSTRAP_TAG, 'head_sha': self.CODE,
+                'repository': copy.deepcopy(self.repo), 'head_repository': copy.deepcopy(self.repo),
+                'actor': {'id': 1393236}, 'triggering_actor': {'id': 1393236},
+                'status': 'completed' if completed else 'in_progress',
+                'conclusion': 'success' if completed else None,
+                'created_at': created, 'run_started_at': created,
+                'updated_at': '2026-12-15T12:35:00Z' if not completed else '2026-12-15T12:05:00Z'}
+
+    def api(self, endpoint):
+        if endpoint == 'git/ref/heads/' + ci.BOOTSTRAP_TAG:
+            if self.branch_error is not None:
+                raise self.branch_error
+            return {'ref': 'refs/heads/' + ci.BOOTSTRAP_TAG, 'object': {'type': 'commit', 'sha': self.CODE}}
+        routes = {'actions/runs/1001': self.current, 'actions/runs/1000': self.issuer,
+                  'actions/workflows/9': self.workflow, 'git/ref/tags/' + ci.BOOTSTRAP_TAG: self.tag,
+                  'git/ref/heads/main': self.main, 'actions/runs/41': self.producer,
+                  'actions/runs/41/attempts/' + str(self.producer['run_attempt']): self.attempt,
+                  'actions/runs/41/artifacts?name=sonar-request&per_page=100': self.inventory}
+        self.assertIn(endpoint, routes)
+        return copy.deepcopy(routes[endpoint])
+
+    @contextmanager
+    def doubles(self):
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(ci, 'read_bytes', side_effect=lambda *args: json.dumps(self.event).encode()), \
+                patch.object(cloud, 'github', side_effect=self.api) as api, \
+                patch.object(cloud, 'now', side_effect=lambda: self.now):
+            yield api
+
+    def test_code_main_and_original_issuer_are_separate(self):
+        with self.doubles():
+            self.assertTrue(ci.tagged_mode())
+            context = ci.tagged_context(self.CODE, issuer_id=1000)
+            self.assertEqual(context, (self.CODE, self.MAIN, 1000, '2026-12-15T12:00:00Z'))
+            run, witness = ci.tagged_producer(context, 41)
+            self.assertEqual(run, self.producer)
+            self.assertEqual(witness, (41, 1, '2026-12-15T11:00:00Z', '2026-12-15T11:05:00Z', 12,
+                                       '2026-12-15T11:02:00Z', '2026-12-16T11:02:00Z',
+                                       'sha256:' + 'c' * 64, self.MAIN, 1000, '2026-12-15T12:00:00Z'))
+            self.assertEqual(ci.tagged_producer(context, 41, expected=witness)[1], witness)
+
+    def test_rerun_attempt_creation_after_start_preserves_the_actual_request_window(self):
+        # Captured A2 timestamp shape, with a synthetic in-progress consumer, not the failed B0.
+        self.now = cloud.stamp('2026-12-16T00:09:00Z')
+        self.current = self.consumer(1001, '2026-12-16T00:07:56Z', False)
+        self.current['updated_at'] = '2026-12-16T00:08:10Z'
+        self.producer.update(run_attempt=2, created_at='2026-12-15T01:03:40Z',
+                             run_started_at='2026-12-15T23:21:38Z', updated_at='2026-12-15T23:21:47Z')
+        self.attempt = copy.deepcopy(self.producer)
+        self.attempt['created_at'] = '2026-12-15T23:21:40Z'
+        self.request.update(created_at='2026-12-15T23:21:45Z', expires_at='2026-12-16T23:21:44Z')
+        with self.doubles() as api:
+            context = ci.tagged_context(self.CODE)
+            try:
+                run, witness = ci.tagged_producer(context, 41)
+                repeated = ci.tagged_producer(context, 41, expected=witness)[1]
+            except PublishError as error:
+                self.fail(f'A valid rerun attempt creation time must not replace its start: {error}')
+            self.assertEqual(run, self.producer)
+            self.assertEqual(witness, (41, 2, '2026-12-15T23:21:38Z', '2026-12-15T23:21:47Z', 12,
+                                       '2026-12-15T23:21:45Z', '2026-12-16T23:21:44Z',
+                                       'sha256:' + 'c' * 64, self.MAIN, 1001, '2026-12-16T00:07:56Z'))
+            self.assertEqual(repeated, witness)
+            self.assertEqual([call.args[0] for call in api.call_args_list].count('actions/runs/41/attempts/2'), 2)
+            self.assertEqual((self.current['status'], self.current['conclusion']), ('in_progress', None))
+
+    def test_attempt_creation_exception_keeps_invalid_and_crossed_bounds_closed(self):
+        cases = (('attempt', 'created_at', None), ('attempt', 'created_at', 'not-a-timestamp'),
+                 ('attempt', 'created_at', '2026-12-17T00:00:01Z'),
+                 ('attempt', 'created_at', '2026-12-15T11:05:01Z'),
+                 ('attempt', 'run_started_at', None), ('attempt', 'updated_at', None),
+                 ('attempt', 'run_started_at', '2026-12-15T11:05:01Z'),
+                 ('attempt', 'updated_at', '2026-12-15T10:59:59Z'),
+                 ('request', 'created_at', '2026-12-15T10:59:59Z'),
+                 ('request', 'created_at', '2026-12-15T11:05:01Z'))
+        for kind, field, value in cases:
+            target = getattr(self, kind)
+            saved = target[field]
+            with self.subTest(kind=kind, field=field, value=value), self.doubles():
+                context = ci.tagged_context(self.CODE)
+                if value is None:
+                    del target[field]
+                else:
+                    target[field] = value
+                with self.assertRaises(PublishError):
+                    ci.tagged_producer(context, 41)
+            target[field] = saved
+        self.producer['updated_at'] = self.current['created_at']
+        self.attempt['updated_at'] = self.current['created_at']
+        with self.doubles():
+            context = ci.tagged_context(self.CODE)
+            with self.assertRaisesRegex(PublishError, 'predate original'):
+                ci.tagged_producer(context, 41)
+
+    def test_resource_creation_does_not_define_execution_start(self):
+        for kind, value in (('producer', '2026-12-15T11:00:01Z'),
+                            ('current', '2026-12-15T12:30:01Z'),
+                            ('issuer', '2026-12-15T12:00:01Z')):
+            target = getattr(self, kind)
+            saved = target['created_at']
+            with self.subTest(kind=kind, boundary='after start'), self.doubles():
+                target['created_at'] = value
+                try:
+                    if kind == 'producer':
+                        context = ci.tagged_context(self.CODE)
+                        self.assertEqual(ci.tagged_producer(context, 41)[0], self.producer)
+                    else:
+                        context = ci.tagged_context(self.CODE, issuer_id=1000 if kind == 'issuer' else None)
+                        self.assertEqual(context[3], value)
+                except PublishError as error:
+                    self.fail(f'Resource creation does not determine execution start for {kind}: {error}')
+            target['created_at'] = saved
+        for kind, value in (('producer', '2026-12-15T11:05:01Z'),
+                            ('current', '2026-12-15T12:35:01Z'),
+                            ('issuer', '2026-12-15T12:05:01Z')):
+            target = getattr(self, kind)
+            saved = target['created_at']
+            with self.subTest(kind=kind, boundary='after update'), self.doubles():
+                target['created_at'] = value
+                with self.assertRaisesRegex(PublishError, 'chronology'):
+                    if kind == 'producer':
+                        context = ci.tagged_context(self.CODE)
+                        ci.tagged_producer(context, 41)
+                    else:
+                        ci.tagged_context(self.CODE, issuer_id=1000 if kind == 'issuer' else None)
+            target['created_at'] = saved
+
+    def test_retired_bootstrap_tag_refuses_before_any_reliance(self):
+        for retired in ('sonar-ce-auth-bootstrap-20261215-a15e4f6d',
+                        'sonar-ce-auth-bootstrap-20261215-b7c2e941',
+                        'sonar-ce-auth-bootstrap-20261218-a3fbc26d',
+                        'sonar-ce-auth-bootstrap-20261218-8e5cf2a9'):
+            ref = 'refs/tags/' + retired
+            self.env.update(GITHUB_REF=ref,
+                            GITHUB_WORKFLOW_REF=checkout.REPOSITORY + '/' + ci.CONSUMER + '@' + ref)
+            self.event['ref'] = ref
+            self.tag['ref'] = ref
+            self.current['head_branch'] = retired
+            self.issuer['head_branch'] = retired
+            with self.subTest(retired=retired), self.doubles() as api:
+                with self.assertRaises(PublishError):
+                    ci.tagged_context(self.CODE)
+                api.assert_not_called()
+
+    def test_tag_routing_and_event_corruption_refuse_before_api(self):
+        for value in ('refs/tags/other', 'refs/tags/' + ci.BOOTSTRAP_TAG):
+            with patch.dict(os.environ, {'GITHUB_REF': value}, clear=True):
+                self.assertTrue(ci.tagged_mode())
+        with patch.dict(os.environ, {'GITHUB_REF': 'refs/heads/main'}, clear=True):
+            self.assertFalse(ci.tagged_mode())
+        for key, value in (('GITHUB_EVENT_NAME', 'push'), ('GITHUB_REF_TYPE', 'branch'),
+                           ('GITHUB_REF', 'refs/tags/other'), ('GITHUB_RUN_ATTEMPT', '2'),
+                           ('GITHUB_REPOSITORY', 'foreign/repo')):
+            with self.subTest(key=key):
+                saved = self.env[key]
+                self.env[key] = value
+                with self.doubles() as api, self.assertRaises(PublishError):
+                    ci.tagged_context(self.CODE)
+                api.assert_not_called()
+                self.env[key] = saved
+
+    def test_event_inputs_and_repository_do_not_coerce(self):
+        for field, value in (('producer_run', True), ('producer_run', '٤١'), ('producer_run', '041'),
+                             ('attempt', 1), ('attempt', '2')):
+            with self.subTest(field=field, value=value):
+                saved = self.event['inputs'][field]
+                self.event['inputs'][field] = value
+                with self.doubles() as api, self.assertRaises(PublishError):
+                    ci.tagged_context(self.CODE)
+                api.assert_not_called()
+                self.event['inputs'][field] = saved
+        self.event['repository']['id'] = True
+        with self.doubles() as api, self.assertRaises(PublishError):
+            ci.tagged_context(self.CODE)
+        api.assert_not_called()
+
+    def test_only_direct_commit_and_real_branch_404_are_admitted(self):
+        self.tag['object']['type'] = 'tag'
+        with self.doubles(), self.assertRaisesRegex(PublishError, 'direct commit'):
+            ci.tagged_context(self.CODE)
+        self.tag['object']['type'] = 'commit'
+        self.branch_error = None
+        with self.doubles(), self.assertRaisesRegex(PublishError, 'same-name branch'):
+            ci.tagged_context(self.CODE)
+        for code in (403, 429, 500):
+            failure = HTTPError('https://api.github.com/unused', code, 'refused', None, None)
+            self.branch_error = failure
+            with self.subTest(code=code), self.doubles(), self.assertRaises(HTTPError) as caught:
+                ci.tagged_context(self.CODE)
+            self.assertIs(caught.exception, failure)
+
+    def test_checkout_workflow_consumer_actor_and_attempt_are_exact(self):
+        for target, key, value in ((self.env, 'GITHUB_SHA', self.MAIN),
+                                   (self.env, 'GITHUB_WORKFLOW_SHA', self.MAIN),
+                                   (self.env, 'GITHUB_WORKFLOW_REF', 'foreign/ref'),
+                                   (self.current, 'run_attempt', True), (self.current, 'head_sha', self.MAIN),
+                                   (self.current, 'path', ci.PRODUCER), (self.workflow, 'state', 'disabled_manually')):
+            saved = target[key]
+            with self.subTest(key=key):
+                target[key] = value
+                with self.doubles(), self.assertRaises(PublishError):
+                    ci.tagged_context(self.CODE)
+                target[key] = saved
+        self.current['triggering_actor']['id'] = 2
+        with self.doubles(), self.assertRaisesRegex(PublishError, 'actor'):
+            ci.tagged_context(self.CODE)
+
+    def test_baseline_issuer_must_be_original_success_on_same_code(self):
+        for key, value in (('conclusion', 'failure'), ('run_attempt', 2), ('head_sha', self.MAIN),
+                           ('created_at', '2026-12-15T12:39:00Z')):
+            with self.subTest(key=key):
+                saved = self.issuer[key]
+                self.issuer[key] = value
+                with self.doubles(), self.assertRaises(PublishError):
+                    ci.tagged_context(self.CODE, issuer_id=1000)
+                self.issuer[key] = saved
+
+    def test_expiry_and_malformed_server_time_refuse(self):
+        self.now = cloud.stamp(ci.BOOTSTRAP_DEADLINE)
+        with self.doubles() as api, self.assertRaisesRegex(PublishError, 'expired'):
+            ci.tagged_context(self.CODE)
+        api.assert_not_called()
+        self.now = cloud.stamp('2026-12-15T12:40:00Z')
+        for value in ('2026-12-15T12:30:00', '2026-12-15T12:30:00+00:00', '2026-12-99T12:30:00Z', None):
+            with self.subTest(value=value):
+                self.current['created_at'] = value
+                with self.doubles(), self.assertRaisesRegex(PublishError, 'timestamp'):
+                    ci.tagged_context(self.CODE)
+
+    def test_successor_bootstrap_window_and_normal_mode(self):
+        self.assertEqual(ci.BOOTSTRAP_TAG, 'sonar-ce-auth-bootstrap-20261225-6b8712d4')
+        deadline = cloud.stamp(ci.BOOTSTRAP_DEADLINE)
+        self.assertEqual(ci.BOOTSTRAP_TAG.split('-')[4], ci.BOOTSTRAP_DEADLINE[:10].replace('-', ''))
+        self.assertTrue(ci.BOOTSTRAP_DEADLINE.endswith('T00:00:00Z'))
+        second = CE_BASE_datetime.timedelta(seconds=1)
+        self.now = deadline - second
+        with self.doubles():
+            self.assertEqual(ci.tagged_context(self.CODE),
+                             (self.CODE, self.MAIN, 1001, self.current['created_at']))
+        for instant in (deadline, deadline + second):
+            self.now = instant
+            with self.subTest(instant=instant), self.doubles() as api:
+                with self.assertRaisesRegex(PublishError, 'expired'):
+                    ci.tagged_context(self.CODE)
+                api.assert_not_called()
+        with patch.dict(os.environ, {'GITHUB_REF': 'refs/heads/main', 'GITHUB_REF_TYPE': 'branch'}, clear=True), \
+                patch.object(cloud, 'now', return_value=deadline + second):
+            self.assertFalse(ci.tagged_mode())
+            ci.tagged_checkpoint(self.MAIN)
+        workflow = (REPO / '.github/workflows/sonar-analysis.yml').read_text()
+        template = (REPO / 'tools/dashboard/sonar-analysis.yml.template.next').read_text()
+        self.assertEqual(workflow, template)
+        self.assertEqual(workflow.count(f"github.ref == 'refs/tags/{ci.BOOTSTRAP_TAG}'"), 2)
+
+    def test_original_b_not_later_c_bounds_producer_rerun(self):
+        self.producer.update(run_attempt=2, run_started_at='2026-12-15T12:10:00Z',
+                             updated_at='2026-12-15T12:20:00Z')
+        self.attempt = copy.deepcopy(self.producer)
+        self.request.update(id=13, created_at='2026-12-15T12:15:00Z')
+        with self.doubles():
+            original = ci.tagged_context(self.CODE, issuer_id=1000)
+            with self.assertRaisesRegex(PublishError, 'predate original'):
+                ci.tagged_producer(original, 41)
+            # Same R/A2/Q2 may be chronologically eligible for separately allocated new C,
+            # never a renewal of original B. This supplies no allocation or qualification.
+            fresh = ci.tagged_context(self.CODE)
+            self.assertEqual(ci.tagged_producer(fresh, 41)[1][1], 2)
+
+    def test_request_expiry_during_last_producer_read_refuses_the_held_witness(self):
+        self.request['expires_at'] = '2026-12-15T12:40:01Z'
+        with self.doubles():
+            context = ci.tagged_context(self.CODE)
+            _run, witness = ci.tagged_producer(context, 41)
+            reads = []
+
+            def expire_on_last_read(endpoint):
+                row = self.api(endpoint)
+                if endpoint == 'actions/runs/41':
+                    reads.append(endpoint)
+                    if len(reads) == 2:
+                        self.now = cloud.stamp(self.request['expires_at'])
+                return row
+
+            with patch.object(cloud, 'github', side_effect=expire_on_last_read):
+                with self.assertRaises(PublishError):
+                    ci.tagged_producer(context, 41, expected=witness)
+            self.assertEqual(len(reads), 2)
+            self.assertLess(self.now, cloud.stamp(ci.BOOTSTRAP_DEADLINE))
+
+    def test_attempt_metadata_and_second_latest_read_detect_drift(self):
+        self.attempt['run_attempt'] = 2
+        with self.doubles():
+            context = ci.tagged_context(self.CODE)
+            with self.assertRaisesRegex(PublishError, 'attempt changed'):
+                ci.tagged_producer(context, 41)
+        self.attempt = copy.deepcopy(self.producer)
+        original_api, calls = self.api, []
+        def racing(endpoint):
+            result = original_api(endpoint)
+            if endpoint == 'actions/runs/41':
+                calls.append(endpoint)
+                if len(calls) == 2:
+                    result['run_attempt'] = 2
+            return result
+        with self.doubles(), patch.object(cloud, 'github', side_effect=racing):
+            context = ci.tagged_context(self.CODE)
+            with self.assertRaisesRegex(PublishError, 'changed during'):
+                ci.tagged_producer(context, 41)
+
+    def test_request_inventory_is_unique_complete_and_typed(self):
+        for inventory in ({'total_count': 2, 'artifacts': [self.request]},
+                          {'total_count': 2, 'artifacts': [self.request, self.request]},
+                          {'total_count': True, 'artifacts': [self.request]},
+                          {'total_count': 0, 'artifacts': []}, {'total_count': 101, 'artifacts': [self.request]}):
+            self.inventory = inventory
+            with self.subTest(inventory=inventory['total_count']), self.doubles():
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, 'ambiguous or truncated'):
+                    ci.tagged_producer(context, 41)
+
+    def test_request_bounds_digest_link_and_held_witness_refuse_changes(self):
+        cases = (('created_at', '2026-12-15T10:59:59Z'), ('created_at', '2026-12-15T11:05:01Z'),
+                 ('expires_at', '2026-12-15T11:02:00Z'), ('expires_at', '2026-12-15T12:40:00Z'),
+                 ('expired', True), ('digest', None), ('digest', 'sha256:' + 'C' * 64), ('id', True))
+        for key, value in cases:
+            saved = self.request[key]
+            with self.subTest(key=key), self.doubles():
+                self.request[key] = value
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaises(PublishError):
+                    ci.tagged_producer(context, 41)
+            self.request[key] = saved
+        with self.doubles():
+            context = ci.tagged_context(self.CODE)
+            _, witness = ci.tagged_producer(context, 41)
+            self.request['digest'] = 'sha256:' + 'e' * 64
+            with self.assertRaisesRegex(PublishError, 'witness changed'):
+                ci.tagged_producer(context, 41, expected=witness)
+            self.request['workflow_run']['id'] = 42
+            with self.assertRaisesRegex(PublishError, 'producer differs'):
+                ci.tagged_producer(context, 41)
+
+    def test_exact_main_and_genuine_pr_event_remain_separate(self):
+        with self.doubles():
+            context = ci.tagged_context(self.CODE)
+            self.producer['head_sha'] = self.HEAD
+            with self.assertRaisesRegex(PublishError, 'exact current main'):
+                ci.tagged_producer(context, 41)
+            self.producer.update(event='pull_request', head_branch='fix/real-pr',
+                                 head_repository={'id': FORK_ID, 'full_name': FORK})
+            self.attempt = copy.deepcopy(self.producer)
+            self.request['workflow_run'].update(head_sha=self.HEAD, head_branch='fix/real-pr')
+            self.assertEqual(ci.tagged_producer(context, 41)[0]['event'], 'pull_request')
+            # Genuine open-PR resolution and exact downloaded meta are root caller obligations.
+
+    def test_ids_and_original_witness_are_exact_builtin_types(self):
+        for value in (True, 0, -1, 2**63, '41'):
+            with self.subTest(value=value), self.doubles():
+                with self.assertRaises(PublishError):
+                    ci.tagged_producer((self.CODE, self.MAIN, 1000, '2026-12-15T12:00:00Z'), value)
+        with self.doubles():
+            context = ci.tagged_context(self.CODE)
+            _, witness = ci.tagged_producer(context, 41)
+            with self.assertRaisesRegex(PublishError, 'witness changed'):
+                ci.tagged_producer(context, 41, expected=list(witness))
+            self.assertEqual(ci._tag_number(str(2**63 - 1)), 2**63 - 1)
+            with self.assertRaises(PublishError):
+                ci._tag_number(str(2**63))
+
+    def test_equal_second_to_original_issuer_is_not_before(self):
+        self.producer['updated_at'] = self.issuer['created_at']
+        self.attempt = copy.deepcopy(self.producer)
+        with self.doubles():
+            context = ci.tagged_context(self.CODE, issuer_id=1000)
+            with self.assertRaisesRegex(PublishError, 'predate original'):
+                ci.tagged_producer(context, 41)
+
+    def _setup_held_a3_split(self):
+        """Minimal fixture reproducing the observed A3 update split and Q3 timing."""
+        main_sha = 'db932fce2b5f72f056ce2c87fe5fbad369098649'
+        self.main = {'ref': 'refs/heads/main', 'object': {'type': 'commit', 'sha': main_sha}}
+        self.now = cloud.stamp('2026-12-18T04:16:00Z')
+        self.current = self.consumer(1001, '2026-12-18T04:15:00Z', False)
+        self.current['updated_at'] = '2026-12-18T04:15:05Z'
+        self.producer = {
+            'id': 49730996153, 'run_attempt': 3, 'path': ci.PRODUCER, 'event': 'push',
+            'head_sha': main_sha, 'head_branch': 'main',
+            'repository': copy.deepcopy(self.repo), 'status': 'completed', 'conclusion': 'success',
+            'created_at': '2026-12-16T06:00:00Z',
+            'run_started_at': '2026-12-18T04:07:24Z', 'updated_at': '2026-12-18T04:07:38Z',
+        }
+        self.attempt = copy.deepcopy(self.producer)
+        self.attempt['updated_at'] = '2026-12-18T04:07:39Z'
+        self.request = {
+            'id': 17194645216, 'name': 'sonar-request', 'expired': False,
+            'digest': 'sha256:92c5b22bbf45ffcd657e93fadd999f112e3c960c22ab2850925f295d02e1eb40',
+            'created_at': '2026-12-18T04:07:36Z', 'expires_at': '2026-12-19T04:07:35Z',
+            'workflow_run': {'id': 49730996153, 'repository_id': 1459197050,
+                             'head_sha': main_sha, 'head_branch': 'main'},
+        }
+        self.inventory = {'total_count': 1, 'artifacts': [self.request]}
+        self.event['inputs']['producer_run'] = '49730996153'
+        return main_sha
+
+    def _a3_api(self, endpoint):
+        if endpoint == 'actions/runs/49730996153':
+            return copy.deepcopy(self.producer)
+        if endpoint == 'actions/runs/49730996153/attempts/3':
+            return copy.deepcopy(self.attempt)
+        if endpoint == 'actions/runs/49730996153/artifacts?name=sonar-request&per_page=100':
+            return copy.deepcopy(self.inventory)
+        return self.api(endpoint)
+
+    def test_split_attempt_resource_clock_accepts_held_a3_and_both_orders(self):
+        main_sha = self._setup_held_a3_split()
+        expected_witness = (
+            49730996153, 3, '2026-12-18T04:07:24Z', '2026-12-18T04:07:39Z',
+            17194645216, '2026-12-18T04:07:36Z', '2026-12-19T04:07:35Z',
+            'sha256:92c5b22bbf45ffcd657e93fadd999f112e3c960c22ab2850925f295d02e1eb40',
+            main_sha, 1001, '2026-12-18T04:15:00Z',
+        )
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api) as api:
+            context = ci.tagged_context(self.CODE)
+            api.reset_mock()
+            run, witness = ci.tagged_producer(context, 49730996153)
+            self.assertEqual(run, self.producer)
+            self.assertEqual(witness, expected_witness)
+            # Zero extra API calls: run, attempt, artifact list, fresh run recheck.
+            self.assertEqual(
+                [call.args[0] for call in api.call_args_list],
+                ['actions/runs/49730996153', 'actions/runs/49730996153/attempts/3',
+                 'actions/runs/49730996153/artifacts?name=sonar-request&per_page=100',
+                 'actions/runs/49730996153'],
+            )
+            self.assertEqual(ci.tagged_producer(context, 49730996153, expected=witness)[1], witness)
+
+        # Reverse order: attempt.updated_at < run.updated_at; witness keeps attempt.updated_at.
+        self.producer['updated_at'] = '2026-12-18T04:07:39Z'
+        self.attempt['updated_at'] = '2026-12-18T04:07:38Z'
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            context = ci.tagged_context(self.CODE)
+            _, rev_witness = ci.tagged_producer(context, 49730996153)
+            self.assertEqual(rev_witness[3], '2026-12-18T04:07:38Z')
+            self.assertEqual(ci.tagged_producer(context, 49730996153, expected=rev_witness)[1], rev_witness)
+
+        # Equal-clock historical shape (A1/A2) remains accepted identically.
+        self.producer['updated_at'] = '2026-12-18T04:07:38Z'
+        self.attempt['updated_at'] = '2026-12-18T04:07:38Z'
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            context = ci.tagged_context(self.CODE)
+            _, eq_witness = ci.tagged_producer(context, 49730996153)
+            self.assertEqual(eq_witness[3], '2026-12-18T04:07:38Z')
+
+    def test_split_attempt_clock_bounds_and_drift_remain_closed(self):
+        self._setup_held_a3_split()
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            context = ci.tagged_context(self.CODE)
+            _, held_witness = ci.tagged_producer(context, 49730996153)
+
+        # Malformed, before-start, at-or-after-issuer, and at-or-after-deadline updated_at on either endpoint.
+        deadline = ci.BOOTSTRAP_DEADLINE
+        clock_cases = (
+            ('producer', 'not-a-timestamp', 'timestamp'),
+            ('attempt', 'not-a-timestamp', 'timestamp'),
+            ('producer', None, 'timestamp'),
+            ('attempt', None, 'timestamp'),
+            ('producer', '2026-12-18T04:07:23Z', 'predate original'),
+            ('attempt', '2026-12-18T04:07:23Z', 'predate original'),
+            ('producer', self.current['created_at'], 'predate original'),
+            ('attempt', self.current['created_at'], 'predate original'),
+            ('producer', '2026-12-18T04:15:01Z', 'predate original'),
+            ('attempt', '2026-12-18T04:15:01Z', 'predate original'),
+            ('producer', deadline, 'chronology'),
+            ('attempt', deadline, 'chronology'),
+        )
+        for kind, value, regex in clock_cases:
+            self._setup_held_a3_split()
+            target = getattr(self, kind)
+            if value is None:
+                del target['updated_at']
+            else:
+                target['updated_at'] = value
+            with self.subTest(kind=kind, value=value), self.doubles(), \
+                    patch.object(cloud, 'github', side_effect=self._a3_api):
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, regex):
+                    ci.tagged_producer(context, 49730996153)
+
+        # Artifact created_at must lie inside the intersection [start, min(run.updated_at, attempt.updated_at)].
+        for run_u, att_u, q_created in (
+            ('2026-12-18T04:07:38Z', '2026-12-18T04:07:39Z', '2026-12-18T04:07:39Z'),
+            ('2026-12-18T04:07:39Z', '2026-12-18T04:07:38Z', '2026-12-18T04:07:39Z'),
+            ('2026-12-18T04:07:38Z', '2026-12-18T04:07:39Z', '2026-12-18T04:07:23Z'),
+        ):
+            self._setup_held_a3_split()
+            self.producer['updated_at'] = run_u
+            self.attempt['updated_at'] = att_u
+            self.request['created_at'] = q_created
+            with self.subTest(run_u=run_u, att_u=att_u, q_created=q_created), self.doubles(), \
+                    patch.object(cloud, 'github', side_effect=self._a3_api):
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, 'chronology or expiry'):
+                    ci.tagged_producer(context, 49730996153)
+
+        # Identity, attempt, start clock, and origin mismatches between run and attempt remain refused.
+        mismatch_cases = (
+            ('run_attempt', 2, 'attempt changed'),
+            ('path', '.github/workflows/other.yml', 'did not succeed'),
+            ('event', 'pull_request', 'attempt changed'),
+            ('head_sha', self.HEAD, 'attempt changed'),
+            ('head_branch', 'other-branch', 'attempt changed'),
+            ('run_started_at', '2026-12-18T04:07:25Z', 'attempt changed'),
+            ('head_repository', {'id': FORK_ID, 'full_name': FORK}, 'repository'),
+        )
+        for field, value, regex in mismatch_cases:
+            self._setup_held_a3_split()
+            self.attempt[field] = value
+            if field == 'event':
+                self.attempt['head_repository'] = copy.deepcopy(self.repo)
+            with self.subTest(mismatch=field), self.doubles(), \
+                    patch.object(cloud, 'github', side_effect=self._a3_api):
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, regex):
+                    ci.tagged_producer(context, 49730996153)
+
+        # Same-endpoint run.updated_at drift mid-call is refused by _tag_producer_unchanged.
+        self._setup_held_a3_split()
+        calls = []
+        def racing_run_updated(endpoint):
+            row = self._a3_api(endpoint)
+            if endpoint == 'actions/runs/49730996153':
+                calls.append(endpoint)
+                if len(calls) == 2:
+                    row['updated_at'] = '2026-12-18T04:07:39Z'
+            return row
+        with self.doubles(), patch.object(cloud, 'github', side_effect=racing_run_updated):
+            context = ci.tagged_context(self.CODE)
+            with self.assertRaisesRegex(PublishError, 'changed during'):
+                ci.tagged_producer(context, 49730996153)
+
+        # Held witness refuses attempt.updated_at change across checkpoints.
+        self._setup_held_a3_split()
+        self.attempt['updated_at'] = '2026-12-18T04:07:40Z'
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            context = ci.tagged_context(self.CODE)
+            with self.assertRaisesRegex(PublishError, 'witness changed'):
+                ci.tagged_producer(context, 49730996153, expected=held_witness)
+
+        # Cross-checkpoint run.updated_at moving past issuer or before Q.created_at is refused.
+        for shifted, regex in (
+            (self.current['created_at'], 'predate original'),
+            ('2026-12-18T04:07:35Z', 'chronology or expiry'),
+        ):
+            self._setup_held_a3_split()
+            self.producer['updated_at'] = shifted
+            with self.subTest(shifted_run_updated=shifted), self.doubles(), \
+                    patch.object(cloud, 'github', side_effect=self._a3_api):
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, regex):
+                    ci.tagged_producer(context, 49730996153, expected=held_witness)
+
+        # Expiry still refuses on the split A3 fixture (request expiry and bootstrap deadline).
+        self._setup_held_a3_split()
+        self.now = cloud.stamp(self.request['expires_at'])
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            context = ci.tagged_context(self.CODE)
+            with self.assertRaisesRegex(PublishError, 'chronology or expiry'):
+                ci.tagged_producer(context, 49730996153)
+
+        self._setup_held_a3_split()
+        self.now = cloud.stamp(ci.BOOTSTRAP_DEADLINE)
+        with self.doubles(), patch.object(cloud, 'github', side_effect=self._a3_api):
+            with self.assertRaisesRegex(PublishError, 'expired'):
+                ci.tagged_context(self.CODE)
+
+
+    def test_twenty_digit_dispatch_id_refuses_before_any_api_read(self):
+        self.event['inputs']['producer_run'] = '1' * 20
+        with self.doubles() as api, self.assertRaisesRegex(PublishError, 'numeric input'):
+            ci.tagged_context(self.CODE)
+        api.assert_not_called()
+
+    def test_malformed_checkout_identity_does_not_reach_consumer_metadata(self):
+        for value in (None, True, self.CODE[:-1], self.CODE.upper()):
+            with self.subTest(value=value), self.doubles() as api:
+                with self.assertRaisesRegex(PublishError, 'commit identity'):
+                    ci.tagged_context(value)
+                self.assertFalse(any(call.args[0].startswith('actions/runs/') for call in api.call_args_list))
+
+    def test_consumer_repository_and_owner_are_authenticated_api_facts(self):
+        valid = copy.deepcopy(self.current['repository'])
+        wrong_owner = copy.deepcopy(valid)
+        wrong_owner['owner']['id'] = 2
+        missing_owner = copy.deepcopy(valid)
+        missing_owner['owner'] = None
+        for row, reason in ((None, 'repository differs'),
+                            ({'full_name': 'foreign/repository'}, 'repository differs'),
+                            (wrong_owner, 'repository owner differs'),
+                            (missing_owner, 'repository owner differs')):
+            self.current['repository'] = copy.deepcopy(row)
+            with self.subTest(row=row), self.doubles() as api:
+                with self.assertRaisesRegex(PublishError, reason):
+                    ci.tagged_context(self.CODE)
+                self.assertIn('actions/runs/1001', [call.args[0] for call in api.call_args_list])
+                self.assertNotIn('git/ref/heads/main', [call.args[0] for call in api.call_args_list])
+
+    def test_unavailable_or_nonrunning_current_consumer_cannot_admit_tag(self):
+        valid = copy.deepcopy(self.current)
+        cases = ((None, 'Invalid bootstrap consumer'),
+                 (dict(valid, status='queued'), 'consumer is not running'),
+                 (dict(valid, conclusion='failure'), 'consumer is not running'))
+        for row, reason in cases:
+            self.current = row
+            with self.subTest(row=row), self.doubles() as api:
+                with self.assertRaisesRegex(PublishError, reason):
+                    ci.tagged_context(self.CODE)
+                self.assertNotIn('actions/workflows/9', [call.args[0] for call in api.call_args_list])
+
+    def test_event_body_ref_and_sender_cannot_disagree_with_tag_environment(self):
+        valid = copy.deepcopy(self.event)
+        cases = (([], 'event ref differs'),
+                 (dict(valid, ref='refs/heads/main'), 'event ref differs'),
+                 (dict(valid, sender=None), 'event actor differs'),
+                 (dict(valid, sender={'id': 2}), 'event actor differs'))
+        for event, reason in cases:
+            self.event = event
+            with self.subTest(event=event), self.doubles() as api:
+                with self.assertRaisesRegex(PublishError, reason):
+                    ci.tagged_context(self.CODE)
+                api.assert_not_called()
+
+    def test_main_ref_requires_exact_named_direct_commit_api_response(self):
+        for row in (None, {'ref': 'refs/heads/foreign', 'object': {'type': 'commit', 'sha': self.MAIN}},
+                    {'ref': 'refs/heads/main', 'object': {'type': 'tag', 'sha': self.MAIN}},
+                    {'ref': 'refs/heads/main', 'object': None}):
+            self.main = row
+            with self.subTest(row=row), self.doubles() as api:
+                with self.assertRaisesRegex(PublishError, 'main ref differs'):
+                    ci.tagged_context(self.CODE)
+                self.assertEqual(api.call_args_list[-1].args, ('git/ref/heads/main',))
+
+    def test_current_and_original_issuer_ids_match_requested_api_routes(self):
+        self.current['id'] = 1002
+        with self.doubles() as api, self.assertRaisesRegex(PublishError, 'consumer ID differs'):
+            ci.tagged_context(self.CODE)
+        self.assertNotIn('actions/workflows/9', [call.args[0] for call in api.call_args_list])
+        self.current['id'] = 1001
+        self.issuer['id'] = 1002
+        with self.doubles(), self.assertRaisesRegex(PublishError, 'original issuer differs'):
+            ci.tagged_context(self.CODE, issuer_id=1000)
+
+    def test_valid_but_later_original_issuer_cannot_be_attributed_to_current_c(self):
+        self.issuer.update(created_at='2026-12-15T12:36:00Z', run_started_at='2026-12-15T12:36:00Z',
+                           updated_at='2026-12-15T12:37:00Z')
+        with self.doubles() as api, self.assertRaisesRegex(PublishError, 'original issuer differs'):
+            ci.tagged_context(self.CODE, issuer_id=1000)
+        self.assertNotIn('git/ref/heads/main', [call.args[0] for call in api.call_args_list])
+
+    def test_unavailable_wrong_id_or_unsuccessful_producer_api_rows_refuse(self):
+        valid = copy.deepcopy(self.producer)
+        cases = ((None, 'producer ID differs'),
+                 (dict(valid, id=42), 'producer ID differs'),
+                 (dict(valid, path=ci.CONSUMER), 'producer did not succeed'),
+                 (dict(valid, event='workflow_dispatch'), 'producer did not succeed'),
+                 (dict(valid, status='queued'), 'producer did not succeed'),
+                 (dict(valid, conclusion='failure'), 'producer did not succeed'),
+                 (dict(valid, head_branch=None), 'producer branch differs'),
+                 (dict(valid, head_branch=''), 'producer branch differs'))
+        for row, reason in cases:
+            with self.subTest(row=row), self.doubles() as api:
+                context = ci.tagged_context(self.CODE)
+                original_api = api.side_effect
+                api.side_effect = lambda endpoint, row=row: (
+                    copy.deepcopy(row) if endpoint == 'actions/runs/41' else original_api(endpoint))
+                with self.assertRaisesRegex(PublishError, reason):
+                    ci.tagged_producer(context, 41)
+                self.assertEqual(api.call_args_list[-1].args, ('actions/runs/41',))
+
+    def test_unavailable_request_inventory_refuses_without_projection(self):
+        for inventory in (None, {}, {'total_count': 1, 'artifacts': None},
+                          {'total_count': 1, 'artifacts': {}}):
+            self.inventory = inventory
+            with self.subTest(inventory=inventory), self.doubles() as api:
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, 'request inventory unavailable'):
+                    ci.tagged_producer(context, 41)
+                self.assertEqual(api.call_args_list[-1].args,
+                                 ('actions/runs/41/artifacts?name=sonar-request&per_page=100',))
+
+    def test_held_request_attempt_cannot_use_bool_integer_equality(self):
+        with self.doubles():
+            context = ci.tagged_context(self.CODE)
+            _, witness = ci.tagged_producer(context, 41)
+            substituted = (witness[0], True, *witness[2:])
+            self.assertEqual(substituted, witness)  # Equality alone would silently admit True as attempt1.
+            with self.assertRaisesRegex(PublishError, 'witness changed'):
+                ci.tagged_producer(context, 41, expected=substituted)
+
+
+    def test_private_request_holders_and_witnesses_refuse_missing_or_reused_state(self):
+        with self.doubles():
+            holder = []
+            self.assertEqual(ci.tagged_workflow_run('41', holder), self.producer)
+            self.assertEqual(len(holder), 1)
+            held = holder[0]
+            witness = held[1]
+            ci._tag_request_live(witness)
+            ci.tagged_handoff(holder, self.MAIN, refresh=True)
+            for invalid in (None, list(witness), witness[:-1], (*witness, 'extra')):
+                with self.subTest(witness=invalid), self.assertRaisesRegex(PublishError, 'witness is unavailable'):
+                    ci._tag_request_live(invalid)
+            for invalid in ((), {}, [held]):
+                with self.subTest(capture=invalid), self.assertRaisesRegex(PublishError, 'holder is invalid'):
+                    ci.tagged_workflow_run('41', invalid)
+            for invalid in (None, (), [], [held, held]):
+                with self.subTest(handoff=invalid), self.assertRaisesRegex(PublishError, 'binding is unavailable'):
+                    ci.tagged_handoff(invalid, self.MAIN, refresh=True)
+            self.assertEqual(holder, [held])
+
+    def test_handoff_main_change_refuses_before_refreshing_the_original_producer(self):
+        with self.doubles() as api:
+            holder = []
+            ci.tagged_workflow_run('41', holder)
+            ci.tagged_handoff(holder, self.MAIN, refresh=True)
+            held = holder[0]
+            before = len(api.call_args_list)
+            self.main['object']['sha'] = self.HEAD
+            with self.assertRaisesRegex(PublishError, 'phase origin or main changed'):
+                ci.tagged_handoff(holder, self.MAIN, refresh=True)
+            reads = [call.args[0] for call in api.call_args_list[before:]]
+            self.assertIn('git/ref/heads/main', reads)
+            self.assertFalse(any(endpoint.startswith('actions/runs/41') for endpoint in reads))
+            self.assertEqual(holder, [held])
+
+    def test_malformed_pr_source_repository_refuses_before_attempt_or_request_use(self):
+        valid = {'id': FORK_ID, 'full_name': FORK}
+        self.producer.update(event='pull_request', head_sha=self.HEAD, head_branch='fix/core',
+                             head_repository=valid)
+        self.attempt = copy.deepcopy(self.producer)
+        self.request['workflow_run'].update(head_sha=self.HEAD, head_branch='fix/core')
+        with self.doubles() as api:
+            context = ci.tagged_context(self.CODE)
+            _run, witness = ci.tagged_producer(context, 41)
+            for label, source in (('absent', None), ('not a mapping', []),
+                                  ('non-string name', {'id': FORK_ID, 'full_name': 7}),
+                                  ('empty name', {'id': FORK_ID, 'full_name': ''})):
+                if label == 'absent':
+                    self.producer.pop('head_repository', None)
+                else:
+                    self.producer['head_repository'] = source
+                start = len(api.call_args_list)
+                with self.subTest(source=label), self.assertRaisesRegex(PublishError, 'source repository differs'):
+                    ci.tagged_producer(context, 41, expected=witness)
+                self.assertEqual([call.args[0] for call in api.call_args_list[start:]], ['actions/runs/41'])
+            self.producer['head_repository'] = valid
+            self.assertEqual(ci.tagged_producer(context, 41, expected=witness)[1], witness)
+
+    def test_request_must_be_created_before_it_expires_even_while_unexpired_now(self):
+        self.now = cloud.stamp('2026-12-15T11:01:00Z')
+        self.request['expires_at'] = '2026-12-15T11:02:01Z'
+        with self.doubles():
+            context = ci.tagged_context(self.CODE)
+            self.assertEqual(ci.tagged_producer(context, 41)[0]['id'], 41)
+        for expires in ('2026-12-15T11:02:00Z', '2026-12-15T11:01:59Z'):
+            self.request['expires_at'] = expires
+            with self.subTest(expires=expires), self.doubles():
+                context = ci.tagged_context(self.CODE)
+                with self.assertRaisesRegex(PublishError, 'chronology or expiry differs'):
+                    ci.tagged_producer(context, 41)
+
+    def test_pull_read_accepts_only_exact_mappings_with_the_producer_source_id(self):
+        class Mapping(dict):
+            pass
+
+        def read(row, endpoint='pulls/7'):
+            with patch.object(cloud, 'github', return_value=row) as api:
+                result = ci._tag_pr_read(endpoint, 7, FORK_ID)
+            api.assert_called_once_with(endpoint)
+            return result
+
+        valid = {'number': 7, 'head': {'repo': {'id': FORK_ID, 'full_name': FORK}}}
+        self.assertIs(read(valid), valid)
+        other = [None, 'not checked']
+        self.assertIs(read(other, 'pulls/7/commits'), other)
+        refused = (
+            ('row None', None), ('row list', []), ('row subclass', Mapping(valid)),
+            ('head absent', {'number': 7}), ('head None', {'head': None}), ('head list', {'head': []}),
+            ('head subclass', {'head': Mapping(repo={'id': FORK_ID})}),
+            ('repo absent', {'head': {}}), ('repo None', {'head': {'repo': None}}),
+            ('repo list', {'head': {'repo': [FORK_ID]}}), ('repo subclass', {'head': {'repo': Mapping(id=FORK_ID)}}),
+            ('other id', {'head': {'repo': {'id': FORK_ID + 1}}}),
+        )
+        for label, row in refused:
+            with self.subTest(row=label), self.assertRaisesRegex(PublishError, 'source repository ID differs'):
+                read(row)
+        for label, value in (('id absent', None), ('id bool', True), ('id string', str(FORK_ID)), ('id zero', 0)):
+            row = {'head': {'repo': {} if label == 'id absent' else {'id': value}}}
+            with self.subTest(row=label), self.assertRaisesRegex(PublishError, 'Invalid bootstrap numeric identity'):
+                read(row)
+
+    def test_missing_original_context_refuses_before_any_api_read(self):
+        for context in (None, [], ('code', 'main', 9), ('code', 'main', 9, 'time', 'extra')):
+            with self.subTest(context=context), self.doubles() as api:
+                with self.assertRaisesRegex(PublishError, 'context unavailable'):
+                    ci.tagged_producer(context, 41)
+                api.assert_not_called()
+
+
+class TaggedCallerTest(unittest.TestCase):
+    CODE = '9' * 40
+
+    def test_dispatch_accepts_only_the_authenticated_tagged_producer(self):
+        with self.live_request_phase() as (_root, phase):
+            self.assertEqual(ci.workflow_run(), phase.producer)
+
+    def test_code_head_stays_distinct_from_the_bound_main(self):
+        with patch.dict(os.environ, {'GITHUB_SHA': self.CODE}), \
+                patch.object(ci, 'tagged_mode', return_value=True), \
+                patch.object(ci.subprocess, 'run', return_value=SimpleNamespace(stdout=self.CODE + '\n')), \
+                patch.object(ci, 'tagged_context', return_value=(self.CODE, MAIN, 9, 'time')) as read, \
+                patch.object(checkout, 'main_at_or_after', side_effect=AssertionError('code treated as main')):
+            self.assertEqual(ci.bind_main(Path('trusted')), MAIN)
+            read.assert_called_once_with(self.CODE)
+        with patch.dict(os.environ, {'GITHUB_SHA': self.CODE}), \
+                patch.object(ci, 'tagged_mode', return_value=True), patch.object(ci, 'identity') as identity:
+            ci.prepared_identity(MAIN)
+            identity.assert_called_once_with(self.CODE)
+
+    def revision(self, fresh, *, base=MAIN, number=7, original=None, resolved=PR_REVISION):
+        issued = '2026-12-15T12:30:00Z'
+        context = self.CODE, MAIN, 9, issued
+        witness = (fresh['id'], 1, '2026-12-15T11:00:00Z', '2026-12-15T11:05:00Z', 12,
+                   '2026-12-15T11:02:00Z', '2026-12-16T11:02:00Z', 'sha256:' + 'c' * 64,
+                   fresh['head_sha'], 9, issued)
+        with patch.dict(os.environ, {'GITHUB_SHA': self.CODE}), \
+                patch.object(ci, 'tagged_mode', return_value=True), \
+                patch.object(ci, 'tagged_context', return_value=context), \
+                patch.object(ci, 'tagged_producer', return_value=(fresh, witness)), \
+                patch.object(ci, '_tag_main', return_value=MAIN), \
+                patch.object(cloud, 'now', return_value=cloud.stamp('2026-12-15T12:40:00Z')), \
+                patch.object(checkout, 'resolve', return_value=resolved) as resolve:
+            result = ci.revision_for(original or fresh, base, number)
+            return result, resolve
+
+    def test_tagged_subject_revision_is_exact_and_refuses_drift(self):
+        push = producer_run(event='push', head_sha=MAIN, head_branch='main',
+                            head_repository={'id': ci.BOOTSTRAP_REPOSITORY, 'full_name': checkout.REPOSITORY,
+                                             'owner': {'id': ci.BOOTSTRAP_OWNER}})
+        self.assertEqual(self.revision(push, number=None, resolved=MAIN_REVISION)[0], MAIN_REVISION)
+        result, resolve = self.revision(producer_run())
+        self.assertEqual(result, PR_REVISION)
+        resolve.assert_called_once()
+        self.assertTrue(callable(resolve.call_args.args[0]))
+        self.assertEqual(resolve.call_args.args[1:], (HEAD, MAIN, 7))
+        self.assertEqual(resolve.call_args.kwargs, {'pr_base_current': False})
+        cases = (
+            (push, {'number': 7}),
+            (producer_run(event='push', head_sha=MAIN, head_branch='other'), {'number': None}),
+            (producer_run(event='push', head_sha=OLD, head_branch='main'), {'number': None}),
+            (producer_run(), {'base': OLD}),
+            (producer_run(head_sha=OLD), {'original': producer_run()}),
+            (producer_run(), {'number': None}), (producer_run(), {'number': True}),
+            (producer_run(), {'number': 0}),
+            (producer_run(), {'resolved': checkout.Revision(HEAD, MAIN, 7, 'fix/core', 'elsewhere/fork')}),
+        )
+        for fresh, options in cases:
+            with self.subTest(options=options), self.assertRaises(PublishError):
+                self.revision(fresh, **options)
+
+    @contextmanager
+    def live_request_phase(self, *, pr=False):
+        """Use the existing strict R2 API fixture, with distinct current and original-B producers."""
+        origin = TaggedCodeOriginHelperTest()
+        origin.CODE = self.CODE
+        origin.setUp()
+        origin.request['expires_at'] = '2026-12-15T12:40:02Z'
+        current = copy.deepcopy(origin.producer)
+        request = copy.deepcopy(origin.request)
+        if pr:
+            current.update(id=42, event='pull_request', head_sha=HEAD, head_branch='fix/core',
+                           head_repository={'id': FORK_ID, 'full_name': FORK}, created_at='2026-12-15T12:10:00Z',
+                           run_started_at='2026-12-15T12:10:00Z', updated_at='2026-12-15T12:15:00Z')
+            request.update(id=13, created_at='2026-12-15T12:12:00Z', expires_at='2026-12-15T12:40:01Z')
+            request['workflow_run'].update(id=42, head_sha=HEAD, head_branch='fix/core')
+            origin.event['inputs']['producer_run'] = '42'
+        else:
+            current, request = origin.producer, origin.request
+        phase = SimpleNamespace(origin=origin, producer=current, request=request,
+                                original_request=origin.request, artifacts=[])
+
+        def api(endpoint):
+            if pr:
+                routes = {
+                    'actions/runs/42': current,
+                    'actions/runs/42/attempts/1': current,
+                    'actions/runs/42/artifacts?name=sonar-request&per_page=100':
+                        {'total_count': 1, 'artifacts': [request]},
+                    'pulls/7': {'number': 7, 'state': 'open',
+                                'base': {'repo': {'id': ci.BOOTSTRAP_REPOSITORY, 'full_name': checkout.REPOSITORY}, 'ref': 'main', 'sha': MAIN},
+                                'head': {'repo': {'id': FORK_ID, 'full_name': FORK}, 'ref': 'fix/core', 'sha': HEAD}},
+                }
+                if endpoint in routes:
+                    return copy.deepcopy(routes[endpoint])
+            if endpoint == f'compare/{MAIN}...{NEWER}':
+                return {'status': 'ahead', 'behind_by': 0}
+            if endpoint == 'actions/runs/1000/artifacts?per_page=100&page=1':
+                return {'total_count': len(phase.artifacts), 'artifacts': copy.deepcopy(phase.artifacts)}
+            return origin.api(endpoint)
+
+        with actions_env(sha=self.CODE) as root:
+            (root / 'event.json').write_text(json.dumps(origin.event))
+            env = dict(origin.env, GITHUB_EVENT_PATH=str(root / 'event.json'),
+                       GITHUB_OUTPUT=str(root / 'out'), RUNNER_TEMP=str(root / 'temp'), HOME=str(root))
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(cloud, 'github', side_effect=api), \
+                    patch.object(cloud, 'now', side_effect=lambda: origin.now), \
+                    patch.object(ci.subprocess, 'run', return_value=SimpleNamespace(stdout=self.CODE + '\n')):
+                yield root, phase
+
+    def live_phase_files(self, root, phase, *, pr=False):
+        """Only existing closed receipts, state and artifact metadata; no new runtime record fields."""
+        work = root / 'work'
+        work.mkdir()
+        counts = {name: CORE_COUNTS for name in MEASURED}
+        changes = {'run_id': phase.producer['id'], 'counts': counts, 'required': sorted(counts)}
+        if not pr:
+            changes.update(event='push', head=MAIN, pr=None, branch='main', repository=checkout.REPOSITORY,
+                           merge_base=MAIN, new_coverable=None)
+        directory = validated(root, **changes)
+        state = {'schema': 1, 'run_id': phase.producer['id'], 'base': MAIN,
+                 'identity': {'trusted': self.CODE}, 'policy': {'gate': 1},
+                 'baseline_run': 1000 if pr else None, 'baseline': 'A' * 12 if pr else None}
+        ci.write_json(work / 'state.json', state)
+        opts = SimpleNamespace(trusted=REPO, input=directory, work=work, output=root / 'baseline-out',
+                               baseline=root / 'baseline')
+        if pr:
+            opts.baseline.mkdir()
+            record = {'schema': 1, 'main': MAIN, 'identity': state['identity'], 'policy': state['policy'],
+                      'task': 'T' * 12, 'analysis': 'A' * 12, 'date': '2026-12-15T12:03:00+00:00',
+                      'measures': counts}
+            ci.write_json(opts.baseline / ci.BASELINE, record)
+            validated_main = root / 'baseline-validated'
+            validated_main.mkdir()
+            report = b'<coverage/>'
+            (validated_main / ci.REPORT).write_bytes(report)
+            ci.write_json(validated_main / ci.RECEIPT, receipt(
+                run_id=41, event='push', head=MAIN, base=MAIN, pr=None, branch='main',
+                repository=checkout.REPOSITORY, merge_base=MAIN, new_coverable=None,
+                counts=counts, required=sorted(counts), report_sha256=sha256(report).hexdigest()))
+            created = cloud.stamp('2026-12-15T12:04:00Z')
+            for number, name, days in ((10001, 'sonar-baseline-' + MAIN, 90), (10002, 'sonar-validated', 1)):
+                phase.artifacts.append({
+                    'id': number, 'name': name, 'expired': False, 'digest': 'sha256:' + str(number % 10) * 64,
+                    'created_at': created.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    'expires_at': (created + CE_BASE_datetime.timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    'workflow_run': {'id': 1000, 'repository_id': ci.BOOTSTRAP_REPOSITORY,
+                                     'head_sha': self.CODE, 'head_branch': ci.BOOTSTRAP_TAG}})
+        return opts, state
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_current_request_expiry_during_measurement_refuses_the_handoff(self):
+        with self.live_request_phase() as (root, phase):
+            source = root / 'source'
+            source.mkdir()
+            producer = root / 'producer'
+            producer.mkdir()
+            ci.write_json(producer / ci.META, {'schema': 1, 'event': 'push', 'head_sha': MAIN, 'pr': None})
+            opts = SimpleNamespace(trusted=REPO, input=producer, output=root / 'validated')
+
+            def measured(*_args, **_kwargs):
+                phase.origin.now = cloud.stamp(phase.request['expires_at'])
+                return SimpleNamespace(xml=b'<coverage/>', generic_xml=None, metrics={'oc_controller.py': CORE_COUNTS})
+
+            with patch.object(checkout, 'checkout', return_value=(source, {}, MAIN)), \
+                    patch.object(checkout, 'changed_cores', return_value={'oc_controller.py'}), \
+                    patch.object(ci, 'measure', side_effect=measured) as measure:
+                with self.assertRaises(PublishError):
+                    ci.validate(opts)
+            measure.assert_called_once()
+            self.assertEqual(phase.origin.now, cloud.stamp(phase.request['expires_at']))
+            self.assertEqual(outputs(root), {})
+            self.assertFalse((opts.output / ci.RECEIPT).exists())
+            self.assertLess(phase.origin.now, cloud.stamp(ci.BOOTSTRAP_DEADLINE))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_current_request_expiry_during_prepare_refuses_baseline_lookup(self):
+        with self.live_request_phase(pr=True) as (root, phase):
+            opts, _state = self.live_phase_files(root, phase, pr=True)
+            # prepare owns a fresh work directory; files above only prepare the closed input and baseline data.
+            (opts.work / 'state.json').unlink()
+            opts.work.rmdir()
+
+            def checked_out(*_args, **_kwargs):
+                phase.origin.now = cloud.stamp(phase.request['expires_at'])
+                return root, {}, OLD
+
+            with patch.object(checkout, 'checkout', side_effect=checked_out) as fetched, \
+                    patch.object(ci, 'prepared_identity', return_value={'trusted': self.CODE}), \
+                    patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                    patch.object(ci, 'find_baseline', return_value=1000) as found:
+                with self.assertRaises(PublishError):
+                    ci.prepare(opts)
+            fetched.assert_called_once()
+            found.assert_not_called()
+            self.assertEqual(phase.origin.now, cloud.stamp(phase.request['expires_at']))
+            self.assertEqual(outputs(root), {})
+            self.assertFalse((opts.work / 'state.json').exists())
+
+    def baseline_expiring_during_metrics(self, original):
+        with self.live_request_phase(pr=True) as (root, phase):
+            opts, state = self.live_phase_files(root, phase, pr=True)
+            state['baseline'] = None
+            ci.write_json(opts.work / ci.STATE, state)
+            if original:
+                phase.request['expires_at'] = '2026-12-15T12:40:03Z'
+            expires = phase.original_request if original else phase.request
+
+            def verified_metrics(*_args, **_kwargs):
+                phase.origin.now = cloud.stamp(expires['expires_at'])
+
+            with patch.object(ci, 'tagged_baseline_scope'), \
+                    patch.object(cloud, 'latest_main', return_value=('A' * 12, MAIN, None)), \
+                    patch.object(cloud, 'verify_metrics', side_effect=verified_metrics) as metrics:
+                with self.assertRaises(PublishError):
+                    ci.baseline(opts)
+            metrics.assert_called_once()
+            self.assertEqual(phase.origin.now, cloud.stamp(expires['expires_at']))
+            other = phase.request if original else phase.original_request
+            self.assertLess(phase.origin.now, cloud.stamp(other['expires_at']))
+            self.assertIsNone(json.loads((opts.work / ci.STATE).read_text())['baseline'])
+            self.assertEqual(outputs(root), {})
+            self.assertLess(phase.origin.now, cloud.stamp(ci.BOOTSTRAP_DEADLINE))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_current_request_expiry_during_baseline_metrics_refuses_acceptance(self):
+        self.baseline_expiring_during_metrics(False)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_original_B_request_expiry_during_baseline_metrics_refuses_acceptance(self):
+        self.baseline_expiring_during_metrics(True)
+
+    def scan_after_store_change(self, *, move_main=False, expire_original=False):
+        fixture = TrustedMeasurementTest()
+
+        @contextmanager
+        def inputs():
+            if expire_original:
+                def configure(_opts, phase):
+                    phase.request['expires_at'] = '2026-12-15T12:40:03Z'
+                with self.verified_pr_inputs(configure) as prepared:
+                    yield prepared
+            else:
+                with self.live_request_phase() as (root, phase):
+                    opts, _state = self.live_phase_files(root, phase)
+                    yield root, phase, opts
+
+        with inputs() as (root, phase, opts):
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
+
+            @contextmanager
+            def store(*_args):
+                with fixture.store() as opened:
+                    yield opened
+                if move_main:
+                    phase.origin.main['object']['sha'] = NEWER
+                else:
+                    phase.origin.now = cloud.stamp(phase.original_request['expires_at'])
+
+            with patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                    patch.object(ci, 'scanner_properties', return_value=[]), \
+                    patch.object(ci.sandbox, 'private_store', store), \
+                    patch.object(ci.sandbox, 'scanner', return_value=['OK', 'T' * 12]) as scanner, \
+                    patch.object(cloud, 'native_check_id', return_value=5), \
+                    patch.object(cloud, 'latest_main', return_value=('A' * 12, MAIN, None)), \
+                    patch.object(cloud, 'confirm', return_value={'gate': 'OK'}) as confirm, \
+                    patch('sys.stdout', new_callable=io.StringIO) as stdout:
+                with self.assertRaises(PublishError):
+                    ci.scan(opts)
+            scanner.assert_called_once()
+            confirm.assert_not_called()
+            if move_main:
+                self.assertEqual(phase.origin.main['object']['sha'], NEWER)
+            else:
+                self.assertEqual(phase.origin.now, cloud.stamp(phase.original_request['expires_at']))
+                self.assertLess(phase.origin.now, cloud.stamp(phase.request['expires_at']))
+            self.assertEqual((outputs(root), stdout.getvalue()), ({}, ''))
+            self.assertFalse((opts.output / ci.BASELINE).exists())
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_main_movement_during_store_exit_prevents_confirmation(self):
+        self.scan_after_store_change(move_main=True)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_original_B_request_expiry_during_store_exit_prevents_confirmation(self):
+        self.scan_after_store_change(expire_original=True)
+
+    @contextmanager
+    def verified_pr_inputs(self, configure=None):
+        """Carry the exact state actually written by baseline into the next scan invocation."""
+        with self.live_request_phase(pr=True) as (root, phase):
+            opts, state = self.live_phase_files(root, phase, pr=True)
+            if configure is not None:
+                configure(opts, phase)
+            state['baseline'] = None
+            ci.write_json(opts.work / ci.STATE, state)
+            with patch.object(ci, 'tagged_baseline_scope'), \
+                    patch.object(cloud, 'latest_main', return_value=('A' * 12, MAIN, None)), \
+                    patch.object(cloud, 'verify_metrics'):
+                ci.baseline(opts)
+            self.assertTrue(json.loads((opts.work / ci.STATE).read_text())['baseline'])
+            yield root, phase, opts
+
+    @contextmanager
+    def verified_pr_scan(self, configure=None):
+        fixture = TrustedMeasurementTest()
+        with self.verified_pr_inputs(configure) as (root, phase, opts):
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
+            with patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                    patch.object(ci, 'scanner_properties', return_value=[]) as properties, \
+                    patch.object(ci.sandbox, 'private_store', fixture.store), \
+                    patch.object(ci.sandbox, 'scanner', return_value=['OK', 'T' * 12]) as scanner, \
+                    patch.object(cloud, 'native_check_id', return_value=5) as native, \
+                    patch.object(cloud, 'latest_main', return_value=('A' * 12, MAIN, None)) as latest, \
+                    patch.object(cloud, 'confirm', return_value={'gate': 'OK'}) as confirm, \
+                    patch('sys.stdout', new_callable=io.StringIO) as stdout:
+                yield root, phase, opts, SimpleNamespace(scanner=scanner, native=native, latest=latest,
+                                                         confirm=confirm, stdout=stdout, properties=properties)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_verified_baseline_handoff_preserves_a_stable_genuine_fork(self):
+        with self.verified_pr_scan() as (_root, _phase, opts, ports):
+            self.assertEqual(ci.scan(opts), 0)
+            ports.scanner.assert_called_once()
+            ports.confirm.assert_called_once()
+            revision = ports.properties.call_args.args[0]
+            self.assertEqual((revision.repository, revision.branch, revision.head), (FORK, 'fix/core', HEAD))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_resolved_pr_source_id_must_match_before_scanning(self):
+        for label, value in (('missing', None), ('boolean', True), ('zero', 0),
+                             ('string', str(FORK_ID)), ('different', FORK_ID + 1)):
+            with self.subTest(source_id=label), self.verified_pr_scan() as (root, phase, opts, ports):
+                original_api = cloud.github.side_effect
+                producer = copy.deepcopy(phase.producer)
+                altered = []
+
+                def read(endpoint):
+                    row = original_api(endpoint)
+                    if endpoint == 'pulls/7':
+                        if label == 'missing':
+                            del row['head']['repo']['id']
+                        else:
+                            row['head']['repo']['id'] = value
+                        altered.append(endpoint)
+                    return row
+
+                with patch.object(cloud, 'github', side_effect=read):
+                    with self.assertRaises(PublishError):
+                        ci.scan(opts)
+                self.assertTrue(altered)
+                self.assertEqual(phase.producer, producer)
+                ports.native.assert_not_called()
+                ports.scanner.assert_not_called()
+                ports.confirm.assert_not_called()
+                self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_malformed_tagged_pr_metadata_refuses_before_scanning(self):
+        for row in (None, {'head': None}, {'head': {'repo': None}}):
+            with self.subTest(metadata=row), self.verified_pr_scan() as (root, _phase, opts, ports):
+                original_api = cloud.github.side_effect
+                altered = []
+
+                def read(endpoint):
+                    if endpoint == 'pulls/7':
+                        altered.append(endpoint)
+                        return row
+                    return original_api(endpoint)
+
+                with patch.object(cloud, 'github', side_effect=read):
+                    with self.assertRaises(PublishError):
+                        ci.scan(opts)
+                self.assertTrue(altered)
+                ports.native.assert_not_called()
+                ports.scanner.assert_not_called()
+                ports.confirm.assert_not_called()
+                self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_resolved_pr_source_id_cannot_change_at_final_admission(self):
+        with self.verified_pr_scan() as (root, phase, opts, ports):
+            original_api = cloud.github.side_effect
+            producer = copy.deepcopy(phase.producer)
+            confirmed = [False]
+            altered = []
+
+            def confirm(*_args, **_kwargs):
+                confirmed[0] = True
+                return {'gate': 'OK'}
+
+            def read(endpoint):
+                row = original_api(endpoint)
+                if confirmed[0] and endpoint == 'pulls/7':
+                    row['head']['repo']['id'] = FORK_ID + 1
+                    altered.append(endpoint)
+                return row
+
+            ports.confirm.side_effect = confirm
+            with patch.object(cloud, 'github', side_effect=read):
+                with self.assertRaises(PublishError):
+                    ci.scan(opts)
+            self.assertTrue(altered)
+            self.assertEqual(phase.producer, producer)
+            ports.scanner.assert_called_once()
+            ports.confirm.assert_called_once()
+            self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
+    def phase_origin_drift_after_native_check(self, changed):
+        with self.verified_pr_scan() as (root, phase, opts, ports):
+            original_api = cloud.github.side_effect
+            armed = [False]
+            after_request = [False]
+            altered = []
+
+            def native(_revision):
+                armed[0] = True
+                if changed == 'dispatch':
+                    event_path = root / 'event.json'
+                    event = json.loads(event_path.read_text())
+                    event['inputs']['producer_run'] = '43'
+                    event_path.write_text(json.dumps(event))
+                    altered.append(changed)
+                return 5
+
+            def read(endpoint):
+                row = original_api(endpoint)
+                if armed[0] and changed in ('repository', 'repository_id'):
+                    if endpoint == 'actions/runs/42/artifacts?name=sonar-request&per_page=100':
+                        after_request[0] = True
+                    elif after_request[0] and endpoint == 'actions/runs/42':
+                        row['head_repository'][('full_name' if changed == 'repository' else 'id')] = (
+                            'different/opencode-sandbox' if changed == 'repository' else FORK_ID + 1)
+                        altered.append(changed)
+                elif armed[0] and changed == 'branch':
+                    if endpoint in ('actions/runs/42', 'actions/runs/42/attempts/1'):
+                        row['head_branch'] = 'fix/changed-at-same-sha'
+                        altered.append(changed)
+                    elif endpoint == 'actions/runs/42/artifacts?name=sonar-request&per_page=100':
+                        row['artifacts'][0]['workflow_run']['head_branch'] = 'fix/changed-at-same-sha'
+                return row
+
+            ports.native.side_effect = native
+            with patch.object(cloud, 'github', side_effect=read):
+                with self.assertRaises(PublishError):
+                    ci.scan(opts)
+            self.assertTrue(armed[0])
+            self.assertTrue(altered)
+            ports.scanner.assert_not_called()
+            ports.confirm.assert_not_called()
+            self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_last_producer_reread_cannot_replace_only_the_source_repository(self):
+        for field in ('repository', 'repository_id'):
+            with self.subTest(field=field):
+                self.phase_origin_drift_after_native_check(field)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_consistent_refreshed_branch_change_cannot_replace_the_held_same_sha_origin(self):
+        self.phase_origin_drift_after_native_check('branch')
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_refreshed_dispatch_input_cannot_replace_the_held_active_producer_id(self):
+        self.phase_origin_drift_after_native_check('dispatch')
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_verified_baseline_task_or_date_cannot_change_before_the_first_scan_binding(self):
+        for key, value in (('task', 'U' * 12), ('date', '2026-12-15T12:03:01+00:00')):
+            with self.subTest(field=key), self.verified_pr_scan() as (root, _phase, opts, ports):
+                record_path = opts.baseline / ci.BASELINE
+                record = json.loads(record_path.read_text())
+                record[key] = value
+                ci.write_json(record_path, record)
+                with self.assertRaises(PublishError):
+                    ci.scan(opts)
+                ports.scanner.assert_not_called()
+                ports.confirm.assert_not_called()
+                self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_held_artifact_expiry_and_age_refuse_at_the_last_reliance_read(self):
+        # Accepted-state server metadata only: long original Q lifetimes and differing artifact
+        # creation times for one old issuer do not assert physical GitHub provenance or qualification.
+        cases = ((0, 'expiry', 'scanner'), (1, 'expiry', 'confirm'),
+                 (0, 'age', 'accept'), (1, 'age', 'scanner'))
+        for artifact_index, kind, boundary in cases:
+            target = cloud.stamp('2026-12-15T12:40:00Z')
+
+            def configure(_opts, phase):
+                phase.origin.now = target - CE_BASE_datetime.timedelta(seconds=2)
+                selected = phase.artifacts[artifact_index]
+                if kind == 'expiry':
+                    selected['expires_at'] = target.strftime('%Y-%m-%dT%H:%M:%SZ')
+                    return
+                lifetime = CE_BASE_datetime.timedelta(days=90 if artifact_index == 0 else 1)
+                created = target - lifetime - CE_BASE_datetime.timedelta(seconds=1)
+                selected['created_at'] = created.strftime('%Y-%m-%dT%H:%M:%SZ')
+                selected['expires_at'] = (target + CE_BASE_datetime.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                other = phase.artifacts[1 - artifact_index]
+                other['created_at'] = (target - CE_BASE_datetime.timedelta(minutes=10)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                other['expires_at'] = (target + CE_BASE_datetime.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                issued = created - CE_BASE_datetime.timedelta(minutes=4)
+                for key in ('created_at', 'run_started_at'):
+                    phase.origin.issuer[key] = issued.strftime('%Y-%m-%dT%H:%M:%SZ')
+                phase.origin.issuer['updated_at'] = (issued + CE_BASE_datetime.timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                for key in ('created_at', 'run_started_at'):
+                    phase.origin.producer[key] = (issued - CE_BASE_datetime.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                phase.origin.producer['updated_at'] = (issued - CE_BASE_datetime.timedelta(minutes=55)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                phase.origin.attempt = copy.deepcopy(phase.origin.producer)
+                phase.original_request['created_at'] = (issued - CE_BASE_datetime.timedelta(minutes=58)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+            with self.subTest(artifact=artifact_index, kind=kind, boundary=boundary), \
+                    self.verified_pr_scan(configure) as (root, phase, opts, ports):
+                original_api = cloud.github.side_effect
+                armed, request_seen, producer_seen, crossed, confirmed = [False], [False], [False], [], [False]
+
+                def read(endpoint):
+                    row = original_api(endpoint)
+                    if armed[0] and endpoint == 'actions/runs/42/artifacts?name=sonar-request&per_page=100':
+                        request_seen[0] = True
+                    elif armed[0] and request_seen[0] and endpoint == 'actions/runs/42':
+                        producer_seen[0] = True
+                    elif armed[0] and producer_seen[0] and endpoint == 'git/ref/heads/main':
+                        phase.origin.now = target
+                        crossed.append(endpoint)
+                        armed[0] = False
+                    return row
+
+                def native(_revision):
+                    armed[0] = boundary == 'scanner'
+                    return 5
+
+                def scanner(*_args):
+                    armed[0] = boundary == 'confirm'
+                    return ['OK', 'T' * 12]
+
+                def confirm(*_args, **_kwargs):
+                    confirmed[0] = True
+                    return {'gate': 'OK'}
+
+                def latest(**_kwargs):
+                    if confirmed[0] and boundary == 'accept':
+                        armed[0] = True
+                    return 'A' * 12, MAIN, None
+
+                ports.native.side_effect = native
+                ports.scanner.side_effect = scanner
+                ports.confirm.side_effect = confirm
+                ports.latest.side_effect = latest
+                with patch.object(cloud, 'github', side_effect=read):
+                    with self.assertRaises(PublishError):
+                        ci.scan(opts)
+                self.assertEqual(crossed, ['git/ref/heads/main'])
+                self.assertLess(phase.origin.now, cloud.stamp(phase.request['expires_at']))
+                self.assertLess(phase.origin.now, cloud.stamp(phase.original_request['expires_at']))
+                self.assertLess(phase.origin.now, cloud.stamp(ci.BOOTSTRAP_DEADLINE))
+                if boundary == 'scanner':
+                    ports.scanner.assert_not_called()
+                    ports.confirm.assert_not_called()
+                elif boundary == 'confirm':
+                    ports.scanner.assert_called_once()
+                    ports.confirm.assert_not_called()
+                else:
+                    ports.scanner.assert_called_once()
+                    ports.confirm.assert_called_once()
+                self.assertEqual((outputs(root), ports.stdout.getvalue()), ({}, ''))
+
+    def baseline_bound_phase(self, *, actual=None, receipt_base=MAIN):
+        with self.live_request_phase(pr=True) as (root, phase):
+            opts, state = self.live_phase_files(root, phase, pr=True)
+            state['baseline'] = None
+            ci.write_json(opts.work / ci.STATE, state)
+            record_path = opts.input / ci.RECEIPT
+            record = json.loads(record_path.read_text())
+            record['base'] = receipt_base
+            ci.write_json(record_path, record)
+            metrics = Mock()
+            with patch.object(ci.subprocess, 'run', return_value=SimpleNamespace(
+                    stdout=(self.CODE if actual is None else actual) + '\n')), \
+                    patch.object(ci, 'tagged_baseline_scope'), \
+                    patch.object(cloud, 'latest_main', return_value=('A' * 12, MAIN, None)), \
+                    patch.object(cloud, 'verify_metrics', metrics):
+                ci.baseline(opts)
+            return json.loads((opts.work / ci.STATE).read_text()), metrics
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_baseline_authenticates_its_actual_trusted_checkout(self):
+        state, _metrics = self.baseline_bound_phase()
+        self.assertTrue(state['baseline'])
+        with self.assertRaises(PublishError):
+            self.baseline_bound_phase(actual=OLD)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_baseline_refuses_receipt_base_drift(self):
+        with self.assertRaises(PublishError):
+            self.baseline_bound_phase(receipt_base=OLD)
+
+    @contextmanager
+    def bound_scan(self, *, actual=None, receipt_base=MAIN, baseline_run=1000):
+        fixture = TrustedMeasurementTest()
+        with self.verified_pr_inputs() as (root, _phase, opts):
+            state_path = opts.work / ci.STATE
+            state = json.loads(state_path.read_text())
+            state['baseline_run'] = baseline_run
+            ci.write_json(state_path, state)
+            record_path = opts.input / ci.RECEIPT
+            record = json.loads(record_path.read_text())
+            record['base'] = receipt_base
+            ci.write_json(record_path, record)
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
+            with patch.object(ci.subprocess, 'run', return_value=SimpleNamespace(
+                    stdout=(self.CODE if actual is None else actual) + '\n')) as git, \
+                    patch.object(ci, 'admitted'), patch.object(ci, 'scanner_properties', return_value=[]), \
+                    patch.object(ci.sandbox, 'private_store', fixture.store), \
+                    patch.object(ci.sandbox, 'scanner', return_value=['OK', 'T' * 12]) as scanner, \
+                    patch.object(cloud, 'native_check_id', return_value=5), \
+                    patch.object(cloud, 'confirm', return_value={'gate': 'OK'}) as confirm, \
+                    patch('sys.stdout', new_callable=io.StringIO) as stdout:
+                yield opts, root, git, scanner, confirm, stdout
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_scan_authenticates_its_actual_trusted_checkout(self):
+        with self.bound_scan() as (opts, _root, git, scanner, confirm, _stdout):
+            self.assertEqual(ci.scan(opts), 0)
+            git.assert_called_once_with(
+                ['/usr/bin/git', '-C', str(opts.trusted), 'rev-parse', '--verify', 'HEAD^{commit}'],
+                capture_output=True, text=True, check=True, timeout=30)
+            scanner.assert_called_once()
+            confirm.assert_called_once()
+        with self.bound_scan(actual=OLD) as (opts, root, _git, scanner, confirm, stdout):
+            with self.assertRaises(PublishError):
+                ci.scan(opts)
+            scanner.assert_not_called()
+            confirm.assert_not_called()
+            self.assertEqual((outputs(root), stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_scan_refuses_receipt_base_drift(self):
+        with self.bound_scan(receipt_base=OLD) as (opts, root, _git, scanner, confirm, stdout):
+            with self.assertRaises(PublishError):
+                ci.scan(opts)
+            scanner.assert_not_called()
+            confirm.assert_not_called()
+            self.assertEqual((outputs(root), stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_scan_requires_the_baseline_issuer_as_well_as_analysis(self):
+        with self.bound_scan(baseline_run=None) as (opts, root, _git, scanner, confirm, stdout):
+            with self.assertRaises(PublishError):
+                ci.scan(opts)
+            scanner.assert_not_called()
+            confirm.assert_not_called()
+            self.assertEqual((outputs(root), stdout.getvalue()), ({}, ''))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_valid_report_and_run_id_do_not_admit_a_receipt_from_another_source(self):
+        with self.live_request_phase(pr=True) as (root, phase):
+            opts, _state = self.live_phase_files(root, phase, pr=True)
+            run = ci.workflow_run()
+            self.assertEqual(ci.load_receipt(opts.input, run)['repository'], FORK)
+            receipt_path = opts.input / ci.RECEIPT
+            record = json.loads(receipt_path.read_text())
+            report_digest = record['report_sha256']
+            record['repository'] = 'different/opencode-sandbox'
+            ci.write_json(receipt_path, record)
+            self.assertEqual(record['run_id'], run['id'])
+            self.assertEqual(sha256((opts.input / ci.REPORT).read_bytes()).hexdigest(), report_digest)
+            for reader in (ci.receipt_metadata, ci.load_receipt):
+                with self.subTest(reader=reader.__name__), self.assertRaisesRegex(
+                        PublishError, 'receipt producer source differs'):
+                    reader(opts.input, run)
+
+    def test_equal_sha_different_pr_branch_refuses_the_producer_binding(self):
+        other_ref = checkout.Revision(HEAD, MAIN, 7, 'fix/other', FORK)
+        with self.assertRaises(PublishError):
+            self.revision(producer_run(), resolved=other_ref)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_prepare_refuses_main_drift_before_baseline_lookup(self):
+        with self.live_request_phase(pr=True) as (root, phase):
+            opts, _state = self.live_phase_files(root, phase, pr=True)
+            (opts.work / ci.STATE).unlink()
+            opts.work.rmdir()
+            bind = ci.bind_main
+
+            def bind_then_move(trusted):
+                bound = bind(trusted)
+                phase.origin.main['object']['sha'] = NEWER
+                return bound
+
+            with patch.object(ci, 'bind_main', side_effect=bind_then_move), \
+                    patch.object(checkout, 'checkout', return_value=(root, {}, OLD)) as fetched, \
+                    patch.object(ci, 'prepared_identity', return_value={'trusted': self.CODE}), \
+                    patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                    patch.object(ci, 'find_baseline', return_value=1000) as found:
+                with self.assertRaises(PublishError):
+                    ci.prepare(opts)
+            found.assert_not_called()
+            self.assertFalse(any(call.args[1].base != MAIN for call in fetched.call_args_list))
+            self.assertFalse((opts.work / ci.STATE).exists())
+            self.assertEqual(outputs(root), {})
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_ordinary_prepare_keeps_descendant_main_late_binding(self):
+        with patch.object(ci, 'tagged_mode', return_value=False):
+            state, out, _tip, _resolved, fetched, found = LateBindingTest().prepare()
+        self.assertEqual(fetched.call_args.args[1].base, NEWER)
+        found.assert_called_once_with(NEWER)
+        self.assertEqual((state['base'], out['main']), (NEWER, NEWER))
+
+    def scan_crossing_deadline(self, crossing):
+        """Keep Q genuinely live while the last latest-main response crosses the bootstrap deadline."""
+        fixture = TrustedMeasurementTest()
+        with self.live_request_phase() as (root, phase):
+            for row in (phase.origin.current, phase.origin.issuer, phase.origin.producer,
+                        phase.origin.attempt, phase.origin.request):
+                for key, value in row.items():
+                    if type(value) is str and value.startswith('2026-12-15T'):
+                        row[key] = '2026-12-16T' + value[11:]
+            phase.origin.request['expires_at'] = '2026-12-17T11:02:00Z'
+            phase.origin.now = cloud.stamp('2026-12-16T23:59:59Z')
+            opts, _state = self.live_phase_files(root, phase)
+            reads = []
+
+            def latest(**_kwargs):
+                reads.append(None)
+                if len(reads) == crossing:
+                    phase.origin.now = cloud.stamp(ci.BOOTSTRAP_DEADLINE)
+                return 'A' * 12, MAIN, None
+
+            os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
+            with patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                    patch.object(ci, 'scanner_properties', return_value=[]), \
+                    patch.object(ci.sandbox, 'private_store', fixture.store), \
+                    patch.object(ci.sandbox, 'scanner', return_value=['OK', 'T' * 12]) as scanner, \
+                    patch.object(cloud, 'latest_main', side_effect=latest), \
+                    patch.object(cloud, 'confirm', return_value={
+                        'gate': 'OK', 'task': 'T' * 12, 'analysis': 'A' * 12, 'date': 'now',
+                        'measures': {'oc_controller.py': CORE_COUNTS}}) as confirm, \
+                    patch('sys.stdout', new_callable=io.StringIO) as stdout:
+                with self.assertRaisesRegex(PublishError, 'expired'):
+                    ci.scan(opts)
+            self.assertEqual(len(reads), crossing)
+            self.assertEqual(scanner.call_count, crossing - 1)
+            self.assertEqual(confirm.call_count, crossing - 1)
+            self.assertEqual(outputs(root), {})
+            self.assertFalse((opts.output / ci.BASELINE).exists())
+            self.assertEqual(stdout.getvalue(), '')
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_deadline_crossed_by_prescan_read_never_enters_scanner(self):
+        self.scan_crossing_deadline(1)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_deadline_crossed_by_postscan_read_never_writes_success(self):
+        self.scan_crossing_deadline(2)
+
+    def test_tagged_baseline_discovery_never_enters_the_normal_poll(self):
+        with patch.dict(os.environ, {'GITHUB_SHA': self.CODE}), \
+                patch.object(ci, 'tagged_mode', return_value=True), \
+                patch.object(ci, 'tagged_baseline_runs', return_value=[3, 8]) as find, \
+                patch.object(ci.time, 'sleep', side_effect=AssertionError('normal poll')):
+            self.assertEqual(ci.find_baseline(MAIN), 8)
+            find.assert_called_once_with(MAIN, self.CODE)
+        with patch.dict(os.environ, {'GITHUB_SHA': self.CODE}), \
+                patch.object(ci, 'tagged_mode', return_value=True), \
+                patch.object(ci, 'tagged_baseline_runs', return_value=[]), \
+                patch.object(ci.time, 'sleep', side_effect=AssertionError('normal poll')), \
+                self.assertRaisesRegex(PublishError, 'same-issuer evidence'):
+            ci.find_baseline(MAIN)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_baseline_phase_keeps_existing_metrics_and_currentness_checks(self):
+        with self.live_request_phase(pr=True) as (root, phase):
+            opts, state = self.live_phase_files(root, phase, pr=True)
+            state['baseline'] = None
+            ci.write_json(opts.work / ci.STATE, state)
+            with patch.object(ci, 'tagged_baseline_evidence', wraps=ci.tagged_baseline_evidence) as evidence, \
+                    patch.object(ci, 'tagged_baseline_scope') as scope, \
+                    patch.object(cloud, 'latest_main', return_value=('A' * 12, MAIN, None)), \
+                    patch.object(cloud, 'verify_metrics') as metrics:
+                ci.baseline(opts)
+            self.assertTrue(json.loads((opts.work / ci.STATE).read_text())['baseline'])
+            self.assertEqual(metrics.call_count, 1)
+            self.assertEqual(evidence.call_count, 2)
+            self.assertEqual(scope.call_count, 1)
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_scan_rechecks_the_original_baseline_binding_and_record(self):
+        with self.verified_pr_inputs() as (root, _phase, opts):
+            state = json.loads((opts.work / ci.STATE).read_text())
+            record_path = opts.baseline / ci.BASELINE
+            record = json.loads(record_path.read_text())
+            with patch.object(ci, 'tagged_baseline_evidence', wraps=ci.tagged_baseline_evidence) as evidence:
+                original = ci.tagged_scan_baseline(opts, state)
+                ci.require_tagged_baseline(opts, state, original)
+                with self.assertRaisesRegex(PublishError, 'binding changed'):
+                    ci.require_tagged_baseline(opts, state, ('replacement',))
+                for key, value in (('analysis', 'Z' * 12), ('main', OLD), ('identity', {}), ('policy', {})):
+                    with self.subTest(key=key):
+                        ci.write_json(record_path, dict(record, **{key: value}))
+                        with self.assertRaises(PublishError):
+                            ci.tagged_scan_baseline(opts, state)
+                for key, value in (('task', 'U' * 12), ('date', '2026-12-15T12:03:01+00:00')):
+                    with self.subTest(key=key):
+                        ci.write_json(record_path, dict(record, **{key: value}))
+                        with self.assertRaises(PublishError):
+                            ci.require_tagged_baseline(opts, state, original)
+                evidence.assert_called()
+                self.assertIsNone(ci.tagged_scan_baseline(opts, dict(state, baseline_run=None)))
+
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
+    def test_tagged_main_red_gate_does_not_write_a_baseline(self):
+        fixture = TrustedMeasurementTest()
+        for gate in ('ERROR', 'OK'):
+            with self.subTest(gate=gate), self.live_request_phase() as (root, phase):
+                opts, _state = self.live_phase_files(root, phase)
+                os.environ['SONAR_TOKEN'] = SCANNER_TOKEN
+                outcome = {'gate': gate, 'task': 'T' * 12, 'analysis': 'A' * 12, 'date': 'now',
+                           'measures': {'oc_controller.py': CORE_COUNTS}}
+                with patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                        patch.object(ci, 'scanner_properties', return_value=[]), \
+                        patch.object(ci.sandbox, 'private_store', fixture.store), \
+                        patch.object(ci.sandbox, 'scanner', return_value=[gate, 'T' * 12]), \
+                        patch.object(cloud, 'latest_main', return_value=('A' * 12, MAIN, None)), \
+                        patch.object(cloud, 'confirm', return_value=outcome), \
+                        patch('sys.stdout', new_callable=io.StringIO):
+                    if gate == 'ERROR':
+                        with self.assertRaisesRegex(PublishError, 'quality gate did not pass'):
+                            ci.scan(opts)
+                        self.assertEqual(outputs(root), {})
+                        self.assertFalse((opts.output / ci.BASELINE).exists())
+                    else:
+                        self.assertEqual(ci.scan(opts), 0)
+                        kept = json.loads((opts.output / ci.BASELINE).read_text())
+                        self.assertEqual((outputs(root), kept['main']), ({'baseline': 'written'}, MAIN))
+
+    def test_tagged_skip_never_emits_a_retry_or_success(self):
+        with actions_env() as root, patch.object(ci, 'tagged_mode', return_value=True), \
+                patch.object(ci, 'prepare', side_effect=ci.Skip('moved', retry=True)):
+            with self.assertRaisesRegex(PublishError, 'cannot skip'):
+                ci.main(['prepare', '--input', 'in', '--work', 'w'])
+            self.assertEqual(outputs(root), {})
+
+
+
+CE_BASE_CODE = 'f' * 40
+CE_BASE_MAIN = 'a' * 40
+CE_BASE_OTHER = 'b' * 40
+CE_BASE_ISSUER = 31
+CE_BASE_CURRENT = 40
+CE_BASE_PRODUCER = 11
+CE_BASE_B_CREATED = '2026-12-15T00:10:00Z'
+CE_BASE_C_CREATED = '2026-12-15T01:00:00Z'
+CE_BASE_NOW = '2026-12-15T02:00:00Z'
+
+
+class CE_BASE_Fixture:
+    def __init__(self, root):
+        self.root, self.main = root, CE_BASE_MAIN
+        self.context_calls, self.producer_calls, self.api_calls = [], [], []
+        self.current_producer = {
+            'id': CE_BASE_PRODUCER, 'event': 'push', 'head_sha': CE_BASE_MAIN,
+            'head_branch': 'main', 'repository': {'id': CE_BASE_ci.BOOTSTRAP_REPOSITORY,
+                                                  'full_name': CE_BASE_checkout.REPOSITORY,
+                                                  'owner': {'id': CE_BASE_ci.BOOTSTRAP_OWNER}},
+        }
+        self.binding = (CE_BASE_PRODUCER, 2, '2026-12-15T00:00:00Z', '2026-12-15T00:05:00Z',
+                101, '2026-12-15T00:02:00Z', '2026-12-16T00:02:00Z', 'sha256:' + '3' * 64,
+                CE_BASE_MAIN, CE_BASE_ISSUER, CE_BASE_B_CREATED)
+        self.rows = [{'id': CE_BASE_ISSUER, 'status': 'completed', 'conclusion': 'success'}]
+        self.artifacts = {CE_BASE_ISSUER: self.artifact_pair(CE_BASE_ISSUER)}
+        self.opts = CE_BASE_Namespace(baseline=root / 'baseline', work=root / 'work')
+        self.directory = root / 'baseline-validated'
+        self.directory.mkdir()
+        self.policy = {'synthetic_gate': 'fixed'}
+        self.identity = {'trusted': CE_BASE_CODE, 'synthetic_harness': 'same'}
+        self.counts = {'synthetic.py': {'covered_lines': 1, 'uncovered_lines': 0}}
+        self.receipt = {
+            'schema': 1, 'run_id': CE_BASE_PRODUCER, 'event': 'push', 'head': CE_BASE_MAIN,
+            'base': CE_BASE_MAIN, 'pr': None, 'branch': 'main', 'repository': CE_BASE_checkout.REPOSITORY,
+            'merge_base': CE_BASE_MAIN, 'counts': self.counts, 'required': ['synthetic.py'], 'new_coverable': None,
+        }
+        python = b'opaque synthetic Python report'
+        self.receipt['report_sha256'] = CE_BASE_ci.sha256(python).hexdigest()
+        (self.directory / CE_BASE_ci.REPORT).write_bytes(python)
+        self.receipt['generic_report_sha256'] = None
+        if CE_BASE_ci.coverage.GENERIC_COHORTS:
+            generic = b'opaque synthetic generic report'
+            self.receipt['generic_report_sha256'] = CE_BASE_ci.sha256(generic).hexdigest()
+            (self.directory / CE_BASE_ci.coverage.GENERIC_REPORT).write_bytes(generic)
+            self.receipt['coverage_inputs'] = {
+                'assets': CE_BASE_ci.coverage.generic_asset_digests(),
+                'settings': CE_BASE_ci.sha256(CE_BASE_ci.SETTINGS.read_bytes()).hexdigest(),
+            }
+        self.save_receipt()
+        self.state = {'base': CE_BASE_MAIN, 'baseline_run': CE_BASE_ISSUER,
+                      'identity': self.identity, 'policy': self.policy}
+        self.record = {'main': CE_BASE_MAIN, 'identity': self.identity, 'policy': self.policy,
+                       'measures': self.counts}
+
+    def save_receipt(self):
+        (self.directory / CE_BASE_ci.RECEIPT).write_bytes(CE_BASE_ci.json_bytes(self.receipt))
+
+    @staticmethod
+    def artifact_pair(issuer):
+        def row(name, number, days, digit):
+            created = CE_BASE_datetime.datetime(2026, 12, 15, 0, 20, tzinfo=CE_BASE_datetime.timezone.utc)
+            return {'id': number, 'name': name, 'expired': False, 'digest': 'sha256:' + digit * 64,
+                    'created_at': created.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    'expires_at': (created + CE_BASE_datetime.timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    'workflow_run': {'id': issuer, 'head_sha': CE_BASE_CODE,
+                                     'repository_id': CE_BASE_ci.BOOTSTRAP_REPOSITORY,
+                                     'head_branch': CE_BASE_ci.BOOTSTRAP_TAG}}
+        return [row('sonar-baseline-' + CE_BASE_MAIN, issuer * 10 + 1, 90, '1'),
+                row('sonar-validated', issuer * 10 + 2, 1, '2')]
+
+    def context(self, code, issuer_id=None):
+        self.context_calls.append((code, issuer_id))
+        if code != CE_BASE_CODE:
+            CE_BASE_ci.fail('Synthetic code mismatch')
+        issuer = CE_BASE_CURRENT if issuer_id is None else issuer_id
+        created = CE_BASE_C_CREATED if issuer_id is None else CE_BASE_B_CREATED
+        return code, self.main, issuer, created
+
+    def producer(self, context, producer_id, expected=None, *, origin=None):
+        self.producer_calls.append((context, producer_id, expected))
+        if producer_id != CE_BASE_PRODUCER or context[2:] != (CE_BASE_ISSUER, CE_BASE_B_CREATED):
+            CE_BASE_ci.fail('Synthetic producer used current C instead of original B')
+        if CE_BASE_cloud.stamp(self.binding[5]) >= CE_BASE_cloud.stamp(context[3]):
+            CE_BASE_ci.fail('Synthetic replacement Q postdates ORIGINAL B')
+        if expected is not None and expected != self.binding:
+            CE_BASE_ci.fail('Synthetic original tuple changed')
+        if origin is not None:
+            source = self.current_producer.get('head_repository', self.current_producer['repository'])
+            current = (self.current_producer['event'], self.current_producer['head_sha'],
+                       self.current_producer['head_branch'], source['id'], source['full_name'])
+            if origin != current:
+                CE_BASE_ci.fail('Synthetic original producer origin changed')
+        return self.current_producer.copy(), self.binding
+
+    def github(self, endpoint):
+        self.api_calls.append(endpoint)
+        if endpoint.startswith('actions/workflows/'):
+            return {'total_count': len(self.rows), 'workflow_runs': self.rows}
+        issuer = int(endpoint.split('/')[2])
+        rows = self.artifacts.get(issuer, [])
+        return {'total_count': len(rows), 'artifacts': rows}
+
+
+class CETaggedBaselineTest(CE_BASE_unittest.TestCase):
+    def setUp(self):
+        self.temporary = CE_BASE_tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.fixture = CE_BASE_Fixture(CE_BASE_Path(self.temporary.name))
+        for target, name, value in (
+                (CE_BASE_ci, 'tagged_context', self.fixture.context),
+                (CE_BASE_ci, 'tagged_producer', self.fixture.producer),
+                (CE_BASE_ci, '_tag_consumer', lambda row, code, successful=False: row),
+                (CE_BASE_cloud, 'github', self.fixture.github),
+                (CE_BASE_cloud, 'now', lambda: CE_BASE_cloud.stamp(CE_BASE_NOW))):
+            patcher = CE_BASE_patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def evidence(self):
+        return CE_BASE_ci.tagged_baseline_evidence(self.fixture.opts, self.fixture.state, self.fixture.record)
+
+    def test_discovery_is_finite_and_returns_newest_candidates_without_polling(self):
+        older = CE_BASE_ISSUER - 1
+        self.fixture.rows = [{'id': older, 'status': 'completed', 'conclusion': 'success'},
+                             self.fixture.rows[0], {'id': 99, 'status': 'in_progress', 'conclusion': None}]
+        self.fixture.artifacts[older] = self.fixture.artifact_pair(older)
+        with CE_BASE_patch.object(CE_BASE_ci.time, 'sleep', side_effect=AssertionError('polling')):
+            found = CE_BASE_ci.tagged_baseline_runs(CE_BASE_MAIN, CE_BASE_CODE)
+        self.assertEqual(found, [older, CE_BASE_ISSUER])
+        self.assertEqual(max(found), CE_BASE_ISSUER)
+        self.assertIn('&head_sha=' + CE_BASE_CODE, self.fixture.api_calls[0])
+        self.assertNotIn('&head_sha=' + CE_BASE_MAIN, self.fixture.api_calls[0])
+
+    def test_old_issuers_missing_or_expired_validated_data_do_not_block_new_checkpoint(self):
+        older = CE_BASE_ISSUER - 1
+        self.fixture.rows.insert(0, {'id': older, 'status': 'completed', 'conclusion': 'success'})
+        self.fixture.artifacts[older] = self.fixture.artifact_pair(older)[:1]
+        self.assertEqual(CE_BASE_ci.tagged_baseline_runs(CE_BASE_MAIN, CE_BASE_CODE), [CE_BASE_ISSUER])
+        self.fixture.artifacts[older] = self.fixture.artifact_pair(older)
+        self.fixture.artifacts[older][1]['expired'] = True
+        self.assertEqual(CE_BASE_ci.tagged_baseline_runs(CE_BASE_MAIN, CE_BASE_CODE), [CE_BASE_ISSUER])
+
+    def test_truncated_duplicate_and_wrong_type_inventories_refuse(self):
+        for reply in ({'total_count': True, 'workflow_runs': []}, {'total_count': 101, 'workflow_runs': []},
+                      {'total_count': 2, 'workflow_runs': self.fixture.rows},
+                      {'total_count': 1, 'workflow_runs': [None]},
+                      {'total_count': 2, 'workflow_runs': self.fixture.rows * 2}):
+            with self.subTest(reply=reply), CE_BASE_patch.object(CE_BASE_cloud, 'github', return_value=reply):
+                with self.assertRaises(CE_BASE_ci.PublishError):
+                    CE_BASE_ci.tagged_baseline_runs(CE_BASE_MAIN, CE_BASE_CODE)
+
+    def test_artifact_duplicate_wrong_issuer_digest_and_missing_facts_refuse(self):
+        for mutate in (
+            lambda rows: rows.append(CE_BASE_copy.deepcopy(rows[0])),
+            lambda rows: rows[0]['workflow_run'].update(id=CE_BASE_CURRENT),
+            lambda rows: rows[0]['workflow_run'].update(head_sha=CE_BASE_MAIN),
+            lambda rows: rows[0]['workflow_run'].update(repository_id=True),
+            lambda rows: rows[0]['workflow_run'].update(head_branch='main'),
+            lambda rows: rows[0].update(digest='sha256:' + 'A' * 64),
+            lambda rows: rows[0].update(expired=None),
+            lambda rows: rows[0].update(created_at='2026-12-15T00:00:00Z'),
+        ):
+            rows = self.fixture.artifact_pair(CE_BASE_ISSUER)
+            mutate(rows)
+            self.fixture.artifacts[CE_BASE_ISSUER] = rows
+            with self.subTest(mutation=mutate), self.assertRaises(CE_BASE_ci.PublishError):
+                self.evidence()
+
+    def test_same_issuer_real_receipt_loader_binds_push_reports_counts_and_harness(self):
+        receipt, binding = self.evidence()
+        self.assertEqual(receipt, self.fixture.receipt)
+        self.assertEqual(binding[0], self.fixture.binding)
+        self.assertEqual(binding[1][0], CE_BASE_ISSUER * 10 + 1)
+        self.assertEqual(binding[2][0], CE_BASE_ISSUER * 10 + 2)
+        self.assertEqual(binding[3], CE_BASE_ci.sha256(CE_BASE_ci.json_bytes(receipt)).hexdigest())
+        self.assertTrue(all(call[0][2:] == (CE_BASE_ISSUER, CE_BASE_B_CREATED) for call in self.fixture.producer_calls))
+        self.fixture.opts.baseline = None
+        self.assertEqual(self.evidence()[1], binding)
+
+    def test_real_report_hash_and_closed_receipt_directory_refuse_drift(self):
+        (self.fixture.directory / CE_BASE_ci.REPORT).write_bytes(b'changed report')
+        with self.assertRaises(CE_BASE_ci.PublishError):
+            self.evidence()
+        (self.fixture.directory / 'unexpected').write_bytes(b'extra')
+        with self.assertRaises(CE_BASE_ci.PublishError):
+            self.evidence()
+
+    def test_push_identity_counts_policy_and_code_subject_separation_refuse(self):
+        original = CE_BASE_copy.deepcopy(self.fixture.receipt)
+        for field, value in (('head', CE_BASE_CODE), ('base', CE_BASE_CODE), ('pr', 7),
+                             ('event', 'pull_request'), ('branch', 'other'), ('repository', 'fork/other'),
+                             ('merge_base', CE_BASE_OTHER), ('new_coverable', 0), ('required', [])):
+            self.fixture.receipt = CE_BASE_copy.deepcopy(original)
+            self.fixture.receipt[field] = value
+            self.fixture.save_receipt()
+            with self.subTest(field=field), self.assertRaises(CE_BASE_ci.PublishError):
+                self.evidence()
+        self.fixture.receipt = original
+        self.fixture.save_receipt()
+        for field, value in (('identity', {'trusted': CE_BASE_MAIN}), ('policy', {'other': True}),
+                             ('measures', {'synthetic.py': {'covered_lines': True, 'uncovered_lines': 0}}),
+                             ('measures', [])):
+            record = dict(self.fixture.record, **{field: value})
+            with self.subTest(field=field), self.assertRaises(CE_BASE_ci.PublishError):
+                CE_BASE_ci.tagged_baseline_evidence(self.fixture.opts, self.fixture.state, record)
+
+    def test_original_B_not_later_C_governs_identical_request_refresh(self):
+        # Q2 is before later C but after ORIGINAL B; unchanged JSON/counts cannot renew B.
+        self.fixture.binding = (*self.fixture.binding[:4], 102, '2026-12-15T00:30:00Z',
+                *self.fixture.binding[6:])
+        with self.assertRaisesRegex(CE_BASE_ci.PublishError, 'ORIGINAL B'):
+            self.evidence()
+
+    def test_live_artifact_or_producer_drift_during_evidence_refuses(self):
+        original = CE_BASE_ci.load_receipt
+        def load_then_change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.fixture.artifacts[CE_BASE_ISSUER][1]['digest'] = 'sha256:' + '9' * 64
+            return result
+        with CE_BASE_patch.object(CE_BASE_ci, 'load_receipt', side_effect=load_then_change):
+            with self.assertRaisesRegex(CE_BASE_ci.PublishError, 'evidence changed'):
+                self.evidence()
+
+    def test_main_roster_uses_one_actual_M_checkout_not_PR_or_code_tree(self):
+        tree = self.fixture.root / 'actual-main'
+        self.fixture.opts.work = self.fixture.root / 'pr-work'
+        with CE_BASE_patch.object(CE_BASE_ci, 'scratch', return_value=self.fixture.root / 'main-scratch') as scratch, \
+                CE_BASE_patch.object(CE_BASE_checkout, 'checkout', return_value=(tree, {}, CE_BASE_MAIN)) as checkout, \
+                CE_BASE_patch.object(CE_BASE_ci, 'baseline_measures') as measures:
+            CE_BASE_ci.tagged_baseline_scope(self.fixture.state, self.fixture.record)
+        scratch.assert_called_once_with('sonar-baseline-source')
+        checkout.assert_called_once_with(self.fixture.root / 'main-scratch',
+                CE_BASE_checkout.Revision(CE_BASE_MAIN, CE_BASE_MAIN), base_moved_ok=False)
+        measures.assert_called_once_with(tree, True, self.fixture.counts)
+
+    def test_wrong_main_and_roster_mergebase_refuse(self):
+        self.fixture.main = CE_BASE_OTHER
+        with self.assertRaises(CE_BASE_ci.PublishError):
+            CE_BASE_ci.tagged_baseline_runs(CE_BASE_MAIN, CE_BASE_CODE)
+        self.fixture.main = CE_BASE_MAIN
+        with CE_BASE_patch.object(CE_BASE_ci, 'scratch', return_value=self.fixture.root / 'main-scratch'), \
+                CE_BASE_patch.object(CE_BASE_checkout, 'checkout', return_value=(self.fixture.root, {}, CE_BASE_OTHER)):
+            with self.assertRaises(CE_BASE_ci.PublishError):
+                CE_BASE_ci.tagged_baseline_scope(self.fixture.state, self.fixture.record)
+
+
+    def test_artifact_pair_without_named_main_baseline_is_ineligible(self):
+        self.fixture.artifacts[CE_BASE_ISSUER] = self.fixture.artifact_pair(CE_BASE_ISSUER)[1:]
+        context = self.fixture.context(CE_BASE_CODE, CE_BASE_ISSUER)
+        self.assertIsNone(CE_BASE_ci._tagged_baseline_artifacts(context, CE_BASE_MAIN))
+        self.assertEqual(self.fixture.api_calls,
+                [f'actions/runs/{CE_BASE_ISSUER}/artifacts?per_page=100&page=1'])
+
+    def test_duplicate_named_main_baselines_with_distinct_ids_refuse(self):
+        rows = self.fixture.artifact_pair(CE_BASE_ISSUER)
+        duplicate = CE_BASE_copy.deepcopy(rows[0])
+        duplicate['id'] += 1000
+        rows.append(duplicate)
+        self.fixture.artifacts[CE_BASE_ISSUER] = rows
+        self.assertEqual(len({row['id'] for row in rows}), 3)
+        context = self.fixture.context(CE_BASE_CODE, CE_BASE_ISSUER)
+        with self.assertRaisesRegex(CE_BASE_ci.PublishError, 'artifacts are not unique'):
+            CE_BASE_ci._tagged_baseline_artifacts(context, CE_BASE_MAIN)
+
+    def test_direct_evidence_missing_artifact_refuses_before_receipt_access(self):
+        for missing in (0, 1):
+            rows = self.fixture.artifact_pair(CE_BASE_ISSUER)
+            del rows[missing]
+            self.fixture.artifacts[CE_BASE_ISSUER] = rows
+            with self.subTest(missing=missing), CE_BASE_patch.object(
+                    CE_BASE_ci, 'read_json', side_effect=AssertionError('receipt must not be opened')) as read:
+                with self.assertRaisesRegex(CE_BASE_ci.PublishError, 'no live artifact pair'):
+                    self.evidence()
+                read.assert_not_called()
+            self.assertEqual(self.fixture.producer_calls, [])
+
+    def test_direct_evidence_expired_artifact_refuses_before_receipt_access(self):
+        for expired in (0, 1):
+            rows = self.fixture.artifact_pair(CE_BASE_ISSUER)
+            rows[expired]['expired'] = True
+            self.fixture.artifacts[CE_BASE_ISSUER] = rows
+            with self.subTest(expired=expired), CE_BASE_patch.object(
+                    CE_BASE_ci, 'read_json', side_effect=AssertionError('receipt must not be opened')) as read:
+                with self.assertRaisesRegex(CE_BASE_ci.PublishError, 'no live artifact pair'):
+                    self.evidence()
+                read.assert_not_called()
+            self.assertEqual(self.fixture.producer_calls, [])
+
+
+    def test_scan_phase_uses_fixed_sibling_evidence_without_a_baseline_argument(self):
+        self.fixture.opts.baseline = None
+        self.assertEqual(self.evidence()[0], self.fixture.receipt)
+
+
+class TaggedWorkflowContractTest(unittest.TestCase):
+    def test_retained_validator_and_exact_normal_shape_accept_the_future_template(self):
+        gate = runpy.run_path(str(REPO / 'tools/dashboard/gate.py'), run_name='inert_workflow_contract')
+        candidate = REPO / 'tools/dashboard/sonar-analysis.yml.template.next'
+        if not candidate.exists():
+            candidate = REPO / 'tools/dashboard/sonar-analysis.yml.template'
+        text = candidate.read_text()
+        current = (REPO / '.github/workflows/sonar-analysis.yml').read_text()
+        self.assertEqual(text.split('jobs:\n', 1)[0], current.split('jobs:\n', 1)[0])
+        self.assertEqual(text.split('  retry:\n', 1)[1], current.split('  retry:\n', 1)[1])
+        doc = gate['parse_yaml'](text)
+        self.assertEqual(gate['sonar_analysis_problems'](doc), [])
+        self.assertEqual(set(doc['jobs']), {'validate', 'scan', 'retry'})
+        scan = doc['jobs']['scan']
+        self.assertEqual((scan['environment'], scan['timeout-minutes']), ('sonar-analysis', 25))
+        evidence = [step for step in scan['steps']
+                    if step.get('with', {}).get('path') == '${{ runner.temp }}/baseline-validated']
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]['with']['run-id'], '${{ steps.prepare.outputs.baseline-run }}')
+        self.assertIn('refs/tags/' + ci.BOOTSTRAP_TAG, evidence[0]['if'])
+        uploads = [step for step in scan['steps'] if step.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertEqual(len(uploads), 2)
+        self.assertEqual(uploads[0]['with']['name'], 'sonar-baseline-${{ github.sha }}')
+        self.assertEqual(uploads[0]['if'],
+                         "${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}")
+        self.assertEqual(uploads[1]['with']['name'], 'sonar-baseline-${{ steps.prepare.outputs.main }}')
+        self.assertIn('refs/tags/' + ci.BOOTSTRAP_TAG, uploads[1]['if'])
+
+
+class MeasureTimeoutNoticeTest(unittest.TestCase):
+    """Only validate prints one bounded line, for the primary error's exact record."""
+    CANARY = 'notice-canary-2c41'
+
+    @staticmethod
+    def expired(label, expiry='drain'):
+        error = ci.PublishError('Command timed out')
+        error.timeout_record = sonar_exec._Timing(label, 10.0, 55.0, None).record(
+            expiry, 55.25, 0 if expiry == 'wait' else 1, None)
+        return error
+
+    def run_main(self, phase, failure, stdout=None):
+        stdout = StringIO() if stdout is None else stdout
+        environment = {key: value for key, value in os.environ.items() if key != 'SONAR_TOKEN'}
+        with patch.object(ci, 'arguments', return_value=SimpleNamespace(phase=phase)), \
+             patch.object(ci, phase, side_effect=failure), patch.dict(os.environ, environment, clear=True), \
+             patch.object(cloud, 'GITHUB_TOKEN', None), redirect_stdout(stdout):
+            with self.assertRaises(BaseException) as raised:
+                ci.main([])
+        return raised.exception, stdout
+
+    def test_validate_prints_one_line_for_an_expired_command(self):
+        failure = self.expired('run_py_own')
+        error, printed = self.run_main('validate', failure)
+        self.assertIs(error, failure)
+        self.assertEqual(printed.getvalue(),
+                         '::notice::measure-timeout v1 label=run_py_own expiry=drain budget_ms=45000 '
+                         'elapsed_ms=45250 spawn_ms=0 payload_ms=0 origin_budget_ms=none '
+                         'origin_elapsed_ms=none open=1 child=unknown\n')
+
+    def test_other_phases_and_other_failures_stay_quiet(self):
+        for phase in ('prepare', 'baseline', 'scan'):
+            with self.subTest(phase=phase):
+                failure = self.expired('github_api', 'wait')
+                error, printed = self.run_main(phase, failure)
+                self.assertIs(error, failure)
+                self.assertEqual(printed.getvalue(), '')
+        hostile = ci.PublishError('Command timed out')
+        hostile.timeout_record = sonar_exec.TimeoutRecord(self.CANARY, 'drain', 1, 1, 0, 0, None, None, 0, 'unknown')
+        lookalike = ci.PublishError(self.CANARY)
+        lookalike.timeout_record = SimpleNamespace(**{name: 0 for name in sonar_exec.NOTICE_FIELDS})
+        for failure in (ci.PublishError(self.CANARY), hostile, lookalike, KeyboardInterrupt()):
+            with self.subTest(failure=type(failure).__name__):
+                error, printed = self.run_main('validate', failure)
+                self.assertIs(error, failure)
+                self.assertEqual(printed.getvalue(), '')
+
+    def test_a_broken_output_never_masks_the_primary_error(self):
+        class Broken(StringIO):
+            def write(self, text):
+                raise BrokenPipeError('closed')
+        failure = self.expired('pull_go')
+        error, _ = self.run_main('validate', failure, Broken())
+        self.assertIs(error, failure)
+
+    def removal_store(self, status, removal):
+        store = Mock(spec=ci.sandbox.Store)
+        store.invoke.return_value = (status, b'', b'')
+        store.require.side_effect = removal
+        store.remove_container.side_effect = lambda: ci.sandbox.Store.remove_container(store)
+        return store
+
+    def measured(self, store):
+        return lambda _opts: ci.sandbox.Store.run(store, 'image', [], ['-ec', 'unused'], limit=8, timeout=1)
+
+    def test_validate_reports_the_first_failure_through_container_removal(self):
+        store = self.removal_store(7, [self.expired('container_remove')])
+        error, printed = self.run_main('validate', self.measured(store))
+        self.assertEqual(str(error), 'Private container run failed (exit 7)')
+        self.assertEqual(printed.getvalue(), '')
+        store = self.removal_store(0, [b'', self.expired('container_remove', 'wait')])
+        error, printed = self.run_main('validate', self.measured(store))
+        self.assertEqual(str(error), 'Command timed out')
+        self.assertIn(' label=container_remove expiry=wait ', printed.getvalue())
+        self.assertEqual(printed.getvalue().count('\n'), 1)
+        store = self.removal_store(0, [self.expired('container_remove')])
+        store.invoke.side_effect = self.expired('run_py_root')
+        error, printed = self.run_main('validate', self.measured(store))
+        self.assertIn(' label=run_py_root ', printed.getvalue())
+        self.assertEqual(error.__notes__, ['Private container removal failed (PublishError)'])
 
 
 if __name__ == '__main__':

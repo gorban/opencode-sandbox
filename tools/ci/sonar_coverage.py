@@ -144,7 +144,7 @@ def new_coverable(repo, env, merge_base, revision, report_xml, generic_xml=None)
         # Sonar's changed-line formatter uses histogram diff with whitespace ignored.
         diff = checkout.git(repo, env, 'diff', '-U0', '-w', '--diff-algorithm=histogram', '--no-indent-heuristic',
                             '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color',
-                            merge_base, revision.head, '--', name, limit=4_000_000)
+                            merge_base, revision.head, '--', name, limit=4_000_000, label='git_diff')
         for match in HUNK.finditer(diff):
             start, count = int(match[1]), int(match[2] or 1)
             total += len(lines.intersection(range(start, start + count)))
