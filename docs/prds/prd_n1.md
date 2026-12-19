@@ -187,8 +187,11 @@ keep the two apart. They are bound into the `WorkflowRunLease` (`target_scope`),
 5. Computes immutable **`workflow_plan_digest = sha256_canonical_json(plan)`**.
 
 #### Approved materialization (`materialize_workflow_plan()`)
-Only after admission succeeds (auto-admitted effect-allowlisted `observe_only` or approved Tier-A
-`WorkflowRunLease`) does `materialize_workflow_plan()` perform side effects:
+Only after admission succeeds may `materialize_workflow_plan()` perform side effects.
+For orchestrator starts, admission requires an effect-allowlisted zero-spend observer, a
+valid per-run lease under [scoped planning permission](#scoped-planning-permission), or an
+explicitly approved lease. Direct operator starts retain their existing lease rules.
+
 1. Re-verifies the pinned skill content bytes against their SHA-256 digest in `plan`, then stages
    those exact verified bytes read-only under `prd_l`'s `orchestrator_skills` discovery tree at
    `/run/oc-config/skills/wf-<slug>/SKILL.md` (`:ro` bind mount, `O_NOFOLLOW`).
@@ -310,8 +313,9 @@ single-writer ACID transactions as `oc_hub` outbox & revocation tombstones):
   - Operator-launched runs mint the lease directly. `target_selector = "all_running_sandboxes"`
     requires `Role.OPERATOR` (any `-o`-launched run is dynamically clamped strictly to `-o`'s
     `SubtreeBudget`, never observing or nudging operator-only sandboxes).
-  - **`observe_only` auto-admission compiled effect allowlist (hard gate):** `-o`-launched runs
-    auto-admit **only** if ALL of the following hold:
+  - **`observe_only` auto-admission compiled effect allowlist (hard gate).** An orchestrator
+    can start an observer automatically only when ALL of the following hold. The separate
+    [planning permission](#scoped-planning-permission) never relaxes this observer rule.
     1. Declared `autonomy == "observe_only"`, spend caps (`max_decisions_spend_usd`,
        `max_blind_check_spend_usd`) are `0`, `excerpt_disclosure == "none"`, `target_scope` is
        within `-o`'s `SubtreeBudget`, and host/per-`-o` concurrency + rate ceilings
@@ -371,6 +375,39 @@ single-writer ACID transactions as `oc_hub` outbox & revocation tombstones):
   `workflow_observer_subscriptions`, and marks the run `revoked`.
 
 ---
+
+#### Scoped planning permission
+
+**Operator decision, 15 December 2026.** Preserve the existing zero-spend observer path.
+Add one separate way to admit [planning workflows](prd_n4.md) without asking on every start.
+Until this permission is implemented, planners outside the zero-spend observer path still
+require explicit approval.
+
+- [ ] In the Approval Inbox let the operator preauthorize a specific project and planning
+      workflow. Show the authorized caller, effective definition revision and compiled digest,
+      allowed operations, tools, resources, model and spending bounds, expiry and revocation.
+      Record who authorized the scope. A built-in, project default, workflow name or matching
+      prompt alone grants nothing. A global planning default needs separate project authority.
+- [ ] At each start, including dequeue, check the current permission against the actual project,
+      caller, pinned workflow and complete reachable effects. Restrict it to planning. Intersect
+      existing resource permissions, policy, subtree limits and remaining delegated budget.
+      Reserve spend under existing accounting, including concurrent starts, and issue an
+      ordinary run-specific lease with the admitted scope. Preserve rate and capacity limits.
+      Recheck continuing authority before each effect. Apply existing lease expiry, revocation,
+      restart and reconciliation rules. A planning grant cannot clear a restart hold. Record the
+      permission and resulting lease together.
+- [ ] Without a matching grant, request explicit approval for the exact eligible plan before
+      starting. A missing resource grant requires its own approval. A deny or exhausted hard
+      limit still blocks the affected operation. A revised definition, broader effect set or
+      different project cannot reuse the old permission. Never silently upgrade to paid usage.
+- [ ] Planning may include metered model calls, authorized research and human clarification
+      within that permission. Keep those workflows outside `observe_only`. Require independent
+      admission for each invoked workflow. The planner may propose delivery but cannot approve
+      it, mint new resource grants, self-authorize a revision or bypass a held lease. Every
+      live migration still requires explicit approval.
+- [ ] Verify matching and mismatched project, workflow, caller and revision, concurrent budget
+      exhaustion, queued permission expiry, revocation during research, and an attempt to
+      start delivery using planning authority. Rerun the original zero-spend observer cases.
 
 ## Authoring surface and authored deterministic steps
 
