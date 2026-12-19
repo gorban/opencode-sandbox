@@ -5,6 +5,16 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
 [frontend foundation](prd_m3a3.md), [sandbox boundaries](prd_l.md), and
 [declarative workflow surfaces](prd_n3.md).
 
+## Built-ins first
+
+- [ ] Start with [P1, built-in extensions and component interfaces](prd_p1.md). Split existing
+      functionality behind testable local interfaces. Apply the same boundaries as planned
+      features are built. Keep the existing release and defaults. This work does not require
+      an external loader, public SDK or changes to the [design reference](spikes/m/dashboard-design/supplement/README.md).
+- [ ] Keep the [implementation review gates](README.md#implementation-review-gates) for each
+      slice. Coordinate with the existing owners before implementation. The requirements below
+      cover the separate first experience for an operator adding a package.
+
 ## Intent and first slice
 
 - [ ] Let the operator add a local extension from an unpacked directory, inspect what it declares,
@@ -80,21 +90,21 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
       receives dashboard approval or secret capabilities merely because it was loaded. Refuse
       unpacked paths and symlinks that resolve through the agent-writable sandbox home; keep local
       registration state in host-trusted directories that cannot resolve through that home.
-- [ ] Decide which existing modules need interfaces only after the extension-point inventory.
-      Avoid a broad refactor ahead of the first concrete extension use case; specify the smallest
-      versioned interface and compatibility test for each chosen point.
+- [ ] Inventory each operation before extracting it under [P1](prd_p1.md). Keep internal
+      interfaces small. Before exposing any point to external packages, specify its versioned
+      contract, compatibility test and the behavior when support is withdrawn.
 
-## Sequence and design relationship
+## Operator-loaded package sequence
 
-- [ ] **Requirements/design exploration:** settle the remaining manifest fields; add extension
-      management, local search, and future web-discovery card specimens to a later
-      design supplement. This is independent of the current workflow-screen council and does not
-      block that round.
+- [ ] **Requirements/design exploration.** Settle the remaining manifest fields and check
+      the registration, local search and discovery journeys against the
+      [supplement](spikes/m/dashboard-design/supplement/README.md). Its fixtures confer
+      no authority to execute packages or install from the web.
 - [ ] **Architecture Gate 1:** `(decision needed)` Select one useful first extension point.
       Map its trust boundary, write normal/failure/recovery pseudocode and tests, and obtain
       security and general review
       under the [implementation review gates](README.md#implementation-review-gates).
-- [ ] **First implementation:** local unpacked load and management for that reviewed point, with
+- [ ] **First operator-loaded implementation:** local unpacked load and management for that reviewed point, with
       no hosted store or remote install. Define acceptance tests only after Gate 1 settles the
       manifest, isolation and capability model.
 - [ ] **Later discovery/store:** decide catalog ownership, provenance, search, publishing,
