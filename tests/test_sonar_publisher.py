@@ -1,21 +1,27 @@
 """Test exact-revision admission and the publisher's untrusted boundaries."""
 
 from contextlib import ExitStack, contextmanager, redirect_stdout
-from datetime import datetime, timezone
-from hashlib import sha256
+from datetime import datetime, timedelta, timezone
+from hashlib import sha1, sha256
+from copy import deepcopy
+import inspect
+from inspect import signature
 from io import BytesIO, StringIO
 import json
 import shutil
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
+import traceback
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
@@ -24,14 +30,17 @@ import sonar_c as native_c
 import sonar_checkout as checkout
 import sonar_cloud as cloud
 import sonar_coverage as coverage
+import sonar_exec
 from sonar_exec import PublishError, capture
 import sonar_go as go
+import sonar_js as js
 import sonar_http as http
 import sonar_publish as publish
 import sonar_sandbox as sandbox
 import sonar_state as state
 
 
+CE_TOKEN = b'synthetic-scanner-credential-12345'
 BASE = 'a' * 40
 HEAD = 'b' * 40
 TASK = 'AaH_hkQkkJctEnst8Jf9'
@@ -567,31 +576,31 @@ class CoverageTest(unittest.TestCase):
 class CloudTest(unittest.TestCase):
     def test_exact_ce_task_context_and_timestamps(self):
         response = {'queue': [], 'current': ce_task()}
-        with patch.object(cloud, 'sonar', return_value=response):
-            self.assertEqual(cloud.task_snapshot(REVISION, TASK, SINCE)[0], ANALYSIS)
+        with patch.object(cloud, '_ce_component', return_value=response):
+            self.assertEqual(cloud.task_snapshot(REVISION, TASK, SINCE, ce_credential=CE_TOKEN)[0], ANALYSIS)
             for key, value in [('pullRequest', '37'), ('componentKey', 'other'),
                                ('submittedAt', '2026-11-21T19:10:00+0000'), ('id', 'another-task')]:
                 with self.subTest(key=key), patch.dict(response['current'], {key: value}):
                     with self.assertRaises(PublishError):
-                        cloud.task_snapshot(REVISION, TASK, SINCE)
+                        cloud.task_snapshot(REVISION, TASK, SINCE, ce_credential=CE_TOKEN)
             with patch.dict(response, {'queue': [{'id': 'another-task'}]}), self.assertRaises(PublishError):
-                cloud.task_snapshot(REVISION, TASK, SINCE)
+                cloud.task_snapshot(REVISION, TASK, SINCE, ce_credential=CE_TOKEN)
 
     def test_main_task_as_sonarqube_cloud_reports_it(self):
         # The task from the first main scan on 2026-12-01: Sonar leaves `branch` empty for main,
         # and the consumer refused it, so no baseline was kept.
         main = checkout.Revision(HEAD, HEAD)
         current = dict(ce_task(), pullRequest=None, branch=None)
-        with patch.object(cloud, 'sonar', return_value={'queue': [], 'current': current}):
-            self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
+        with patch.object(cloud, '_ce_component', return_value={'queue': [], 'current': current}):
+            self.assertEqual(cloud.task_snapshot(main, TASK, SINCE, ce_credential=CE_TOKEN)[0], ANALYSIS)
             for key, value in [('branch', 'main'), ('branch', 'feature'), ('pullRequest', '36'),
                                ('analysisId', '')]:
                 with self.subTest(key=key, value=value), patch.dict(current, {key: value}):
                     if (key, value) == ('branch', 'main'):
-                        self.assertEqual(cloud.task_snapshot(main, TASK, SINCE)[0], ANALYSIS)
+                        self.assertEqual(cloud.task_snapshot(main, TASK, SINCE, ce_credential=CE_TOKEN)[0], ANALYSIS)
                     else:
                         with self.assertRaises(PublishError):
-                            cloud.task_snapshot(main, TASK, SINCE)
+                            cloud.task_snapshot(main, TASK, SINCE, ce_credential=CE_TOKEN)
 
     def test_scope_verification_requires_expected_file_but_allows_unchanged_absence(self):
         absent = HTTPError('https://example.invalid', 404, 'missing', {}, None)
@@ -855,8 +864,9 @@ class SandboxTest(unittest.TestCase):
         with self.assertRaises(PublishError):
             sandbox.Store.run(store, 'image', ['--network=none'], ['-ec', 'unused'],
                               limit=8, timeout=1)
-        store.require.assert_any_call('rm', '--force', '--ignore', 'sonar-publisher', timeout=45)
-        store.require.assert_any_call('ps', '--all', '--quiet')
+        self.assertEqual(store.require.call_args_list, [
+            call('rm', '--force', '--ignore', 'sonar-publisher', timeout=45, label='container_remove'),
+            call('ps', '--all', '--quiet', label='container_remove')])
 
     def test_a_failed_copy_of_the_tree_stops_the_measurement(self):
         store = Mock()
@@ -1210,6 +1220,8 @@ class SandboxTest(unittest.TestCase):
                 args = command[len(store.flags):]
                 commands.append(args)
                 output = f'{root}/graph|{runtime}/run|vfs|true\n'.encode() if args[0] == 'info' else b''
+                if args == ['images', '--quiet', '--no-trunc']:
+                    output = f'sha256:{"c" * 64}\n'.encode()
                 return 0, output, b''
 
             try:
@@ -1219,8 +1231,10 @@ class SandboxTest(unittest.TestCase):
                     store.cleanup()
             finally:
                 store.release()
-            self.assertEqual([args[0] for args in commands], ['info', 'pull', 'rm', 'ps', 'rmi', 'images', 'unshare'])
+            self.assertEqual([args[0] for args in commands],
+                             ['info', 'pull', 'rm', 'ps', 'images', 'rmi', 'images', 'unshare'])
             self.assertEqual(commands[1], ['pull', '--quiet', sandbox.SCANNER])
+            self.assertEqual(commands[5], ['rmi', '--force', f'sha256:{"c" * 64}'])
 
     def test_only_active_measurement_configures_mounts_before_store_verification(self):
         for active in (False, True):
@@ -1436,15 +1450,15 @@ class GoAdapterTest(unittest.TestCase):
         acquisition, identification = store.require.call_args_list
         self.assertEqual(acquisition.args, ('pull', '--quiet', '--platform=linux/amd64',
                                             f'--authfile={store.root}/auth.json', go.IMAGE))
-        self.assertEqual(acquisition.kwargs, {'timeout': 360, 'limit': 131_072})
+        self.assertEqual(acquisition.kwargs, {'timeout': 360, 'limit': 131_072, 'label': 'pull_go'})
         self.assertEqual(identification.args[:3], ('image', 'inspect', go.IMAGE))
-        self.assertEqual(identification.kwargs, {'timeout': 30, 'limit': 4096})
+        self.assertEqual(identification.kwargs, {'timeout': 30, 'limit': 4096, 'label': 'inspect_go'})
         slots = (self.INVENTORY_SLOT, self.TEST_SLOT)
         for record, slot in zip(store.run.call_args_list, slots, strict=True):
             image, options, entry = record.args
             self.assertEqual((image, entry), (go.IMAGE, ('-ec', go.RUN, 'go-coverage', slot)))
             user = f'{os.getuid()}:{os.getgid()}'
-            self.assertEqual(record.kwargs, {'timeout': 130, 'limit': 32_768, 'user': user})
+            self.assertEqual(record.kwargs, {'timeout': 130, 'limit': 32_768, 'user': user, 'label': 'run_go'})
             self.assertLessEqual({'--network=none', '--userns=keep-id', '--http-proxy=false',
                                   '--env=GOPROXY=off', '--env=CGO_ENABLED=0',
                                   '--tmpfs=/go-coverage-tmp:rw,nosuid,nodev,size=1g,mode=0700,U',
@@ -1853,7 +1867,7 @@ class NativeCoverageTest(unittest.TestCase):
             store = Mock(require=Mock(return_value=data))
             native_c.verify_image(store)
             self.assertEqual(store.require.call_args.args[-1], native_c.IMAGE)
-            self.assertEqual(store.require.call_args.kwargs, {'timeout': 20, 'limit': 4096})
+            self.assertEqual(store.require.call_args.kwargs, {'timeout': 20, 'limit': 4096, 'label': 'inspect_c'})
         wrong_pin = 'Unexpected Bookworm'
         for data, reason in (
             (b'malformed', 'Invalid coverage image identity'),
@@ -1900,7 +1914,8 @@ class NativeCoverageTest(unittest.TestCase):
         self.assertIn('--userns=keep-id:uid=1000,gid=1000', args)
         self.assertIn('--network=none', args)
         self.assertTrue(entry[-1].endswith('--export-rows'))
-        self.assertEqual(store.run.call_args.kwargs, {'timeout': 75, 'limit': native_c.LIMIT, 'user': '1000:1000'})
+        self.assertEqual(store.run.call_args.kwargs, {'timeout': 75, 'limit': native_c.LIMIT, 'user': '1000:1000',
+                                                     'label': 'run_c'})
         store.reset_mock()
         for data, asset, reason in (
             (None, self.asset, 'source'), (b'', self.asset, 'source'),
@@ -1941,8 +1956,8 @@ class ChildStoreTest(unittest.TestCase):
                 self.assertIs(entered, store)
                 calls.append('measured')
         self.assertEqual(calls, [('verified', 'measure-go-store'),
-                                 (('images', '--quiet'), {'timeout': 30}),
-                                 (('ps', '--all', '--quiet'), {'timeout': 8}),
+                                 (('images', '--quiet'), {'timeout': 30, 'label': 'store_inventory', 'origin': (40, 70)}),
+                                 (('ps', '--all', '--quiet'), {'timeout': 8, 'label': 'store_inventory', 'origin': (40, 70)}),
                                  'pins', 'mounted', 'measured', ('closed', 'measure-go-store')])
 
     def test_never_stages_after_an_elapsed_nonempty_or_failed_inventory(self):
@@ -2055,6 +2070,59 @@ class StoreBindingTest(unittest.TestCase):
         self.assertFalse(self.store.retired)
         self.assertTrue(self.root.is_dir())
 
+    def fresh_store(self):
+        parent = Path(self.enterContext(TemporaryDirectory()))
+        root, runtime = parent / 'store', parent / 'runtime'
+        for path in (root, runtime):
+            path.mkdir(mode=0o700)
+        store = sandbox.Store(root, runtime)
+        self.addCleanup(store.release)
+        return store
+
+    def interrupted_label_lookup(self, store, run):
+        # The label lookup is the first step of retirement. Interrupt it with one exact object.
+        held = sorted(store.pins.values())
+        self.assertEqual(len(held), 2)
+        interrupt = KeyboardInterrupt('fixture interruption')
+        with patch.object(sandbox, 'retire_labels', side_effect=interrupt) as labels, \
+             patch.object(sandbox, 'capture', side_effect=AssertionError('engine called')) as engine, \
+             patch.object(sandbox.shutil, 'rmtree', side_effect=AssertionError('removed')) as rmtree, \
+             patch.object(sandbox.os, 'close', wraps=os.close) as close:
+            escaped = run()
+        labels.assert_called_once_with('store')
+        engine.assert_not_called()
+        rmtree.assert_not_called()
+        self.assertEqual(store.pins, {})
+        self.assertEqual(sorted(entry.args[0] for entry in close.call_args_list), held)
+        self.assertFalse(store.retired)
+        self.assertTrue((store.root / 'graph').is_dir())
+        self.assertTrue(store.runtime.is_dir())
+        return escaped, interrupt
+
+    def test_an_interrupted_label_lookup_still_releases_both_pins(self):
+        store = self.fresh_store()
+
+        def run():
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                store.cleanup()
+            return raised.exception
+        escaped, interrupt = self.interrupted_label_lookup(store, run)
+        self.assertIs(escaped, interrupt)
+
+    def test_an_interrupted_label_lookup_under_a_primary_failure_keeps_the_primary(self):
+        for primary in (PublishError('fixture measurement failed'), KeyboardInterrupt('fixture primary')):
+            with self.subTest(primary=type(primary).__name__):
+                store = self.fresh_store()
+
+                def run():
+                    with self.assertRaises(type(primary)) as raised, \
+                         sandbox.preserve_failure(store.cleanup, 'Private Podman store cleanup failed'):
+                        raise primary
+                    return raised.exception
+                escaped, _ = self.interrupted_label_lookup(store, run)
+                self.assertIs(escaped, primary)
+                self.assertEqual(primary.__notes__, ['Private Podman store cleanup failed (KeyboardInterrupt)'])
+
     def test_primary_interruption_survives_secondary_cleanup_failure(self):
         primary = KeyboardInterrupt('measurement interrupted')
         cleanup = Mock(side_effect=PublishError('cleanup refused'))
@@ -2078,6 +2146,1811 @@ class StoreBindingTest(unittest.TestCase):
             raise primary
         self.assertIs(result.exception, primary)
         cleanup.assert_called_once_with()
+
+
+class CEAttendedCredentialLifetimeTest(unittest.TestCase):
+    def test_attended_store_closes_before_auth_confirmation_and_local_token_dies_on_every_exit(self):
+        for phase in ('success', 'scanner', 'cleanup', 'confirm', 'interrupt'):
+            with self.subTest(phase=phase), CoverageTest().active_attended(prepare_only=False) as (
+                    opts, root, _read, _measure, _logged):
+                events, frames = [], []
+                failure = KeyboardInterrupt() if phase == 'interrupt' else PublishError('synthetic refusal')
+
+                @contextmanager
+                def store(_path):
+                    try:
+                        yield Mock()
+                    finally:
+                        events.append('closed')
+                        if phase == 'cleanup':
+                            raise failure
+
+                def scanner(*args):
+                    frame = sys._getframe()
+                    while frame.f_code is not publish.publish.__code__:
+                        frame = frame.f_back
+                    frames.append(frame)
+                    self.assertEqual(args[-1], CE_TOKEN)
+                    if phase == 'scanner':
+                        raise failure
+                    return ['OK', TASK]
+
+                def confirm(*_args, **kwargs):
+                    self.assertEqual(events, ['closed'])
+                    self.assertEqual(kwargs.get('ce_credential'), CE_TOKEN)
+                    events.append('confirmed')
+                    if phase in ('confirm', 'interrupt'):
+                        raise failure
+                    return {'gate': 'OK'}
+
+                with patch.object(publish, 'verify_admission', return_value={'gate': 1}), \
+                        patch.object(publish, 'token_from_terminal', return_value=CE_TOKEN), \
+                        patch.object(sandbox, 'private_store', store), patch.object(sandbox, 'scanner', side_effect=scanner), \
+                        patch.object(cloud, 'native_check_id', return_value=1), \
+                        patch.object(cloud, 'confirm', side_effect=confirm):
+                    if phase == 'success':
+                        self.assertEqual(publish.publish(opts, root, (None, None), b'legacy'), 0)
+                    else:
+                        with self.assertRaises(type(failure)) as caught:
+                            publish.publish(opts, root, (None, None), b'legacy')
+                        self.assertIs(caught.exception, failure)
+                self.assertNotIn('token', frames[0].f_locals)
+                self.assertEqual('confirmed' in events, phase not in ('scanner', 'cleanup'))
+
+    def test_terminal_parser_drops_raw_input_before_return_or_format_refusal(self):
+        for raw in ('x' * 25, 'x' * 128, 'short', '\u00e9' * 30, 'x' * 25 + '\n'):
+            with self.subTest(length=len(raw)), patch.object(publish, 'open', create=True) as tty, \
+                    patch.object(publish, 'getpass', return_value=raw):
+                tty.return_value.__enter__.return_value.isatty.return_value = True
+                if raw in ('x' * 25, 'x' * 128):
+                    self.assertEqual(publish.token_from_terminal(), raw.encode('ascii'))
+                else:
+                    try:
+                        publish.token_from_terminal()
+                    except ValueError as error:
+                        self.assertRegex(str(error), 'token format')
+                        frames = []
+                        tb = error.__traceback__
+                        while tb:
+                            if tb.tb_frame.f_code is publish.token_from_terminal.__code__:
+                                frames.append(tb.tb_frame)
+                            tb = tb.tb_next
+                        self.assertEqual(len(frames), 1)
+                        self.assertNotIn('value', frames[0].f_locals)
+                    else:
+                        self.fail('Invalid terminal credential was accepted')
+
+
+CE_CONFIRM_TOKEN = b'test-only-ce_credential-bytes'
+CE_CONFIRM_GITHUB_TOKEN = 'test-only-github-credential'
+CE_CONFIRM_SINCE = datetime(2026, 12, 15, 11, 30, tzinfo=timezone.utc)
+CE_CONFIRM_HEAD = 'b' * 40
+CE_CONFIRM_BASE = 'a' * 40
+CE_CONFIRM_MAIN = checkout.Revision(CE_CONFIRM_HEAD, CE_CONFIRM_BASE)
+CE_CONFIRM_PR = checkout.Revision(CE_CONFIRM_HEAD, CE_CONFIRM_BASE, 36, 'fix/coverage', 'fork/opencode-sandbox')
+CE_CONFIRM_TASK = 'testScannerTask01'
+CE_CONFIRM_ANALYSIS = 'testScannerAnalysis01'
+CE_CONFIRM_PATH = 'tools/ci/example.py'
+CE_CONFIRM_COUNTS = {
+    'lines_to_cover': 2, 'uncovered_lines': 0, 'conditions_to_cover': 4, 'uncovered_conditions': 0,
+}
+CE_CONFIRM_COUNTS_BY_PATH = {CE_CONFIRM_PATH: CE_CONFIRM_COUNTS}
+CE_CONFIRM_REQUIRED = frozenset({CE_CONFIRM_PATH})
+CE_CONFIRM_MAIN_URL = 'https://sonarcloud.io/api/ce/component?component=gorban_opencode-sandbox&branch=main'
+CE_CONFIRM_PR_URL = 'https://sonarcloud.io/api/ce/component?component=gorban_opencode-sandbox&pullRequest=36'
+CE_CONFIRM_NATIVE_URL = 'https://github.com/gorban/opencode-sandbox/runs/99'
+
+
+def _ce_confirm_stamp(offset):
+    return (CE_CONFIRM_SINCE + timedelta(seconds=offset)).isoformat()
+
+
+class CEConfirmServer:
+    """Imitate only the child transport's responses. Never start an HTTP child."""
+
+    def __init__(self, revision=CE_CONFIRM_PR):
+        self.revision = revision
+        self.labels = []
+        current = {
+            'id': CE_CONFIRM_TASK, 'componentKey': cloud.PROJECT, 'status': 'SUCCESS',
+            'analysisId': CE_CONFIRM_ANALYSIS, 'submittedAt': _ce_confirm_stamp(1),
+            'startedAt': _ce_confirm_stamp(2), 'executedAt': _ce_confirm_stamp(4),
+        }
+        if revision.number is not None:
+            current['pullRequest'] = str(revision.number)
+        self.snapshots = [{'current': deepcopy(current), 'queue': []} for _ in range(2)]
+        self.analysis = [{
+            'key': CE_CONFIRM_ANALYSIS, 'revision': revision.head, 'date': _ce_confirm_stamp(1),
+        } for _ in range(2)]
+        self.gate = {'status': 'OK', 'conditions': [{
+            'metricKey': 'new_coverage', 'comparator': 'LT', 'errorThreshold': '100',
+            'status': 'OK', 'actualValue': '100',
+        }]}
+        self.metrics = {
+            'path': CE_CONFIRM_PATH,
+            'measures': [{'metric': name, 'value': str(value)} for name, value in CE_CONFIRM_COUNTS.items()],
+        }
+        self.native = {
+            'id': 99, 'name': 'SonarCloud Code Analysis', 'app': {'id': 12526}, 'head_sha': revision.head,
+            'status': 'completed', 'completed_at': _ce_confirm_stamp(4), 'conclusion': 'success',
+            'details_url': f'https://sonarcloud.io/dashboard?id={cloud.PROJECT}&pullRequest={revision.number}',
+            'html_url': CE_CONFIRM_NATIVE_URL,
+        }
+        self.calls = []
+        self.ce_responses = {}
+
+    @property
+    def ce_calls(self):
+        return [call for call in self.calls if urlsplit(call[0][-3]).path == '/api/ce/component']
+
+    def __call__(self, argv, *, cwd, env, timeout, limit, payload, label):
+        self.calls.append((argv, cwd, env, timeout, limit, payload))
+        self.labels.append(label)
+        url, mode = argv[-3], argv[-1]
+        path = urlsplit(url).path
+        if path == '/api/ce/component':
+            if mode != 'ce' or payload != CE_CONFIRM_TOKEN + b'\n':
+                return 1, b'', b'401\n'
+            index = len(self.ce_calls) - 1
+            if index in self.ce_responses:
+                return self.ce_responses[index]
+            response = self.snapshots[index]
+        else:
+            response = self.other_response(url, path)
+        return 0, json.dumps(response).encode('ascii'), b''
+
+    def other_response(self, url, path):
+        if path == '/api/project_analyses/search':
+            return {'analyses': [self.analysis.pop(0)]}
+        if path == '/api/project_pull_requests/list':
+            result = self.analysis.pop(0)
+            return {'pullRequests': [{
+                'key': str(self.revision.number), 'branch': self.revision.branch, 'target': 'main',
+                'commit': {'sha': result['revision']}, 'analysisDate': result['date'],
+            }]}
+        if path == '/api/qualitygates/project_status':
+            return {'projectStatus': self.gate}
+        if path == '/api/measures/component':
+            if parse_qs(urlsplit(url).query)['component'] != [f'{cloud.PROJECT}:{CE_CONFIRM_PATH}']:
+                raise AssertionError('Unexpected measures component in CE fixture')
+            return {'component': self.metrics}
+        if urlsplit(url).netloc == 'api.github.com' and path.endswith('/check-runs'):
+            return {'total_count': 1, 'check_runs': [self.native]}
+        raise AssertionError('Unexpected API route in the CE fixture')
+
+
+class CEConfirmCloudTest(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(cloud, 'GITHUB_TOKEN', CE_CONFIRM_GITHUB_TOKEN))
+        self.stack.enter_context(patch.object(cloud.time, 'sleep', side_effect=AssertionError('Unexpected wait')))
+
+    def call_confirm(self, server, **kwargs):
+        revision = kwargs.pop('revision', server.revision)
+        options = {'ce_credential': CE_CONFIRM_TOKEN, **kwargs}
+        with patch.object(cloud, 'capture', side_effect=server):
+            return cloud.confirm(revision, ['OK', CE_CONFIRM_TASK], CE_CONFIRM_SINCE,
+                                 CE_CONFIRM_COUNTS_BY_PATH, CE_CONFIRM_REQUIRED, 7, **options)
+
+    def test_real_confirmation_requires_two_authenticated_ce_reads(self):
+        # Exercise the predecessor's real anonymous request when checking this test on its older interface.
+        options = {'ce_credential': CE_CONFIRM_TOKEN} if 'ce_credential' in signature(cloud.confirm).parameters else {}
+        for revision, expected_url in ((CE_CONFIRM_MAIN, CE_CONFIRM_MAIN_URL), (CE_CONFIRM_PR, CE_CONFIRM_PR_URL)):
+            with self.subTest(role=revision.branch):
+                server = CEConfirmServer(revision)
+                with patch.object(cloud, 'capture', side_effect=server):
+                    try:
+                        result = cloud.confirm(revision, ['OK', CE_CONFIRM_TASK], CE_CONFIRM_SINCE,
+                                               CE_CONFIRM_COUNTS_BY_PATH, CE_CONFIRM_REQUIRED, 7, **options)
+                    except HTTPError as error:
+                        self.fail(f'Valid scan could not reach both CE snapshots (HTTP {error.code})')
+                self.assertEqual(result, {
+                    'task': CE_CONFIRM_TASK, 'analysis': CE_CONFIRM_ANALYSIS, 'gate': 'OK',
+                    'new_coverage': '100', 'measures': CE_CONFIRM_COUNTS_BY_PATH,
+                    'check': CE_CONFIRM_NATIVE_URL if revision.number else None, 'date': _ce_confirm_stamp(1),
+                })
+                self.assertEqual(len(server.ce_calls), 2)
+                for argv, cwd, env, timeout, limit, payload in server.ce_calls:
+                    self.assertEqual(argv[-3:], [expected_url, '2000000', 'ce'])
+                    self.assertEqual(argv[:2], [sys.executable, '-IB'])
+                    self.assertEqual(Path(argv[2]), cwd / 'sonar_http.py')
+                    self.assertEqual((env, timeout, limit), ({'PATH': '/usr/bin:/bin', 'LANG': 'C'}, 12, 2_000_008))
+                    self.assertNotIn(CE_CONFIRM_TOKEN.decode('ascii'), ' '.join(argv))
+                    self.assertEqual(payload, CE_CONFIRM_TOKEN + b'\n')
+                self.assertEqual(server.calls[0], server.ce_calls[0])
+                self.assertEqual(server.calls[-2], server.ce_calls[1])
+                for argv, _cwd, _env, _timeout, _limit, payload in server.calls:
+                    mode = argv[-1]
+                    if mode == 'api':
+                        self.assertIsNone(payload)
+                    elif mode == 'github':
+                        self.assertEqual(payload, CE_CONFIRM_GITHUB_TOKEN.encode('ascii') + b'\n')
+                    else:
+                        self.assertEqual(mode, 'ce')
+
+    def test_first_current_is_required_and_second_may_disappear_only_if_identity_stays(self):
+        missing = CEConfirmServer(CE_CONFIRM_MAIN)
+        del missing.snapshots[0]['current']
+        with self.assertRaisesRegex(PublishError, 'did not expose the completed scanner task'):
+            self.call_confirm(missing)
+        self.assertEqual(len(missing.calls), 1)
+
+        absent = CEConfirmServer(CE_CONFIRM_MAIN)
+        del absent.snapshots[1]['current']
+        result = self.call_confirm(absent)
+        self.assertEqual(result['analysis'], CE_CONFIRM_ANALYSIS)
+        self.assertEqual(len(absent.ce_calls), 2)
+        changed = CEConfirmServer(CE_CONFIRM_MAIN)
+        del changed.snapshots[1]['current']
+        changed.analysis[1]['date'] = _ce_confirm_stamp(2)
+        with self.assertRaisesRegex(PublishError, 'identity changed during verification'):
+            self.call_confirm(changed)
+        self.assertEqual(len(changed.ce_calls), 2)
+
+    def test_authentication_failures_never_retry_or_become_missing_current(self):
+        for index in (0, 1):
+            for code in (401, 403):
+                server = CEConfirmServer(CE_CONFIRM_MAIN)
+                server.ce_responses[index] = (1, b'untrusted body', f'{code}\n'.encode('ascii'))
+                with self.subTest(snapshot=index + 1, code=code):
+                    with self.assertRaises(HTTPError) as failure:
+                        self.call_confirm(server)
+                    self.assertEqual(failure.exception.code, code)
+                    self.assertNotIn('untrusted body', str(failure.exception))
+                    self.assertNotIn(CE_CONFIRM_TOKEN.decode('ascii'), str(failure.exception))
+                    self.assertEqual(len(server.ce_calls), index + 1)
+                    self.assertTrue(all(call[0][-1] == 'ce' for call in server.ce_calls))
+
+    def test_competing_queue_current_task_status_project_scope_and_timestamps_still_refuse(self):
+        cases = (
+            ('queue', [{'id': 'another task'}], 'competing'),
+            ('id', 'another task', 'different Sonar task'),
+            ('status', 'FAILED', 'did not complete'),
+            ('componentKey', 'other_project', 'did not complete'),
+            ('pullRequest', '37', 'wrong branch, PR or analysis ID'),
+            ('analysisId', 'invalid?', 'wrong branch, PR or analysis ID'),
+            ('submittedAt', _ce_confirm_stamp(-11), 'timestamps'),
+            ('startedAt', _ce_confirm_stamp(5), 'timestamps'),
+        )
+        for key, value, denial in cases:
+            server = CEConfirmServer()
+            if key == 'queue':
+                server.snapshots[0]['queue'] = value
+            else:
+                server.snapshots[0]['current'][key] = value
+            with self.subTest(field=key), self.assertRaisesRegex(PublishError, denial):
+                self.call_confirm(server)
+            self.assertEqual(len(server.calls), 1)
+        server = CEConfirmServer(CE_CONFIRM_MAIN)
+        server.snapshots[0]['current']['branch'] = 'other'
+        with self.assertRaisesRegex(PublishError, 'wrong branch'):
+            self.call_confirm(server)
+        self.assertEqual(len(server.calls), 1)
+
+    def test_gate_counters_native_identity_and_second_task_drift_still_refuse(self):
+        def counters(server):
+            server.metrics['measures'][0]['value'] = '3'
+
+        def wrong_native(server):
+            server.native['conclusion'] = 'failure'
+
+        def moved(server):
+            server.analysis[0]['revision'] = 'c' * 40
+
+        def second_task(server):
+            server.snapshots[1]['current']['analysisId'] = 'anotherAnalysis01'
+
+        def wrong_gate(server):
+            server.gate['status'] = 'ERROR'
+
+        for mutate, denial, ce_count in (
+            (counters, 'expected coverage counters', 1),
+            (wrong_native, 'Native GitHub check disagrees', 1),
+            (moved, 'approved revision', 1),
+            (wrong_gate, 'Published gate does not match', 1),
+            (second_task, 'identity changed', 2),
+        ):
+            server = CEConfirmServer()
+            mutate(server)
+            with self.subTest(mutation=mutate.__name__), self.assertRaisesRegex(PublishError, denial):
+                self.call_confirm(server)
+            self.assertEqual(len(server.ce_calls), ce_count)
+
+    def test_bad_scanner_receipt_and_invalid_credential_never_reach_capture(self):
+        with patch.object(cloud, 'capture') as cap:
+            with self.assertRaisesRegex(PublishError, 'Scanner did not emit'):
+                cloud.confirm(CE_CONFIRM_MAIN, ['OK', '?'], CE_CONFIRM_SINCE, {}, set(), 0,
+                              ce_credential=CE_CONFIRM_TOKEN)
+            with self.assertRaisesRegex(PublishError, 'valid Sonar CE credential'):
+                cloud.confirm(CE_CONFIRM_MAIN, ['OK', CE_CONFIRM_TASK], CE_CONFIRM_SINCE, {}, set(), 0,
+                              ce_credential=None)
+            with self.assertRaisesRegex(PublishError, 'valid Sonar CE credential'):
+                cloud.task_snapshot(CE_CONFIRM_MAIN, CE_CONFIRM_TASK, CE_CONFIRM_SINCE, ce_credential=b'invalid')
+        cap.assert_not_called()
+
+    def test_changed_traceback_frames_release_credential_on_failures(self):
+        for fault in (OSError('inert capture failure'), KeyboardInterrupt(), 'http', 'semantic'):
+            server = CEConfirmServer(CE_CONFIRM_MAIN)
+            if fault == 'http':
+                server.ce_responses[1] = (1, b'', b'403\n')
+            if fault == 'semantic':
+                server.snapshots[1]['current']['componentKey'] = 'other_project'
+
+            def capture(*args, **kwargs):
+                if isinstance(fault, BaseException):
+                    raise fault
+                return server(*args, **kwargs)
+
+            with self.subTest(failure=type(fault).__name__, boundary=fault):
+                try:
+                    with patch.object(cloud, 'capture', side_effect=capture):
+                        cloud.confirm(CE_CONFIRM_MAIN, ['OK', CE_CONFIRM_TASK], CE_CONFIRM_SINCE, {}, set(), 0,
+                                      ce_credential=CE_CONFIRM_TOKEN)
+                except (OSError, KeyboardInterrupt, PublishError) as error:
+                    if isinstance(fault, BaseException):
+                        self.assertIs(error, fault)
+                    elif fault == 'http':
+                        self.assertIsInstance(error, HTTPError)
+                        self.assertEqual(error.code, 403)
+                    else:
+                        self.assertRegex(str(error), 'did not complete successfully')
+                    frames = self.check_credential_frames(error)
+                else:
+                    self.fail('Confirmation unexpectedly completed')
+                expected = {'confirm', 'task_snapshot'}
+                if fault != 'semantic':
+                    expected.update({'_ce_component', 'download'})
+                self.assertEqual(frames, expected)
+
+        try:
+            cloud.ce_token(b'wrong-token')
+        except PublishError as error:
+            self.assertEqual(self.check_credential_frames(error), {'ce_token'})
+        else:
+            self.fail('Invalid credential unexpectedly passed validation')
+
+    def check_credential_frames(self, error):
+        names = set()
+        trace = error.__traceback__
+        while trace is not None:
+            frame = trace.tb_frame
+            if frame.f_globals is cloud.__dict__:
+                name = frame.f_code.co_name
+                if name in {'confirm', 'task_snapshot', '_ce_component', 'download', 'ce_token'}:
+                    names.add(name)
+                    self.assertTrue({'ce_credential', 'payload', 'raw'}.isdisjoint(frame.f_locals))
+            trace = trace.tb_next
+        return names
+
+
+class CEConfirmTransportTest(unittest.TestCase):
+    def test_ce_credential_bytes_and_grammar_refuse_before_child_spawn(self):
+        class CEConfirmBytesAlias(bytes):
+            pass
+
+        with patch.object(cloud, 'capture') as cap:
+            for value in (None, '', 'test-only-credential-str', b'', b'A' * 24, b'A' * 129,
+                          b'A' * 26 + b'\n', b'\xff' * 26, b'A' * 26 + b' ', b'?' * 26,
+                          bytearray(CE_CONFIRM_TOKEN), CEConfirmBytesAlias(CE_CONFIRM_TOKEN)):
+                with self.subTest(kind=type(value).__name__), self.assertRaisesRegex(PublishError, 'valid Sonar CE'):
+                    cloud.download(CE_CONFIRM_MAIN_URL, 200, mode='ce', ce_credential=value)
+        cap.assert_not_called()
+        for size in (25, 128):
+            raw = b'_-' + b'A' * (size - 2)
+            with self.subTest(size=size):
+                self.assertIs(cloud.ce_token(raw), raw)
+
+    def test_parent_requires_raw_canonical_url_and_bounded_integer_limit(self):
+        alternatives = (
+            None, CE_CONFIRM_MAIN_URL.encode('ascii'), CE_CONFIRM_MAIN_URL.replace('https', 'HTTPS', 1),
+            'https://different.example/api/ce/component?component=gorban_opencode-sandbox&branch=main',
+            CE_CONFIRM_MAIN_URL.replace('sonarcloud.io', 'SonarCloud.io'),
+            CE_CONFIRM_MAIN_URL.replace('sonarcloud.io', 'sonarcloud.io:443'),
+            CE_CONFIRM_MAIN_URL.replace('sonarcloud.io', 'user@sonarcloud.io'),
+            CE_CONFIRM_MAIN_URL.replace('/api/ce/component', '/api/ce/task'),
+            CE_CONFIRM_MAIN_URL + '#', CE_CONFIRM_MAIN_URL + '\n',
+            CE_CONFIRM_MAIN_URL.replace('branch=', 'branc\th='),
+            CE_CONFIRM_MAIN_URL.replace('branch=main', 'branch=m%61in'),
+            CE_CONFIRM_MAIN_URL.replace('component', 'com%70onent'),
+            CE_CONFIRM_MAIN_URL.replace('branch=main', 'branch='),
+            CE_CONFIRM_MAIN_URL.replace('component=gorban_opencode-sandbox&branch=main',
+                                        'branch=main&component=gorban_opencode-sandbox'),
+            CE_CONFIRM_MAIN_URL + '&branch=main', CE_CONFIRM_MAIN_URL + '&extra=1',
+            CE_CONFIRM_PR_URL.replace('=36', '=036'), CE_CONFIRM_PR_URL.replace('=36', '=0'),
+            CE_CONFIRM_PR_URL.replace('=36', '=12345678901'),
+        )
+        with patch.object(cloud, 'capture') as cap:
+            for url in alternatives:
+                with self.subTest(url=url), self.assertRaisesRegex(PublishError, 'Invalid Sonar CE request scope'):
+                    cloud.download(url, 200, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
+            for limit in (-1, 0, True, 2_000_001, 10.0, '12'):
+                with self.subTest(limit=limit), self.assertRaisesRegex(PublishError, 'Invalid Sonar CE request scope'):
+                    cloud.download(CE_CONFIRM_MAIN_URL, limit, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
+            cap.assert_not_called()
+        with patch.object(cloud, 'capture', return_value=(0, b'A', b'')) as cap:
+            for url in (CE_CONFIRM_PR_URL.replace('=36', '=1'), CE_CONFIRM_PR_URL.replace('=36', '=9999999999')):
+                cloud.download(url, 1, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
+                self.assertEqual((cap.call_args.args[0][-3], cap.call_args.kwargs['limit']), (url, 9))
+
+    def test_parent_constructs_ce_only_for_exact_number_or_main(self):
+        with patch.object(cloud, 'capture', return_value=(0, b'{"queue":[]}', b'')) as cap:
+            for invalid in (False, True, 0, -1, 10**10, '36', 36.0):
+                revision = checkout.Revision(CE_CONFIRM_HEAD, CE_CONFIRM_BASE, invalid)
+                with self.subTest(number=invalid), self.assertRaisesRegex(PublishError, 'pull request number'):
+                    cloud.task_snapshot(revision, CE_CONFIRM_TASK, CE_CONFIRM_SINCE,
+                                        ce_credential=CE_CONFIRM_TOKEN)
+            cap.assert_not_called()
+            self.assertIsNone(cloud.task_snapshot(CE_CONFIRM_MAIN, CE_CONFIRM_TASK, CE_CONFIRM_SINCE,
+                                                 ce_credential=CE_CONFIRM_TOKEN))
+            self.assertEqual(cap.call_args.args[0][-3], CE_CONFIRM_MAIN_URL)
+            self.assertIsNone(cloud.task_snapshot(CE_CONFIRM_PR, CE_CONFIRM_TASK, CE_CONFIRM_SINCE,
+                                                 ce_credential=CE_CONFIRM_TOKEN))
+            self.assertEqual(cap.call_args.args[0][-3], CE_CONFIRM_PR_URL)
+
+    def test_wheel_api_and_github_are_isolated_and_ce_response_limit_stays_bounded(self):
+        with patch.object(cloud, 'capture', return_value=(0, b'{}', b'')) as cap:
+            for mode in ('wheel', 'api', 'github'):
+                with self.subTest(mode=mode), self.assertRaisesRegex(PublishError, 'limited to CE requests'):
+                    cloud.download(CE_CONFIRM_MAIN_URL, 100, mode=mode, ce_credential=CE_CONFIRM_TOKEN)
+            cap.assert_not_called()
+            cloud.download('https://files.pythonhosted.org/synthetic.whl', 10, mode='wheel')
+            self.assertEqual(cap.call_args.args[0][-1], 'wheel')
+            self.assertIsNone(cap.call_args.kwargs['payload'])
+            cloud.sonar('measures/component', component=cloud.PROJECT)
+            self.assertEqual(cap.call_args.args[0][-1], 'api')
+            self.assertIsNone(cap.call_args.kwargs['payload'])
+            with patch.object(cloud, 'GITHUB_TOKEN', CE_CONFIRM_GITHUB_TOKEN):
+                cloud.github('commits/test/check-runs')
+            self.assertEqual(cap.call_args.args[0][-1], 'github')
+            self.assertEqual(cap.call_args.kwargs['payload'], CE_CONFIRM_GITHUB_TOKEN.encode('ascii') + b'\n')
+        with patch.object(cloud, 'capture', return_value=(0, b'12345', b'')) as cap:
+            with self.assertRaisesRegex(PublishError, 'exceeded the response limits'):
+                cloud.download(CE_CONFIRM_MAIN_URL, 4, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
+            cap.assert_called_once()
+            self.assertEqual(cap.call_args.kwargs['limit'], 12)
+
+    def test_http_and_unrecognized_child_diagnostics_stay_generic(self):
+        for child_result, expected_error, status in (
+            ((1, b'private response', b'302\n'), HTTPError, 302),
+            ((1, b'private response', b'403\n'), HTTPError, 403),
+            ((1, b'private response', CE_CONFIRM_TOKEN), PublishError, None),
+        ):
+            with self.subTest(status=status), patch.object(cloud, 'capture', return_value=child_result) as cap:
+                with self.assertRaises(expected_error) as error:
+                    cloud.download(CE_CONFIRM_MAIN_URL, 100, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
+                if status is not None:
+                    self.assertEqual(error.exception.code, status)
+                self.assertNotIn('private response', str(error.exception))
+                self.assertNotIn(CE_CONFIRM_TOKEN.decode('ascii'), str(error.exception))
+                cap.assert_called_once()
+
+
+import inspect as CE_HTTP_inspect
+import io as CE_HTTP_io
+from types import SimpleNamespace as CE_HTTP_SimpleNamespace
+import unittest as CE_HTTP_unittest
+from unittest.mock import Mock as CE_HTTP_Mock, patch as CE_HTTP_patch
+from urllib.error import HTTPError as CE_HTTP_HTTPError
+from urllib.parse import urlsplit as CE_HTTP_urlsplit
+import sonar_http as CE_HTTP_http
+
+# BEGIN CE HTTP FRAGMENT: bounded helper and case definitions.
+CE_HTTP_TOKEN = 'synthetic_CE_token_0123456789'
+CE_HTTP_URL = 'https://sonarcloud.io/api/ce/component?component=gorban_opencode-sandbox&branch=main'
+CE_HTTP_PR_URL = 'https://sonarcloud.io/api/ce/component?component=gorban_opencode-sandbox&pullRequest=7'
+CE_HTTP_GITHUB_URL = 'https://api.github.com/repos/example/repository'
+CE_HTTP_WHEEL_URL = 'https://files.pythonhosted.org/coverage.whl'
+
+
+class CE_HTTP_Response:
+    def __init__(self, body=b'{}', status=200):
+        self.body, self.status = body, status
+        self.reads, self.closed = [], False
+        self.failure = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.closed = True
+
+    def read(self, size):
+        self.reads.append(size)
+        if self.failure is not None:
+            raise self.failure
+        return self.body if size < 0 else self.body[:size]
+
+
+class CE_HTTP_Connection:
+    def __init__(self, owner, host, timeout):
+        self.owner, self.host, self.timeout = owner, host, timeout
+        self.closed, self.request_frame, self.caller_frame = False, None, None
+        self.calls = []
+
+    def request(self, method, target, headers):
+        self.request_frame = CE_HTTP_inspect.currentframe().f_back
+        self.caller_frame = self.request_frame.f_back
+        self.calls.append((method, target, headers.copy()))
+        if self.owner.failure is not None:
+            raise self.owner.failure
+        if (self.owner.auth_required and target.startswith('/api/ce/component?')
+                and headers.get('Authorization') != 'Bearer ' + CE_HTTP_TOKEN):
+            self.owner.response.status = 401
+
+    def getresponse(self):
+        return self.owner.response
+
+    def close(self):
+        self.closed = True
+
+
+class CE_HTTP_Transport:
+    def __init__(self, *, body=b'{}', status=200, auth_required=False):
+        self.response = CE_HTTP_Response(body, status)
+        self.connections, self.failure = [], None
+        self.auth_required = auth_required
+
+    def connect(self, host, timeout):
+        connection = CE_HTTP_Connection(self, host, timeout)
+        self.connections.append(connection)
+        return connection
+
+
+class CE_HTTP_BinaryInput(CE_HTTP_io.BytesIO):
+    def __init__(self, raw):
+        super().__init__(raw)
+        self.reads = []
+
+    def read(self, size):
+        self.reads.append(size)
+        return super().read(size)
+
+
+def CE_HTTP_cli(raw, *, argv=None):
+    binary = CE_HTTP_BinaryInput(raw)
+    output, error = CE_HTTP_io.BytesIO(), CE_HTTP_io.StringIO()
+    stdin = CE_HTTP_SimpleNamespace(buffer=binary, readline=CE_HTTP_Mock(side_effect=AssertionError('wrong stdin mode')))
+    fake = CE_HTTP_SimpleNamespace(
+        argv=['sonar_http.py', CE_HTTP_URL, '2000000', 'ce'] if argv is None else argv,
+        stdin=stdin, stdout=CE_HTTP_SimpleNamespace(buffer=output), stderr=error)
+    return fake, binary, output, error
+
+
+def CE_HTTP_assert_cleared(case, error):
+    traceback = error.__traceback__
+    seen = []
+    while traceback is not None:
+        frame = traceback.tb_frame
+        if frame.f_code.co_filename == CE_HTTP_http.__file__:
+            seen.append(frame.f_code.co_name)
+            for name in ('credential', 'headers', 'extra', 'connection', 'response', 'payload', 'tail', 'stream'):
+                if name in frame.f_locals:
+                    case.assertIsNone(frame.f_locals[name], (frame.f_code.co_name, name))
+        traceback = traceback.tb_next
+    case.assertTrue(seen)
+
+
+class CEHttpRequestTest(CE_HTTP_unittest.TestCase):
+    def test_exact_main_and_pr_targets_authenticate_only_fixed_ce_get(self):
+        for url in (CE_HTTP_URL, CE_HTTP_PR_URL, CE_HTTP_PR_URL[:-1] + '9999999999'):
+            transport = CE_HTTP_Transport(auth_required=True)
+            with self.subTest(url=url), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                self.assertEqual(CE_HTTP_http.request(url, 2_000_000, 'ce', CE_HTTP_TOKEN), b'{}')
+            connection, = transport.connections
+            self.assertEqual((connection.host, connection.timeout), ('sonarcloud.io', 12))
+            self.assertEqual(connection.calls, [('GET', url.removeprefix('https://sonarcloud.io'), {
+                'User-Agent': 'opencode-sandbox-sonar-publisher', 'Accept': 'application/json',
+                'Authorization': 'Bearer ' + CE_HTTP_TOKEN})])
+            self.assertTrue(connection.closed and transport.response.closed)
+            self.assertEqual(transport.response.reads, [2_000_001])
+            self.assertIsNone(connection.request_frame.f_locals['credential'])
+            self.assertIsNone(connection.request_frame.f_locals['headers'])
+
+    def test_raw_noncanonical_ce_targets_refuse_before_urlsplit_or_header(self):
+        query = '?component=gorban_opencode-sandbox&branch=main'
+        bad = [None, b'not a string', True,
+               CE_HTTP_URL.replace('https:', 'HTTPS:'), CE_HTTP_URL.replace('sonarcloud.io', 'SONARCLOUD.IO'),
+               CE_HTTP_URL.replace('sonarcloud.io', 'sonarcloud.io:443'),
+               CE_HTTP_URL.replace('sonarcloud.io', 'user@sonarcloud.io'),
+               CE_HTTP_URL.replace('https:', 'http:'), CE_HTTP_URL.replace('sonarcloud.io', 'example.invalid'),
+               CE_HTTP_URL + '#', CE_HTTP_URL + '#fragment', CE_HTTP_URL + '\n', ' ' + CE_HTTP_URL,
+               CE_HTTP_URL.replace('/api/', '/api\t/'), CE_HTTP_URL.replace('/api/', '/api\r/'),
+               CE_HTTP_URL.replace('/api/', '//api/'), CE_HTTP_URL.replace('component?', 'component/?'),
+               CE_HTTP_URL.replace('component=', 'component=%20'),
+               CE_HTTP_URL.replace('component=', 'Component='),
+               CE_HTTP_URL.replace('gorban_', 'gorban%5F'), CE_HTTP_URL.replace('branch=main', 'branch=other'),
+               CE_HTTP_URL.replace(query, '?branch=main&component=gorban_opencode-sandbox'),
+               CE_HTTP_URL + '&pullRequest=1', CE_HTTP_URL.replace('&branch=main', '')]
+        bad += [CE_HTTP_PR_URL[:-1] + suffix for suffix in ('', '0', '01', '+1', '10000000000', '١', '%31', '1&x=1')]
+        for url in bad:
+            with self.subTest(url=url), CE_HTTP_patch.object(CE_HTTP_http, 'urlsplit') as split, \
+                    CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
+                with self.assertRaises(ValueError):
+                    CE_HTTP_http.request(url, 10, 'ce', CE_HTTP_TOKEN)
+                split.assert_not_called()
+                connect.assert_not_called()
+
+    def test_malformed_tokens_refuse_without_encoding_or_diagnostic_disclosure(self):
+        class CE_HTTP_UntrustedString(str):
+            def __str__(self):
+                raise AssertionError('credential conversion')
+        tokens = (None, b'x' * 25, True, 1, {}, CE_HTTP_UntrustedString('x' * 25), '', 'x' * 24,
+                  'x' * 129, 'é' * 25, 'x' * 24 + '\n', 'x' * 24 + ' ', 'x' * 24 + '\x00')
+        for token in tokens:
+            with self.subTest(kind=type(token).__name__), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
+                try:
+                    CE_HTTP_http.request(CE_HTTP_URL, 10, 'ce', token)
+                except ValueError as error:
+                    self.assertEqual(str(error), 'Invalid CE credential')
+                    CE_HTTP_assert_cleared(self, error)
+                else:
+                    self.fail('Invalid token was accepted')
+                connect.assert_not_called()
+        for token in ('x' * 25, 'A_-' + 'x' * 125):
+            transport = CE_HTTP_Transport()
+            with CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                self.assertEqual(CE_HTTP_http.request(CE_HTTP_URL, 10, 'ce', token), b'{}')
+
+    def test_direct_ce_origin_checks_parsed_identity_and_releases_credential(self):
+        parsed = CE_HTTP_urlsplit(CE_HTTP_URL)
+        for field, value in (('scheme', 'http'), ('netloc', 'other.invalid'), ('path', '/api/other'),
+                             ('fragment', 'bad'), ('query', 'component=wrong')):
+            with self.subTest(field=field):
+                try:
+                    CE_HTTP_http.origin(CE_HTTP_URL, parsed._replace(**{field: value}), 'ce', CE_HTTP_TOKEN)
+                except ValueError as error:
+                    CE_HTTP_assert_cleared(self, error)
+                else:
+                    self.fail('Mismatched parsed target was accepted')
+
+    def test_exact_positive_integer_response_limit_is_checked_before_connection(self):
+        for limit in (None, True, False, 0, -2, 2_000_001, 1.0, '10'):
+            with self.subTest(limit=limit), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
+                with self.assertRaises(ValueError):
+                    CE_HTTP_http.request(CE_HTTP_URL, limit, 'ce', CE_HTTP_TOKEN)
+                connect.assert_not_called()
+
+    def test_exact_two_megabyte_body_and_sentinel_overflow(self):
+        for size in (2_000_000, 2_000_001):
+            transport = CE_HTTP_Transport(body=b'x' * size)
+            with self.subTest(size=size), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                if size == 2_000_000:
+                    self.assertEqual(len(CE_HTTP_http.request(CE_HTTP_URL, 2_000_000, 'ce', CE_HTTP_TOKEN)), size)
+                else:
+                    with self.assertRaisesRegex(ValueError, '^Publisher response exceeded the byte limit$'):
+                        CE_HTTP_http.request(CE_HTTP_URL, 2_000_000, 'ce', CE_HTTP_TOKEN)
+            self.assertEqual(transport.response.reads, [2_000_001])
+
+    def test_http_failures_do_not_follow_redirects_read_bodies_or_retry(self):
+        for status in (301, 401, 403, 500, 201, 600):
+            transport = CE_HTTP_Transport(body=CE_HTTP_TOKEN.encode(), status=status)
+            with self.subTest(status=status), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                try:
+                    CE_HTTP_http.request(CE_HTTP_URL, 10, 'ce', CE_HTTP_TOKEN)
+                except (ValueError, CE_HTTP_HTTPError) as error:
+                    self.assertNotIn(CE_HTTP_TOKEN, str(error))
+                    CE_HTTP_assert_cleared(self, error)
+                    if isinstance(error, CE_HTTP_HTTPError):
+                        self.assertEqual(error.code, status)
+                        error.close()
+                else:
+                    self.fail('Non-200 response was accepted')
+            self.assertEqual(len(transport.connections), 1)
+            self.assertEqual(transport.response.reads, [])
+
+    def test_transport_and_interrupt_failures_clear_owned_locals_and_preserve_primary(self):
+        for failure in (OSError('inert transport'), KeyboardInterrupt()):
+            transport = CE_HTTP_Transport()
+            transport.failure = failure
+            with self.subTest(kind=type(failure).__name__), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                try:
+                    CE_HTTP_http.request(CE_HTTP_URL, 10, 'ce', CE_HTTP_TOKEN)
+                except BaseException as error:
+                    self.assertIs(error, failure)
+                    CE_HTTP_assert_cleared(self, error)
+                else:
+                    self.fail('Transport failure disappeared')
+            self.assertTrue(transport.connections[0].closed)
+
+    def test_other_modes_keep_credentials_independent(self):
+        for mode, url in (('api', CE_HTTP_URL), ('wheel', CE_HTTP_WHEEL_URL)):
+            for credential in (CE_HTTP_TOKEN, '', False):
+                with self.subTest(mode=mode, credential_type=type(credential).__name__), \
+                        CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
+                    with self.assertRaises(ValueError):
+                        CE_HTTP_http.request(url, 10, mode, credential)
+                    connect.assert_not_called()
+        transport = CE_HTTP_Transport()
+        with CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect), \
+                CE_HTTP_patch.object(CE_HTTP_http, 'run_path', return_value={'WHEEL': CE_HTTP_WHEEL_URL}):
+            self.assertEqual(CE_HTTP_http.request(CE_HTTP_GITHUB_URL, 10, 'github', 'github-short'), b'{}')
+            self.assertEqual(CE_HTTP_http.request(CE_HTTP_URL, 10), b'{}')
+            self.assertEqual(CE_HTTP_http.request(CE_HTTP_WHEEL_URL, 10, 'wheel'), b'{}')
+        self.assertEqual(transport.connections[0].calls[0][2]['Authorization'], 'Bearer github-short')
+        self.assertNotIn('Authorization', transport.connections[1].calls[0][2])
+        self.assertNotIn('Authorization', transport.connections[2].calls[0][2])
+
+
+class CEHttpFramingAndCLITest(CE_HTTP_unittest.TestCase):
+    def test_finite_exact_frame_preserves_boundaries_and_requires_eof(self):
+        for token in ('x' * 25, 'x' * 128):
+            stream = CE_HTTP_BinaryInput(token.encode() + b'\n')
+            self.assertEqual(CE_HTTP_http.ce_frame(stream), token)
+            self.assertEqual(stream.reads, [129, 1])
+        for raw in (b'', b'x' * 25, b'x' * 24 + b'\n', b'x' * 129 + b'\n',
+                    b'x' * 25 + b'\r\n', b'x' * 25 + b'\n\n', b'x' * 25 + b' \n',
+                    b'x' * 25 + b'\nextra', b'x' * 24 + b'\xff\n', b'x' * 12 + b'\n' + b'x' * 13 + b'\n'):
+            stream = CE_HTTP_BinaryInput(raw)
+            with self.subTest(size=len(raw)), self.assertRaises(ValueError):
+                CE_HTTP_http.ce_frame(stream)
+            self.assertEqual(stream.reads, [129, 1])
+
+    def test_frame_wrong_read_types_and_failure_release_input_refs(self):
+        for values in ((CE_HTTP_TOKEN + '\n', b''), (CE_HTTP_TOKEN.encode() + b'\n', ''),
+                       (CE_HTTP_TOKEN.encode() + b'\n', b'x')):
+            stream = CE_HTTP_SimpleNamespace(read=CE_HTTP_Mock(side_effect=values))
+            with self.assertRaises(ValueError):
+                CE_HTTP_http.ce_frame(stream)
+        for values in ((OSError('inert read'),), (CE_HTTP_TOKEN.encode() + b'\n', OSError('inert EOF'))):
+            stream = CE_HTTP_SimpleNamespace(read=CE_HTTP_Mock(side_effect=values))
+            try:
+                CE_HTTP_http.ce_frame(stream)
+            except OSError as error:
+                CE_HTTP_assert_cleared(self, error)
+            else:
+                self.fail('Input failure disappeared')
+
+    def test_cli_four_arguments_and_public_preflight_precede_credential_read(self):
+        cases = ([], ['http.py', CE_HTTP_URL, '10'], ['http.py', CE_HTTP_URL, '10', 'ce', 'extra'],
+                 ['http.py', CE_HTTP_URL, 'bad', 'ce'], ['http.py', CE_HTTP_URL, '-1', 'ce'],
+                 ['http.py', CE_HTTP_URL + '#', '10', 'ce'])
+        for argv in cases:
+            fake, stream, output, error = CE_HTTP_cli(CE_HTTP_TOKEN.encode() + b'\n', argv=argv)
+            with self.subTest(argv=argv), CE_HTTP_patch.object(CE_HTTP_http, 'sys', fake), \
+                    CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
+                self.assertEqual(CE_HTTP_http.main(), 2)
+                self.assertEqual(stream.reads, [])
+                self.assertEqual((output.getvalue(), error.getvalue()), (b'', ''))
+                connect.assert_not_called()
+
+    def test_cli_success_sends_only_framed_stdin_and_clears_caller_reference(self):
+        fake, stream, output, error = CE_HTTP_cli(CE_HTTP_TOKEN.encode() + b'\n')
+        transport = CE_HTTP_Transport(auth_required=True)
+        with CE_HTTP_patch.object(CE_HTTP_http, 'sys', fake), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+            self.assertEqual(CE_HTTP_http.main(), 0)
+        self.assertEqual(stream.reads, [129, 1])
+        self.assertEqual((output.getvalue(), error.getvalue()), (b'{}', ''))
+        request_frame = transport.connections[0].request_frame
+        self.assertIsNone(request_frame.f_locals['credential'])
+        self.assertIsNone(transport.connections[0].caller_frame.f_locals['credential'])
+        self.assertNotIn(CE_HTTP_TOKEN, repr(fake.argv))
+
+    def test_cli_no_missing_credential_fallback_and_status_only_failure(self):
+        for raw, status, expected, diagnostic in ((b'', 200, 2, ''),
+                (CE_HTTP_TOKEN.encode() + b'\n', 401, 1, '401\n'),
+                (CE_HTTP_TOKEN.encode() + b'\n', 403, 1, '403\n')):
+            fake, _stream, output, error = CE_HTTP_cli(raw)
+            transport = CE_HTTP_Transport(body=CE_HTTP_TOKEN.encode(), status=status)
+            with self.subTest(status=status), CE_HTTP_patch.object(CE_HTTP_http, 'sys', fake), \
+                    CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                self.assertEqual(CE_HTTP_http.main(), expected)
+            self.assertEqual(output.getvalue(), b'')
+            self.assertEqual(error.getvalue(), diagnostic)
+            self.assertNotIn(CE_HTTP_TOKEN, error.getvalue())
+
+    def test_cli_interrupt_preserves_primary_and_clears_main_credential(self):
+        fake, _stream, _output, _error = CE_HTTP_cli(CE_HTTP_TOKEN.encode() + b'\n')
+        transport = CE_HTTP_Transport()
+        primary = KeyboardInterrupt()
+        transport.failure = primary
+        with CE_HTTP_patch.object(CE_HTTP_http, 'sys', fake), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+            try:
+                CE_HTTP_http.main()
+            except KeyboardInterrupt as error:
+                self.assertIs(error, primary)
+                CE_HTTP_assert_cleared(self, error)
+            else:
+                self.fail('Interrupt was suppressed')
+
+    def test_cli_github_and_anonymous_api_keep_independent_stdin_behavior(self):
+        for mode, url in (('api', CE_HTTP_URL), ('github', CE_HTTP_GITHUB_URL)):
+            fake, stream, output, error = CE_HTTP_cli(b'', argv=['http.py', url, '10', mode])
+            fake.stdin.readline = CE_HTTP_Mock(return_value=' github-short\n')
+            transport = CE_HTTP_Transport()
+            with self.subTest(mode=mode), CE_HTTP_patch.object(CE_HTTP_http, 'sys', fake), \
+                    CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+                self.assertEqual(CE_HTTP_http.main(), 0)
+            self.assertEqual(stream.reads, [])
+            self.assertEqual(fake.stdin.readline.call_count, int(mode == 'github'))
+            self.assertEqual((output.getvalue(), error.getvalue()), (b'{}', ''))
+
+
+class CEHttpOld401ControlTest(CE_HTTP_unittest.TestCase):
+    def test_existing_anonymous_ce_request_observes_auth_required_401(self):
+        # This exact preexisting request API/target also runs against original9faf source.
+        transport = CE_HTTP_Transport(auth_required=True)
+        with CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+            with self.assertRaises(CE_HTTP_HTTPError) as got:
+                CE_HTTP_http.request(CE_HTTP_URL, 10)
+        self.assertEqual(got.exception.code, 401)
+        got.exception.close()
+        self.assertEqual(len(transport.connections), 1)
+        self.assertNotIn('Authorization', transport.connections[0].calls[0][2])
+
+    def test_unused_api_credential_refuses_before_the_old_auth_required_401_seam(self):
+        # On original source this reaches actual anonymous401, then fails the final
+        # assertion semantically. It does not call a missing CE mode/helper.
+        transport = CE_HTTP_Transport(auth_required=True)
+        refused = False
+        with CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
+            try:
+                CE_HTTP_http.request(CE_HTTP_URL, 10, 'api', CE_HTTP_TOKEN)
+            except ValueError:
+                refused = True
+            except CE_HTTP_HTTPError as error:
+                self.assertEqual(error.code, 401)
+                error.close()
+        self.assertTrue(refused, 'Unused credential was ignored and anonymous CE reached401')
+        self.assertEqual(transport.connections, [])
+
+
+
+ARGV_CANARY = 'argv-canary-7f3a9c'
+CHILD_CANARY = b'child-output-canary-51e0'
+
+
+def expired_capture(command, *, timeout, monitor=None, label=None, origin=None):
+    """Run a real local shell child until capture raises, and return what it raised."""
+    keywords = {} if label is None else {'label': label, 'origin': origin}
+    try:
+        capture(['/bin/sh', '-c', command, ARGV_CANARY], cwd=Path.cwd(), env={'PATH': '/usr/bin:/bin'},
+                timeout=timeout, monitor=monitor, **keywords)
+    except BaseException as error:  # the test inspects whatever escaped
+        return error
+    raise AssertionError('capture returned')
+
+
+def timeout_error(label, expiry='drain'):
+    error = PublishError('Command timed out')
+    # A wait expiry leaves no pipe open, and a drain expiry leaves at least one.
+    error.timeout_record = sonar_exec._Timing(label, 100.0, 145.0, None).record(
+        expiry, 145.5, 0 if expiry == 'wait' else 3, None)
+    return error
+
+
+class TimeoutRecordTest(unittest.TestCase):
+    """Bounded evidence for an expired command, built before teardown."""
+
+    def test_wait_expiry_is_generic_and_never_names_the_command(self):
+        # The child closes both pipes, so drain ends and the timed wait expires.
+        with patch.object(sonar_exec.os, 'killpg', wraps=os.killpg) as killpg, \
+             patch.object(subprocess.Popen, 'wait', autospec=True, side_effect=subprocess.Popen.wait) as wait:
+            error = expired_capture('exec >&- 2>&-; exec sleep 5', timeout=0.5)
+        self.assertIs(type(error), PublishError)
+        self.assertEqual(str(error), 'Command timed out')
+        self.assertTrue(error.__suppress_context__)
+        self.assertNotIn(ARGV_CANARY, ''.join(traceback.format_exception(error)))
+        killpg.assert_called_once()
+        # One timed wait, then the reap after the kill (and Popen's own exit wait, already reaped).
+        self.assertEqual(['timeout' in entry.kwargs for entry in wait.call_args_list], [True, False, False])
+
+    def test_wait_expiry_record_knows_only_what_was_already_observed(self):
+        start = time.monotonic()
+        error = expired_capture('exec >&- 2>&-; exec sleep 5', timeout=0.5, label='run_go', origin=(start, start + 30))
+        record = error.timeout_record
+        self.assertIs(type(record), sonar_exec.TimeoutRecord)
+        self.assertEqual((record.label, record.expiry, record.open, record.child), ('run_go', 'wait', 0, 'unknown'))
+        self.assertEqual(record.budget_ms, 500)
+        self.assertGreaterEqual(record.elapsed_ms, 500)
+        self.assertEqual((record.payload_ms, record.origin_budget_ms), (0, 30_000))
+        self.assertGreaterEqual(record.origin_elapsed_ms, record.elapsed_ms)
+        self.assertLessEqual(record.spawn_ms, record.elapsed_ms)
+
+    def test_drain_expiry_records_the_still_registered_pipes(self):
+        for command, mask in (('exec sleep 5', 3), ('exec >&-; exec sleep 5', 2), ('exec 2>&-; exec sleep 5', 1)):
+            with self.subTest(mask=mask), patch.object(sonar_exec.os, 'killpg', wraps=os.killpg) as killpg:
+                error = expired_capture(command, timeout=0.25, label='run_js')
+                self.assertIs(type(error), PublishError)
+                self.assertEqual(str(error), 'Command timed out')
+                record = error.timeout_record
+                self.assertEqual((record.expiry, record.open, record.child, record.label), ('drain', mask, 'unknown', 'run_js'))
+                self.assertEqual(record.budget_ms, 250)
+                self.assertGreaterEqual(record.elapsed_ms, 250)
+                self.assertEqual((record.origin_budget_ms, record.origin_elapsed_ms), (None, None))
+                killpg.assert_called_once()
+
+    def test_drain_expiry_reports_an_exit_only_when_it_was_already_known(self):
+        for returncode, child in ((0, 'exited'), (None, 'unknown')):
+            out_read, out_write = os.pipe()
+            err_read, err_write = os.pipe()
+            with self.subTest(child=child), open(out_read, 'rb', buffering=0) as out, \
+                 open(err_read, 'rb', buffering=0) as err:
+                process = SimpleNamespace(stdout=out, stderr=err, returncode=returncode,
+                                          poll=Mock(side_effect=AssertionError('polled')),
+                                          wait=Mock(side_effect=AssertionError('reaped')))
+                timing = sonar_exec._Timing('run_c', 10.0, 11.0, None)
+                with patch.object(sonar_exec.time, 'monotonic', return_value=11.5), \
+                     self.assertRaisesRegex(PublishError, '^Command timed out$') as raised:
+                    sonar_exec.drain_output(process, 11.0, 100, None, timing)
+                self.assertEqual(raised.exception.timeout_record, sonar_exec.TimeoutRecord(
+                    'run_c', 'drain', 1000, 1500, 0, 0, None, None, 3, child))
+            os.close(out_write)
+            os.close(err_write)
+
+    def test_a_pipe_snapshot_that_fails_leaves_the_record_out(self):
+        selector = Mock(get_map=Mock(side_effect=ValueError(ARGV_CANARY)))
+        process = SimpleNamespace(stdout=object(), stderr=object(), returncode=None)
+        self.assertIsNone(sonar_exec._drain_record(sonar_exec._Timing('run_go', 0, 1, None), 2, selector, process))
+
+    def test_a_drain_without_timing_keeps_the_generic_error_only(self):
+        out_read, out_write = os.pipe()
+        err_read, err_write = os.pipe()
+        self.addCleanup(os.close, out_write)
+        self.addCleanup(os.close, err_write)
+        with open(out_read, 'rb', buffering=0) as out, open(err_read, 'rb', buffering=0) as err:
+            process = SimpleNamespace(stdout=out, stderr=err, returncode=None)
+            with patch.object(sonar_exec.time, 'monotonic', return_value=5.0), \
+                 self.assertRaisesRegex(PublishError, '^Command timed out$') as raised:
+                sonar_exec.drain_output(process, 5.0, 100, None)
+        self.assertFalse(hasattr(raised.exception, 'timeout_record'))
+
+    def test_a_monitor_timeout_is_not_converted(self):
+        raised = subprocess.TimeoutExpired(['monitor-canary'], 1)
+        with patch.object(sonar_exec.os, 'killpg', wraps=os.killpg) as killpg:
+            error = expired_capture('exec sleep 5', timeout=5, monitor=Mock(side_effect=raised), label='git_fetch')
+        self.assertIs(error, raised)
+        self.assertFalse(hasattr(error, 'timeout_record'))
+        killpg.assert_called_once()
+
+    def test_success_is_unchanged_and_never_kills(self):
+        with patch.object(sonar_exec.os, 'killpg') as killpg:
+            result = capture(['/bin/sh', '-c', 'printf ok; printf err >&2'], cwd=Path.cwd(), env={}, label='git_read')
+            payload = capture(['/bin/cat'], cwd=Path.cwd(), env={}, payload=b'in', label='ce_api')
+        self.assertEqual(result, (0, b'ok', b'err'))
+        self.assertEqual(payload, (0, b'in', b''))
+        killpg.assert_not_called()
+
+    def test_record_uses_the_original_clocks_and_bounds_every_value(self):
+        timing = sonar_exec._Timing('pull_go', 100, 460, (90, 120))
+        timing.spawned, timing.written = 100.25, 101.0
+        self.assertEqual(timing.record('drain', 461, 2, None), sonar_exec.TimeoutRecord(
+            'pull_go', 'drain', 360_000, 361_000, 250, 750, 30_000, 371_000, 2, 'unknown'))
+        huge = sonar_exec._Timing('pull_go', 0.0, 1e308, (0.0, 1e308)).record('wait', 1e308, 0, None)
+        self.assertEqual((huge.budget_ms, huge.elapsed_ms, huge.origin_budget_ms), (10 ** 9,) * 3)
+        backwards = sonar_exec._Timing('pull_go', 100.0, 130.0, None).record('wait', 50.0, 0, 3)
+        self.assertEqual((backwards.elapsed_ms, backwards.child), (0, 'exited'))
+        endless = sonar_exec._Timing('pull_go', -1e308, 1e308, None).record('wait', 0.0, 0, None)
+        self.assertEqual(endless.budget_ms, 0)
+
+    def test_untrusted_labels_and_origins_fall_back_without_conversion(self):
+        class Loud(str):
+            def __str__(self):
+                raise AssertionError('converted')
+        for label in ('git_push', 'run_go\n', Loud('run_go'), b'run_go', None, ['run_go'], {'run_go': 1}):
+            with self.subTest(label=label):
+                record = sonar_exec._Timing(label, 0, 30, None).record('drain', 31, 3, None)
+                self.assertEqual(record.label, 'unknown')
+        for origin in ((True, 30), (0,), [0, 30], (30, 0), (float('nan'), 30), (0, float('inf')),
+                       ('0', '30'), (0, 30, 60), 'origin'):
+            with self.subTest(origin=origin):
+                record = sonar_exec._Timing('run_go', 0, 30, origin).record('drain', 31, 3, None)
+                self.assertEqual((record.origin_budget_ms, record.origin_elapsed_ms), (None, None))
+
+    def test_drain_expiry_observes_an_exited_child_without_reaping_it(self):
+        # The direct child exits at once; its background job keeps both pipes, so the drain expires.
+        states = []
+        real_killpg = os.killpg
+
+        def killpg(pgid, signum):
+            # At the kill the child must still be an unreaped zombie, so its pid and group are reserved.
+            states.append(Path(f'/proc/{pgid}/stat').read_text().rsplit(')', 1)[1].split()[0])
+            return real_killpg(pgid, signum)
+        with patch.object(sonar_exec.os, 'killpg', side_effect=killpg) as kill:
+            error = expired_capture('sleep 5 & exit 0', timeout=0.5, label='retire_rmi')
+        record = error.timeout_record
+        self.assertEqual((record.expiry, record.open, record.child), ('drain', 3, 'exited'))
+        self.assertEqual(states, ['Z'])
+        kill.assert_called_once()
+
+    def test_a_running_or_unobservable_child_stays_unknown(self):
+        error = expired_capture('exec sleep 5', timeout=0.25, label='retire_rmi')
+        self.assertEqual((error.timeout_record.open, error.timeout_record.child), (3, 'unknown'))
+        for failure in (OSError('fixture'), ChildProcessError('fixture'), ValueError('fixture')):
+            with self.subTest(failure=type(failure).__name__), \
+                 patch.object(sonar_exec.os, 'waitid', side_effect=failure), \
+                 patch.object(sonar_exec.os, 'killpg', wraps=os.killpg) as kill:
+                error = expired_capture('sleep 5 & exit 0', timeout=0.25, label='retire_rmi')
+                self.assertEqual(str(error), 'Command timed out')
+                self.assertEqual(error.timeout_record.child, 'unknown')
+                kill.assert_called_once()
+
+    def test_the_observation_reports_only_this_childs_exit(self):
+        process = Mock(pid=4242, returncode=None)
+        for observed, expected in ((None, None), (SimpleNamespace(si_pid=4243, si_status=0), None),
+                                   (SimpleNamespace(si_pid=4242, si_status=None), None),
+                                   (SimpleNamespace(si_pid=4242, si_status=0), 0),
+                                   (SimpleNamespace(si_pid=4242, si_status=9), 9)):
+            with self.subTest(observed=observed), patch.object(sonar_exec.os, 'waitid', return_value=observed) as waitid:
+                self.assertEqual(sonar_exec._observed_exit(process), expected)
+                waitid.assert_called_once_with(os.P_PID, 4242, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        process.returncode = 3
+        with patch.object(sonar_exec.os, 'waitid') as waitid:
+            self.assertEqual(sonar_exec._observed_exit(process), 3)
+        waitid.assert_not_called()
+
+    def test_an_interruption_while_observing_is_not_masked_and_still_tears_down(self):
+        with patch.object(sonar_exec.os, 'waitid', side_effect=KeyboardInterrupt), \
+             patch.object(sonar_exec.os, 'killpg', wraps=os.killpg) as kill:
+            error = expired_capture('sleep 5 & exit 0', timeout=0.25, label='retire_rmi')
+        self.assertIs(type(error), KeyboardInterrupt)
+        kill.assert_called_once()
+
+    def test_a_record_that_cannot_be_built_is_left_out(self):
+        timing = sonar_exec._Timing('run_go', 0, 30, None)
+        with patch.object(sonar_exec, 'TimeoutRecord', side_effect=RuntimeError('broken')):
+            self.assertIsNone(timing.record('drain', 31, 3, None))
+        with patch.object(sonar_exec.time, 'monotonic', side_effect=RuntimeError('clock')):
+            self.assertIsNone(timing.record('wait', None, 0, None))
+
+    def test_notice_renders_exactly_ten_validated_fields(self):
+        record = sonar_exec.TimeoutRecord('run_py_root', 'drain', 1_200_000, 1_200_013, 41, 0, None, None, 3, 'unknown')
+        error = PublishError('Command timed out')
+        error.timeout_record = record
+        self.assertEqual(sonar_exec.timeout_notice(error),
+                         '::notice::measure-timeout v1 label=run_py_root expiry=drain budget_ms=1200000 '
+                         'elapsed_ms=1200013 spawn_ms=41 payload_ms=0 origin_budget_ms=none '
+                         'origin_elapsed_ms=none open=3 child=unknown')
+        error.timeout_record = sonar_exec.TimeoutRecord('store_inventory', 'wait', 8000, 8001, 1, 0, 30_000, 30_001, 0, 'exited')
+        self.assertTrue(sonar_exec.timeout_notice(error).endswith(
+            'origin_budget_ms=30000 origin_elapsed_ms=30001 open=0 child=exited'))
+
+    def test_notice_refuses_anything_but_an_exact_valid_record(self):
+        good = dict(label='run_c', expiry='wait', budget_ms=1, elapsed_ms=1, spawn_ms=0, payload_ms=0,
+                    origin_budget_ms=None, origin_elapsed_ms=None, open=0, child='unknown')
+        lookalike = SimpleNamespace(**good)
+        Sub = type('Sub', (sonar_exec.TimeoutRecord,), {'__slots__': ()})
+        cases = [None, lookalike, Sub(**good), str(ARGV_CANARY)]
+        for name, value in (('label', ARGV_CANARY), ('label', 'run_c\n'), ('expiry', 'poll'), ('child', 'live'),
+                            ('open', 4), ('open', True), ('budget_ms', -1), ('budget_ms', 10 ** 9 + 1),
+                            ('budget_ms', 1.0), ('elapsed_ms', True), ('origin_budget_ms', 'none'),
+                            ('origin_elapsed_ms', -5)):
+            cases.append(sonar_exec.TimeoutRecord(**{**good, name: value}))
+        for record in cases:
+            with self.subTest(record=record):
+                error = PublishError('Command timed out')
+                error.timeout_record = record
+                self.assertIsNone(sonar_exec.timeout_notice(error))
+        self.assertIsNone(sonar_exec.timeout_notice(PublishError('Command timed out')))
+        self.assertIsNone(sonar_exec.timeout_notice(ValueError(ARGV_CANARY)))
+
+    def test_notice_refuses_fields_that_cannot_occur_together(self):
+        good = dict(label='run_c', expiry='wait', budget_ms=1, elapsed_ms=1, spawn_ms=0, payload_ms=0,
+                    origin_budget_ms=None, origin_elapsed_ms=None, open=0, child='unknown')
+        error = PublishError('Command timed out')
+        for expiry, mask in (('wait', 0), ('drain', 1), ('drain', 2), ('drain', 3)):
+            for origin in ((None, None), (30_000, 30_001)):
+                with self.subTest(expiry=expiry, open=mask, origin=origin):
+                    error.timeout_record = sonar_exec.TimeoutRecord(**{
+                        **good, 'expiry': expiry, 'open': mask,
+                        'origin_budget_ms': origin[0], 'origin_elapsed_ms': origin[1]})
+                    budget, elapsed = ('none', 'none') if origin[0] is None else origin
+                    self.assertEqual(sonar_exec.timeout_notice(error),
+                                     f'::notice::measure-timeout v1 label=run_c expiry={expiry} budget_ms=1 '
+                                     f'elapsed_ms=1 spawn_ms=0 payload_ms=0 origin_budget_ms={budget} '
+                                     f'origin_elapsed_ms={elapsed} open={mask} child=unknown')
+        # Each case breaks one rule of an otherwise valid record.
+        for change in ({'open': 1}, {'open': 2}, {'open': 3}, {'expiry': 'drain'},
+                       {'origin_budget_ms': 30_000}, {'origin_elapsed_ms': 30_001},
+                       {'expiry': 'drain', 'open': 3, 'origin_elapsed_ms': 30_001}):
+            with self.subTest(**change):
+                error.timeout_record = sonar_exec.TimeoutRecord(**{**good, **change})
+                self.assertIsNone(sonar_exec.timeout_notice(error))
+
+
+def bound_store(**methods):
+    """A store whose removal and engine calls run the real Store code over mocks."""
+    store = Mock(spec=sandbox.Store)
+    store.flags, store.env, store.root, store.pin_failure = ['podman'], {}, Path('/unused-test-path'), None
+    for name in methods.get('real', ()):
+        getattr(store, name).side_effect = (lambda name: lambda *args, **kwargs:
+                                            getattr(sandbox.Store, name)(store, *args, **kwargs))(name)
+    return store
+
+
+def run_container(store):
+    try:
+        return sandbox.Store.run(store, 'image', ['--network=none'], ['-ec', 'unused'], limit=8, timeout=1)
+    except BaseException as error:  # the test inspects whatever escaped
+        return error
+
+
+class RunRemovalPrecedenceTest(unittest.TestCase):
+    """A returned run failure stays first when its single removal sequence then fails."""
+
+    def removal(self, *results):
+        store = bound_store(real=('remove_container',))
+        store.invoke.return_value = (7, CHILD_CANARY, CHILD_CANARY)
+        store.require.side_effect = list(results)
+        return store
+
+    def test_a_failed_run_survives_a_failed_removal(self):
+        expired = PublishError('Command timed out')
+        for name, results, calls in (
+                ('rm expiry', [expired], 1),
+                ('verification expiry', [b'', expired], 2),
+                ('container remains', [b'', b'container-id'], 2)):
+            store = self.removal(*results)
+            with self.subTest(name):
+                error = run_container(store)
+                self.assertIs(type(error), PublishError)
+                self.assertEqual(str(error), 'Private container run failed (exit 7)')
+                self.assertEqual(error.__notes__, ['Private container removal failed (PublishError)'])
+                self.assertTrue(error.__suppress_context__)
+                rendered = ''.join(traceback.format_exception(error))
+                self.assertNotIn(CHILD_CANARY.decode(), rendered)
+                self.assertEqual([entry.args for entry in store.require.call_args_list],
+                                 [('rm', '--force', '--ignore', 'sonar-publisher'), ('ps', '--all', '--quiet')][:calls])
+                store.remove_container.assert_called_once_with()
+
+    def test_failed_run_after_failed_removal_carries_no_timeout_record(self):
+        store = self.removal(timeout_error('container_remove'))
+        error = run_container(store)
+        self.assertIsNone(sonar_exec.timeout_notice(error))
+
+    def test_a_clean_exit_keeps_the_removal_failure_first(self):
+        for results in ([timeout_error('container_remove')], [b'', timeout_error('container_remove', 'wait')]):
+            store = self.removal(*results)
+            store.invoke.return_value = (0, b'', b'')
+            with self.subTest(calls=len(results)):
+                error = run_container(store)
+                self.assertIs(error, results[-1])
+                self.assertIn('label=container_remove', sonar_exec.timeout_notice(error))
+                self.assertFalse(hasattr(error, '__notes__'))
+
+    def test_a_raised_run_stays_first_and_keeps_its_own_record(self):
+        primary = timeout_error('run_py_root')
+        store = self.removal(timeout_error('container_remove'))
+        store.invoke.side_effect = primary
+        error = run_container(store)
+        self.assertIs(error, primary)
+        self.assertEqual(error.__notes__, ['Private container removal failed (PublishError)'])
+        self.assertIn('label=run_py_root', sonar_exec.timeout_notice(error))
+        store.remove_container.assert_called_once_with()
+
+    def test_a_successful_removal_returns_the_exact_result(self):
+        for status in (0, 7, 21, 22, 23, 125):
+            store = self.removal(b'', b'')
+            store.invoke.return_value = (status, b'out', b'err')
+            with self.subTest(status=status):
+                self.assertEqual(run_container(store), (status, b'out', b'err'))
+
+    def test_an_interruption_during_removal_is_not_converted(self):
+        for interruption in (KeyboardInterrupt(), SystemExit(3)):
+            store = self.removal(interruption)
+            with self.subTest(interruption=type(interruption).__name__):
+                self.assertIs(run_container(store), interruption)
+
+    def test_a_malformed_result_cannot_break_the_cleanup_error(self):
+        expired = PublishError('Command timed out')
+        for result in (None, 7, (7,), ('7', b'', b''), (True, b'', b''), [7, b'', b'']):
+            store = self.removal(expired)
+            store.invoke.return_value = result
+            with self.subTest(result=result):
+                self.assertIs(run_container(store), expired)
+
+    def test_a_pin_failure_during_removal_stays_latched(self):
+        store = bound_store(real=('remove_container', 'require'))
+
+        def invoke(*args, **kwargs):
+            # The run returns exit 7; the removal then reaches the real pin check.
+            return (7, b'', b'') if args[0] == 'run' else sandbox.Store.invoke(store, *args, **kwargs)
+
+        def identity_changed():
+            store.pin_failure = 'Private Podman store identity changed'
+            raise PublishError(store.pin_failure)
+        store.invoke.side_effect = invoke
+        store.check_pins.side_effect = identity_changed
+        with patch.object(sandbox, 'capture', side_effect=AssertionError('engine called')) as engine:
+            error = run_container(store)
+            self.assertEqual(str(error), 'Private container run failed (exit 7)')
+            self.assertEqual(store.pin_failure, 'Private Podman store identity changed')
+            store.check_pins.side_effect = lambda: sandbox.Store.check_pins(store)
+            store.retired = False
+            with patch.object(sandbox.shutil, 'rmtree', side_effect=AssertionError('removed')):
+                self.assertRaisesRegex(PublishError, 'identity changed', sandbox.Store.cleanup, store)
+            engine.assert_not_called()
+        self.assertFalse(store.retired)
+        store.release.assert_called_once_with()
+
+
+class TimeoutLabelTest(unittest.TestCase):
+    """Fixed call-site labels reach capture by explicit keyword."""
+
+    def test_both_removal_commands_are_labelled_and_run_once(self):
+        store = bound_store(real=('remove_container',))
+        store.require.return_value = b''
+        sandbox.Store.remove_container(store)
+        self.assertEqual(store.require.call_args_list, [
+            call('rm', '--force', '--ignore', 'sonar-publisher', timeout=45, label='container_remove'),
+            call('ps', '--all', '--quiet', label='container_remove')])
+
+    def test_store_retirement_and_identity_keep_their_own_labels(self):
+        store = bound_store(real=('cleanup',))
+        store.require.return_value = b''
+        with patch.object(sandbox.shutil, 'rmtree'), patch.object(Path, 'lstat', side_effect=FileNotFoundError):
+            store.runtime = Path('/unused-runtime')
+            sandbox.Store.cleanup(store)
+        self.assertEqual([entry.kwargs['label'] for entry in store.require.call_args_list],
+                         ['retire_rm', 'retire_ps', 'retire_inventory', 'retire_images', 'retire_unshare'])
+        store = bound_store(real=('verify',))
+        store.runtime = Path('/unused-runtime')
+        store.require.return_value = b'/unused-test-path/graph|/unused-runtime/run|vfs|true'
+        sandbox.Store.verify(store)
+        self.assertEqual(store.require.call_args.kwargs, {'label': 'store_info'})
+
+    def test_store_calls_forward_only_explicit_keywords(self):
+        store = bound_store(real=('require', 'invoke'))
+        seen = []
+        with patch.object(sandbox, 'capture', side_effect=lambda command, **kwargs: seen.append(kwargs) or (0, b'', b'')):
+            sandbox.Store.require(store, 'ps', label='retire_ps')
+            sandbox.Store.invoke(store, 'run', payload=b'x', timeout=5, limit=9, label='run_go', origin=(1, 2))
+        self.assertEqual(seen[0], {'env': {}, 'cwd': store.root, 'timeout': 30, 'limit': 1_000_000,
+                                   'label': 'retire_ps', 'origin': None})
+        self.assertEqual(seen[1], {'env': {}, 'cwd': store.root, 'timeout': 5, 'limit': 9, 'payload': b'x',
+                                   'label': 'run_go', 'origin': (1, 2)})
+        with self.assertRaises(TypeError):
+            sandbox.Store.require(store, 'ps', payload=b'x')
+        with self.assertRaises(TypeError):
+            sandbox.Store.invoke(store, 'ps', monitor=print)
+
+    def test_python_measurement_roles_come_from_the_fixed_image_map(self):
+        self.assertEqual(sandbox.PYTHON_LABELS, {sandbox.PYTHON: ('pull_py_root', 'run_py_root'),
+                                                 sandbox.PYTHON_OWN: ('pull_py_own', 'run_py_own')})
+        self.assertLessEqual({label for pair in sandbox.PYTHON_LABELS.values() for label in pair}, sonar_exec.LABELS)
+
+    def test_cloud_requests_carry_their_fixed_labels(self):
+        seen = []
+
+        def http_child(command, **kwargs):
+            seen.append(kwargs['label'])
+            return 0, b'{}', b''
+        with patch.object(cloud, 'capture', side_effect=http_child), patch.object(cloud, 'GITHUB_TOKEN', None):
+            cloud.github('pulls/1')
+            cloud.sonar('qualitygates/project_status', projectKey=cloud.PROJECT)
+            cloud.download('https://example.invalid/wheel', 10, mode='wheel', label='wheel')
+            cloud.download('https://example.invalid/other', 10)
+        self.assertEqual(seen, ['github_api', 'sonar_api', 'wheel', 'unknown'])
+
+    def test_every_label_used_in_the_sources_is_in_the_closed_set(self):
+        sources = Path(sandbox.__file__).parent
+        used = set()
+        for name in ('sonar_sandbox.py', 'sonar_cloud.py'):
+            used |= set(re.findall(r"label='([a-z_]+)'", (sources / name).read_text()))
+        self.assertTrue(used)
+        self.assertLessEqual(used, sonar_exec.LABELS)
+
+
+class StoreRetirementRoleTest(unittest.TestCase):
+    """Each fixed store leaf names its role in every retirement label; any other leaf stays generic."""
+
+    def retire(self, leaf, inventory=b''):
+        store = bound_store(real=('cleanup',))
+        store.root = Path('/unused-test-path') / leaf
+        store.runtime = Path('/unused-runtime')
+        store.require.side_effect = lambda *args, **kwargs: inventory if '--no-trunc' in args else b''
+        with patch.object(sandbox.shutil, 'rmtree'), patch.object(Path, 'lstat', side_effect=FileNotFoundError):
+            sandbox.Store.cleanup(store)
+        return [entry.kwargs['label'] for entry in store.require.call_args_list]
+
+    def test_every_fixed_store_leaf_names_its_role(self):
+        image = f'sha256:{"a" * 64}\n'.encode()
+        for leaf, role in (('measure-store', 'measure'), ('measure-go-store', 'go'),
+                           ('measure-js-store', 'js'), ('scan-store', 'scan')):
+            with self.subTest(leaf=leaf):
+                self.assertEqual(self.retire(leaf, image), [
+                    f'retire_rm_{role}', f'retire_ps_{role}', f'retire_inventory_{role}', f'retire_rmi_{role}',
+                    f'retire_images_{role}', f'retire_unshare_{role}'])
+
+    def test_any_other_leaf_keeps_the_generic_labels(self):
+        for leaf in ('store', 'python-copy', 'measure-store-2'):
+            with self.subTest(leaf=leaf):
+                self.assertEqual(self.retire(leaf), ['retire_rm', 'retire_ps', 'retire_inventory',
+                                                     'retire_images', 'retire_unshare'])
+        for leaf in (None, b'measure-store', 7):
+            with self.subTest(leaf=leaf):
+                self.assertEqual(sandbox.retire_labels(leaf)['rmi'], 'retire_rmi')
+
+    def test_the_role_tables_are_closed_and_agree(self):
+        self.assertEqual(sorted(sandbox.RETIRE_ROLES.values()), sorted(sonar_exec.RETIRE_ROLES))
+        self.assertEqual(set(sandbox.RETIRE_ROLES), set(sandbox.STORE_LEAVES) - {sandbox.PYTHON_COPY})
+        every = {label for leaf in (*sandbox.RETIRE_ROLES, 'store') for label in sandbox.retire_labels(leaf).values()}
+        self.assertEqual(len(every), len(sonar_exec.RETIRE_STEPS) * (len(sonar_exec.RETIRE_ROLES) + 1))
+        self.assertLessEqual(every, sonar_exec.LABELS)
+        self.assertTrue(all(re.fullmatch(r'[a-z_]+', label) for label in sonar_exec.LABELS))
+
+    def test_a_role_label_reaches_the_one_safe_notice(self):
+        error = PublishError('Command timed out')
+        error.timeout_record = sonar_exec._Timing('retire_rmi_measure', 0.0, 45.0, None).record('drain', 45.001, 3, None)
+        self.assertEqual(sonar_exec.timeout_notice(error),
+                         '::notice::measure-timeout v1 label=retire_rmi_measure expiry=drain budget_ms=45000 '
+                         'elapsed_ms=45001 spawn_ms=0 payload_ms=0 origin_budget_ms=none origin_elapsed_ms=none '
+                         'open=3 child=unknown')
+
+
+class StoreImageRetirementTest(unittest.TestCase):
+    """Images leave a store one bounded command per distinct full ID, or retirement stops."""
+
+    A, B = f'sha256:{"a" * 64}', 'b' * 64
+
+    def store(self, inventory, *, failing=None, remaining=b'', leaf='measure-store'):
+        store = bound_store(real=('cleanup',))
+        store.root = Path('/unused-test-path') / leaf
+        store.runtime = Path('/unused-runtime')
+        store.retired = False
+
+        def require(*args, **kwargs):
+            if args == failing:
+                raise failing_error
+            if args == ('images', '--quiet', '--no-trunc'):
+                return inventory
+            if args == ('images', '--quiet'):
+                return remaining
+            return b''
+        failing_error = PublishError('Command timed out')
+        store.require.side_effect = require
+        store.error = failing_error
+        return store
+
+    def cleanup(self, store):
+        with patch.object(sandbox.shutil, 'rmtree') as rmtree, patch.object(Path, 'lstat', side_effect=FileNotFoundError):
+            try:
+                sandbox.Store.cleanup(store)
+            except BaseException as error:  # the test inspects whatever escaped
+                return error, rmtree
+        return None, rmtree
+
+    def calls(self, store):
+        return [(entry.args, entry.kwargs) for entry in store.require.call_args_list]
+
+    def test_each_distinct_image_is_removed_once_by_its_full_id(self):
+        store = self.store(f'{self.B}\n{self.A}\n{self.A}\nsha256:{self.B}\n'.encode())
+        error, rmtree = self.cleanup(store)
+        self.assertIsNone(error)
+        self.assertEqual(self.calls(store), [
+            (('rm', '--force', '--all'), {'timeout': 45, 'label': 'retire_rm_measure'}),
+            (('ps', '--all', '--quiet'), {'label': 'retire_ps_measure'}),
+            (('images', '--quiet', '--no-trunc'), {'limit': 4096, 'label': 'retire_inventory_measure'}),
+            (('rmi', '--force', self.A), {'timeout': 45, 'label': 'retire_rmi_measure'}),
+            (('rmi', '--force', self.B), {'timeout': 45, 'label': 'retire_rmi_measure'}),
+            (('images', '--quiet'), {'label': 'retire_images_measure'}),
+            (('unshare', '/usr/bin/rm', '-rf', '--', '/unused-test-path/measure-store/graph'),
+             {'timeout': 45, 'label': 'retire_unshare_measure'})])
+        self.assertTrue(store.retired)
+        self.assertEqual(rmtree.call_count, 2)
+        store.release.assert_called_once_with()
+
+    def test_an_empty_inventory_removes_nothing_and_still_checks_and_retires(self):
+        store = self.store(b'')
+        self.assertIsNone(self.cleanup(store)[0])
+        self.assertEqual([args[0] for args, _ in self.calls(store)], ['rm', 'ps', 'images', 'images', 'unshare'])
+        self.assertTrue(store.retired)
+
+    def test_a_failed_removal_stops_every_later_step(self):
+        inventory = f'{self.A}\n{self.B}\n'.encode()
+        for failing, removed in ((('rmi', '--force', self.A), [self.A]), (('rmi', '--force', self.B), [self.A, self.B])):
+            with self.subTest(failing=failing[2][:12]):
+                store = self.store(inventory, failing=failing)
+                error, rmtree = self.cleanup(store)
+                self.assertIs(error, store.error)
+                self.assertEqual([args[2] for args, _ in self.calls(store) if args[0] == 'rmi'], removed)
+                self.assertNotIn(('images', '--quiet'), [args for args, _ in self.calls(store)])
+                self.assertNotIn('unshare', [args[0] for args, _ in self.calls(store)])
+                rmtree.assert_not_called()
+                self.assertFalse(store.retired)
+                store.release.assert_called_once_with()
+
+    def test_a_refused_inventory_removes_no_image(self):
+        long = f'{self.A}\n'.encode() * 80
+        cases = {
+            'no final newline': self.A.encode(),
+            'blank record': f'{self.A}\n\n'.encode(),
+            'short id': f'{"a" * 63}\n'.encode(),
+            'long id': f'{"a" * 65}\n'.encode(),
+            'upper case': f'{"A" * 64}\n'.encode(),
+            'option-like': b'--all\n',
+            'name': b'docker.io/library/python:3.12\n',
+            'prefix only': b'sha256:\n',
+            'other digest': f'sha512:{"a" * 64}\n'.encode(),
+            'spaces': f' {self.A}\n'.encode(),
+            'carriage return': f'{self.A}\r\n'.encode(),
+            'three images': ''.join(f'{c * 64}\n' for c in 'abc').encode(),
+        }
+        for name, inventory in cases.items():
+            with self.subTest(name=name):
+                store = self.store(inventory)
+                error, rmtree = self.cleanup(store)
+                self.assertIsInstance(error, PublishError)
+                self.assertRegex(str(error), 'image inventory is malformed|more images than expected')
+                self.assertEqual([args[0] for args, _ in self.calls(store)], ['rm', 'ps', 'images'])
+                rmtree.assert_not_called()
+                self.assertFalse(store.retired)
+        # Duplicates of two images stay within the bound however often they are listed.
+        self.assertEqual(sandbox.image_inventory(long + f'{self.B}\n'.encode(), 2), [self.A, self.B])
+
+    def test_each_fixed_store_refuses_more_images_than_its_role_pulls(self):
+        two = f'{self.A}\n{self.B}\n'.encode()
+        for leaf in ('measure-go-store', 'measure-js-store', 'scan-store'):
+            with self.subTest(leaf=leaf):
+                store = self.store(two, leaf=leaf)
+                error, rmtree = self.cleanup(store)
+                self.assertRegex(str(error), 'more images than expected')
+                self.assertEqual([args[0] for args, _ in self.calls(store)], ['rm', 'ps', 'images'])
+                rmtree.assert_not_called()
+                self.assertFalse(store.retired)
+                store = self.store(f'{self.B}\n{self.B}\n'.encode(), leaf=leaf)
+                self.assertIsNone(self.cleanup(store)[0])
+                self.assertEqual([args[2] for args, _ in self.calls(store) if args[0] == 'rmi'], [self.B])
+        # Any other leaf, such as the scanner store of the hosted job, keeps the Python measurement bound.
+        for leaf in ('sonar-store', 'sonar-measure-store'):
+            with self.subTest(leaf=leaf):
+                store = self.store(two, leaf=leaf)
+                self.assertIsNone(self.cleanup(store)[0])
+                self.assertEqual([args[2] for args, _ in self.calls(store) if args[0] == 'rmi'], [self.A, self.B])
+                store = self.store(two + f'{"c" * 64}\n'.encode(), leaf=leaf)
+                self.assertRegex(str(self.cleanup(store)[0]), 'more images than expected')
+                self.assertNotIn('rmi', [args[0] for args, _ in self.calls(store)])
+        self.assertEqual(sandbox.RETIRE_IMAGES, {'measure-store': 2, 'measure-go-store': 1,
+                                                 'measure-js-store': 1, 'scan-store': 1})
+
+    def test_an_inventory_failure_or_timeout_stops_before_any_removal(self):
+        store = self.store(b'', failing=('images', '--quiet', '--no-trunc'))
+        error, rmtree = self.cleanup(store)
+        self.assertIs(error, store.error)
+        self.assertEqual([args[0] for args, _ in self.calls(store)], ['rm', 'ps', 'images'])
+        self.assertFalse(store.retired)
+        rmtree.assert_not_called()
+
+    def test_an_image_left_after_removal_still_refuses_retirement(self):
+        store = self.store(f'{self.A}\n'.encode(), remaining=b'abc\n')
+        error, rmtree = self.cleanup(store)
+        self.assertRegex(str(error), 'An image remains')
+        self.assertNotIn('unshare', [args[0] for args, _ in self.calls(store)])
+        self.assertFalse(store.retired)
+        rmtree.assert_not_called()
+
+    def test_a_remaining_container_stops_before_the_inventory(self):
+        store = bound_store(real=('cleanup',))
+        store.root = Path('/unused-test-path/measure-store')
+        store.retired = False
+        store.require.side_effect = lambda *args, **kwargs: b'abc\n' if args[0] == 'ps' else b''
+        error, _ = self.cleanup(store)
+        self.assertRegex(str(error), 'A container remains')
+        self.assertEqual([entry.args[0] for entry in store.require.call_args_list], ['rm', 'ps'])
+
+    def test_an_interruption_during_a_removal_is_not_converted(self):
+        store = self.store(f'{self.A}\n'.encode())
+        interrupt = KeyboardInterrupt()
+        store.require.side_effect = lambda *args, **kwargs: (
+            (_ for _ in ()).throw(interrupt) if args[0] == 'rmi' else
+            f'{self.A}\n'.encode() if '--no-trunc' in args else b'')
+        error, rmtree = self.cleanup(store)
+        self.assertIs(error, interrupt)
+        self.assertFalse(store.retired)
+        rmtree.assert_not_called()
+        store.release.assert_called_once_with()
+
+    def test_the_retirement_clock_grows_by_one_inventory_and_one_removal_per_extra_image(self):
+        # Worst case: every command uses its whole cap and the store holds its most distinct images.
+        # The previous single bulk removal was rm 45, ps 30, rmi --all 45, images 30, unshare 45 = 195.
+        two = f'{self.A}\n{self.B}\n'.encode()
+        for leaf, caps in (('measure-store', [45, 30, 30, 45, 45, 30, 45]),
+                           ('measure-go-store', [45, 30, 30, 45, 30, 45]),
+                           ('measure-js-store', [45, 30, 30, 45, 30, 45]),
+                           ('scan-store', [45, 30, 30, 45, 30, 45]),
+                           ('sonar-store', [45, 30, 30, 45, 45, 30, 45])):
+            with self.subTest(leaf=leaf):
+                store = self.store(two if sandbox.RETIRE_IMAGES.get(leaf, 2) == 2 else f'{self.A}\n'.encode(), leaf=leaf)
+                self.assertIsNone(self.cleanup(store)[0])
+                spent = [kwargs.get('timeout', sonar_exec.DEFAULT_TIMEOUT) for _, kwargs in self.calls(store)]
+                self.assertEqual(spent, caps)
+                self.assertEqual(sum(spent) - 195, 75 if len(caps) == 7 else 30)
+        self.assertEqual(sandbox.RETIRE_IMAGE_LIMIT, 2)
+
+
+class InventoryOriginTest(unittest.TestCase):
+    def test_direct_inventory_refusals_stay_distinct_and_carry_no_record(self):
+        for times, results in (([0, 30], [b'']), ([0, 0, 30], [b'']), ([0, 0, 0, 30], [b'', b''])):
+            store = Mock(require=Mock(side_effect=results))
+            private = lambda path: fixture_store(store, [], path)
+            with self.subTest(times=times), patch.object(sandbox, 'private_store', private), \
+                 patch.object(sandbox.time, 'monotonic', side_effect=times), patch.object(sandbox, 'measurement_mounts'):
+                with self.assertRaisesRegex(PublishError, '^Generic Podman store inventory timed out$') as raised:
+                    with sandbox.generic_child_store(Path('/unused-test-path'), 'go'):
+                        pass
+                self.assertIsNone(sonar_exec.timeout_notice(raised.exception))
+                for entry in store.require.call_args_list:
+                    self.assertEqual(entry.kwargs['origin'], (0, 30))
+
+
+FIVE_BASE = '1' * 40
+FIVE_HEAD = '2' * 40
+FIVE_MOVED = '3' * 40
+
+
+class DisjointFiveLabelTest(unittest.TestCase):
+    """Fixed labels in checkout, coverage, C, Go and JS (integrated from the disjoint lane)."""
+
+    def test_checkout_git_signature_default_and_explicit_label_forwarding(self):
+        sig = inspect.signature(checkout.git)
+        self.assertNotIn(
+            inspect.Parameter.VAR_KEYWORD,
+            [param.kind for param in sig.parameters.values()],
+        )
+        self.assertIn('label', sig.parameters)
+        label_param = sig.parameters['label']
+        self.assertEqual(label_param.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertEqual(label_param.default, sonar_exec.UNKNOWN)
+
+        calls = []
+
+        def fake_capture(command, **kwargs):
+            calls.append((command, kwargs))
+            return 0, b'ok\n', b''
+
+        with TemporaryDirectory() as tmp, patch.object(checkout, 'capture', side_effect=fake_capture):
+            env = checkout.git_env(Path(tmp))
+            self.assertEqual(checkout.git(Path(tmp), env, 'status'), b'ok\n')
+            self.assertEqual(checkout.git(Path(tmp), env, 'diff', label='git_diff'), b'ok\n')
+
+        self.assertEqual(calls[0][1].get('label'), 'unknown')
+        self.assertEqual(calls[1][1].get('label'), 'git_diff')
+
+    def test_checkout_labels_all_git_calls_and_distinguishes_fetch_and_read(self):
+        blob = b'print(1)\n'
+        oid = sha1(f'blob {len(blob)}\0'.encode('ascii') + blob, usedforsecurity=False).hexdigest()
+        listing = f'100644 blob {oid} {len(blob)}\ttool.py\0'.encode('ascii')
+        recorded = []
+
+        def fake_capture(command, **kwargs):
+            recorded.append((command, kwargs))
+            if 'fetch' in command:
+                return 0, b'', b''
+            if 'rev-parse' in command:
+                ref = command[-1]
+                if ref == 'refs/remotes/origin/main^{commit}':
+                    seen = sum(1 for c, _ in recorded if 'rev-parse' in c and c[-1] == ref)
+                    return 0, (FIVE_MOVED if seen == 1 else FIVE_BASE).encode('ascii') + b'\n', b''
+                return 0, FIVE_HEAD.encode('ascii') + b'\n', b''
+            if 'merge-base' in command:
+                return 0, FIVE_BASE.encode('ascii') + b'\n', b''
+            if '--count' in command:
+                return 0, b'2\n', b''
+            if 'ls-tree' in command:
+                return 0, listing, b''
+            if 'cat-file' in command:
+                return 0, blob, b''
+            return 0, b'', b''
+
+        revision = checkout.Revision(head=FIVE_HEAD, base=FIVE_BASE, number=42, branch='feat')
+        with TemporaryDirectory() as tmp, patch.object(checkout, 'capture', side_effect=fake_capture):
+            repo, _env, merge_base = checkout.checkout(Path(tmp), revision, base_moved_ok=True)
+            self.assertEqual(merge_base, FIVE_BASE)
+            self.assertEqual((repo / 'tool.py').read_bytes(), blob)
+
+        observed = []
+        for command, kwargs in recorded:
+            git_index = command.index('/usr/bin/git')
+            args = command[git_index + 1:]
+            if 'fetch' in args:
+                kind = 'fetch'
+            elif 'ls-tree' in args:
+                kind = 'ls-tree'
+            elif 'cat-file' in args:
+                kind = 'cat-file'
+            else:
+                kind = args[-1] if args[0] == '-c' else 'other'
+            observed.append((kind, kwargs.get('label'), kwargs.get('timeout'), kwargs.get('monitor') is not None))
+
+        labels = [item[1] for item in observed]
+        self.assertEqual(len(labels), 16)
+        self.assertEqual(labels[0], 'git_checkout')
+        self.assertEqual(labels[1], 'git_checkout')
+        self.assertEqual(labels[2], 'git_fetch')
+        self.assertEqual(observed[2][2], 150)
+        self.assertTrue(observed[2][3])
+        self.assertEqual(labels[3:12], ['git_checkout'] * 9)
+        self.assertEqual(labels[12:14], ['git_read', 'git_read'])
+        self.assertEqual(labels[14:16], ['git_checkout', 'git_checkout'])
+
+    def test_checkout_refusal_branches_forward_git_checkout_label(self):
+        revision = checkout.Revision(head=FIVE_HEAD, base=FIVE_BASE, number=42, branch='feat')
+
+        # Branch 1: moved main does not contain approved base (L143 -> L145).
+        calls_base = []
+
+        def fake_diverged(command, **kwargs):
+            calls_base.append(kwargs.get('label'))
+            if 'rev-parse' in command:
+                return 0, FIVE_MOVED.encode('ascii') + b'\n', b''
+            if 'merge-base' in command:
+                return 0, ('9' * 40).encode('ascii') + b'\n', b''
+            return 0, b'', b''
+
+        with TemporaryDirectory() as tmp, patch.object(checkout, 'capture', side_effect=fake_diverged):
+            with self.assertRaisesRegex(sonar_exec.PublishError, 'no longer contains'):
+                checkout.checkout(Path(tmp), revision, base_moved_ok=True)
+        self.assertEqual(calls_base, ['git_checkout', 'git_checkout', 'git_fetch', 'git_checkout', 'git_checkout'])
+
+        # Branch 2: fetched revision differs from expected (L148 -> L149).
+        calls_mismatch = []
+
+        def fake_mismatch(command, **kwargs):
+            calls_mismatch.append(kwargs.get('label'))
+            if 'rev-parse' in command:
+                return 0, ('9' * 40).encode('ascii') + b'\n', b''
+            return 0, b'', b''
+
+        with TemporaryDirectory() as tmp, patch.object(checkout, 'capture', side_effect=fake_mismatch):
+            with self.assertRaisesRegex(sonar_exec.PublishError, 'differ from the approved'):
+                checkout.checkout(Path(tmp), revision, base_moved_ok=False)
+        self.assertEqual(calls_mismatch, ['git_checkout', 'git_checkout', 'git_fetch', 'git_checkout'])
+
+    def test_changed_cores_labels_git_diff(self):
+        calls = []
+
+        def fake_capture(command, **kwargs):
+            calls.append((command, kwargs))
+            return 0, b'oc_providers/a.py\0', b''
+
+        pr = checkout.Revision(head=FIVE_HEAD, base=FIVE_BASE, number=9, branch='feat')
+        with TemporaryDirectory() as tmp, patch.object(checkout, 'capture', side_effect=fake_capture):
+            env = checkout.git_env(Path(tmp))
+            result = checkout.changed_cores(Path(tmp), env, FIVE_BASE, pr, ('oc_providers/a.py',))
+
+        self.assertEqual(result, {'oc_providers/a.py'})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1].get('label'), 'git_diff')
+
+    def test_coverage_new_coverable_labels_git_diff(self):
+        calls = []
+
+        def fake_git(repo, env, *args, **kwargs):
+            calls.append((args, kwargs))
+            return b'@@ -0,0 +1,1 @@\n'
+
+        report_xml = (
+            b'<coverage><packages><package><classes>'
+            b'<class filename="tools/ci/native_c.py"><lines><line number="1" hits="1"/></lines></class>'
+            b'</classes></package></packages></coverage>'
+        )
+        pr = checkout.Revision(head=FIVE_HEAD, base=FIVE_BASE, number=7, branch='feat')
+        with patch.object(coverage.checkout, 'git', side_effect=fake_git):
+            count = coverage.new_coverable(Path('/unused-test-path/repo'), {}, FIVE_BASE, pr, report_xml)
+
+        self.assertEqual(count, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1].get('limit'), 4_000_000)
+        self.assertEqual(calls[0][1].get('label'), 'git_diff')
+
+    def test_sonar_c_verify_image_and_measure_forward_fixed_labels(self):
+        source = b'int f(int x) {\n    return x ? 1 : 0;\n}\n'
+        assets = {path: b'asset-' + path.encode('ascii') for path, _ in native_c.ASSETS}
+        patched_assets = tuple((path, sha256(data).hexdigest()) for path, data in assets.items())
+
+        inspect_reply = (
+            f'{native_c.CONFIG}|{native_c.INDEX}|amd64|linux|'
+            f'{json.dumps([f"{native_c.REPOSITORY}@{native_c.INDEX}"])}\n'
+        ).encode('ascii')
+        frame = native_c.HEADER + json.dumps({
+            'source': native_c.SOURCE,
+            'rows': [[1, True, 2, 2]],
+        }).encode('ascii') + b'\n'
+
+        store = Mock()
+        store.require.return_value = inspect_reply
+        store.run.return_value = (0, frame, b'')
+
+        @contextmanager
+        def fake_stage(_data):
+            yield Path('/unused-test-path/c-inputs')
+
+        with patch.object(native_c, 'ASSETS', patched_assets):
+            rows = native_c.measure(
+                store,
+                lambda _path, _limit: source,
+                lambda path: assets[path],
+                fake_stage,
+            )
+
+        self.assertEqual(rows, {native_c.SOURCE: [[1, True, 2, 2]]})
+        self.assertEqual(store.require.call_count, 1)
+        self.assertEqual(store.require.call_args.kwargs, {'timeout': 20, 'limit': 4096, 'label': 'inspect_c'})
+        self.assertEqual(store.run.call_count, 1)
+        self.assertEqual(
+            store.run.call_args.kwargs,
+            {'timeout': 75, 'limit': native_c.LIMIT, 'user': '1000:1000', 'label': 'run_c'},
+        )
+
+    def test_sonar_go_run_profiles_forwards_pull_inspect_and_run_labels(self):
+        source = b'package p\nfunc f() int {\n\treturn 1\n}\n'
+        inputs = {
+            go.SOURCE_LEAF: source,
+            go.FIXTURE_LEAF: b'package p\n',
+            'go.mod': go.MODULE,
+            go.RESOLV_LEAF: b'nameserver 127.0.0.1\n',
+        }
+        inventory_profile = (
+            go.HEADER
+            + b'coverage.invalid/oc-sandbox/go_tls.go:2.1,3.10 1 0\n'
+        )
+        measured_profile = (
+            go.HEADER
+            + b'coverage.invalid/oc-sandbox/go_tls.go:2.1,3.10 1 1\n'
+        )
+        store = Mock(root=Path('/unused-test-path/measure-go-store'))
+        store.require.side_effect = [b'', (go.IMAGE_INSPECT + '\n').encode('ascii')]
+        store.run.side_effect = [(0, inventory_profile, b''), (0, measured_profile, b'')]
+
+        with TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            (scratch / 'src').mkdir(mode=0o700)
+            for name, payload in inputs.items():
+                dest = scratch / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+            with patch.object(go, 'check_inputs'):
+                rows = go.run_profiles(store, scratch, None, None, inputs, '1000:1000')
+
+        self.assertTrue(rows)
+        self.assertEqual(store.require.call_count, 2)
+        self.assertEqual(
+            store.require.call_args_list[0].kwargs,
+            {'timeout': go.PULL_TIMEOUT, 'limit': 131_072, 'label': 'pull_go'},
+        )
+        self.assertEqual(
+            store.require.call_args_list[1].kwargs,
+            {'timeout': go.INSPECT_TIMEOUT, 'limit': 4096, 'label': 'inspect_go'},
+        )
+        self.assertEqual(store.run.call_count, 2)
+        for entry in store.run.call_args_list:
+            self.assertEqual(
+                entry.kwargs,
+                {'timeout': go.RUN_TIMEOUT, 'limit': 32_768, 'user': '1000:1000', 'label': 'run_go'},
+            )
+
+    def test_sonar_js_acquire_image_and_run_case_forward_pull_inspect_and_run_labels(self):
+        store = Mock(root=Path('/unused-test-path/measure-js-store'))
+        store.require.side_effect = [b'', (js.IMAGE_INSPECT + '\n').encode('ascii')]
+        store.run.side_effect = [(0, b'golden-out', b''), (0, b'full-out', b'')]
+
+        js.acquire_image(store)
+        with patch.object(js.os, 'getuid', return_value=111), \
+                patch.object(js.os, 'getgid', return_value=112):
+            self.assertEqual(
+                js.run_case(store, Path('/held/repo'), Path('/held/assets'), 'golden'),
+                b'golden-out',
+            )
+            self.assertEqual(
+                js.run_case(store, Path('/held/repo'), Path('/held/assets'), 'full'),
+                b'full-out',
+            )
+
+        self.assertEqual(store.require.call_count, 2)
+        self.assertEqual(
+            store.require.call_args_list[0].kwargs,
+            {'timeout': 360, 'limit': 131_072, 'label': 'pull_js'},
+        )
+        self.assertEqual(
+            store.require.call_args_list[1].kwargs,
+            {'timeout': 30, 'limit': 4096, 'label': 'inspect_js'},
+        )
+        self.assertEqual(store.run.call_count, 2)
+        for entry in store.run.call_args_list:
+            self.assertEqual(
+                entry.kwargs,
+                {'timeout': 45, 'limit': js.RESULT_LIMIT, 'user': '111:112', 'label': 'run_js'},
+            )
 
 
 if __name__ == '__main__':

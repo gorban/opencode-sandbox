@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from sonar_checkout import REPOSITORY
-from sonar_exec import PublishError, capture
+from sonar_exec import UNKNOWN, PublishError, capture
 
 
 ORGANIZATION = 'gorban'
@@ -19,22 +19,47 @@ PROJECT = 'gorban_opencode-sandbox'
 SONAR = 'https://sonarcloud.io'
 TASK_ID = re.compile(r'[A-Za-z0-9_-]{10,90}')
 ANALYSIS_ID = re.compile(r'[A-Za-z0-9_-]{10,90}')
+CE_TOKEN = re.compile(rb'[A-Za-z0-9_-]{25,128}')
+CE_URL = re.compile(
+    r'https://sonarcloud\.io/api/ce/component\?component=gorban_opencode-sandbox'
+    r'&(?:branch=main|pullRequest=[1-9][0-9]{0,9})', re.ASCII,
+)
 SKEW = timedelta(seconds=10)
 METRICS = 'lines_to_cover,uncovered_lines,conditions_to_cover,uncovered_conditions'
 # The CI consumer sets a read-only Actions token here. The host publisher leaves it unset.
 GITHUB_TOKEN = None
 
 
-def download(url, limit, *, mode='api'):
-    tooling = Path(__file__).resolve().parent
+def ce_token(raw):
+    """Validate and return the caller's existing Sonar credential bytes."""
+    try:
+        if type(raw) is not bytes or CE_TOKEN.fullmatch(raw) is None:
+            raise PublishError('A valid Sonar CE credential is required')
+        return raw
+    finally:
+        del raw
+
+
+def download(url, limit, *, mode='api', ce_credential=None, label=UNKNOWN):
     payload = None
-    if mode == 'api' and GITHUB_TOKEN and urlsplit(url).netloc == 'api.github.com':
-        mode, payload = 'github', GITHUB_TOKEN.encode('ascii') + b'\n'
-    status, body, diagnostic = capture(
-        [sys.executable, '-IB', str(tooling / 'sonar_http.py'), url, str(limit), mode],
-        cwd=tooling, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'}, timeout=12, limit=limit + 8,
-        payload=payload,
-    )
+    try:
+        if mode == 'ce':
+            if (type(url) is not str or CE_URL.fullmatch(url) is None
+                    or type(limit) is not int or not 0 < limit <= 2_000_000):
+                raise PublishError('Invalid Sonar CE request scope')
+            payload = ce_token(ce_credential) + b'\n'
+        elif ce_credential is not None:
+            raise PublishError('Sonar CE credential is limited to CE requests')
+        elif mode == 'api' and GITHUB_TOKEN and urlsplit(url).netloc == 'api.github.com':
+            mode, payload = 'github', GITHUB_TOKEN.encode('ascii') + b'\n'
+        tooling = Path(__file__).resolve().parent
+        status, body, diagnostic = capture(
+            [sys.executable, '-IB', str(tooling / 'sonar_http.py'), url, str(limit), mode],
+            cwd=tooling, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'}, timeout=12, limit=limit + 8,
+            payload=payload, label=label,
+        )
+    finally:
+        del ce_credential, payload
     if status == 1 and re.fullmatch(rb'[345]\d{2}\n', diagnostic):
         raise HTTPError(url, int(diagnostic), 'Publisher API request failed', None, None)
     if status or diagnostic or len(body) > limit:
@@ -43,11 +68,11 @@ def download(url, limit, *, mode='api'):
 
 
 def github(endpoint):
-    return json.loads(download(f'https://api.github.com/repos/{REPOSITORY}/{endpoint}', 2_000_000))
+    return json.loads(download(f'https://api.github.com/repos/{REPOSITORY}/{endpoint}', 2_000_000, label='github_api'))
 
 
 def sonar(endpoint, **params):
-    return json.loads(download(f'{SONAR}/api/{endpoint}?' + urlencode(params), 2_000_000))
+    return json.loads(download(f'{SONAR}/api/{endpoint}?' + urlencode(params), 2_000_000, label='sonar_api'))
 
 
 def stamp(value):
@@ -88,8 +113,23 @@ def context(revision):
     return {'branch': 'main'} if revision.number is None else {'pullRequest': revision.number}
 
 
-def task_snapshot(revision, task, since):
-    result = sonar('ce/component', component=PROJECT, **context(revision))
+def _ce_component(number, *, ce_credential):
+    try:
+        if number is not None and (type(number) is not int or not 1 <= number <= 9_999_999_999):
+            raise PublishError('Invalid Sonar CE pull request number')
+        scope = {'branch': 'main'} if number is None else {'pullRequest': number}
+        url = f'{SONAR}/api/ce/component?' + urlencode({'component': PROJECT, **scope})
+        return json.loads(download(url, 2_000_000, mode='ce', ce_credential=ce_credential, label='ce_api'))
+    finally:
+        del ce_credential
+
+
+def task_snapshot(revision, task, since, *, ce_credential):
+    try:
+        ce_token(ce_credential)
+        result = _ce_component(revision.number, ce_credential=ce_credential)
+    finally:
+        del ce_credential
     if any(item['id'] != task for item in result['queue']):
         raise PublishError('A competing Sonar analysis was queued during publication')
     current = result.get('current')
@@ -252,26 +292,30 @@ def wait_for_check(revision, gate, since, previous_id):
     raise PublishError('A fresh native GitHub check was not observed on the approved revision')
 
 
-def confirm(revision, output, since, counts, required, previous_check_id, coverable=None):
-    if len(output) != 2 or output[0] not in ('OK', 'ERROR') or not TASK_ID.fullmatch(output[1]):
-        raise PublishError('Scanner did not emit a valid task receipt')
-    gate, task = output
-    observed = task_snapshot(revision, task, since)
-    if observed is None:
-        raise PublishError('Sonar did not expose the completed scanner task for verification')
-    analysis_id, executed = observed
-    identity = analysis_identity(revision, analysis_id, since, executed)
-    result = gate_for(revision, analysis_id, gate, coverable)
-    matched = verify_metrics(revision, counts, required)
-    check = wait_for_check(revision, gate, since, previous_check_id) if revision.number else None
-    now = task_snapshot(revision, task, since)
-    if ((now is not None and now != observed)
-            or analysis_identity(revision, analysis_id, since, executed) != identity):
-        raise PublishError('Sonar analysis identity changed during verification')
-    coverage = next((c.get('actualValue') for c in result['conditions']
-                     if c['metricKey'] == 'new_coverage'), None)
-    return {'task': task, 'analysis': analysis_id, 'gate': gate, 'new_coverage': coverage,
-            'measures': matched, 'check': check, 'date': identity[1].isoformat()}
+def confirm(revision, output, since, counts, required, previous_check_id, coverable=None, *, ce_credential):
+    try:
+        ce_token(ce_credential)
+        if len(output) != 2 or output[0] not in ('OK', 'ERROR') or not TASK_ID.fullmatch(output[1]):
+            raise PublishError('Scanner did not emit a valid task receipt')
+        gate, task = output
+        observed = task_snapshot(revision, task, since, ce_credential=ce_credential)
+        if observed is None:
+            raise PublishError('Sonar did not expose the completed scanner task for verification')
+        analysis_id, executed = observed
+        identity = analysis_identity(revision, analysis_id, since, executed)
+        result = gate_for(revision, analysis_id, gate, coverable)
+        matched = verify_metrics(revision, counts, required)
+        check = wait_for_check(revision, gate, since, previous_check_id) if revision.number else None
+        now = task_snapshot(revision, task, since, ce_credential=ce_credential)
+        if ((now is not None and now != observed)
+                or analysis_identity(revision, analysis_id, since, executed) != identity):
+            raise PublishError('Sonar analysis identity changed during verification')
+        coverage = next((c.get('actualValue') for c in result['conditions']
+                         if c['metricKey'] == 'new_coverage'), None)
+        return {'task': task, 'analysis': analysis_id, 'gate': gate, 'new_coverage': coverage,
+                'measures': matched, 'check': check, 'date': identity[1].isoformat()}
+    finally:
+        del ce_credential
 
 
 def now():
