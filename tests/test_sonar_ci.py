@@ -3343,7 +3343,7 @@ class TaggedCodeOriginHelperTest(unittest.TestCase):
             self.assertFalse(ci.tagged_mode())
             ci.tagged_checkpoint(self.MAIN)
         workflow = (REPO / '.github/workflows/sonar-analysis.yml').read_text()
-        template = (REPO / 'tools/dashboard/sonar-analysis.yml.template.next').read_text()
+        template = (REPO / 'tools/dashboard/sonar-analysis.yml.template').read_text()
         self.assertEqual(workflow, template)
         self.assertEqual(workflow.count(f"github.ref == 'refs/tags/{ci.BOOTSTRAP_TAG}'"), 2)
 

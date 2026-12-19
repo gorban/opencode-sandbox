@@ -135,6 +135,16 @@ jobs:
           path: ${{ runner.temp }}/baseline
           run-id: ${{ steps.prepare.outputs.baseline-run }}
           github-token: ${{ github.token }}
+      # Temporary code-origin mode binds this evidence to the exact successful baseline issuer.
+      - if: >-
+          github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261225-6b8712d4'
+          && steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sonar-validated
+          path: ${{ runner.temp }}/baseline-validated
+          run-id: ${{ steps.prepare.outputs.baseline-run }}
+          github-token: ${{ github.token }}
       - name: Verify the main baseline without the Sonar token
         id: verify
         if: ${{ steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != '' }}
@@ -159,6 +169,17 @@ jobs:
           path: ${{ runner.temp }}/baseline-out/
           retention-days: 90
           if-no-files-found: error
+
+      - if: >-
+          github.ref == 'refs/tags/sonar-ce-auth-bootstrap-20261225-6b8712d4'
+          && steps.scan.outputs.baseline == 'written'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonar-baseline-${{ steps.prepare.outputs.main }}
+          path: ${{ runner.temp }}/baseline-out/
+          retention-days: 90
+          if-no-files-found: error
+
 
   # Runs no repository code and reads nothing from the analyzed tree. When a pull request run
   # skipped because main moved on in a way it could not use, dispatch this workflow again for the
