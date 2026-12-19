@@ -45,7 +45,7 @@ that depend on an unproven provider or platform capability are contingent on tha
 | GPT model qualification | Separately fenced metadata request before activation, then refreshed on a TTL while the UI is open (chosen) | Shows the current model list without a prebuilt snapshot. | Adds a credential-bearing phase and activation latency. | 2–3 weeks |
 | Google writer | Service-owned explicit I/O and independent verifier (recommended, not chosen) | Keeps physical writes and exact request and reply checks under one authority. | Requires measured native wire and ACP semantics and explicit TLS staging. | 4–6 weeks if feasible |
 | Google writer | Pinned in-namespace authority writer with a syscall-spanning fence (not chosen) | Retains the necessary namespace placement if the service cannot own the physical edge directly. | Adds supervisor coordination, attestation and process-loss proof for every write. | 5–8 weeks if feasible |
-| Google writer | Unmodified workstation `agy acp` harness behind oc-sandbox as an interface for harnesses (chosen) | Uses the subscription through the supported harness with OpenCode's full tool suite. | Puts a harness with its own agent loop on the trusted workstation, so the revised design must state and confine that boundary. | Estimated in the revised design |
+| Google writer | Unmodified workstation `agy acp` harness behind oc-sandbox as an interface for harnesses (chosen) | Uses the subscription through the supported harness with OpenCode's full tool suite. | Puts a harness with its own agent loop on the trusted workstation, so the revised design must state and confine that boundary. | About 8–11 weeks for text-only plus 4–6 for the tools step, on top of the shared baseline, per the revised design |
 | Quota window | Authoritative provider-window evidence (recommended, chosen) | Enforces the current aggregate cap and permits verified rollover. | Depends on independently attributable usage and window evidence, including late settlement. | 2–4 weeks if feasible |
 | Quota window | Disclosed persistent local cap with manual reconciliation (not chosen) | Retains a conservative bound when reliable window evidence is unavailable. | Adds operator work, provides no automatic rollover and still requires provider charging evidence. | 1–2 weeks |
 
@@ -501,6 +501,9 @@ and reservation, the "Gemini physical ingress/egress" participant, the Google ro
 [test matrix](#test-matrix), and the ordinary launch [walkthrough](WALKTHROUGH.md)'s text-only
 scope, which keeps worker tools out of the slice, rejects tool declarations, allows one inference
 attempt and requires the five zero tool counts.
+The [revised design](GOOGLE_HARNESS_WRITER.md) is proposed for Gate 1 review. It answers each of the
+seven requirements in the decision item and states which of the baseline proofs below it keeps and
+which it replaces. Until that review passes, Google stays closed and this section stands.
 
 The audited [`oc_google/registration.py:960`][source-48] orders selected outbound metadata writes; enrollment
 [`oc_google/enrollment_session.py:86,136,170`][source-49] separately publishes native replies and manages channels.
