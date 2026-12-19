@@ -1,0 +1,891 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/surface.schema.json",
+  "$comment": "oc-ui@1 as data (prd_n3 section 2): a closed catalog, owner_kind then kind.",
+  "$defs": {
+    "check_orchestrator_overlay": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "$ref": "common.schema.json#/$defs/authored_name_r_w"
+        },
+        "done": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "done"
+      ],
+      "additionalProperties": false
+    },
+    "check_workflow_default": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "$ref": "common.schema.json#/$defs/authored_name_bo_w"
+        },
+        "done": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "done"
+      ],
+      "additionalProperties": false
+    },
+    "chip_kind_default": {
+      "type": "string",
+      "enum": [
+        "open_thread",
+        "open_pty_observe",
+        "open_diff",
+        "open_inbox_item",
+        "workflow_signal",
+        "trigger_calibration_review"
+      ],
+      "x-oc-authority": true,
+      "$comment": "workflow_default adds the host-declared workflow_signal and trigger_calibration_review. Never approve_controller_request or take_input_lease. Labels come from the client by chip_kind, never from the wire."
+    },
+    "chip_kind_overlay": {
+      "type": "string",
+      "enum": [
+        "open_thread",
+        "open_pty_observe",
+        "open_diff",
+        "open_inbox_item"
+      ],
+      "x-oc-authority": true,
+      "$comment": "Overlay chips are strictly read-only navigation (prd_n3 section 2): no state-mutating action."
+    },
+    "chip_orchestrator_overlay": {
+      "type": "object",
+      "properties": {
+        "chip_kind": {
+          "$ref": "#/$defs/chip_kind_overlay"
+        },
+        "target_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        }
+      },
+      "required": [
+        "chip_kind",
+        "target_id"
+      ],
+      "additionalProperties": false
+    },
+    "chip_workflow_default": {
+      "type": "object",
+      "properties": {
+        "chip_kind": {
+          "$ref": "#/$defs/chip_kind_default"
+        },
+        "target_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        }
+      },
+      "required": [
+        "chip_kind",
+        "target_id"
+      ],
+      "additionalProperties": false
+    },
+    "kv_row_orchestrator_overlay": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "$ref": "common.schema.json#/$defs/authored_name_r_w"
+        },
+        "value": {
+          "$ref": "common.schema.json#/$defs/authored_name_r_w"
+        }
+      },
+      "required": [
+        "key",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "kv_row_workflow_default": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "$ref": "common.schema.json#/$defs/authored_name_bo_w"
+        },
+        "value": {
+          "$ref": "common.schema.json#/$defs/authored_name_bo_w"
+        }
+      },
+      "required": [
+        "key",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "lane_orchestrator_overlay": {
+      "type": "object",
+      "properties": {
+        "lane_ref": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "state": {
+          "$ref": "common.schema.json#/$defs/authored_name_r_w"
+        }
+      },
+      "required": [
+        "lane_ref",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "lane_workflow_default": {
+      "type": "object",
+      "properties": {
+        "lane_ref": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "state": {
+          "$ref": "queries.schema.json#/$defs/lane_state"
+        }
+      },
+      "required": [
+        "lane_ref",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "owner_kind": {
+      "type": "string",
+      "enum": [
+        "workflow_default",
+        "orchestrator_overlay"
+      ],
+      "x-oc-authority": true,
+      "$comment": "prd_n3 section 2: derives the provenance pill. workflow_default is host-compiled and immutable to -o; orchestrator_overlay is authored by -o."
+    },
+    "surface": {
+      "$comment": "oc-ui@1 (prd_n3 section 2) as data: a nested tagged union, owner_kind then kind, every leaf carrying both tags as required consts (L12). Source narrowing: workflow_default text is builtin or operator; overlay text is orchestrator.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/surface_workflow_default"
+        },
+        {
+          "$ref": "#/$defs/surface_orchestrator_overlay"
+        }
+      ]
+    },
+    "surface_orchestrator_overlay": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/surface_orchestrator_overlay_status_card"
+        },
+        {
+          "$ref": "#/$defs/surface_orchestrator_overlay_metric_kpi"
+        },
+        {
+          "$ref": "#/$defs/surface_orchestrator_overlay_kv_table"
+        },
+        {
+          "$ref": "#/$defs/surface_orchestrator_overlay_lane_health_matrix"
+        },
+        {
+          "$ref": "#/$defs/surface_orchestrator_overlay_timeline_log"
+        },
+        {
+          "$ref": "#/$defs/surface_orchestrator_overlay_checklist_progress"
+        },
+        {
+          "$ref": "#/$defs/surface_orchestrator_overlay_sparkline_series"
+        },
+        {
+          "$ref": "#/$defs/surface_orchestrator_overlay_action_chips"
+        }
+      ]
+    },
+    "surface_orchestrator_overlay_action_chips": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "orchestrator_overlay"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_r_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "action_chips"
+        },
+        "chips": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/chip_orchestrator_overlay"
+          },
+          "maxItems": 8
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "chips"
+      ],
+      "additionalProperties": false
+    },
+    "surface_orchestrator_overlay_checklist_progress": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "orchestrator_overlay"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_r_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "checklist_progress"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/check_orchestrator_overlay"
+          },
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "surface_orchestrator_overlay_kv_table": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "orchestrator_overlay"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_r_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "kv_table"
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/kv_row_orchestrator_overlay"
+          },
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "rows"
+      ],
+      "additionalProperties": false
+    },
+    "surface_orchestrator_overlay_lane_health_matrix": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "orchestrator_overlay"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_r_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "lane_health_matrix"
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lane_orchestrator_overlay"
+          },
+          "maxItems": 16
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "lanes"
+      ],
+      "additionalProperties": false
+    },
+    "surface_orchestrator_overlay_metric_kpi": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "orchestrator_overlay"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_r_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "metric_kpi"
+        },
+        "label": {
+          "$ref": "common.schema.json#/$defs/authored_name_r_w"
+        },
+        "value": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "of": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "label",
+        "value",
+        "of"
+      ],
+      "additionalProperties": false
+    },
+    "surface_orchestrator_overlay_sparkline_series": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "orchestrator_overlay"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_r_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "sparkline_series"
+        },
+        "label": {
+          "$ref": "common.schema.json#/$defs/authored_name_r_w"
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/HostNum"
+          },
+          "maxItems": 120
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "label",
+        "values"
+      ],
+      "additionalProperties": false
+    },
+    "surface_orchestrator_overlay_status_card": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "orchestrator_overlay"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_r_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "status_card"
+        },
+        "status": {
+          "$ref": "common.schema.json#/$defs/authored_name_r_w"
+        },
+        "detail": {
+          "$ref": "common.schema.json#/$defs/authored_detail_r_w"
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "status",
+        "detail"
+      ],
+      "additionalProperties": false
+    },
+    "surface_orchestrator_overlay_timeline_log": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "orchestrator_overlay"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_r_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "timeline_log"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/timeline_orchestrator_overlay"
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "events"
+      ],
+      "additionalProperties": false
+    },
+    "surface_workflow_default": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/surface_workflow_default_status_card"
+        },
+        {
+          "$ref": "#/$defs/surface_workflow_default_metric_kpi"
+        },
+        {
+          "$ref": "#/$defs/surface_workflow_default_kv_table"
+        },
+        {
+          "$ref": "#/$defs/surface_workflow_default_lane_health_matrix"
+        },
+        {
+          "$ref": "#/$defs/surface_workflow_default_timeline_log"
+        },
+        {
+          "$ref": "#/$defs/surface_workflow_default_checklist_progress"
+        },
+        {
+          "$ref": "#/$defs/surface_workflow_default_sparkline_series"
+        },
+        {
+          "$ref": "#/$defs/surface_workflow_default_action_chips"
+        }
+      ]
+    },
+    "surface_workflow_default_action_chips": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "workflow_default"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_bo_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "action_chips"
+        },
+        "chips": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/chip_workflow_default"
+          },
+          "maxItems": 8
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "chips"
+      ],
+      "additionalProperties": false
+    },
+    "surface_workflow_default_checklist_progress": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "workflow_default"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_bo_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "checklist_progress"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/check_workflow_default"
+          },
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "surface_workflow_default_kv_table": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "workflow_default"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_bo_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "kv_table"
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/kv_row_workflow_default"
+          },
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "rows"
+      ],
+      "additionalProperties": false
+    },
+    "surface_workflow_default_lane_health_matrix": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "workflow_default"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_bo_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "lane_health_matrix"
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lane_workflow_default"
+          },
+          "maxItems": 16
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "lanes"
+      ],
+      "additionalProperties": false
+    },
+    "surface_workflow_default_metric_kpi": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "workflow_default"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_bo_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "metric_kpi"
+        },
+        "label": {
+          "$ref": "common.schema.json#/$defs/authored_name_bo_w"
+        },
+        "value": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "of": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "label",
+        "value",
+        "of"
+      ],
+      "additionalProperties": false
+    },
+    "surface_workflow_default_sparkline_series": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "workflow_default"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_bo_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "sparkline_series"
+        },
+        "label": {
+          "$ref": "common.schema.json#/$defs/authored_name_bo_w"
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/HostNum"
+          },
+          "maxItems": 120
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "label",
+        "values"
+      ],
+      "additionalProperties": false
+    },
+    "surface_workflow_default_status_card": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "workflow_default"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_bo_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "status_card"
+        },
+        "status": {
+          "$ref": "queries.schema.json#/$defs/run_status"
+        },
+        "detail": {
+          "$ref": "common.schema.json#/$defs/authored_detail_bo_w"
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "status",
+        "detail"
+      ],
+      "additionalProperties": false
+    },
+    "surface_workflow_default_timeline_log": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "owner_kind": {
+          "type": "string",
+          "const": "workflow_default"
+        },
+        "priority": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "title": {
+          "$ref": "common.schema.json#/$defs/authored_title_bo_w"
+        },
+        "kind": {
+          "type": "string",
+          "const": "timeline_log"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/timeline_workflow_default"
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "surface_id",
+        "owner_kind",
+        "priority",
+        "title",
+        "kind",
+        "events"
+      ],
+      "additionalProperties": false
+    },
+    "timeline_orchestrator_overlay": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "common.schema.json#/$defs/HostTime"
+        },
+        "text": {
+          "$ref": "common.schema.json#/$defs/authored_detail_r_w"
+        }
+      },
+      "required": [
+        "at",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "timeline_workflow_default": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "common.schema.json#/$defs/HostTime"
+        },
+        "text": {
+          "$ref": "common.schema.json#/$defs/authored_detail_bo_w"
+        }
+      },
+      "required": [
+        "at",
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,528 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/events.schema.json",
+  "$comment": "Event frames and the events.subscribe request (WALKTHROUGH 1.4).",
+  "$defs": {
+    "data_empty": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "data_invalidate": {
+      "$comment": "At most 16 entries (1.4).",
+      "type": "object",
+      "properties": {
+        "topics": {
+          "type": "array",
+          "items": {
+            "$ref": "envelope.schema.json#/$defs/invalidate_entry"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        }
+      },
+      "required": [
+        "topics"
+      ],
+      "additionalProperties": false
+    },
+    "data_session_expiring": {
+      "type": "object",
+      "properties": {
+        "in_ms": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        }
+      },
+      "required": [
+        "in_ms"
+      ],
+      "additionalProperties": false
+    },
+    "data_session_retired": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/session_retired_reason"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "data_stream_open": {
+      "type": "object",
+      "properties": {
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/DaemonEpoch"
+        },
+        "seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "resumed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "epoch",
+        "seq",
+        "resumed"
+      ],
+      "additionalProperties": false
+    },
+    "data_stream_reset": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/stream_reset_reason"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "data_thread_entries": {
+      "$comment": "Built by the projection's provenance verifier and decoded by the thread.events decoder (parity test). At most 4 entries per frame (1.1). Applied only when first_entry_seq continues the held entries, else refetch.",
+      "type": "object",
+      "properties": {
+        "sandbox_addr": {
+          "$ref": "common.schema.json#/$defs/Addr"
+        },
+        "thread_id": {
+          "$ref": "common.schema.json#/$defs/thread_id"
+        },
+        "incarnation_id": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        },
+        "first_entry_seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "queries.schema.json#/$defs/thread_entry"
+          },
+          "maxItems": 4,
+          "minItems": 1
+        }
+      },
+      "required": [
+        "sandbox_addr",
+        "thread_id",
+        "incarnation_id",
+        "first_entry_seq",
+        "entries"
+      ],
+      "additionalProperties": false
+    },
+    "ev_invalidate": {
+      "type": "object",
+      "properties": {
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "kind": {
+          "type": "string",
+          "const": "event"
+        },
+        "event": {
+          "type": "string",
+          "const": "invalidate"
+        },
+        "delivery": {
+          "type": "string",
+          "const": "invalidate"
+        },
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/DaemonEpoch"
+        },
+        "seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "cursor": {
+          "$ref": "envelope.schema.json#/$defs/cursor"
+        },
+        "data": {
+          "$ref": "#/$defs/data_invalidate"
+        }
+      },
+      "required": [
+        "contract",
+        "minor",
+        "kind",
+        "event",
+        "delivery",
+        "epoch",
+        "seq",
+        "session",
+        "cursor",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "ev_session_expiring": {
+      "type": "object",
+      "properties": {
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "kind": {
+          "type": "string",
+          "const": "event"
+        },
+        "event": {
+          "type": "string",
+          "const": "session.expiring"
+        },
+        "delivery": {
+          "type": "string",
+          "const": "control"
+        },
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/DaemonEpoch"
+        },
+        "seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "data": {
+          "$ref": "#/$defs/data_session_expiring"
+        }
+      },
+      "required": [
+        "contract",
+        "minor",
+        "kind",
+        "event",
+        "delivery",
+        "epoch",
+        "seq",
+        "session",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "ev_session_retired": {
+      "type": "object",
+      "properties": {
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "kind": {
+          "type": "string",
+          "const": "event"
+        },
+        "event": {
+          "type": "string",
+          "const": "session.retired"
+        },
+        "delivery": {
+          "type": "string",
+          "const": "control"
+        },
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/DaemonEpoch"
+        },
+        "seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "data": {
+          "$ref": "#/$defs/data_session_retired"
+        }
+      },
+      "required": [
+        "contract",
+        "minor",
+        "kind",
+        "event",
+        "delivery",
+        "epoch",
+        "seq",
+        "session",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "ev_stream_heartbeat": {
+      "type": "object",
+      "properties": {
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "kind": {
+          "type": "string",
+          "const": "event"
+        },
+        "event": {
+          "type": "string",
+          "const": "stream.heartbeat"
+        },
+        "delivery": {
+          "type": "string",
+          "const": "control"
+        },
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/DaemonEpoch"
+        },
+        "seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "data": {
+          "$ref": "#/$defs/data_empty"
+        }
+      },
+      "required": [
+        "contract",
+        "minor",
+        "kind",
+        "event",
+        "delivery",
+        "epoch",
+        "seq",
+        "session",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "ev_stream_open": {
+      "type": "object",
+      "properties": {
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "kind": {
+          "type": "string",
+          "const": "event"
+        },
+        "event": {
+          "type": "string",
+          "const": "stream.open"
+        },
+        "delivery": {
+          "type": "string",
+          "const": "control"
+        },
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/DaemonEpoch"
+        },
+        "seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "data": {
+          "$ref": "#/$defs/data_stream_open"
+        }
+      },
+      "required": [
+        "contract",
+        "minor",
+        "kind",
+        "event",
+        "delivery",
+        "epoch",
+        "seq",
+        "session",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "ev_stream_reset": {
+      "type": "object",
+      "properties": {
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "kind": {
+          "type": "string",
+          "const": "event"
+        },
+        "event": {
+          "type": "string",
+          "const": "stream.reset"
+        },
+        "delivery": {
+          "type": "string",
+          "const": "control"
+        },
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/DaemonEpoch"
+        },
+        "seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "data": {
+          "$ref": "#/$defs/data_stream_reset"
+        }
+      },
+      "required": [
+        "contract",
+        "minor",
+        "kind",
+        "event",
+        "delivery",
+        "epoch",
+        "seq",
+        "session",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "ev_thread_entries": {
+      "type": "object",
+      "properties": {
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "kind": {
+          "type": "string",
+          "const": "event"
+        },
+        "event": {
+          "type": "string",
+          "const": "thread.entries"
+        },
+        "delivery": {
+          "type": "string",
+          "const": "payload"
+        },
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/DaemonEpoch"
+        },
+        "seq": {
+          "$ref": "common.schema.json#/$defs/HostNum"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "cursor": {
+          "$ref": "envelope.schema.json#/$defs/cursor"
+        },
+        "data": {
+          "$ref": "#/$defs/data_thread_entries"
+        }
+      },
+      "required": [
+        "contract",
+        "minor",
+        "kind",
+        "event",
+        "delivery",
+        "epoch",
+        "seq",
+        "session",
+        "cursor",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "params_events_subscribe": {
+      "$comment": "The last cursor the client holds; absent on the first subscribe.",
+      "type": "object",
+      "properties": {
+        "cursor": {
+          "$ref": "envelope.schema.json#/$defs/cursor"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "req_events_subscribe": {
+      "$comment": "Answered by a stream.open event frame, not a response; a failure is an error_response.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "request"
+        },
+        "contract": {
+          "$ref": "envelope.schema.json#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "envelope.schema.json#/$defs/minor"
+        },
+        "id": {
+          "$ref": "envelope.schema.json#/$defs/frame_id"
+        },
+        "op": {
+          "type": "string",
+          "const": "events.subscribe"
+        },
+        "session": {
+          "$ref": "envelope.schema.json#/$defs/session"
+        },
+        "params": {
+          "$ref": "#/$defs/params_events_subscribe"
+        }
+      },
+      "required": [
+        "kind",
+        "contract",
+        "minor",
+        "id",
+        "op",
+        "session",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "session_retired_reason": {
+      "type": "string",
+      "enum": [
+        "logout",
+        "expired",
+        "superseded",
+        "revoked"
+      ],
+      "x-oc-authority": true
+    },
+    "stream_reset_reason": {
+      "type": "string",
+      "enum": [
+        "cursor_expired",
+        "epoch_changed",
+        "overflow",
+        "host_restarted"
+      ],
+      "x-oc-authority": true
+    }
+  }
+}

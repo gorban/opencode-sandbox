@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/envelope.schema.json",
+  "$comment": "Frame head, session, cursor, invalidate entry and the one error response (WALKTHROUGH 1.1, 1.5, 1.6).",
+  "$defs": {
+    "contract_id": {
+      "type": "string",
+      "const": "oc.dashboard@1"
+    },
+    "cursor": {
+      "$ref": "common.schema.json#/$defs/cursor"
+    },
+    "error": {
+      "$comment": "field and reason are present if and only if code is START_INPUTS_INVALID: a semantic rule (host self-check, client decoder, a negative corpus case), since L12 allows no schema branch for it.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/error_code"
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "field": {
+          "$ref": "#/$defs/start_field"
+        },
+        "reason": {
+          "$ref": "#/$defs/start_reason"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "error_code": {
+      "type": "string",
+      "enum": [
+        "UNAUTHORIZED",
+        "SESSION_RETIRED",
+        "CONTRACT_MISMATCH",
+        "FRAME_TOO_LARGE",
+        "FRAME_INVALID",
+        "START_INPUTS_INVALID",
+        "OP_DISABLED",
+        "CURSOR_INVALID",
+        "STALE_APPROVAL_REVISION",
+        "DIGEST_MISMATCH",
+        "IDEMPOTENCY_CONFLICT",
+        "APPROVAL_NOT_PENDING",
+        "CARD_SUPERSEDED",
+        "STALE_ITEM_REVISION",
+        "INVALID_ACTION_FOR_REVISION",
+        "STEP_SUPERSEDED",
+        "AWAKEABLE_EXPIRED",
+        "TARGET_CHANGED",
+        "STORE_DEGRADED",
+        "WORKER_UNAVAILABLE",
+        "CONTRACT_UNAVAILABLE",
+        "EVIDENCE_NOT_VIEWED",
+        "CONTENT_TOO_LARGE_NO_APPROVE",
+        "RUN_PAUSED",
+        "REGISTRY_BUSY",
+        "READ_DEADLINE_EXCEEDED",
+        "IDEMPOTENCY_TABLE_FULL",
+        "HOST_UNAVAILABLE",
+        "OPERATION_UNSETTLED",
+        "START_ALREADY_PENDING",
+        "CAPACITY_EXCEEDED",
+        "CONTROLLER_UNAVAILABLE",
+        "INTERNAL"
+      ],
+      "x-oc-authority": true,
+      "$comment": "1.6. SCREAMING_SNAKE, the one exception to the HostCode token shape (L3). Unknown records read as UNAUTHORIZED. The client states and HOST_REFUSED are not wire codes."
+    },
+    "error_response": {
+      "$comment": "The one error response, for every op. A success response is op-specific (queries.schema.json res_*, commands.schema.json).",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "response"
+        },
+        "contract": {
+          "$ref": "#/$defs/contract_id"
+        },
+        "minor": {
+          "$ref": "#/$defs/minor"
+        },
+        "id": {
+          "$ref": "#/$defs/frame_id"
+        },
+        "ok": {
+          "type": "boolean",
+          "const": false
+        },
+        "session": {
+          "$ref": "#/$defs/session"
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        }
+      },
+      "required": [
+        "kind",
+        "contract",
+        "minor",
+        "id",
+        "ok",
+        "session",
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "frame_id": {
+      "$ref": "common.schema.json#/$defs/frame_id"
+    },
+    "idempotency_key": {
+      "$ref": "common.schema.json#/$defs/idempotency_key"
+    },
+    "invalidate_entry": {
+      "$comment": "key is the id of the one record that changed (request_id for approvals, item_id for human_inbox); no key means the whole topic changed. A HostId of at most 128 bytes.",
+      "type": "object",
+      "properties": {
+        "topic": {
+          "$ref": "common.schema.json#/$defs/topic"
+        },
+        "key": {
+          "$ref": "common.schema.json#/$defs/HostId"
+        }
+      },
+      "required": [
+        "topic"
+      ],
+      "additionalProperties": false
+    },
+    "invalidate_topic": {
+      "$ref": "common.schema.json#/$defs/topic"
+    },
+    "invalidates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/invalidate_entry"
+      },
+      "maxItems": 16
+    },
+    "minor": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 99
+    },
+    "page_limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "read_session_id": {
+      "$ref": "common.schema.json#/$defs/read_session_id"
+    },
+    "session": {
+      "type": "object",
+      "properties": {
+        "read_session_id": {
+          "$ref": "#/$defs/read_session_id"
+        },
+        "session_generation": {
+          "$ref": "#/$defs/session_generation"
+        }
+      },
+      "required": [
+        "read_session_id",
+        "session_generation"
+      ],
+      "additionalProperties": false
+    },
+    "session_generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "snapshot_seq": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "start_field": {
+      "type": "string",
+      "enum": [
+        "instance_name",
+        "repo_id",
+        "base_commit_sha",
+        "task_title",
+        "task_brief_md"
+      ],
+      "x-oc-authority": false
+    },
+    "start_reason": {
+      "type": "string",
+      "enum": [
+        "forbidden_char",
+        "blank",
+        "too_long",
+        "pattern"
+      ],
+      "x-oc-authority": false
+    }
+  }
+}
