@@ -26,7 +26,7 @@ lab's attempt repository, which isn't published. Each file relates to that commi
 
 | File | Relation to the design commit |
 |---|---|
-| `out/` | Byte-identical. Its Git tree is `b25608ac3d1abbaa82e4e77bfe1d6756317ccc3d`, including an empty `.gitkeep`. |
+| `out/` | Byte-identical, file for file. The source Git tree `b25608ac3d1abbaa82e4e77bfe1d6756317ccc3d` also holds an empty `.gitkeep`, which is left out here because the repository refuses dot entries outside its allowed lists. `out.sha256` covers all 50 files. |
 | `out.sha256` | Computed from the commit's objects. |
 | `DESIGN.md` | Blob `dbccac71ccc37a51f210f20d4dfc2e80cc99acc2`, with loopback preview addresses and design-lab work-order paths replaced by plain names. A note at its top says so. |
 | `audit/final-6a40a74.wcag-issues.json` | The audit report, SHA-256 `fa34920098ae52e2fef1f5021dccd96374c47432e929cd12b08ae7ee9dd10889`, with its loopback URL and lab evidence paths normalized. Its `portableCopy` field lists what was left out. Verdicts, counts and notes are unchanged. |
