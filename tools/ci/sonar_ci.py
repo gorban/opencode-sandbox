@@ -1253,30 +1253,43 @@ def arguments(argv=None):
     return opts
 
 
+def run_phase(opts):
+    # Read-only Actions token for GitHub API reads. It goes to the HTTP child on stdin only.
+    cloud.GITHUB_TOKEN = os.environ.pop('GITHUB_TOKEN', '') or None
+    if opts.phase != 'scan' and 'SONAR_TOKEN' in os.environ:
+        fail(f'{opts.phase} must run without the Sonar token')
+    return {'validate': validate, 'prepare': prepare, 'baseline': baseline, 'scan': scan}[opts.phase](opts) or 0
+
+
+def report_skip(skip):
+    if tagged_mode():
+        fail('A tagged checkpoint cannot skip or request a retry')
+    print(f'::notice::Skipped: {skip}')
+    if 'GITHUB_OUTPUT' in os.environ:
+        output('skip', 'true')
+        output('retry', 'true' if skip.retry else 'false')
+    return 0
+
+
+def report_timeout(phase, error):
+    if phase != 'validate':
+        return
+    # Measure only: one line of fixed names and bounded numbers for an expired command.
+    notice = timeout_notice(error)
+    if notice is not None:
+        with suppress(OSError):
+            print(notice, flush=True)
+
+
 def main(argv=None):
     opts = arguments(argv)
     previous_umask = os.umask(0o077)
     try:
-        # Read-only Actions token for GitHub API reads. It goes to the HTTP child on stdin only.
-        cloud.GITHUB_TOKEN = os.environ.pop('GITHUB_TOKEN', '') or None
-        if opts.phase != 'scan' and 'SONAR_TOKEN' in os.environ:
-            fail(f'{opts.phase} must run without the Sonar token')
-        return {'validate': validate, 'prepare': prepare, 'baseline': baseline, 'scan': scan}[opts.phase](opts) or 0
+        return run_phase(opts)
     except Skip as skip:
-        if tagged_mode():
-            fail('A tagged checkpoint cannot skip or request a retry')
-        print(f'::notice::Skipped: {skip}')
-        if 'GITHUB_OUTPUT' in os.environ:
-            output('skip', 'true')
-            output('retry', 'true' if skip.retry else 'false')
-        return 0
+        return report_skip(skip)
     except PublishError as error:
-        if opts.phase == 'validate':
-            # Measure only: one line of fixed names and bounded numbers for an expired command.
-            notice = timeout_notice(error)
-            if notice is not None:
-                with suppress(OSError):
-                    print(notice, flush=True)
+        report_timeout(opts.phase, error)
         raise
     finally:
         os.umask(previous_umask)
