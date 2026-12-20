@@ -15,7 +15,7 @@ html:has(:focus-visible) .tipwrap:not(:has(:focus-visible)) > .tip {visibility:h
 #views .menu__item:nth-child(6) { border-top:var(--rule-hair) solid var(--color-rule); border-radius:0 }
 .tree-tools,.extras { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:var(--sp-4); padding:var(--sp-6) var(--sp-8) 0 }
 .tree-tools + #tree-filter { padding:var(--sp-12) }
-.extras { padding:var(--sp-12);gap:var(--sp-8) }
+.extras { padding:var(--sp-12);justify-content:flex-start;gap:var(--sp-12) }
 .tree-tools .btn,.extras .btn { font-size:var(--text-2xs);padding-inline:var(--sp-6) }
 .marker { font-size:var(--text-2xs);color:var(--color-ink); font-weight:var(--weight-strong) }
 .tree__meta {flex-wrap:wrap}
@@ -142,21 +142,18 @@ html:has(:focus-visible) .tipwrap:not(:has(:focus-visible)) > .tip {visibility:h
 .review-item {border:var(--rule-hair) solid var(--color-inbox);border-radius:var(--radius-control);padding:var(--sp-16)}
 .review-item> .wfp,.supp > .btn,.stack>.btn {justify-self:start}
 .stepbar {background:var(--color-paper-2);padding:var(--sp-8) var(--sp-12);border-block:var(--rule-hair) solid var(--color-rule)}
-.inspector {padding-inline-start:var(--sp-16);border-inline-start:var(--rule-hair) solid var(--color-rule-2)}
+.inspector {padding-inline-start:var(--sp-16);border-inline-start:var(--rule-hair) solid var(--color-rule-2);container:inspector / inline-size;align-self:stretch}
 .events li {display:grid;gap:var(--sp-6);padding-block:var(--sp-8)}
 .run-grid.solo {grid-template-columns:minmax(0,1fr)}
 .graph {display:grid;gap:var(--sp-16);container:inline-size}
 .node {position:relative;display:grid;gap:var(--sp-6);padding:var(--sp-8) var(--sp-12);border:var(--rule-hair) solid var(--color-rule-2);border-radius:var(--radius-control);background:var(--color-paper);text-align:start;min-width:0}
 .node-line {display:flex;align-items:center;gap:var(--sp-6);flex-wrap:wrap}
-.node-state {margin-inline-start:auto;font-size:var(--text-2xs);color:var(--color-muted)}
 .node[aria-current] .node-state {font-weight:var(--weight-strong);color:var(--color-ink)}
 button.node {cursor:pointer}
 button.node:hover,.node[aria-current] {background:var(--color-paper-2)}
-.node[aria-pressed=true] {border-color:var(--color-ink);box-shadow:inset 0 0 0 var(--rule-hair) var(--color-ink)}
 .graph>.node:after,.ends .node:before {content:'';position:absolute;width:var(--rule-hair);height:var(--sp-16);background:var(--color-rule-2);left:50%;top:100%}
 .ends {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-6);position:relative}
 .ends:before {content:'';position:absolute;inset-inline:16.4%;bottom:calc(100% + var(--sp-8));border-top:var(--rule-hair) solid var(--color-rule-2)}
-.ends .node:before {top:auto;bottom:100%;height:var(--sp-8)}
 .ends .node {padding:var(--sp-8);align-content:start}
 .ends .node-state {margin:0}
 @container (max-width:29rem) {
@@ -191,14 +188,10 @@ button.node:hover,.node[aria-current] {background:var(--color-paper-2)}
 /* Navigation, linked reasons and consistent data rows */
 .btn.plain,.reason {border:0;background:none;color:var(--color-ink);min-height:var(--target-min);padding:0;cursor:pointer;text-align:start;text-decoration:underline;text-underline-offset:var(--underline-gap);white-space:normal;overflow-wrap:anywhere}
 .btn.plain:hover,.reason:hover {color:var(--color-inbox)}
-.extras {justify-content:flex-start;gap:var(--sp-12)}
 .extras .plain {padding:0;text-decoration:none}
 .side .owner {padding-inline:var(--sp-8)}
 .owner__link {overflow-wrap:anywhere}
-#tree-filter .check {display:flex;align-items:center;gap:var(--sp-6);font-size:var(--text-xs)}
-#tree-filter .check input {margin:0}
 .tree__row .marker {font-size:var(--text-2xs);font-weight:600}
-.reason {display:inline-flex;align-items:center;font:inherit}
 .need__w {line-height:var(--lh-tight)}
 @container main (min-width:40.01rem) {
  .fleet tbody tr[data-row]>:is(th,td) {padding-block:var(--sp-6)}
@@ -252,15 +245,14 @@ button.node:hover,.node[aria-current] {background:var(--color-paper-2)}
 .graph .node {gap:var(--sp-4);border-radius:var(--radius-control);align-content:start}
 .node .node-line .auth {flex:1 1 auto;max-width:100%}
 .node[aria-current] {border:4px double var(--color-ink);background:var(--color-paper-3);padding:calc(var(--sp-8) - 3px) calc(var(--sp-12) - 3px)}
-.node[aria-pressed=true] {box-shadow:inset 0 0 0 2px var(--color-ink)}
+.node[aria-pressed=true] {border-color:var(--color-ink);box-shadow:inset 0 0 0 2px var(--color-ink)}
 .node.complete .node-state,.node.complete .node-line>.i {color:var(--color-ok)}
 .node.complete:not([aria-current]) {color:var(--color-ink-2)}
-.node-state {display:flex;align-items:center;gap:var(--sp-4)}
+.node-state {margin-inline-start:auto;font-size:var(--text-2xs);color:var(--color-muted);display:flex;align-items:center;gap:var(--sp-4)}
 .route {display:flex;gap:var(--sp-4);flex-wrap:wrap;align-items:center;color:var(--color-ink-2);font-size:var(--text-2xs)}
 .route .auth {flex-direction:row-reverse}
 .route .auth .well {padding:0 var(--sp-4);font-size:var(--text-2xs)}
 .node .push {font-size:var(--text-2xs);text-decoration:underline}
-.inspector {container:inspector / inline-size;align-self:stretch}
 #inspect-title {display:flex;flex-wrap:wrap;gap:var(--sp-6);align-items:center;max-width:100%}
 #inspect-title .auth {font-size:var(--text-sm)}
 @container main (min-width:49.01rem) {
@@ -355,8 +347,6 @@ button.node:hover,.node[aria-current] {background:var(--color-paper-2)}
 .supp .well,.drawer .well {overflow-wrap:anywhere}
 .btn.plain {min-width:var(--target-min)}
 .participant {position:relative}
-.participant .tree__row {padding-right:5.5rem}
-.participant [class-marker] {position:absolute;right:var(--sp-6);top:var(--sp-4);font-size:var(--text-2xs);padding:0;max-width:5rem;overflow-wrap:anywhere}
 
 /* Reserve a readable portion of the writer even when the composer wraps. */
 .main:has(>.writer-scroll) {display:flex;flex-direction:column;padding-block-end:var(--sp-12)}
@@ -386,7 +376,6 @@ button.node:hover,.node[aria-current] {background:var(--color-paper-2)}
 .inline-disclosure h3 {border-bottom:var(--rule-hair) solid var(--color-rule)}
 .inline-disclosure h3 .btn {font-size:var(--text-sm)}
 .inline-disclosure>div {padding:var(--sp-4) var(--sp-6) var(--sp-8)}
-.project-agent {padding-block-start:var(--sp-8)}
 .project-agent .remove-box {max-width:34rem}
 .tree .project-orch {align-items:center}
 .tree .project-orch .tree__name {font-weight:var(--weight-strong)}
@@ -457,13 +446,12 @@ button.node:hover,.node[aria-current] {background:var(--color-paper-2)}
 #tree-filter fieldset {border:0;padding:0;margin:0;min-width:0}
 #tree-filter legend {font-size:var(--text-xs);font-weight:600;padding:0}
 .status-grid {display:grid;grid-template-columns:1fr 1.35fr;gap:var(--sp-4)}
-#tree-filter .check {min-height:28px;font-size:var(--text-2xs);overflow-wrap:anywhere}
-#tree-filter .check input {height:24px;width:24px;flex:none}
+#tree-filter .check {display:flex;align-items:center;gap:var(--sp-6);min-height:28px;font-size:var(--text-2xs);overflow-wrap:anywhere}
+#tree-filter .check input {margin:0;height:24px;width:24px;flex:none}
 #active-filters {display:flex;align-items:center;gap:var(--sp-8);justify-content:space-between;padding:var(--sp-4) var(--sp-12);font-size:var(--text-xs);overflow-wrap:anywhere}
 .participant .tree__row {padding-right:var(--sp-8)}
-.participant [class-marker],.rowhead [class-marker] {position:static;max-width:100%;font-size:var(--text-2xs);flex-wrap:wrap;justify-content:start;text-decoration:none}
-.participant [class-marker] {padding:0 var(--sp-8) var(--sp-4) var(--sp-24)}
-[class-marker] .auth.compact {display:grid;gap:0}
+.rowhead [class-marker] {position:static;max-width:100%;font-size:var(--text-2xs);flex-wrap:wrap;justify-content:start;text-decoration:none}
+.participant [class-marker] {right:var(--sp-6);top:var(--sp-4);overflow-wrap:anywhere;position:static;max-width:100%;font-size:var(--text-2xs);flex-wrap:wrap;justify-content:start;text-decoration:none;padding:0 var(--sp-8) var(--sp-4) var(--sp-24)}
 [class-marker] .well {font-size:var(--text-2xs);text-decoration:underline;overflow-wrap:anywhere;padding:var(--sp-2)}
 .fleet .rowbtn[aria-expanded=true] .i {transform:rotate(90deg)}
 .fleet .detail td {padding-block:var(--sp-8);font-size:var(--text-xs)}
@@ -472,7 +460,6 @@ button.node:hover,.node[aria-current] {background:var(--color-paper-2)}
 .detail .detail-source,.detail .prov {margin-top:var(--sp-8)}
 .need:has(.reason)>.attn {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
 .need__why {display:flex;min-width:0;max-width:100%;flex-wrap:wrap;gap:var(--sp-8)}
-.reason {gap:var(--sp-4);min-height:24px;text-underline-offset:3px}
 .active-stage,.install-bar {display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-12)}
 .install-bar {align-items:end}
 .install-bar>.acts {min-height:var(--control-h);align-items:center}
@@ -539,11 +526,11 @@ button.node:hover,.node[aria-current] {background:var(--color-paper-2)}
 .crumb .auth .origin {order:0}
 .crumb .auth,.crumb .plain,.crumb>span {max-width:100%;min-width:0}
 .need {min-width:0;grid-template-columns:minmax(0,1fr)}
-.reason {flex:none;max-width:100%;white-space:normal}
+.reason {display:inline-flex;align-items:center;font:inherit;gap:var(--sp-4);min-height:24px;text-underline-offset:3px;flex:none;max-width:100%;white-space:normal}
 .reason>.i {flex:none}
 .facts dd:has(.project-agent),.project-agent {justify-self:stretch}
-.project-agent {max-width:34rem}
-[class-marker] .auth.compact {display:inline;line-height:1.7}
+.project-agent {padding-block-start:var(--sp-8);max-width:34rem}
+[class-marker] .auth.compact {gap:0;display:inline;line-height:1.7}
 [class-marker] .auth.compact .well {display:inline;white-space:normal;padding:1px var(--sp-4);margin-left:var(--sp-4);box-decoration-break:clone}
 .participant .btn[class-marker],.rowhead .btn[class-marker] {display:block;line-height:1.7;white-space:normal}
 [class-marker] .origin {display:inline}
@@ -643,3 +630,10 @@ button.node:hover,.node[aria-current] {background:var(--color-paper-2)}
  .legend-buttons .btn {font-size:var(--text-2xs);gap:var(--sp-4);padding-inline:var(--sp-4)}
  .legend-buttons .series {width:14px}
 }
+
+/* Native elements that replaced ARIA roles keep the boxes of the elements they replaced:
+ * a div's automatic minimum width, a p's block box, a span's bidi behaviour, and a dialog laid out in flow. */
+fieldset.seg, fieldset.lease {min-width:auto}
+output.sub, .skel-stack {display:block}
+output.fleet__count, #lease-state {unicode-bidi:normal}
+dialog.tpop {position:static;inset:auto;width:auto;height:auto;max-width:none;margin:0;color:inherit}

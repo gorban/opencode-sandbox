@@ -24,9 +24,9 @@
   </div>
 </header>
 <main id="main" class="signin" tabindex="-1" data-agent-hidden aria-labelledby="page-title">
-  <div class="seg signin__switch" role="group" aria-label="Prototype state" id="signin-switch" hidden>
+  <fieldset class="seg signin__switch" aria-label="Prototype state" id="signin-switch" hidden>
     <button type="button" class="seg__btn" data-state="signin" aria-pressed="true">Code entry</button><button type="button" class="seg__btn" data-state="expired" aria-pressed="false">Session expired</button><button type="button" class="seg__btn" data-state="reconnecting" aria-pressed="false">Reconnecting</button>
-  </div>
+  </fieldset>
   <div class="signin__panel" data-state-panel="signin expired">
     <div class="banner" role="alert" data-state-only="expired"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><div><h2 class="banner__title">Session expired</h2><p>Issue a fresh single-use bootstrap code from the host terminal.</p></div></div>
     <section class="card" aria-labelledby="page-title">
@@ -46,7 +46,7 @@
       <h2 class="card__h" id="reconnecting-title">Reconnecting to the workspace</h2>
       <p class="card__lead">Your session is still valid. No code is needed.</p>
       <button type="button" class="btn btn--lg" id="retry-now">Retry now</button>
-      <p class="sub" id="retry-status" role="status"></p>
+      <output class="sub" id="retry-status"></output>
     </section>
   </div>
   <p class="owner owner--page"><span class="owner__line">Copyright © David Bruck</span><a class="owner__link" href="https://github.com/gorban/opencode-sandbox" target="_blank" rel="noopener noreferrer" data-agent-hidden>github.com/gorban/opencode-sandbox<span class="vh"> (opens in a new tab)</span></a></p>

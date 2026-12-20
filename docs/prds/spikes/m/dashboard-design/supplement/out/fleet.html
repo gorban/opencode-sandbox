@@ -26,10 +26,10 @@
     <p class="snap">Snapshot <svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><time class="num" datetime="2026-11-25T15:30:00-06:00">15:30 CST</time></p>
   </div>
 
-  <div class="toolbar" role="group" aria-label="Filter sandboxes">
-    <div class="seg" role="group" aria-label="Show">
+  <fieldset class="toolbar" aria-label="Filter sandboxes">
+    <fieldset class="seg" aria-label="Show">
       <button type="button" class="seg__btn" data-show="all" aria-pressed="true">All sandboxes<span class="seg__n num">7</span></button><button type="button" class="seg__btn" data-show="attention" aria-pressed="false">Needs attention<span class="seg__n num">3</span></button>
-    </div>
+    </fieldset>
     <div class="toolbar__end">
       <div class="mselect" id="status-filter">
         <button type="button" class="btn mselect__btn" id="status-btn" aria-expanded="false" aria-controls="status-menu"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.6 4h10.8M4.6 8h6.8M6.6 12h2.8"/></svg><span id="status-label">All statuses</span><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 6L8 10.5 12.5 6"/></svg></button>
@@ -50,7 +50,7 @@
         <option value="remote">Remote hosts</option>
       </select>
     </div>
-  </div>
+  </fieldset>
   <div class="tablewrap">
     <div class="sortpick"><label for="fleet-sort">Sort</label><select id="fleet-sort" class="select"><option value="attention:desc">Attention, most first</option><option value="attention:asc">Attention, fewest first</option><option value="status:asc">Status, most severe first</option><option value="status:desc">Status, least severe first</option><option value="name:asc">Sandbox, A to Z</option><option value="name:desc">Sandbox, Z to A</option><option value="changed:desc">Last change, newest first</option><option value="changed:asc">Last change, oldest first</option></select></div>
     <table class="fleet" id="fleet-table">
@@ -205,7 +205,7 @@
         </td></tr>
       </tbody>
       <tfoot><tr>
-        <td colspan="5"><div class="fleet__foot"><span class="fleet__count" id="fleet-count" role="status">Showing 7 of 7 sandboxes</span><p class="tz fleet__tz"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><span>Times in CST</span></p></div></td>
+        <td colspan="5"><div class="fleet__foot"><output class="fleet__count" id="fleet-count">Showing 7 of 7 sandboxes</output><p class="tz fleet__tz"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><span>Times in CST</span></p></div></td>
       </tr></tfoot>
     </table>
     <p class="empty" id="fleet-empty" hidden>No sandboxes match these filters. <button type="button" class="linkbtn" id="fleet-clear">Clear filters</button></p>

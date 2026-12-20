@@ -32,7 +32,7 @@
       <span class="sub">4 unread</span>
       <a class="btn btn--sm threadbar__end" href="#unread"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3v10M4 9l4 4 4-4"/></svg><span>Jump to unread</span></a>
     </div>
-    <div class="thread-scroll" id="thread-scroll" tabindex="0" role="log" aria-label="Transcript of #main in local / feat-dashboard">
+    <div class="thread-scroll" id="thread-scroll" data-scroll-stop role="log" aria-label="Transcript of #main in local / feat-dashboard">
     <ol class="thread">
       <li class="msg" id="m1">
         <div class="msg__head"><span class="prov prov--op"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="5.5" r="2.5"/><path d="M3 13.500c.6-2.6 2.6-4 5-4s4.4 1.4 5 4"/></svg>Operator</span><time class="msg__time num" datetime="2026-11-25T15:02">15:02</time></div>
@@ -105,17 +105,17 @@ Starting with `TreeItem.svelte`.</div>
     </ol>
     </div>
     <section class="composer" id="composer" data-agent-hidden aria-label="Message composer">
-      <div class="lease" data-agent-hidden role="group" aria-label="Input Lease Bar">
-        <svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="1.5" y="4" width="13" height="8" rx="1"/><path d="M4 6.800h.01M6.7 6.800h.01M9.3 6.800h.01M12 6.800h.01M5 9.500h6"/></svg><p class="lease__text"><strong>Input lease</strong> <span id="lease-state" role="status">The TUI can type here.</span></p>
+      <fieldset class="lease" data-agent-hidden aria-label="Input Lease Bar">
+        <svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="1.5" y="4" width="13" height="8" rx="1"/><path d="M4 6.800h.01M6.7 6.800h.01M9.3 6.800h.01M12 6.800h.01M5 9.500h6"/></svg><p class="lease__text"><strong>Input lease</strong> <output id="lease-state">The TUI can type here.</output></p>
         <span class="tipwrap tipwrap--end tipwrap--up"><button type="button" class="btn btn--sm" id="lease-take" aria-pressed="false" aria-describedby="tip-lease">Take input control</button><span class="tip" role="tooltip" id="tip-lease">Moves typing in this thread between the in-sandbox TUI and you. Press again to hand it back.</span></span>
-      </div>
+      </fieldset>
       <div class="sendto">
         <span class="sendto__k">Send to</span>
         <span class="sendto__v" id="target-now"><span class="addr addr--local"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="3.5" width="10" height="6.5" rx="1"/><path d="M1.5 12.500h13"/></svg><span class="addr__w"><bdi>local</bdi></span><span class="addr__sep">/</span><span class="addr__n"><bdi>feat-dashboard</bdi></span></span></span>
         <button type="button" class="btn btn--sm" id="target-change" aria-haspopup="dialog" aria-expanded="false" aria-controls="target-pop">Change target</button>
         <span class="twin" id="target-twin"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.500l6 10.500H2z"/><path d="M8 6.500v3M8 11.200h.01"/></svg><span id="target-twin-text">Not build-host / feat-dashboard, which shares the name.</span></span>
       </div>
-      <div class="tpop" id="target-pop" role="dialog" aria-label="Choose one target" hidden>
+      <dialog class="tpop" id="target-pop" aria-label="Choose one target" hidden>
         <fieldset class="targets" id="targets">
           <legend>Send to exactly one target</legend>
           <div class="targets__grid">
@@ -133,12 +133,12 @@ Starting with `TreeItem.svelte`.</div>
             <span class="tgt__t"><span class="addr addr--orch"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2"/><path d="M8 2v4M8 10v4M2 8h4M10 8h4"/></svg><span class="addr__n">ROOT</span></span><span class="sub">Root orchestrator of this workspace</span></span></label>
           </div>
         </fieldset>
-      </div>
+      </dialog>
       <label class="vh" for="msg-text">Message</label>
       <textarea id="msg-text" class="input" rows="1" autocomplete="off" aria-describedby="send-hint"></textarea>
       <div class="composer__send">
         <span class="composer__keys"><label class="check"><input type="checkbox" id="send-keys" checked><span>Ctrl + Enter sends</span></label><span class="sub" id="send-hint">Enter adds a line.</span></span>
-        <p class="composer__status" id="send-status" role="status"></p>
+        <output class="composer__status" id="send-status"></output>
         <span class="composer__go"><span class="composer__to"><span class="composer__to-k">to</span><span id="send-target"><span class="addr addr--local"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="3.5" width="10" height="6.5" rx="1"/><path d="M1.5 12.500h13"/></svg><span class="addr__w"><bdi>local</bdi></span><span class="addr__sep">/</span><span class="addr__n"><bdi>feat-dashboard</bdi></span></span></span></span>
         <button type="button" class="btn btn--primary" id="msg-send" aria-label="Send to local / feat-dashboard"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M14 2L7.2 8.800M14 2L9.6 13.6 7.2 8.8 2.4 6.400z"/></svg><span>Send</span></button></span>
       </div>

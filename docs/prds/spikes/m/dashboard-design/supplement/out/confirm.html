@@ -27,7 +27,7 @@
   </div>
   <section class="proto" aria-labelledby="proto-title">
     <h2 id="proto-title">Agent bridge and confirmation states</h2>
-    <p class="sub" id="proto-status" role="status">A reference for this prototype page. The live control is in the workspace header.</p>
+    <output class="sub" id="proto-status">A reference for this prototype page. The live control is in the workspace header.</output>
     <ul class="shots">
       <li class="shot"><div class="bridge bridge--shot"><span class="btn btn--sm btn--mock bridge__toggle"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 11.500h13M4 11.500V6.500M12 11.500V6.500M4 6.500c1.5 2.2 6.5 2.2 8 0M1.5 4.500c1.2.6 2 1.2 2.5 2M14.5 4.500c-1.2.6-2 1.2-2.5 2"/></svg><span class="bridge__name">Bridge</span><span class="bridge__val">Off</span></span><span class="shot__t">Agent bridge off</span></div><p class="sub">Default. The orchestrator cannot drive this tab.</p></li>
       <li class="shot"><div class="bridge bridge--shot"><span class="btn btn--sm btn--mock bridge__toggle"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 11.500h13M4 11.500V6.500M12 11.500V6.500M4 6.500c1.5 2.2 6.5 2.2 8 0M1.5 4.500c1.2.6 2 1.2 2.5 2M14.5 4.500c-1.2.6-2 1.2-2.5 2"/></svg><span class="bridge__name">Bridge</span><span class="bridge__val">On</span></span><span class="shot__t">Agent bridge on</span></div><p class="sub">The orchestrator may press agent-visible controls.</p></li>
@@ -37,10 +37,10 @@
     </ul>
     <button type="button" class="btn" id="confirm-replay" data-agent-hidden><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M13 8a5 5 0 0 1-9 3M3 8a5 5 0 0 1 9-3"/><path d="M12.5 2.500V5H10M3.5 13.500V11H6"/></svg><span>Replay the agent request</span></button>
   </section>
-  <div class="toolbar" role="group" aria-label="Filter sandboxes">
-    <div class="seg" role="group" aria-label="Show">
+  <fieldset class="toolbar" aria-label="Filter sandboxes">
+    <fieldset class="seg" aria-label="Show">
       <button type="button" class="seg__btn" data-show="all" aria-pressed="true">All sandboxes<span class="seg__n num">7</span></button><button type="button" class="seg__btn" data-show="attention" aria-pressed="false">Needs attention<span class="seg__n num">3</span></button>
-    </div>
+    </fieldset>
     <div class="toolbar__end">
       <div class="mselect" id="status-filter">
         <button type="button" class="btn mselect__btn" id="status-btn" aria-expanded="false" aria-controls="status-menu"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.6 4h10.8M4.6 8h6.8M6.6 12h2.8"/></svg><span id="status-label">All statuses</span><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 6L8 10.5 12.5 6"/></svg></button>
@@ -61,7 +61,7 @@
         <option value="remote">Remote hosts</option>
       </select>
     </div>
-  </div>
+  </fieldset>
   <div class="tablewrap">
     <div class="sortpick"><label for="fleet-sort">Sort</label><select id="fleet-sort" class="select"><option value="attention:desc">Attention, most first</option><option value="attention:asc">Attention, fewest first</option><option value="status:asc">Status, most severe first</option><option value="status:desc">Status, least severe first</option><option value="name:asc">Sandbox, A to Z</option><option value="name:desc">Sandbox, Z to A</option><option value="changed:desc">Last change, newest first</option><option value="changed:asc">Last change, oldest first</option></select></div>
     <table class="fleet" id="fleet-table">
@@ -216,7 +216,7 @@
         </td></tr>
       </tbody>
       <tfoot><tr>
-        <td colspan="5"><div class="fleet__foot"><span class="fleet__count" id="fleet-count" role="status">Showing 7 of 7 sandboxes</span><p class="tz fleet__tz"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><span>Times in CST</span></p></div></td>
+        <td colspan="5"><div class="fleet__foot"><output class="fleet__count" id="fleet-count">Showing 7 of 7 sandboxes</output><p class="tz fleet__tz"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><span>Times in CST</span></p></div></td>
       </tr></tfoot>
     </table>
     <p class="empty" id="fleet-empty" hidden>No sandboxes match these filters. <button type="button" class="linkbtn" id="fleet-clear">Clear filters</button></p>
@@ -225,7 +225,7 @@
 <div class="scrim" id="confirm-scrim"></div>
 <div class="confirm secframe" id="confirm" role="alertdialog" aria-labelledby="confirm-title" aria-describedby="confirm-what" data-agent-hidden>
   <div class="secframe__band"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3.5" y="7.5" width="9" height="6" rx="1"/><path d="M5.5 7.5V5.5a2.5 2.5 0 0 1 5 0v2"/></svg><h2 class="secframe__title" id="confirm-title">Confirm protected action</h2></div>
-  <div class="confirm__body" id="confirm-what" tabindex="0" role="group" aria-label="Request details">
+  <section class="confirm__body" id="confirm-what" data-scroll-stop aria-label="Request details">
     <p class="confirm__who"><span class="prov prov--orch"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2"/><path d="M8 2v4M8 10v4M2 8h4M10 8h4"/></svg>Orchestrator</span><span>requested this action.</span></p>
     <h3 class="confirm__action">Revoke grants</h3>
     <dl class="facts facts--list">
@@ -233,13 +233,13 @@
       <div class="facts__row"><dt>Parameters</dt><dd><ul class="params"><li><bdi>llm:openai-pro</bdi></li><li><bdi>fs:worktree</bdi></li></ul></dd></div>
     </dl>
     <p class="impact"><strong>Impact</strong> The agent in build-host / feat-dashboard stops until these grants are restored.</p>
-  </div>
+  </section>
   <div class="armline" aria-hidden="true"><span class="arm"></span></div>
   <div class="confirm__foot">
     <button type="button" class="linkbtn confirm__pause" id="confirm-pause"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5.5 3.500v9M10.5 3.500v9"/></svg><span>Pause bridge</span></button>
     <button type="button" class="btn" id="confirm-cancel">Cancel</button>
     <button type="button" class="btn btn--arm" id="confirm-ok" aria-disabled="true" aria-describedby="confirm-hint"><span id="confirm-ok-label">Arming…</span></button>
-    <p class="vh" id="confirm-hint" role="status">Confirm is disarmed for a moment. It needs a fresh click or key press.</p>
+    <output class="vh" id="confirm-hint">Confirm is disarmed for a moment. It needs a fresh click or key press.</output>
   </div>
 </div>
 </body>

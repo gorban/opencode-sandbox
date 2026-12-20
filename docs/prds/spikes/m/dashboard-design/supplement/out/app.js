@@ -142,6 +142,28 @@
     resize.observe(usage);
     life.signal.addEventListener('abort', function () { resize.disconnect(); });
   }
+  // A scroll region is a tab stop whenever it has content to scroll, so keyboard users can scroll it in every
+  // browser. A region that fits is left out of the tab order, where it would only be an empty stop.
+  // Its content height changes when children are added or removed, or when a child changes size (a details
+  // element opening, text wrapping, a class change), so the region and each of its children are watched for size.
+  $$('[data-scroll-stop]').forEach(function (pane) {
+    var sync = function () {
+      if (pane.scrollHeight > pane.clientHeight) {
+        if (pane.getAttribute('tabindex') !== '0') pane.tabIndex = 0;
+      } else if (doc.activeElement !== pane && pane.hasAttribute('tabindex')) pane.removeAttribute('tabindex');
+    };
+    var size = new ResizeObserver(sync);
+    var watch = function () {
+      size.disconnect();
+      size.observe(pane);
+      Array.prototype.forEach.call(pane.children, function (child) { size.observe(child); });
+      sync();
+    };
+    var children = new MutationObserver(watch);
+    children.observe(pane, { childList: true });
+    life.signal.addEventListener('abort', function () { size.disconnect(); children.disconnect(); });
+    watch();
+  });
   applyDecisions();
   // Keep the skip link useful when a detail covers the main stage.
   var skip = $('.skip');
@@ -552,6 +574,7 @@
     var picked = function () { return $('input:checked', targets); };
     var setPop = function (open) {
       pop.hidden = !open;
+      pop.open = open;
       change.setAttribute('aria-expanded', String(open));
       if (open) picked().focus();
     };
