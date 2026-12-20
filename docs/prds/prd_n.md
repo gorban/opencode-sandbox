@@ -3,7 +3,8 @@
 [Index](README.md) · children:
 [workflow@1 schema, durable statechart kernel & WorkflowRunLease](prd_n1.md),
 [host metrics, zero-authority System-1 Decisions API, coalesced throttler & blind verification](prd_n2.md),
-[three-tier Human Inbox, declarative oc-ui@1 dashboard surfaces & orchestrator MCP/skills](prd_n3.md) ·
+[three-tier Human Inbox, declarative oc-ui@1 dashboard surfaces & orchestrator MCP/skills](prd_n3.md),
+[planning a workflow run](prd_n4.md) ·
 related:
 [orchestrator & dashboard](prd_i1.md),
 [worker fleet & SSH](prd_i2.md),
@@ -57,9 +58,9 @@ transports, and the desktop UI remain open prerequisites in [prd_i](prd_i.md),
    with zero container exec at click time, partitioned deduplication, and
    corroborated-progress auto-resolve for non-`lane_paused` advisories), plus an auto-clearing **Ephemeral Health Ribbon (Tier C)**.
 4. **Declarative dashboard surfaces (`oc-ui@1`) and workflow skills** ([prd_n3](prd_n3.md)):
-   workflows ship baked-in `[Deterministic Workflow]` health cards (zero LLM tokens, immutable by
+   workflows ship baked-in `[Host-generated]` health cards (zero LLM tokens, immutable by
    `-o`) plus a compiled `:ro` `orchestrator_skill` (`SKILL.md`) teaching `-o` how to maintain
-   bounded `[Orchestrator Overlay]` panels over a fixed host Svelte component catalog—zero untrusted
+   bounded `[Orchestrator-authored]` panels over a fixed host Svelte component catalog—zero untrusted
    JS/HTML inside Trusted Host Chrome.
 
 ```mermaid
@@ -67,7 +68,7 @@ flowchart TB
     subgraph CHROME["Trusted Host Chrome (Tauri v2 / Loopback Web UI)"]
         TIERA["Tier A: Approval Inbox\n(Blocking · oc_controller Grants Only)"]
         TIERB["Tier B: Human Inbox\n(Non-Blocking · PRD Gates, Holds, Escalations)"]
-        TIERC["Tier C: Health Ribbon + oc-ui@1 Surfaces\n(Deterministic Workflow Cards + Inert -o Overlays)"]
+        TIERC["Tier C: Health Ribbon + oc-ui@1 Surfaces\n(Host-generated Cards + Orchestrator-authored Overlays)"]
     end
 
     subgraph DAEMON["Trusted Workstation Daemon (oc_daemon · $STATE/registry.sqlite)"]
@@ -205,6 +206,15 @@ or is a **non-negotiable baseline invariant**:
 
 ---
 
+## Planning before delivery
+
+- [ ] Support [N4’s planning wizard, clarification loop and PRD review](prd_n4.md).
+      The optional planner and the requested delivery run have independent authority.
+      [N1](prd_n1.md#scoped-planning-permission) retains automatic zero-spend observation
+      and adds project-specific preauthorization for a named planning workflow. Other
+      eligible planner starts need explicit approval. Delivery always requires the operator’s
+      separate decision. Existing milestone and review gates remain in force.
+
 ## Phased milestones and ownership
 
 Initial planning and core slices **N0–N2** are reserved `[*]` under **PRD N workflows &
@@ -277,7 +287,7 @@ qualification of the same pipeline still depends on every item above.
 - [ ] **N3 — Three-tier Human Inbox, declarative `oc-ui@1` Trusted Chrome surfaces & `-o` MCP
       tools** ([prd_n3](prd_n3.md)): `human_inbox_items` (`note`/`reply`/`receipts`/`ready`/
       `status`/`ask`/`hold`/`snooze`/auto-resolve + TOCTOU pinning), `dashboard_surfaces` closed
-      Svelte component catalog (`[Deterministic Workflow]` vs. `[Orchestrator Overlay]`), `-o` MCP
+      Svelte component catalog (`[Host-generated]` vs. `[Orchestrator-authored]`), `-o` MCP
       surface (`workflow_*`, `metrics_*`, `fleet_bearings_snapshot`, `inbox_*`, `dashboard_*`,
       `calibration_*`), `builtin/prd-delivery-pipeline`, and end-to-end adversarial suite.
       *(Est. 5–7 days.)*

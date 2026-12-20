@@ -41,17 +41,19 @@ WAL database under runtime `$STATE` (`~/.local/share/oc-sandbox/registry.sqlite`
 Outbox** pattern:
 
 ```text
-Workspace Header (Trusted Host Chrome)
- ├── Root Orchestrator ('-o')       (Singleton supervisor thread; same Thread renderer + target picker)
+Workspace (Trusted Host Chrome)
+ ├── Header                         (Inbox counts and Health ribbon)
  ├── Approval Inbox                 (Trusted Host Chrome ONLY — bound directly to oc_controller.view())
  ├── Browser Wall (PiP, Optional)   (Fleet-wide low-rate tile grid ONLY for sandboxes with cap:browser.chromium@1.0)
- └── Global Quota Bar               (Live 5h + 7d multi-window meters per provider account + Paid-Fallback lock)
+ └── Account usage                  (Bottom strip with 5h and 7d meters per provider account and paid fallback)
 
-Sidebar Tree (3-Level Hierarchy)
- └── Project (project_id, name, canonical_repo_key)
+Sidebar Tree
+ ├── Root Orchestrator (pinned workstation thread)
+ └── Project (project_id, name, optional configuration folder, zero or more resources)
+      ├── Project orchestrator (optional, explicitly added)
       │  Auto-discovers existing CLI sandboxes by reading ONLY host-trusted $STATE/worktrees/<NAME>
       │  metadata via O_NOFOLLOW (never running host git or parsing .git inside ~/opencode-sandbox);
-      │  repo-less sandboxes group under "Scratch / Ad-hoc".
+      │  unassigned repo-less sandboxes group under "Scratch / Ad-hoc".
       └── Sandbox (canonical_addr: "NAME" | "REMOTE / NAME", worker_ref: "local"|REMOTE,
                    instance: NAME, incarnation_id, branch, sandbox_type, plan_digest,
                    status, model_selection, active_grants[], 1-click "Revoke Grants")
@@ -64,6 +66,65 @@ Sidebar Tree (3-Level Hierarchy)
                 ├── pty:opencode-tui  (Live TUI viewing the exact same opencode serve session)
                 └── pty:shell         (Interactive sandbox shell)
 ```
+
+#### Projects and orchestrator threads
+
+- [ ] Keep a project’s local configuration folder distinct from its resources. Allow an empty
+      project, folderless Scratch, unrelated Git repositories and other sources. Keep existing
+      CLI discovery. Show one sandbox per identity. Show shared workers’ workspace capacity
+      separately from project eligibility.
+- [ ] Keep a single pinned Root Orchestrator. An operator can add a persistent orchestrator to
+      each eligible project. Nest it under the project and expose the same Threads destination
+      from project details. Show scope, authorized actions, main composer and named `/btw`
+      conversations. Remove a project orchestrator only through explicit confirmation in its
+      project settings. Cancel leaves it in place. Keep the workstation root outside removal.
+- [ ] Keep workstation side-turn capacity separate from the main conversation. Named threads
+      retain their context. Charge a slot only while active. Demonstrate reducing the limit
+      from four to two, draining 4/2 → 3/2 → 2/2 → 1/2 before admitting the waiting follow-up.
+      Use a watched validated save or approved change. A project cannot override this limit.
+- [ ] In [planning](prd_n4.md) resolve the project’s eligible orchestrator before the authorized
+      workstation fallback. An orchestrator may propose setup changes within its tool contract.
+      Direct resource requests remain available without an orchestrator. Show Read-only or Write
+      defaults and route additional authority to the Approval Inbox. A global or project deny
+      takes precedence. Required access waits and optional access can continue with a notice.
+- [ ] Keep GitHub organization inclusion opt-in, public policy separate and other providers
+      manually registered initially. Show direct write with fork fallback or an authorized
+      always-fork destination. Distinguish ordinary push, force-push, deletion, review and merge.
+      Keep review comments, requested changes and approval tied to the reviewed head.
+
+#### New sandbox
+
+- [ ] Provide a dedicated launch path from the sidebar. Choose a project or Scratch, name,
+      an eligible worker and a pinned source and revision where applicable, or an empty workspace.
+      Preview the actual target, branch, profile revision, effective settings and origins,
+      available capabilities, model and effort, requested grants and cost or unavailable state.
+      Include the original [orchestrator task and expected evidence](prd_i1.md#worker-direction-and-health)
+      when applicable. Show capacity, low quota and exhausted windows with reset and alternatives.
+      Keep [paid fallback](prd_m1.md) explicit.
+- [ ] Recompute dependent fields after edits. Where review is needed, open only the matching
+      protected launch proposal. Keep cancelled, refused, blocked and pending launches out of
+      Fleet. On success add the same sandbox to its project and Fleet. Both links open its own
+      main thread. Verify with a renamed branch and a source-free Scratch launch.
+
+#### Writer, side questions and handoff
+
+- [ ] Watching the live writer holds its transition immediately. If watches alone prevent
+      advance, create one Human Inbox item across windows. Identify each holder. Release per
+      window to follow-only. Keep a hold while the writer remains live and visible behind a
+      drawer. Leaving or closing releases an implicit hold, minimizing retains it, transient
+      disconnect gets a grace period and explicit persistent holds survive navigation.
+      Clear on last release. Run queued operator turns before advance unless cancelled.
+- [ ] Ask a side question in a separate child with an isolated writable copy. Show current
+      files first and the dated checkpoint when available. Require a nonblank question and
+      explicit source choice. Preserve the parent draft. Changes never carry forward. Human
+      children have no workflow badge. Workflow children link to the originating step.
+      Viewing either child creates no writer hold.
+- [ ] Close completed conversations into History from both sandbox and run. Seal a resumable
+      checkpoint after each completed workspace step, including local changes, Git objects
+      and multi-source state needed after upstream changes. Distinguish sealed packages from
+      live shared folders with one writer unless explicit collaboration is enabled. Continue
+      from handoff creates a new sandbox with current grants and explicit Fresh conversation
+      or Carry conversation at the recorded cutoff.
 
 ### 2. Symmetric human + root orchestrator messaging & full-key write-ahead provenance
 
@@ -441,6 +502,9 @@ The pieces exist in other PRDs. This section joins them into one dashboard flow.
   whether it is set, never the value. The surface is outside the agent bridge's registry and
   marked `data-agent-hidden` ([prd_m3a2](prd_m3a2.md)). It is never opened by an agent action
   alone: the operator opens it from a host-rendered request.
+  For the [scoped Secrets design](prd_l3.md#secret-scope-and-planning-defaults), apply the same
+  operator-only boundary to a separate one-at-a-time reveal. Keep secret values out of project
+  folders, configuration diffs, thread messages and agent projections.
 - **Form editor.** This applies if the
   [configuration editing decision](prd_j.md#later-configuration-and-editor), which is still
   open, chooses the dashboard form. Non-secret settings are edited through a form generated

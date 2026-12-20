@@ -38,6 +38,28 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
       stable ID, compatibility range, declared capabilities, and whether a source link must be
       HTTPS. Review the schema and upgrade identity rules before coding.
 
+### Dashboard registration journey
+
+- [ ] Align Load unpacked and Discovery samples with search. Keep each collapsed row
+      compact with the package name and right-aligned version on one line where space allows.
+      Expand a named row with a right/down chevron. Align labels and visually distinct values
+      in **Package says** and **Host reports**. Identify the source explicitly and associate
+      it with each value. Avoid unexplained repeated Package labels. Omit absent fields.
+- [ ] Use Choose folder → Preview manifest → Register (starts disabled). Choosing the folder
+      alone does not preview or register it. Preview in place. Show validation and Choose
+      another folder on error. Only a valid selection offers registration. Announce Registered
+      and return to the installed list with the new row visible for optional Enable. The direct
+      preview specimen still opens valid. Discovery links back to local loading.
+- [ ] Use a single accessible, neutral-bordered state/action control per registration. At rest
+      show Enabled with a green check or Disabled with a red stop symbol. On hover or focus
+      offer Disable or Enable respectively. Preserve text and a discoverable touch action.
+      Change state only on activation and announce it. Identify the affected package and
+      version in accessible control names and removal confirmation. Announce cancellation.
+- [ ] Expand a named inline confirmation from the trash icon. Place Cancel at the original
+      pointer location and confirmation away from it. A repeated click must neither remove
+      nor toggle the entry. Test pointer coordinates after reflow, Escape, focus return and
+      cancellation. Explain the registration-only scope. Leave data disposition open.
+
 ## Architecture and trust-boundary discovery
 
 - [ ] Inventory candidate extension points and current host-owned behavior before defining an
