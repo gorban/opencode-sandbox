@@ -1,0 +1,91 @@
+name: ht1 root tracer n=1 experiment (e9119b7e)
+
+# One-off, token-free experimental branch on current main e9119b7e. Never merged into main.
+on:
+  push:
+    branches: [codex/ci-ht1-root-tracer-e9119b7e]
+
+permissions: {}
+
+concurrency:
+  group: ci-ht1-root-tracer-e9119b7e
+  cancel-in-progress: false
+
+jobs:
+  arm-pure:
+    name: root suites, pure-Python tracer
+    if: ${{ github.repository == 'gorban/opencode-sandbox' && github.event_name == 'push' && github.ref == 'refs/heads/codex/ci-ht1-root-tracer-e9119b7e' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - run: python3 -IB docs/prds/spikes/o/ci-ht1/ht1_measure.py --arm pure --out "$RUNNER_TEMP/ht1-pure"
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ht1-e9119b7e-arm-pure
+          path: ${{ runner.temp }}/ht1-pure
+          retention-days: 7
+          if-no-files-found: warn
+
+  arm-compiled:
+    name: root suites, compiled cp312 tracer
+    if: ${{ github.repository == 'gorban/opencode-sandbox' && github.event_name == 'push' && github.ref == 'refs/heads/codex/ci-ht1-root-tracer-e9119b7e' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - run: python3 -IB docs/prds/spikes/o/ci-ht1/ht1_measure.py --arm cp312 --out "$RUNNER_TEMP/ht1-cp312"
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ht1-e9119b7e-arm-compiled
+          path: ${{ runner.temp }}/ht1-cp312
+          retention-days: 7
+          if-no-files-found: warn
+
+  compare:
+    name: parity and timing comparison
+    needs: [arm-pure, arm-compiled]
+    if: ${{ always() && github.repository == 'gorban/opencode-sandbox' && github.event_name == 'push' && github.ref == 'refs/heads/codex/ci-ht1-root-tracer-e9119b7e' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: ht1-e9119b7e-arm-pure
+          path: ${{ runner.temp }}/in/pure
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: ht1-e9119b7e-arm-compiled
+          path: ${{ runner.temp }}/in/cp312
+      - run: >-
+          python3 -IB docs/prds/spikes/o/ci-ht1/ht1_compare.py --pure "$RUNNER_TEMP/in/pure"
+          --compiled "$RUNNER_TEMP/in/cp312" --out "$RUNNER_TEMP/ht1-compare" --summary "$GITHUB_STEP_SUMMARY"
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ht1-e9119b7e-compare
+          path: ${{ runner.temp }}/ht1-compare
+          retention-days: 7
+          if-no-files-found: warn
