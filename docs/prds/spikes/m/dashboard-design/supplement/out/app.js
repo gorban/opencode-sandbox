@@ -161,6 +161,10 @@
     };
     var children = new MutationObserver(watch);
     children.observe(pane, { childList: true });
+    // A focused region keeps its stop while it is active, even if it stops scrolling. Focus leaving changes neither
+    // its size nor its children, so the region is rechecked on blur. If only the window lost focus, the region is
+    // still the active element and keeps its stop, so focus can return to it.
+    pane.addEventListener('blur', sync, { signal: life.signal });
     life.signal.addEventListener('abort', function () { size.disconnect(); children.disconnect(); });
     watch();
   });

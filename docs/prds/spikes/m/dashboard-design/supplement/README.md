@@ -59,13 +59,15 @@ prove it.
 |---|---|
 | `dashboard.js` | Nested ternaries, deep nesting and over-complex functions are split into named helpers. Nested template literals, unbraced multi-line blocks, unused variables, a backtracking regular expression and data-attribute access are rewritten. If a local proposal can't be digested, the page now says "Local proposal not recorded. Draft retained." and keeps the draft. That happens when the digest fails, or outside a secure context, where `crypto.subtle` is absent. Before, it left an unhandled rejection. |
 | 10 HTML pages | 17 kinds of element change. `role="status"` elements become `<output>`, `role="group"` controls become `<fieldset>`, and the target picker becomes a `<dialog>`. The confirmation's request details become a named `<section>`. The transcript and the request details lose their fixed `tabindex="0"` and are marked `data-scroll-stop`. |
-| `app.js` | The target picker keeps its `open` state in step with `hidden`. A `data-scroll-stop` region is a tab stop whenever its content scrolls. |
-| `supplement.css` | The 13 duplicated selectors are each merged into one rule, keeping the cascade. Small rules give the native elements the same boxes as the elements they replace, at the sizes and states checked below. |
+| `app.js` | The target picker keeps its `open` state in step with `hidden`. A `data-scroll-stop` region is a tab stop whenever its content scrolls, and also while it has focus. It is rechecked when it is resized, when its children change and when focus leaves it. |
+| `supplement.css` | The 13 duplicate selectors SonarCloud reported, which are 12 selectors with `.reason` used three times, are each merged into one rule, keeping the cascade. It didn't report two selectors that appear again in a later `@container` or `@media` block with the same condition, and those are unchanged. Small rules give the native elements the same boxes as the elements they replace, at the sizes and states checked below. |
 
 ### How it was checked
 
-Each check compared this copy with the design commit's files. Both were served over loopback with
-the reference CSP and driven in headless Chromium 160. Firefox and Safari weren't tested.
+Each check except the focus check compared this copy with the design commit's files. Every copy was
+served over loopback with the reference CSP and driven in headless Chromium 160. Firefox and Safari
+weren't tested. The behaviour and keyboard checks were run again after the focus fix, on the
+corrected copy.
 
 - **Behaviour:**
   - A seeded crawl drove all 41 pages, 4 runs each, with up to 30 actions per run on a frozen
@@ -81,6 +83,15 @@ the reference CSP and driven in headless Chromium 160. Firefox and Safari weren'
   - The confirmation was also checked at 1280×500, the first tested size where its details scroll.
   - Where a region scrolls, the tab order is identical, the region is entered in the same number
     of Tab presses, and Page Down and Page Up reach its end and its top.
+- **Focus across the scroll threshold:**
+  - This check compared the corrected copy with the copy before the focus fix, not with the design
+    commit, where the regions were always tab stops.
+  - For the request details (1280×500 and 1280×900) and a transcript (1280×900 and 390×844), the
+    window was resized while the region had focus, in both directions.
+  - The region kept its stop while it had focus. Once Tab moved focus away from a region that no
+    longer scrolled, the stop was gone and Shift+Tab didn't return to it. A region that started to
+    scroll became a stop, and Tab reached it.
+  - Before the fix, the region kept its stop after focus left it.
 - **Failed digest:**
   - This check ran on an earlier revision of this copy with the same `dashboard.js`.
   - With `crypto.subtle` absent and with a rejected digest, the page showed the message, kept the
@@ -106,7 +117,9 @@ the reference CSP and driven in headless Chromium 160. Firefox and Safari weren'
 - **Request details:** screen readers announce them as a named region, not a group, with the same
   name, "Request details".
 - **Tab stops:**
-  - The transcript and the request details are tab stops only while they have content to scroll.
+  - The transcript and the request details are tab stops while they have content to scroll.
+  - One that has focus stays a tab stop until focus leaves it, even if it stops scrolling. Then it
+    is rechecked. If only the window lost focus, it stays a tab stop, so focus can return to it.
   - In the design commit they were always tab stops, including when nothing scrolled.
 - **Known limitation, same as the design commit:** on the sandbox terminal page, and on the diff
   page at 390 pixels, the keyboard doesn't reach the transcript or the target picker.
