@@ -1,0 +1,54 @@
+name: ht2 single-vm root tracer pair (e9119b7e)
+
+# One-off, token-free single-VM sequential confirmation on fe3fff97 (main e9119b7e). Never merged.
+on:
+  push:
+    branches: [codex/ci-ht2-single-vm-e9119b7e]
+
+permissions: {}
+
+concurrency:
+  group: ci-ht2-single-vm-e9119b7e
+  cancel-in-progress: false
+
+jobs:
+  same-vm-pair:
+    name: root suites, single-VM pure then compiled cp312
+    if: ${{ github.repository == 'gorban/opencode-sandbox' && github.event_name == 'push' && github.ref == 'refs/heads/codex/ci-ht2-single-vm-e9119b7e' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout experimental commit and e9119b7e ancestor
+        timeout-minutes: 2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Arm 1 (pure PyTracer)
+        timeout-minutes: 22
+        run: >-
+          /usr/bin/timeout --signal=INT --kill-after=90s 1200s
+          python3 -IB docs/prds/spikes/o/ci-ht1/ht1_measure.py --arm pure --out "$RUNNER_TEMP/ht2/pure"
+      - name: Arm 2 (compiled cp312 CTracer)
+        timeout-minutes: 17
+        run: >-
+          /usr/bin/timeout --signal=INT --kill-after=90s 900s
+          python3 -IB docs/prds/spikes/o/ci-ht1/ht1_measure.py --arm cp312 --out "$RUNNER_TEMP/ht2/cp312"
+      - name: Parity and timing comparison
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: >-
+          python3 -IB docs/prds/spikes/o/ci-ht1/ht1_compare.py --pure "$RUNNER_TEMP/ht2/pure"
+          --compiled "$RUNNER_TEMP/ht2/cp312" --out "$RUNNER_TEMP/ht2/compare" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload paired arm and comparison artifacts
+        if: ${{ always() }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ht2-e9119b7e-same-vm-pair
+          path: ${{ runner.temp }}/ht2
+          retention-days: 7
+          if-no-files-found: warn
