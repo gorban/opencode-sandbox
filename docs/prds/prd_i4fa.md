@@ -20,20 +20,19 @@ configuration and policy. One provider can reach this milestone while the others
    instance. Start no relay for excluded instances. Abort on uncertain publication or revocation
    that affects this launch.
    Refuse explicit selection of an excluded instance without fallback. In a default launch, show
-   eligible discovery rows in the stock picker. An ordinary launch aborts if the discovery
-   catalog is empty. Discovery carries no dispatch authority.
-2. Project a discovery row for each eligible `(scoped_provider_id, upstream_model_id)` pair.
+   the rows of every eligible instance in the stock picker. An ordinary launch aborts if the
+   catalog is empty. A row's display data carries no dispatch authority.
+2. Project a row for each eligible `(scoped_provider_id, upstream_model_id)` pair.
    Present the model name first, then the configured instance label. Show version distinctions,
    use `kind/label` when labels collide, and retain the instance's billing disclosure. Take
    labels, collision disambiguation, and billing disclosures from trusted host configuration
    and policy. Bound and sanitize display names obtained from providers. Display data carries
    no routing authority. If a saved model is unavailable, report the reason and wait for a
    new eligible selection before inference.
-3. Launch admission authorizes a guarded discovery-only stock frontend with a fresh proposal
-   epoch and no provider grants, bearers or listeners. Retire it under custody after trusted
-   submission and before the first executable generation. Each executable generation in the
-   ordinary text slice has one executable row and one single-use prepared grant. Follow the first-write rules
-   below to authorize that route. Before provider dispatch and continuation, the broker
+3. Launch admission opens every eligible instance together, each with its own broker, relay,
+   grant, worker token, reasoning vault and usage record, under the launch's SELinux level. The [direct picker switch](prd_i4f.md#same-worker-provider-switching) chooses among
+   them for each message. Fixed live proofs open one executable row with one single-use prepared
+   grant and follow the first-write rules below. Before provider dispatch and continuation, the broker
    rechecks the exact instance, upstream model, placement and job incarnation, selection epoch,
    credential generation, lease, auth mode, billing policy, and applicable exposure authority. Hold native
    provider state, keyring, provider executable, and provider protocol on the trusted host.
@@ -89,37 +88,23 @@ configuration and policy. One provider can reach this milestone while the others
   on uncertain delivery. Refuse title, restore, summary, compaction, retry and other automatic
   requests before and after the approved turn.
 - For ordinary launches, the [protected standing approval](#standing-approval-for-named-subscription-profiles)
-  authorizes the qualified subscription scope at workstation setup. A stock picker event can
-  propose an eligible scoped row. It cannot authorize text, retire a generation or alter
-  exposure. The workstation owner independently displays the exact route and attests the
-  actual operator submission in a clean foreground input boundary. No per-launch CLI
-  confirmation is required. Follow the
-  [ordinary GPT and Gemini walkthrough](spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md)
-  for PTY isolation, input transitions, same-target new conversations and the job-level
-  socket guarantee.
-- In Phase 1 only a valid independently attested new-conversation submission can trigger
-  replacement. Retire the old selection under the dispatch fence and stop writes and
-  continuations. Require exact teardown, quiescence and durable custody release across providers
-  before replacement. A durable exposure hold can remain after verified retirement. Require
-  independent evidence that the new target is outside the held scope before dispatch. Start a
-  fresh launch with newer epoch under the original placement and narrowing. Require durable custody,
-  release of lifecycle locks before prepared authority and verified empty frontend state.
-  Inspect the exact first body before reserving or sending. Reject prior messages, summaries,
-  session or response references, continuation markers, reasoning, tools and altered text
-  with zero provider bytes. For native lowering, independently verify the final wire envelope
-  and route for every attempt. A frontend restart or picker event alone cannot attest
-  freshness. [The #131 stock switch probe](https://github.com/gorban/opencode-sandbox/pull/131)
-  observed earlier transcript material reaching another route even after a controlled restart.
-  Keep a failed replacement closed after retirement. Same-worker changes require separate
-  review and equivalent context and epoch isolation.
+  authorizes the qualified subscription scope at workstation setup. Within it, choosing a row in
+  the stock picker and sending a message is enough, with no per-launch or per-switch
+  confirmation. The [direct picker switch](prd_i4f.md#same-worker-provider-switching) replaces
+  the earlier Phase 1 rule of workstation submission, replacement launch and empty history.
+  A switch cannot add an instance, raise a limit, change exposure, use an unqualified or held
+  instance, or bypass billing, placement or tool gates. Paid API-key routes keep their separate
+  explicit authorization. For native routes, independently verify the final wire envelope, model
+  and route for every attempt.
 - [ ] Obtain security and general design review before implementing configured first inference
-  and Phase 1 replacement. Independently measure the fake-pair stock picker, submission and
-  first request on pinned Full and Mini. Test separate discovery and prepared authority,
-  forged and queued proposals, exact short text, cancellation and competing job streams.
-  Require zero inference from selection, model discovery, startup, title, restore or other
-  automatic activity. An eligible saved row may preselect a proposal. Then prove successive
-  authorized fresh conversations under one foreground command, with exact route attribution
-  and independently checked emitted bodies.
+  and the direct picker switch. Independently measure the fake-pair stock picker and first
+  request on pinned Full and Mini. Test cancellation, competing job streams, and requests that
+  name another instance's model or use its token.
+  Require zero inference from selection, model discovery, startup and restore. OpenCode's title,
+  summary and compaction requests and its retries go only to the chosen instance and count
+  against its limits like a message. An eligible saved row may be preselected. Then prove A → B → A in one
+  conversation and fresh conversations under one foreground command, with exact route
+  attribution and independently checked emitted bodies.
   - [*] **Codex · fake-pair stock measurement** — review the
     [narrow synthetic measurement walkthrough](spikes/i4f/ordinary-dual-provider/FAKE_PAIR_MEASUREMENT_GATE1.md)
     before writing the probe. Keep public wiring, live provider qualification, and Human review open.
@@ -160,15 +145,17 @@ configuration and policy. One provider can reach this milestone while the others
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
-  serialization at each physical write. Keep synthetic feasibility on isolated fixture stores.
+  serialization at each physical write. Its discovery-only and replacement steps are superseded
+  by the direct picker switch. Keep synthetic feasibility on isolated fixture stores.
 - [ ] Keep the saved-row and second-send denials specific to fixed proofs. Test an attempt to
   select a saved row in place of the authorized fixed tuple and test a second send after the
   one-use latch. Both submit zero bytes. In either mode, require zero bytes for a different
-  model or the other instance's valid token. For Phase 1, test rerun with stored transcript,
-  reinserted reasoning or continuation, altered first request after attestation, placement or
-  provider scope widening, and old-epoch replay after A → B → A. Confirm a clean replacement
-  succeeds within the original narrowing and that a canceled change leaves the old binding
-  intact when retirement has yet to commit.
+  model or the other instance's valid token. Earlier conversation text may follow
+  a switch. Remove another instance's reasoning, encrypted content, signatures and response
+  identifiers from that history before sending. Refuse with zero bytes another instance's token,
+  model or continuation reference, and never resolve another instance's vault handle. Test this
+  between two instances of one provider as well as across providers. Test that a launch cannot
+  widen its placement or `--provider` narrowing.
 
 ### Standing approval for named subscription profiles
 
@@ -196,8 +183,7 @@ configuration and policy. One provider can reach this milestone while the others
   the bare named Full launch. Verify the real foreground owner, registry lineages, and placement
   policy under the existing fences, then test admission and cancellation through the public launcher.
 - [ ] Extend the protected workstation transaction before ordinary launch wiring. Use it
-  for all ordinary routes, including initial, bare/default, named and Phase 1 replacement
-  launches. At attended publication, disclose the proposed scope and bind the effective
+  for all ordinary routes, including initial, bare/default and named launches. At attended publication, disclose the proposed scope and bind the effective
   trusted config revision, stable instance ID, independently verified account and
   credential lineage/generation, exact model IDs, placement, billing terms and exposure
   authority. For named sets also bind the exact config and declaration digests and selected

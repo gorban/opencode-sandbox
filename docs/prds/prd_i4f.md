@@ -285,10 +285,9 @@ routing, exposure or revocation goes through both reviews before use by another 
   Acceptance requires one-time workstation connection and protected publication of an approval
   that binds exact route and billing terms, including any accepted credit or overage risk.
   Verify broker reservations and independent recovery of unresolved usage holds.
-  Initial, default and replacement launches and successive authorized turns proceed without
-  recurring confirmation. Phase 1 replacement requires owner-attested empty history and
-  independent verification of the first projected body within the original placement and
-  provider narrowing. Fixed live proofs keep their explicit authorization and one-use latch.
+  Launches, turns and [picker switches](#same-worker-provider-switching) proceed without
+  recurring confirmation, within the launch's placement and any `--provider` narrowing.
+  Fixed live proofs keep their explicit authorization and one-use latch.
   Paid API-key routes require separate explicit authorization.
 - [ ] Qualify live provider grants and certificate validation. The sealed projection replaces
   the provider TLS connection and covers only the connection to the fixture peer.
@@ -313,8 +312,9 @@ routing, exposure or revocation goes through both reviews before use by another 
   disposable stores. The unadapted source passed all 460 real security checks.
   See the [terminal-delivery evidence](spikes/i4f/google-picker/WALKTHROUGH.md#sealed-terminal-delivery-qualification).
 - [ ] Qualify the remaining isolated real-Podman runs with `google/work` and `openai/personal`
-  preselected in each frontend. Picker-driven authorization, named subscription inference and
-  worker tools retain separate gates.
+  preselected in each frontend. Named subscription inference and worker tools retain separate
+  gates, and opening a second provider waits for the
+  [direct switch conditions](#same-worker-provider-switching).
 - [x] Resolve the stock Mini Ctrl-P shortcut in the explicit `--mini` launch. The attended
   proof above observed the Commands palette on lone Ctrl-P with the empty Podman detach sequence.
   The remaining Gate 1 frontend and lifecycle cases stay open above.
@@ -335,10 +335,9 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [ ] Obtain Gate 1 security and general review of the
   [ordinary dual-provider walkthrough](spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md).
   One bare `oc-sandbox` invocation shows eligible configured GPT and Gemini in the stock picker.
-  The workstation composer accepts arbitrary short text and authorizes one fresh conversation
-  on the displayed route. Each reply appears in stock OpenCode without a trial prompt or
-  recurring confirmation. Keep the workstation owner and workspace across generation replacement,
-  including a new conversation on the same route. A picker proposal has zero lifecycle effects.
+  The user types in stock OpenCode and each reply appears there without a trial prompt or
+  recurring confirmation. The walkthrough's workstation composer is superseded by the
+  [direct picker switch](#same-worker-provider-switching).
 - [x] Check the [scripted Full no-forward composition](spikes/i4f/ordinary-dual-provider/FULL_NO_FORWARD_DRIVER_GATE1.md)
   (`codex/full-no-forward-scripted`). Two synthetic target cases join the selected route,
   original socket evidence, and phase timing without forwarding. Stock execution, independent
@@ -370,8 +369,8 @@ routing, exposure or revocation goes through both reviews before use by another 
   and visible reply records. Producer authenticity, stock execution and live routes remain open.
 - [ ] Measure the fake-pair picker, exact submit envelopes and displayed conversations in pinned Full
   and Mini separately from the OpenAI-only static capture. Verify duplicate labels, unavailable
-  default, and zero automatic probes or fallback. Require an initial discovery-only frontend with
-  no grant, bearer or listener. Verify its retirement before the first executable generation.
+  default, and zero automatic probes or fallback. The earlier discovery-only frontend is
+  superseded by the [direct picker switch](#same-worker-provider-switching).
   The host service's bounded TTL model lookup in the
   [writer decisions](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)
   is a host operation, not a frontend probe, and gives the frontend no grant, bearer or listener.
@@ -399,17 +398,27 @@ routing, exposure or revocation goes through both reviews before use by another 
   directory projection. The single-file control stayed on the old config. Stock restart
   preserved the exact scratch conversation and workspace marker. Both paths forwarded earlier
   synthetic text to the next provider.
-- [ ] Keep Phase 1 route changes on trusted text submission, generation retirement and a fresh
-  generation under current standing approval. A stock picker proposal alone leaves the current
-  generation running. Fixed live proofs retain separate attended authorization.
-  A later same-worker provider change requires a fresh conversation and the
-  [reviewed projection and first-send contract](spikes/i4f/stock-switch/WALKTHROUGH.md).
-  Require per-launch mount custody under the shared MCS level, durable prior-turn settlement,
-  independently authenticated worker and incarnation, workstation-owned empty history and a
-  canonical first wire payload bound to the target and epoch before upstream send. Qualify this
-  under the managed Full and Mini launch with zero-send controls on copied locators. Keep
-  same-conversation A → B → A closed until a separate target-specific history exposure
-  policy and broker enforcement clear review.
+- [ ] Switch providers directly in the stock picker (user decision, 2026-12-22). One bare
+  `oc-sandbox` launch opens every enabled, ready provider instance and lists all their models
+  together under the [model-first names](prd_i4d.md#model-first-picker). `--provider KIND/LABEL`
+  is the only way to narrow a launch to one named instance. Choosing another model or provider
+  takes effect on the next message. It needs no second window, confirmation or relaunch.
+  This replaces the earlier rule that kept provider changes on a workstation text submission.
+  What this choice means: stock OpenCode sends the earlier conversation, including tool results
+  and workspace text in it, to the newly chosen provider. The workstation cannot tell a message
+  the user typed from one that a compromised sandbox or an injected prompt sent. Such a sandbox
+  can use every provider opened for that launch, up to its limits, and pass data between them.
+  The workstation still keeps every credential, opens only enabled instances, binds each picker
+  row to its exact instance and model, never falls back to another instance, and closes all of
+  them with the launch.
+- [ ] Engineering conditions for the direct switch. Before a second provider is enabled in the
+  picker, enforce the [request, concurrency and usage bounds](prd_i4fa.md#subscription-request-and-usage-bounds)
+  per instance and launch before each send. Test A → B → A in one conversation, two instances of
+  one provider, and one instance failing while the others continue. If A is revoked,
+  disconnected, rotated or held while B is in use, switching back to A sends zero bytes for the
+  rest of that launch, even if A is connected again meanwhile. A hold on one instance also
+  blocks any other instance that shares its upstream account or quota, or whose separation is
+  unproven.
 
 ## Opt-in live e2e pytest milestones
 
@@ -471,8 +480,8 @@ calls, and verified container/scratch cleanup.
   model through the stock picker, and send
   `Reply with exactly: ok` in a fresh conversation. Require exact `ok`, zero tool calls,
   zero upstream requests through the other instances, zero cross-instance credential, token or
-  vault visibility, and verified teardown. Start a new launch for each fixed proof route. Ordinary multi-route
-  launches use independently authorized fresh generations once the applicable route gate qualifies. Add Antigravity to the same matrix as its sandbox route
+  vault visibility, and verified teardown. Start a new launch for each fixed proof route. Ordinary
+  launches open all enabled, qualified instances together. Add Antigravity to the same matrix as its sandbox route
   qualifies. Exercise overlap in an inference-free fixture with the same model across provider
   kinds and across two instances of one kind. Include live overlap cases when the connected
   subscriptions actually offer a common model.
