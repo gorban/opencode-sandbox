@@ -18,6 +18,7 @@ from .contracts import (
     ExposureHoldSummary,
     InstancePreflight,
     MAX_PROVIDER_SLOTS,
+    MAX_ROW_NAME,
     PROVIDERS,
     PersistedSelection,
     PickerRow,
@@ -28,6 +29,7 @@ from .contracts import (
     ReadinessState,
     SelectionState,
     UiMode,
+    format_model_name,
     is_valid_instance_label,
     is_valid_model_slug,
     sanitize_display_text,
@@ -104,6 +106,34 @@ def expected_provider_display_name(item: InstancePreflight, display_label: str) 
     return sanitize_display_text(f"{prefix} ({display_label})")
 
 
+def _model_display_names(item: InstancePreflight) -> dict[str, str]:
+    """Name each model of one instance; if two names would look alike, show all of them as exact ids."""
+    for slug in item.models:
+        if not is_valid_model_slug(slug):
+            raise ProviderIntegrityError("invalid_model_slug", f"Invalid upstream model slug '{slug}'.")
+    names = {slug: format_model_name(item.spec.kind, slug) for slug in item.models}
+    if len({name.casefold() for name in names.values()}) != len(names):
+        return {slug: slug for slug in names}
+    return names
+
+
+def model_row_names(item: InstancePreflight, display_label: str) -> dict[str, str]:
+    """Build the exact picker text per model: model, version, then the label from the user's config."""
+    rows = {slug: f"{name} - {display_label}" for slug, name in _model_display_names(item).items()}
+    if any(row != sanitize_display_text(row, max_len=MAX_ROW_NAME) for row in rows.values()):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unusable model row name for '{item.spec.scoped_id}'.")
+    return rows
+
+
+def _with_row_names(entry: object, item: InstancePreflight, display_label: str) -> dict:
+    """Return a copy of an adapter's entry with the host's row names, whatever names the adapter chose."""
+    models = entry.get("models") if type(entry) is dict else None
+    if type(models) is not dict or set(models) != set(item.models) or any(type(m) is not dict for m in models.values()):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Provider model map mismatch for '{item.spec.scoped_id}'.")
+    rows = model_row_names(item, display_label)
+    return {**entry, "models": {slug: {**model, "name": rows[slug]} for slug, model in models.items()}}
+
+
 def project_picker_rows(admitted: Sequence[InstancePreflight]) -> tuple[PickerRow, ...]:
     """Project host-authoritative display rows for admitted instances (projection prerequisite)."""
     display_labels = compute_display_labels(admitted)
@@ -111,9 +141,7 @@ def project_picker_rows(admitted: Sequence[InstancePreflight]) -> tuple[PickerRo
     for item in admitted:
         dlabel = display_labels[item.spec.scoped_id]
         policy = sanitize_display_text(item.route_policy, max_len=96) if item.route_policy else item.spec.auth_mode
-        for slug in item.models:
-            if not is_valid_model_slug(slug):
-                raise ProviderIntegrityError("invalid_model_slug", f"Invalid upstream model slug '{slug}'.")
+        for slug, name in _model_display_names(item).items():
             rows.append(
                 PickerRow(
                     scoped_provider_id=item.spec.scoped_id,
@@ -121,7 +149,7 @@ def project_picker_rows(admitted: Sequence[InstancePreflight]) -> tuple[PickerRo
                     label=item.spec.label,
                     display_label=dlabel,
                     upstream_model_id=slug,
-                    display_model=sanitize_display_text(slug),
+                    display_model=name,
                     auth_mode=item.spec.auth_mode,
                     route_policy=policy,
                 )
@@ -613,16 +641,11 @@ def _validate_modalities(values: object) -> None:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Invalid provider model modality declaration.")
 
 
-def _validate_model_definition(slug: str, defn: object, *, proof_hardened: bool) -> None:
+def _validate_model_definition(slug: str, defn: object, *, row_name: str, proof_hardened: bool) -> None:
     if type(defn) is not dict or set(defn) != _MODEL_DEF_KEYS:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unexpected model schema for '{slug}'.")
-    name = defn["name"]
-    try:
-        sanitized = sanitize_display_text(name)
-    except ValueError:
-        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model display name for '{slug}'.") from None
-    if name != sanitized:
-        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unsanitized model display name for '{slug}'.")
+    if type(defn["name"]) is not str or defn["name"] != row_name:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Model display name mismatch for '{slug}'.")
     caps = defn["capabilities"]
     if type(caps) is not dict or set(caps) != _CAPABILITY_KEYS or type(caps["tools"]) is not bool:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model capabilities for '{slug}'.")
@@ -683,8 +706,9 @@ def _validate_provider_entry(
     models = entry["models"]
     if not isinstance(models, dict) or type(models) is not dict or set(models) != set(item.models):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Provider model map mismatch for '{item.spec.scoped_id}'.")
+    rows = model_row_names(item, display_label)
     for slug, defn in models.items():
-        _validate_model_definition(slug, defn, proof_hardened=proof_hardened)
+        _validate_model_definition(slug, defn, row_name=rows[slug], proof_hardened=proof_hardened)
 
 
 def _expected_policies(plan: ResolvedLaunchPlan) -> list[dict[str, str]]:
@@ -838,7 +862,7 @@ def build_multi_provider_opencode_config(
                 port=slot_ports[scoped_id],
                 worker_token=slot_tokens[scoped_id],
             )
-        providers_block[scoped_id] = entry
+        providers_block[scoped_id] = _with_row_names(entry, item, dlabel)
 
     payload = {
         _KEY_SCHEMA: _OPENCODE_SCHEMA,

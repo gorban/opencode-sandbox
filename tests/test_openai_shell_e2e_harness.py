@@ -2588,15 +2588,32 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
             f"ChatGPT Subscription (work)  openai--personal/{TEST_MODEL}",
             f"ChatGPT Subscription (personal)  other/{TEST_MODEL}",
             f"{TEST_MODEL}",
+            # The picker row text: another label, a longer model name, or no label is not the approved route.
+            "Build · GPT-5.4 - work ChatGPT Subscription (work)",
+            "Build · GPT-5.4 - work ChatGPT Subscription (personal)",
+            "Build · GPT-5.4 Mini - personal ChatGPT Subscription (personal)",
+            "Build · GPT-5.4 - personal-2 ChatGPT Subscription (personal)",
+            "Build · GPT-5.4 ChatGPT Subscription (personal)",
+            "Build · GPT-5.4 - personal ChatGPT Subscription (personal)\nGPT-5.4 - work ChatGPT Subscription (work)",
+            "Build · GPT-5.4 - personal ChatGPT Subscription (personal)\nGPT-5.4 - work",
+            "GPT-5.4 - personal  GPT-5.4 - work  ChatGPT Subscription (personal)",
         ):
             self.assertIsNone(shell_driver.extract_observed_route_row(bad_screen, appr), bad_screen)
         for good_screen in (
             f"Status: OpenAI (personal) / {TEST_MODEL}",
             f"Model: openai--personal/{TEST_MODEL}",
             f"ChatGPT Subscription (personal)  {TEST_MODEL}",
+            "Build · GPT-5.4 - personal ChatGPT Subscription (personal)",
+            "Build · GPT-5.4 - personal · ChatGPT Subscription (personal) · ctrl+p menu",
         ):
             row = shell_driver.extract_observed_route_row(good_screen, appr)
             self.assertEqual(row, " ".join(good_screen.split()))
+        for footer, expected in (
+            ("▣ Build · GPT-5.4 - personal · 3.1s", True), ("▣ GPT-5.4 - personal", True),
+            (f"▣ Build · {TEST_MODEL} · 3.1s", True), ("▣ Build · GPT-5.4 Mini - personal · 3.1s", False),
+            ("▣ Build · GPT-5.4 · 3.1s", False),
+        ):
+            self.assertIs(shell_driver._is_model_turn_footer(footer, TEST_MODEL), expected, footer)
 
     def test_reciprocal_g2_owner_partial_create_snapshot_delete_teardown_and_settlement_fsync(self) -> None:
         from oc_openai import shell_cleanup_owner as owner_mod

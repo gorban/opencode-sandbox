@@ -4685,7 +4685,8 @@ class OrdinaryPreparedReadProjectionTests(unittest.TestCase):
                 expected["permissions"].append({"action": "read", "resource": "marker.txt", "effect": "allow"})
                 expected["plugins"] = ["-opencode.tool.*", "-opencode.tools", "-opencode.tools.*", "opencode.tool.read"]
                 self.assertEqual(candidate.config_bytes, self._bytes(expected))
-                self.assertIn("Módèle".encode(), candidate.config_bytes)
+                self.assertNotIn("Módèle".encode(), candidate.config_bytes)  # the adapter's own name never gets through
+                self.assertEqual(self._model(expected, binding)["name"], "shared - home")
                 self.assertEqual(candidate.config_commitment, self._digest("config", expected))
                 pins = case["expected"]
                 binding_commitment = self._digest("binding", [

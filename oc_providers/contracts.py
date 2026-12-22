@@ -29,6 +29,18 @@ RELAY_PORT_MAX = RELAY_PORT_MIN + MAX_PROVIDER_SLOTS - 1
 INSTANCE_LABEL_RE = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z", re.ASCII)
 LEGACY_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z", re.ASCII)
 MODEL_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z", re.ASCII)
+# Model ids whose parts we can read; every other id is shown exactly as the provider sent it.
+_WORDS = r"(?P<words>(?:-[a-z][a-z0-9]*)*)"
+_MODEL_NAME_SHAPES: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+    "openai": (
+        ("GPT-", re.compile(
+            rf"gpt-(?P<version>\d+(?:\.\d+)*[a-z]?){_WORDS}(?:-(?P<date>\d{{4}}-\d{{2}}-\d{{2}}))?", re.ASCII)),
+        ("", re.compile(rf"(?P<version>o\d+){_WORDS}(?:-(?P<date>\d{{4}}-\d{{2}}-\d{{2}}))?", re.ASCII)),
+    ),
+    "google": (("Gemini ", re.compile(rf"gemini-(?P<version>\d+(?:\.\d+)*){_WORDS}", re.ASCII)),),
+}
+_CLAUDE_MODEL_RE = re.compile(r"claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-(\d{4})(\d{2})(\d{2}))?", re.ASCII)
+MAX_ROW_NAME = 128
 _ANSI_STRIP_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
@@ -48,6 +60,33 @@ def is_valid_instance_label(value: object) -> bool:
 
 def is_valid_model_slug(value: object) -> bool:
     return type(value) is str and MODEL_SLUG_RE.fullmatch(value) is not None
+
+
+def _claude_model_name(slug: str) -> str:
+    match = _CLAUDE_MODEL_RE.fullmatch(slug)
+    if match is None:
+        return slug
+    family, major, minor, *date = match.groups()
+    version = major if minor is None else f"{major}.{minor}"
+    dated = f" ({'-'.join(date)})" if date[0] else ""
+    return f"Claude {family.capitalize()} {version}{dated}"
+
+
+def format_model_name(kind: ProviderId, slug: str) -> str:
+    """Return a readable model name and version, or the exact id when its shape is not known.
+
+    The result never contains " - ", which separates the model from the config label in a picker row.
+    """
+    if kind == "claude":
+        return _claude_model_name(slug)
+    for prefix, shape in _MODEL_NAME_SHAPES[kind]:
+        match = shape.fullmatch(slug)
+        if match is not None:
+            parts = match.groupdict()
+            words = "".join(f" {word.capitalize()}" for word in parts["words"].split("-")[1:])
+            dated = f" ({parts['date']})" if parts.get("date") else ""
+            return f"{prefix}{parts['version']}{words}{dated}"
+    return slug
 
 
 def sanitize_display_text(value: object, *, max_len: int = 64) -> str:

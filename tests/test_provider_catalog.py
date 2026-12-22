@@ -26,6 +26,7 @@ from oc_providers.catalog import (
     LaunchRefusedError,
     build_multi_provider_opencode_config,
     expected_provider_display_name,
+    model_row_names,
     plan_interactive_launch,
     project_ordinary_discovery,
     project_picker_rows,
@@ -41,6 +42,7 @@ from oc_providers.contracts import (
     ProviderIntegrityError,
     ReadinessState,
     SelectionState,
+    format_model_name,
     sanitize_display_text,
 )
 from oc_providers.ordinary_entry_codec import (
@@ -1429,6 +1431,139 @@ class CatalogRefusalTests(unittest.TestCase):
         self.assertEqual(snapshot("google", adapters), {})
 
 
+class PickerRowNameTests(unittest.TestCase):
+    """Every row shows the model, its version and the label from the user's config."""
+
+    def build(self, *items):
+        adapters = {
+            kind: _FakeAdapter(kind, preflights={item.spec.label: item for item in items if item.spec.kind == kind})
+            for kind in {item.spec.kind for item in items}
+        }
+        plan = _launch(adapters, config=_config(*(item.spec for item in items)))
+        self.ports = {item.spec.scoped_id: 8401 + index for index, item in enumerate(plan.admitted)}
+        self.tokens = {item.spec.scoped_id: f"tok-{index}" for index, item in enumerate(plan.admitted)}
+        self.plan, self.adapters = plan, adapters
+        return self.config()
+
+    def config(self):
+        return build_multi_provider_opencode_config(
+            plan=self.plan, adapters=self.adapters, slot_ports=self.ports, slot_tokens=self.tokens)
+
+    @staticmethod
+    def names(payload):
+        return {f"{sid}/{slug}": model["name"] for sid, entry in payload["providers"].items()
+                for slug, model in entry["models"].items()}
+
+    def test_rows_show_model_version_and_config_label(self):
+        models = ("gpt-5.4", "gpt-5.4-mini")
+        payload = self.build(_ready(_spec("openai", "personal"), models), _ready(_spec("openai", "work"), models))
+        self.assertEqual(self.names(payload), {
+            "openai--personal/gpt-5.4": "GPT-5.4 - personal",
+            "openai--personal/gpt-5.4-mini": "GPT-5.4 Mini - personal",
+            "openai--work/gpt-5.4": "GPT-5.4 - work",
+            "openai--work/gpt-5.4-mini": "GPT-5.4 Mini - work",
+        })
+        # Only the row text differs from what the adapter returned; nothing that routes a request does.
+        for item in self.plan.admitted:
+            sid = item.spec.scoped_id
+            raw = self.adapters["openai"].provider_config_entry(
+                item, port=self.ports[sid], worker_token=self.tokens[sid], display_label=item.spec.label)
+            entry = payload["providers"][sid]
+            for slug, model in raw["models"].items():
+                model["name"] = entry["models"][slug]["name"]
+            self.assertEqual(entry, raw)
+
+    def test_same_label_in_two_providers_is_qualified(self):
+        payload = self.build(_ready(_spec("openai", "work"), ("gpt-5.4",)),
+                             _ready(_spec("google", "work"), ("gemini-2.5-pro",)))
+        self.assertEqual(self.names(payload), {
+            "openai--work/gpt-5.4": "GPT-5.4 - openai/work",
+            "google--work/gemini-2.5-pro": "Gemini 2.5 Pro - google/work",
+        })
+
+    def test_known_model_ids_are_formatted_and_others_stay_exact(self):
+        longest = "m" * 64
+        for kind, slug, expected in (
+            ("openai", "gpt-6.2-sol", "GPT-6.2 Sol"),
+            ("openai", "gpt-4o", "GPT-4o"),
+            ("openai", "gpt-5.4-2026-03-01", "GPT-5.4 (2026-03-01)"),
+            ("openai", "gpt-5.4-mini-2026-03-01", "GPT-5.4 Mini (2026-03-01)"),
+            ("openai", "o3", "o3"),
+            ("openai", "o3-mini", "o3 Mini"),
+            ("google", "gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite"),
+            ("google", "gemini-3-pro", "Gemini 3 Pro"),
+            ("claude", "claude-opus-4-6", "Claude Opus 4.6"),
+            ("claude", "claude-fable-5", "Claude Fable 5"),
+            ("claude", "claude-haiku-4-5-20251001", "Claude Haiku 4.5 (2025-10-01)"),
+            # Unknown shapes, other providers' names and odd hyphens are shown exactly as received.
+            ("openai", "codex-auto-review", "codex-auto-review"),
+            ("openai", "gpt-5.4--work", "gpt-5.4--work"),
+            ("openai", "gpt-5.4-", "gpt-5.4-"),
+            ("openai", "GPT-5.4", "GPT-5.4"),
+            ("google", "gpt-5.4", "gpt-5.4"),
+            ("claude", "claude-3-5-sonnet-20241022", "claude-3-5-sonnet-20241022"),
+            ("openai", longest, longest),
+        ):
+            with self.subTest(slug=slug, kind=kind):
+                self.assertEqual(format_model_name(kind, slug), expected)
+                self.assertNotIn(" - ", format_model_name(kind, slug))
+
+    def test_two_ids_with_one_formatted_name_stay_exact(self):
+        slugs = ("gpt-5.4", "GPT-5.4", "gpt-5.4-mini")
+        item = _ready(_spec("openai", "work"), slugs)
+        self.assertEqual(model_row_names(item, "work"), {slug: f"{slug} - work" for slug in slugs})
+        self.assertEqual({row.display_model for row in project_picker_rows((item,))}, set(slugs))
+
+    def test_the_longest_row_keeps_its_whole_label(self):
+        slug, label = "m" * 64, "w" * 32
+        payload = self.build(_ready(_spec("openai", label), (slug,)), _ready(_spec("google", label), (slug,)))
+        self.assertEqual(self.names(payload), {
+            f"openai--{label}/{slug}": f"{slug} - openai/{label}",
+            f"google--{label}/{slug}": f"{slug} - google/{label}",
+        })
+        with self.assertRaises(ProviderIntegrityError):  # refused, never cut
+            model_row_names(_ready(_spec("openai", label), (slug,)), "w" * 64)
+
+    def test_picker_rows_use_the_same_model_text(self):
+        slug = "gpt-" + "5" * 40 + "-abcdefgh-2026-03-01"
+        self.assertEqual(len(slug), 64)
+        item = _ready(_spec("openai", "work"), (slug,))
+        row, = project_picker_rows((item,))
+        self.assertEqual(f"{row.display_model} - work", model_row_names(item, "work")[slug])
+        self.assertTrue(row.display_model.endswith(" (2026-03-01)"))
+
+    def test_an_adapter_cannot_choose_the_row_name_or_the_models(self):
+        self.build(_ready(_spec("openai", "personal"), ("gpt-5.4",)))
+        fake = self.adapters["openai"]
+        original = fake.provider_config_entry
+        returned = []
+
+        def answer(change):
+            def entry(*args, **kwargs):
+                returned.append(change(original(*args, **kwargs)))
+                return returned[-1]
+            return entry
+
+        def renamed(entry):
+            entry["models"]["gpt-5.4"]["name"] = "GPT-5.4 - work"
+            return entry
+
+        fake.provider_config_entry = answer(renamed)
+        self.assertEqual(self.names(self.config()), {"openai--personal/gpt-5.4": "GPT-5.4 - personal"})
+        self.assertEqual(returned[-1]["models"]["gpt-5.4"]["name"], "GPT-5.4 - work")  # the adapter's object is not edited
+        for name, change in (
+            ("entry not a dict", lambda _entry: []),
+            ("no models", lambda entry: {key: value for key, value in entry.items() if key != "models"}),
+            ("models not a dict", lambda entry: {**entry, "models": []}),
+            ("another model", lambda entry: {**entry, "models": {"gpt-5.5": entry["models"]["gpt-5.4"]}}),
+            ("model not a dict", lambda entry: {**entry, "models": {"gpt-5.4": []}}),
+        ):
+            fake.provider_config_entry = answer(change)
+            with self.subTest(name), self.assertRaises(ProviderIntegrityError) as caught:
+                self.config()
+            self.assertEqual(caught.exception.code, "invalid_provider_entry")
+
+
 class CatalogConfigValidationTests(unittest.TestCase):
     """The worker config is checked field by field; each schema refusal has its own case."""
 
@@ -1463,6 +1598,8 @@ class CatalogConfigValidationTests(unittest.TestCase):
             ("model definition not a dict", model, []),
             ("model name not text", (*model, "name"), 7),
             ("model name unsanitized", (*model, "name"), "gpt\x1b[31m"),
+            ("model name without the config label", (*model, "name"), "gpt-6.2-sol"),
+            ("model name with another label", (*model, "name"), "GPT-6.2 Sol - work"),
             ("input modality unknown", (*model, "capabilities", "input"), ["smell"]),
             ("output modalities empty", (*model, "capabilities", "output"), []),
             ("output modality repeated", (*model, "capabilities", "output"), ["text", "text"]),
