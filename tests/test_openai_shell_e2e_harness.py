@@ -8,6 +8,7 @@ pinned image IDs against tag drift, and lifecycle-locked SIGKILL-surviving clean
 
 from contextlib import ExitStack, contextmanager, suppress
 from hashlib import sha256
+import ipaddress
 import json
 import os
 import shlex
@@ -1254,10 +1255,10 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
         span = 256 * 254
         start = (os.getpid() * 37 + threading.get_ident()) % span
         guard = None
-        host = ""
+        host = None
         for offset in range(span):
             idx = (start + offset) % span
-            candidate = f"127.16.{idx // 254}.{(idx % 254) + 1}"
+            candidate = str(ipaddress.IPv4Address("127.16.0.0") + (idx // 254) * 256 + (idx % 254) + 1)
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
                 sock.bind((candidate, 8401))
