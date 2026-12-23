@@ -323,3 +323,168 @@ class NativeNamespaceRefusalTest(unittest.TestCase):
             public_certificate(pem)
         with self.assertRaisesRegex(NativeNamespaceError, "unavailable"):
             public_certificate(self.root / "missing.pem")
+
+
+class InferenceNamespaceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.root = base / "slot-rt"
+        self.root.mkdir(mode=0o700)
+        self.verified = base / "verified-builds" / ("a" * 64)
+        self.verified.mkdir(parents=True, mode=0o700)
+        (self.verified / "agy_acp_server.par").write_bytes(b"par")
+        (self.verified / "localharness_external").write_bytes(b"harness")
+        (self.verified / "agy_acp_server.par").chmod(0o500)
+        (self.verified / "localharness_external").chmod(0o500)
+        self.verified.chmod(0o500)
+        self.addCleanup(lambda: self.verified.chmod(0o700))
+        self.build = StagedNativeBuild(self.verified / "agy_acp_server.par", "a" * 64)
+        self.acp_state = base / "acp-state"
+        self.acp_state.mkdir(mode=0o700)
+        self.settings = base / "settings.json"
+        self.settings.write_text('{"telemetry":{"enabled":false},"auth":{"type":"oauth-personal"}}', encoding="ascii")
+        self.settings.chmod(0o400)
+        self.token = base / "acp_token.json"
+        self.token.write_text('{"refresh_token":"tok"}', encoding="ascii")
+        self.token.chmod(0o400)
+        self.sock_dir = base / "sock"
+        self.sock_dir.mkdir(mode=0o700)
+        self.connector_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(self.connector_sock.close)
+        self.connector = self.sock_dir / "metadata.sock"
+        self.connector_sock.bind(str(self.connector))
+        self.lifeline_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(self.lifeline_sock.close)
+        self.lifeline = self.sock_dir / "lifeline.sock"
+        self.lifeline_sock.bind(str(self.lifeline))
+        self.ca = self.root / "metadata.pem"
+        self.ca.write_bytes(b"-----BEGIN CERTIFICATE-----\nQUFB\n-----END CERTIFICATE-----\n")
+        self.ca.chmod(0o400)
+
+    def test_prepare_inference_namespace_enforces_lifeline_12h_ro_mounts_and_per_slot_proxy(self):
+        import stat
+        from oc_google.native_namespace import prepare_inference_namespace
+
+        ns = prepare_inference_namespace(
+            self.root,
+            self.build,
+            acp_state_dir=self.acp_state,
+            settings_file=self.settings,
+            token_file=self.token,
+            connector=self.connector,
+            lifeline=self.lifeline,
+            ca=self.ca,
+        )
+        def _restore_work_perms():
+            for d in (self.root / "work", self.root / "work" / "empty", self.root / "work" / "home",
+                      self.root / "work" / "gemini", self.root / "work" / "gemini" / "antigravity-acp"):
+                if d.exists():
+                    d.chmod(0o700)
+        self.addCleanup(_restore_work_perms)
+        argv = list(ns.argv)
+        self.assertIn("--property=RuntimeMaxSec=12h", argv)
+        self.assertIn("--property=KillMode=control-group", argv)
+        self.assertIn("--property=NoNewPrivileges=yes", argv)
+        # No tmpfs on /run/oc-proof/home (settled RO $HOME).
+        for idx in range(len(argv) - 1):
+            if argv[idx] == "--tmpfs":
+                self.assertNotEqual(argv[idx + 1], "/run/oc-proof/home")
+        # Verified build mounted RO at /run/oc-native; metadata-proxy.py staged under per-slot transport, NEVER verified-builds!
+        self.assertFalse((self.verified / "metadata-proxy.py").exists())
+        self.assertTrue((self.root / "transport" / "metadata-proxy.py").is_file())
+        self.assertEqual(argv[-4:], ["/usr/bin/python3", "-IBS", "/run/oc-transport/metadata-proxy.py", "inference"])
+        # Confirm RO overlays for work, settings.json, acp_token.json, lifeline.sock, metadata.sock, metadata-proxy.py.
+        ro_pairs = [
+            (argv[i + 1], argv[i + 2]) for i in range(len(argv) - 2) if argv[i] == "--ro-bind"
+        ]
+        self.assertIn((str(self.root / "work"), "/run/oc-proof"), ro_pairs)
+        self.assertIn((str(self.verified), "/run/oc-native"), ro_pairs)
+        self.assertIn((str(self.settings), "/run/oc-proof/gemini/antigravity-acp/settings.json"), ro_pairs)
+        self.assertIn((str(self.token), "/run/oc-proof/gemini/antigravity-acp/acp_token.json"), ro_pairs)
+        self.assertIn((str(self.lifeline), "/run/oc-transport/lifeline.sock"), ro_pairs)
+        self.assertIn((str(self.connector), "/run/oc-transport/metadata.sock"), ro_pairs)
+        self.assertIn((str(self.root / "transport" / "metadata-proxy.py"), "/run/oc-transport/metadata-proxy.py"), ro_pairs)
+        self.assertEqual(stat.S_IMODE((self.root / "work" / "empty").lstat().st_mode), 0o500)
+        self.assertEqual(stat.S_IMODE((self.root / "work" / "home").lstat().st_mode), 0o500)
+        self.assertEqual(stat.S_IMODE((self.root / "work" / "gemini").lstat().st_mode), 0o500)
+
+
+class InferenceNamespaceValidationCoverageTests(InferenceNamespaceTest):
+    def test_prepare_inference_namespace_rejects_untrusted_mounts_staging_oserror_and_bad_unit(self):
+        from oc_google.native_namespace import prepare_inference_namespace
+
+        # 1. Untrusted CA parent outside root triggers _validate_inference_inputs refusal.
+        outside_ca = self.acp_state / "outside.pem"
+        outside_ca.write_bytes(self.ca.read_bytes())
+        outside_ca.chmod(0o400)
+        with self.assertRaisesRegex(NativeNamespaceError, "Invalid private Google inference mounts"):
+            prepare_inference_namespace(
+                self.root,
+                self.build,
+                acp_state_dir=self.acp_state,
+                settings_file=self.settings,
+                token_file=self.token,
+                connector=self.connector,
+                lifeline=self.lifeline,
+                ca=outside_ca,
+            )
+
+        # 2. Pre-existing transport/metadata-ca.pem causes OSError during staging -> NativeNamespaceError.
+        transport = self.root / "transport"
+        transport.mkdir(mode=0o700)
+        (transport / "metadata-ca.pem").write_bytes(b"already-present")
+        with self.assertRaisesRegex(NativeNamespaceError, "staging is unavailable"):
+            prepare_inference_namespace(
+                self.root,
+                self.build,
+                acp_state_dir=self.acp_state,
+                settings_file=self.settings,
+                token_file=self.token,
+                connector=self.connector,
+                lifeline=self.lifeline,
+                ca=self.ca,
+            )
+
+        # 3. Clean root + explicit invalid unit name -> NativeNamespaceError; valid explicit unit succeeds.
+        clean_root = Path(self.temp.name) / "slot-rt-2"
+        clean_root.mkdir(mode=0o700)
+        ca2 = clean_root / "metadata.pem"
+        ca2.write_bytes(self.ca.read_bytes())
+        ca2.chmod(0o400)
+        with self.assertRaisesRegex(NativeNamespaceError, "Invalid native Google unit name"):
+            prepare_inference_namespace(
+                clean_root,
+                self.build,
+                acp_state_dir=self.acp_state,
+                settings_file=self.settings,
+                token_file=self.token,
+                connector=self.connector,
+                lifeline=self.lifeline,
+                ca=ca2,
+                unit="bad-unit.service",
+            )
+        clean_root3 = Path(self.temp.name) / "slot-rt-3"
+        clean_root3.mkdir(mode=0o700)
+        ca3 = clean_root3 / "metadata.pem"
+        ca3.write_bytes(self.ca.read_bytes())
+        ca3.chmod(0o400)
+        explicit_unit = "oc-google-acp-" + ("a1" * 12) + ".service"
+        ns = prepare_inference_namespace(
+            clean_root3,
+            self.build,
+            acp_state_dir=self.acp_state,
+            settings_file=self.settings,
+            token_file=self.token,
+            connector=self.connector,
+            lifeline=self.lifeline,
+            ca=ca3,
+            unit=explicit_unit,
+        )
+        for d in (clean_root / "work", clean_root3 / "work"):
+            for sub in (d, d / "empty", d / "home", d / "gemini", d / "gemini" / "antigravity-acp"):
+                if sub.exists():
+                    sub.chmod(0o700)
+        self.assertEqual(ns.unit, explicit_unit)
+        self.assertIn(f"--unit={explicit_unit}", ns.argv)

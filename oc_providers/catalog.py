@@ -305,6 +305,12 @@ def _format_ordinary_hold_detail(hold: OrdinaryHoldSummary | None) -> str:
     return f"held ({hold.reason}{tag})"
 
 
+def _not_ready_detail(checked: InstancePreflight) -> str:
+    if checked.readiness is ReadinessState.NEEDS_VERIFY and checked.route_policy:
+        return checked.route_policy
+    return checked.readiness.value
+
+
 def _preflight_narrowed(
     provider_filter: str,
     config: ProviderConfig | None,
@@ -329,7 +335,7 @@ def _preflight_narrowed(
     if checked.readiness is not ReadinessState.READY or not _valid_models_tuple(checked.models):
         raise LaunchRefusedError(
             f"provider_{checked.readiness.value}",
-            f"Provider instance '{spec.qualified_name}' is not ready ({checked.readiness.value}).",
+            f"Provider instance '{spec.qualified_name}' is not ready ({_not_ready_detail(checked)}).",
         )
     return [checked], []
 
@@ -381,7 +387,7 @@ def _preflight_default_catalog(
             )
         else:
             excluded.append(
-                ExcludedInstance(spec.kind, spec.label, checked.readiness.value, checked.readiness.value)
+                ExcludedInstance(spec.kind, spec.label, checked.readiness.value, _not_ready_detail(checked))
             )
     if len(ready) > MAX_PROVIDER_SLOTS:
         raise ProviderIntegrityError(

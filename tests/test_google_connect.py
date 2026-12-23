@@ -1801,6 +1801,7 @@ def _cli_fake_reg(
     corrupt_record: bool = False,
     extra_subject_keys: int = 0,
     no_subject_key: bool = False,
+    account_hold_key: str | None = "default",
 ) -> dict:
     state = home / ".local" / "state" / "oc-sandbox" / "google"
     for ancestor in (home / ".local", home / ".local" / "state", home / ".local" / "state" / "oc-sandbox"):
@@ -1887,6 +1888,13 @@ def _cli_fake_reg(
         }
         if is_terminal:
             payload["historical_catalog_models"] = list(models)
+        if has_cred and account_hold_key is not None:
+            resolved_key = (
+                _cli_hashlib.sha256(f"fake-hold-{label}".encode("ascii")).hexdigest()
+                if account_hold_key == "default"
+                else account_hold_key
+            )
+            payload["account_hold_key"] = resolved_key
         _cli_write_json(reg_dir, "registration.json", payload)
 
     return {
@@ -2412,7 +2420,7 @@ class GoogleStandaloneLauncherDispatchTests(unittest.TestCase):
     def test_launcher_dispatch_strict_verify_package_and_error_handling(self):
         help_res = self._launch("-h")
         self.assertEqual(help_res.returncode, 0)
-        self.assertIn("google {connect LABEL|status|disconnect LABEL}", help_res.stdout)
+        self.assertIn("google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}", help_res.stdout)
 
         for bad in (("google",), ("google", "bogus"), ("google", "status", "extra"), ("google", "disconnect")):
             r = self._launch(*bad)
@@ -2454,6 +2462,131 @@ class GoogleStandaloneLauncherDispatchTests(unittest.TestCase):
         self.assertEqual(self._launch("google", "status").returncode, 1)
         extra_txt.unlink()
         self.assertEqual(self._launch("google", "status").returncode, 0)
+
+    def test_registration_status_equality_and_disconnect_p3_fixes(self):
+        from oc_google import registration as _reg
+
+        s_with = _reg.RegistrationStatus("personal", "r1", "g1", _reg.Phase.COLD_RETIREMENT_OBSERVED, "a" * 64)
+        s_without = _reg.RegistrationStatus("personal", "r1", "g1", _reg.Phase.COLD_RETIREMENT_OBSERVED)
+        self.assertEqual(s_with, s_without)
+        self.assertEqual(s_with.build_digest, "a" * 64)
+
+        # Disconnect P3-b: owned profile directory with mode 0500 is cleaned instead of refused.
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        fake_home = Path(scratch.name) / "home"
+        fake_home.mkdir(mode=0o700)
+        prof_dir = _cli_fake_reg(fake_home, "roprof")["prof_dir"]
+        prof_dir.chmod(0o500)
+        try:
+            with patch.object(_reg, "_account_home", return_value=fake_home), \
+                    patch.object(connect, "_account_home", return_value=fake_home):
+                journal = _reg.RegistrationJournal("roprof")
+                with journal.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=fake_home / "rt") as plan:
+                    self.assertTrue(plan.summary.profile_has_token)
+                    self.assertTrue(plan.execute())
+                self.assertFalse(prof_dir.exists())
+        finally:
+            if prof_dir.exists():
+                prof_dir.chmod(0o700)
+
+        # Disconnect P3-a: OSError after acp_token.json unlink explicitly says acp_token.json is already removed.
+        fake_home2 = Path(scratch.name) / "home2"
+        fake_home2.mkdir(mode=0o700)
+        _cli_fake_reg(fake_home2, "errprof")
+        with patch.object(_reg, "_account_home", return_value=fake_home2):
+            journal2 = _reg.RegistrationJournal("errprof")
+            with journal2.prepare_disconnect(check_unit_inactive=lambda _u: None, runtime_parent=fake_home2 / "rt") as plan2:
+                def fail_after_unlink(stage):
+                    if stage == "after_profile_token_unlink":
+                        raise OSError("synthetic fs error")
+                with self.assertRaisesRegex(_reg.RegistrationUnavailable, "acp_token\\.json already removed"):
+                    plan2.execute(_hook=fail_after_unlink)
+
+    def test_recover_hold_cli_co_affected_labels_and_status_display(self):
+        import io
+        from oc_google import registration as _reg
+        from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore
+
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        fake_home = Path(scratch.name) / "home"
+        fake_home.mkdir(mode=0o700)
+        state = fake_home / ".local" / "state" / "oc-sandbox" / "google"
+        state.mkdir(parents=True, mode=0o700)
+        store = OrdinaryHoldStore(state, "google", sandbox_root=fake_home / "opencode-sandbox")
+        store.load_or_create_scope_key()
+        shared_key = "c" * 64
+
+        _cli_fake_reg(fake_home, "personal", account_hold_key=shared_key)
+        _cli_fake_reg(fake_home, "work", account_hold_key=shared_key)
+        _cli_fake_reg(fake_home, "legacy", account_hold_key=None)
+
+        live = store.acquire_live_slot(shared_key)
+        rec = OrdinaryHoldRecord(
+            provider="google", account_key=shared_key, reason="overage_hold",
+            created_at_unix=1_760_000_000, launch_id="1" * 32, slot_live_id=live.slot_live_id,
+            operation_id="2" * 32, model="gemini-2.5-flash", worst_case_input=100,
+            worst_case_output=100, worst_case_units=200, observed_input=100,
+            observed_output=300, consecutive_missing_usage=0,
+        )
+        store.settle_pending_send(
+            shared_key, operation_id="2" * 32, settlement_outcome="overage_hold",
+            hold_on_ambiguity=False, hold_record=rec,
+        )
+
+        with patch.object(_reg, "_account_home", return_value=fake_home), \
+                patch.object(connect, "_account_home", return_value=fake_home), \
+                patch.object(connect, "load_provider_config", return_value=None):
+            # Status shows held for BOTH co-affected labels and reconnect needed for legacy!
+            buf = io.StringIO()
+            rc_st = connect.status_report(stream=buf, runtime_parent=fake_home / "rt")
+            out = buf.getvalue()
+            self.assertEqual(rc_st, 1)  # legacy missing key needs inspection/reconnect
+            self.assertIn("personal: held (overage_hold; run: oc-sandbox google recover-hold personal)", out)
+            self.assertIn("work: held (overage_hold; run: oc-sandbox google recover-hold work)", out)
+            self.assertIn("legacy: reconnect needed", out)
+
+            # Unattended recover-hold refused with exit 2!
+            err_unatt = io.StringIO()
+            with patch.object(connect, "_attended_owner", side_effect=connect.ConnectError("attended TTY required")):
+                rc_unatt = connect.recover_hold_for("personal", err_stream=err_unatt)
+            self.assertEqual(rc_unatt, 2)
+            self.assertTrue(store.inspect_account(shared_key).held)
+
+            # Active live lock refuses recover-hold with exit 1!
+            err_live = io.StringIO()
+            fake_owner = _CliFakeOwner(confirm_answer=True)
+            @contextmanager
+            def _owner_cm():
+                yield fake_owner
+            with patch.object(connect, "_attended_owner", _owner_cm):
+                rc_live = connect.recover_hold_for("personal", err_stream=err_live)
+            self.assertEqual(rc_live, 1)
+            self.assertIn("active session", err_live.getvalue().lower())
+            self.assertTrue(store.inspect_account(shared_key).held)
+
+            # Release live lock -> attended recover-hold shows BOTH google/personal and google/work, archives & clears!
+            store.release_live_slot_clean(live)
+            fake_owner2 = _CliFakeOwner(confirm_answer=True)
+            @contextmanager
+            def _owner_cm2():
+                yield fake_owner2
+            err_ok = io.StringIO()
+            with patch.object(connect, "_attended_owner", _owner_cm2):
+                rc_ok = connect.recover_hold_for("personal", err_stream=err_ok)
+            self.assertEqual(rc_ok, 0, err_ok.getvalue())
+            joined = "".join(fake_owner2.written) + "".join(fake_owner2.prompts)
+            self.assertIn("google/personal", joined)
+            self.assertIn("google/work", joined)
+            self.assertIn("recovered/", joined)
+            self.assertFalse(store.inspect_account(shared_key).held)
+
+        # Shell wrapper accepts google recover-hold LABEL and rejects bad labels with exit 2.
+        help_res = self._launch("-h")
+        self.assertIn("google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}", help_res.stdout)
+        self.assertEqual(self._launch("google", "recover-hold").returncode, 2)
+        self.assertEqual(self._launch("google", "recover-hold", "BAD_LABEL").returncode, 2)
 
 
 class GoogleCliEntryInProcessTests(unittest.TestCase):
@@ -2548,6 +2681,7 @@ class GoogleCliEntryInProcessTests(unittest.TestCase):
             CustodyUnconfirmed=connect.CustodyUnconfirmed,
             status_report=lambda stream=None: (stream.write("OK\n"), 0)[1],
             connect_for=lambda label: 11 if label == "personal" else 1,
+            recover_hold_for=lambda label, stream=None, err_stream=None: 13 if label == "personal" else 1,
             disconnect_for=lambda label: 12 if label == "personal" else 1,
         )
         fake_runtime = _cli_NS(Failure=_cli_orch_runtime.Failure, configure_host_mode=lambda mode: None)
@@ -2559,7 +2693,10 @@ class GoogleCliEntryInProcessTests(unittest.TestCase):
         self.assertIn("trusted workstation command unavailable", err.getvalue())
 
         with patch.object(cli_entry, "load_cli", return_value=fake_bundle):
-            for bad_argv in ([], ["local"], ["bogus", "status"], ["local", "status", "extra"], ["local", "connect"], ["local", "disconnect"], ["local", "unknown"]):
+            for bad_argv in (
+                [], ["local"], ["bogus", "status"], ["local", "status", "extra"],
+                ["local", "connect"], ["local", "recover-hold"], ["local", "disconnect"], ["local", "unknown"],
+            ):
                 err = _cli_io.StringIO()
                 self.assertEqual(cli_entry.run(bad_argv, stdout=_cli_io.StringIO(), stderr=err), 2)
                 self.assertIn("usage: oc-sandbox google", err.getvalue())
@@ -2568,6 +2705,7 @@ class GoogleCliEntryInProcessTests(unittest.TestCase):
             self.assertEqual(cli_entry.run(["local", "status"], stdout=out, stderr=_cli_io.StringIO()), 0)
             self.assertEqual(out.getvalue(), "OK\n")
             self.assertEqual(cli_entry.run(["distrobox", "connect", "personal"], stdout=_cli_io.StringIO(), stderr=_cli_io.StringIO()), 11)
+            self.assertEqual(cli_entry.run(["local", "recover-hold", "personal"], stdout=_cli_io.StringIO(), stderr=_cli_io.StringIO()), 13)
             self.assertEqual(cli_entry.run(["local", "disconnect", "personal"], stdout=_cli_io.StringIO(), stderr=_cli_io.StringIO()), 12)
 
             def fail_msg(_label):
@@ -2613,6 +2751,8 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         self.enterContext(patch.object(connect, "scratch_parent", return_value=self.runtime))
 
     def test_connect_status_and_disconnect_edge_branches(self):
+        from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldLockBusyError
+
         not_a_dir = self.home / "plain-file"
         not_a_dir.write_text("x", encoding="ascii")
         with self.assertRaisesRegex(connect.ConnectError, "runtime parent is unavailable"):
@@ -2651,6 +2791,18 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         _cli_fake_reg(self.home, "personal", phase=_cli_reg.Phase.COLD_RETIREMENT_OBSERVED)
         j = _cli_reg.RegistrationJournal("personal")
         st = j.status()
+
+        with patch.object(connect.OrdinaryHoldStore, "inspect_account", side_effect=OrdinaryHoldLockBusyError("busy")):
+            self.assertEqual(connect._inspect_status_hold(st), ("busy", "personal"))
+        with patch.object(
+            connect.OrdinaryHoldStore,
+            "inspect_account",
+            return_value=_cli_NS(held=True, recoverable=False, reason="damaged_hold"),
+        ):
+            bucket, line = connect._inspect_status_hold(st)
+            self.assertEqual(bucket, "inspection")
+            self.assertIn("inspect permissions", line)
+
         with patch.object(_cli_reg.RegistrationJournal, "read_historical_catalog", side_effect=_cli_reg.RegistrationUnavailable("bad")):
             self.assertEqual(connect._format_ready_line(j, st, st.build_digest), ("inspection", "personal: needs inspection"))
 
@@ -2676,7 +2828,7 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         self.assertTrue(
             connect._render_status_sections(
                 sec_out,
-                {"ready": [], "mismatch": [], "busy": [], "incomplete": [], "inspection": ["x: needs inspection"]},
+                {"ready": [], "held": [], "mismatch": [], "busy": [], "incomplete": [], "inspection": ["x: needs inspection"]},
                 [],
             )
         )
@@ -2692,6 +2844,20 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         ):
             self.assertEqual(connect.status_report(stream=empty_out, runtime_parent=self.runtime / "none"), 0)
         self.assertIn("No Google registrations found.", empty_out.getvalue())
+
+        # Verified build store cleanup notice in status_report
+        vb = empty_home / ".local" / "state" / "oc-sandbox" / "google" / "verified-builds"
+        vb.mkdir(parents=True, mode=0o700)
+        (empty_home / ".local" / "state" / "oc-sandbox" / "google").chmod(0o700)
+        (vb / ("0" * 64)).mkdir(mode=0o500)
+        vb_out = _cli_io.StringIO()
+        with (
+            patch.object(_cli_reg, "_account_home", return_value=empty_home),
+            patch.object(connect, "_account_home", return_value=empty_home),
+            patch.object(connect, "load_provider_config", return_value=None),
+        ):
+            self.assertEqual(connect.status_report(stream=vb_out, runtime_parent=self.runtime / "none"), 0)
+        self.assertIn("Verified build store cleanup pending", vb_out.getvalue())
 
         with (
             patch.object(connect, "_require_local_not_container"),
@@ -2715,6 +2881,8 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         with self.assertRaisesRegex(connect.ConnectError, "Invalid Google registration label"):
             connect.disconnect_for("BAD!")
 
+        home = self.home
+
         class FakeOwner:
             def __init__(self, accept):
                 self._accept = accept
@@ -2731,8 +2899,6 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
 
             def write_once(self, text):
                 self.written.append(text)
-
-        home = self.home
 
         class FakePlan:
             def __init__(self, executed):
@@ -2768,3 +2934,95 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         ):
             self.assertEqual(connect.disconnect_for("personal", runtime_parent=self.runtime), 0)
         self.assertEqual(owner_noop.written, [])
+
+        # _co_affected_google_labels error edges
+        with patch.object(_cli_reg.RegistrationJournal, "list_labels", side_effect=_cli_reg.RegistrationUnavailable("err")):
+            self.assertEqual(connect._co_affected_google_labels("personal", "a" * 64), ("google/personal",))
+        with (
+            patch.object(_cli_reg.RegistrationJournal, "list_labels", return_value=_cli_reg.LabelInventory(("personal", "other"), (), ())),
+            patch.object(_cli_reg.RegistrationJournal, "status", side_effect=_cli_reg.RegistrationBusy("busy")),
+        ):
+            self.assertEqual(connect._co_affected_google_labels("personal", "a" * 64), ("google/personal",))
+
+        # _format_google_recovery_prompt with rec=None, dead_pending, corrupt_detail
+        rec_prompt = connect._format_google_recovery_prompt(
+            _cli_NS(
+                affected_labels=("google/personal",),
+                reason="corrupt_hold",
+                hold_id="h1",
+                hold_record=None,
+                dead_pending=("p1",),
+                corrupt_detail="bad json",
+            )
+        )
+        self.assertIn("Unsettled dead pending send(s): 1", rec_prompt)
+        self.assertIn("Damaged hold record detail: bad json", rec_prompt)
+
+        # _resolve_recovery_account_key error/missing/no-key branches
+        err_buf = _cli_io.StringIO()
+        with patch.object(_cli_reg.RegistrationJournal, "status", side_effect=_cli_reg.RegistrationBusy("busy")):
+            self.assertIsNone(connect._resolve_recovery_account_key("personal", err_buf))
+        self.assertIn("busy", err_buf.getvalue())
+
+        err_buf = _cli_io.StringIO()
+        with patch.object(_cli_reg.RegistrationJournal, "status", return_value=None):
+            self.assertIsNone(connect._resolve_recovery_account_key("personal", err_buf))
+        self.assertIn("No Google registration found", err_buf.getvalue())
+
+        err_buf = _cli_io.StringIO()
+        with patch.object(_cli_reg.RegistrationJournal, "status", return_value=_cli_NS(account_hold_key=None)):
+            self.assertIsNone(connect._resolve_recovery_account_key("personal", err_buf))
+        self.assertIn("missing its shared account hold key", err_buf.getvalue())
+
+        # _execute_google_recovery decline, OrdinaryHoldError, OSError
+        fake_rec_plan = _cli_NS(
+            affected_labels=("google/personal",),
+            reason="overage_hold",
+            hold_id="h1",
+            hold_record=None,
+            dead_pending=(),
+            corrupt_detail=None,
+        )
+        err_buf = _cli_io.StringIO()
+        self.assertEqual(connect._execute_google_recovery(FakeOwner(False), _cli_NS(), fake_rec_plan, err_buf), 1)
+        self.assertIn("Cancelled.", err_buf.getvalue())
+
+        err_buf = _cli_io.StringIO()
+        bad_store = _cli_NS(execute_recovery=lambda _p: (_ for _ in ()).throw(OrdinaryHoldError("hold_err", "hold failed")))
+        self.assertEqual(connect._execute_google_recovery(FakeOwner(True), bad_store, fake_rec_plan, err_buf), 1)
+        self.assertIn("hold failed", err_buf.getvalue())
+
+        err_buf = _cli_io.StringIO()
+        oserr_store = _cli_NS(execute_recovery=lambda _p: (_ for _ in ()).throw(OSError("disk full")))
+        self.assertEqual(connect._execute_google_recovery(FakeOwner(True), oserr_store, fake_rec_plan, err_buf), 1)
+        self.assertIn("storage error", err_buf.getvalue())
+
+        # recover_hold_for invalid label, missing account key, prepare OSError, plan is None
+        err_buf = _cli_io.StringIO()
+        self.assertEqual(connect.recover_hold_for("BAD!", err_stream=err_buf), 2)
+        self.assertIn("Invalid Google registration label", err_buf.getvalue())
+
+        err_buf = _cli_io.StringIO()
+        with (
+            patch.object(connect, "_attended_owner", return_value=FakeOwner(True)),
+            patch.object(connect, "_resolve_recovery_account_key", return_value=None),
+        ):
+            self.assertEqual(connect.recover_hold_for("personal", err_stream=err_buf), 1)
+
+        err_buf = _cli_io.StringIO()
+        with (
+            patch.object(connect, "_attended_owner", return_value=FakeOwner(True)),
+            patch.object(connect, "_resolve_recovery_account_key", return_value="a" * 64),
+            patch.object(connect, "_make_google_hold_store", return_value=_cli_NS(prepare_recovery=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("io")))),
+        ):
+            self.assertEqual(connect.recover_hold_for("personal", err_stream=err_buf), 1)
+        self.assertIn("storage error", err_buf.getvalue())
+
+        owner_none = FakeOwner(True)
+        with (
+            patch.object(connect, "_attended_owner", return_value=owner_none),
+            patch.object(connect, "_resolve_recovery_account_key", return_value="a" * 64),
+            patch.object(connect, "_make_google_hold_store", return_value=_cli_NS(prepare_recovery=lambda *_a, **_kw: None)),
+        ):
+            self.assertEqual(connect.recover_hold_for("personal", err_stream=_cli_io.StringIO()), 0)
+        self.assertIn("No ordinary hold is active", "".join(owner_none.written))

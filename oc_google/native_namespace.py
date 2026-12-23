@@ -15,6 +15,9 @@ BROWSER_MOUNT_TARGET = "/usr/bin/xdg-open"
 
 _NATIVE = "/run/oc-native"
 _WORK = "/run/oc-proof"
+_GEMINI_DIR = "/gemini"
+_PROXY_SOURCE = "native_proxy.py"
+_PROXY_SCRIPT = "metadata-proxy.py"
 _PYTHON = "/usr/bin/python3"
 _REPLICA_FD = "@oc-replica-fd@"
 _PUBLIC_PEM = re.compile(rb"(?:-----BEGIN CERTIFICATE-----\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----(?:\r?\n|$))+\Z")
@@ -103,7 +106,7 @@ def _prepare_namespace(root, build, *, transport=None, unit=None):
         _new_tree(work / "home")
         _new_tree(work / "gemini")
         _new_tree(work / "empty")
-        environment = [("HOME", _WORK + "/home"), ("GEMINI_HOME", _WORK + "/gemini")]
+        environment = [("HOME", _WORK + "/home"), ("GEMINI_HOME", _WORK + _GEMINI_DIR)]
         for key in ("CONFIG", "CACHE", "DATA", "STATE", "RUNTIME"):
             name = key.lower()
             _new_tree(work / "home" / name)
@@ -211,7 +214,7 @@ def _stage_browser_mounts(root, browser) -> list[str]:
 def _native_command(root, mounts):
     if mounts is None:
         try:
-            _stage_shim(root, "native_proxy.py", "metadata-proxy.py", 0o400)
+            _stage_shim(root, _PROXY_SOURCE, _PROXY_SCRIPT, 0o400)
         except OSError:
             raise NativeNamespaceError("Could not stage the private native isolation check") from None
         return (), (_PYTHON, "-IBS", _NATIVE + "/metadata-proxy.py", "signed-out")
@@ -222,16 +225,143 @@ def _native_command(root, mounts):
         with public_ca.open("xb") as output:
             output.write(public_certificate(ca))
         public_ca.chmod(0o400)
-        _stage_shim(root, "native_proxy.py", "metadata-proxy.py", 0o400)
+        _stage_shim(root, _PROXY_SOURCE, _PROXY_SCRIPT, 0o400)
         browser_mounts = _stage_browser_mounts(root, browser)
     except OSError:
         raise NativeNamespaceError("Could not stage the private native metadata relay") from None
     cert = "/run/oc-transport/metadata-ca.pem"
     replica_mount = (("--bind", str(profile)) if mounts.mount_source is None else ("--bind-fd", _REPLICA_FD))
     return (
-        *replica_mount, _WORK + "/gemini",
+        *replica_mount, _WORK + _GEMINI_DIR,
         "--ro-bind", str(connector), "/run/oc-transport/metadata.sock",
         "--ro-bind", str(public_ca), cert,
         "--setenv", "SSL_CERT_FILE", cert, "--setenv", "REQUESTS_CA_BUNDLE", cert,
         "--setenv", "CURL_CA_BUNDLE", cert, *browser_mounts,
     ), (_PYTHON, "-IBS", _NATIVE + "/metadata-proxy.py", "enroll" if browser is not None else "cold")
+
+
+def _ro_file_ok(path: Path) -> bool:
+    info = path.lstat()
+    return (
+        path.is_absolute()
+        and path.resolve(strict=True) == path
+        and stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and info.st_nlink == 1
+        and (info.st_mode & 0o077) == 0
+    )
+
+
+def _prepare_inference_work_tree(root: Path) -> tuple[Path, Path, Path]:
+    config, work, transport = root / "etc", root / "work", root / "transport"
+    uid, gid = os.getuid(), os.getgid()
+    _new_tree(config)
+    _new_tree(work)
+    _new_tree(transport)
+    _new_tree(work / "home")
+    _new_tree(work / "empty")
+    _new_tree(work / "gemini")
+    _new_tree(work / "gemini" / "antigravity-acp")
+    (config / "passwd").write_text(
+        f"root:x:0:0:root:/root:/bin/false\nfixture:x:{uid}:{gid}:fixture:{_WORK}:/bin/false\n", encoding="ascii",
+    )
+    (config / "group").write_text(f"root:x:0:\nfixture:x:{gid}:\n", encoding="ascii")
+    (config / "machine-id").write_text(secrets.token_hex(16) + "\n", encoding="ascii")
+    (config / "cpu-possible").write_text("0-255\n", encoding="ascii")
+    for ro_dir in (work / "gemini" / "antigravity-acp", work / "gemini", work / "home", work / "empty", work):
+        ro_dir.chmod(0o500)
+    return config, work, transport
+
+
+def _validate_inference_inputs(root, build, acp_state_dir, settings_file, token_file, connector, lifeline, ca) -> None:
+    native_dir = build.entrypoint.parent
+    ninfo = native_dir.lstat()
+    native_ok = (
+        build.entrypoint.name == "agy_acp_server.par"
+        and native_dir.is_absolute()
+        and native_dir.resolve(strict=True) == native_dir
+        and stat.S_ISDIR(ninfo.st_mode)
+        and ninfo.st_uid == os.geteuid()
+        and stat.S_IMODE(ninfo.st_mode) in (0o500, 0o700)
+    )
+    if (
+        not os.getuid()
+        or not root.is_absolute()
+        or not _private(root)
+        or not native_ok
+        or not _private(acp_state_dir)
+        or not _ro_file_ok(settings_file)
+        or not _ro_file_ok(token_file)
+        or not _private_socket(connector, "metadata.sock")
+        or not _private_socket(lifeline, "lifeline.sock")
+        or not _ro_file_ok(ca)
+        or ca.parent != root
+    ):
+        raise NativeNamespaceError("Invalid private Google inference mounts")
+
+
+def _stage_transport_proxy(transport: Path) -> Path:
+    shim = transport / _PROXY_SCRIPT
+    with Path(__file__).with_name(_PROXY_SOURCE).open("rb") as reader, shim.open("xb") as writer:
+        shutil.copyfileobj(reader, writer)
+    shim.chmod(0o400)
+    return shim
+
+
+def prepare_inference_namespace(
+    root: Path,
+    build: StagedNativeBuild,
+    *,
+    acp_state_dir: Path,
+    settings_file: Path,
+    token_file: Path,
+    connector: Path,
+    lifeline: Path,
+    ca: Path,
+    unit: str | None = None,
+) -> NativeNamespace:
+    """Build the hardened read-only inference namespace with Unix-socket lifeline and 12h cap."""
+    try:
+        _validate_inference_inputs(root, build, acp_state_dir, settings_file, token_file, connector, lifeline, ca)
+        config, work, transport = _prepare_inference_work_tree(root)
+        public_ca = transport / "metadata-ca.pem"
+        with public_ca.open("xb") as output:
+            output.write(public_certificate(ca))
+        public_ca.chmod(0o400)
+        proxy_shim = _stage_transport_proxy(transport)
+    except OSError:
+        raise NativeNamespaceError("Standalone Google inference runtime staging is unavailable") from None
+    if unit is None:
+        unit = reserve_native_unit()
+    if type(unit) is not str or re.fullmatch(r"oc-google-acp-[a-f0-9]{24}\.service", unit) is None:
+        raise NativeNamespaceError("Invalid native Google unit name")
+    description = "oc-sandbox ACP " + secrets.token_hex(16)
+    cert = "/run/oc-transport/metadata-ca.pem"
+    acp_dir = _WORK + "/gemini/antigravity-acp"
+    return NativeNamespace(unit, description, (
+        "/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", f"--unit={unit}",
+        f"--description={description}",
+        "--property=KillMode=control-group", "--property=RuntimeMaxSec=12h", "--property=TimeoutStopSec=3s",
+        "--property=NoNewPrivileges=yes", "--expand-environment=no", "--", "/usr/bin/bwrap", "--unshare-all",
+        "--unshare-user", "--disable-userns", "--cap-drop", "ALL", "--new-session", "--die-with-parent",
+        "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "HOME", _WORK + "/home", "--setenv", "GEMINI_HOME", _WORK + _GEMINI_DIR,
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--ro-bind", str(config), "/etc",
+        "--ro-bind", str(build.entrypoint.parent), _NATIVE,
+        "--ro-bind", str(work), _WORK,
+        "--ro-bind", str(config / "cpu-possible"), "/sys/devices/system/cpu/possible",
+        "--bind", str(acp_state_dir), acp_dir,
+        "--ro-bind", str(settings_file), acp_dir + "/settings.json",
+        "--ro-bind", str(token_file), acp_dir + "/acp_token.json",
+        "--ro-bind", str(connector), "/run/oc-transport/metadata.sock",
+        "--ro-bind", str(lifeline), "/run/oc-transport/lifeline.sock",
+        "--ro-bind", str(public_ca), cert,
+        "--ro-bind", str(proxy_shim), "/run/oc-transport/metadata-proxy.py",
+        "--setenv", "SSL_CERT_FILE", cert, "--setenv", "REQUESTS_CA_BUNDLE", cert,
+        "--setenv", "CURL_CA_BUNDLE", cert,
+        "--chdir", _WORK + "/empty", "--",
+        _PYTHON, "-IBS", "/run/oc-transport/metadata-proxy.py", "inference",
+    ))

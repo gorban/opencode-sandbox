@@ -118,6 +118,8 @@ def main() -> int:
     try:
         parent = _admission_parent()
         _load_package("oc_providers")
+        _load_package("oc_orchestrator")
+        _load_package("oc_google")
         _load_package("oc_openai")
         from oc_openai.cli import StreamTerminal
         from oc_openai.session_admission import AdmissionChannel, run_admission_session

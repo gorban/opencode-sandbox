@@ -1,11 +1,20 @@
 """Read one measured standalone ACP request on a private enrollment connection."""
 
 from dataclasses import dataclass, field
+import json
 import re
+from threading import Lock
 import time
 
+from oc_orchestrator.protocol import bad_constant, unique
+
 from .account_binding import _valid_bearer
-from .metadata_destination import MetadataDestinationError, MetadataRoute, _remaining
+from .metadata_destination import (
+    InferenceForwardReceipt,
+    MetadataDestinationError,
+    MetadataRoute,
+    _remaining,
+)
 from .oauth_exchange import _valid_client
 
 
@@ -22,6 +31,24 @@ _TOKEN_HEADERS = _COMMON_HEADERS | {b"accept"}
 _REFRESH_HEADERS = (_TOKEN_HEADERS - {b"authorization"}) | {b"x-goog-api-client"}
 _INITIAL_ROUTES = frozenset({MetadataRoute.TOKEN, MetadataRoute.LOAD_CODE_ASSIST})
 _LENGTH = re.compile(rb"[1-9]\d{0,4}")
+_INFERENCE_LENGTH = re.compile(rb"[1-9]\d{0,5}")
+_INFERENCE_ROUTES = frozenset({
+    MetadataRoute.TOKEN,
+    MetadataRoute.LOAD_CODE_ASSIST,
+    MetadataRoute.FETCH_AVAILABLE_MODELS,
+    MetadataRoute.STREAM_GENERATE_CONTENT,
+})
+_INFERENCE_TOP_KEYS = frozenset({"model", "project", "request"})
+_INFERENCE_REQ_KEYS = frozenset({"contents", "generationConfig", "sessionId", "systemInstruction", "toolConfig"})
+_INFERENCE_GEN_KEYS = frozenset({"maxOutputTokens"})
+_MAX_OUTPUT_TOKENS = 65_535
+_SERVER_OVERHEAD_TOKENS = 16_384
+_MAX_INFERENCE_BODY = 524_288
+_MAX_REFRESH_PER_PROCESS = 20
+_MIN_REFRESH_INTERVAL_S = 60.0
+_FORBIDDEN_BODY = (
+    b'{"error":{"code":403,"message":"Inference call refused by host policy","status":"PERMISSION_DENIED"}}'
+)
 
 
 class MetadataIngressError(ValueError):
@@ -116,7 +143,8 @@ def _read_request(connection, route, deadline, *, refresh=False):
             raise MetadataIngressError("Invalid native metadata authorization framing")
 
     length = fields[b"content-length"]
-    if not _LENGTH.fullmatch(length) or int(length) > max_body:
+    length_re = _INFERENCE_LENGTH if route is MetadataRoute.STREAM_GENERATE_CONTENT else _LENGTH
+    if not length_re.fullmatch(length) or int(length) > max_body:
         raise MetadataIngressError("Invalid native metadata request length")
     return NativeMetadataRequest(route, authorization, _read_body(connection, initial_body, int(length), deadline))
 
@@ -155,3 +183,227 @@ def read_cold_metadata_request(connection, *, route: MetadataRoute, deadline: fl
     if route not in (MetadataRoute.LOAD_CODE_ASSIST, MetadataRoute.FETCH_AVAILABLE_MODELS):
         raise MetadataIngressError("Native metadata route is unavailable after cold refresh")
     return _read_bounded_request(connection, route, deadline)
+
+
+def read_inference_request(connection, *, route: MetadataRoute, deadline: float) -> NativeMetadataRequest:
+    """Read one measured inference-session request (512 KiB widened ONLY for streamGenerateContent)."""
+    if type(route) is not MetadataRoute or route not in _INFERENCE_ROUTES:
+        raise MetadataIngressError("Native inference route is unavailable")
+    return _read_bounded_request(connection, route, deadline, refresh=(route is MetadataRoute.TOKEN))
+
+
+def _valid_ascii_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and type(value) is str
+        and 1 <= len(value) <= 128
+        and value.isascii()
+        and all(32 <= ord(ch) <= 126 for ch in value)
+    )
+
+
+def _validate_text_parts(parts: object) -> list[dict[str, str]]:
+    if type(parts) is not list or not parts:
+        raise MetadataIngressError("Invalid inference message parts")
+    cleaned: list[dict[str, str]] = []
+    for part in parts:
+        if type(part) is not dict or part.keys() != {"text"} or type(part["text"]) is not str:
+            raise MetadataIngressError("Non-text part refused by host forwarder")
+        cleaned.append({"text": part["text"]})
+    return cleaned
+
+
+def _validate_contents(contents: object) -> list[dict[str, object]]:
+    if type(contents) is not list or not contents:
+        raise MetadataIngressError("Invalid inference contents")
+    cleaned: list[dict[str, object]] = []
+    for entry in contents:
+        if type(entry) is not dict or entry.keys() != {"role", "parts"} or entry["role"] not in ("user", "model"):
+            raise MetadataIngressError("Invalid inference content item")
+        cleaned.append({"role": entry["role"], "parts": _validate_text_parts(entry["parts"])})
+    return cleaned
+
+
+def _validate_system_instruction(value: object) -> dict[str, object]:
+    if not isinstance(value, dict) or type(value) is not dict or not {"parts"} <= value.keys() <= {"role", "parts"}:
+        raise MetadataIngressError("Invalid inference systemInstruction")
+    cleaned: dict[str, object] = {"parts": _validate_text_parts(value["parts"])}
+    if "role" in value:
+        if value["role"] not in ("user", "system"):
+            raise MetadataIngressError("Invalid inference systemInstruction role")
+        cleaned["role"] = value["role"]
+    return cleaned
+
+
+def _validate_tool_config(value: object) -> dict[str, dict[str, str]]:
+    if (
+        not isinstance(value, dict)
+        or type(value) is not dict
+        or value.keys() != {"functionCallingConfig"}
+        or type(value["functionCallingConfig"]) is not dict
+        or value["functionCallingConfig"] != {"mode": "AUTO"}
+    ):
+        raise MetadataIngressError("Invalid inference toolConfig")
+    return {"functionCallingConfig": {"mode": "AUTO"}}
+
+
+def _validate_generation_config(value: object) -> dict[str, int]:
+    if value is None:
+        return {"maxOutputTokens": _MAX_OUTPUT_TOKENS}
+    if not isinstance(value, dict) or type(value) is not dict or not value.keys() <= _INFERENCE_GEN_KEYS:
+        raise MetadataIngressError("Unmeasured generationConfig key refused")
+    raw_max = value.get("maxOutputTokens")
+    if raw_max is None:
+        return {"maxOutputTokens": _MAX_OUTPUT_TOKENS}
+    if type(raw_max) is not int or raw_max < 1:
+        raise MetadataIngressError("Invalid maxOutputTokens")
+    return {"maxOutputTokens": min(raw_max, _MAX_OUTPUT_TOKENS)}
+
+
+def _validate_inference_request_object(req: object) -> dict[str, object]:
+    if not isinstance(req, dict) or type(req) is not dict or not {"contents"} <= req.keys() <= _INFERENCE_REQ_KEYS:
+        raise MetadataIngressError("Unmeasured request key refused by host forwarder")
+    cleaned: dict[str, object] = {
+        "contents": _validate_contents(req["contents"]),
+        "generationConfig": _validate_generation_config(req.get("generationConfig")),
+    }
+    if "systemInstruction" in req:
+        cleaned["systemInstruction"] = _validate_system_instruction(req["systemInstruction"])
+    if "toolConfig" in req:
+        cleaned["toolConfig"] = _validate_tool_config(req["toolConfig"])
+    if "sessionId" in req:
+        if not _valid_ascii_id(req["sessionId"]):
+            raise MetadataIngressError("Invalid inference sessionId")
+        cleaned["sessionId"] = req["sessionId"]
+    return cleaned
+
+
+def _check_secret_canaries(reencoded: bytes, secret_canaries: tuple[bytes, ...]) -> None:
+    ascii_form = json.dumps(reencoded.decode("utf-8"), ensure_ascii=True).encode("ascii")
+    for canary in secret_canaries:
+        if canary and (canary in reencoded or canary in ascii_form):
+            raise MetadataIngressError("Inference body contained a staged credential canary")
+
+
+def validate_inference_request_body(
+    raw_body: bytes,
+    *,
+    expected_model: str,
+    secret_canaries: tuple[bytes, ...] = (),
+) -> tuple[bytes, int]:
+    """Validate strict measured allowlist, clamp maxOutputTokens, scan canaries, and re-encode."""
+    if type(raw_body) is not bytes or not 0 < len(raw_body) <= _MAX_INFERENCE_BODY:
+        raise MetadataIngressError("Invalid inference body size")
+    try:
+        parsed = json.loads(raw_body.decode("utf-8"), object_pairs_hook=unique, parse_constant=bad_constant)
+    except (ValueError, RecursionError):
+        raise MetadataIngressError("Invalid inference JSON body") from None
+    if type(parsed) is not dict or parsed.keys() != _INFERENCE_TOP_KEYS:
+        raise MetadataIngressError("Invalid inference top-level keys")
+    if parsed["model"] != expected_model or not _valid_ascii_id(parsed["project"]):
+        raise MetadataIngressError("Inference model or project mismatch")
+    cleaned = {
+        "model": expected_model,
+        "project": parsed["project"],
+        "request": _validate_inference_request_object(parsed["request"]),
+    }
+    reencoded = json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(reencoded) > _MAX_INFERENCE_BODY:
+        raise MetadataIngressError("Re-encoded inference body exceeded 512 KiB")
+    _check_secret_canaries(reencoded, secret_canaries)
+    return reencoded, len(reencoded) + _SERVER_OVERHEAD_TOKENS
+
+
+class TurnPermit:
+    """One-shot host forwarder permit authorizing at most one upstream inference call."""
+
+    def __init__(self, *, expected_model: str):
+        self.expected_model = expected_model
+        self._lock = Lock()
+        self._remaining = 1
+        self.refused_extra_call = False
+        self.refused_validation = False
+        self.claim_error: BaseException | None = None
+        self.receipt: InferenceForwardReceipt | None = None
+
+    def claim_call(self) -> bool:
+        with self._lock:
+            if self._remaining <= 0:
+                self.refused_extra_call = True
+                return False
+            self._remaining -= 1
+            return True
+
+
+class InferenceGateState:
+    """Bounded per-process metadata accounting and 403 exit gate for one live agy process."""
+
+    def __init__(self, *, secret_canaries: tuple[bytes, ...] = ()):
+        self._lock = Lock()
+        self._canaries: set[bytes] = {c for c in secret_canaries if c}
+        self._startup_phase = True
+        self._startup_tokens = 0
+        self._startup_short_ttl_allowed = False
+        self._load_calls = 0
+        self._models_calls = 0
+        self._total_tokens = 0
+        self._last_token_ts: float | None = None
+
+    def add_canary(self, secret: bytes) -> None:
+        if secret:
+            with self._lock:
+                self._canaries.add(secret)
+
+    def canaries(self) -> tuple[bytes, ...]:
+        with self._lock:
+            return tuple(self._canaries)
+
+    def mark_startup_short_ttl(self) -> None:
+        with self._lock:
+            self._startup_short_ttl_allowed = True
+
+    def enter_session_phase(self) -> None:
+        with self._lock:
+            self._startup_phase = False
+
+    def _admit_token_locked(self, now: float) -> bool:
+        if self._total_tokens >= _MAX_REFRESH_PER_PROCESS:
+            return False
+        if self._startup_phase:
+            limit = 2 if self._startup_short_ttl_allowed else 1
+            if self._startup_tokens >= limit:
+                return False
+            self._startup_tokens += 1
+            self._total_tokens += 1
+            self._last_token_ts = now
+            return True
+        if self._last_token_ts is not None and (now - self._last_token_ts) < _MIN_REFRESH_INTERVAL_S:
+            return False
+        self._total_tokens += 1
+        self._last_token_ts = now
+        return True
+
+    def admit_metadata(self, route: MetadataRoute, *, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            if route is MetadataRoute.TOKEN:
+                return self._admit_token_locked(ts)
+            if not self._startup_phase:
+                return False
+            if route is MetadataRoute.LOAD_CODE_ASSIST and self._load_calls == 0:
+                self._load_calls += 1
+                return True
+            if route is MetadataRoute.FETCH_AVAILABLE_MODELS and self._models_calls == 0:
+                self._models_calls += 1
+                return True
+            return False
+
+    @staticmethod
+    def forbidden_response() -> bytes:
+        return (
+            b"HTTP/1.1 403 Forbidden\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Connection: close\r\n"
+            + f"Content-Length: {len(_FORBIDDEN_BODY)}\r\n\r\n".encode("ascii")
+            + _FORBIDDEN_BODY
+        )

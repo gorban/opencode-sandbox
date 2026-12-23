@@ -67,7 +67,7 @@ usage() {
 Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n] [-p] [-D] [-K] [-P HOST:POD]... [-C DIR] [-W REPO[:BRANCH]]
        ${0##*/} [-i NAME] -x | -l | -k | [-i NAME] -d [-a] [-y] | -h
        ${0##*/} openai {connect LABEL [--no-browser]|select LABEL|status|verify|recover-hold LABEL|disconnect [LABEL]}
-       ${0##*/} google {connect LABEL|status|disconnect LABEL}
+       ${0##*/} google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}
        ${0##*/} orchestrate [--synthetic-check]
        ${0##*/} orchestrate --synthetic-check --provider claude
 
@@ -78,7 +78,7 @@ Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n]
   --mini      Launch OpenCode Mini (built-in minimal UI on the pinned OpenCode binary) instead of full OpenCode.
   --no-mini   Launch full OpenCode even when [launch].mini = true in ~/.config/oc-sandbox/providers.toml.
   --provider KIND[/LABEL]
-              Restrict this launch to a single enabled, qualified provider instance (e.g. openai or openai/personal).
+              Restrict this launch to a single enabled, qualified provider instance (e.g. openai, openai/personal, google, or google/personal).
   -i NAME     Work on instance NAME (default: the "default" instance). Every instance has its own
               pod, Chromium (and profile), Postgres data and docker-in-docker storage, so several can
               run the same app on the same ports at once. Names: a-z, 0-9, '-'.
@@ -226,12 +226,12 @@ fi
 if [[ ${1:-} == google ]]; then
   case $#:${2:-} in
     2:status) ;;
-    3:connect|3:disconnect)
+    3:connect|3:disconnect|3:recover-hold)
       LC_ALL=C
       [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
         die "Google labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
       ;;
-    *) die "usage: oc-sandbox google {connect LABEL|status|disconnect LABEL}" ;;
+    *) die "usage: oc-sandbox google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}" ;;
   esac
   google_pkg=$SCRIPT_DIR/oc_google
   [[ -d $google_pkg && ! -L $google_pkg ]] || die "refusing an unsafe Google package path"
@@ -374,14 +374,14 @@ while (( $# )); do
       ;;
     --provider)
       (( !PROVIDER_SET )) || die "--provider may only be specified once"
-      (( $# >= 2 )) && [[ -n $2 ]] || die "--provider needs a value (openai or openai/LABEL)"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--provider needs a value (e.g. openai, openai/LABEL, google, or google/LABEL)"
       PROVIDER=$2 PROVIDER_SET=1
       shift 2
       ;;
     --provider=*)
       (( !PROVIDER_SET )) || die "--provider may only be specified once"
       PROVIDER=${1#--provider=}
-      [[ -n $PROVIDER ]] || die "--provider needs a value (openai or openai/LABEL)"
+      [[ -n $PROVIDER ]] || die "--provider needs a value (e.g. openai, openai/LABEL, google, or google/LABEL)"
       PROVIDER_SET=1
       shift
       ;;
@@ -409,9 +409,9 @@ if [[ -n $PROVIDER ]]; then
       die "invalid provider instance label '$provider_inst'"
   fi
   case $provider_kind in
-    openai) ;;
-    claude|google) die "--provider $PROVIDER is not yet qualified for sandbox launch" ;;
-    *) die "unsupported provider '$PROVIDER' (supported: openai)" ;;
+    openai|google) ;;
+    claude) die "--provider $PROVIDER is not yet qualified for sandbox launch" ;;
+    *) die "unsupported provider '$PROVIDER' (supported: openai, google)" ;;
   esac
 fi
 set -- ${GETOPTS_ARGS[@]+"${GETOPTS_ARGS[@]}"}

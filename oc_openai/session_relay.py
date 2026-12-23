@@ -59,16 +59,29 @@ def _check_poll_events(events, peer_fd: int, mask: int, other_fd: int | None,
     return False
 
 
-def _wait(peer, mask, lease, deadline, other=None):
+def _forward_other_rdhup(events, other_fd: int | None, poll, on_other_rdhup) -> bool:
+    if other_fd is None or on_other_rdhup is None:
+        return False
+    for fd, flags in events:
+        if fd == other_fd and (flags & select.POLLRDHUP):
+            poll.modify(other_fd, _OTHER_CLOSED)
+            on_other_rdhup()
+            return True
+    return False
+
+
+def _wait(peer, mask, lease, deadline, other=None, *, on_other_rdhup=None):
     poll = select.poll()
     poll.register(peer, mask | select.POLLRDHUP)
     other_fd = None
     if other is not None:
-        # Watch only hard hangup/error on the client socket so standard HTTP/1.1
-        # SHUT_WR half-close does not abort a streamed response.
+        # Watch hard hangup/error on the client socket so HTTP/1.1 SHUT_WR half-close
+        # never aborts a streamed response; optionally report POLLRDHUP once.
         other_fd = other.fileno()
-        poll.register(other, _OTHER_CLOSED)
+        other_mask = _OTHER_CLOSED | (select.POLLRDHUP if on_other_rdhup is not None else 0)
+        poll.register(other, other_mask)
     peer_fd = peer.fileno()
+    rdhup_cb = on_other_rdhup
     while lease.active():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -76,12 +89,14 @@ def _wait(peer, mask, lease, deadline, other=None):
         events = poll.poll(max(1, int(1000 * min(remaining, relay.GRANT_POLL))))
         if _check_poll_events(events, peer_fd, mask, other_fd, lease, deadline):
             return
+        if _forward_other_rdhup(events, other_fd, poll, rdhup_cb):
+            rdhup_cb = None
     raise RelayError("relay lease expired or revoked")
 
 
-def _recv_some(peer, size, lease, deadline, other=None):
+def _recv_some(peer, size, lease, deadline, other=None, *, on_other_rdhup=None):
     while True:
-        _wait(peer, select.POLLIN, lease, deadline, other)
+        _wait(peer, select.POLLIN, lease, deadline, other, on_other_rdhup=on_other_rdhup)
         try:
             return peer.recv(size)
         except BlockingIOError:
@@ -165,9 +180,25 @@ def forward_stream(worker: socket.socket, broker: socket.socket, lease: relay.Le
     _send_all(broker, relay.PROOF_PREFIX + proof + REQUEST_LENGTH.pack(len(raw)), lease, deadline, other=worker)
     _send_all(broker, raw, lease, deadline, other=worker)
 
+    rdhup_sent = False
+
+    def _signal_worker_fin() -> None:
+        nonlocal rdhup_sent
+        if not rdhup_sent:
+            rdhup_sent = True
+            with contextlib.suppress(OSError):
+                broker.shutdown(socket.SHUT_WR)
+
     forwarded = 0
     while lease.active() and time.monotonic() < deadline:
-        chunk = _recv_some(broker, CHUNK, lease, deadline, other=worker)
+        chunk = _recv_some(
+            broker,
+            CHUNK,
+            lease,
+            deadline,
+            other=worker,
+            on_other_rdhup=None if rdhup_sent else _signal_worker_fin,
+        )
         if not chunk:
             return
         forwarded += len(chunk)

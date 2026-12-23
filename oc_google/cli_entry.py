@@ -70,7 +70,7 @@ def load_cli():
 
 
 def _usage(stderr) -> int:
-    print("usage: oc-sandbox google {connect LABEL|status|disconnect LABEL}", file=stderr)
+    print("usage: oc-sandbox google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}", file=stderr)
     return 2
 
 
@@ -79,6 +79,8 @@ def _dispatch(connect, subcommand: str, rest: list[str], stdout, stderr) -> int:
         return connect.status_report(stream=stdout)
     if subcommand == "connect" and len(rest) == 1:
         return connect.connect_for(rest[0])
+    if subcommand == "recover-hold" and len(rest) == 1:
+        return connect.recover_hold_for(rest[0], stream=stdout, err_stream=stderr)
     if subcommand == "disconnect" and len(rest) == 1:
         return connect.disconnect_for(rest[0])
     return _usage(stderr)

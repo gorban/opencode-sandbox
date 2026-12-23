@@ -777,7 +777,7 @@ class SessionBrokerTests(unittest.TestCase):
                 (["--provider", "openai", "-d"], "cannot be combined"),
                 (["--provider", "openai", "-x"], "cannot be combined"),
                 (["--provider", "claude"], "not yet qualified"),
-                (["--provider", "google"], "not yet qualified"),
+                (["--provider", "google/BAD_LABEL"], "invalid provider instance label"),
                 (["--provider", "bogus"], "unsupported provider"),
                 (["--provider", "openai", "--provider", "openai"], "only be specified once"),
                 (["-i", "openai-relay", "-k"], "invalid instance name"),

@@ -2552,5 +2552,102 @@ class MarkedWatcherTests(unittest.TestCase):
             self.assertTrue(claim.denied)
 
 
+class SessionRelayHalfCloseIdempotencyTests(unittest.TestCase):
+    def test_forward_other_rdhup_ignores_unrelated_events(self):
+        called = []
+        poll = unittest.mock.MagicMock()
+        self.assertFalse(
+            session_relay._forward_other_rdhup(
+                [(5, select.POLLIN), (7, select.POLLIN)],
+                7,
+                poll,
+                lambda: called.append(True),
+            )
+        )
+        self.assertEqual(called, [])
+        poll.modify.assert_not_called()
+
+    def test_worker_fin_shutdown_is_idempotent_across_spurious_recv_wouldblock(self):
+        worker, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        broker, provider = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        for sock in (worker, client, broker, provider):
+            self.addCleanup(sock.close)
+
+        shutdown_calls = []
+        recv_attempts = [0]
+
+        class _ProxyBroker:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def fileno(self):
+                return self._inner.fileno()
+
+            def setblocking(self, flag):
+                return self._inner.setblocking(flag)
+
+            def send(self, data):
+                return self._inner.send(data)
+
+            def shutdown(self, how):
+                shutdown_calls.append(how)
+                return self._inner.shutdown(how)
+
+            def recv(self, size):
+                recv_attempts[0] += 1
+                if recv_attempts[0] == 1:
+                    raise BlockingIOError("spurious POLLIN wakeup")
+                return self._inner.recv(size)
+
+        proof = b'P' * session_relay.relay.PROOF_SIZE
+        req = b'GET /models HTTP/1.1\r\nHost: localhost\r\n\r\n'
+        client.sendall(req)
+        client.shutdown(socket.SHUT_WR)
+
+        def _drive_provider():
+            # Drain framed request from relay, then wait for worker FIN (SHUT_WR), then respond.
+            framed = bytearray()
+            expected = len(session_relay.relay.PROOF_PREFIX) + len(proof) + session_relay.REQUEST_LENGTH.size + len(req)
+            while len(framed) < expected:
+                chunk = provider.recv(expected - len(framed))
+                if not chunk:
+                    break
+                framed.extend(chunk)
+            # First empty read confirms SHUT_WR from relay.
+            eof_chunk = provider.recv(16)
+            self.assertEqual(eof_chunk, b'')
+            provider.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+            provider.shutdown(socket.SHUT_WR)
+
+        # Force _wait to observe POLLRDHUP on worker twice across the BlockingIOError retry
+        # by invoking the real _signal_worker_fin callback a second time before delivering data.
+        real_wait = session_relay._wait
+        seen_cb = []
+
+        def _wait_twice(peer, mask, lease, deadline, other=None, *, on_other_rdhup=None):
+            if on_other_rdhup is not None:
+                seen_cb.append(on_other_rdhup)
+                if len(seen_cb) == 2:
+                    on_other_rdhup()
+            return real_wait(peer, mask, lease, deadline, other, on_other_rdhup=on_other_rdhup)
+
+        class _FencedLease(ScriptedLease):
+            @contextlib.contextmanager
+            def fence(self):
+                yield
+
+        driver = threading.Thread(target=_drive_provider, daemon=True)
+        driver.start()
+        try:
+            with patch.object(session_relay, '_wait', side_effect=_wait_twice):
+                session_relay.forward_stream(
+                    worker, _ProxyBroker(broker), _FencedLease('active'), proof, time.monotonic() + 5.0
+                )
+        finally:
+            driver.join(timeout=5.0)
+        self.assertEqual(shutdown_calls, [socket.SHUT_WR])
+        self.assertEqual(client.recv(128), b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+
+
 if __name__ == '__main__':
     unittest.main()

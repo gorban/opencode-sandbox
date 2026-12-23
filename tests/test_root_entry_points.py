@@ -316,7 +316,10 @@ class SessionEntryPointTest(unittest.TestCase):
         modules = {'oc_openai': package, 'oc_openai.cli': cli, 'oc_openai.session_admission': admission}
         with patch.dict(sys.modules, modules):
             self.assertEqual(self.namespace['main'](), 23)
-            self.assertEqual(load.call_args_list, [call('oc_providers'), call('oc_openai')])
+            self.assertEqual(
+                load.call_args_list,
+                [call('oc_providers'), call('oc_orchestrator'), call('oc_google'), call('oc_openai')],
+            )
             cli.StreamTerminal.assert_called_once_with(streams.stdin, streams.stdout, streams.stderr)
             admission.AdmissionChannel.assert_called_once_with(3, 4, 101)
             admission.run_admission_session.assert_called_once_with(

@@ -1218,14 +1218,24 @@ esac
         for forbidden in ("OPENAI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY"):
             self.assertNotIn(forbidden, captured_mini["env"])
 
-        # 3. `--provider google` and `--provider google/personal` fail closed with exit 2.
-        for argv in (["--provider", "google"], ["--provider", "google/personal"]):
-            res_g = subprocess.run(
+        # 3. `--provider claude` and `--provider claude/personal` fail closed with exit 2; `--provider google` passes through.
+        for argv in (["--provider", "claude"], ["--provider", "claude/personal"]):
+            res_c = subprocess.run(
                 ["bash", str(script), *argv],
                 env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
             )
-            self.assertEqual(res_g.returncode, 2, f"argv={argv} stderr={res_g.stderr}")
-            self.assertIn("not yet qualified", res_g.stderr)
+            self.assertEqual(res_c.returncode, 2, f"argv={argv} stderr={res_c.stderr}")
+            self.assertIn("not yet qualified", res_c.stderr)
+        for target in ("google", "google/personal"):
+            if capture_file.exists():
+                capture_file.unlink()
+            res_g = subprocess.run(
+                ["bash", str(script), "--provider", target],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(res_g.returncode, 0, f"target={target} stderr={res_g.stderr}")
+            captured_g = json.loads(capture_file.read_text(encoding="utf-8"))
+            self.assertEqual(captured_g["spec"]["provider_filter"], target)
 
     def test_managed_launch_never_prepares_legacy_home_volume(self):
         script, stub_dir, _capture_file, podman_log = self._prepare_stub_checkout()
