@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import ipaddress
 import json
+import logging
 import os
 from queue import Empty, Queue
 import re
@@ -503,6 +504,7 @@ def _transport_failure(stage, *, observed, post_reply, token_written, userinfo_p
 
 _SSE_IGNORED_PREFIXES = (b"event:", b"id:", b"retry:")
 _UTF8_BOM = b"\xef\xbb\xbf"
+_SSE_DONE = b"[DONE]"
 _KEY_RESPONSE = "response"
 _KEY_CANDIDATES = "candidates"
 _KEY_CONTENT = "content"
@@ -513,8 +515,25 @@ _KEY_MODEL_VERSION = "modelVersion"
 _KEY_FUNCTION_CALL = "functionCall"
 _KEY_THOUGHT_SIG = "thoughtSignature"
 _ALLOWED_TEXT_PART_KEYS = frozenset({"text", "thought", _KEY_THOUGHT_SIG})
+_ALLOWED_CALL_PART_KEYS = frozenset({_KEY_FUNCTION_CALL, _KEY_THOUGHT_SIG})
+_ALLOWED_CALL_OBJ_KEYS = frozenset({"id", "name", "args"})
 _TOOL_LIKE_PART_KEYS = frozenset({"functioncall", "executablecode"})
 _USAGE_FIELDS = ("promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "totalTokenCount")
+_MAX_TOOLS_INFERENCE_BODY = 786_432
+_MAX_OBSERVED_FUNCTION_CALLS = 16
+_MAX_OBSERVED_THOUGHT_SIGNATURES = 32
+_MAX_DIAGNOSTIC_KEY_LEN = 40
+PROMPT_BLOCKED_MESSAGE = "Google declined this prompt"
+_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedFunctionCall:
+    """One parsed upstream functionCall part captured by the host forwarder."""
+
+    name: str
+    args_json: str
+    call_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -532,6 +551,11 @@ class InferenceForwardReceipt:
     saw_function_call: bool
     saw_malformed_frame: bool = False
     canonical_sse: bytes = field(default=b"", repr=False)
+    function_calls: tuple[ObservedFunctionCall, ...] = ()
+    thought_signatures: tuple[str, ...] = ()
+    malformed_function_call: bool = False
+    unknown_part_key: str | None = None
+    prompt_blocked: bool = False
 
     @property
     def output_tokens(self) -> int | None:
@@ -625,7 +649,7 @@ def _parse_sse_object(raw_frame: bytes) -> dict | None:
 
 
 def _parse_sse_frame(raw_frame: bytes) -> dict | None:
-    if raw_frame == b"[DONE]":
+    if raw_frame == _SSE_DONE:
         return None
     obj = _parse_sse_object(raw_frame)
     if obj is None:
@@ -672,18 +696,139 @@ def _copy_validated_text_fields(part: dict) -> dict[str, object] | None:
     return rebuilt
 
 
-def _rebuild_text_part(part: object) -> tuple[dict[str, object] | None, bool, bool]:
+def _valid_ascii_call_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and type(value) is str
+        and 1 <= len(value) <= 128
+        and all(32 <= ord(ch) <= 126 for ch in value)
+    )
+
+
+def _parse_observed_function_call(raw_call: object) -> tuple[ObservedFunctionCall, dict[str, object]] | None:
+    if (
+        not isinstance(raw_call, dict)
+        or type(raw_call) is not dict
+        or not {"name"} <= raw_call.keys() <= _ALLOWED_CALL_OBJ_KEYS
+    ):
+        return None
+    name = raw_call["name"]
+    args = raw_call.get("args", {}) if "args" not in raw_call else raw_call["args"]
+    call_id = raw_call.get("id")
+    raw_name = _utf8_bytes(name)
+    if raw_name is None or not raw_name or not isinstance(args, dict) or type(args) is not dict:
+        return None
+    if call_id is not None and not _valid_ascii_call_id(call_id):
+        return None
+    try:
+        canonical = json.dumps(args, separators=(",", ":"), sort_keys=True, ensure_ascii=False, allow_nan=False)
+        canonical.encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    rebuilt_fc: dict[str, object] = {"name": name, "args": json.loads(canonical)}
+    if call_id is not None:
+        rebuilt_fc["id"] = call_id
+    return ObservedFunctionCall(name=name, args_json=canonical, call_id=call_id), rebuilt_fc
+
+
+def _sanitize_diagnostic_key(raw_key: object) -> str:
+    """Keep at most 40 ASCII letters, digits, and underscores from a key name (never a value)."""
+    if not isinstance(raw_key, str) or type(raw_key) is not str:
+        return "unknown"
+    cleaned = "".join(ch for ch in raw_key if ch.isascii() and (ch.isalnum() or ch == "_"))
+    return cleaned[:_MAX_DIAGNOSTIC_KEY_LEN] or "unknown"
+
+
+def _first_unknown_key(part: dict, allowed: frozenset[str]) -> str | None:
+    for key in part:
+        if key not in allowed:
+            return _sanitize_diagnostic_key(key)
+    return None
+
+
+def describe_sse_receipt_error(receipt: InferenceForwardReceipt) -> str:
+    """Return a clean user-facing error message for a non-acceptable Google SSE receipt."""
+    if receipt.prompt_blocked:
+        return PROMPT_BLOCKED_MESSAGE
+    if receipt.saw_malformed_frame or receipt.malformed_function_call:
+        return "Upstream response contained a malformed SSE frame"
+    return "Google upstream returned incomplete 200 SSE stream"
+
+
+class _SseToolCollector:
+    """Collect validated observed functionCalls, thoughtSignatures, and diagnostics during canonical rebuild."""
+
+    def __init__(self, *, allow_function_calls: bool = False):
+        self.allow_function_calls = allow_function_calls
+        self.calls: list[ObservedFunctionCall] = []
+        self.signatures: list[str] = []
+        self.malformed_call = False
+        self.unknown_part_key: str | None = None
+        self.prompt_blocked = False
+
+    def record_unknown_part_key(self, key: str | None) -> None:
+        if key is not None and self.unknown_part_key is None:
+            self.unknown_part_key = key
+
+    def record_signature(self, sig: str) -> None:
+        if sig in self.signatures:
+            return
+        if len(self.signatures) >= _MAX_OBSERVED_THOUGHT_SIGNATURES:
+            self.malformed_call = True
+            return
+        self.signatures.append(sig)
+
+    def rebuild_function_call_part(self, part: dict) -> dict[str, object] | None:
+        if not part.keys() <= _ALLOWED_CALL_PART_KEYS:
+            self.record_unknown_part_key(_first_unknown_key(part, _ALLOWED_CALL_PART_KEYS))
+            self.malformed_call = True
+            return None
+        rebuilt: dict[str, object] = {}
+        if _KEY_THOUGHT_SIG in part:
+            sig = part[_KEY_THOUGHT_SIG]
+            if not _valid_thought_sig(sig):
+                self.malformed_call = True
+                return None
+            self.record_signature(sig)
+            rebuilt[_KEY_THOUGHT_SIG] = sig
+        raw_fc = part[_KEY_FUNCTION_CALL]
+        if isinstance(raw_fc, dict) and type(raw_fc) is dict and not raw_fc.keys() <= _ALLOWED_CALL_OBJ_KEYS:
+            self.record_unknown_part_key(_first_unknown_key(raw_fc, _ALLOWED_CALL_OBJ_KEYS))
+        parsed = _parse_observed_function_call(raw_fc)
+        if parsed is None or len(self.calls) >= _MAX_OBSERVED_FUNCTION_CALLS:
+            self.malformed_call = True
+            return None
+        observed, rebuilt_fc = parsed
+        self.calls.append(observed)
+        rebuilt[_KEY_FUNCTION_CALL] = rebuilt_fc
+        return rebuilt
+
+
+def _record_unknown_key(part: dict, allowed: frozenset[str], collector: _SseToolCollector | None) -> None:
+    if collector is not None:
+        collector.record_unknown_part_key(_first_unknown_key(part, allowed))
+
+
+def _rebuild_part(
+    part: object, collector: _SseToolCollector | None = None,
+) -> tuple[dict[str, object] | None, bool, bool]:
     if not isinstance(part, dict) or type(part) is not dict or not part:
         return None, False, True
     if _KEY_FUNCTION_CALL in part:
+        if collector is not None and collector.allow_function_calls:
+            return collector.rebuild_function_call_part(part), True, False
         return None, True, False
     if _has_tool_like_part_key(part):
+        _record_unknown_key(part, _ALLOWED_TEXT_PART_KEYS, collector)
         return None, True, True
     if not part.keys() <= _ALLOWED_TEXT_PART_KEYS or not (part.keys() & {"text", _KEY_THOUGHT_SIG}):
+        _record_unknown_key(part, _ALLOWED_TEXT_PART_KEYS, collector)
         return None, False, True
     rebuilt = _copy_validated_text_fields(part)
     if rebuilt is None:
         return None, False, True
+    if collector is not None and _KEY_THOUGHT_SIG in rebuilt:
+        collector.record_signature(str(rebuilt[_KEY_THOUGHT_SIG]))
     return rebuilt, False, False
 
 
@@ -694,14 +839,16 @@ def _validated_nonempty_str(value: object) -> str | None:
     return str(value)
 
 
-def _rebuild_parts_list(parts: object) -> tuple[list[dict[str, object]] | None, bool, bool]:
+def _rebuild_parts_list(
+    parts: object, collector: _SseToolCollector | None,
+) -> tuple[list[dict[str, object]] | None, bool, bool]:
     if not isinstance(parts, list) or type(parts) is not list:
         return None, False, True
     rebuilt_parts: list[dict[str, object]] = []
     saw_call = False
     malformed = False
     for part in parts:
-        rp, p_call, p_mal = _rebuild_text_part(part)
+        rp, p_call, p_mal = _rebuild_part(part, collector)
         saw_call = saw_call or p_call
         malformed = malformed or p_mal
         if rp is not None:
@@ -709,7 +856,9 @@ def _rebuild_parts_list(parts: object) -> tuple[list[dict[str, object]] | None, 
     return rebuilt_parts, saw_call, malformed
 
 
-def _rebuild_content(content: object) -> tuple[dict[str, object] | None, bool, bool]:
+def _rebuild_content(
+    content: object, collector: _SseToolCollector | None = None,
+) -> tuple[dict[str, object] | None, bool, bool]:
     if not isinstance(content, dict) or type(content) is not dict:
         return None, False, True
     rebuilt: dict[str, object] = {}
@@ -720,14 +869,16 @@ def _rebuild_content(content: object) -> tuple[dict[str, object] | None, bool, b
     saw_call = False
     malformed = False
     if _KEY_PARTS in content:
-        rebuilt_parts, saw_call, malformed = _rebuild_parts_list(content[_KEY_PARTS])
+        rebuilt_parts, saw_call, malformed = _rebuild_parts_list(content[_KEY_PARTS], collector)
         if rebuilt_parts is None:
             return None, False, True
         rebuilt[_KEY_PARTS] = rebuilt_parts
     return (rebuilt or None), saw_call, malformed
 
 
-def _rebuild_candidate(candidate: object) -> tuple[dict[str, object] | None, str | None, bool, bool]:
+def _rebuild_candidate(
+    candidate: object, collector: _SseToolCollector | None = None,
+) -> tuple[dict[str, object] | None, str | None, bool, bool]:
     if not isinstance(candidate, dict) or type(candidate) is not dict:
         return None, None, False, True
     rebuilt: dict[str, object] = {}
@@ -735,10 +886,10 @@ def _rebuild_candidate(candidate: object) -> tuple[dict[str, object] | None, str
     saw_call = False
     malformed = False
     if _KEY_CONTENT in candidate:
-        rc, saw_call, malformed = _rebuild_content(candidate[_KEY_CONTENT])
+        rc, saw_call, malformed = _rebuild_content(candidate[_KEY_CONTENT], collector)
         if rc is not None:
             rebuilt[_KEY_CONTENT] = rc
-    if _KEY_FINISH_REASON in candidate:
+    if _KEY_FINISH_REASON in candidate and candidate[_KEY_FINISH_REASON] is not None:
         reason = _validated_nonempty_str(candidate[_KEY_FINISH_REASON])
         if reason is None:
             malformed = True
@@ -754,7 +905,9 @@ def _rebuild_candidate(candidate: object) -> tuple[dict[str, object] | None, str
     return (rebuilt or None), finish, saw_call, malformed
 
 
-def _rebuild_candidates_list(cands: object) -> tuple[list[dict[str, object]] | None, str | None, bool, bool]:
+def _rebuild_candidates_list(
+    cands: object, collector: _SseToolCollector | None = None,
+) -> tuple[list[dict[str, object]] | None, str | None, bool, bool]:
     if not isinstance(cands, list) or type(cands) is not list:
         return None, None, False, True
     rebuilt: list[dict[str, object]] = []
@@ -762,7 +915,7 @@ def _rebuild_candidates_list(cands: object) -> tuple[list[dict[str, object]] | N
     saw_call = False
     malformed = False
     for cand in cands:
-        rc, reason, c_call, c_mal = _rebuild_candidate(cand)
+        rc, reason, c_call, c_mal = _rebuild_candidate(cand, collector)
         if reason is not None:
             finish = reason
         saw_call = saw_call or c_call
@@ -772,16 +925,27 @@ def _rebuild_candidates_list(cands: object) -> tuple[list[dict[str, object]] | N
     return (rebuilt or None), finish, saw_call, malformed
 
 
+def _check_prompt_feedback_blocked(body: dict, collector: _SseToolCollector | None) -> None:
+    if collector is None:
+        return
+    feedback = body.get("promptFeedback")
+    if type(feedback) is dict:
+        reason = feedback.get("blockReason")
+        if type(reason) is str and reason:
+            collector.prompt_blocked = True
+
+
 def _rebuild_response_body(
-    body: dict,
+    body: dict, collector: _SseToolCollector | None = None,
 ) -> tuple[dict[str, object] | None, str | None, tuple[int | None, int | None, int | None, int | None], bool, bool]:
+    _check_prompt_feedback_blocked(body, collector)
     rebuilt: dict[str, object] = {}
     finish: str | None = None
     usage_tuple: tuple[int | None, int | None, int | None, int | None] = (None, None, None, None)
     saw_call = False
     malformed = False
     if _KEY_CANDIDATES in body:
-        rcands, finish, saw_call, c_mal = _rebuild_candidates_list(body[_KEY_CANDIDATES])
+        rcands, finish, saw_call, c_mal = _rebuild_candidates_list(body[_KEY_CANDIDATES], collector)
         malformed = malformed or c_mal
         if rcands is not None:
             rebuilt[_KEY_CANDIDATES] = rcands
@@ -816,8 +980,32 @@ def _encode_canonical_sse_frame(body: dict[str, object], *, wrapped: bool) -> by
     return b"data: " + payload + b"\r\n\r\n"
 
 
+def _walk_json_strings(node: object, out: list[str]) -> None:
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str) and type(cur) is str:
+            out.append(cur)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+
+
+def extract_sse_decoded_strings(raw_sse: bytes) -> tuple[str, ...]:
+    """Extract all decoded JSON strings across every SSE frame before unknown keys are dropped."""
+    strings: list[str] = []
+    for raw_frame in _extract_sse_events(raw_sse)[0]:
+        if raw_frame == _SSE_DONE:
+            continue
+        try:
+            parsed = json.loads(raw_frame.decode("utf-8", errors="replace"), object_pairs_hook=list)
+        except (ValueError, RecursionError):
+            continue
+        _walk_json_strings(parsed, strings)
+    return tuple(strings)
+
+
 def _process_one_sse_frame(
-    raw_frame: bytes,
+    raw_frame: bytes, collector: _SseToolCollector,
 ) -> tuple[bytes | None, str | None, tuple[int | None, int | None, int | None, int | None], bool, bool]:
     obj = _parse_sse_object(raw_frame)
     if obj is None:
@@ -825,28 +1013,24 @@ def _process_one_sse_frame(
     inner, wrapped = _unwrap_sse_envelope(obj)
     if inner is None:
         return None, None, (None, None, None, None), False, True
-    rebuilt, reason, parsed_usage, has_call, frame_mal = _rebuild_response_body(inner)
-    encoded = (
-        _encode_canonical_sse_frame(rebuilt, wrapped=wrapped)
-        if (rebuilt is not None and not frame_mal and not has_call)
-        else None
-    )
+    rebuilt, reason, parsed_usage, has_call, frame_mal = _rebuild_response_body(inner, collector)
+    can_emit = rebuilt is not None and not frame_mal and (collector.allow_function_calls or not has_call)
+    encoded = _encode_canonical_sse_frame(rebuilt, wrapped=wrapped) if can_emit else None
     return encoded, reason, parsed_usage, has_call, frame_mal
 
 
-def parse_inference_sse_receipt(status: int, raw_sse: bytes) -> InferenceForwardReceipt:
-    """Strictly parse SSE frames and rebuild canonical closed-schema SSE on the host forwarder."""
-    if status != 200:
-        return InferenceForwardReceipt(status, raw_sse, False, None, None, None, None, None, False, False, b"")
-    frames, saw_malformed_frame = _extract_sse_events(raw_sse)
+def _accumulate_sse_frames(
+    frames: list[bytes], collector: _SseToolCollector, *, initial_malformed: bool,
+) -> tuple[str | None, bool, bool, tuple[int | None, int | None, int | None, int | None], list[bytes]]:
     finish_reason: str | None = None
     saw_function_call = False
+    saw_malformed_frame = initial_malformed
     usage_tuple: tuple[int | None, int | None, int | None, int | None] = (None, None, None, None)
     canonical_chunks: list[bytes] = []
     for raw_frame in frames:
-        if raw_frame == b"[DONE]":
+        if raw_frame == _SSE_DONE:
             continue
-        encoded, reason, parsed_usage, has_call, frame_mal = _process_one_sse_frame(raw_frame)
+        encoded, reason, parsed_usage, has_call, frame_mal = _process_one_sse_frame(raw_frame, collector)
         if reason is not None:
             finish_reason = reason
         if parsed_usage[0] is not None:
@@ -855,8 +1039,25 @@ def parse_inference_sse_receipt(status: int, raw_sse: bytes) -> InferenceForward
         saw_malformed_frame = saw_malformed_frame or frame_mal
         if encoded is not None:
             canonical_chunks.append(encoded)
-    complete = finish_reason is not None and not saw_malformed_frame
-    canonical_sse = b"".join(canonical_chunks) if (complete and not saw_function_call) else b""
+    return finish_reason, saw_function_call, saw_malformed_frame, usage_tuple, canonical_chunks
+
+
+def parse_inference_sse_receipt(
+    status: int, raw_sse: bytes, *, allow_function_calls: bool = False,
+) -> InferenceForwardReceipt:
+    """Strictly parse SSE frames and rebuild canonical closed-schema SSE on the host forwarder."""
+    if status != 200:
+        return InferenceForwardReceipt(status, raw_sse, False, None, None, None, None, None, False, False, b"")
+    frames, initial_malformed = _extract_sse_events(raw_sse)
+    collector = _SseToolCollector(allow_function_calls=allow_function_calls)
+    finish_reason, saw_function_call, saw_malformed_frame, usage_tuple, canonical_chunks = _accumulate_sse_frames(
+        frames, collector, initial_malformed=initial_malformed,
+    )
+    if collector.unknown_part_key is not None:
+        _LOGGER.warning("Refused Google SSE part with unknown key: %s", collector.unknown_part_key)
+    complete = finish_reason is not None and not saw_malformed_frame and not collector.malformed_call
+    canonical_ok = complete and (allow_function_calls or not saw_function_call)
+    canonical_sse = b"".join(canonical_chunks) if canonical_ok else b""
     return InferenceForwardReceipt(
         status=200,
         raw_sse=raw_sse,
@@ -869,12 +1070,26 @@ def parse_inference_sse_receipt(status: int, raw_sse: bytes) -> InferenceForward
         saw_function_call=saw_function_call,
         saw_malformed_frame=saw_malformed_frame,
         canonical_sse=canonical_sse,
+        function_calls=tuple(collector.calls),
+        thought_signatures=tuple(collector.signatures),
+        malformed_function_call=collector.malformed_call,
+        unknown_part_key=collector.unknown_part_key,
+        prompt_blocked=collector.prompt_blocked and finish_reason is None,
     )
 
 
-def _inference_request_packet(authorization: bytes, body: bytes) -> tuple[str, bytes, int]:
-    host, method, target, media, max_request, max_reply = MetadataRoute.STREAM_GENERATE_CONTENT.value
-    if type(body) is not bytes or not 0 < len(body) <= max_request:
+def _inference_request_packet(
+    authorization: bytes, body: bytes, *, max_request_bytes: int | None = None,
+) -> tuple[str, bytes, int]:
+    host, method, target, media, default_max_request, max_reply = MetadataRoute.STREAM_GENERATE_CONTENT.value
+    effective_max = default_max_request if max_request_bytes is None else max_request_bytes
+    if (
+        not isinstance(effective_max, int)
+        or type(effective_max) is not int
+        or not 1 <= effective_max <= _MAX_TOOLS_INFERENCE_BODY
+    ):
+        raise _MetadataSetupError("Invalid Google inference request bound")
+    if type(body) is not bytes or not 0 < len(body) <= effective_max:
         raise _MetadataSetupError("Invalid Google inference request size")
     authorized = (
         type(authorization) is bytes
@@ -1010,11 +1225,13 @@ def exchange_inference_sse(
     body: bytes,
     deadline: float,
     deliver: Callable[[Callable[[], None]], None],
+    max_request_bytes: int | None = None,
+    allow_function_calls: bool = False,
 ) -> InferenceForwardReceipt:
     """Send one validated streamGenerateContent?alt=sse request and return a host receipt."""
     if _remaining(deadline) > _MAX_INFERENCE_SECONDS:
         raise _MetadataSetupError("Google inference deadline exceeds the operation limit")
-    host, packet, limit = _inference_request_packet(authorization, body)
+    host, packet, limit = _inference_request_packet(authorization, body, max_request_bytes=max_request_bytes)
     try:
         with _metadata_connection(host, deadline) as connection:
             _send_all_under_gate(connection, packet, deadline, deliver)
@@ -1023,7 +1240,7 @@ def exchange_inference_sse(
             if status == 200 and not _is_sse_content_type(fields.get(b"content-type", b"")):
                 raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
             raw = _read_inference_body(connection, initial_body, fields, limit, deadline)
-            return parse_inference_sse_receipt(status, raw)
+            return parse_inference_sse_receipt(status, raw, allow_function_calls=allow_function_calls)
     except (MetadataDestinationError, OSError) as error:
         if isinstance(error, MetadataDestinationError):
             raise
