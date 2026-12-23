@@ -3475,14 +3475,18 @@ class GoogleSessionAdapterCoverageTests(unittest.TestCase):
                 tls_cli.sendall(b"GET /bad HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n\r\n")
                 self.assertIn(b"403", tls_cli.recv(256))
 
-        # Semaphore full path in _serve_metadata
-        acquired = [srv._tunnel_slots.acquire(blocking=False) for _ in range(8)]
+        # Semaphore full path in _serve_metadata. The tunnel above frees its slot in its own
+        # thread, so wait for every slot: with one free, the connection would be served instead.
+        acquired = [srv._tunnel_slots.acquire(timeout=5.0) for _ in range(8)]
         try:
-            sat = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sat.connect(str(srv.connector))
-            sat.settimeout(2.0)
-            self.assertEqual(sat.recv(16), b"")
-            sat.close()
+            self.assertEqual(acquired, [True] * 8)
+            with patch.object(srv, "_handle_tunnel") as served:
+                sat = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.addCleanup(sat.close)
+                sat.connect(str(srv.connector))
+                sat.settimeout(2.0)
+                self.assertEqual(sat.recv(16), b"")
+            served.assert_not_called()
         finally:
             for got in acquired:
                 if got:

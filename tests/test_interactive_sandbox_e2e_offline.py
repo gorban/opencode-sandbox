@@ -1703,6 +1703,7 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
                 ]
 
             fake_net = FakeOpenAINetworkEnd(cert_dir, _overage_events)
+            stack.callback(fake_net.join_all)
             stack.enter_context(patch.object(openai_responses, "_connect", side_effect=fake_net.connect))
             browser = _SyntheticOAuthBrowser("oaiapp_l2_e2e")
             verifier = _SyntheticIDTokenVerifier()
