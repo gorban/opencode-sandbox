@@ -1884,25 +1884,45 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                     proc.stderr.strip(),
                     f"oc-sandbox: --provider {target} is not yet qualified for sandbox launch",
                 )
-            for kind in ("claude", "google"):
-                proc = subprocess.run(
-                    ["/bin/bash", str(script), kind, "connect", "work"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-                self.assertFalse(
-                    stub_log.exists(),
-                    f"Fail-closed host stub stopped `{kind} connect work`: "
-                    f"{stub_log.read_text(encoding='utf-8').strip() if stub_log.exists() else ''}",
-                )
-                self.assertEqual(proc.returncode, 2, f"Expected rc=2 refusal for `{kind} connect work`")
-                self.assertEqual(
-                    proc.stderr.strip(),
-                    f"oc-sandbox: unexpected argument: {kind}",
-                )
+            proc = subprocess.run(
+                ["/bin/bash", str(script), "claude", "connect", "work"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertFalse(
+                stub_log.exists(),
+                f"Fail-closed host stub stopped `claude connect work`: "
+                f"{stub_log.read_text(encoding='utf-8').strip() if stub_log.exists() else ''}",
+            )
+            self.assertEqual(proc.returncode, 2, "Expected rc=2 refusal for `claude connect work`")
+            self.assertEqual(
+                proc.stderr.strip(),
+                "oc-sandbox: unexpected argument: claude",
+            )
+            # Standalone `oc-sandbox google connect work` dispatches to the isolated Google CLI
+            # and refuses the mismatched scratch HOME before any host tool or network step.
+            proc_g = subprocess.run(
+                ["/bin/bash", str(script), "google", "connect", "work"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertFalse(
+                stub_log.exists(),
+                f"Fail-closed host stub stopped `google connect work`: "
+                f"{stub_log.read_text(encoding='utf-8').strip() if stub_log.exists() else ''}",
+            )
+            self.assertEqual(proc_g.returncode, 1, f"Expected rc=1 from standalone Google CLI: {proc_g.stderr}")
+            self.assertEqual(proc_g.stdout, "")
+            self.assertEqual(
+                proc_g.stderr.strip(),
+                "oc-sandbox google: HOME does not match workstation account",
+            )
 
 
 if __name__ == "__main__":

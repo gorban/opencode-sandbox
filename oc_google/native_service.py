@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from oc_orchestrator.runtime import Failure, check_private_directory, host
+from oc_orchestrator.runtime import Failure, check_private_directory, get_host_mode, host
 
 from .native_namespace import (
     NativeNamespaceError, prepare_cold_namespace, prepare_enrollment_namespace, prepare_signed_out_namespace,
@@ -94,9 +94,13 @@ def _spawn(namespace):
         "PATH": "/usr/bin:/bin", "HOME": pwd.getpwuid(uid).pw_dir, "LANG": "C.UTF-8",
         "XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
     }
-    command = ["/usr/bin/host-spawn", "--cwd=/", "--no-pty", "--env=", "/usr/bin/env", "-i",
-               *(f"{key}={value}" for key, value in environment.items()), *namespace.argv]
-    environment["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/host{runtime}/bus"
+    if get_host_mode() == "local":
+        command = ["/usr/bin/env", "-i", *(f"{key}={value}" for key, value in environment.items()),
+                   *namespace.argv]
+    else:
+        command = ["/usr/bin/host-spawn", "--cwd=/", "--no-pty", "--env=", "/usr/bin/env", "-i",
+                   *(f"{key}={value}" for key, value in environment.items()), *namespace.argv]
+        environment["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/host{runtime}/bus"
     return subprocess.Popen(command, cwd="/", env=environment, close_fds=True,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 

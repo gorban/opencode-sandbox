@@ -1,6 +1,7 @@
 """Stage the exact qualified standalone Antigravity editor ACP artifacts."""
 
 from dataclasses import dataclass
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -29,13 +30,43 @@ def _fingerprint(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def pinned_build_digest() -> str:
+    """Return the stable SHA-256 build identity for the pinned standalone ACP pair."""
+    identity = hashlib.sha256(b"oc-sandbox/google-standalone-acp/v1\0")
+    for name, (size, digest) in sorted(_PINNED.items()):
+        identity.update(f"{name}\0{size}\0{digest}\n".encode("ascii"))
+    return identity.hexdigest()
+
+
+def _open_member_fd(source: int, name: str) -> int:
+    try:
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=source)
+    except FileNotFoundError:
+        raise NativeArtifactError(
+            f"Standalone Google ACP artifact '{name}' is unavailable (missing) in "
+            "~/.local/share/oc-sandbox/google/standalone-1.5.2."
+        ) from None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise NativeArtifactError(
+                f"Unrecognized standalone Google ACP artifact '{name}' (unsafe permissions)."
+            ) from None
+        raise
+
+
 def _open_member(source, name, size):
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=source)
+    fd = _open_member_fd(source, name)
     try:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, os.geteuid()}
-                or info.st_mode & 0o022 or info.st_size != size):
-            raise NativeArtifactError("Unrecognized standalone Google ACP artifact")
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, os.geteuid()} or info.st_mode & 0o022:
+            raise NativeArtifactError(
+                f"Unrecognized standalone Google ACP artifact '{name}' (unsafe permissions)."
+            )
+        if info.st_size != size:
+            raise NativeArtifactError(
+                f"Unrecognized standalone Google ACP artifact '{name}' "
+                f"(size mismatch: expected {size} bytes, got {info.st_size})."
+            )
     except BaseException:
         os.close(fd)
         raise
@@ -69,7 +100,9 @@ def _copy_member(source, destination, name, size, digest):
                 remaining -= len(chunk)
             if (checksum.hexdigest() != digest or reader.read(1)
                     or _fingerprint(before) != _fingerprint(os.fstat(reader.fileno()))):
-                raise NativeArtifactError("Standalone Google ACP artifact did not match its pin")
+                raise NativeArtifactError(
+                    f"Standalone Google ACP artifact '{name}' did not match its pin (SHA-256 mismatch)."
+                )
             out.flush()
             os.fchmod(out.fileno(), 0o500)
             os.fsync(out.fileno())
@@ -102,7 +135,4 @@ def stage_standalone(source: Path | int, destination: Path) -> StagedNativeBuild
             os.close(src)
     except OSError:
         raise NativeArtifactError("Standalone Google ACP staging is unavailable") from None
-    identity = hashlib.sha256(b"oc-sandbox/google-standalone-acp/v1\0")
-    for name, (size, digest) in sorted(_PINNED.items()):
-        identity.update(f"{name}\0{size}\0{digest}\n".encode("ascii"))
-    return StagedNativeBuild(destination / _ENTRY, identity.hexdigest())
+    return StagedNativeBuild(destination / _ENTRY, pinned_build_digest())

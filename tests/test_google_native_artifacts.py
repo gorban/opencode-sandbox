@@ -94,3 +94,11 @@ class NativeBuildStagingTest(unittest.TestCase):
         with patch.object(native_artifacts, "_copy_member", side_effect=copy_then_replace), \
                 self.assertRaisesRegex(native_artifacts.NativeArtifactError, "directory changed"):
             native_artifacts.stage_standalone(self.source, self.output)
+
+    def test_os_errors_during_member_open_source_check_and_staging_are_handled(self):
+        with self.assertRaises(OSError):
+            native_artifacts._open_member_fd(-1, "agy_acp_server.par")
+        with self.assertRaisesRegex(native_artifacts.NativeArtifactError, "unavailable"):
+            native_artifacts.verify_standalone_source(-1)
+        with self.assertRaisesRegex(native_artifacts.NativeArtifactError, "unavailable"):
+            native_artifacts.stage_standalone(self.source / "missing", self.output)
