@@ -11,11 +11,11 @@ The `Python coverage baseline` job runs `python3 -IB tools/ci/coverage_check.py`
 token. It measures the pull request in the [CI Sonar consumer's](sonar-ci.md) own container:
 the same pinned Debian Python image, harness, suites and report checks, run as an unprivileged
 user with no network and a read-only tree. It reports lines and branches for every measured file.
-It fails when a file in a measured package (`PACKAGES` in
+It fails when a measured file (`CORES`, `ROOT_SCRIPTS` and `PACKAGES` in
 [`core_coverage.py`](../tools/ci/core_coverage.py)) is below 100%, when a module in a measured
 package is missing from the report, or when a measured suite fails in the container. A measured
-package must hold only regular files and directories, with no links, within fixed size limits. The two
-root cores, `oc_bridge_merge.py` and `oc_controller.py`, are reported but not yet held to 100%.
+package must hold only regular files and directories, with no links, within fixed size limits.
+To run it yourself, set `RUNNER_TEMP` to a new, empty directory; it needs rootless Podman.
 
 `python3 -IB tools/ci/core_coverage.py` runs the same suites on the host, with Python 3, venv
 support and network access to the pinned Coverage.py wheel, and applies the same rules. Host
