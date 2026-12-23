@@ -1,6 +1,7 @@
 """Edge cases of the CI and Sonar tooling in tools/ci that the scenario suites do not reach."""
 
 from contextlib import ExitStack
+import hashlib
 import io
 import json
 import os
@@ -327,6 +328,9 @@ class SandboxEdgeTests(unittest.TestCase):
         wheel = SimpleNamespace(WHEEL_HASH='0' * 64, WHEEL='x/coverage.whl')
         with self.assertRaisesRegex(PublishError, 'checksum mismatch'):
             sandbox.measurement_inputs(self.base, wheel, b'not the wheel')
+        good_wheel = SimpleNamespace(WHEEL_HASH=hashlib.sha256(b'ok').hexdigest(), WHEEL='x/coverage.whl')
+        with self.assertRaisesRegex(PublishError, 'root wheel checksum mismatch'):
+            sandbox.measurement_inputs(self.base, good_wheel, b'ok', root_wheel_data=b'not the root wheel')
 
 
 

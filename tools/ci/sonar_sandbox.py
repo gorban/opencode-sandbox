@@ -23,6 +23,35 @@ from sonar_state import owner_directory
 
 # Debian, like the hosted runner the CI suites target: coreutils in /usr/bin, git and a C compiler.
 PYTHON = 'docker.io/library/python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6'
+WHEEL_ROOT_X86_64 = (
+    'https://files.pythonhosted.org/packages/71/0b/'
+    'd3bcbbc259fcced5fb67c5d78f6e7ee965f49760c14afd931e9e663a83b2/'
+    'coverage-7.11.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl'
+)
+WHEEL_ROOT_X86_64_HASH = '16ce17ceb5d211f320b62df002fa7016b7442ea0fd260c11cec8ce7730954893'
+ROOT_TRACER_CHECK = '''
+import os
+from pathlib import Path
+import sys
+
+import coverage
+
+if not Path(coverage.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
+    raise SystemExit('Coverage.py did not load from the private environment')
+
+expected = os.environ.get('OC_COVERAGE_EXPECT_TRACER')
+if not expected:
+    raise SystemExit('Missing OC_COVERAGE_EXPECT_TRACER')
+probe = coverage.Coverage(data_file=None)
+try:
+    probe.start()
+finally:
+    probe.stop()
+collector = getattr(probe, '_collector', None)
+actual = collector.tracer_name() if collector is not None else None
+if actual != expected:
+    raise SystemExit(f'Expected Coverage.py tracer {expected!r}, got {actual!r}')
+'''
 # The image for a package's own suites (OWN_SUITES in core_coverage.py). Coverage.py measures
 # branches through sys.monitoring only from Python 3.14, which is much faster than the pure-Python
 # tracer and does not lose its tracing when a test provokes a RecursionError.
@@ -388,10 +417,22 @@ def mounts(source, inputs, scratch, tmpdir=None):
             f'--env=HOME={scratch}/home', f'--env=TMPDIR={tmpdir or scratch}']
 
 
+def root_wheel():
+    """The pinned Coverage.py wheel for the root container: (url, sha256, expected_tracer)."""
+    if os.uname().machine == 'x86_64':
+        return WHEEL_ROOT_X86_64, WHEEL_ROOT_X86_64_HASH, 'CTracer'
+    return coverage_wheel.WHEEL, coverage_wheel.WHEEL_HASH, None
+
+
 def prepare_tooling(tooling):
     tooling.mkdir(mode=0o700)
     wheel_data = cloud.download(coverage_wheel.WHEEL, 300_000, mode='wheel', label='wheel')
-    measurement_inputs(tooling, coverage_wheel, wheel_data)
+    root_url, _, _ = root_wheel()
+    root_wheel_data = (
+        None if root_url == coverage_wheel.WHEEL
+        else cloud.download(root_url, 300_000, mode='wheel', label='wheel')
+    )
+    measurement_inputs(tooling, coverage_wheel, wheel_data, root_wheel_data=root_wheel_data)
 
 
 def measure_checkout(source, tooling, store_path, measured, *, assets=None, trusted_settings=None,
@@ -443,7 +484,10 @@ def measure(store, source, tooling, wheel, *, mount_source=None):
     cd /src/work
     python -Im venv /measure/venv
     /measure/venv/bin/python -Im pip --isolated --disable-pip-version-check install \
-        --no-index --no-deps --no-cache-dir --require-hashes -r /inputs/requirements.txt
+        --no-index --no-deps --no-cache-dir --require-hashes -r "${COVERAGE_REQUIREMENTS:-/inputs/requirements.txt}"
+    if [ -n "${OC_COVERAGE_EXPECT_TRACER:-}" ]; then
+        /measure/venv/bin/python -IB /inputs/check_tracer.py
+    fi
     while [ "$#" -gt 0 ]; do
         if [ "$2" = . ]; then chmod -R u+w .; fi
         /measure/venv/bin/python -IB /inputs/measure.py run --append -m unittest discover \
@@ -481,7 +525,14 @@ cat /measure/coverage.xml
         jobs = wheel.suite_jobs(source)
     except (OSError, ValueError) as error:
         raise PublishError(f'Could not list package suites: {error}') from error
-    groups = [(PYTHON, options, [job for job in jobs if job[1] != '.'])]
+    root_url, _, root_tracer = root_wheel()
+    root_options = list(options)
+    if root_url != coverage_wheel.WHEEL:
+        root_options.extend((
+            '--env=COVERAGE_REQUIREMENTS=/inputs/requirements-root.txt',
+            f'--env=OC_COVERAGE_EXPECT_TRACER={root_tracer}',
+        ))
+    groups = [(PYTHON, root_options, [job for job in jobs if job[1] != '.'])]
     if any(job[1] == '.' for job in jobs):
         groups.append((PYTHON_OWN, [*options, '--env=COVERAGE_RCFILE=/inputs/own.ini'],
                        [job for job in jobs if job[1] == '.']))
@@ -534,9 +585,10 @@ def scanner_properties(revision, service, *, generic=False):
 
 def coverage_identity(key, revision, config):
     """Bind both publishers to the same tools and settings, keeping their revision keys distinct."""
+    _, root_hash, _ = root_wheel()
     result = {key: revision, 'scanner': SCANNER, 'python': PYTHON, 'python_own': PYTHON_OWN,
-              'wheel': coverage_wheel.WHEEL_HASH, 'properties': sha256(config).hexdigest(),
-              'cores': sorted(coverage_wheel.INCLUDE)}
+              'wheel': coverage_wheel.WHEEL_HASH, 'wheel_root': root_hash,
+              'properties': sha256(config).hexdigest(), 'cores': sorted(coverage_wheel.INCLUDE)}
     if coverage.GENERIC_COHORTS:
         result['generic'] = [{'paths': sorted(cohort.paths), 'pins': list(cohort.pins),
                               'assets': dict(cohort.assets)} for cohort in coverage.GENERIC_COHORTS]
@@ -585,7 +637,7 @@ def input_stamp(info):
     return [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def measurement_inputs(tooling, wheel_module, wheel_data):
+def measurement_inputs(tooling, wheel_module, wheel_data, root_wheel_data=None):
     if sha256(wheel_data).hexdigest() != wheel_module.WHEEL_HASH:
         raise PublishError('Coverage.py wheel checksum mismatch')
     name = Path(wheel_module.WHEEL).name
@@ -593,6 +645,15 @@ def measurement_inputs(tooling, wheel_module, wheel_data):
     (tooling / 'requirements.txt').write_text(
         f'/inputs/{name} --hash=sha256:{wheel_module.WHEEL_HASH}\n', encoding='ascii',
     )
+    if root_wheel_data is not None:
+        if sha256(root_wheel_data).hexdigest() != WHEEL_ROOT_X86_64_HASH:
+            raise PublishError('Coverage.py root wheel checksum mismatch')
+        root_name = Path(WHEEL_ROOT_X86_64).name
+        (tooling / root_name).write_bytes(root_wheel_data)
+        (tooling / 'requirements-root.txt').write_text(
+            f'/inputs/{root_name} --hash=sha256:{WHEEL_ROOT_X86_64_HASH}\n', encoding='ascii',
+        )
+        (tooling / 'check_tracer.py').write_text(ROOT_TRACER_CHECK, encoding='ascii')
     (tooling / 'measure.py').write_text(wheel_module.COVERAGE_ENTRY, encoding='ascii')
     (tooling / 'coverage.ini').write_text(wheel_module.coverage_config('root'), encoding='ascii')
     (tooling / 'own.ini').write_text(wheel_module.coverage_config('own'), encoding='ascii')

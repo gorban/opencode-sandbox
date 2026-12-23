@@ -2439,7 +2439,7 @@ class TrustedMeasurementTest(unittest.TestCase):
                 yield SimpleNamespace(trusted=Path('trusted'), input=producer, output=root / 'o'), seen, repo
 
     @staticmethod
-    def inputs(tooling, module, _data):
+    def inputs(tooling, module, _data, root_wheel_data=None):
         (tooling / 'measure.py').write_text(module.COVERAGE_ENTRY)
         (tooling / 'coverage.ini').write_text(module.coverage_config('root'))
         (tooling / 'own.ini').write_text(module.coverage_config('own'))

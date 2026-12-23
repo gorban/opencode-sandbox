@@ -13,6 +13,11 @@ from urllib.parse import urlsplit
 GITHUB_API = 'api.github.com'
 SONAR = 'sonarcloud.io'
 PYPI = 'files.pythonhosted.org'
+WHEEL_ROOT_X86_64 = (
+    'https://files.pythonhosted.org/packages/71/0b/'
+    'd3bcbbc259fcced5fb67c5d78f6e7ee965f49760c14afd931e9e663a83b2/'
+    'coverage-7.11.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl'
+)
 CE_URL = re.compile(
     r'https://sonarcloud\.io/api/ce/component\?component=gorban_opencode-sandbox&'
     r'(?:branch=main|pullRequest=[1-9][0-9]{0,9})', re.ASCII)
@@ -82,7 +87,7 @@ def origin(url, parsed, mode, credential):
             raise ValueError('Unexpected credential for an unauthenticated request')
         if mode == 'wheel':
             wheel = run_path(str(Path(__file__).with_name('core_coverage.py')))['WHEEL']
-            if url != wheel or parsed.netloc != PYPI:
+            if url not in (wheel, WHEEL_ROOT_X86_64) or parsed.netloc != PYPI:
                 raise ValueError('Unexpected coverage wheel URL')
             return PYPI, {}
         if mode == 'api':

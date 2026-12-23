@@ -12,6 +12,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -224,9 +226,11 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(retire, {'measure-store': 270, 'measure-go-store': 225, 'measure-js-store': 225,
                                   'scan-store': 225})
         # The Python store's retirement was 195 seconds of its 600-second allowance; it now needs 75 more.
+        # On x86_64, prepare_tooling downloads a second pinned wheel (12 s worst-case child timeout).
+        root_wheel_download = 12 * int(sonar_sandbox.WHEEL_ROOT_X86_64 != core_coverage.WHEEL)
         python = containers * (sonar_sandbox.PULL_TIMEOUT + sonar_sandbox.MEASURE_TIMEOUT) + 600
-        python += retire[sonar_sandbox.MEASURE_STORE] - 195
-        self.assertEqual(python, 4275)
+        python += retire[sonar_sandbox.MEASURE_STORE] - 195 + root_wheel_download
+        self.assertEqual(python, 4287)
         # C uses the Python store. Each of Go and JavaScript needs a new store with separate
         # verification, one deadline for both empty inventories, and bounded verified cleanup.
         child_stores = sum(30 + 30 + retire[leaf] for leaf in sonar_sandbox.CHILD_STORES.values())
@@ -234,8 +238,8 @@ class CoverageTests(unittest.TestCase):
         go = 360 + 30 + 2 * (130 + 75)
         javascript = 750  # Includes the shared 120-second source custody budget.
         joint = python + c + go + javascript + child_stores
-        self.assertEqual(joint, 6565)
-        self.assertEqual(115 * 60 - joint, 335)
+        self.assertEqual(joint, 6577)
+        self.assertEqual(115 * 60 - joint, 323)
 
         active = bool(sonar_coverage.generic_paths())
         expected, worst = (115, joint) if active else (75, python)
@@ -247,6 +251,101 @@ class CoverageTests(unittest.TestCase):
                 minutes = int(timeout)
                 self.assertEqual(minutes, expected)
                 self.assertLessEqual(worst, minutes * 60 - 300, 'a margin of five minutes')
+
+    def test_root_wheel_selection_and_cp312_image_coupling(self):
+        from tools.ci import sonar_http, sonar_sandbox
+
+        self.assertEqual(sonar_http.WHEEL_ROOT_X86_64, sonar_sandbox.WHEEL_ROOT_X86_64)
+        with patch.object(sonar_sandbox.os, 'uname', return_value=SimpleNamespace(machine='x86_64')):
+            self.assertEqual(
+                sonar_sandbox.root_wheel(),
+                (sonar_sandbox.WHEEL_ROOT_X86_64, sonar_sandbox.WHEEL_ROOT_X86_64_HASH, 'CTracer'),
+            )
+        for machine in ('aarch64', 'riscv64'):
+            with self.subTest(machine=machine), \
+                    patch.object(sonar_sandbox.os, 'uname', return_value=SimpleNamespace(machine=machine)):
+                self.assertEqual(
+                    sonar_sandbox.root_wheel(),
+                    (core_coverage.WHEEL, core_coverage.WHEEL_HASH, None),
+                )
+        self.assertRegex(sonar_sandbox.WHEEL_ROOT_X86_64_HASH, r'^[0-9a-f]{64}$')
+        self.assertNotEqual(sonar_sandbox.WHEEL_ROOT_X86_64_HASH, core_coverage.WHEEL_HASH)
+        # Keep the compiled wheel's Coverage.py version coupled to the portable wheel pin
+        # and its CPython ABI tag coupled to the pinned root container image.
+        portable_version = re.fullmatch(
+            r'coverage-([0-9]+(?:\.[0-9]+)*)-py3-none-any\.whl',
+            Path(core_coverage.WHEEL).name,
+        )
+        self.assertIsNotNone(portable_version)
+        expected_version = re.escape(portable_version.group(1))
+        image_version = re.search(r'python:(\d+)\.(\d+)-bookworm@sha256:[0-9a-f]{64}$', sonar_sandbox.PYTHON)
+        self.assertIsNotNone(image_version)
+        expected_tag = f'cp{image_version.group(1)}{image_version.group(2)}'
+        wheel_name = Path(sonar_sandbox.WHEEL_ROOT_X86_64).name
+        self.assertRegex(
+            wheel_name,
+            rf'^coverage-{expected_version}-{expected_tag}-{expected_tag}-manylinux.*x86_64\.whl$',
+        )
+
+    def test_root_tracer_check_enforces_expected_tracer_fail_closed(self):
+        from tools.ci import sonar_sandbox
+
+        def run_check(*, expect_tracer, reported_tracer, has_collector=True, inside_prefix=True):
+            events = []
+            with tempfile.TemporaryDirectory() as prefix, tempfile.TemporaryDirectory() as outside:
+                cov_root = Path(prefix if inside_prefix else outside)
+                fake_cov_file = cov_root / 'lib/coverage/__init__.py'
+                fake_cov_file.parent.mkdir(parents=True)
+                fake_cov_file.write_text('', encoding='ascii')
+
+                class FakeCollector:
+                    def tracer_name(self):
+                        return reported_tracer
+
+                class FakeCoverage:
+                    def __init__(self, *, data_file='unset'):
+                        events.append(('init', data_file))
+                        self._collector = FakeCollector() if has_collector else None
+
+                    def start(self):
+                        events.append('start')
+
+                    def stop(self):
+                        events.append('stop')
+
+                fake_cov = types.ModuleType('coverage')
+                fake_cov.__file__ = str(fake_cov_file)
+                fake_cov.Coverage = FakeCoverage
+
+                env_patch = {'OC_COVERAGE_EXPECT_TRACER': expect_tracer} if expect_tracer is not None else {}
+                with patch.dict(sys.modules, {'coverage': fake_cov}), \
+                        patch.dict(os.environ, env_patch, clear=True), \
+                        patch.object(sys, 'prefix', prefix):
+                    try:
+                        exec(compile(sonar_sandbox.ROOT_TRACER_CHECK, 'check_tracer.py', 'exec'), {'__name__': '__main__'})
+                    except SystemExit as exit_exc:
+                        return exit_exc.code, events
+                return 0, events
+
+        code, events = run_check(expect_tracer='CTracer', reported_tracer='CTracer')
+        self.assertEqual(code, 0)
+        self.assertEqual(events, [('init', None), 'start', 'stop'])
+
+        code, events = run_check(expect_tracer='CTracer', reported_tracer='PyTracer')
+        self.assertIn('CTracer', str(code))
+        self.assertIn('PyTracer', str(code))
+        self.assertEqual(events, [('init', None), 'start', 'stop'])
+
+        code, events = run_check(expect_tracer='CTracer', reported_tracer=None, has_collector=False)
+        self.assertIn('CTracer', str(code))
+
+        code, events = run_check(expect_tracer=None, reported_tracer='CTracer')
+        self.assertIn('OC_COVERAGE_EXPECT_TRACER', str(code))
+        self.assertEqual(events, [])
+
+        code, events = run_check(expect_tracer='CTracer', reported_tracer='CTracer', inside_prefix=False)
+        self.assertIn('private environment', str(code))
+        self.assertEqual(events, [])
 
     def test_a_measured_file_may_not_import_code_from_a_package_test_directory(self):
         # Code there is omitted from every report and from the analysis: logic moved into it would count
@@ -842,21 +941,40 @@ class CoverageTests(unittest.TestCase):
             calls['measure'] = (type(store), root, wheel)
             return b'raw'
 
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.object(check.coverage, 'GENERIC_COHORTS', ()), \
-                patch.object(check.sandbox.cloud, 'download', return_value=b'wheel') as download, \
-                patch.object(check.sandbox, 'measurement_inputs') as inputs, \
-                patch.object(check.sandbox, 'private_store', private_store), \
-                patch.object(check.sandbox, 'measure', side_effect=measure), \
-                patch.object(check.sandbox.coverage, 'canonical_report', return_value='report') as canonical:
-            scratch = Path(directory)
-            self.assertEqual(check.measure(ci.ROOT, scratch), 'report')
-        download.assert_called_once_with(check.wheel.WHEEL, 300_000, mode='wheel', label='wheel')
-        self.assertEqual(inputs.call_args.args[:2], (scratch / 'tooling', check.wheel))
-        self.assertEqual(calls['store'], (scratch / 'store', False))
-        self.assertEqual(calls['measure'], (Store, ci.ROOT, check.wheel))
-        self.assertEqual(canonical.call_args.args,
-                         (b'raw', ci.ROOT, check.wheel.measured_files(ci.ROOT), check.wheel.CORES))
+        for machine, expected_downloads, expected_root_data in (
+            (
+                'x86_64',
+                [
+                    ((check.wheel.WHEEL, 300_000), {'mode': 'wheel', 'label': 'wheel'}),
+                    ((check.sandbox.WHEEL_ROOT_X86_64, 300_000), {'mode': 'wheel', 'label': 'wheel'}),
+                ],
+                b'wheel',
+            ),
+            (
+                'aarch64',
+                [((check.wheel.WHEEL, 300_000), {'mode': 'wheel', 'label': 'wheel'})],
+                None,
+            ),
+        ):
+            calls.clear()
+            with self.subTest(machine=machine), \
+                    tempfile.TemporaryDirectory() as directory, \
+                    patch.object(check.sandbox.os, 'uname', return_value=SimpleNamespace(machine=machine)), \
+                    patch.object(check.coverage, 'GENERIC_COHORTS', ()), \
+                    patch.object(check.sandbox.cloud, 'download', return_value=b'wheel') as download, \
+                    patch.object(check.sandbox, 'measurement_inputs') as inputs, \
+                    patch.object(check.sandbox, 'private_store', private_store), \
+                    patch.object(check.sandbox, 'measure', side_effect=measure), \
+                    patch.object(check.sandbox.coverage, 'canonical_report', return_value='report') as canonical:
+                scratch = Path(directory)
+                self.assertEqual(check.measure(ci.ROOT, scratch), 'report')
+            self.assertEqual([(c.args, c.kwargs) for c in download.call_args_list], expected_downloads)
+            self.assertEqual(inputs.call_args.args[:2], (scratch / 'tooling', check.wheel))
+            self.assertEqual(inputs.call_args.kwargs, {'root_wheel_data': expected_root_data})
+            self.assertEqual(calls['store'], (scratch / 'store', False))
+            self.assertEqual(calls['measure'], (Store, ci.ROOT, check.wheel))
+            self.assertEqual(canonical.call_args.args,
+                             (b'raw', ci.ROOT, check.wheel.measured_files(ci.ROOT), check.wheel.CORES))
 
     def test_coverage_check_binds_the_active_local_checkout_inputs(self):
         from tools.ci import coverage_check as check
