@@ -11,6 +11,7 @@ import time
 from oc_providers.contracts import (
     ExposureHoldSummary,
     InstancePreflight,
+    OrdinaryHoldSummary,
     PersistedSelection,
     ProviderId,
     ProviderInstanceSpec,
@@ -22,6 +23,11 @@ from oc_providers.contracts import (
     SlotHandle,
     SlotRouteState,
     is_valid_instance_label,
+)
+from oc_providers.ordinary_holds import (
+    OrdinaryHoldLockBusyError,
+    OrdinaryHoldStore,
+    derive_openai_account_key,
 )
 from .cli import Reason, RouteUnavailable
 from .connection import ConnectionError
@@ -333,6 +339,44 @@ class OpenAISessionAdapter:
             second.label, second.directory, second.host_id, second.epoch, second.client_id, current.binding
         )
 
+    def _resolve_account_key(self, conn, binding) -> str | None:
+        subject_fn = getattr(conn, "account_subject", None)
+        if not callable(subject_fn):
+            return None
+        subject = subject_fn(binding)
+        return derive_openai_account_key(subject)
+
+    def _inspect_ordinary_hold(
+        self, backend, instance: ProviderInstanceSpec, account_key: str | None,
+    ) -> InstancePreflight | None:
+        if account_key is None:
+            return None
+        store = OrdinaryHoldStore(backend._state, "openai")
+        try:
+            insp = store.inspect_account(account_key)
+        except OrdinaryHoldLockBusyError:
+            return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
+        if not insp.held:
+            return None
+        recovery_cmd = f"oc-sandbox openai recover-hold {instance.label}" if insp.recoverable else ""
+        detail = insp.detail
+        if insp.reason == "hold_store_untrusted":
+            detail = (
+                f"inspect permissions on {store.root} before launching — "
+                "per-label recover-hold cannot repair the shared directory"
+            )
+        return InstancePreflight(
+            spec=instance,
+            readiness=ReadinessState.HELD,
+            ordinary_hold=OrdinaryHoldSummary(
+                provider="openai",
+                reason=insp.reason,
+                digest=insp.digest,
+                recovery_command=recovery_cmd,
+                detail=detail,
+            ),
+        )
+
     def preflight_for_admission(
         self, instance: ProviderInstanceSpec, *, deadline=None, cancelled=None
     ) -> InstancePreflight:
@@ -351,6 +395,14 @@ class OpenAISessionAdapter:
                 return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
             return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
 
+        try:
+            account_key = self._resolve_account_key(conn, binding)
+        except ConnectionError:
+            return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
+        held_before = self._inspect_ordinary_hold(backend, instance, account_key)
+        if held_before is not None:
+            return held_before
+
         exposure_hold = self._inspect_shared_exposure(backend)
         models = self._preflight_models(conn, binding, deadline=deadline, cancelled=cancelled)
         if not models:
@@ -358,6 +410,9 @@ class OpenAISessionAdapter:
         if deadline is not None:
             # A hold can change while authenticated model discovery is in flight.
             exposure_hold = self._inspect_shared_exposure(backend)
+            held_after = self._inspect_ordinary_hold(backend, instance, account_key)
+            if held_after is not None:
+                return held_after
         return InstancePreflight(
             spec=instance,
             readiness=ReadinessState.READY,
@@ -475,6 +530,33 @@ class OpenAISessionAdapter:
             return "active" if lease_obj.active() else "retired"
         return "retired"
 
+    def _resolve_slot_ordinary_hold(
+        self, backend, target: _OpenAISlotTarget, *, discovery_only: bool, request_budget: object,
+    ) -> tuple[OrdinaryHoldStore | None, str | None]:
+        if discovery_only:
+            return None, None
+        try:
+            account_key = self._resolve_account_key(target.conn, target.binding)
+        except ConnectionError as exc:
+            raise ProviderIntegrityError(exc.code, "OpenAI account identity could not be verified.") from None
+        if account_key is None:
+            if self._proof_gate is not None:
+                return None, None
+            raise ProviderIntegrityError("invalid_openai_identity", "OpenAI account identity is unavailable.")
+        store = OrdinaryHoldStore(backend._state, "openai")
+        try:
+            insp = store.inspect_account(account_key)
+        except OrdinaryHoldLockBusyError as exc:
+            raise ProviderIntegrityError(exc.code, exc.message) from None
+        if insp.held:
+            raise ProviderIntegrityError(insp.reason, f"OpenAI account is held ({insp.reason}).")
+        if self._proof_gate is not None:
+            return None, None
+        bind = getattr(request_budget, "bind_account_key", None)
+        if callable(bind):
+            bind(account_key)
+        return store, account_key
+
     @contextmanager
     def _open_slot_phase(self, preflight: InstancePreflight, cfg: dict[str, object], *, discovery_only: bool):
         backend = self._get_backend()
@@ -495,6 +577,9 @@ class OpenAISessionAdapter:
                 "missing_request_budget",
                 "Interactive OpenAI slot requires a launch request budget.",
             )
+        ordinary_hold_store, account_key = self._resolve_slot_ordinary_hold(
+            backend, target, discovery_only=discovery_only, request_budget=request_budget,
+        )
 
         slot_root.mkdir(mode=0o700, exist_ok=True)
         job = _SessionJob(slot_root, "inc_" + secrets.token_hex(16))
@@ -538,6 +623,9 @@ class OpenAISessionAdapter:
                     proof_gate=slot_proof_gate,
                     job_incarnation=job.incarnation,
                     request_budget=request_budget,
+                    ordinary_hold_store=ordinary_hold_store,
+                    account_key=account_key,
+                    hold_on_ambiguity=False,
                 ),
             )
             broker.start()

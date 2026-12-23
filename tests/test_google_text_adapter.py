@@ -1286,6 +1286,70 @@ class GoogleTextAdapterTests(unittest.TestCase):
             self.stack.close()
         self.assertFalse(slot.lease_release_confirmed())
 
+    def test_two_google_labels_sharing_account_key_share_ordinary_hold_and_isolate_other_account(self):
+        from oc_google.account_binding import derive_shared_account_hold_key
+        from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore, PendingSendEntry
+
+        hold_store = OrdinaryHoldStore(self.root, "google")
+        shared_key = hold_store.load_or_create_scope_key()
+        acct_shared = derive_shared_account_hold_key(shared_key, b'{"id":"00123456"}')
+        acct_other = derive_shared_account_hold_key(shared_key, b'{"id":"00999999"}')
+
+        profiles = (
+            replace(self.profiles[0], label="work", account_key=acct_shared),
+            replace(self.profiles[0], label="backup", account_key=acct_shared),
+            replace(self.profiles[1], label="other", account_key=acct_other),
+        )
+        policy = replace(self.policy, ordinary_hold_store=hold_store, profile_current=lambda p: p in profiles)
+        adapter = SyntheticGoogleTextAdapter(profiles, policy)
+
+        spec_work = ProviderInstanceSpec("google", "work", True, "subscription")
+        spec_backup = ProviderInstanceSpec("google", "backup", True, "subscription")
+        spec_other = ProviderInstanceSpec("google", "other", True, "subscription")
+        self.assertIs(adapter.preflight_instance(spec_work).readiness, ReadinessState.READY)
+        self.assertIs(adapter.preflight_instance(spec_backup).readiness, ReadinessState.READY)
+        self.assertIs(adapter.preflight_instance(spec_other).readiness, ReadinessState.READY)
+
+        # Hold acct_shared via google/work -> BOTH work and backup become HELD; other stays READY.
+        live = hold_store.acquire_live_slot(acct_shared, slot_live_id="a" * 32)
+        try:
+            with hold_store.write_fence(acct_shared) as acct:
+                hold_store.record_pending_send_locked(
+                    acct,
+                    PendingSendEntry(
+                        operation_id="1" * 32, launch_id="2" * 32, slot_live_id="a" * 32,
+                        model="gemini-2.5-pro", worst_case_input=50, worst_case_output=50,
+                        worst_case_units=100, created_at_unix=1_700_000_000,
+                    ),
+                )
+            hold_rec = OrdinaryHoldRecord(
+                provider="google", account_key=acct_shared, reason="ambiguous_send_hold",
+                created_at_unix=1_700_000_001, launch_id="2" * 32, slot_live_id="a" * 32,
+                operation_id="1" * 32, model="gemini-2.5-pro", worst_case_input=50,
+                worst_case_output=50, worst_case_units=100, observed_input=None,
+                observed_output=None, consecutive_missing_usage=0,
+            )
+            hold_store.settle_pending_send(
+                acct_shared, operation_id="1" * 32, settlement_outcome="uncertain_charged",
+                hold_on_ambiguity=True, hold_record=hold_rec,
+            )
+        finally:
+            hold_store.release_live_slot_clean(live)
+
+        pf_work = adapter.preflight_instance(spec_work)
+        pf_backup = adapter.preflight_instance(spec_backup)
+        pf_other = adapter.preflight_instance(spec_other)
+        self.assertIs(pf_work.readiness, ReadinessState.HELD)
+        self.assertIs(pf_backup.readiness, ReadinessState.HELD)
+        self.assertEqual(pf_work.ordinary_hold.reason, "ambiguous_send_hold")
+        self.assertEqual(pf_backup.ordinary_hold.reason, "ambiguous_send_hold")
+        self.assertIs(pf_other.readiness, ReadinessState.READY)
+
+        # Contended ordinary-hold.lock -> NEEDS_VERIFY (fail closed without misclassifying as READY).
+        with hold_store.write_fence(acct_other):
+            pf_busy = adapter.preflight_instance(spec_other)
+        self.assertIs(pf_busy.readiness, ReadinessState.NEEDS_VERIFY)
+
 
 if __name__ == "__main__":
     unittest.main()

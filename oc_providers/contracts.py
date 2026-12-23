@@ -151,6 +151,7 @@ class ReadinessState(str, Enum):
     NEEDS_VERIFY = "needs_verify"
     RETIRING = "retiring"
     REVOCATION_UNCONFIRMED = "revocation_unconfirmed"
+    HELD = "held"
     UNQUALIFIED = "unqualified"
     UNSUPPORTED = "unsupported"
 
@@ -165,6 +166,7 @@ class SavedProfile:
     revocation_unconfirmed: bool = False
     published: bool = True
     readiness: ReadinessState = ReadinessState.DISCONNECTED
+    hold_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -231,6 +233,17 @@ class ExposureHoldSummary:
     digest: str
 
 
+@dataclass(frozen=True)
+class OrdinaryHoldSummary:
+    """Redacted summary of a non-acknowledgable durable ordinary hold."""
+
+    provider: ProviderId
+    reason: str
+    digest: str
+    recovery_command: str = ""
+    detail: str = ""
+
+
 class SelectionState(str, Enum):
     """Tri-state persisted selection status for a provider kind."""
 
@@ -255,6 +268,7 @@ class InstancePreflight:
     readiness: ReadinessState
     models: tuple[str, ...] = ()
     exposure_hold: ExposureHoldSummary | None = None
+    ordinary_hold: OrdinaryHoldSummary | None = None
     route_policy: str = ""
     handle: object = None
 

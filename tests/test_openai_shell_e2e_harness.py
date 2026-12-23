@@ -252,6 +252,9 @@ class _FakeConnection:
     def require_active(self, _binding) -> None:
         return None
 
+    def account_subject(self, _binding) -> str:
+        return "harness-sub"
+
     @contextmanager
     def interactive_responses(self, _binding, body, before_write, **kwargs):
         write_fence = kwargs.get("write_fence")

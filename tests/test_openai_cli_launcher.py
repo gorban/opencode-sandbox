@@ -77,11 +77,18 @@ class OpenAILauncherTests(unittest.TestCase):
         result = self.launch("openai", "connect", "work", "--no-browser")
         self.assertEqual(result.returncode, 2)
         self.assertIn("attended workstation terminal", result.stderr)
+        result = self.launch("openai", "recover-hold")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage: oc-sandbox openai", result.stderr)
+        result = self.launch("openai", "recover-hold", "work")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("attended workstation terminal", result.stderr)
 
     def test_legacy_help_and_parser_are_still_available(self):
         result = self.launch("-h")
         self.assertEqual(result.returncode, 0)
         self.assertIn("Ensure everything exists", result.stdout)
+        self.assertIn("recover-hold LABEL", result.stdout)
         result = self.launch("-n", "openai", "disconnect")
         self.assertEqual(result.returncode, 2)
         self.assertIn("unexpected argument: openai", result.stderr)
@@ -101,6 +108,7 @@ class OpenAILauncherTests(unittest.TestCase):
         result = self.launch("-h")
         self.assertEqual(result.returncode, 0)
         self.assertIn("Ensure everything exists", result.stdout)
+        self.assertIn("recover-hold LABEL", result.stdout)
         self.assertFalse((self.home / "path-marker").exists())
         self.assertFalse((self.home / "startup-marker").exists())
 

@@ -229,6 +229,8 @@ class LaunchBudgetCoordinator:
         self._total_warned: set[int] = set()
         self._total_usage_warned: set[int] = set()
         self._instances: dict[str, InstanceRequestBudget] = {}
+        self._account_keys: dict[str, str] = {}
+        self._held_accounts: dict[str, str] = {}
 
     def budget_for(
         self,
@@ -268,6 +270,25 @@ class LaunchBudgetCoordinator:
             )
             self._instances[scoped_id] = budget
             return budget
+
+    def bind_account_key(self, scoped_id: str, account_key: str) -> None:
+        """Associate a slot's scoped_id with its durable account_key for cross-slot latching."""
+        with self._lock:
+            self._account_keys[scoped_id] = account_key
+            held_reason = self._held_accounts.get(account_key)
+            budget = self._instances.get(scoped_id)
+            if held_reason is not None and budget is not None and budget._held_reason is None:
+                budget._held_reason = held_reason
+
+    def latch_account_hold(self, account_key: str, reason: str) -> None:
+        """Atomically latch an in-memory hold across every slot sharing account_key in this launch."""
+        with self._lock:
+            self._held_accounts.setdefault(account_key, reason)
+            for sid, key in self._account_keys.items():
+                if key == account_key:
+                    budget = self._instances.get(sid)
+                    if budget is not None and budget._held_reason is None:
+                        budget._held_reason = reason
 
     def post_exit_summary_lines(self) -> list[str]:
         """Return concise non-TTY/post-exit summary lines if any notable budget event occurred."""
@@ -320,6 +341,22 @@ class InstanceRequestBudget:
 
     def limits_tuple(self) -> tuple[int, int, int]:
         return (self.max_requests, self.max_concurrent, self.max_usage_tokens)
+
+    @property
+    def consecutive_missing_usage(self) -> int:
+        with self._coord._lock:
+            return self._consecutive_missing_usage
+
+    def bind_account_key(self, account_key: str) -> None:
+        self._coord.bind_account_key(self.scoped_id, account_key)
+
+    def latch_hold(self, reason: str, *, account_key: str | None = None) -> None:
+        with self._coord._lock:
+            target_key = account_key if account_key is not None else self._coord._account_keys.get(self.scoped_id)
+            if self._held_reason is None:
+                self._held_reason = reason
+        if target_key is not None:
+            self._coord.latch_account_hold(target_key, reason)
 
     def _summary_line_unlocked(self) -> str | None:
         notable = bool(
@@ -490,11 +527,13 @@ class InstanceRequestBudget:
         worst_case_input: int,
         worst_case_output: int,
         attempts: int = 1,
+        claim_id: str | None = None,
     ) -> BudgetClaim:
         """Pure in-memory atomic debit strictly before first upstream byte; zero I/O."""
         require_int_range("worst_case_input", worst_case_input, 1, 100_000_000)
         require_int_range("worst_case_output", worst_case_output, 1, 100_000_000)
         require_int_range("attempts", attempts, 1, 64)
+        resolved_id = claim_id if claim_id is not None else ("clm_" + secrets.token_hex(12))
         wc_total = attempts * (worst_case_input + worst_case_output)
         with self._coord._lock:
             self._check_holds_and_caps_unlocked(wc_total, attempts)
@@ -504,7 +543,7 @@ class InstanceRequestBudget:
             self._coord._total_usage_used += wc_total
             warnings = self._collect_warnings_unlocked()
             claim = BudgetClaim(
-                claim_id="clm_" + secrets.token_hex(12),
+                claim_id=resolved_id,
                 scoped_id=self.scoped_id,
                 used=self._used,
                 limit=self.max_requests,
@@ -519,7 +558,20 @@ class InstanceRequestBudget:
             self._unsettled_claims[claim.claim_id] = claim
             state["claimed"] = True
             state["claim"] = claim
+            state["attempts"] = attempts
             return claim
+
+    def abort_unwritten_claim(self, state: dict[str, object], claim: BudgetClaim) -> None:
+        """Pure in-memory rollback when durable pre-write journaling fails BEFORE any upstream byte."""
+        attempts = int(state.get("attempts", 1))
+        with self._coord._lock:
+            if self._unsettled_claims.pop(claim.claim_id, None) is not None:
+                self._used -= attempts
+                self._coord._total_used -= attempts
+                self._usage_used -= claim.worst_case_units
+                self._coord._total_usage_used -= claim.worst_case_units
+            state["claimed"] = False
+            state["claim"] = None
 
     def _reset_backoff_unlocked(self) -> None:
         self._consecutive_prewrite_aborts = 0

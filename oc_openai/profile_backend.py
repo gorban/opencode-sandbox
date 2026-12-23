@@ -4,6 +4,12 @@ from contextlib import contextmanager
 from pathlib import Path
 import sys
 
+from oc_providers.ordinary_holds import (
+    OrdinaryHoldError,
+    OrdinaryHoldStore,
+    RecoveryPlan,
+    derive_openai_account_key,
+)
 from .cli import ConnectionStatus, Reason, RouteUnavailable, SavedProfile
 from .connection import Connection, ConnectionError
 from .exposure import ExposureError, ExposureLedger
@@ -21,6 +27,7 @@ class ProfileBackend:
         self._state = Path(state)
         self.profiles = Profiles(state)
         self.ledger = ExposureLedger(state)
+        self._ordinary_holds = OrdinaryHoldStore(self._state, "openai")
         self._connection = connection
         self._worker = worker
         self._reviewed = reviewed
@@ -57,6 +64,56 @@ class ProfileBackend:
             return None
         return profile.label, profile.epoch
 
+    def ordinary_hold_store(self) -> OrdinaryHoldStore:
+        return self._ordinary_holds
+
+    def _safe_profile_hold_reason(self, connection, client_id: str | None) -> str | None:
+        subject_fn = getattr(connection, "saved_account_subject", None)
+        if not callable(subject_fn):
+            return None
+        try:
+            subject = subject_fn(expected_client=client_id)
+        except ConnectionError:
+            return None
+        if not subject:
+            return None
+        try:
+            insp = self._ordinary_holds.inspect_account(derive_openai_account_key(subject))
+        except OrdinaryHoldError as error:
+            return error.code
+        return insp.reason if insp.held else None
+
+    def resolve_saved_account_key(self, label: str) -> tuple[str, tuple[str, ...]]:
+        """Resolve a saved/disconnected OpenAI label to its account_key and co-affected labels."""
+        view = self.profiles.snapshot()
+        all_profiles = (*view.saved, *view.unpublished)
+        target = next((p for p in all_profiles if p.label == label), None)
+        if target is None:
+            raise RouteUnavailable(Reason.PROFILE_NOT_FOUND)
+        try:
+            subject = self._connection(target.directory).saved_account_subject(expected_client=target.client_id)
+        except ConnectionError as error:
+            raise _mapped_connection_error(error) from None
+        if not subject:
+            raise RouteUnavailable(Reason.CONNECTION_CHANGED)
+        account_key = derive_openai_account_key(subject)
+        affected: list[str] = []
+        for profile in sorted(all_profiles, key=lambda p: p.label):
+            try:
+                other_sub = self._connection(profile.directory).saved_account_subject(expected_client=profile.client_id)
+            except ConnectionError:
+                continue
+            if other_sub and derive_openai_account_key(other_sub) == account_key:
+                affected.append(f"openai/{profile.label}")
+        return account_key, tuple(affected) or (f"openai/{label}",)
+
+    def prepare_ordinary_hold_recovery(self, label: str) -> RecoveryPlan | None:
+        account_key, affected = self.resolve_saved_account_key(label)
+        return self._ordinary_holds.prepare_recovery(account_key, affected_labels=affected)
+
+    def execute_ordinary_hold_recovery(self, plan: RecoveryPlan) -> str:
+        return self._ordinary_holds.execute_recovery(plan)
+
     def status(self):
         view = self.profiles.snapshot()
         try:
@@ -67,7 +124,8 @@ class ProfileBackend:
                 published = profile.client_id is not None
                 if published or uncertain or not connection.reclaimable_registration():
                     connected = published and not profile.retiring and connection.status() == "connected"
-                    saved.append(SavedProfile(profile.label, connected, uncertain, published))
+                    hold_reason = self._safe_profile_hold_reason(connection, profile.client_id)
+                    saved.append(SavedProfile(profile.label, connected, uncertain, published, hold_reason=hold_reason))
         except ConnectionError as error:
             raise _mapped_connection_error(error) from None
         return ConnectionStatus(tuple(sorted(saved, key=lambda profile: profile.label)),
