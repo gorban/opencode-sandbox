@@ -2618,6 +2618,16 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         with self.assertRaisesRegex(connect.ConnectError, "runtime parent is unavailable"):
             connect._check_runtime_free_space(not_a_dir)
 
+        # Fixed sizes, so neither side of the limit depends on the machine that runs this.
+        enough = connect._MIN_RUNTIME_FREE_MIB * 256
+        with patch.object(connect.os, "fstatvfs", return_value=_cli_NS(f_frsize=4096, f_bavail=enough)):
+            self.assertIsNone(connect._check_runtime_free_space(self.runtime))
+        with (
+            patch.object(connect.os, "fstatvfs", return_value=_cli_NS(f_frsize=4096, f_bavail=enough - 1)),
+            self.assertRaisesRegex(connect.ConnectError, "2047 MiB available, 2048 MiB required"),
+        ):
+            connect._check_runtime_free_space(self.runtime)
+
         self.assertEqual(connect._format_age(5), "5s")
         self.assertEqual(connect._format_age(125), "2m")
         self.assertEqual(connect._format_age(7200), "2h")
