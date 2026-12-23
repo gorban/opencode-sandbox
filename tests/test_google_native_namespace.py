@@ -391,6 +391,12 @@ class InferenceNamespaceTest(unittest.TestCase):
         for idx in range(len(argv) - 1):
             if argv[idx] == "--tmpfs":
                 self.assertNotEqual(argv[idx + 1], "/run/oc-proof/home")
+        # The environment is cleared, so temporary files go to the default /tmp, which is private to this namespace.
+        self.assertIn("--clearenv", argv)
+        self.assertNotIn("TMPDIR", argv)
+        self.assertEqual([argv[i + 1] for i, arg in enumerate(argv) if arg == "--tmpfs"], ["/tmp"])
+        self.assertNotIn("/tmp", [target for i, arg in enumerate(argv) if arg in ("--bind", "--ro-bind")
+                                  for target in argv[i + 1:i + 3]])
         # Verified build mounted RO at /run/oc-native; metadata-proxy.py staged under per-slot transport, NEVER verified-builds!
         self.assertFalse((self.verified / "metadata-proxy.py").exists())
         self.assertTrue((self.root / "transport" / "metadata-proxy.py").is_file())

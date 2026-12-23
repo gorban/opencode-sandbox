@@ -345,7 +345,6 @@ def prepare_inference_namespace(
         "--property=NoNewPrivileges=yes", "--expand-environment=no", "--", "/usr/bin/bwrap", "--unshare-all",
         "--unshare-user", "--disable-userns", "--cap-drop", "ALL", "--new-session", "--die-with-parent",
         "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
-        "--setenv", "TMPDIR", "/tmp",
         "--setenv", "HOME", _WORK + "/home", "--setenv", "GEMINI_HOME", _WORK + _GEMINI_DIR,
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
         "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",

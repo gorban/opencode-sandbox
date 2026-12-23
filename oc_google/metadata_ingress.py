@@ -203,7 +203,7 @@ def _valid_ascii_id(value: object) -> bool:
 
 
 def _validate_text_parts(parts: object) -> list[dict[str, str]]:
-    if type(parts) is not list or not parts:
+    if not isinstance(parts, list) or type(parts) is not list or not parts:
         raise MetadataIngressError("Invalid inference message parts")
     cleaned: list[dict[str, str]] = []
     for part in parts:
@@ -214,7 +214,7 @@ def _validate_text_parts(parts: object) -> list[dict[str, str]]:
 
 
 def _validate_contents(contents: object) -> list[dict[str, object]]:
-    if type(contents) is not list or not contents:
+    if not isinstance(contents, list) or type(contents) is not list or not contents:
         raise MetadataIngressError("Invalid inference contents")
     cleaned: list[dict[str, object]] = []
     for entry in contents:

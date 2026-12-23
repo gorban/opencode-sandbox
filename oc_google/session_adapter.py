@@ -258,7 +258,7 @@ def _sanitize_control_chars(text: str) -> str:
 def _extract_content_text(content: object) -> str:
     if type(content) is str:
         return content
-    if type(content) is not list:
+    if not isinstance(content, list) or type(content) is not list:
         raise RequestRefused(400, "invalid_request", "Invalid message content.")
     parts: list[str] = []
     for part in content:
@@ -1220,7 +1220,10 @@ class GoogleTextSessionBroker(SessionBroker):
             turn.settled = True
             claim = turn.claim
         try:
-            receipt = result.receipt if result is not None else (observed_receipt[0] if observed_receipt else None)
+            if result is not None:
+                receipt = result.receipt
+            else:
+                receipt = observed_receipt[0] if observed_receipt else None
             stream_ended = receipt is not None and (receipt.complete_200_sse or receipt.finish_reason is not None)
             completed = upstream_completed or stream_ended
             actual = None
