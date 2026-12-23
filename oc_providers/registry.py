@@ -121,11 +121,12 @@ def default_session_adapters(
     backend_factory: Callable[[], object],
     proof_gate=None,
 ) -> dict[str, ProviderSessionAdapter]:
-    """Build the production multi-provider adapter map without importing oc_openai at module import."""
+    """Build the production multi-provider adapter map without importing provider packages at module import."""
+    from oc_google.session_adapter import GoogleSessionAdapter
     from oc_openai.session_adapter import OpenAISessionAdapter
 
     return {
         "openai": OpenAISessionAdapter(backend_factory(), proof_gate=proof_gate),
-        "google": UnqualifiedProviderAdapter("google"),
+        "google": GoogleSessionAdapter(),
         "claude": UnqualifiedProviderAdapter("claude"),
     }

@@ -625,7 +625,8 @@ class ProviderCatalogTests(unittest.TestCase):
 
         reg = default_session_adapters(backend_factory=lambda: object())
         self.assertEqual(set(reg), {"openai", "google", "claude"})
-        self.assertIs(reg["google"].is_qualified("subscription", "sandbox"), False)
+        self.assertIs(reg["google"].is_qualified("subscription", "sandbox"), True)
+        self.assertIs(reg["google"].is_qualified("api_key", "sandbox"), False)
         self.assertIs(reg["claude"].is_qualified("subscription", "sandbox"), False)
 
     def test_validate_opencode_config_rejects_tampering_pre_and_post_hardening(self):

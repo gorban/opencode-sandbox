@@ -1574,7 +1574,6 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
                 with self.assertRaisesRegex(registration.RegistrationUnavailable, "unavailable"):
                     registration._acquire_disconnect_locks(pins, directory, [registration._LOCK], False)
 
-        # _read_disconnect_record corruption cases
         rec_path = scratch / registration._RECORD
         rec_path.write_bytes(b"{}")
         rec_path.chmod(0o644)
@@ -1583,7 +1582,6 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
         rec_path.write_bytes(b"x" * (registration._LIMIT + 5))
         self.assertEqual(registration._read_disconnect_record(directory, None, "ready", "personal"), (None, "corrupt"))
 
-        # Valid record with label mismatch and lock_identity mismatch
         enrollment = self.journal.begin(BUILD)
         raw_rec = (self.slot / registration._RECORD).read_bytes()
         rec_path.write_bytes(raw_rec)
@@ -1596,12 +1594,10 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
             (None, "corrupt"),
         )
 
-        # _is_empty_begin_stub fallback branch
         self.assertTrue(registration._is_empty_begin_stub(["other.json"], None, True))
         self.assertFalse(registration._is_empty_begin_stub(["subject-" + "a" * 32 + ".key"], None, True))
         self.assertFalse(registration._is_empty_begin_stub(["other.json"], None, False))
 
-        # _verify_subject_key_file unsafe mode & OSError
         skey = scratch / ("subject-" + "c" * 32 + ".key")
         skey.write_bytes(b"k" * 32)
         skey.chmod(0o644)
@@ -1612,10 +1608,18 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
         with self.assertRaisesRegex(registration.RegistrationUnavailable, "Unreadable Google subject key"):
             registration._verify_subject_key_file(dfd, skey.name)
 
-        # _verify_private_dir_fd, _profile_has_token, _check_profile_dir_token, _inspect_disconnect_profile
         bad_dir = scratch / "bad-dir"
         bad_dir.mkdir(mode=0o755)
         with self.assertRaisesRegex(registration.RegistrationUnavailable, "Unsafe Google private directory"):
+            registration._verify_private_dir_fd(dfd, "bad-dir")
+        with (
+            patch.object(
+                registration.os,
+                "fstat",
+                side_effect=lambda _fd: SimpleNamespace(st_uid=os.geteuid() + 1, st_mode=0o040700, st_dev=1, st_ino=1),
+            ),
+            self.assertRaisesRegex(registration.RegistrationUnavailable, "Unsafe Google private directory"),
+        ):
             registration._verify_private_dir_fd(dfd, "bad-dir")
 
         good_prof = scratch / "good-prof"
@@ -1654,7 +1658,6 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
                 os.geteuid(),
             )
 
-        # Duplicate unit + target dedup in _collect_custody_receipts
         unit = "oc-google-acp-" + "a" * 24 + ".service"
         leaf = "oc-g-" + "b" * 24
         payload = json.dumps({
@@ -1674,7 +1677,6 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
         self.assertEqual(units, (unit,))
         self.assertEqual(len(targets), 1)
 
-        # _unlink_if_present on directory, _unlink_profile_token missing acp dir, _rmtree_dir_fd non-owned
         sub = scratch / "sub-dir"
         sub.mkdir(mode=0o700)
         with self.assertRaisesRegex(registration.RegistrationUnavailable, "Unexpected directory"):
@@ -1696,7 +1698,6 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
         ):
             registration._rmtree_dir_fd(dfd, "sub-dir")
 
-        # Runtime & profile & label removal refusal branches
         rt_parent = scratch / "rt-parent"
         rt_parent.mkdir(mode=0o700)
         rt_leaf = "oc-g-" + "c" * 24
@@ -1723,11 +1724,9 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
         registration._remove_quarantined_runtime(rt_pfd, good_q_target, qname, hooks.append)
         self.assertEqual(hooks, ["after_runtime_token_unlink"])
 
-        # Missing runtime parent -> returns quietly
         registration._remove_runtime_target(
             registration.RuntimeTarget(scratch / "no-parent", rt_leaf, 1, 2, os.geteuid()), None
         )
-        # Non-private runtime parent -> raises
         rt_parent.chmod(0o755)
         try:
             with self.assertRaisesRegex(registration.RegistrationUnavailable, "not private"):
@@ -1735,7 +1734,6 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
         finally:
             rt_parent.chmod(0o700)
 
-        # Post-removal verification failure branches (runtime, profile, label)
         live_rt.rmdir()
         with (
             patch.object(registration, "_drain_moved_runtime"),
@@ -1753,13 +1751,13 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
         ppfd = os.open(pdir, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, ppfd)
         with self.assertRaisesRegex(registration.RegistrationUnavailable, "profile identity changed"):
-            registration._remove_profile_stage(ppfd, gen, registration.FileIdentity(0, 0), None)
+            registration._remove_profile_stage(ppfd, gen, registration.FileIdentity(0, 0), None, [])
         with (
             patch.object(registration, "_drain_moved_profile"),
             patch.object(registration, "_absent", side_effect=[True, False]),
             self.assertRaisesRegex(registration.RegistrationUnavailable, "Could not confirm removal of Google login profile"),
         ):
-            registration._remove_profile_stage(ppfd, gen, None, None)
+            registration._remove_profile_stage(ppfd, gen, None, None, [])
 
         rdir = scratch / "rdir"
         rdir.mkdir(mode=0o700)
@@ -1770,6 +1768,28 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
             self.assertRaisesRegex(registration.RegistrationUnavailable, "Could not confirm removal of Google registration record"),
         ):
             registration._remove_label_stage(rpfd, "personal", None)
+
+    def test_cold_rebind_refuses_mismatched_account_hold_key(self):
+        from dataclasses import replace
+        from oc_google.account_binding import AccountBindingError
+
+        enrollment = self.journal.begin(BUILD)
+        with self.journal.enrollment_profile(enrollment) as profile:
+            held = profile.bind_subject.__self__
+            held._record = replace(
+                held._record,
+                phase=registration.Phase.COLD_CHECKING,
+                subject_digest="1" * 64,
+                account_hold_key="a" * 64,
+            )
+            fake_proof = SimpleNamespace(digest=bytes.fromhex("1" * 64))
+            with (
+                patch.object(held, "_check_current"),
+                patch.object(registration, "rebind_subject", return_value=fake_proof),
+                patch.object(held, "_derive_account_hold_key", return_value="b" * 64),
+                self.assertRaisesRegex(AccountBindingError, "shared account hold key does not match"),
+            ):
+                profile.bind_subject("bearer", b"{}", authorized=lambda: True)
 
 
 if __name__ == "__main__":

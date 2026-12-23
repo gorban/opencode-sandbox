@@ -658,8 +658,10 @@ def encode_chunk(payload: bytes) -> bytes:
     return f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n"
 
 
-def sse_frame(event_type: str, payload: dict) -> bytes:
-    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+def sse_frame(event_type: str, payload: dict, *, ensure_ascii: bool = True) -> bytes:
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=ensure_ascii, allow_nan=False).encode(
+        "ascii" if ensure_ascii else "utf-8"
+    )
     return f"event: {event_type}\ndata: ".encode("ascii") + encoded + b"\n\n"
 
 

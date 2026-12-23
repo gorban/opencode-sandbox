@@ -4,14 +4,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 import ipaddress
+import json
 import os
 from queue import Empty, Queue
 import re
+import select
 import socket
 import ssl
 from threading import Thread, get_ident
 import time
 from typing import Callable
+
+from oc_orchestrator.protocol import bad_constant, unique
 
 from .account_binding import _valid_bearer
 from .oauth_exchange import _valid_client
@@ -22,11 +26,14 @@ _INVALID_RESPONSE_FRAMING = "Invalid Google metadata response framing"
 _HEADER_LIMIT = 8192
 _ADDRESS_LIMIT = 32
 _MAX_OPERATION_SECONDS = 30
+_MAX_INFERENCE_SECONDS = 180
 _JSON = b"application/json"
+_SSE = b"text/event-stream"
 _FORM = b"application/x-www-form-urlencoded"
 _DELIMITER = b"\r\n\r\n"
 _HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _LENGTH = re.compile(rb"[1-9]\d{0,5}")
+_INFERENCE_REPLY_LENGTH = re.compile(rb"(?:0|[1-9]\d{0,6})")
 _CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,8}")
 _CHUNK_LINE_LIMIT = 10
 _CHUNK_HEADER_LIMIT = 2048
@@ -41,6 +48,14 @@ class MetadataRoute(Enum):
     LOAD_CODE_ASSIST = ("cloudcode-pa.googleapis.com", b"POST", b"/v1internal:loadCodeAssist", _JSON, 32768, 131072)
     FETCH_AVAILABLE_MODELS = (
         "daily-cloudcode-pa.googleapis.com", b"POST", b"/v1internal:fetchAvailableModels", _JSON, 32768, 131072,
+    )
+    STREAM_GENERATE_CONTENT = (
+        "daily-cloudcode-pa.googleapis.com",
+        b"POST",
+        b"/v1internal:streamGenerateContent?alt=sse",
+        _JSON,
+        524_288,
+        4 * 1024 * 1024,
     )
 
 
@@ -484,3 +499,532 @@ def _transport_failure(stage, *, observed, post_reply, token_written, userinfo_p
     if userinfo_pre_write or token_written or post_reply:
         observed._observe(error)
     return error
+
+
+_SSE_IGNORED_PREFIXES = (b"event:", b"id:", b"retry:")
+_UTF8_BOM = b"\xef\xbb\xbf"
+_KEY_RESPONSE = "response"
+_KEY_CANDIDATES = "candidates"
+_KEY_CONTENT = "content"
+_KEY_PARTS = "parts"
+_KEY_FINISH_REASON = "finishReason"
+_KEY_USAGE = "usageMetadata"
+_KEY_MODEL_VERSION = "modelVersion"
+_KEY_FUNCTION_CALL = "functionCall"
+_KEY_THOUGHT_SIG = "thoughtSignature"
+_ALLOWED_TEXT_PART_KEYS = frozenset({"text", "thought", _KEY_THOUGHT_SIG})
+_TOOL_LIKE_PART_KEYS = frozenset({"functioncall", "executablecode"})
+_USAGE_FIELDS = ("promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "totalTokenCount")
+
+
+@dataclass(frozen=True, slots=True)
+class InferenceForwardReceipt:
+    """Host-authoritative observation of one upstream streamGenerateContent call."""
+
+    status: int
+    raw_sse: bytes = field(repr=False)
+    complete_200_sse: bool
+    finish_reason: str | None
+    prompt_tokens: int | None
+    candidates_tokens: int | None
+    thoughts_tokens: int | None
+    total_tokens: int | None
+    saw_function_call: bool
+    saw_malformed_frame: bool = False
+    canonical_sse: bytes = field(default=b"", repr=False)
+
+    @property
+    def output_tokens(self) -> int | None:
+        if self.candidates_tokens is None:
+            return None
+        return self.candidates_tokens + (self.thoughts_tokens or 0)
+
+
+def _non_neg_int(value) -> int | None:
+    if type(value) is int and value >= 0:
+        return value
+    return None
+
+
+def _is_valid_utf8(raw: bytes) -> bool:
+    try:
+        raw.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _classify_sse_line(line: bytes, current: list[bytes]) -> bool:
+    """Process one non-empty SSE line; return True if malformed."""
+    if not _is_valid_utf8(line):
+        return True
+    if line.startswith(b":") or line.startswith(_SSE_IGNORED_PREFIXES):
+        return False
+    if line.startswith(b"data:"):
+        payload = line[5:]
+        current.append(payload[1:] if payload.startswith(b" ") else payload)
+        return False
+    return True
+
+
+def _extract_sse_events(raw_sse: bytes) -> tuple[list[bytes], bool]:
+    """Strictly split SSE events on CRLF/CR/LF, rejecting BOM, invalid UTF-8, and unknown fields."""
+    malformed = raw_sse.startswith(_UTF8_BOM)
+    data = raw_sse[len(_UTF8_BOM):] if malformed else raw_sse
+    frames: list[bytes] = []
+    current: list[bytes] = []
+    for line in data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"):
+        if not line:
+            if current:
+                frames.append(b"\n".join(current))
+                current = []
+        elif _classify_sse_line(line, current):
+            malformed = True
+    if current:
+        frames.append(b"\n".join(current))
+    return frames, malformed
+
+
+def _extract_sse_data_lines(raw_sse: bytes) -> list[bytes]:
+    return _extract_sse_events(raw_sse)[0]
+
+
+def _extract_usage(usage: object) -> tuple[int | None, int | None, int | None, int | None]:
+    if not isinstance(usage, dict) or type(usage) is not dict:
+        return None, None, None, None
+    prompt = _non_neg_int(usage.get("promptTokenCount"))
+    candidates = _non_neg_int(usage.get("candidatesTokenCount"))
+    thoughts_raw = usage.get("thoughtsTokenCount")
+    thoughts = 0 if thoughts_raw is None else _non_neg_int(thoughts_raw)
+    total = _non_neg_int(usage.get("totalTokenCount"))
+    if prompt is None or candidates is None or thoughts is None:
+        return None, None, None, None
+    return prompt, candidates, thoughts, total
+
+
+def _rebuild_usage_metadata(
+    usage: object,
+) -> tuple[dict[str, int] | None, tuple[int | None, int | None, int | None, int | None], bool]:
+    if not isinstance(usage, dict) or type(usage) is not dict:
+        return None, (None, None, None, None), True
+    rebuilt: dict[str, int] = {}
+    for field_name in _USAGE_FIELDS:
+        if field_name in usage:
+            val = _non_neg_int(usage[field_name])
+            if val is not None:
+                rebuilt[field_name] = val
+    return (rebuilt or None), _extract_usage(usage), False
+
+
+def _parse_sse_object(raw_frame: bytes) -> dict | None:
+    try:
+        obj = json.loads(raw_frame.decode("utf-8"), object_pairs_hook=unique, parse_constant=bad_constant)
+    except (ValueError, RecursionError):
+        return None
+    return obj if type(obj) is dict else None
+
+
+def _parse_sse_frame(raw_frame: bytes) -> dict | None:
+    if raw_frame == b"[DONE]":
+        return None
+    obj = _parse_sse_object(raw_frame)
+    if obj is None:
+        return None
+    inner = obj.get(_KEY_RESPONSE)
+    return inner if type(inner) is dict else obj
+
+
+def _has_tool_like_part_key(part: dict) -> bool:
+    return any(
+        isinstance(key, str) and key.lower().replace("_", "") in _TOOL_LIKE_PART_KEYS
+        for key in part
+    )
+
+
+def _utf8_bytes(value: object) -> bytes | None:
+    if not isinstance(value, str) or type(value) is not str:
+        return None
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+
+
+def _valid_thought_sig(sig: object) -> bool:
+    raw = _utf8_bytes(sig)
+    return raw is not None and len(raw) > 0
+
+
+def _copy_validated_text_fields(part: dict) -> dict[str, object] | None:
+    rebuilt: dict[str, object] = {}
+    if "text" in part:
+        if _utf8_bytes(part["text"]) is None:
+            return None
+        rebuilt["text"] = part["text"]
+    if "thought" in part:
+        if type(part["thought"]) is not bool:
+            return None
+        rebuilt["thought"] = part["thought"]
+    if _KEY_THOUGHT_SIG in part:
+        if not _valid_thought_sig(part[_KEY_THOUGHT_SIG]):
+            return None
+        rebuilt[_KEY_THOUGHT_SIG] = part[_KEY_THOUGHT_SIG]
+    return rebuilt
+
+
+def _rebuild_text_part(part: object) -> tuple[dict[str, object] | None, bool, bool]:
+    if not isinstance(part, dict) or type(part) is not dict or not part:
+        return None, False, True
+    if _KEY_FUNCTION_CALL in part:
+        return None, True, False
+    if _has_tool_like_part_key(part):
+        return None, True, True
+    if not part.keys() <= _ALLOWED_TEXT_PART_KEYS or not (part.keys() & {"text", _KEY_THOUGHT_SIG}):
+        return None, False, True
+    rebuilt = _copy_validated_text_fields(part)
+    if rebuilt is None:
+        return None, False, True
+    return rebuilt, False, False
+
+
+def _validated_nonempty_str(value: object) -> str | None:
+    raw = _utf8_bytes(value)
+    if not raw:
+        return None
+    return str(value)
+
+
+def _rebuild_parts_list(parts: object) -> tuple[list[dict[str, object]] | None, bool, bool]:
+    if not isinstance(parts, list) or type(parts) is not list:
+        return None, False, True
+    rebuilt_parts: list[dict[str, object]] = []
+    saw_call = False
+    malformed = False
+    for part in parts:
+        rp, p_call, p_mal = _rebuild_text_part(part)
+        saw_call = saw_call or p_call
+        malformed = malformed or p_mal
+        if rp is not None:
+            rebuilt_parts.append(rp)
+    return rebuilt_parts, saw_call, malformed
+
+
+def _rebuild_content(content: object) -> tuple[dict[str, object] | None, bool, bool]:
+    if not isinstance(content, dict) or type(content) is not dict:
+        return None, False, True
+    rebuilt: dict[str, object] = {}
+    if "role" in content:
+        if content["role"] != "model":
+            return None, False, True
+        rebuilt["role"] = "model"
+    saw_call = False
+    malformed = False
+    if _KEY_PARTS in content:
+        rebuilt_parts, saw_call, malformed = _rebuild_parts_list(content[_KEY_PARTS])
+        if rebuilt_parts is None:
+            return None, False, True
+        rebuilt[_KEY_PARTS] = rebuilt_parts
+    return (rebuilt or None), saw_call, malformed
+
+
+def _rebuild_candidate(candidate: object) -> tuple[dict[str, object] | None, str | None, bool, bool]:
+    if not isinstance(candidate, dict) or type(candidate) is not dict:
+        return None, None, False, True
+    rebuilt: dict[str, object] = {}
+    finish: str | None = None
+    saw_call = False
+    malformed = False
+    if _KEY_CONTENT in candidate:
+        rc, saw_call, malformed = _rebuild_content(candidate[_KEY_CONTENT])
+        if rc is not None:
+            rebuilt[_KEY_CONTENT] = rc
+    if _KEY_FINISH_REASON in candidate:
+        reason = _validated_nonempty_str(candidate[_KEY_FINISH_REASON])
+        if reason is None:
+            malformed = True
+        else:
+            finish = reason
+            rebuilt[_KEY_FINISH_REASON] = reason
+    if "index" in candidate:
+        idx = _non_neg_int(candidate["index"])
+        if idx is None:
+            malformed = True
+        else:
+            rebuilt["index"] = idx
+    return (rebuilt or None), finish, saw_call, malformed
+
+
+def _rebuild_candidates_list(cands: object) -> tuple[list[dict[str, object]] | None, str | None, bool, bool]:
+    if not isinstance(cands, list) or type(cands) is not list:
+        return None, None, False, True
+    rebuilt: list[dict[str, object]] = []
+    finish: str | None = None
+    saw_call = False
+    malformed = False
+    for cand in cands:
+        rc, reason, c_call, c_mal = _rebuild_candidate(cand)
+        if reason is not None:
+            finish = reason
+        saw_call = saw_call or c_call
+        malformed = malformed or c_mal
+        if rc is not None:
+            rebuilt.append(rc)
+    return (rebuilt or None), finish, saw_call, malformed
+
+
+def _rebuild_response_body(
+    body: dict,
+) -> tuple[dict[str, object] | None, str | None, tuple[int | None, int | None, int | None, int | None], bool, bool]:
+    rebuilt: dict[str, object] = {}
+    finish: str | None = None
+    usage_tuple: tuple[int | None, int | None, int | None, int | None] = (None, None, None, None)
+    saw_call = False
+    malformed = False
+    if _KEY_CANDIDATES in body:
+        rcands, finish, saw_call, c_mal = _rebuild_candidates_list(body[_KEY_CANDIDATES])
+        malformed = malformed or c_mal
+        if rcands is not None:
+            rebuilt[_KEY_CANDIDATES] = rcands
+    if _KEY_USAGE in body:
+        rusage, parsed_usage, u_mal = _rebuild_usage_metadata(body[_KEY_USAGE])
+        malformed = malformed or u_mal
+        if rusage is not None:
+            rebuilt[_KEY_USAGE] = rusage
+        if parsed_usage[0] is not None:
+            usage_tuple = parsed_usage
+    if _KEY_MODEL_VERSION in body:
+        mv = _validated_nonempty_str(body[_KEY_MODEL_VERSION])
+        if mv is None:
+            malformed = True
+        else:
+            rebuilt[_KEY_MODEL_VERSION] = mv
+    return (rebuilt or None), finish, usage_tuple, saw_call, malformed
+
+
+def _unwrap_sse_envelope(obj: dict) -> tuple[dict | None, bool]:
+    if _KEY_RESPONSE in obj:
+        inner = obj[_KEY_RESPONSE]
+        if type(inner) is not dict or _KEY_CANDIDATES in obj:
+            return None, True
+        return inner, True
+    return obj, False
+
+
+def _encode_canonical_sse_frame(body: dict[str, object], *, wrapped: bool) -> bytes:
+    emitted = {_KEY_RESPONSE: body} if wrapped else body
+    payload = json.dumps(emitted, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return b"data: " + payload + b"\r\n\r\n"
+
+
+def _process_one_sse_frame(
+    raw_frame: bytes,
+) -> tuple[bytes | None, str | None, tuple[int | None, int | None, int | None, int | None], bool, bool]:
+    obj = _parse_sse_object(raw_frame)
+    if obj is None:
+        return None, None, (None, None, None, None), False, True
+    inner, wrapped = _unwrap_sse_envelope(obj)
+    if inner is None:
+        return None, None, (None, None, None, None), False, True
+    rebuilt, reason, parsed_usage, has_call, frame_mal = _rebuild_response_body(inner)
+    encoded = (
+        _encode_canonical_sse_frame(rebuilt, wrapped=wrapped)
+        if (rebuilt is not None and not frame_mal and not has_call)
+        else None
+    )
+    return encoded, reason, parsed_usage, has_call, frame_mal
+
+
+def parse_inference_sse_receipt(status: int, raw_sse: bytes) -> InferenceForwardReceipt:
+    """Strictly parse SSE frames and rebuild canonical closed-schema SSE on the host forwarder."""
+    if status != 200:
+        return InferenceForwardReceipt(status, raw_sse, False, None, None, None, None, None, False, False, b"")
+    frames, saw_malformed_frame = _extract_sse_events(raw_sse)
+    finish_reason: str | None = None
+    saw_function_call = False
+    usage_tuple: tuple[int | None, int | None, int | None, int | None] = (None, None, None, None)
+    canonical_chunks: list[bytes] = []
+    for raw_frame in frames:
+        if raw_frame == b"[DONE]":
+            continue
+        encoded, reason, parsed_usage, has_call, frame_mal = _process_one_sse_frame(raw_frame)
+        if reason is not None:
+            finish_reason = reason
+        if parsed_usage[0] is not None:
+            usage_tuple = parsed_usage
+        saw_function_call = saw_function_call or has_call
+        saw_malformed_frame = saw_malformed_frame or frame_mal
+        if encoded is not None:
+            canonical_chunks.append(encoded)
+    complete = finish_reason is not None and not saw_malformed_frame
+    canonical_sse = b"".join(canonical_chunks) if (complete and not saw_function_call) else b""
+    return InferenceForwardReceipt(
+        status=200,
+        raw_sse=raw_sse,
+        complete_200_sse=complete,
+        finish_reason=finish_reason,
+        prompt_tokens=usage_tuple[0],
+        candidates_tokens=usage_tuple[1],
+        thoughts_tokens=usage_tuple[2],
+        total_tokens=usage_tuple[3],
+        saw_function_call=saw_function_call,
+        saw_malformed_frame=saw_malformed_frame,
+        canonical_sse=canonical_sse,
+    )
+
+
+def _inference_request_packet(authorization: bytes, body: bytes) -> tuple[str, bytes, int]:
+    host, method, target, media, max_request, max_reply = MetadataRoute.STREAM_GENERATE_CONTENT.value
+    if type(body) is not bytes or not 0 < len(body) <= max_request:
+        raise _MetadataSetupError("Invalid Google inference request size")
+    authorized = (
+        type(authorization) is bytes
+        and len(authorization) <= 8199
+        and authorization.startswith(b"Bearer ")
+        and _valid_bearer(authorization[7:])
+    )
+    if not authorized:
+        raise _MetadataSetupError("Invalid Google inference authorization")
+    packet = [
+        method + b" " + target + b" HTTP/1.1",
+        b"Host: " + host.encode("ascii"),
+        b"Accept: text/event-stream",
+        b"Accept-Encoding: identity",
+        b"Connection: close",
+        b"User-Agent: oc-sandbox",
+        b"Authorization: " + authorization,
+        b"Content-Type: " + media,
+        b"Content-Length: " + str(len(body)).encode("ascii"),
+    ]
+    return host, b"\r\n".join(packet) + _DELIMITER + body, max_reply
+
+
+def _parse_inference_status_and_headers(head: bytes) -> tuple[int, dict[bytes, bytes]]:
+    status_line, *lines = head.split(b"\r\n")
+    match = re.fullmatch(rb"HTTP/1\.1 (\d{3}) [ -~]*", status_line)
+    if match is None:
+        raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+    status = int(match[1])
+    fields: dict[bytes, bytes] = {}
+    for line in lines:
+        name, sep, value = line.partition(b":")
+        low = name.lower()
+        if not sep or not _HEADER_NAME.fullmatch(low) or not re.fullmatch(rb"[ -~]*", value):
+            raise _ResponseRefused("Invalid Google inference response header", TokenStage.HEADER)
+        if low == b"vary":
+            continue
+        if low in fields:
+            raise _ResponseRefused("Duplicate Google inference response header", TokenStage.DUPLICATE_HEADER)
+        fields[low] = value.strip(b" ")
+    if {b"trailer", b"upgrade"} & fields.keys() or fields.get(b"content-encoding", b"identity").lower() != b"identity":
+        raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+    return status, fields
+
+
+def _read_close_delimited(connection, body: bytearray, limit: int, deadline: float) -> bytes:
+    while len(body) <= limit:
+        try:
+            chunk = _recv(connection, min(16384, limit - len(body) + 1), deadline)
+        except ssl.SSLEOFError:
+            break
+        if not chunk:
+            break
+        body.extend(chunk)
+    if len(body) > limit:
+        raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+    return bytes(body)
+
+
+def _read_inference_sized_body(connection, body: bytearray, size: int, deadline: float) -> bytes:
+    while len(body) < size:
+        chunk = _recv(connection, min(16384, size - len(body)), deadline)
+        if not chunk:
+            raise _ResponseRefused("Incomplete Google inference response", TokenStage.FRAMING)
+        body.extend(chunk)
+    return bytes(body)
+
+
+def _read_inference_body(connection, body: bytearray, fields: dict[bytes, bytes], limit: int, deadline: float) -> bytes:
+    transfer = fields.get(b"transfer-encoding")
+    if transfer is not None:
+        if transfer.lower() != b"chunked" or b"content-length" in fields:
+            raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+        return bytes(_chunked_body(connection, body, limit, deadline))
+    length = fields.get(b"content-length")
+    if length is not None:
+        if not _INFERENCE_REPLY_LENGTH.fullmatch(length) or not len(body) <= int(length) <= limit:
+            raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+        return _read_inference_sized_body(connection, body, int(length), deadline)
+    return _read_close_delimited(connection, body, limit, deadline)
+
+
+def _write_all_nonblocking(connection, packet: bytes, deadline: float) -> None:
+    view = memoryview(packet)
+    offset = 0
+    while offset < len(view):
+        remaining = _remaining(deadline)
+        try:
+            written = connection.send(view[offset:])
+        except (ssl.SSLWantWriteError, BlockingIOError):
+            select.select([], [connection], [], min(0.1, remaining))
+            continue
+        if written <= 0:
+            raise MetadataDestinationError("Google inference write was incomplete")
+        offset += written
+
+
+def _send_all_under_gate(connection, packet: bytes, deadline: float, deliver) -> None:
+    owner = get_ident()
+    active = True
+    attempted = False
+    sent = False
+    connection.settimeout(0)
+
+    def send():
+        nonlocal attempted, sent
+        if get_ident() != owner or not active or attempted:
+            raise MetadataDestinationError("Google inference write authority is unavailable")
+        attempted = True
+        _write_all_nonblocking(connection, packet, deadline)
+        sent = True
+
+    try:
+        deliver(send)
+    finally:
+        active = False
+        packet = b""
+        connection = None
+    if not sent:
+        raise MetadataDestinationError("Google inference request was not sent")
+
+
+def _is_sse_content_type(raw_ctype: bytes) -> bool:
+    parts = [p.strip().lower() for p in raw_ctype.split(b";")]
+    if not parts or parts[0] != _SSE:
+        return False
+    return len(parts) == 1 or (len(parts) == 2 and parts[1] == b"charset=utf-8")
+
+
+def exchange_inference_sse(
+    *,
+    authorization: bytes,
+    body: bytes,
+    deadline: float,
+    deliver: Callable[[Callable[[], None]], None],
+) -> InferenceForwardReceipt:
+    """Send one validated streamGenerateContent?alt=sse request and return a host receipt."""
+    if _remaining(deadline) > _MAX_INFERENCE_SECONDS:
+        raise _MetadataSetupError("Google inference deadline exceeds the operation limit")
+    host, packet, limit = _inference_request_packet(authorization, body)
+    try:
+        with _metadata_connection(host, deadline) as connection:
+            _send_all_under_gate(connection, packet, deadline, deliver)
+            head, _, initial_body = _response_head(connection, deadline)
+            status, fields = _parse_inference_status_and_headers(bytes(head))
+            if status == 200 and not _is_sse_content_type(fields.get(b"content-type", b"")):
+                raise _ResponseRefused(_INVALID_RESPONSE_FRAMING, TokenStage.FRAMING)
+            raw = _read_inference_body(connection, initial_body, fields, limit, deadline)
+            return parse_inference_sse_receipt(status, raw)
+    except (MetadataDestinationError, OSError) as error:
+        if isinstance(error, MetadataDestinationError):
+            raise
+        raise MetadataDestinationError("Google inference transport did not settle") from None

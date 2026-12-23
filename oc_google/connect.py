@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager, suppress
 import ctypes
+from datetime import datetime, timezone
 import errno
 from fcntl import F_GETFL, fcntl, ioctl
 import os
@@ -18,12 +19,13 @@ import time
 from oc_orchestrator.runtime import Failure, check_private_directory, get_host_mode, host, scratch_parent
 from oc_providers.config import _account_home, _open_trusted_dir, load_provider_config
 from oc_providers.contracts import is_valid_instance_label, is_valid_model_slug
+from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldLockBusyError, OrdinaryHoldStore
 
 from .auth_offer import CallbackDiagnostic
 from .workstation_io import terminal
 from .metadata_destination import MetadataRoute, exchange
 from .metadata_workflow import CallbackWorkflowError, MetadataRuntime, enroll_metadata, reopen_metadata
-from .native_artifacts import pinned_build_digest, stage_standalone, verify_standalone_source
+from .native_artifacts import pinned_build_digest, scan_verified_builds, stage_standalone, verify_standalone_source
 from .native_namespace import BROWSER_MOUNT_TARGET, public_certificate
 from .native_service import NativeRetirementUnconfirmed, retain_cleanup_failure
 from .registration import (
@@ -673,9 +675,43 @@ def _scan_runtime_leftovers(parent):
     return tuple(found)
 
 
+def _google_state_dir():
+    return _account_home() / ".local" / "state" / "oc-sandbox" / "google"
+
+
+def _make_google_hold_store() -> OrdinaryHoldStore:
+    return OrdinaryHoldStore(
+        _google_state_dir(),
+        "google",
+        sandbox_root=_account_home() / "opencode-sandbox",
+    )
+
+
+def _inspect_status_hold(st) -> tuple[str, str] | None:
+    if not st.account_hold_key:
+        return (
+            "inspection",
+            f"{st.label}: reconnect needed (missing shared account hold key; "
+            f"run: oc-sandbox google disconnect {st.label} && oc-sandbox google connect {st.label})",
+        )
+    store = _make_google_hold_store()
+    try:
+        insp = store.inspect_account(st.account_hold_key)
+    except OrdinaryHoldLockBusyError:
+        return "busy", st.label
+    if not insp.held:
+        return None
+    if insp.recoverable:
+        return "held", f"{st.label}: held ({insp.reason}; run: oc-sandbox google recover-hold {st.label})"
+    return "inspection", f"{st.label}: held ({insp.reason}; inspect permissions on {store.root})"
+
+
 def _format_ready_line(journal: RegistrationJournal, st, expected_digest: str) -> tuple[str, str]:
     if st.build_digest != expected_digest:
         return "mismatch", f"{st.label}: artifact_mismatch"
+    hold_status = _inspect_status_hold(st)
+    if hold_status is not None:
+        return hold_status
     try:
         catalog = journal.read_historical_catalog(
             expected_build_digest=expected_digest, deadline=time.monotonic() + 2.0
@@ -704,7 +740,7 @@ def _classify_label(label: str, expected_digest: str):
 
 
 def _collect_status_buckets(inventory, expected_digest: str):
-    buckets = {"ready": [], "mismatch": [], "busy": [], "incomplete": [], "inspection": []}
+    buckets = {"ready": [], "held": [], "mismatch": [], "busy": [], "incomplete": [], "inspection": []}
     referenced: set[str] = set()
     for label in inventory.valid:
         kind, payload, generation = _classify_label(label, expected_digest)
@@ -750,7 +786,7 @@ def _render_status_warnings(out, orphan_report, runtime_leftovers, rt_parent, bu
 
 def _render_status_sections(out, buckets, unconnected) -> bool:
     wrote = False
-    for line in (*buckets["ready"], *buckets["mismatch"]):
+    for line in (*buckets["ready"], *buckets["held"], *buckets["mismatch"]):
         out.write(line + "\n")
         wrote = True
     for label in unconnected:
@@ -803,11 +839,18 @@ def status_report(*, stream=None, runtime_parent=None) -> int:
     orphan_report = RegistrationJournal.scan_orphan_profiles(referenced)
     rt_parent = runtime_parent if runtime_parent is not None else scratch_parent()
     runtime_leftovers = _scan_runtime_leftovers(rt_parent)
+    build_scan = scan_verified_builds(_account_home() / ".local" / "state" / "oc-sandbox" / "google" / "verified-builds")
 
     wrote_main = _render_status_sections(out, buckets, unconnected)
     wrote_warn = _render_status_warnings(
         out, orphan_report, runtime_leftovers, rt_parent, buckets["busy"], inventory.unsafe_positions
     )
+    if build_scan.obsolete_digests or build_scan.stale_staging:
+        out.write(
+            f"Verified build store cleanup pending: {len(build_scan.obsolete_digests)} obsolete, "
+            f"{len(build_scan.stale_staging)} partial staging (cleaned automatically on next launch)\n"
+        )
+        wrote_warn = True
     if not wrote_main and not wrote_warn:
         out.write("No Google registrations found.\n")
     return 1 if _status_has_alarm(buckets, inventory, orphan_report, runtime_leftovers) else 0
@@ -874,3 +917,127 @@ def disconnect_for(label: str, *, runtime_parent=None, _hook=None) -> int:
                 "Local delete only: also revoke access in your Google account settings.\n"
             )
     return 0
+
+
+def _co_affected_google_labels(label: str, account_hold_key: str) -> tuple[str, ...]:
+    matched: set[str] = {f"google/{label}"}
+    try:
+        inventory = RegistrationJournal.list_labels()
+    except (RegistrationUnavailable, OSError):
+        return (f"google/{label}",)
+    for other in inventory.valid:
+        if other == label:
+            continue
+        try:
+            other_st = RegistrationJournal(other).status()
+        except (RegistrationUnavailable, OSError):
+            continue
+        if other_st is not None and other_st.account_hold_key == account_hold_key:
+            matched.add(f"google/{other}")
+    return tuple(sorted(matched))
+
+
+def _format_google_recovery_prompt(plan) -> str:
+    affected = ", ".join(plan.affected_labels)
+    header = f"Ordinary hold for {affected}: reason={plan.reason}, hold={plan.hold_id}"
+    lines = [header]
+    if plan.hold_record is not None:
+        r = plan.hold_record
+        when = datetime.fromtimestamp(r.created_at_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines.append(
+            f"Incident: at={when}, model={r.model}, "
+            f"reserved={r.worst_case_input:,}/{r.worst_case_output:,} (total {r.worst_case_units:,}), "
+            f"observed={r.observed_input}/{r.observed_output}, "
+            f"missing_streak={r.consecutive_missing_usage}, operation={r.operation_id}"
+        )
+    extras = [
+        f"Unsettled dead pending send(s): {len(plan.dead_pending)}" if plan.dead_pending else "",
+        f"Damaged hold record detail: {plan.corrupt_detail}" if plan.corrupt_detail else "",
+    ]
+    lines.extend(line for line in extras if line)
+    lines.append(
+        "Verify your Google account and billing state before clearing this hold. "
+        "Clearing archives the incident record and re-enables sends for this account."
+    )
+    lines.append(f"Clear ordinary hold {plan.hold_id} for {affected} and archive the incident record? [y/N] ")
+    return "\n".join(lines)
+
+
+def _resolve_recovery_account_key(label: str, err) -> str | None:
+    try:
+        st = RegistrationJournal(label).status()
+    except (RegistrationUnavailable, OSError) as exc:
+        err.write(f"oc-sandbox google: {exc}\n")
+        return None
+    if st is None:
+        err.write(f"oc-sandbox google: No Google registration found for '{label}'.\n")
+        return None
+    if not st.account_hold_key:
+        err.write(
+            f"oc-sandbox google: Google registration '{label}' is missing its shared account hold key; "
+            f"reconnect with `oc-sandbox google disconnect {label}` and `oc-sandbox google connect {label}`.\n"
+        )
+        return None
+    return st.account_hold_key
+
+
+def _execute_google_recovery(owner, store: OrdinaryHoldStore, plan, err) -> int:
+    affected = ", ".join(plan.affected_labels)
+    if not owner.confirm_prompt(_format_google_recovery_prompt(plan)):
+        err.write("Cancelled.\n")
+        return 1
+    try:
+        archive_name = store.execute_recovery(plan)
+    except OrdinaryHoldError as error:
+        err.write(f"oc-sandbox google: {error.message}\n")
+        return 1
+    except OSError:
+        err.write(
+            f"oc-sandbox google: Could not finish clearing ordinary hold {plan.hold_id} for {affected} "
+            "(storage error); check disk and permissions, then re-run recover-hold.\n"
+        )
+        return 1
+    owner.write_once(
+        f"Cleared ordinary hold {plan.hold_id} for {affected} (archived in recovered/{archive_name}).\n"
+    )
+    return 0
+
+
+def recover_hold_for(label: str, *, stream=None, err_stream=None) -> int:
+    """Attended, TOCTOU-hardened workstation recovery for a Google ordinary hold."""
+    import sys
+
+    del stream
+    err = err_stream if err_stream is not None else sys.stderr
+    if not is_valid_instance_label(label):
+        err.write("oc-sandbox google: Invalid Google registration label.\n")
+        return 2
+    try:
+        owner_cm = _attended_owner()
+        owner = owner_cm.__enter__()
+    except ConnectError as error:
+        err.write(f"oc-sandbox google: {error}\n")
+        return 2
+    try:
+        account_key = _resolve_recovery_account_key(label, err)
+        if account_key is None:
+            return 1
+        affected = _co_affected_google_labels(label, account_key)
+        store = _make_google_hold_store()
+        try:
+            plan = store.prepare_recovery(account_key, affected_labels=affected)
+        except OrdinaryHoldError as error:
+            err.write(f"oc-sandbox google: {error.message}\n")
+            return 1
+        except OSError:
+            err.write(
+                f"oc-sandbox google: Could not inspect ordinary hold for google/{label} "
+                "(storage error); nothing was cleared.\n"
+            )
+            return 1
+        if plan is None:
+            owner.write_once(f"No ordinary hold is active for google/{label}.\n")
+            return 0
+        return _execute_google_recovery(owner, store, plan, err)
+    finally:
+        owner_cm.__exit__(None, None, None)

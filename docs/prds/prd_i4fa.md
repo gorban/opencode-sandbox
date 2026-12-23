@@ -227,7 +227,16 @@ enforced. Claim a monetary cap only when independently verified for the exact up
   Route-specific gates may impose narrower eligibility. The [Google live gate](spikes/i4f/google-live-route/WALKTHROUGH.md#live-gates)
   requires independent subscription billing and usage evidence, enforceable bounds, no overage
   and no paid fallback. For Google, even explicit unknown-risk consent cannot authorize an
-  unverified handoff or replace authoritative terminal usage. Preserve a hold on ambiguity.
+  unverified handoff or replace authoritative terminal usage. On a Google route whose host
+  forwarder independently enforces a single upstream inference call (`max_delegated_attempts = 1`
+  via HTTP 403 exit gate), a strict text-only body size cap (`<= 512 KiB`), and an explicit
+  `maxOutputTokens` cap (`<= 65,535`, comparing `candidatesTokenCount + thoughtsTokenCount` against
+  `65,535`), ordinary aborts and transport errors follow the shared permanent worst-case charge
+  rule without holding the instance, while overage, three consecutive completed responses missing
+  authoritative `usageMetadata`, billing changes, or damaged accounting records still trigger an
+  instance hold (persisting durable account-scoped `ordinary-hold.json` cleared only by attended
+  `oc-sandbox google recover-hold <label>`). Any unmetered Google route preserves a hold on
+  ambiguity.
 - [ ] Before first write or native handoff, atomically recheck policy and exposure and reserve
   the worst-case amount in each enforced unit (in trusted host memory for per-launch bounds, and
   in protected durable state before first upstream byte whenever a cross-launch or windowed bound
@@ -237,27 +246,28 @@ enforced. Claim a monetary cap only when independently verified for the exact up
   broker promises to constrain it. Refuse when a required bound is unavailable or exhausted.
   Settle against authoritative request-bound usage when verified and within the reserved worst-case
   bound (never refunding the request count). On proven metered, bounded routes (currently OpenAI's
-  interactive broker; PR L1 enforces OpenAI per-launch limits and PR L2 persists durable
-  account-scoped `ordinary-hold.json` + pre-write `pending-send.json` with attended
-  `oc-sandbox openai recover-hold <label>` recovery surviving relaunch, disconnect, and reconnect),
-  an ambiguous submission caused by live user cancellation (Esc), worker disconnect, or timeout
-  after pre-write commit is never retried or refunded: record the operation as permanently charged
-  at its full reserved worst-case request (and, where enforced, usage) amounts, record the charge
-  without corrupting the active TUI, and allow subsequent messages while remaining limits suffice
-  and no hold applies; abrupt host crash (`SIGKILL`, OOM, power loss) between pre-write `fsync`
-  and settlement promotes the unsettled `pending-send.json` entry to `unsettled_crash_hold` on the
-  next preflight or write. An upstream completed answer missing readable usage (without worker
-  disconnect) is charged at worst case, recorded on the first occurrence, and holds that account
-  after 3 consecutive occurrences. Routes without proven per-write metering or worst-case bounds
-  (including `agy`, Google until proven under lines 241–244 above and persisting `account_hold_key`
-  on connect, and native Claude) preserve a hold on ambiguity. Persist a durable ordinary/exposure
-  hold on a billing change or unverified required billing state, observed overage (`actual >
-  reserved` or unapproved charges), 3 consecutive missing-usage completions, abrupt host crash with
-  unsettled `pending-send.json`, or a damaged, untrusted, or unconfirmed required accounting record.
-  Policy edits, restart, disconnect, failover, route change and window rollover cannot clear an
-  exposure hold or enable replay, and cannot refund charged worst-case debits within an active
-  window. Use the [shared exposure recovery rules](#shared-scope-exposure-foundation)
-  and the [first-write accounting model](prd_m1.md#time-decay-unknown-lattice-pre-dispatch-admission-and-atomic-paidfallbackgrant-accounting).
+  interactive broker and PR 1b's metered, bounded Google text-only broker; PR L1 enforces per-launch
+  limits and PR L2 + PR 1b persist durable account-scoped `ordinary-hold.json` + pre-write
+  `pending-send.json` with attended `oc-sandbox {openai|google} recover-hold <label>` recovery
+  surviving relaunch, disconnect, and reconnect), an ambiguous submission caused by live user
+  cancellation (Esc), worker disconnect, or timeout after pre-write commit is never retried or
+  refunded: record the operation as permanently charged at its full reserved worst-case request
+  (and, where enforced, usage) amounts, record the charge without corrupting the active TUI, and
+  allow subsequent messages while remaining limits suffice and no hold applies; abrupt host crash
+  (`SIGKILL`, OOM, power loss) between pre-write `fsync` and settlement promotes the unsettled
+  `pending-send.json` entry to `unsettled_crash_hold` on the next preflight or write. An upstream
+  completed answer missing readable usage (without worker disconnect) is charged at worst case,
+  recorded on the first occurrence, and holds that account after 3 consecutive occurrences. Routes
+  without proven per-write metering or worst-case bounds (including unmetered `agy`/Google routes
+  lacking proven per-write metering and persisted `account_hold_key`, and native Claude) preserve a
+  hold on ambiguity. Persist a durable ordinary/exposure hold on a billing change or unverified
+  required billing state, observed overage (`actual > reserved` or unapproved charges), 3
+  consecutive missing-usage completions, abrupt host crash with unsettled `pending-send.json`, or
+  a damaged, untrusted, or unconfirmed required accounting record. Policy edits, restart,
+  disconnect, failover, route change and window rollover cannot clear an exposure hold or enable
+  replay, and cannot refund charged worst-case debits within an active window. Use the
+  [shared exposure recovery rules](#shared-scope-exposure-foundation) and the
+  [first-write accounting model](prd_m1.md#time-decay-unknown-lattice-pre-dispatch-admission-and-atomic-paidfallbackgrant-accounting).
   Before wiring I4 subscription routes into M1, require the I4 billing gate and durable
   reservation before every upstream quota refresh, reset-elapsed canary and M1 dispatch
   in that scope. Quota eligibility or the absence of a `PaidFallbackGrant` cannot bypass

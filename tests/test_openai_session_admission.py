@@ -293,7 +293,7 @@ class AdmissionTests(unittest.TestCase):
     def test_bootstrap_requires_launcher_and_does_not_inherit_control_descriptors(self):
         helper = self.state / "oc-openai-session.py"
         shutil.copy(Path(__file__).resolve().parents[1] / helper.name, helper)
-        for name in ("oc_openai", "oc_providers"):
+        for name in ("oc_openai", "oc_providers", "oc_orchestrator", "oc_google"):
             package = self.state / name
             package.mkdir()
             (package / "__init__.py").touch()
@@ -359,6 +359,24 @@ class AdmissionTests(unittest.TestCase):
                 )
                 self.assertEqual(rejected.returncode, 1, rejected.stderr)
                 self.assertIn(b"trusted workstation supervisor unavailable", rejected.stderr)
+
+        # Damaged oc_google package must stop startup with a clear refusal message.
+        bad_google = self.state / "oc_google" / "tampered.txt"
+        bad_google.write_text("bad", encoding="ascii")
+        try:
+            damaged = subprocess.run(
+                ["/usr/bin/bash", "-p", str(launcher), str(helper)],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+            )
+            self.assertEqual(damaged.returncode, 1, damaged.stderr)
+            self.assertIn(b"trusted workstation supervisor unavailable", damaged.stderr)
+        finally:
+            bad_google.unlink()
+        restored = subprocess.run(
+            ["/usr/bin/bash", "-p", str(launcher), str(helper)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+        )
+        self.assertEqual(restored.returncode, 0, restored.stderr)
 
     def test_frame_rejects_duplicates_and_oversize(self):
         for payload in (b'{"key":1,"key":2}\n', b"{}\n{}\n", b"\n"):
