@@ -58,6 +58,7 @@ _SECRET_PREFIXES = (
 )
 _ERR_UNTRUSTED = "untrusted_provider_config"
 _ERR_INVALID = "invalid_provider_config"
+_LAUNCH_SECTION = "[launch]"
 _ERR_UNKNOWN_SECTION = "unexpected top-level section in providers.toml"
 _ERR_NAMED_SET = "The selected provider profile set is not yet qualified for managed sandbox launches."
 
@@ -453,23 +454,23 @@ def _parse_launch_defaults(raw_launch: object, known: set[tuple[str, str]]) -> L
         if not is_valid_model_slug(default_model):
             raise ProviderConfigError(_ERR_INVALID, "invalid [launch].default_model")
     max_req = _parse_optional_limit(
-        raw_launch, "max_requests_per_instance", 1, MAX_REQUESTS_PER_INSTANCE_CEILING, "[launch]",
+        raw_launch, "max_requests_per_instance", 1, MAX_REQUESTS_PER_INSTANCE_CEILING, _LAUNCH_SECTION,
     )
     max_total_req = _parse_optional_limit(
-        raw_launch, "max_total_requests_per_launch", 1, MAX_TOTAL_REQUESTS_PER_LAUNCH_CEILING, "[launch]",
+        raw_launch, "max_total_requests_per_launch", 1, MAX_TOTAL_REQUESTS_PER_LAUNCH_CEILING, _LAUNCH_SECTION,
     )
     max_conc = _parse_optional_limit(
-        raw_launch, "max_concurrent_requests", 1, MAX_CONCURRENT_REQUESTS_CEILING, "[launch]",
+        raw_launch, "max_concurrent_requests", 1, MAX_CONCURRENT_REQUESTS_CEILING, _LAUNCH_SECTION,
     )
     max_tok = _parse_optional_limit(
-        raw_launch, "max_usage_tokens_per_instance", MIN_USAGE_TOKENS_LIMIT, MAX_USAGE_TOKENS_PER_INSTANCE_CEILING, "[launch]",
+        raw_launch, "max_usage_tokens_per_instance", MIN_USAGE_TOKENS_LIMIT, MAX_USAGE_TOKENS_PER_INSTANCE_CEILING, _LAUNCH_SECTION,
     )
     max_total_tok = _parse_optional_limit(
         raw_launch,
         "max_total_usage_tokens_per_launch",
         MIN_USAGE_TOKENS_LIMIT,
         MAX_TOTAL_USAGE_TOKENS_PER_LAUNCH_CEILING,
-        "[launch]",
+        _LAUNCH_SECTION,
     )
     return LaunchDefaults(
         default_provider=default_provider,

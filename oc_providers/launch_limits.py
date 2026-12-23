@@ -43,7 +43,7 @@ ALLOWED_WARNING_TOKENS = frozenset({
 
 def require_int_range(name: str, value: object, minimum: int, maximum: int) -> int:
     """Validate a strict integer (rejecting bool and out-of-range values)."""
-    if type(value) is not int or not minimum <= value <= maximum:
+    if not isinstance(value, int) or type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
     return value
 
