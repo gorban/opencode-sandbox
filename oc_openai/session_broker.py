@@ -32,6 +32,7 @@ from oc_providers.catalog import (
     validate_opencode_config,
 )
 from oc_providers.config import (
+    LaunchDefaults,
     ProviderConfigError,
     _account_home,
     _check_dir_stat,
@@ -47,6 +48,13 @@ from oc_providers.contracts import (
     SlotHandle,
     UiMode,
 )
+from oc_providers.launch_limits import (
+    BudgetExceededError,
+    LaunchBudgetCoordinator,
+    compute_worst_case_turn_tokens,
+    has_replayed_reasoning_items,
+    resolve_effective_instance_limits,
+)
 from oc_providers.prepared_route import PreparedRouteGrant, build_prepared_worker_config
 from oc_providers.registry import default_session_adapters
 from .cli import Reason, RouteUnavailable, StreamTerminal, report_failure
@@ -56,6 +64,7 @@ from .exposure import ExposureError, ExposureLedger
 from .live import make_backend
 from .profiles import ProfileError
 from .proof_gate import ProofGateError
+from .responses import encode_responses_body
 from .session_attach import filtered_attach_evidence, private_shared_file, verify_shared_file
 from .session_relay import READY_MARKER, readiness_mac
 from .managed import relay as relay_mod
@@ -225,6 +234,7 @@ class SessionPolicy:
     on_revoke: object = None
     proof_gate: object = None
     job_incarnation: str | None = None
+    request_budget: object = None
 
 
 @dataclass(frozen=True)
@@ -279,6 +289,7 @@ class SessionBroker:
         self._on_revoke = active_policy.on_revoke
         self._proof_gate = active_policy.proof_gate
         self._job_incarnation = active_policy.job_incarnation
+        self._request_budget = active_policy.request_budget
         self._vault = ReasoningVault()
         self._vault_lock = threading.Lock()
         self._turn_counter = 0
@@ -711,6 +722,89 @@ class SessionBroker:
                 raise ConnectionError(_OPERATION_CANCELLED)
             self._possible_send_peers.add(peer)
 
+    def _prepare_turn_budget(self, outbound_body: dict) -> tuple[int, int, int]:
+        if self._request_budget is None and self._proof_gate is None:
+            raise ProviderIntegrityError(
+                "missing_request_budget",
+                "Interactive OpenAI turn requires a launch request budget.",
+            )
+        wire_bytes = len(encode_responses_body(outbound_body, max_json=INTERACTIVE_STREAM_LIMITS.max_json))
+        return compute_worst_case_turn_tokens(
+            wire_bytes,
+            has_replayed_encrypted_reasoning=has_replayed_reasoning_items(outbound_body),
+        )
+
+    def _record_budget_warnings(self, model: str, claim: object) -> None:
+        warnings = getattr(claim, "warnings", ()) if claim is not None else ()
+        if not warnings:
+            return
+        with suppress(Exception):
+            self._record_usage(model=model, outcome="budget_warning:" + ",".join(warnings))
+
+    def _settle_turn_budget(
+        self, model: str, attempt_state: dict[str, object], projector: SessionStreamProjector,
+    ) -> None:
+        claim = attempt_state.get("claim")
+        if self._request_budget is None or claim is None:
+            return
+        usage_pair = (projector.usage[0], projector.usage[1]) if projector.usage is not None else None
+        result = self._request_budget.record_completed_usage(
+            claim, actual_usage=usage_pair, upstream_completed=projector.completed_seen,
+        )
+        if result in ("overage_hold", "telemetry_missing_hold", "telemetry_missing_warn"):
+            with suppress(Exception):
+                self._record_usage(model=model, outcome=result, usage=projector.usage)
+
+    def _make_before_write_hook(
+        self,
+        peer: socket.socket,
+        cancel: threading.Event,
+        arrival,
+        outbound_body: dict,
+        attempt_state: dict[str, object],
+        bounds: tuple[int, int, int],
+    ):
+        wc_in, wc_out, wc_total = bounds
+
+        def before_write():
+            self._require_first_write_active()
+            if self._request_budget is not None:
+                self._request_budget.check_claimable(worst_case_units=wc_total, attempts=1)
+            self._claim_proof_write(arrival, outbound_body)
+            self._enroll_possible_send(peer, cancel)
+            if self._request_budget is not None:
+                try:
+                    self._request_budget.claim_before_write(
+                        attempt_state, worst_case_input=wc_in, worst_case_output=wc_out, attempts=1,
+                    )
+                except BudgetExceededError:
+                    with self._lock:
+                        self._possible_send_peers.discard(peer)
+                    raise
+
+        return before_write
+
+    def _pump_upstream_events(
+        self, peer: socket.socket, upstream_events, projector: SessionStreamProjector,
+        state: dict, claim: object,
+    ) -> None:
+        peer.settimeout(5)
+        headers = sse_response_headers(budget_claim=claim)
+        state["headers_sent"] = True
+        self._send_fenced(peer, headers)
+        for event in upstream_events:
+            self._require_turn_active()
+            with self._vault_lock:
+                frames = projector.feed(event)
+            for frame in frames:
+                self._send_fenced(peer, encode_chunk(frame))
+        self._require_turn_active()
+        with self._vault_lock:
+            tail = projector.finalize()
+        for frame in tail:
+            self._send_fenced(peer, encode_chunk(frame))
+        self._send_fenced(peer, b"0\r\n\r\n")
+
     def _stream_responses_turn(self, peer: socket.socket, parsed, cancel: threading.Event,
                                state: dict, *, arrival=None) -> tuple[str, tuple[int, int, int] | None]:
         turn_deadline = min(time.monotonic() + TURN_TIMEOUT_SECONDS, self._lease.deadline_ns / 1e9)
@@ -718,57 +812,54 @@ class SessionBroker:
         allowed_tools = parsed.allowed_tools
         if self._proof_gate is not None:
             outbound_body = self._proof_gate.validate_and_canonicalize(
-                parsed.raw_body,
-                arrival=arrival,
-                job_incarnation=self._job_incarnation or "",
+                parsed.raw_body, arrival=arrival, job_incarnation=self._job_incarnation or "",
             )
             allowed_tools = frozenset()
+        bounds = self._prepare_turn_budget(outbound_body)
         projector = SessionStreamProjector(
             model=parsed.model, local_response_id=self._next_response_id(), vault=self._vault,
             allowed_tools=allowed_tools,
         )
+        attempt_cm = (
+            self._request_budget.attempt(worst_case_units=bounds[2], attempts=1)
+            if self._request_budget is not None
+            else nullcontext({"claimed": False, "claim": None})
+        )
+        with attempt_cm as attempt_state:
+            before_write = self._make_before_write_hook(peer, cancel, arrival, outbound_body, attempt_state, bounds)
+            try:
+                with self._connection.interactive_responses(
+                    self._binding, outbound_body, before_write,
+                    authorization=self._authorization,
+                    write_fence=lambda: self._first_write_fence(peer),
+                    limits=INTERACTIVE_STREAM_LIMITS, deadline=turn_deadline,
+                    cancelled=cancel, inspect_media=True, observe_media=lambda _kind: None,
+                ) as upstream_events:
+                    claim = attempt_state.get("claim")
+                    self._record_budget_warnings(parsed.model, claim)
+                    self._pump_upstream_events(peer, upstream_events, projector, state, claim)
+                    if self._proof_gate is not None:
+                        self._proof_gate.record_delivery_complete(
+                            usage=projector.usage,
+                            completed_text=projector.completed_assistant_text,
+                            streamed_text=projector.streamed_assistant_text,
+                            tool_calls=projector.tool_calls,
+                        )
+                    return "completed", projector.usage
+            except ConnectionError as error:
+                if error.code == "exposure_lock_busy":
+                    attempt_state["skip_backoff"] = True
+                raise
+            finally:
+                self._settle_turn_budget(parsed.model, attempt_state, projector)
 
-        def before_write():
-            self._require_first_write_active()
-            self._claim_proof_write(arrival, outbound_body)
-            self._enroll_possible_send(peer, cancel)
-
-        with self._connection.interactive_responses(
-            self._binding, outbound_body, before_write,
-            authorization=self._authorization,
-            write_fence=lambda: self._first_write_fence(peer),
-            limits=INTERACTIVE_STREAM_LIMITS, deadline=turn_deadline,
-            cancelled=cancel, inspect_media=True, observe_media=lambda _kind: None,
-        ) as upstream_events:
-            peer.settimeout(5)
-            headers = sse_response_headers()
-            state["headers_sent"] = True
-            self._send_fenced(peer, headers)
-            for event in upstream_events:
-                self._require_turn_active()
-                with self._vault_lock:
-                    frames = projector.feed(event)
-                for frame in frames:
-                    self._send_fenced(peer, encode_chunk(frame))
-            self._require_turn_active()
-            with self._vault_lock:
-                tail = projector.finalize()
-            for frame in tail:
-                self._send_fenced(peer, encode_chunk(frame))
-            self._send_fenced(peer, b"0\r\n\r\n")
-            if self._proof_gate is not None:
-                self._proof_gate.record_delivery_complete(
-                    usage=projector.usage,
-                    completed_text=projector.completed_assistant_text,
-                    streamed_text=projector.streamed_assistant_text,
-                    tool_calls=projector.tool_calls,
-                )
-            return "completed", projector.usage
-
-    def _send_peer_error(self, peer: socket.socket, headers_sent: bool, status: int, code: str, message: str) -> None:
+    def _send_peer_error(
+        self, peer: socket.socket, headers_sent: bool, status: int, code: str, message: str,
+        *, retry_after: int | None = None,
+    ) -> None:
         if not headers_sent:
             with suppress(OSError):
-                peer.sendall(format_error_response(status, code, message))
+                peer.sendall(format_error_response(status, code, message, retry_after=retry_after))
 
     def _classify_peer_error(self, peer: socket.socket, cancel: threading.Event, code: str) -> str | None:
         explicit_exposure = code in _EXPOSURE_REFUSALS
@@ -820,14 +911,67 @@ class SessionBroker:
             return None
         return self._classify_peer_error(peer, cancel, code)
 
+    def _handle_peer_exception(
+        self, peer: socket.socket, cancel: threading.Event, state: dict, error: BaseException,
+    ) -> None:
+        if isinstance(error, BudgetExceededError):
+            state["outcome"] = error.code
+            retry = error.retry_after if error.http_status == 429 else None
+            self._send_peer_error(
+                peer, state["headers_sent"], error.http_status, error.code, error.user_message(),
+                retry_after=retry,
+            )
+            return
+        if isinstance(error, ProviderIntegrityError):
+            state["outcome"] = error.code
+            self._send_peer_error(peer, state["headers_sent"], 400, error.code, "Interactive request budget unavailable.")
+            return
+        if isinstance(error, RequestRefused):
+            state["outcome"] = error.code
+            self._send_peer_error(peer, state["headers_sent"], error.status, error.code, error.message)
+            return
+        if isinstance(error, StreamAborted):
+            state["outcome"] = error.code
+            self._send_peer_error(peer, state["headers_sent"], 502, error.code, "Upstream response failed safety checks.")
+            return
+        if isinstance(error, RouteUnavailable):
+            state["outcome"] = "connection_retired"
+            self._send_peer_error(peer, state["headers_sent"], 401, "session_revoked", "ChatGPT session is no longer active.")
+            return
+        if isinstance(error, (ConnectionError, StreamFailure)):
+            refusal = self._classify_unstarted_peer_error(peer, cancel, state["headers_sent"], error.code)
+            if refusal is not None:
+                state["outcome"] = refusal
+                self._reply_peer_error(peer, refusal)
+                return
+            state["outcome"] = error.code
+            return
+        state["outcome"] = "transport_error"
+
+    def _cleanup_peer(
+        self, peer: socket.socket, cancel: threading.Event,
+        model: str | None, outcome: str, usage: tuple[int, int, int] | None,
+    ) -> None:
+        if model is not None:
+            with suppress(Exception):
+                self._record_usage(model=model, outcome=outcome, usage=usage)
+        with self._lock:
+            self._cancels.pop(cancel, None)
+            self._possible_send_peers.discard(peer)
+            with suppress(OSError):
+                peer.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                peer.close()
+            self._clients.pop(peer, None)
+            self._client_arrivals.pop(peer, None)
+
     def _handle_peer(self, peer: socket.socket) -> None:
         cancel = threading.Event()
         with self._lock:
             arrival = self._client_arrivals.pop(peer, None)
             self._register_peer_cancel(cancel)
-        state = {"headers_sent": False}
+        state = {"headers_sent": False, "outcome": "error"}
         model: str | None = None
-        outcome = "error"
         usage = None
         try:
             if arrival is None and self._proof_gate is not None:
@@ -837,7 +981,7 @@ class SessionBroker:
                 return
             refusal = self._early_peer_refusal()
             if refusal is not None:
-                outcome = "session_revoked" if refusal == "connection_retired" else refusal
+                state["outcome"] = "session_revoked" if refusal == "connection_retired" else refusal
                 self._reply_early_peer_refusal(peer, refusal)
                 return
             with self._vault_lock:
@@ -848,41 +992,17 @@ class SessionBroker:
                 )
             if parsed.route == "models":
                 peer.sendall(format_models_response(self._models))
-                outcome = "models_ok"
+                state["outcome"] = "models_ok"
                 return
             model = parsed.model
-            outcome, usage = self._stream_responses_turn(peer, parsed, cancel, state, arrival=arrival)
-        except RequestRefused as error:
-            outcome = error.code
-            self._send_peer_error(peer, state["headers_sent"], error.status, error.code, error.message)
-        except StreamAborted as error:
-            outcome = error.code
-            # If headers were already sent, intentionally omit terminating chunk 0\r\n\r\n.
-            self._send_peer_error(peer, state["headers_sent"], 502, error.code, "Upstream response failed safety checks.")
-        except RouteUnavailable:
-            outcome = "connection_retired"
-            self._send_peer_error(peer, state["headers_sent"], 401, "session_revoked", "ChatGPT session is no longer active.")
-        except (ConnectionError, StreamFailure) as error:
-            outcome = error.code
-            refusal = self._classify_unstarted_peer_error(peer, cancel, state["headers_sent"], outcome)
-            if refusal is not None:
-                outcome = refusal
-                self._reply_peer_error(peer, refusal)
-        except (OSError, EOFError):
-            outcome = "transport_error"
+            state["outcome"], usage = self._stream_responses_turn(peer, parsed, cancel, state, arrival=arrival)
+        except (
+            BudgetExceededError, ProviderIntegrityError, RequestRefused, StreamAborted,
+            RouteUnavailable, ConnectionError, StreamFailure, OSError, EOFError,
+        ) as error:
+            self._handle_peer_exception(peer, cancel, state, error)
         finally:
-            if model is not None:
-                with suppress(Exception):
-                    self._record_usage(model=model, outcome=outcome, usage=usage)
-            with self._lock:
-                self._cancels.pop(cancel, None)
-                self._possible_send_peers.discard(peer)
-                with suppress(OSError):
-                    peer.shutdown(socket.SHUT_RDWR)
-                with suppress(OSError):
-                    peer.close()
-                self._clients.pop(peer, None)
-                self._client_arrivals.pop(peer, None)
+            self._cleanup_peer(peer, cancel, model, state["outcome"], usage)
 
     def _close_wake_pipe(self) -> None:
         for attr in ("_wake_r", "_wake_w"):
@@ -3225,12 +3345,57 @@ def _notify_slot_lease_released(proof_options, slot_key: str) -> None:
         proof_options.on_slot_lease_released(slot_key)
 
 
+def _make_launch_budget_coordinator(plan) -> LaunchBudgetCoordinator:
+    launch = getattr(plan, "launch", None)
+    if not isinstance(launch, LaunchDefaults):
+        launch = LaunchDefaults()
+    return LaunchBudgetCoordinator(
+        max_total_requests=launch.max_total_requests_per_launch,
+        max_total_usage_tokens=launch.max_total_usage_tokens_per_launch,
+    )
+
+
+def _budget_for_admitted_item(budget_coord: LaunchBudgetCoordinator, plan, item):
+    launch = getattr(plan, "launch", None)
+    if not isinstance(launch, LaunchDefaults):
+        launch = LaunchDefaults()
+    spec = item.spec
+    eff_req, eff_conc, eff_tok = resolve_effective_instance_limits(launch, spec)
+    return budget_coord.budget_for(
+        spec.scoped_id,
+        spec.qualified_name,
+        max_requests=eff_req,
+        max_concurrent=eff_conc,
+        max_usage_tokens=eff_tok,
+    )
+
+
+def _open_fn_accepts_request_budget(open_fn) -> bool:
+    try:
+        sig = inspect.signature(open_fn)
+    except (TypeError, ValueError):
+        return True
+    params = sig.parameters
+    return "request_budget" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _slot_budget_kwargs(
+    budget_coord: LaunchBudgetCoordinator | None, plan, item, open_fn, *, allow_legacy: bool,
+) -> dict:
+    if budget_coord is None:
+        return {}
+    if allow_legacy and not _open_fn_accepts_request_budget(open_fn):
+        return {}
+    return {"request_budget": _budget_for_admitted_item(budget_coord, plan, item)}
+
+
 class _ProofTurnCutover:
     """Manage two-phase discovery-to-turn relay cutover for the single approved proof slot."""
 
     def __init__(self, *, spec: dict, pod_id: str, coordinator: _SessionSlotCoordinator,
                  sidecars: list[str], started_relay_ids: list[str], stop_event: threading.Event,
-                 proof_options: ProofSessionOptions):
+                 proof_options: ProofSessionOptions, budget_coord: LaunchBudgetCoordinator | None = None,
+                 plan=None):
         self._spec = spec
         self._pod_id = pod_id
         self._coordinator = coordinator
@@ -3238,6 +3403,8 @@ class _ProofTurnCutover:
         self._started_relay_ids = started_relay_ids
         self._stop_event = stop_event
         self._proof_options = proof_options
+        self._budget_coord = budget_coord
+        self._plan = plan
         self._approved_info: dict[str, object] | None = None
         self.tracked_slot_keys: list[str] = []
         self.tracked_slot_indices: dict[str, int] = {}
@@ -3303,6 +3470,9 @@ class _ProofTurnCutover:
         worker_token = str(self._approved_info["worker_token"])
         ack_digest = self._approved_info["ack_digest"]
         allow_legacy = _adapter_allows_legacy(adapter, item.spec.kind)
+        budget_kwargs = _slot_budget_kwargs(
+            self._budget_coord, self._plan, item, adapter.open_slot, allow_legacy=True,
+        )
         slot_cm = adapter.open_slot(
             item,
             slot_index=turn_slot_index,
@@ -3311,6 +3481,7 @@ class _ProofTurnCutover:
             worker_token=worker_token,
             acknowledged_exposure_digest=ack_digest,
             on_revoke=self._coordinator.on_revoke,
+            **budget_kwargs,
         )
         handle = slot_cm.__enter__()
         try:
@@ -3392,6 +3563,9 @@ def _open_single_admitted_slot(
     prepared_kwargs = (
         {"prepared_grant": prepared_route.for_open_slot(item)} if prepared_route is not None else {}
     )
+    budget_kwargs = _slot_budget_kwargs(
+        session_ctx.get("budget_coord"), session_ctx["plan"], item, open_fn, allow_legacy=allow_legacy,
+    )
     slot_cm = open_fn(
         item,
         slot_index=idx,
@@ -3401,6 +3575,7 @@ def _open_single_admitted_slot(
         acknowledged_exposure_digest=ack_digest,
         on_revoke=coordinator.on_revoke,
         **prepared_kwargs,
+        **budget_kwargs,
     )
     handle = slot_cm.__enter__()
     try:
@@ -3613,6 +3788,7 @@ def _run_multi_slot_session(
     cleanup_budget = cleanup_state.get("cleanup_budget") or nullcontext
     cutover: _ProofTurnCutover | None = None
     agent_id: str | None = None
+    budget_coord: LaunchBudgetCoordinator | None = None
     rc = 1
     try:
         checkpoint()
@@ -3641,12 +3817,14 @@ def _run_multi_slot_session(
             **({"expected_pod": prepared_pod} if prepared_pod is not None else {}),
         )
 
+        budget_coord = _make_launch_budget_coordinator(plan)
         started_relay_ids: list[str] = []
         if proof_options is not None:
             cutover = _ProofTurnCutover(
                 spec=spec, pod_id=pod_id, coordinator=coordinator,
                 sidecars=sidecars, started_relay_ids=started_relay_ids,
                 stop_event=stop_event, proof_options=proof_options,
+                budget_coord=budget_coord, plan=plan,
             )
         approved_scoped = (
             proof_options.proof_gate.approval.scoped_provider_id
@@ -3661,6 +3839,7 @@ def _run_multi_slot_session(
             "approved_scoped": approved_scoped, "slot_ports": slot_ports,
             "slot_tokens": slot_tokens,
             "prepared_route": prepared_route,
+            "budget_coord": budget_coord,
         }
         for idx, item in enumerate(plan.admitted):
             checkpoint()
@@ -3682,7 +3861,15 @@ def _run_multi_slot_session(
                 coordinator, agent_id, cutover, proof_options, cleanup_state, root, terminal,
             ):
                 rc = 1
+        _emit_budget_summary(terminal, budget_coord)
     return rc
+
+
+def _emit_budget_summary(terminal: StreamTerminal, budget_coord: LaunchBudgetCoordinator | None) -> None:
+    if budget_coord is None:
+        return
+    for summary_line in budget_coord.post_exit_summary_lines():
+        terminal.write(f"[budget] {summary_line}")
 
 
 def _report_session_error(terminal: StreamTerminal, error: BaseException) -> int:
@@ -3690,6 +3877,14 @@ def _report_session_error(terminal: StreamTerminal, error: BaseException) -> int
         terminal.error(str(error))
         return 1
     return report_failure(terminal, error, operation="Provider session")
+
+
+def _spec_limits_match(plan_spec, cfg_spec) -> bool:
+    return (
+        getattr(plan_spec, "max_requests_per_instance", None) == getattr(cfg_spec, "max_requests_per_instance", None)
+        and getattr(plan_spec, "max_concurrent_requests", None) == getattr(cfg_spec, "max_concurrent_requests", None)
+        and getattr(plan_spec, "max_usage_tokens_per_instance", None) == getattr(cfg_spec, "max_usage_tokens_per_instance", None)
+    )
 
 
 def _validate_plan_entries_against_config(plan, config, err_plan_mismatch: str, err_config_mismatch: str) -> dict:
@@ -3701,7 +3896,13 @@ def _validate_plan_entries_against_config(plan, config, err_plan_mismatch: str, 
             raise LaunchRefusedError(err_plan_mismatch, "Preconfirmed plan contains duplicate admitted provider slots.")
         seen_ids.add(sid)
         cfg_item = enabled_by_scoped.get(sid)
-        if cfg_item is None or cfg_item.kind != item.spec.kind or cfg_item.label != item.spec.label or cfg_item.auth_mode != item.spec.auth_mode:
+        if (
+            cfg_item is None
+            or cfg_item.kind != item.spec.kind
+            or cfg_item.label != item.spec.label
+            or cfg_item.auth_mode != item.spec.auth_mode
+            or not _spec_limits_match(item.spec, cfg_item)
+        ):
             raise LaunchRefusedError(err_config_mismatch, "Preconfirmed plan slot is no longer enabled in current providers.toml.")
     return enabled_by_scoped
 
@@ -3743,6 +3944,8 @@ def _validate_preconfirmed_plan(
         raise LaunchRefusedError(err_plan_mismatch, "Approved proof route is not uniquely admitted in preconfirmed plan.")
     if config is None:
         raise LaunchRefusedError(err_config_mismatch, "Current provider configuration does not admit the approved proof route.")
+    if getattr(plan, "launch", LaunchDefaults()) != getattr(config, "launch", LaunchDefaults()):
+        raise LaunchRefusedError(err_config_mismatch, "Preconfirmed plan launch limits do not match current providers.toml.")
     enabled_by_scoped = _validate_plan_entries_against_config(plan, config, err_plan_mismatch, err_config_mismatch)
     _validate_plan_adapters_qualified(plan, active_adapters)
     approved_cfg = enabled_by_scoped.get(approval.scoped_provider_id)

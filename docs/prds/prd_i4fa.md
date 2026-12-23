@@ -229,14 +229,31 @@ enforced. Claim a monetary cap only when independently verified for the exact up
   and no paid fallback. For Google, even explicit unknown-risk consent cannot authorize an
   unverified handoff or replace authoritative terminal usage. Preserve a hold on ambiguity.
 - [ ] Before first write or native handoff, atomically recheck policy and exposure and reserve
-  the worst-case amount in each enforced unit in protected durable state. Count attempted
-  upstream handoffs against applicable limits and persist the may-have-sent transition before
-  dispatch. Account for known request multiplication in the approved limits wherever the
+  the worst-case amount in each enforced unit (in trusted host memory for per-launch bounds, and
+  in protected durable state before first upstream byte whenever a cross-launch or windowed bound
+  is promised). If any record a limit depends on cannot be written, refuse the next send. Count
+  attempted upstream handoffs against applicable limits and persist the may-have-sent transition
+  before dispatch. Account for known request multiplication in the approved limits wherever the
   broker promises to constrain it. Refuse when a required bound is unavailable or exhausted.
-  Settle against authoritative request-bound usage. Persist the full unresolved reservation
-  and an exposure hold on ambiguous submission, usage, overage, crash or publication failure.
-  Policy edits, restart, disconnect, failover, route change and window rollover cannot clear
-  uncertainty or enable replay. Use the [shared exposure recovery rules](#shared-scope-exposure-foundation)
+  Settle against authoritative request-bound usage when verified and within the reserved worst-case
+  bound (never refunding the request count). On proven metered, bounded routes (currently OpenAI's
+  interactive broker; PR L1 enforces OpenAI per-launch limits and in-memory `overage_hold` /
+  `telemetry_missing_hold` for the current launch only and does not yet survive relaunch until
+  durable `ordinary-hold.json` lands in PR L2), an ambiguous submission caused by user cancellation
+  (Esc), disconnect, timeout, or process crash after pre-write commit is never retried or refunded:
+  record the operation as permanently charged at its full reserved worst-case request (and, where
+  enforced, usage) amounts, record the charge without corrupting the active TUI, and allow
+  subsequent messages while remaining limits suffice and no hold applies. An upstream completed
+  answer missing readable usage (without worker disconnect) is charged at worst case, recorded on
+  the first occurrence, and closes or holds that instance after 3 consecutive occurrences. Routes
+  without proven per-write metering or worst-case bounds (including `agy`, Google until proven
+  under lines 241–244 above, and native Claude) preserve a hold on ambiguity. Persist a durable
+  exposure hold (once PR L2 lands for ordinary routes) on a billing change or unverified required
+  billing state, observed overage (`actual > reserved` or unapproved charges), 3 consecutive
+  missing-usage completions, or a damaged, untrusted, or unconfirmed required accounting record.
+  Policy edits, restart, disconnect, failover, route change and window rollover cannot clear an
+  exposure hold or enable replay, and cannot refund charged worst-case debits within an active
+  window. Use the [shared exposure recovery rules](#shared-scope-exposure-foundation)
   and the [first-write accounting model](prd_m1.md#time-decay-unknown-lattice-pre-dispatch-admission-and-atomic-paidfallbackgrant-accounting).
   Before wiring I4 subscription routes into M1, require the I4 billing gate and durable
   reservation before every upstream quota refresh, reset-elapsed canary and M1 dispatch
@@ -251,12 +268,16 @@ enforced. Claim a monetary cap only when independently verified for the exact up
   M1 dispatch without a `PaidFallbackGrant`, quota refresh and the first reset-elapsed canary. Require zero
   submissions under stale no-credit approval or unaccepted unknown charging and verify
   each eligible path with exact current consent and a durable reservation within bounds.
-  Test missing or exhausted local limits, concurrent reservation contention,
-  missing usage, a native retry producing multiple upstream attempts, uncertain first writes
-  and recovery after restart. Require zero new dispatch while a hold applies. Release or
-  settle held reservations only on independent, verified evidence of no submission or of
-  actual attributable usage and resolution of any overage. The worker cannot recover or
-  acknowledge the hold.
+  Test missing or exhausted local limits, concurrent reservation contention, Esc/disconnect/timeout
+  after write start, 3 consecutive completed-without-usage turns, post-`completed` overage, a
+  native retry producing multiple upstream attempts, uncertain first writes, and restart
+  persistence for windowed limits. Verify that uncertain sends on proven metered, bounded routes
+  permanently debit full worst-case request and usage amounts without retry, refund, or hold and
+  permit subsequent turns while remaining limits hold (refusing with zero bytes once exhausted).
+  Require zero new dispatch while a hold applies (surviving restart and window rollover once
+  durable ordinary holds land in PR L2). Release or settle held reservations only on independent,
+  verified evidence of no submission or of actual attributable usage and resolution of any overage.
+  The worker cannot recover or acknowledge the hold.
 
 ### Provider qualification before live dispatch
 
@@ -292,9 +313,13 @@ contention, interruption, stale and partial publications, and exact settlement.
   of shared enforcement across existing and named sends.
 - [ ] Before wiring, define attended recovery under the canonical lock and writer fence for a
   proven unsent claim, a settled overage, an interrupted journal and anchor publication, and a
-  full journal. Require independent evidence before releasing an unresolved claim. Keep ambiguous
-  writes held, preserve the old anchor and evidence when reconciling or rotating, and verify that
-  prior operations cannot replay after recovery.
+  full journal. Require independent evidence before releasing an unresolved claim. Record ordinary
+  ambiguous writes on proven metered, bounded routes as permanently charged worst-case debits
+  without a hold; keep exposure holds for billing changes, overage, 3 consecutive missing-usage
+  completions, interrupted or corrupt journal/anchor publication, full journals, and unproved or
+  unmetered routes (including `agy`, Google, and native Claude). Preserve the old anchor and
+  evidence when reconciling or rotating, and verify that prior operations cannot replay after
+  recovery.
 - [ ] Set and enforce a deadline for the first write while the canonical lock is held. Test that
   a stalled writer cannot hold other scopes past that bound. Review the ledger interface used
   by the scoped journal before enabling both writers on the same scope.

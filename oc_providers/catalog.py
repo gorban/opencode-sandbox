@@ -9,7 +9,8 @@ import inspect
 import re
 from typing import Protocol
 
-from .config import MAX_PROFILE_SET_MODELS_PER_MEMBER, ProviderConfig
+from .config import LaunchDefaults, MAX_PROFILE_SET_MODELS_PER_MEMBER, ProviderConfig
+from .launch_limits import resolve_effective_instance_limits
 from .contracts import (
     AUTH_MODES,
     AuthMode,
@@ -196,6 +197,7 @@ class ResolvedLaunchPlan:
     initial_model: str
     ui_mode: UiMode
     ui_source: str
+    launch: LaunchDefaults = field(default_factory=LaunchDefaults)
 
 
 def parse_provider_filter(raw: str) -> tuple[ProviderId, str | None]:
@@ -553,6 +555,32 @@ def _report_admitted_models(
         )
 
 
+def _write_launch_limits_disclosure(
+    terminal: LaunchTerminal,
+    launch_defaults: LaunchDefaults,
+    admitted: Sequence[InstancePreflight],
+) -> None:
+    terminal.write(
+        f"Per-launch limits (in-memory): up to {launch_defaults.max_requests_per_instance} req/instance "
+        f"({launch_defaults.max_total_requests_per_launch} launch total), "
+        f"{launch_defaults.max_concurrent_requests} concurrent/instance, "
+        f"{launch_defaults.max_usage_tokens_per_instance:,} tokens/instance "
+        f"({launch_defaults.max_total_usage_tokens_per_launch:,} launch total)."
+    )
+    default_tuple = (
+        launch_defaults.max_requests_per_instance,
+        launch_defaults.max_concurrent_requests,
+        launch_defaults.max_usage_tokens_per_instance,
+    )
+    for item in admitted:
+        eff_req, eff_conc, eff_tok = resolve_effective_instance_limits(launch_defaults, item.spec)
+        if (eff_req, eff_conc, eff_tok) != default_tuple:
+            terminal.write(
+                f"Per-launch limits override for {item.spec.qualified_name}: "
+                f"up to {eff_req} req, {eff_conc} concurrent, {eff_tok:,} tokens."
+            )
+
+
 def plan_interactive_launch(
     *,
     instance_name: str,
@@ -614,6 +642,8 @@ def plan_interactive_launch(
         "No API-key fallback will be forwarded. Provider tokens stay on the workstation behind "
         f"isolated per-instance relays. {approval_scope} {disconnect_hint}"
     )
+    launch_defaults = config.launch if config is not None else LaunchDefaults()
+    _write_launch_limits_disclosure(terminal, launch_defaults, admitted)
     prompt = f"Start interactive {ui_label} session for instance '{instance_name}'?"
     if not terminal.confirm(prompt):
         raise LaunchRefusedError("cancelled", _CANCELLED)
@@ -626,6 +656,7 @@ def plan_interactive_launch(
         initial_model=initial_model,
         ui_mode=ui_mode,
         ui_source=ui_source,
+        launch=launch_defaults,
     )
 
 

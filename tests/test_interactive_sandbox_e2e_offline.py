@@ -63,6 +63,7 @@ from oc_openai.exposure import ExposureLedger
 from oc_openai.managed import relay as managed_relay
 from oc_openai.profile_backend import ProfileBackend
 from oc_openai.responses import API_HOST, AUTH_HOST, DISCOVERY, JWKS, MODELS, RESPONSES, TOKEN
+from oc_openai.session_broker import _budget_for_admitted_item, _make_launch_budget_coordinator
 from oc_providers.catalog import (
     LaunchRefusedError,
     LaunchTerminal,
@@ -981,6 +982,8 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
             revocations: list[int] = []
             relay_errors: list[BaseException] = []
             slot_root = _make_short_slot_root(stack, prefix="oc-chat-")
+            budget_coord = _make_launch_budget_coordinator(plan)
+            slot_budget = _budget_for_admitted_item(budget_coord, plan, admitted)
 
             with patch.object(session_relay, "PROVIDER", (relay_host, 8401)):
                 with adapters["openai"].open_slot(
@@ -991,6 +994,7 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
                     worker_token=worker_token,
                     acknowledged_exposure_digest=None,
                     on_revoke=revocations.append,
+                    request_budget=slot_budget,
                 ) as slot:
                     with patch.object(managed_relay, "PROVIDER_SOCKET", str(slot.job.provider_socket)):
                         def _run_relay() -> None:
@@ -1112,6 +1116,10 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
             self.assertEqual(relay_errors, [])
             self.assertEqual(revocations, [])
             self.assertEqual(len(fake_net.responses_calls), 4)
+            self.assertEqual(slot_budget._used, 4)
+            self.assertEqual(budget_coord._total_used, 4)
+            self.assertGreater(slot_budget._usage_used, 0)
+            self.assertEqual(slot_budget._uncertain_charges, 0)
 
             usage_log = state_dir / "session_usage.jsonl"
             self.assertTrue(usage_log.exists(), "SessionBroker did not write session_usage.jsonl")
@@ -1415,6 +1423,9 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
             relay_errors: list[BaseException] = []
             slot_root_work = _make_short_slot_root(stack, prefix="oc-chat-")
             slot_root_personal = _make_short_slot_root(stack, prefix="oc-chat-")
+            budget_coord = _make_launch_budget_coordinator(plan)
+            budget_work = _budget_for_admitted_item(budget_coord, plan, plan.admitted[0])
+            budget_personal = _budget_for_admitted_item(budget_coord, plan, plan.admitted[1])
 
             with patch.object(session_relay, "PROVIDER", (relay_host, 8401)):
                 with adapters["openai"].open_slot(
@@ -1425,6 +1436,7 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
                     worker_token=work_token,
                     acknowledged_exposure_digest=None,
                     on_revoke=revocations.append,
+                    request_budget=budget_work,
                 ) as slot_work, adapters["openai"].open_slot(
                     plan.admitted[1],
                     slot_index=1,
@@ -1433,6 +1445,7 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
                     worker_token=personal_token,
                     acknowledged_exposure_digest=None,
                     on_revoke=revocations.append,
+                    request_budget=budget_personal,
                 ) as slot_personal:
                     socket_by_proof = {
                         slot_work.job.relay_proof: str(slot_work.job.provider_socket),
@@ -1578,6 +1591,11 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
                             st_wrong_p, _, _ = client_personal.post_responses_raw([user1], api_key=work_token)
                             self.assertEqual(st_wrong_p, 401)
                             st_wrong_w, _, _ = client_work.post_responses_raw([user1], api_key=personal_token)
+                            self.assertEqual(budget_work._used, 3)
+                            self.assertEqual(budget_personal._used, 1)
+                            self.assertEqual(budget_coord._total_used, 4)
+                            self.assertEqual(budget_work._uncertain_charges, 0)
+                            self.assertEqual(budget_personal._uncertain_charges, 0)
                             self.assertEqual(st_wrong_w, 401)
                             self.assertEqual(len(fake_net.responses_calls), 4)
                         finally:

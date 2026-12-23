@@ -36,6 +36,7 @@ from .contracts import (
     ProviderInstanceSpec,
     ProviderSessionAdapter,
     ReadinessState,
+    RequestBudgetProtocol,
     SlotHandle,
     is_valid_instance_label,
     is_valid_model_slug,
@@ -78,6 +79,7 @@ class PreparedTurnProviderSessionAdapter(ProviderSessionAdapter, Protocol):
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
         prepared_grant: PreparedRouteGrantRef | None = None,
+        request_budget: RequestBudgetProtocol | None = None,
     ) -> AbstractContextManager[SlotHandle]:
         """Require a valid prepared reference before acquiring the holder."""
         ...

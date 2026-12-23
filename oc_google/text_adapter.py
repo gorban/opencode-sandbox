@@ -139,14 +139,16 @@ class SyntheticGoogleTextAdapter:
         return expected
 
     def open_slot(self, preflight, *, slot_index, slot_root, port, worker_token,
-                  acknowledged_exposure_digest, on_revoke):
+                  acknowledged_exposure_digest, on_revoke, request_budget=None):
+        del request_budget
         return self._open_slot(
             preflight, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke,
             discovery_only=False,
         )
 
     def open_discovery_slot(self, preflight, *, slot_index, slot_root, port, worker_token,
-                            acknowledged_exposure_digest, on_revoke):
+                            acknowledged_exposure_digest, on_revoke, request_budget=None):
+        del request_budget
         return self._open_slot(
             preflight, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke,
             discovery_only=True,

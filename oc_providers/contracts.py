@@ -208,6 +208,9 @@ class ProviderInstanceSpec:
     credential_ref: str | None = None
     cli_path: str | None = None
     default_model: str | None = None
+    max_requests_per_instance: int | None = None
+    max_concurrent_requests: int | None = None
+    max_usage_tokens_per_instance: int | None = None
 
     @property
     def qualified_name(self) -> str:
@@ -382,6 +385,38 @@ class ProviderAuthBackend(Protocol):
         ...
 
 
+class RequestBudgetProtocol(Protocol):
+    """Provider-agnostic per-instance request, concurrency, and token budget contract."""
+
+    scoped_id: str
+    display_name: str
+
+    def attempt(self, *, worst_case_units: int, attempts: int = 1) -> AbstractContextManager[dict[str, object]]:
+        ...
+
+    def check_claimable(self, *, worst_case_units: int, attempts: int = 1) -> None:
+        ...
+
+    def claim_before_write(
+        self,
+        state: dict[str, object],
+        *,
+        worst_case_input: int,
+        worst_case_output: int,
+        attempts: int = 1,
+    ) -> object:
+        ...
+
+    def record_completed_usage(
+        self,
+        claim: object,
+        *,
+        actual_usage: tuple[int, int] | None,
+        upstream_completed: bool,
+    ) -> str:
+        ...
+
+
 class ProviderSessionAdapter(Protocol):
     """Provider-agnostic runtime adapter for default multi-provider sandbox sessions."""
 
@@ -428,6 +463,7 @@ class ProviderSessionAdapter(Protocol):
         worker_token: str,
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
+        request_budget: RequestBudgetProtocol | None = None,
     ) -> AbstractContextManager[SlotHandle]:
         """Acquire per-instance lease and start isolated broker for this admitted slot."""
         ...
@@ -446,6 +482,7 @@ class TwoPhaseProofAdapter(ProviderSessionAdapter, Protocol):
         worker_token: str,
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
+        request_budget: RequestBudgetProtocol | None = None,
     ) -> AbstractContextManager[SlotHandle]:
         """Open a closed discovery-only slot retired before arming the turn route."""
         ...
