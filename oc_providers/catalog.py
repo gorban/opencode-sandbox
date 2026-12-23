@@ -642,7 +642,7 @@ def _validate_modalities(values: object) -> None:
 
 
 def _validate_model_definition(slug: str, defn: object, *, row_name: str, proof_hardened: bool) -> None:
-    if type(defn) is not dict or set(defn) != _MODEL_DEF_KEYS:
+    if not isinstance(defn, dict) or type(defn) is not dict or set(defn) != _MODEL_DEF_KEYS:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unexpected model schema for '{slug}'.")
     if type(defn["name"]) is not str or defn["name"] != row_name:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Model display name mismatch for '{slug}'.")
