@@ -649,9 +649,16 @@ class _BrokerCase(unittest.TestCase):
 
     def broker(self, conn=None, *, policy=None, usage=True, **kwargs):
         from dataclasses import replace as _replace
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_openai_account_key
         eff_policy = policy if policy is not None else sb.SessionPolicy()
         if eff_policy.request_budget is None and eff_policy.proof_gate is None:
             eff_policy = _replace(eff_policy, request_budget=_l1_test_budget())
+        if eff_policy.ordinary_hold_store is None and eff_policy.proof_gate is None and usage:
+            eff_policy = _replace(
+                eff_policy,
+                ordinary_hold_store=OrdinaryHoldStore(self.usage, "openai"),
+                account_key=derive_openai_account_key("edge-test-sub"),
+            )
         broker = sb.SessionBroker(
             socket_path=self.root / 'provider.sock', relay_proof=b'p' * relay_mod.PROOF_SIZE, worker_token=TOKEN,
             lease=self.lease, connection=conn or _Conn(), binding=object(), models=(MODEL,), profile_label='personal',

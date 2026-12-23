@@ -1144,6 +1144,27 @@ class Connection:
             self._current(binding)(self._store.read(directory))
             yield
 
+    def account_subject(self, binding) -> str:
+        """Return the verified OIDC subject for an active binding (fail-closed if missing)."""
+        with self._store.locked() as directory:
+            record = self._store.read(directory)
+            self._current(binding)(record)
+            subject = record.get("subject")
+            if not _value(subject, max_length=256):
+                raise ConnectionError("invalid_openai_identity")
+            return subject
+
+    def saved_account_subject(self, *, expected_client: str | None = None) -> str | None:
+        """Read-only verified OIDC subject for saved (including disconnected/retiring) registrations."""
+        with self._store.locked() as directory:
+            record = self._store.read(directory)
+            if not record:
+                return None
+            if expected_client is not None and record.get("client") != expected_client:
+                return None
+            subject = record.get("subject")
+            return subject if _value(subject, max_length=256) else None
+
     def models(self, binding, *, deadline=None, cancelled=None, catalog_capture=None):
         access = self._refresh(binding, deadline=deadline, cancelled=cancelled)
         with self._operation(

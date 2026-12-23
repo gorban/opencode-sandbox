@@ -237,20 +237,23 @@ enforced. Claim a monetary cap only when independently verified for the exact up
   broker promises to constrain it. Refuse when a required bound is unavailable or exhausted.
   Settle against authoritative request-bound usage when verified and within the reserved worst-case
   bound (never refunding the request count). On proven metered, bounded routes (currently OpenAI's
-  interactive broker; PR L1 enforces OpenAI per-launch limits and in-memory `overage_hold` /
-  `telemetry_missing_hold` for the current launch only and does not yet survive relaunch until
-  durable `ordinary-hold.json` lands in PR L2), an ambiguous submission caused by user cancellation
-  (Esc), disconnect, timeout, or process crash after pre-write commit is never retried or refunded:
-  record the operation as permanently charged at its full reserved worst-case request (and, where
-  enforced, usage) amounts, record the charge without corrupting the active TUI, and allow
-  subsequent messages while remaining limits suffice and no hold applies. An upstream completed
-  answer missing readable usage (without worker disconnect) is charged at worst case, recorded on
-  the first occurrence, and closes or holds that instance after 3 consecutive occurrences. Routes
-  without proven per-write metering or worst-case bounds (including `agy`, Google until proven
-  under lines 241–244 above, and native Claude) preserve a hold on ambiguity. Persist a durable
-  exposure hold (once PR L2 lands for ordinary routes) on a billing change or unverified required
-  billing state, observed overage (`actual > reserved` or unapproved charges), 3 consecutive
-  missing-usage completions, or a damaged, untrusted, or unconfirmed required accounting record.
+  interactive broker; PR L1 enforces OpenAI per-launch limits and PR L2 persists durable
+  account-scoped `ordinary-hold.json` + pre-write `pending-send.json` with attended
+  `oc-sandbox openai recover-hold <label>` recovery surviving relaunch, disconnect, and reconnect),
+  an ambiguous submission caused by live user cancellation (Esc), worker disconnect, or timeout
+  after pre-write commit is never retried or refunded: record the operation as permanently charged
+  at its full reserved worst-case request (and, where enforced, usage) amounts, record the charge
+  without corrupting the active TUI, and allow subsequent messages while remaining limits suffice
+  and no hold applies; abrupt host crash (`SIGKILL`, OOM, power loss) between pre-write `fsync`
+  and settlement promotes the unsettled `pending-send.json` entry to `unsettled_crash_hold` on the
+  next preflight or write. An upstream completed answer missing readable usage (without worker
+  disconnect) is charged at worst case, recorded on the first occurrence, and holds that account
+  after 3 consecutive occurrences. Routes without proven per-write metering or worst-case bounds
+  (including `agy`, Google until proven under lines 241–244 above and persisting `account_hold_key`
+  on connect, and native Claude) preserve a hold on ambiguity. Persist a durable ordinary/exposure
+  hold on a billing change or unverified required billing state, observed overage (`actual >
+  reserved` or unapproved charges), 3 consecutive missing-usage completions, abrupt host crash with
+  unsettled `pending-send.json`, or a damaged, untrusted, or unconfirmed required accounting record.
   Policy edits, restart, disconnect, failover, route change and window rollover cannot clear an
   exposure hold or enable replay, and cannot refund charged worst-case debits within an active
   window. Use the [shared exposure recovery rules](#shared-scope-exposure-foundation)
@@ -274,10 +277,11 @@ enforced. Claim a monetary cap only when independently verified for the exact up
   persistence for windowed limits. Verify that uncertain sends on proven metered, bounded routes
   permanently debit full worst-case request and usage amounts without retry, refund, or hold and
   permit subsequent turns while remaining limits hold (refusing with zero bytes once exhausted).
-  Require zero new dispatch while a hold applies (surviving restart and window rollover once
-  durable ordinary holds land in PR L2). Release or settle held reservations only on independent,
-  verified evidence of no submission or of actual attributable usage and resolution of any overage.
-  The worker cannot recover or acknowledge the hold.
+  Require zero new dispatch while a hold applies (durable per-account `ordinary-hold.json`
+  surviving restart, disconnect, reconnect, and window rollover in PR L2, archived on attended
+  `oc-sandbox <provider> recover-hold <label>`). Release or settle held reservations only on
+  independent, verified evidence of no submission or of actual attributable usage and resolution
+  of any overage. The worker cannot recover or acknowledge the hold.
 
 ### Provider qualification before live dispatch
 

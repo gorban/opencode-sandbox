@@ -1645,6 +1645,175 @@ class TestMainOcSandboxGptE2EOffline(unittest.TestCase):
         fds_after = _open_fds()
         self.assertEqual(fds_after, fds_before, f"Leaked FDs: {fds_after - fds_before}")
 
+    def test_durable_ordinary_hold_persists_across_relaunch_and_clears_on_recover_hold(self):
+        from oc_openai.cli import run as openai_cli_run
+        from oc_openai.session_adapter import OpenAISessionAdapter
+        from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import derive_openai_account_key
+
+        threads_before = set(threading.enumerate())
+        fds_before = _open_fds()
+        with ExitStack() as stack:
+            clock = FakeClock()
+            host = PhysicalHost("c" * 64, "33333333-4444-5555-6666-777777777777")
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="oc-l2-e2e-")))
+            os.chmod(root, 0o700)
+            state_parent = _make_profile_state_parent(stack, "oc-l2-st-")
+            state_dir = state_parent / "openai_state"
+            cert_dir = root / "certs"
+            slot_root = root / "slot"
+            for d in (state_dir, cert_dir, slot_root):
+                d.mkdir(mode=0o700)
+
+            def _overage_events(call_idx: int, _body: dict, _headers: dict) -> list[dict]:
+                msg = {
+                    "id": f"msg_ov_{call_idx}",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "overage-turn", "annotations": []}],
+                }
+                return [
+                    {
+                        "type": "response.created",
+                        "response": {
+                            "id": f"resp_ov_{call_idx}", "object": "response",
+                            "model": _MODEL, "status": "in_progress", "output": [],
+                        },
+                    },
+                    {"type": "response.output_item.added", "output_index": 0, "item": {**msg, "status": "in_progress", "content": []}},
+                    {"type": "response.content_part.added", "item_id": msg["id"], "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}},
+                    {"type": "response.output_text.delta", "item_id": msg["id"], "output_index": 0, "content_index": 0, "delta": "overage-turn"},
+                    {"type": "response.output_text.done", "item_id": msg["id"], "output_index": 0, "content_index": 0, "text": "overage-turn"},
+                    {"type": "response.content_part.done", "item_id": msg["id"], "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "overage-turn", "annotations": []}},
+                    {"type": "response.output_item.done", "output_index": 0, "item": msg},
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": f"resp_ov_{call_idx}",
+                            "object": "response",
+                            "model": _MODEL,
+                            "status": "completed",
+                            "output": [msg],
+                            "usage": {"input_tokens": 950_000, "output_tokens": 500, "total_tokens": 950_500},
+                        },
+                    },
+                ]
+
+            fake_net = FakeOpenAINetworkEnd(cert_dir, _overage_events)
+            stack.enter_context(patch.object(openai_responses, "_connect", side_effect=fake_net.connect))
+            browser = _SyntheticOAuthBrowser("oaiapp_l2_e2e")
+            verifier = _SyntheticIDTokenVerifier()
+
+            def _make_conn(directory):
+                return Connection(
+                    directory, verifier=verifier, browser=browser,
+                    clock=clock.time, host_probe=lambda: host,
+                )
+
+            backend = ProfileBackend(state_dir, connection=_make_conn)
+            try:
+                backend.connect("work")
+            finally:
+                browser.join()
+            backend.select("work")
+
+            adapter = OpenAISessionAdapter(backend)
+            spec = ProviderInstanceSpec("openai", "work", True, "subscription")
+            pf1 = adapter.preflight_instance(spec)
+            self.assertIs(pf1.readiness, ReadinessState.READY)
+
+            relay_host = _reserve_exclusive_loopback_host(stack, guard_port=8401)
+            relay_port = 8410
+            worker_token = "tok-l2-e2e-" + "a" * 24
+            slot_root = _make_short_slot_root(stack, prefix="oc-chat-")
+            budget = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+            opencode_cfg = {
+                "model": f"openai--work/{_MODEL}",
+                "providers": {
+                    "openai--work": {
+                        "settings": {"baseURL": f"http://127.0.0.1:{relay_port}/v1", "apiKey": worker_token, "store": False},
+                        "models": {_MODEL: {"capabilities": {"tools": False}}},
+                    }
+                },
+            }
+            with patch.object(session_relay, "PROVIDER", (relay_host, 8401)):
+                with adapter.open_slot(
+                    pf1, slot_index=0, slot_root=slot_root, port=relay_port,
+                    worker_token=worker_token, acknowledged_exposure_digest=None,
+                    on_revoke=lambda _i: None, request_budget=budget,
+                ) as slot:
+                    def _dispatch_one(worker_sock, lease, proof) -> None:
+                        if not lease.active():
+                            return
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as broker_sock:
+                            broker_sock.settimeout(managed_relay.GRANT_POLL)
+                            broker_sock.connect(str(slot.job.provider_socket))
+                            session_relay.forward_stream(
+                                worker_sock, broker_sock, lease, proof, time.monotonic() + session_relay.STREAM_TIMEOUT
+                            )
+
+                    relay_errors: list[BaseException] = []
+                    with patch.object(session_relay, "_handle_client", side_effect=_dispatch_one):
+                        def _serve() -> None:
+                            try:
+                                session_relay.serve(slot.job.lease, slot.job.relay_proof, port=relay_port)
+                            except BaseException as exc:
+                                relay_errors.append(exc)
+
+                        t_relay = threading.Thread(target=_serve, name="e2e-l2-relay", daemon=True)
+                        t_relay.start()
+                        try:
+                            slot.activate_route()
+                            _wait_for_relay_ready(relay_host, relay_port, relay_errors, t_relay)
+                            client = StrictStockOpenCodeClient(opencode_cfg, provider_id="openai--work", connect_host=relay_host)
+                            st1, _, _ = client.post_responses([
+                                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "trigger overage"}]}
+                            ])
+                            self.assertEqual(st1, 200)
+                            # Second turn in same launch is blocked with 400 overage_hold!
+                            st2, _, body2 = client.post_responses_raw([
+                                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "blocked"}]}
+                            ])
+                            self.assertEqual(st2, 400)
+                            self.assertIn(b"overage_hold", body2)
+                        finally:
+                            slot.close_broker()
+                            slot.revoke_grant()
+                            t_relay.join(timeout=5.0)
+                        self.assertEqual(relay_errors, [])
+            fake_net.join_all()
+
+            # Relaunch preflight (new adapter) sees durable HELD with ZERO new /models calls!
+            models_before = len(fake_net.models_calls)
+            pf2 = OpenAISessionAdapter(backend).preflight_instance(spec)
+            self.assertIs(pf2.readiness, ReadinessState.HELD)
+            self.assertEqual(pf2.ordinary_hold.reason, "overage_hold")
+            self.assertEqual(len(fake_net.models_calls), models_before)
+
+            # Attended `recover-hold work` archives and clears the hold -> next preflight is READY!
+            class _AttendTerm:
+                def __init__(self): self.lines = []
+                def attended(self): return True
+                def write(self, msg): self.lines.append(msg)
+                error = write
+                def confirm(self, msg): self.lines.append(msg); return True
+
+            term = _AttendTerm()
+            rc = openai_cli_run(["recover-hold", "work"], terminal=term, backend_factory=lambda: backend)
+            self.assertEqual(rc, 0, term.lines)
+            acct_key, _ = backend.resolve_saved_account_key("work")
+            rec_dir = state_dir / "ordinary-holds" / acct_key / "recovered"
+            self.assertEqual(len(list(rec_dir.glob("*.json"))), 1)
+            pf3 = OpenAISessionAdapter(backend).preflight_instance(spec)
+            self.assertIs(pf3.readiness, ReadinessState.READY)
+
+        threads_after = set(threading.enumerate())
+        self.assertEqual(threads_after, threads_before, f"Leaked threads: {threads_after - threads_before}")
+        fds_after = _open_fds()
+        self.assertEqual(fds_after, fds_before, f"Leaked FDs: {fds_after - fds_before}")
+
 
 class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
     """Verify exact refusal points for Claude and Gemini through plain `oc-sandbox` on main 8f6aab85.

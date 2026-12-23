@@ -21,6 +21,7 @@ from oc_openai.session_broker import SessionBroker, SessionPolicy, _SessionJob, 
 from oc_providers.catalog import expected_provider_display_name
 from oc_providers.contracts import (
     InstancePreflight,
+    OrdinaryHoldSummary,
     PersistedSelection,
     ProviderId,
     ProviderInstanceSpec,
@@ -44,6 +45,7 @@ class SyntheticGoogleProfile:
     generation: str
     selection_epoch: str
     models: tuple[str, ...]
+    account_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +61,7 @@ class SyntheticGooglePolicy:
     open_peer: Callable[[GoogleTextBinding], AbstractContextManager[socket.socket]]
     attended_owner_current: Callable[[], bool] | None = None
     attended_relay_peer: tuple[int, int, int] | None = None
+    ordinary_hold_store: object | None = None
 
 
 class SyntheticGoogleTextAdapter:
@@ -98,8 +101,34 @@ class SyntheticGoogleTextAdapter:
             return InstancePreflight(instance, ReadinessState.UNQUALIFIED)
         if self._policy.profile_current(profile) is not True:
             raise ProviderIntegrityError("google_fixture_profile", "Synthetic Google profile changed.")
+        held = self._check_ordinary_hold(instance, profile)
+        if held is not None:
+            return held
         return InstancePreflight(
             instance, ReadinessState.READY, profile.models, route_policy="synthetic Google ACP", handle=profile,
+        )
+
+    def _check_ordinary_hold(
+        self, instance: ProviderInstanceSpec, profile: SyntheticGoogleProfile,
+    ) -> InstancePreflight | None:
+        store = self._policy.ordinary_hold_store
+        if store is None or profile.account_key is None:
+            return None
+        from oc_providers.ordinary_holds import OrdinaryHoldLockBusyError
+        try:
+            insp = store.inspect_account(profile.account_key)
+        except OrdinaryHoldLockBusyError:
+            return InstancePreflight(instance, ReadinessState.NEEDS_VERIFY)
+        if not insp.held:
+            return None
+        cmd = f"oc-sandbox google recover-hold {instance.label}" if insp.recoverable else ""
+        return InstancePreflight(
+            instance,
+            ReadinessState.HELD,
+            ordinary_hold=OrdinaryHoldSummary(
+                provider="google", reason=insp.reason, digest=insp.digest,
+                recovery_command=cmd, detail=insp.detail,
+            ),
         )
 
     def provider_config_entry(self, preflight, *, port, worker_token, display_label=None):

@@ -20,6 +20,7 @@ from .contracts import (
     InstancePreflight,
     MAX_PROVIDER_SLOTS,
     MAX_ROW_NAME,
+    OrdinaryHoldSummary,
     PROVIDERS,
     PersistedSelection,
     PickerRow,
@@ -293,6 +294,17 @@ def _valid_models_tuple(models: object) -> bool:
     )
 
 
+def _format_ordinary_hold_detail(hold: OrdinaryHoldSummary | None) -> str:
+    if hold is None:
+        return "held"
+    tag = f", hold {hold.digest[:12]}" if hold.digest and hold.digest != "corrupt" else ""
+    if hold.recovery_command:
+        return f"held ({hold.reason}{tag}; run `{hold.recovery_command}`)"
+    if hold.detail:
+        return f"held ({hold.reason}; {hold.detail})"
+    return f"held ({hold.reason}{tag})"
+
+
 def _preflight_narrowed(
     provider_filter: str,
     config: ProviderConfig | None,
@@ -308,6 +320,12 @@ def _preflight_narrowed(
             f"Provider instance '{spec.qualified_name}' ({spec.auth_mode}) is not qualified for sandbox launch.",
         )
     checked = preflight(adapter, spec)
+    if checked.readiness is ReadinessState.HELD:
+        detail = _format_ordinary_hold_detail(checked.ordinary_hold)
+        raise LaunchRefusedError(
+            "provider_held",
+            f"Provider instance '{spec.qualified_name}' is {detail}.",
+        )
     if checked.readiness is not ReadinessState.READY or not _valid_models_tuple(checked.models):
         raise LaunchRefusedError(
             f"provider_{checked.readiness.value}",
@@ -355,6 +373,12 @@ def _preflight_default_catalog(
         checked = preflight(adapter, spec)
         if checked.readiness is ReadinessState.READY and _valid_models_tuple(checked.models):
             ready.append(checked)
+        elif checked.readiness is ReadinessState.HELD:
+            excluded.append(
+                ExcludedInstance(
+                    spec.kind, spec.label, "held", _format_ordinary_hold_detail(checked.ordinary_hold),
+                )
+            )
         else:
             excluded.append(
                 ExcludedInstance(spec.kind, spec.label, checked.readiness.value, checked.readiness.value)

@@ -38,6 +38,7 @@ from oc_providers.launch_limits import (
     InstanceRequestBudget,
     LaunchBudgetCoordinator,
 )
+from oc_providers.ordinary_holds import OrdinaryHoldStore
 
 
 class _FixtureRequestBudget(InstanceRequestBudget):
@@ -332,6 +333,9 @@ class PickerAdapter:
                 binding, approved=route == self.approved_launch.selected, attempt_dir=self.attempt_dir,
                 authority=lambda: self.approved_launch.permits(route, MODEL, binding.config_digest),
             )
+            hold_dir = Path(slot_root) / "holds"
+            hold_dir.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(hold_dir, 0o700)
             broker = SessionBroker(
                 socket_path=job.provider_socket, relay_proof=job.relay_proof, worker_token=worker_token,
                 lease=job.lease, connection=connection, binding=binding, models=preflight.models,
@@ -351,6 +355,8 @@ class PickerAdapter:
                             DEFAULT_MAX_USAGE_TOKENS_PER_INSTANCE,
                         )
                     ),
+                    ordinary_hold_store=OrdinaryHoldStore(hold_dir, self.kind, require_scope_key=False),
+                    account_key=sha256(route.encode("ascii")).hexdigest(),
                 ),
             )
             broker.start()

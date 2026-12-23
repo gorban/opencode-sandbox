@@ -421,6 +421,7 @@ PYTHON_FILES = (
     'oc_providers/ordinary_gemini_tool_ingress.py',
     'oc_providers/ordinary_generation_switch.py',
     'oc_providers/ordinary_initial_authorization.py',
+    'oc_providers/ordinary_holds.py',
     'oc_providers/ordinary_initial_cutover.py',
     'oc_providers/ordinary_installed_acquisition.py',
     'oc_providers/ordinary_installed_client.py',

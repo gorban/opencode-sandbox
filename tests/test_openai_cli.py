@@ -396,5 +396,198 @@ class OpenAICommandTests(unittest.TestCase):
                 os.waitpid(child, 0)
 
 
+class OrdinaryHoldRecoveryCliTests(unittest.TestCase):
+    def test_status_displays_hold_reason_and_recover_hold_cli_guards(self):
+        from pathlib import Path
+        from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldRecord, RecoveryPlan
+
+        backend = FakeBackend()
+        backend.local_status = ConnectionStatus(
+            (SavedProfile("work", True, hold_reason="overage_hold"), SavedProfile("other", False)),
+            "work",
+        )
+        term = FakeTerminal(attended=True)
+        self.assertEqual(run(["status"], terminal=term, backend_factory=lambda: backend), 0)
+        self.assertTrue(any("work (connected, active, held (overage_hold))" in line for line in term.output))
+        backend.local_status = ConnectionStatus((SavedProfile("other", False),), None)
+        term_inact = FakeTerminal(attended=True)
+        self.assertEqual(run(["status"], terminal=term_inact, backend_factory=lambda: backend), 0)
+        self.assertTrue(any("No saved registration is active." in line for line in term_inact.output))
+
+        # Usage errors and unattended refusal.
+        term_bad = FakeTerminal(attended=True)
+        self.assertEqual(run(["recover-hold"], terminal=term_bad, backend_factory=lambda: backend), 2)
+        self.assertEqual(run(["recover-hold", "a", "b"], terminal=term_bad, backend_factory=lambda: backend), 2)
+        term_unatt = FakeTerminal(attended=False)
+        self.assertEqual(run(["recover-hold", "work"], terminal=term_unatt, backend_factory=lambda: backend), 2)
+        self.assertTrue(any("attended workstation terminal" in line for line in term_unatt.output))
+
+        # Missing recovery methods on backend.
+        term_nosup = FakeTerminal(attended=True)
+        self.assertEqual(run(["recover-hold", "work"], terminal=term_nosup, backend_factory=lambda: backend), 1)
+
+        # Clean (no hold) -> exit 0.
+        backend.prepare_ordinary_hold_recovery = lambda label: None
+        backend.execute_ordinary_hold_recovery = lambda plan: "archived.json"
+        term_none = FakeTerminal(attended=True)
+        self.assertEqual(run(["recover-hold", "work"], terminal=term_none, backend_factory=lambda: backend), 0)
+        self.assertTrue(any("No ordinary hold is active" in line for line in term_none.output))
+
+        # Error from prepare (e.g. active session present) -> exit 1.
+        def _active_err(_label):
+            raise OrdinaryHoldError("active_session_present", "Active session holds this account.")
+        backend.prepare_ordinary_hold_recovery = _active_err
+        term_err = FakeTerminal(attended=True)
+        self.assertEqual(run(["recover-hold", "work"], terminal=term_err, backend_factory=lambda: backend), 1)
+        self.assertTrue(any("Active session holds this account" in line for line in term_err.output))
+
+        # Confirmed False -> cancelled (exit 1) without executing recovery.
+        rec = OrdinaryHoldRecord(
+            provider="openai", account_key="b" * 64, reason="overage_hold",
+            created_at_unix=1_700_000_000, launch_id="1" * 32, slot_live_id="2" * 32,
+            operation_id="3" * 32, model="gpt-5.4", worst_case_input=100,
+            worst_case_output=100, worst_case_units=200, observed_input=950_000,
+            observed_output=10_000, consecutive_missing_usage=0,
+        )
+        plan = RecoveryPlan(
+            provider="openai", account_key="b" * 64, affected_labels=("work", "backup"),
+            reason="overage_hold", hold_id="a" * 12, snapshot_digest="d" * 64,
+            hold_record=rec, dead_pending=(), corrupt_detail="",
+        )
+        executed = []
+        backend.prepare_ordinary_hold_recovery = lambda _label: plan
+        backend.execute_ordinary_hold_recovery = lambda p: (executed.append(p), "1700000001-aaaaaaaaaaaa-12345678.json")[1]
+
+        term_no = FakeTerminal(False, attended=True)
+        self.assertEqual(run(["recover-hold", "work"], terminal=term_no, backend_factory=lambda: backend), 1)
+        self.assertEqual(executed, [])
+        self.assertTrue(any("backup" in line for line in term_no.output))
+
+        # Confirmed True -> executes recovery and prints archive filename.
+        term_yes = FakeTerminal(True, attended=True)
+        self.assertEqual(run(["recover-hold", "work"], terminal=term_yes, backend_factory=lambda: backend), 0)
+        self.assertEqual(len(executed), 1)
+        self.assertTrue(any("1700000001-aaaaaaaaaaaa-12345678.json" in line for line in term_yes.output))
+
+        # Error during execute (e.g., TOCTOU change) -> exit 1; OSError on prepare/execute -> clear message (exit 1).
+        def _exec_err(_plan):
+            raise OrdinaryHoldError("hold_changed_during_recovery", "Hold changed.")
+        backend.execute_ordinary_hold_recovery = _exec_err
+        term_xerr = FakeTerminal(True, attended=True)
+        self.assertEqual(run(["recover-hold", "work"], terminal=term_xerr, backend_factory=lambda: backend), 1)
+        self.assertTrue(any("Hold changed" in line for line in term_xerr.output))
+
+        def _exec_oserr(_plan):
+            raise OSError("disk full")
+        backend.execute_ordinary_hold_recovery = _exec_oserr
+        term_oserr = FakeTerminal(True, attended=True)
+        self.assertEqual(run(["recover-hold", "work"], terminal=term_oserr, backend_factory=lambda: backend), 1)
+        self.assertTrue(any("storage error" in line and "not be fully cleared" in line for line in term_oserr.output))
+
+        def _prep_oserr(_label):
+            raise OSError("io error")
+        backend.prepare_ordinary_hold_recovery = _prep_oserr
+        term_poserr = FakeTerminal(attended=True)
+        self.assertEqual(run(["recover-hold", "work"], terminal=term_poserr, backend_factory=lambda: backend), 1)
+        self.assertTrue(any("nothing was cleared" in line for line in term_poserr.output))
+
+        # Recovery plan with dead pending + corrupt_detail (hold_record=None).
+        from oc_providers.ordinary_holds import PendingSendEntry
+        dead_entry = PendingSendEntry(
+            operation_id="4" * 32, launch_id="5" * 32, slot_live_id="6" * 32,
+            model="gpt-5.4", worst_case_input=10, worst_case_output=10,
+            worst_case_units=20, created_at_unix=1_700_000_000,
+        )
+        plan_corrupt = RecoveryPlan(
+            provider="openai", account_key="b" * 64, affected_labels=("work",),
+            reason="ordinary_hold_corrupt", hold_id="corrupt", snapshot_digest="d" * 64,
+            hold_record=None, dead_pending=(dead_entry,), corrupt_detail="ordinary-hold.json: bad json",
+        )
+        backend.prepare_ordinary_hold_recovery = lambda _label: plan_corrupt
+        backend.execute_ordinary_hold_recovery = lambda _p: "corrupt-archive.json"
+        term_corrupt = FakeTerminal(True, attended=True)
+        self.assertEqual(run(["recover-hold", "work"], terminal=term_corrupt, backend_factory=lambda: backend), 0)
+        self.assertTrue(any("Unsettled dead pending send(s): 1" in line for line in term_corrupt.output))
+        self.assertTrue(any("Damaged hold record detail:" in line for line in term_corrupt.output))
+
+        # Real ProfileBackend end-to-end recover-hold (connected + disconnected label).
+        import pwd
+        import tempfile
+        from oc_openai.connection import Connection, PhysicalHost
+        from oc_openai.profile_backend import ProfileBackend
+        from test_openai_connection import FixtureBrowser, FixtureTransport, FixtureVerifier
+        from oc_providers.ordinary_holds import PendingSendEntry
+
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
+        with tempfile.TemporaryDirectory(dir=home) as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
+            verifier = FixtureVerifier()
+            transport = FixtureTransport()
+            client_counter = [0]
+
+            def _next_browser():
+                client_counter[0] += 1
+                b = FixtureBrowser()
+                b.client = f"oaiapp_cli-{client_counter[0]}"
+                return b
+
+            with patch("oc_openai.connection._open_host_browser", side_effect=AssertionError("browser")):
+                real_backend = ProfileBackend(
+                    root / "openai",
+                    connection=lambda d: Connection(
+                        d, transport=transport, verifier=verifier,
+                        browser=_next_browser(), host_probe=lambda: host,
+                    ),
+                )
+                real_backend.connect("work")
+                real_backend.connect("backup")
+                acct_key, affected_labels = real_backend.resolve_saved_account_key("work")
+                self.assertEqual(affected_labels, ("openai/backup", "openai/work"))
+                store = real_backend.ordinary_hold_store()
+                live = store.acquire_live_slot(acct_key, slot_live_id="f" * 32)
+                try:
+                    with store.write_fence(acct_key) as acct:
+                        store.record_pending_send_locked(
+                            acct,
+                            PendingSendEntry(
+                                operation_id="e" * 32, launch_id="d" * 32, slot_live_id="f" * 32,
+                                model="gpt-5.4", worst_case_input=50, worst_case_output=50,
+                                worst_case_units=100, created_at_unix=1_700_000_000,
+                            ),
+                        )
+                    hold_rec = OrdinaryHoldRecord(
+                        provider="openai", account_key=acct_key, reason="overage_hold",
+                        created_at_unix=1_700_000_001, launch_id="d" * 32, slot_live_id="f" * 32,
+                        operation_id="e" * 32, model="gpt-5.4", worst_case_input=50,
+                        worst_case_output=50, worst_case_units=100, observed_input=950_000,
+                        observed_output=10_000, consecutive_missing_usage=0,
+                    )
+                    store.settle_pending_send(
+                        acct_key, operation_id="e" * 32, settlement_outcome="overage_hold",
+                        hold_on_ambiguity=False, hold_record=hold_rec,
+                    )
+                finally:
+                    store.release_live_slot_clean(live)
+
+                # Status shows both same-account labels held!
+                st_term = FakeTerminal(attended=True)
+                self.assertEqual(run(["status"], terminal=st_term, backend_factory=lambda: real_backend), 0)
+                self.assertTrue(any("work" in l and "held (overage_hold)" in l for l in st_term.output))
+                self.assertTrue(any("backup" in l and "held (overage_hold)" in l for l in st_term.output))
+
+                # Disconnect work -> recover-hold on disconnected label still works!
+                real_backend.select("work")
+                real_backend.disconnect()
+                rec_term = FakeTerminal(True, attended=True)
+                self.assertEqual(run(["recover-hold", "work"], terminal=rec_term, backend_factory=lambda: real_backend), 0)
+                self.assertFalse(store.inspect_account(acct_key).held)
+
+                # Unknown label fails cleanly.
+                unk_term = FakeTerminal(True, attended=True)
+                self.assertEqual(run(["recover-hold", "nonexistent"], terminal=unk_term, backend_factory=lambda: real_backend), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
