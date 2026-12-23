@@ -1,0 +1,60 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "design-follow",
+  "_origin": "design-locked",
+  "now": "2026-11-25T15:30:00-06:00",
+  "diff": {
+    "canary": "fx6c1dqt2jroptrf6abbzhos4vm3dljv",
+    "file": "src/lib/TreeItem.svelte",
+    "added": 42,
+    "removed": 8,
+    "hunks": [
+      {
+        "header": {
+          "text": "@@ -12,6 +12,14 @@",
+          "source": "sandbox",
+          "truncated": false
+        },
+        "range": {
+          "old_start": 12,
+          "old_len": 6,
+          "new_start": 12,
+          "new_len": 14
+        },
+        "lines": [
+          {
+            "text": " let { node } = $props();",
+            "source": "sandbox",
+            "truncated": false
+          },
+          {
+            "text": "+let focused = $state(false);",
+            "source": "sandbox",
+            "truncated": false
+          },
+          {
+            "text": "+function onkeydown(e) {",
+            "source": "sandbox",
+            "truncated": false
+          },
+          {
+            "text": "+  if (e.key === 'ArrowRight') expand();",
+            "source": "sandbox",
+            "truncated": false
+          },
+          {
+            "text": "+}",
+            "source": "sandbox",
+            "truncated": false
+          },
+          {
+            "text": " </script>",
+            "source": "sandbox",
+            "truncated": false
+          }
+        ]
+      }
+    ]
+  }
+}

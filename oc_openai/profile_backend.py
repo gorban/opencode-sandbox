@@ -4,9 +4,16 @@ from contextlib import contextmanager
 from pathlib import Path
 import sys
 
+from oc_providers.ordinary_holds import (
+    OrdinaryHoldError,
+    OrdinaryHoldStore,
+    RecoveryPlan,
+    derive_openai_account_key,
+)
 from .cli import ConnectionStatus, Reason, RouteUnavailable, SavedProfile
 from .connection import Connection, ConnectionError
 from .exposure import ExposureError, ExposureLedger
+from .historical_catalog import CatalogCapture, _UNAVAILABLE
 from .live import WorkstationBackend, _mapped_connection_error, _mapped_exposure_error
 from .profiles import ProfileError, Profiles
 
@@ -20,6 +27,7 @@ class ProfileBackend:
         self._state = Path(state)
         self.profiles = Profiles(state)
         self.ledger = ExposureLedger(state)
+        self._ordinary_holds = OrdinaryHoldStore(self._state, "openai")
         self._connection = connection
         self._worker = worker
         self._reviewed = reviewed
@@ -56,6 +64,56 @@ class ProfileBackend:
             return None
         return profile.label, profile.epoch
 
+    def ordinary_hold_store(self) -> OrdinaryHoldStore:
+        return self._ordinary_holds
+
+    def _safe_profile_hold_reason(self, connection, client_id: str | None) -> str | None:
+        subject_fn = getattr(connection, "saved_account_subject", None)
+        if not callable(subject_fn):
+            return None
+        try:
+            subject = subject_fn(expected_client=client_id)
+        except ConnectionError:
+            return None
+        if not subject:
+            return None
+        try:
+            insp = self._ordinary_holds.inspect_account(derive_openai_account_key(subject))
+        except OrdinaryHoldError as error:
+            return error.code
+        return insp.reason if insp.held else None
+
+    def resolve_saved_account_key(self, label: str) -> tuple[str, tuple[str, ...]]:
+        """Resolve a saved/disconnected OpenAI label to its account_key and co-affected labels."""
+        view = self.profiles.snapshot()
+        all_profiles = (*view.saved, *view.unpublished)
+        target = next((p for p in all_profiles if p.label == label), None)
+        if target is None:
+            raise RouteUnavailable(Reason.PROFILE_NOT_FOUND)
+        try:
+            subject = self._connection(target.directory).saved_account_subject(expected_client=target.client_id)
+        except ConnectionError as error:
+            raise _mapped_connection_error(error) from None
+        if not subject:
+            raise RouteUnavailable(Reason.CONNECTION_CHANGED)
+        account_key = derive_openai_account_key(subject)
+        affected: list[str] = []
+        for profile in sorted(all_profiles, key=lambda p: p.label):
+            try:
+                other_sub = self._connection(profile.directory).saved_account_subject(expected_client=profile.client_id)
+            except ConnectionError:
+                continue
+            if other_sub and derive_openai_account_key(other_sub) == account_key:
+                affected.append(f"openai/{profile.label}")
+        return account_key, tuple(affected) or (f"openai/{label}",)
+
+    def prepare_ordinary_hold_recovery(self, label: str) -> RecoveryPlan | None:
+        account_key, affected = self.resolve_saved_account_key(label)
+        return self._ordinary_holds.prepare_recovery(account_key, affected_labels=affected)
+
+    def execute_ordinary_hold_recovery(self, plan: RecoveryPlan) -> str:
+        return self._ordinary_holds.execute_recovery(plan)
+
     def status(self):
         view = self.profiles.snapshot()
         try:
@@ -66,7 +124,8 @@ class ProfileBackend:
                 published = profile.client_id is not None
                 if published or uncertain or not connection.reclaimable_registration():
                     connected = published and not profile.retiring and connection.status() == "connected"
-                    saved.append(SavedProfile(profile.label, connected, uncertain, published))
+                    hold_reason = self._safe_profile_hold_reason(connection, profile.client_id)
+                    saved.append(SavedProfile(profile.label, connected, uncertain, published, hold_reason=hold_reason))
         except ConnectionError as error:
             raise _mapped_connection_error(error) from None
         return ConnectionStatus(tuple(sorted(saved, key=lambda profile: profile.label)),
@@ -111,8 +170,43 @@ class ProfileBackend:
     def verify(self):
         if not self._reviewed:
             raise RouteUnavailable(Reason.QUALIFICATION)
-        with self.profiles.foreground():
-            return self._require_selected().verify()
+        with self.profiles.foreground(), CatalogCapture() as capture:
+            profile = self.profiles.selected()
+            if profile is None or profile.retiring:
+                raise RouteUnavailable(Reason.CONNECTION_CHANGED)
+            backend = self._backend(profile)
+            result = backend.verify(catalog_capture=capture)
+            if capture.completed:
+                self._retain_historical_catalog(profile, backend.connection_state, capture)
+            return result
+
+    def _retain_historical_catalog(self, profile, conn, capture):
+        try:
+            with self.profiles.selected_fence(profile.label, profile.epoch, require_settled=True) as current:
+                if current == profile:
+                    conn.publish_historical_catalog(current, capture)
+        except (ConnectionError, ProfileError, OSError):
+            # Historical evidence is optional; Verify reports the original provider result.
+            return
+
+    def read_historical_catalog(self, label):
+        """Read redacted historical evidence for one published named registration."""
+        try:
+            if not self._reviewed or type(label) is not str:
+                raise ConnectionError(_UNAVAILABLE)
+            view = self.profiles.snapshot()
+            profile = next((item for item in view.saved if item.label == label), None)
+            if profile is None or profile.retiring:
+                raise ConnectionError(_UNAVAILABLE)
+            with self.profiles.profile_fence(
+                profile.label, profile.epoch, directory=profile.directory, client_id=profile.client_id,
+                require_settled=True,
+            ) as current:
+                if current != profile:
+                    raise ConnectionError(_UNAVAILABLE)
+                return self._connection(current.directory).read_historical_catalog(current)
+        except (ConnectionError, ProfileError, OSError):
+            raise ConnectionError(_UNAVAILABLE) from None
 
     def active_connection(self):
         """Return (label, selection_epoch, Connection, Binding) for the active registration."""
@@ -371,15 +465,13 @@ class ProfileBackend:
         errors = []
         confirmed = True
         try:
-            for attempt in range(2):
-                physical_hosts = self._collect_retirement_hosts()
-                try:
-                    self._begin_disconnect_pass(physical_hosts, retired_dirs, retirements, label=label)
-                    break
-                except RouteUnavailable as error:
-                    if error.reason is Reason.MANAGED_RETIREMENT and attempt == 0:
-                        continue
+            try:
+                self._begin_disconnect_pass(self._collect_retirement_hosts(), retired_dirs, retirements, label=label)
+            except RouteUnavailable as error:
+                if error.reason is not Reason.MANAGED_RETIREMENT:
                     raise
+                # One retry with fresh host proofs. Directories retired by the first pass stay retired.
+                self._begin_disconnect_pass(self._collect_retirement_hosts(), retired_dirs, retirements, label=label)
         finally:
             for connection, retirement in retirements:
                 try:

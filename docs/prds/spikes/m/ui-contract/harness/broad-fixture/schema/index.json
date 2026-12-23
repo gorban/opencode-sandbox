@@ -1,0 +1,65 @@
+{
+  "contract": "oc.dashboard@1",
+  "minor": 0,
+  "files": [
+    {
+      "path": "commands.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/commands.schema.json",
+      "sha256": "55f8c96559cea8f05b37306e202867da732ac8ed7eaee7df61b0daf109d96fea"
+    },
+    {
+      "path": "common.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/common.schema.json",
+      "sha256": "cf2851371dd70dece7b2ab4b7273a79943ba0734d82906706e5ac7a6ed77ed0b"
+    },
+    {
+      "path": "envelope.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/envelope.schema.json",
+      "sha256": "8facc7ef92780c5e4ac6572c262117e9a9893a1d08d38e0b29cd8cd89adaa2a2"
+    },
+    {
+      "path": "events.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/events.schema.json",
+      "sha256": "338d968489fb0ba6d3b7921f156053be924de271e6e0158617d7281dd8d76ee8"
+    },
+    {
+      "path": "queries.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/queries.schema.json",
+      "sha256": "9a362e050c78e1b1ddaf2d0945b287b45fc259f3e5d5e686b90ab882200b49d4"
+    },
+    {
+      "path": "surface.schema.json",
+      "id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/surface.schema.json",
+      "sha256": "a0ef4997a68261ba4bf64e2a945fdeeff903986447ece8c09522681977a4b04a"
+    },
+    {
+      "path": "unicode-policy.json",
+      "id": null,
+      "sha256": "746e638a4f8c6658182ccb534f20cc5e29ab9108966b4116e6563af9b2f0c918"
+    }
+  ],
+  "dispatch": {
+    "requests": {
+      "q.one": "queries.schema.json#/$defs/req_one"
+    },
+    "responses": {
+      "q.one": "queries.schema.json#/$defs/res_one"
+    },
+    "events": {
+      "e.one": "events.schema.json#/$defs/ev_one"
+    },
+    "errors": "envelope.schema.json#/$defs/error_response"
+  },
+  "annotations": {
+    "x-oc-max-bytes": {
+      "where": [
+        "string_def"
+      ],
+      "value": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 262144
+      }
+    }
+  }
+}

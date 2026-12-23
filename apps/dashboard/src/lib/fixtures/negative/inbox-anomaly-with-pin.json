@@ -1,0 +1,71 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.inbox.get:hi-pl-01": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dx3747gwnrkfdaiumhfekdltfpk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 164,
+      "data": {
+        "item_id": "hi-pl-01",
+        "item_revision": 1,
+        "source_kind": "host_workflow_engine",
+        "gate_kind": "code_review",
+        "title": {
+          "text": "PRD human review: Ship Wave 1 gate",
+          "source": "builtin",
+          "truncated": false
+        },
+        "summary_md": {
+          "text": "The ship lane finished and verification passed. Review the commit and the staged artifact, then mark the lane reviewed, ask for changes or reject it.",
+          "source": "builtin",
+          "truncated": false
+        },
+        "content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+        "pin_state": "anomaly",
+        "severity": "normal",
+        "pin_anomaly": true,
+        "pin_verified": false,
+        "review_ready": false,
+        "anomaly_reason": "review_pin_mismatch",
+        "actions": [
+          {
+            "kind": "reject",
+            "action_id": "reject",
+            "label": null
+          }
+        ],
+        "expected_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/expected_commit_sha",
+    "stage": "schema",
+    "keyword": "additionalProperties"
+  },
+  "defect": "anomaly: one pin present is invalid",
+  "repair": [
+    {
+      "op": "delete",
+      "path": "/data/expected_commit_sha"
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    }
+  ]
+}

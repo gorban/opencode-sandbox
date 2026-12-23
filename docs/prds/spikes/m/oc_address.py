@@ -12,7 +12,7 @@ import re
 RESERVED_INSTANCE_NAMES: frozenset[str] = frozenset(
     {"agent", "chromium", "chrome", "postgres", "pg", "dind", "home"}
 )
-RESERVED_WORKER_NAMES: frozenset[str] = frozenset({"local", "peer"})
+RESERVED_WORKER_NAMES: frozenset[str] = frozenset({"local", "peer", "workstation"})
 VALID_MSG_KINDS: frozenset[str] = frozenset(
     {
         "prompt",
@@ -22,6 +22,8 @@ VALID_MSG_KINDS: frozenset[str] = frozenset(
         "answer",
         "status_report",
         "cancel",
+        "nudge",
+        "incident_dossier",
     }
 )
 

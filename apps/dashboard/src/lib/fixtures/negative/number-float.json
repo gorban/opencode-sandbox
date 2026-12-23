@@ -1,0 +1,59 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.workspace.header": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1d5a7g5ehxgikq2ys2hojtplqznk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "approval_inbox_pending": 2,
+        "human_inbox_open": 3,
+        "health_ribbon": [
+          {
+            "code": "quota_high",
+            "level": "warning",
+            "provider_id": "claude-max",
+            "window": "five_hour",
+            "percent": 88.5
+          }
+        ],
+        "quota": [],
+        "paid_fallback": {
+          "locked": true
+        },
+        "orchestrator": {
+          "kind": "orchestrator",
+          "status": "offline",
+          "summary_code": "idle",
+          "summary_params": [],
+          "last_activity": 1
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/health_ribbon/0/percent",
+    "stage": "schema",
+    "keyword": "type"
+  },
+  "defect": "no floats (parse profile)",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/data/health_ribbon/0/percent",
+      "value": 88
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "events": {
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "kind": "event",
+      "event": "stream.heartbeat",
+      "delivery": "control",
+      "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+      "seq": 5,
+      "session": {
+        "read_session_id": "fx6c1db6uxaz5uzonm3k27cpisr5o5fz",
+        "session_generation": 1
+      },
+      "data": {},
+      "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjV9"
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/cursor",
+    "stage": "schema",
+    "keyword": "additionalProperties"
+  },
+  "defect": "cursor appears on non-control events only",
+  "repair": [
+    {
+      "op": "delete",
+      "path": "/cursor"
+    }
+  ]
+}

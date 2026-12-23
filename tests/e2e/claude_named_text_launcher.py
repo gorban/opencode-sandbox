@@ -24,7 +24,8 @@ import time
 from oc_openai.connection_state import decode_json
 from tools.ci.supervisor import CheckError, Children, WAIT_FLAGS, supervise
 
-from .claude_named_text_protocol import NativeText, TextWireError, native_packet, read_native_turn, verify_ready
+from oc_claude.text_protocol import NativeText, TextWireError, native_packet, read_native_turn, verify_ready
+from oc_claude.text_turn import RetirementWitness, TurnRefused, WriteWitness
 
 
 _PYTHON = "/usr/bin/python3"
@@ -321,6 +322,13 @@ class _OwnerCancellation:
 class _ExchangeDisposition:
     retirement_verified: bool = True
     primary_error: BaseException | None = None
+    retirement: RetirementWitness | None = None
+
+
+@dataclass(frozen=True)
+class FencedFixtureResult:
+    reply: NativeText
+    retirement: RetirementWitness
 
 
 def _owner_entry(connection, turn, text, workspace):
@@ -329,6 +337,8 @@ def _owner_entry(connection, turn, text, workspace):
         # Install interruption handlers before unblocking signals that the caller may have masked.
         signal.pthread_sigmask(signal.SIG_BLOCK, _OWNER_INTERRUPTS)
         keep = {0, 1, 2, connection.fileno(), workspace.fd}
+        if turn._grant is not None:
+            keep.update(turn._grant.writer_descriptors())
         for name in os.listdir("/proc/self/fd"):
             fd = int(name)
             if fd not in keep:
@@ -342,10 +352,12 @@ def _owner_entry(connection, turn, text, workspace):
             )
             _require(disposition.retirement_verified, "native_owner_retirement_unverified")
             record = {"result": asdict(result)}
+            if disposition.retirement is not None:
+                record["retirement"] = asdict(disposition.retirement.write)
         except BaseException as error:
             if disposition.primary_error is not None:
                 error = disposition.primary_error
-            known = isinstance(error, (FixtureLaunchError, TextWireError, CheckError))
+            known = isinstance(error, (FixtureLaunchError, TextWireError, CheckError, TurnRefused))
             record = {
                 "error": type(error).__name__ if known else "FixtureLaunchError",
                 "message": str(error) if known else "native_owner_failed",
@@ -367,10 +379,19 @@ def _decode_owner_record(payload, status):
     _require(type(record) is dict, "native_owner_failed")
     if record.keys() == {"error", "message"}:
         _require(type(record["error"]) is str and record["error"] in (
-            "CheckError", "FixtureLaunchError", "TextWireError",
+            "CheckError", "FixtureLaunchError", "TextWireError", "TurnRefused",
         ) and type(record["message"]) is str and 0 < len(record["message"]) <= 256, "native_owner_failed")
         return record
-    _require(status == 0 and record.keys() == {"result"}, "native_owner_failed")
+    _require(status == 0 and record.keys() in ({"result"}, {"result", "retirement"}), "native_owner_failed")
+    if "retirement" in record:
+        witness = record["retirement"]
+        names = set(WriteWitness.__dataclass_fields__) - {"claim_digest"}
+        _require(type(witness) is dict and witness.keys() == names | {"claim_digest"}
+                 and all(type(witness[name]) is int and witness[name] >= 0 for name in names),
+                 "native_owner_failed")
+        digest = witness["claim_digest"]
+        _require(type(digest) is str and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest),
+                 "native_owner_failed")
     result = record["result"]
     _require(type(result) is dict and result.keys() == {"text", "input_tokens", "output_tokens", "terminal_digest"},
              "native_owner_failed")
@@ -503,7 +524,8 @@ def _disposable_owner(turn, text, workspace_path, cancelled):
         _WORKSPACE_GATE.release()
 
     if "result" in record:
-        _require(status == 0 and record.keys() == {"result"}, "native_owner_failed")
+        expected = {"result"} if turn._grant is None else {"result", "retirement"}
+        _require(status == 0 and record.keys() == expected, "native_owner_failed")
         if release_error is not None:
             if workspace_release_error is not None:
                 raise release_error from workspace_release_error
@@ -511,8 +533,12 @@ def _disposable_owner(turn, text, workspace_path, cancelled):
         if workspace_release_error is not None:
             raise workspace_release_error
         _require(not cancelled.is_set(), "native_cancelled")
-        return NativeText(**record["result"])
-    error_type = {"CheckError": CheckError, "FixtureLaunchError": FixtureLaunchError, "TextWireError": TextWireError}
+        reply = NativeText(**record["result"])
+        if turn._grant is None:
+            return reply
+        return FencedFixtureResult(reply, RetirementWitness(WriteWitness(**record["retirement"])))
+    error_type = {"CheckError": CheckError, "FixtureLaunchError": FixtureLaunchError,
+                  "TextWireError": TextWireError, "TurnRefused": TurnRefused}
     kind = error_type[record["error"]]
     error = TextWireError() if kind is TextWireError else kind(record["message"])
     if status == _OWNER_UNVERIFIED:
@@ -525,23 +551,30 @@ def _disposable_owner(turn, text, workspace_path, cancelled):
 class FixtureTurn:
     """A one-use, host-created fixture turn. The production resolver never imports it."""
 
-    def __init__(self, workspace, *, _source=_SOURCE, _source_digest=_SOURCE_DIGEST):
+    def __init__(self, workspace, *, _source=_SOURCE, _source_digest=_SOURCE_DIGEST, _grant=None):
         self.workspace = Path(workspace)
         self.source = _source
         self.digest = _source_digest
+        self._grant = _grant
         self._lock = Lock()
         self._spent = False
 
-    def run(self, text, *, cancelled):
+    def run(self, request, *, cancelled=None):
         with self._lock:
             _require(not self._spent, "native_turn_spent")
             self._spent = True
             # Capture the caller's selected path before invoking the cancellation observer.
             workspace_path = Path(self.workspace)
+        if self._grant is not None:
+            _require(cancelled is None, "native_cancellation_unverified")
+            self._grant.verify_request(request)
+            cancelled = self._grant
+        _require(cancelled is not None, "native_cancellation_unverified")
         _require(not cancelled.is_set(), "native_cancelled")
-        return _disposable_owner(self, text, workspace_path, cancelled)
+        return _disposable_owner(self, request, workspace_path, cancelled)
 
-    def _owned_exchange(self, text, *, workspace, cancelled, disposition):
+    def _owned_exchange(self, request, *, workspace, cancelled, disposition):
+        _require(self._grant is None or self._grant.binding.model == _MODEL, "native_model_unverified")
         deadline = time.monotonic() + _TURN_SECONDS
         with supervise() as supervisor, _closing_preserving_error(ExitStack()) as resources:
             signal.pthread_sigmask(signal.SIG_UNBLOCK, _OWNER_INTERRUPTS)
@@ -575,17 +608,36 @@ class FixtureTurn:
                 ready = next(frames, None)
                 _require(ready is not None, "native_ready_missing")
                 verify_ready(ready, session=session, model=_MODEL, profile=_PROFILE, account=_ACCOUNT)
-                pipe_buf = os.fpathconf(process.stdin.fileno(), "PC_PIPE_BUF")
-                packet = native_packet(text, session=session, challenge=challenge, pipe_buf=pipe_buf)
-                checkpoint()
-                _verify_started(process, pidfd, command, environment, workspace.fd, python_fd, source_fd)
-                output.verify_quiet_snapshot()
-                _send_once(process, packet, checkpoint)
+                def verify_child():
+                    checkpoint()
+                    _verify_started(process, pidfd, command, environment, workspace.fd, python_fd, source_fd)
+                    output.verify_quiet_snapshot()
+
+                if self._grant is None:
+                    pipe_buf = os.fpathconf(process.stdin.fileno(), "PC_PIPE_BUF")
+                    packet = native_packet(request, session=session, challenge=challenge, pipe_buf=pipe_buf)
+                    verify_child()
+                    _send_once(process, packet, checkpoint)
+                else:
+                    try:
+                        written = self._grant.send(
+                            request=request, session=session, challenge=challenge, fd=process.stdin.fileno(),
+                            pid=process.pid, pidfd=pidfd,
+                            verify=verify_child, checkpoint=checkpoint,
+                            local_cancelled=lambda: supervisor.pending is not None or cancelled.is_set()
+                            or time.monotonic() >= deadline,
+                        )
+                    finally:
+                        process.stdin.close()
                 result = read_native_turn(
                     frames, session=session, challenge=challenge, model=_MODEL, max_input=512, max_output=1024,
                 )
                 _finish_child(process, pidfd, supervisor, checkpoint)
                 disposition.retirement_verified = True
+                if self._grant is not None:
+                    disposition.retirement = self._grant.confirm_retirement(
+                        written, pidfd, result, check_reaped=lambda: process.returncode == 0 and supervisor.drained,
+                    )
                 return result
             except BaseException as error:
                 disposition.primary_error = error

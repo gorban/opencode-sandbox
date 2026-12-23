@@ -26,6 +26,12 @@ case $SCRIPT_REAL in
 esac
 STATE="${XDG_DATA_HOME:-$HOME/.local/share}/oc-sandbox"
 BUILD="$STATE/build"
+NET_STATE="$STATE/net"
+POD_PASTA_CONF=""
+ADDR_LOCK_FD=""
+ADDR_LOCK_PID=""
+ADDR_LOCK_OWNER_PID=""
+ADDR_LOCK_OWNER_START=""
 BIN="$HOME/.local/bin"
 UNITS="$HOME/.config/systemd/user"
 UNITS_SOURCE=$UNITS
@@ -60,7 +66,8 @@ usage() {
   cat <<EOF
 Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n] [-p] [-D] [-K] [-P HOST:POD]... [-C DIR] [-W REPO[:BRANCH]]
        ${0##*/} [-i NAME] -x | -l | -k | [-i NAME] -d [-a] [-y] | -h
-       ${0##*/} openai {connect LABEL [--no-browser]|select LABEL|status|verify|disconnect [LABEL]}
+       ${0##*/} openai {connect LABEL [--no-browser]|select LABEL|status|verify|recover-hold LABEL|disconnect [LABEL]}
+       ${0##*/} google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}
        ${0##*/} orchestrate [--synthetic-check]
        ${0##*/} orchestrate --synthetic-check --provider claude
 
@@ -71,7 +78,7 @@ Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n]
   --mini      Launch OpenCode Mini (built-in minimal UI on the pinned OpenCode binary) instead of full OpenCode.
   --no-mini   Launch full OpenCode even when [launch].mini = true in ~/.config/oc-sandbox/providers.toml.
   --provider KIND[/LABEL]
-              Restrict this launch to a single enabled, qualified provider instance (e.g. openai or openai/personal).
+              Restrict this launch to a single enabled, qualified provider instance (e.g. openai, openai/personal, google, or google/personal).
   -i NAME     Work on instance NAME (default: the "default" instance). Every instance has its own
               pod, Chromium (and profile), Postgres data and docker-in-docker storage, so several can
               run the same app on the same ports at once. Names: a-z, 0-9, '-'.
@@ -202,18 +209,43 @@ if [[ ${1:-} == openai ]]; then
       [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
         die "OpenAI labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
       ;;
-    3:select|3:disconnect)
+    3:select|3:disconnect|3:recover-hold)
       LC_ALL=C
       [[ $3 =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]] ||
         die "OpenAI labels must be 1 to 32 ASCII letters, numbers, underscores or hyphens, starting with a letter or number"
       ;;
-    *) die "usage: oc-sandbox openai {connect LABEL [--no-browser]|select LABEL|status|verify|disconnect [LABEL]}" ;;
+    *) die "usage: oc-sandbox openai {connect LABEL [--no-browser]|select LABEL|status|verify|disconnect [LABEL]|recover-hold LABEL}" ;;
   esac
   helper=$SCRIPT_DIR/oc-openai.py
   verify_openai_helper "$helper"
   cd -- "$SCRIPT_DIR"
   shift
   exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/python3 -IB "$helper" "$@"
+fi
+
+if [[ ${1:-} == google ]]; then
+  case $#:${2:-} in
+    2:status) ;;
+    3:connect|3:disconnect|3:recover-hold)
+      LC_ALL=C
+      [[ ${#3} -le 32 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]] ||
+        die "Google labels must be 1 to 32 ASCII lowercase letters, numbers, or single inner hyphens, starting with a letter"
+      ;;
+    *) die "usage: oc-sandbox google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}" ;;
+  esac
+  google_pkg=$SCRIPT_DIR/oc_google
+  [[ -d $google_pkg && ! -L $google_pkg ]] || die "refusing an unsafe Google package path"
+  read -r google_owner google_mode < <(/usr/bin/stat -c '%u %a' -- "$google_pkg") ||
+    die "cannot verify Google package ownership"
+  (( (google_owner == EUID || google_owner == 0) && !(8#$google_mode & 022) )) ||
+    die "refusing unprotected Google package directory"
+  helper=$google_pkg/cli_entry.py
+  verify_openai_helper "$helper"
+  google_host=local
+  if [[ -n ${CONTAINER_ID:-} ]]; then google_host=distrobox; fi
+  cd -- "$SCRIPT_DIR"
+  shift
+  exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/python3 -IB "$helper" "$google_host" "$@"
 fi
 
 if [[ ${1:-} == orchestrate ]]; then
@@ -296,9 +328,19 @@ try:
     for name in ("Containerfile.agent", "Containerfile.chromium", "Containerfile.relay", "opencode-sandbox.json", "zshrc", "bridge-open", "gitconfig", "gitignore_global", "oc-opencode-update.py", "oc-opencode-run.py", "oh-my-zsh-pinned.receipt", "oh-my-zsh-host.receipt"):
         leaf(os.path.join(build, name))
     for name in ("oc_chromium.cil", "installed"): leaf(os.path.join(policy, name))
-    for name in ("oc-bridge.service", "oc-bridge.path", "oc-bridge.timer"): leaf(os.path.join(units, name))
+    for name in ("oc-bridge.service", "oc-bridge.path", "oc-bridge.timer", "oc-dns.socket", "oc-dns.service"): leaf(os.path.join(units, name))
     leaf(os.path.join(install, "binding"), private=True)
-    leaf(os.path.join(binary, "oc-bridge"))
+    for name in ("oc-bridge", "oc-dns"): leaf(os.path.join(binary, name))
+    dns_dir = os.path.join(state, "dns")
+    if os.path.lexists(dns_dir):
+        directory(dns_dir, True)
+        leaf(os.path.join(dns_dir, "route-installed.json"), private=True)
+        leaf(os.path.join(dns_dir, "user-units.json"), private=True)
+        pending_dir = os.path.join(dns_dir, "pending-backup")
+        if os.path.lexists(pending_dir):
+            directory(pending_dir, True)
+            for entry in os.listdir(pending_dir):
+                leaf(os.path.join(pending_dir, entry), private=True)
 except (OSError, ValueError) as exc:
     print("unsafe host state: " + str(exc), file=sys.stderr); sys.exit(2)
 PYCODE
@@ -332,14 +374,14 @@ while (( $# )); do
       ;;
     --provider)
       (( !PROVIDER_SET )) || die "--provider may only be specified once"
-      (( $# >= 2 )) && [[ -n $2 ]] || die "--provider needs a value (openai or openai/LABEL)"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--provider needs a value (e.g. openai, openai/LABEL, google, or google/LABEL)"
       PROVIDER=$2 PROVIDER_SET=1
       shift 2
       ;;
     --provider=*)
       (( !PROVIDER_SET )) || die "--provider may only be specified once"
       PROVIDER=${1#--provider=}
-      [[ -n $PROVIDER ]] || die "--provider needs a value (openai or openai/LABEL)"
+      [[ -n $PROVIDER ]] || die "--provider needs a value (e.g. openai, openai/LABEL, google, or google/LABEL)"
       PROVIDER_SET=1
       shift
       ;;
@@ -367,9 +409,9 @@ if [[ -n $PROVIDER ]]; then
       die "invalid provider instance label '$provider_inst'"
   fi
   case $provider_kind in
-    openai) ;;
-    claude|google) die "--provider $PROVIDER is not yet qualified for sandbox launch" ;;
-    *) die "unsupported provider '$PROVIDER' (supported: openai)" ;;
+    openai|google) ;;
+    claude) die "--provider $PROVIDER is not yet qualified for sandbox launch" ;;
+    *) die "unsupported provider '$PROVIDER' (supported: openai, google)" ;;
   esac
 fi
 set -- ${GETOPTS_ARGS[@]+"${GETOPTS_ARGS[@]}"}
@@ -393,6 +435,41 @@ fi
 if (( ALL && !DELETE )); then die "-a only makes sense with -d"; fi
 if (( DELETE || EXEC || LIST || LISTKEYS )) && { (( PG || DIND || ${#PORT_ARGS[@]} )) || [[ -n $CWD_ARG$WT_ARG ]]; }; then
   die "-p, -D, -P, -C and -W only apply when setting up or starting an instance"
+fi
+DNS_MODE=${OC_DNS_MODE-host}
+case $DNS_MODE in
+  host|isolated) ;;
+  *) die "OC_DNS_MODE must be host or isolated" ;;
+esac
+verify_isolated_dns_mode() {
+  local acct_entry acct_uid acct_home acct_real home_real p p_real
+  if [[ -e $STATE/dns/route-installed.json || -L $STATE/dns/route-installed.json ]]; then
+    echo "error: refusing OC_DNS_MODE=isolated while host DNS route receipt exists" >&2
+    return 1
+  fi
+  acct_entry=$(/usr/bin/getent passwd "$EUID") || return 1
+  IFS=: read -r _ _ acct_uid _ _ acct_home _ <<<"$acct_entry"
+  [[ $acct_uid == "$EUID" && $acct_home == /* ]] || return 1
+  acct_real=$(/usr/bin/realpath -m -- "$acct_home") || return 1
+  home_real=$(/usr/bin/realpath -m -- "$HOME") || return 1
+  if [[ $home_real == "$acct_real" || $home_real == "$acct_real/.local" || $home_real == "$acct_real/.local"/* || $home_real == "$acct_real/.config" || $home_real == "$acct_real/.config"/* ]]; then
+    echo "error: OC_DNS_MODE=isolated requires a private test HOME distinct from the account home" >&2
+    return 1
+  fi
+  for p in "$STATE" "${UNITS:-}" "${BIN:-}" "${CONF_DIR:-}"; do
+    [[ -n $p ]] || continue
+    p_real=$(/usr/bin/realpath -m -- "$p") || return 1
+    if [[ $p_real != "$home_real"/* ]]; then
+      echo "error: OC_DNS_MODE=isolated requires host state ($p) confined under the private test HOME" >&2
+      return 1
+    fi
+  done
+}
+if [[ $DNS_MODE == isolated ]]; then
+  if (( DELETE && !INST_SET && ALL )); then
+    die "OC_DNS_MODE=isolated cannot be used with global teardown (-d -a)"
+  fi
+  verify_isolated_dns_mode || die "OC_DNS_MODE=isolated refused outside a private test home"
 fi
 
 detect_managed_mode() {  # 0 if managed mode required, 1 if confirmed absent in both account and caller homes
@@ -509,6 +586,251 @@ host_python() {  # arguments for the host's system Python, which always runs iso
 pm() { "${H[@]}" podman "$@"; }
 sc() { "${H[@]}" systemctl --user "$@"; }
 
+# Per-instance loopback forwarding helpers (PRD D): CONTAINERS_CONF_OVERRIDE is scoped strictly
+# to agent-pod lifecycle calls via pm_pod, never exported globally to safe_run or builds.
+pm_pod() {
+  [[ -n ${POD_PASTA_CONF:-} ]] || die "missing per-instance pasta override for pod '$POD'"
+  "${H[@]}" env CONTAINERS_CONF_OVERRIDE="$POD_PASTA_CONF" podman "$@"
+}
+
+oc_net_helper() {
+  trusted_file "$SCRIPT_DIR/tools/oc_net.py"
+}
+
+oc_net_run() {
+  local helper
+  helper=$(oc_net_helper) || die "missing or unsafe tools/oc_net.py"
+  host_python "$helper" "$@"
+}
+
+oc_dns_helper() {
+  trusted_file "$SCRIPT_DIR/tools/oc_dns.py"
+}
+
+oc_dns_route_helper() {
+  trusted_file "$SCRIPT_DIR/tools/oc_dns_route.py"
+}
+
+oc_dns_run() {
+  local helper
+  helper=$(oc_dns_helper) || die "missing or unsafe tools/oc_dns.py"
+  host_python "$helper" "$@"
+}
+
+acquire_addr_lock() {
+  local helper line tag pid start rfd wfd
+  helper=$(oc_net_helper) || die "missing or unsafe tools/oc_net.py"
+  coproc OC_ADDR_LOCK { host_python "$helper" hold-lock "$NET_STATE" "$SB"; }
+  ADDR_LOCK_PID=$OC_ADDR_LOCK_PID rfd=${OC_ADDR_LOCK[0]} wfd=${OC_ADDR_LOCK[1]}
+  if ! IFS= read -r -u "$rfd" line; then
+    exec {wfd}>&-; exec {rfd}<&-; wait "$ADDR_LOCK_PID" || true
+    ADDR_LOCK_FD="" ADDR_LOCK_PID=""
+    die "could not acquire loopback address lock"
+  fi
+  read -r tag pid start <<<"$line"
+  if [[ $tag != LOCKED || ! $pid =~ ^[0-9]+$ || ! $start =~ ^[0-9]+$ ]]; then
+    exec {wfd}>&-; exec {rfd}<&-; wait "$ADDR_LOCK_PID" || true
+    ADDR_LOCK_FD="" ADDR_LOCK_PID=""
+    die "invalid loopback address lock handshake"
+  fi
+  exec {rfd}<&-
+  ADDR_LOCK_FD=$wfd
+  ADDR_LOCK_OWNER_PID=$pid
+  ADDR_LOCK_OWNER_START=$start
+}
+
+release_addr_lock() {
+  if [[ -n ${ADDR_LOCK_FD:-} ]]; then
+    exec {ADDR_LOCK_FD}>&-
+    ADDR_LOCK_FD=""
+  fi
+  if [[ -n ${ADDR_LOCK_PID:-} ]]; then
+    wait "$ADDR_LOCK_PID" || die "loopback address lock helper failed"
+    ADDR_LOCK_PID=""
+  fi
+  ADDR_LOCK_OWNER_PID=""
+  ADDR_LOCK_OWNER_START=""
+}
+
+podcfg_excl_csv() {  # v2|addr=...|excl=...|ports -> excl CSV
+  local cfg=$1 rest
+  [[ $cfg == v2\|addr=*\|excl=*\|* ]] || return 1
+  rest=${cfg#*|excl=}
+  printf '%s' "${rest%%|*}"
+}
+
+verify_pod_network() {  # pod_name addr excl_csv ports_csv
+  local pod=$1 addr=$2 excl_csv=$3 ports_csv=$4 infra_id infra_pid sandbox_key
+  infra_id=$(pm pod inspect --format '{{.InfraContainerID}}' "$pod" 2>/dev/null) || {
+    pm pod stop -t 5 "$pod" >/dev/null 2>&1 || true
+    return 1
+  }
+  infra_pid=$(pm container inspect --format '{{.State.Pid}}' "$infra_id" 2>/dev/null) || {
+    pm pod stop -t 5 "$pod" >/dev/null 2>&1 || true
+    return 1
+  }
+  sandbox_key=$(pm container inspect --format '{{.NetworkSettings.SandboxKey}}' "$infra_id" 2>/dev/null) || {
+    pm pod stop -t 5 "$pod" >/dev/null 2>&1 || true
+    return 1
+  }
+  if [[ ! $infra_pid =~ ^[1-9][0-9]*$ || -z $sandbox_key ]]; then
+    pm pod stop -t 5 "$pod" >/dev/null 2>&1 || true
+    return 1
+  fi
+  if ! oc_net_run ensure-netfilter "$infra_pid" "$sandbox_key" "$addr" "$excl_csv" "$ports_csv" "$SB"; then
+    pm pod stop -t 5 "$pod" >/dev/null 2>&1 || true
+    return 1
+  fi
+}
+
+agent_pg_passfile() {
+  local state cfg mounted current
+  (( PG )) && return 0
+  state=$(cstate "$PGC")
+  [[ $state != none ]] || return 1
+  if [[ $state != running ]]; then
+    die "Postgres for '$ILABEL' is not running; rerun with -p to start it"
+  fi
+  cfg=$(pm container inspect --format '{{index .Config.Labels "oc.pg"}}' "$PGC" 2>/dev/null) \
+    || die "could not inspect Postgres for '$ILABEL'; rerun with -p"
+  [[ $cfg == v3:scram:* ]] || die "Postgres for '$ILABEL' is not a managed SCRAM server; rerun with -p to upgrade it"
+  ensure_seccomp || die "refusing to check the Postgres passfile without the sandbox seccomp profile"
+  [[ $cfg == "v3:scram:"*":$HARDENING" ]] \
+    || die "Postgres for '$ILABEL' was started under another seccomp profile or core limit; rerun with -p to recreate it"
+  mounted=$(pm exec "$PGC" sha256sum /run/secrets/oc-pgpass 2>/dev/null) \
+    || die "Postgres passfile is missing; rerun with -p"
+  current=$(pm run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 --user 0 \
+    --secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 \
+    --entrypoint sha256sum "$AGENT_IMG" /run/secrets/oc-pgpass 2>/dev/null) \
+    || die "Postgres passfile secret is missing; rerun with -p"
+  mounted=${mounted%% *}; current=${current%% *}
+  [[ $mounted =~ ^[0-9a-f]{64}$ && $current == "$mounted" ]] \
+    || die "Postgres passfile secret is stale; rerun with -p to refresh it"
+}
+
+validate_existing_ports() {
+  /usr/bin/python3 -I -c '
+import json, re, sys
+try:
+    bindings = json.loads(sys.argv[1]); label = sys.argv[2]; pg = sys.argv[3] == "1"
+    if bindings is None: bindings = {}
+    if not isinstance(bindings, dict): raise ValueError("invalid bindings")
+    actual = []
+    for key, values in bindings.items():
+        m = re.fullmatch(r"([1-9][0-9]*)/tcp", key, re.ASCII)
+        if not m or not isinstance(values, list): raise ValueError("unsupported binding")
+        target = int(m.group(1))
+        if not 1 <= target <= 65535: raise ValueError("invalid pod port")
+        if target == 9222 or 8401 <= target <= 8416: raise ValueError("sensitive pod port is published")
+        if target == 5432 and not pg: raise ValueError("Postgres port requires -p")
+        for value in values:
+            if not isinstance(value, dict) or value.get("HostIp") != "127.0.0.1": raise ValueError("non-loopback binding")
+            hp = value.get("HostPort", "")
+            if not isinstance(hp, str) or not re.fullmatch(r"[1-9][0-9]*", hp, re.ASCII) or not 1 <= int(hp) <= 65535: raise ValueError("invalid host port")
+            actual.append(f"{int(hp)}:{target}")
+    expected = label.split(",") if label else []
+    if any(not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", p, re.ASCII) for p in expected): raise ValueError("malformed port label")
+    if sorted(actual) != sorted(expected): raise ValueError("actual bindings do not match port label")
+except (ValueError, TypeError, json.JSONDecodeError) as e:
+    print(f"unsafe existing pod ports: {e}", file=sys.stderr); sys.exit(1)
+' "$1" "$2" "$3"
+}
+
+# Sandbox containers run with the host's default seccomp profile minus the kernel keyring calls.
+# The profile is derived from the host's own default, kept content-addressed in host state and
+# checked before every container start, so it follows host updates instead of a shipped copy.
+SECCOMP_PY='import json, sys
+denied = ("add_key", "keyctl", "request_key")
+top_keys = {"archMap", "defaultAction", "defaultErrno", "defaultErrnoRet", "syscalls"}
+rule_keys = {"names", "action", "args", "comment", "includes", "excludes", "errnoRet", "errno"}
+import os, stat
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+with os.fdopen(fd, "rb") as source:
+    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+        raise SystemExit("the default seccomp profile is not a regular file")
+    profile = json.load(source)
+if not isinstance(profile, dict) or not set(profile) <= top_keys:
+    raise SystemExit("unexpected seccomp profile keys")
+rules = profile.get("syscalls")
+if profile.get("defaultAction") != "SCMP_ACT_ERRNO" or not isinstance(rules, list):
+    raise SystemExit("unexpected seccomp profile layout")
+kept = []
+for rule in rules:
+    if not isinstance(rule, dict) or not set(rule) <= rule_keys:
+        raise SystemExit("unexpected seccomp rule keys")
+    names = rule.get("names")
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise SystemExit("unexpected seccomp rule names")
+    names = [name for name in names if name not in denied]
+    if names:
+        kept.append(dict(rule, names=names))
+kept.append({"names": list(denied), "action": "SCMP_ACT_ERRNO", "errnoRet": 38})
+profile["syscalls"] = kept
+sys.stdout.write(json.dumps(profile, sort_keys=True, separators=(",", ":")))'
+SECCOMP_CHECK_PY='import hashlib, os, stat, sys
+path, digest = sys.argv[1:]
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+with os.fdopen(fd, "rb") as source:
+    st = os.fstat(source.fileno())
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1
+            or st.st_mode & 0o022 or hashlib.sha256(source.read()).hexdigest() != digest):
+        raise SystemExit("unsafe seccomp profile: " + path)'
+SECCOMP_WRITE_PY='import os, sys, tempfile
+target = sys.argv[1]
+data = sys.stdin.buffer.read()
+directory = os.path.dirname(target)
+fd, temporary = tempfile.mkstemp(dir=directory, prefix=".oc-write.")
+try:
+    with os.fdopen(fd, "wb") as output:
+        os.fchmod(output.fileno(), 0o644)
+        output.write(data)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, target)
+except BaseException:
+    if os.path.lexists(temporary):
+        os.unlink(temporary)
+    raise
+handle = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(handle)
+os.close(handle)'
+SECCOMP="" SECCOMP_DIGEST="" SECCOMP_BODY="" HARDENING=""
+# Sets SECCOMP to a profile path checked just now, or fails. HARDENING names the profile digest
+# and core limit; reused sidecars carry it in their config label and are recreated when it differs.
+ensure_seccomp() {
+  local source digest
+  if [[ -z $SECCOMP ]]; then
+    source=$(pm info --format '{{.Host.Security.SECCOMPProfilePath}}') \
+      && [[ $source == /* && $source != *$'\n'* ]] \
+      || { echo "Podman reported no usable default seccomp profile" >&2; return 1; }
+    SECCOMP_BODY=$(host_python -c "$SECCOMP_PY" "$source") \
+      || { echo "could not derive the container seccomp profile from $source" >&2; return 1; }
+    digest=$(printf '%s' "$SECCOMP_BODY" | sha256sum) && digest=${digest%% *}
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+    SECCOMP="$STATE/seccomp-${digest:0:32}.json" SECCOMP_DIGEST=$digest HARDENING="seccomp-${digest:0:32}-core0"
+  fi
+  # Checked on every start; a missing, changed or unsafe file is replaced and checked again.
+  host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" 2>/dev/null && return 0
+  printf '%s' "$SECCOMP_BODY" | /usr/bin/python3 -I -c "$SECCOMP_WRITE_PY" "$SECCOMP" \
+    && host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" \
+    || { echo "could not store a checked seccomp profile at $SECCOMP" >&2; return 1; }
+}
+
+running_agent_current() {  # dies unless the running agent was started under the current profile and core limit
+  local labels label provider
+  ensure_seccomp || die "refusing to use the running agent without the sandbox seccomp profile"
+  labels=$(pm container inspect --format '{{index .Config.Labels "oc.hardening"}}|{{index .Config.Labels "oc.provider"}}' \
+    "$AGENT" 2>/dev/null) || die "could not inspect the running agent in instance '$ILABEL'"
+  [[ $labels == *'|'* && $labels != *$'\n'* ]] || die "could not inspect the running agent in instance '$ILABEL'"
+  label=${labels%%|*} provider=${labels#*|}
+  # A managed provider session's agent is started by the provider broker and carries no hardening
+  # label; it is reused as before.
+  [[ -n $provider && $provider != '<no value>' ]] && return 0
+  [[ $label == "$HARDENING" ]] \
+    || die "OpenCode in instance '$ILABEL' was started under another seccomp profile or core limit; exit it, then rerun ${0##*/}${INST:+ -i $INST}"
+}
+
 host_input() { # resolve paths in the same filesystem that Podman and systemd use
   local checks
   checks=$(declare -f in_sb trusted_path inspect_pg_init) || return 1
@@ -566,12 +888,18 @@ verify_bridge_stage() {
   HOST_BRIDGE_STAGE=$(shared_host_directory "$BRIDGE_STAGE" 'bridge staging')
 }
 
-safe_run() { pm run --rm -i --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-  --security-opt=label=disable -v "$SB":/sandbox "$@"; }
+# label=disable: these runs relabel sandbox files that do not carry the sandbox level yet, which a
+# level-confined container cannot do. They run only fixed scripts (python3 -I or sh -c) on /sandbox.
+safe_run() {
+  ensure_seccomp || return 1
+  pm run --rm -i --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 -v "$SB":/sandbox "$@"
+}
 tree_run() {
+  ensure_seccomp || return 1
   "${H[@]}" timeout -k 5s 70s podman run --rm --network=none --http-proxy=false \
     --timeout=60 --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
-    --pids-limit=128 --memory="$AGENT_MEM" -v "$SB":/sandbox \
+    --security-opt "seccomp=$SECCOMP" --ulimit core=0 --pids-limit=128 --memory="$AGENT_MEM" -v "$SB":/sandbox \
     --entrypoint python3 "$AGENT_IMG" -I -c "$SANDBOX_TREE_PY" "$@" </dev/null
 }
 
@@ -906,6 +1234,7 @@ release_installation_lock() { exec {INSTALL_LOCK_FD}>&-; wait "$INSTALL_LOCK_PID
 release_setup_lock() { exec {SETUP_LOCK_FD}>&-; wait "$SETUP_LOCK_PID" || die "setup lock helper failed"; }
 release_lifecycle_lock() { exec {LIFECYCLE_LOCK_FD}>&-; wait "$LIFECYCLE_LOCK_PID" || die "lifecycle lock helper failed"; }
 release_worktree_lock() { exec {WORKTREE_LOCK_FD}>&-; wait "$WORKTREE_LOCK_PID" || die "worktree lock helper failed"; }
+release_launch_guards() { release_worktree_lock; release_lifecycle_lock; }
 
 managed_pipe_is_current() {  # Bash can recycle a dead coprocess's descriptor numbers.
   [[ -n ${MANAGED_PID:-} && ${OC_MANAGED_SESSION_PID:-} == "$MANAGED_PID" &&
@@ -923,7 +1252,7 @@ close_managed_pipes() {
 wait_for_managed_exit() {
   local pid=$MANAGED_PID
   # A pidfd prevents escalation against another process if the numeric PID is reused.
-  /usr/bin/python3 -I -c '
+  if /usr/bin/python3 -I -c '
 import os, select, signal, sys
 pid, parent = map(int, sys.argv[1:3])
 try:
@@ -936,55 +1265,83 @@ with os.fdopen(fd, "rb", closefd=True) as owner:
     try:
         with open(f"/proc/{pid}/stat", encoding="ascii") as stat_file:
             observed_parent = int(stat_file.read().rpartition(") ")[2].split()[1])
-        if observed_parent != parent:
-            sys.exit(1)
+    except FileNotFoundError:
+        # A normal exit can remove procfs state between opening the pidfd and reading stat.
+        sys.exit(0 if select.select([owner], [], [], 0)[0] else 1)
+    if observed_parent != parent:
+        sys.exit(1)
+    try:
         # Allow the in-flight host command (up to 16s) and a fresh 25s cleanup window.
         if select.select([owner], [], [], 45)[0]:
             sys.exit(0)
         signal.pidfd_send_signal(fd, signal.SIGTERM)
         if select.select([owner], [], [], 2)[0]:
-            sys.exit(0)
+            sys.exit(3)
         signal.pidfd_send_signal(fd, signal.SIGKILL)
-        sys.exit(0 if select.select([owner], [], [], 2)[0] else 1)
+        sys.exit(3 if select.select([owner], [], [], 2)[0] else 1)
     except ProcessLookupError:
-        sys.exit(0)
-' "$pid" "$$" >/dev/null || return 1
+        sys.exit(3)
+' "$pid" "$$" >/dev/null; then
+    MANAGED_QUIESCENT=1
+  else
+    [[ $? == 3 ]] || return 1
+  fi
   wait "$pid"
 } 2>/dev/null
 
 retire_managed_supervisor() {
-  local status=$?
+  local status=$? child_status=0
+  # A second signal cannot release the guards mid-cleanup. Children retain their defaults.
+  trap ':' INT TERM HUP PIPE
   trap - EXIT
   close_managed_pipes
-  if [[ -n ${MANAGED_PID:-} ]]; then wait_for_managed_exit || true; fi
+  if [[ -n ${ADDR_LOCK_FD:-} ]]; then
+    exec {ADDR_LOCK_FD}>&-
+    ADDR_LOCK_FD=""
+  fi
+  if [[ -n ${MANAGED_PID:-} ]]; then wait_for_managed_exit || child_status=$?; fi
+  if [[ -n ${MANAGED_PHASE_ERROR:-} ]]; then
+    if (( MANAGED_QUIESCENT && child_status > 0 && child_status < 128 )); then
+      status=$child_status
+    else
+      printf '%s: %s\n' "${0##*/}" "$MANAGED_PHASE_ERROR" >&2
+    fi
+  fi
+  if [[ -n ${LAUNCH_TOKEN:-} ]] && (( !MANAGED_CREATED )); then
+    if (( !NEW_POD_CONFIRMED || !MANAGED_QUIESCENT || (PLACEMENT_SENT && !MANAGED_FAILED_SAFE) )) ||
+       ! rollback_fresh_managed_pod; then
+      local reported_id=unknown
+      if [[ $prepared_pod_id =~ ^[0-9a-f]{64}$ ]]; then reported_id=$prepared_pod_id; fi
+      echo "Managed launch cleanup incomplete for '$POD' (pod $reported_id, launch $LAUNCH_TOKEN)." >&2
+    fi
+  fi
   exit "$status"
 }
 
 expect_managed_phase() {
-  local expected=$1$'\n' timeout=$2 reply= extra= eof=0
+  local expected=$1$'\n' timeout=$2 reply= suffix= extra= eof=0
   if managed_pipe_is_current && LC_ALL=C IFS= read -r -d '' -n "${#expected}" -t "$timeout" \
-      -u "$MANAGED_READ_FD" reply && [[ $reply == "$expected" ]]; then
+      -u "$MANAGED_READ_FD" reply; then
     if [[ $1 == ADMITTED ]]; then
-      managed_response_idle && return 0
+      [[ $reply == "$expected" ]] && managed_response_idle && return 0
     else
+      if [[ $reply == FAILED_S ]] && LC_ALL=C IFS= read -r -d '' -n 4 -t 1 \
+          -u "$MANAGED_READ_FD" suffix; then
+        reply+=$suffix
+      fi
       LC_ALL=C IFS= read -r -d '' -n 1 -t 1 -u "$MANAGED_READ_FD" extra || eof=$?
-      (( eof == 1 )) && return 0
+      if (( eof == 1 )); then
+        [[ $reply != "$expected" ]] || return 0
+        [[ $reply != $'FAILED_SAFE\n' ]] || MANAGED_FAILED_SAFE=1
+      fi
     fi
   fi
   fail_managed_phase "managed provider session did not confirm $1"
 }
 
 fail_managed_phase() {
-  local status=0
-  close_managed_pipes
-  wait_for_managed_exit || status=$?
-  MANAGED_PID=
-  if [[ -n ${LIFECYCLE_LOCK_FD:-} ]]; then
-    exec {LIFECYCLE_LOCK_FD}>&-
-    wait "$LIFECYCLE_LOCK_PID" || true
-  fi
-  if (( status == 0 )); then die "$1"; fi
-  exit "$status"
+  MANAGED_PHASE_ERROR=$1
+  exit 2
 }
 
 managed_response_idle() {
@@ -1003,6 +1360,8 @@ keys = ("instance", "cwd", "provider_filter", "cli_ui_mode", "workspace_mode", "
 print(json.dumps(dict(zip(keys, sys.argv[1:], strict=True))))
 ' "$ILABEL" "$CWD" "$PROVIDER" "$CLI_UI_MODE" "$workspace_mode" "$CALLER_PHYSICAL" \
   "$STATE" "$SB" "$WT_REPO" "$WT_BRANCH")
+  MANAGED_CREATED=0 MANAGED_QUIESCENT=0 MANAGED_FAILED_SAFE=0 PLACEMENT_SENT=0 NEW_POD_CONFIRMED=0
+  MANAGED_PID= MANAGED_READ_FD= MANAGED_WRITE_FD= MANAGED_PHASE_ERROR= LAUNCH_TOKEN= prepared_pod_id=
   trap retire_managed_supervisor EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -1151,11 +1510,18 @@ instance_pods() {
 
 if (( LIST )); then
   pods=$(instance_pods) || die "could not list instance pods"
-  printf '%-14s %-10s %-8s %-22s %-24s %s\n' INSTANCE POD AGENT PORTS "WORKING DIR" SIDECARS
+  printf '%-14s %-10s %-8s %-13s %-32s %-22s %-24s %s\n' \
+    INSTANCE POD AGENT ADDRESS NAME PORTS "WORKING DIR" SIDECARS
   while read -r pod; do
     [[ -n $pod ]] || continue
     if [[ $pod == oc ]]; then inst=default INST=""; else inst=${pod#oc-} INST=${pod#oc-}; fi
     set_names
+    addr=$(pm pod inspect "$pod" --format '{{index .Labels "oc.addr"}}' 2>/dev/null || true)
+    if [[ $addr =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]]; then
+      if [[ $inst == default ]]; then host_name=oc-sandbox.internal; else host_name="$inst.oc-sandbox.internal"; fi
+    else
+      addr="-" host_name="-"
+    fi
     ports=$(pm pod inspect "$pod" --format '{{index .Labels "oc.ports"}}' 2>/dev/null || true)
     wd=$(pm container inspect --format '{{.Config.WorkingDir}}' "$AGENT" 2>/dev/null || true)
     side=""
@@ -1181,14 +1547,33 @@ if (( LIST )); then
       if [[ $LEVEL =~ ^s0:c[0-9]+,c[0-9]+$ ]]; then info=$(tree_run info "${wd#/sandbox/}" 2>/dev/null) || info=""; fi
       if [[ $info =~ ^[A-Za-z0-9._@+/-]+:[A-Za-z0-9._/@+-]+$ ]]; then wt_info=" worktree:$info"; fi
     fi
-    printf '%-14s %-10s %-8s %-22s %-24s %s%s\n' "$inst" "$pod" "$(cstate "$AGENT")" \
-      "$(sed 's/:/->/g' <<<"${ports:--}")" "${wd:--}" "${side:--}" "$wt_info"
+    printf '%-14s %-10s %-8s %-13s %-32s %-22s %-24s %s%s\n' "$inst" "$pod" "$(cstate "$AGENT")" \
+      "$addr" "$host_name" "$(sed 's/:/->/g' <<<"${ports:--}")" "${wd:--}" "${side:--}" "$wt_info"
   done <<<"$pods"
   exit 0
 fi
 if (( EXEC )); then
   [[ $(cstate "$AGENT") == running ]] \
     || { echo "OpenCode is not running in instance '$ILABEL'. Start it first (${0##*/}${INST:+ -i $INST}) in another terminal." >&2; exit 1; }
+  running_agent_current
+  if ! have_addr=$(pm pod inspect "$POD" --format '{{index .Labels "oc.addr"}}' 2>/dev/null) ||
+     ! have_podcfg=$(pm pod inspect "$POD" --format '{{index .Labels "oc.podcfg"}}' 2>/dev/null) ||
+     ! have_ports=$(pm pod inspect "$POD" --format '{{index .Labels "oc.ports"}}' 2>/dev/null) ||
+     ! have_bindings=$(pm pod inspect "$POD" --format '{{json .InfraConfig.PortBindings}}' 2>/dev/null) ||
+     [[ ! $have_addr =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]] ||
+     ! have_excl=$(podcfg_excl_csv "$have_podcfg") ||
+     [[ $have_podcfg != "v2|addr=$have_addr|excl=$have_excl|$have_ports" ]]; then
+    pm pod stop -t 5 "$POD" >/dev/null 2>&1 || true
+    die "refusing to attach to pod '$POD': missing or invalid v2 loopback configuration; pod stopped"
+  fi
+  if ! validate_existing_ports "$have_bindings" "$have_ports" 0 2>/dev/null; then
+    if ! ( agent_pg_passfile ) 2>/dev/null || ! validate_existing_ports "$have_bindings" "$have_ports" 1; then
+      pm pod stop -t 5 "$POD" >/dev/null 2>&1 || true
+      die "refusing to attach to pod '$POD': unsafe published port bindings; pod stopped"
+    fi
+  fi
+  verify_pod_network "$POD" "$have_addr" "$have_excl" "$have_ports" \
+    || die "refusing to attach to pod '$POD': network forwarding verification failed; pod stopped"
   wd=$(pm container inspect --format '{{.Config.WorkingDir}}' "$AGENT")
   exec "${H[@]}" podman exec -it -e SHELL=/bin/zsh -w "${wd:-/sandbox}" "$AGENT" zsh
 fi
@@ -1257,6 +1642,98 @@ load_pg_config() {
   PG_INIT=${OC_PG_INIT_DIR:-$cdir/postgres-init}
   [[ $PG_INIT == /* ]] || PG_INIT="$CALLER_PWD/$PG_INIT"
   PG_INIT=$(host_input postgres-path "$PG_INIT") || die "refusing unsafe host Postgres init directory"
+}
+
+# ---- failed managed launch rollback -------------------------------------------
+recovery_state() {
+  local helper
+  helper=$(trusted_file "$SCRIPT_DIR/oc-launch-recovery.py") || return 1
+  /usr/bin/python3 -I "$helper" "$@"
+}
+
+verify_launch_guards() {
+  local helper
+  helper=$(trusted_file "$SCRIPT_DIR/oc-setup-lock.py") || return 1
+  /usr/bin/python3 -I "$helper" --verify-launch "$STATE" "$WT_DIR" "$ILABEL" "$$" \
+    "$LIFECYCLE_LOCK_PID" "$WORKTREE_LOCK_PID"
+}
+
+cleanup_host_command() {
+  local helper
+  helper=$(trusted_file "$SCRIPT_DIR/oc-launch-recovery.py") || return 1
+  if (( ${#H[@]} )); then
+    PATH=/usr/bin:/bin /usr/bin/timeout --kill-after=1s 14s "$HOST_DISPATCH" \
+      /usr/bin/python3 -I "$helper" "$@" </dev/null
+  else
+    /usr/bin/python3 -I "$helper" "$@" </dev/null
+  fi
+}
+
+cleanup_probe() { cleanup_host_command probe "$@"; }
+cleanup_host_result() {
+  cleanup_host_command run "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id" "$@"
+}
+
+fresh_pod_sidecars() {
+  local row
+  row=$(cleanup_probe pod "$prepared_pod_id") || return 1
+  /usr/bin/python3 -I -c '
+import json, re, sys
+
+raw, pod_id, pod_name, instance, token, chrome, postgres, dind = sys.argv[1:]
+def full_id(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+
+try:
+    pod = json.loads(raw)
+    labels = pod["Labels"]
+    infra, members = pod["InfraContainerID"], pod["Containers"]
+    if (pod["Id"] != pod_id or pod["Name"] != pod_name or not full_id(infra)
+            or labels["oc.sandbox"] != "1" or labels["oc.instance"] != instance
+            or labels["oc.launch"] != token or not isinstance(members, list)
+            or pod["NumContainers"] != len(members)):
+        sys.exit(1)
+    ids, names, owned = set(), set(), []
+    roles = {chrome: "chromium", postgres: "postgres", dind: "dind"}
+    for member in members:
+        cid, name = member["Id"], member["Name"]
+        if not full_id(cid) or not isinstance(name, str) or cid in ids or name in names:
+            sys.exit(1)
+        ids.add(cid)
+        names.add(name)
+        if cid != infra:
+            owned.append((cid, name, roles[name]))
+    if infra not in ids:
+        sys.exit(1)
+    for row in owned:
+        print(*row)
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+' "$row" "$prepared_pod_id" "$POD" "$ILABEL" "$LAUNCH_TOKEN" "$CHROME" "$PGC" "$DINDC"
+}
+
+rollback_fresh_managed_pod() {
+  local members cid name role metadata remaining result
+  [[ $prepared_pod_id =~ ^[0-9a-f]{64}$ ]] || return 1
+  members=$(fresh_pod_sidecars) || return 1
+  while read -r cid name role; do
+    [[ -n $cid ]] || continue
+    metadata=$(cleanup_probe sidecar "$cid") || return 1
+    [[ $metadata == "$cid $prepared_pod_id $name 1 $ILABEL $LAUNCH_TOKEN $role" ]] || return 1
+  done <<<"$members"
+  while read -r cid name role; do
+    [[ -n $cid ]] || continue
+    verify_launch_guards || return 1
+    result=$(cleanup_host_result sidecar "$cid") && [[ $result == 'COMPLETE 0' ]] || return 1
+    remaining=$(cleanup_probe sidecar-list "$cid") || return 1
+    [[ $remaining == '[]' ]] || return 1
+  done <<<"$members"
+  members=$(fresh_pod_sidecars) && [[ -z $members ]] || return 1
+  # The guards exclude launcher adoption. Podman can remove stopped members even without force.
+  verify_launch_guards || return 1
+  result=$(cleanup_host_result pod "$prepared_pod_id") && [[ $result == 'COMPLETE 0' ]] || return 1
+  result=$(cleanup_host_result exists "$prepared_pod_id") && [[ $result == 'COMPLETE 1' ]] || return 1
+  recovery_state clear "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id"
 }
 
 # ---- teardown -----------------------------------------------------------------
@@ -1647,13 +2124,25 @@ remove_chromium_policy() {
     return 1
   fi
 }
+remove_dns_route() {
+  if ! oc_dns_run teardown-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" >/dev/null; then
+    echo "error: could not remove split-DNS route or user DNS responder" >&2
+    return 1
+  fi
+}
+
 if (( DELETE )); then
   verify_bridge_stage
   bind_installation
   acquire_guard lifecycle exclusive
+  recovery_scope='*'
+  if (( INST_SET )); then recovery_scope=$ILABEL; fi
+  recovery_state check "$STATE" "$recovery_scope" ||
+    die "unresolved managed launch recovery in $STATE/worktrees; verify the recorded pod before teardown"
   if (( INST_SET )); then                                   # one instance only (also -i default)
     log "Removing instance '$ILABEL' (pod $POD)"
     remove_pod "$POD" || die "could not verify that pod '$POD' was removed"
+    oc_net_run release-addr "$NET_STATE" "$POD" "$SB" || die "could not release loopback address for pod '$POD'"
     if (( ALL )); then
       if confirm "Also delete volumes $CHROMEVOL $PGVOL $DINDRUN $DINDVOL $OPENAI_HOMEVOL (Chromium profile, Postgres data, docker storage, provider home)?"; then
         purge_failed=0
@@ -1683,6 +2172,7 @@ if (( DELETE )); then
     [[ -n $pod ]] || continue
     log "Removing pod '$pod'"
     remove_pod "$pod" || die "could not verify that pod '$pod' was removed"
+    oc_net_run release-addr "$NET_STATE" "$pod" "$SB" || die "could not release loopback address for pod '$pod'"
   done <<<"$pods"
   pods=$(instance_pods) || die "could not verify that all instance pods were removed"
   [[ -z $pods ]] || die "instance pods remain; teardown stopped"
@@ -1709,6 +2199,7 @@ if (( DELETE )); then
     purge_global_volumes || teardown_status=1
     purge_global_secrets || teardown_status=1
     remove_chromium_policy || teardown_status=1
+    remove_dns_route || teardown_status=1
     # We verified that the pods are gone and stopped the bridge path and service above.
     # GNU rm -r unlinks symlinks instead of traversing their targets.
     if (( teardown_status == 0 )); then
@@ -1826,9 +2317,14 @@ for top in sys.argv[2:]:
             lab(os.path.join(root, x))
 if bad:
     print(f"relabel: {bad} entries could not be relabelled (agents may not be able to use them)", file=sys.stderr)'
-relabel_shared() {  # give $SB and the shared home volume the agents' level (inside a container)
-  safe_run --cap-add=FOWNER -v "$HOMEVOL":/home-vol --entrypoint python3 "$AGENT_IMG" \
-    -I -c "$RELABEL_PY" "system_u:object_r:container_file_t:$LEVEL" /sandbox /home-vol
+relabel_shared() {  # label only the mounts used by this launch, inside a container
+  local -a mounts=() targets=(/sandbox)
+  if (( ! ${MANAGED_MODE:-0} )); then
+    mounts=(-v "$HOMEVOL":/home-vol)
+    targets+=(/home-vol)
+  fi
+  safe_run --cap-add=FOWNER "${mounts[@]}" --entrypoint python3 "$AGENT_IMG" \
+    -I -c "$RELABEL_PY" "system_u:object_r:container_file_t:$LEVEL" "${targets[@]}"
 }
 
 # Open every per-instance directory component without following symlinks. The proc-fd
@@ -2215,7 +2711,7 @@ ensure_image "$AGENT_IMG"  Containerfile.agent    "$agent_hash"  agent --build-a
 ensure_image "$CHROME_IMG" Containerfile.chromium "$chrome_hash" chromium
 if (( MANAGED_MODE )); then
   atomic_host_file "$BUILD/Containerfile.relay" 0644 <<'EOF'
-FROM docker.io/library/python:3.12-alpine@sha256:6d43704baacd1bfbe7c295d7f13079d5d8104ed33568873133f8fc69980419df
+FROM docker.io/library/python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
 EOF
   relay_hash=$(cd "$BUILD" && sha256sum Containerfile.relay | cut -d' ' -f1)
   ensure_image "$RELAY_IMG" Containerfile.relay "$relay_hash" relay
@@ -2223,7 +2719,7 @@ fi
 
 ensure_volume() { pm volume exists "$1" 2>/dev/null \
   || pm volume create --label oc.sandbox=1 --label "oc.instance=$2" "$1" >/dev/null; }
-ensure_volume "$HOMEVOL" shared
+if (( ! MANAGED_MODE )); then ensure_volume "$HOMEVOL" shared; fi
 # The bridge spool is shared. Per-instance directories and worktrees are prepared after unlocking.
 init_bridge_spool \
   || { echo "could not prepare $SB/.bridge (see above)" >&2; exit 1; }
@@ -2309,6 +2805,27 @@ install_bridge() (
 )
 install_bridge || die "could not install the host bridge"
 
+install_dns() {
+  local dns_src route_src unit_status
+  if [[ $DNS_MODE == isolated ]]; then
+    verify_isolated_dns_mode || return 1
+  fi
+  dns_src=$(oc_dns_helper) || return 1
+  route_src=$(oc_dns_route_helper) || return 1
+  unit_status=$(oc_dns_run install-user-units --home "$HOME" --sandbox-home "$SB" --script-src "$dns_src" --state-dir "$STATE") || return 1
+  sc daemon-reload >/dev/null || return 1
+  sc reset-failed oc-dns.socket oc-dns.service >/dev/null 2>&1 || true
+  sc enable --now oc-dns.socket >/dev/null || return 1
+  if [[ $unit_status != unchanged ]] && sc is-active --quiet oc-dns.service 2>/dev/null; then
+    sc restart oc-dns.service >/dev/null || return 1
+  fi
+  if [[ $DNS_MODE == isolated ]]; then
+    return 0
+  fi
+  oc_dns_run ensure-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" --helper-src "$route_src" >/dev/null || return 1
+}
+install_dns || die "could not configure per-instance host DNS"
+
 # ---- SELinux policy: dedicated type so ONLY the Chromium containers may use the Wayland socket ----
 TPL=/usr/share/udica/templates
 atomic_host_file "$POLDIR/oc_chromium.cil" 0644 <<'POL'
@@ -2353,6 +2870,8 @@ trusted_dir WT_DIR "$STATE/worktrees"
 [[ $WT_DIR == "$STATE/worktrees" ]] || die "refusing a symlinked worktree state directory"
 worktree_state create || die "unsafe worktree state directory"
 acquire_guard worktree exclusive
+recovery_state check "$STATE" "$ILABEL" ||
+  die "unresolved managed launch recovery for '$ILABEL' in $WT_DIR; verify the recorded pod before setup"
 # A recorded destination takes precedence on relaunch; it is host-owned, never agent metadata.
 record_rc=0
 record=$(worktree_state read "$ILABEL") || record_rc=$?
@@ -2393,7 +2912,7 @@ init_sandbox_tree "$CWD" "$WT_REPO" "$WT_BRANCH" \
 if [[ -n $WT_REPO ]]; then
   worktree_state write "$ILABEL" "$CWD" "$WT_REPO" "$WT_BRANCH" || die "could not safely record worktree for $ILABEL"
 fi
-release_worktree_lock
+# Keep this per-instance guard through pod setup and the disposition of launch.
 # New worktree/directory entries need the same label; this container can see only $SB.
 safe_run --cap-add=FOWNER --entrypoint python3 "$AGENT_IMG" \
   -I -c "$RELABEL_CWD_PY" "system_u:object_r:container_file_t:$LEVEL" "$CWD" \
@@ -2494,6 +3013,10 @@ postgres_container_metadata() {
 ensure_postgres() {
   local pg_metadata pg_state pg_cfg want_cfg sig legacy vsig init_hash ok=0 p init volume_rc=0
   local pgargs=() init_fields=()
+  local pod_target=${fresh_pod_target:-${POD:-}}
+  if [[ -n ${fresh_pod_target:-} ]]; then
+    pgargs+=("${fresh_sidecar_labels[@]}" --label oc.role=postgres)
+  fi
   local -a required_secrets=("$PGHBASECRET" "$PGPASSSECRET")
   init=$(host_input postgres-init "$PG_INIT") || die "could not inspect the host Postgres init directory"
   mapfile -t init_fields <<<"$init"
@@ -2533,7 +3056,8 @@ ensure_postgres() {
     fi
   fi
 
-  want_cfg="v3:scram:$sig:$PG_IMAGE"
+  ensure_seccomp || return 1
+  want_cfg="v3:scram:$sig:$PG_IMAGE:$HARDENING"
   pg_metadata=$(postgres_container_metadata) || return 1
   pg_state=${pg_metadata%%:*} pg_cfg=${pg_metadata#*:}
   # A fresh server needs all three secrets. A matching running server only refreshes auth files.
@@ -2559,10 +3083,10 @@ ensure_postgres() {
       # The password goes over stdin into a Podman secret and is mounted as a file: it never appears
       # in any argv, in the container's environment, or in 'podman inspect'.
       printf '%s' "$PG_PASSWORD" | create_pg_secret "$PGSECRET" || return 1
-      pm run -d --name "$PGC" --pod "$POD" --label "oc.pg=$want_cfg" --security-opt=no-new-privileges \
+      pm_pod run -d --name "$PGC" --pod "$pod_target" --label "oc.pg=$want_cfg" --security-opt=no-new-privileges \
         --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID \
         --cap-add=FOWNER --cap-add=DAC_OVERRIDE \
-        --pids-limit=256 --memory=2g \
+        --pids-limit=256 --memory=2g --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
         -v "$PGVOL":/var/lib/postgresql/data:Z "${pgargs[@]}" \
         --secret "$PGSECRET",type=mount,target=/run/secrets/postgres-password \
         --secret "$PGHBASECRET",type=mount,target=/run/secrets/oc-pg-hba,mode=0444 \
@@ -2572,7 +3096,7 @@ ensure_postgres() {
         -e POSTGRES_USER="$PG_USER" -e POSTGRES_DB="$PG_DB" \
         --entrypoint docker-entrypoint.sh "$PG_IMAGE" postgres \
         -c listen_addresses=127.0.0.1 -c hba_file=/run/secrets/oc-pg-hba \
-        -c password_encryption=scram-sha-256 >/dev/null ;;
+        -c password_encryption=scram-sha-256 >/dev/null || return 1 ;;
   esac
   for _ in $(seq 1 60); do
     pm exec "$PGC" pg_isready -h 127.0.0.1 -U "$PG_USER" -d "$PG_DB" -q 2>/dev/null && { ok=1; break; }
@@ -2609,34 +3133,16 @@ urlenc() {  # percent-encode for a URL component (byte-wise, so UTF-8 comes out 
 # small per-instance volume. It needs what nested rootless containers need (default capabilities,
 # setuid newuidmap, /dev/fuse, /dev/net/tun) and runs SELinux-unconfined (label=disable): weaker than
 # the agent, hence opt-in. Nested containers share the pod's network with --network host.
-# Reuse a running managed server on a plain relaunch without loading PG config or
-# changing the server. Compare the mounted bytes to the current named secret:
-# --replace can legitimately give identical secrets different Podman IDs.
-agent_pg_passfile() {
-  local state cfg mounted current
-  (( PG )) && return 0
-  state=$(cstate "$PGC")
-  [[ $state != none ]] || return 1
-  if [[ $state != running ]]; then
-    die "Postgres for '$ILABEL' is not running; rerun with -p to start it"
-  fi
-  cfg=$(pm container inspect --format '{{index .Config.Labels "oc.pg"}}' "$PGC" 2>/dev/null) \
-    || die "could not inspect Postgres for '$ILABEL'; rerun with -p"
-  [[ $cfg == v3:scram:* ]] || die "Postgres for '$ILABEL' is not a managed SCRAM server; rerun with -p to upgrade it"
-  mounted=$(pm exec "$PGC" sha256sum /run/secrets/oc-pgpass 2>/dev/null) \
-    || die "Postgres passfile is missing; rerun with -p"
-  current=$(pm run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-    --security-opt=label=disable --user 0 \
-    --secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 \
-    --entrypoint sha256sum "$AGENT_IMG" /run/secrets/oc-pgpass 2>/dev/null) \
-    || die "Postgres passfile secret is missing; rerun with -p"
-  mounted=${mounted%% *}; current=${current%% *}
-  [[ $mounted =~ ^[0-9a-f]{64}$ && $current == "$mounted" ]] \
-    || die "Postgres passfile secret is stale; rerun with -p to refresh it"
-}
+# agent_pg_passfile and validate_existing_ports are defined above (shared with -x attach).
 
 ensure_dind() {
-  local want="v1:$DIND_IMG" have state ok=0 pull=()
+  local want have state ok=0 pull=() create_labels=()
+  ensure_seccomp || return 1
+  want="v2:$DIND_IMG:$HARDENING"
+  local pod_target=${fresh_pod_target:-${POD:-}}
+  if [[ -n ${fresh_pod_target:-} ]]; then
+    create_labels=("${fresh_sidecar_labels[@]}" --label oc.role=dind)
+  fi
   (( REBUILD )) && pull=(--pull=newer)
   state=$(cstate "$DINDC")
   have=$(pm container inspect --format '{{index .Config.Labels "oc.dind"}}' "$DINDC" 2>/dev/null || true)
@@ -2649,15 +3155,15 @@ ensure_dind() {
     running) echo "docker-in-docker already running." ;;
     none)
       log "Starting docker-in-docker sidecar in pod '$POD' (image $DIND_IMG, storage $DINDVOL)"
-      pm run -d "${pull[@]}" --name "$DINDC" --pod "$POD" --label "oc.dind=$want" \
+      pm_pod run -d "${pull[@]}" --name "$DINDC" --pod "$pod_target" --label "oc.dind=$want" "${create_labels[@]}" \
         --user podman --device /dev/fuse --device /dev/net/tun --security-opt label=disable \
-        --pids-limit=4096 --memory="$DIND_MEM" \
+        --pids-limit=4096 --memory="$DIND_MEM" --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
         -v "$DINDVOL":/home/podman/.local/share/containers -v "$DINDRUN":/run/dind:U -v "$SB":/sandbox:ro \
         "$DIND_IMG" sh -c 's=/run/dind/podman.sock; rm -f $s
           podman system service --time=0 unix://$s & i=0
           while [ ! -S $s ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
           chmod 0666 $s; wait' >/dev/null ;;
-    *) log "Starting existing docker-in-docker sidecar"; pm start "$DINDC" >/dev/null ;;
+    *) log "Starting existing docker-in-docker sidecar"; pm_pod start "$DINDC" >/dev/null ;;
   esac
   for _ in $(seq 1 60); do
     pm exec "$DINDC" curl -sf --unix-socket /run/dind/podman.sock http://d/_ping >/dev/null 2>&1 && { ok=1; break; }
@@ -2665,6 +3171,16 @@ ensure_dind() {
   done
   (( ok )) || { echo "docker-in-docker did not become ready:" >&2; pm logs --tail 15 "$DINDC" >&2; exit 1; }
   echo "docker-in-docker ready: 'docker run --network host ...' shares this pod's network (127.0.0.1)."
+}
+
+dind_attachable() {  # 0: a sidecar started under the current profile and core limit; 1: none
+  local label
+  [[ $(cstate "$DINDC") != none ]] || return 1
+  ensure_seccomp || die "refusing to use docker-in-docker without the sandbox seccomp profile"
+  label=$(pm container inspect --format '{{index .Config.Labels "oc.dind"}}' "$DINDC" 2>/dev/null) \
+    || die "could not inspect docker-in-docker for '$ILABEL'; rerun with -D"
+  [[ $label == "v2:$DIND_IMG:$HARDENING" ]] \
+    || die "docker-in-docker for '$ILABEL' was started under another seccomp profile or core limit; rerun with -D to recreate it"
 }
 
 # Stop a legacy Postgres before any pod publishing/recreation can expose it. The
@@ -2693,33 +3209,9 @@ pod_exists() {
 # The caller's directory can be inside the sandbox, so run isolated: without -I, Python
 # would import json and re from that directory before the standard library. PATH is the
 # caller's too, so name the system interpreter by absolute path.
-validate_existing_ports() {
-  /usr/bin/python3 -I -c '
-import json, re, sys
-try:
-    bindings = json.loads(sys.argv[1]); label = sys.argv[2]; pg = sys.argv[3] == "1"
-    if bindings is None: bindings = {}
-    if not isinstance(bindings, dict): raise ValueError("invalid bindings")
-    actual = []
-    for key, values in bindings.items():
-        m = re.fullmatch(r"([0-9]+)/tcp", key)
-        if not m or not isinstance(values, list): raise ValueError("unsupported binding")
-        target = int(m.group(1))
-        if not 1 <= target <= 65535: raise ValueError("invalid pod port")
-        if target == 9222 or 8401 <= target <= 8416: raise ValueError("sensitive pod port is published")
-        if target == 5432 and not pg: raise ValueError("Postgres port requires -p")
-        for value in values:
-            if not isinstance(value, dict) or value.get("HostIp") != "127.0.0.1": raise ValueError("non-loopback binding")
-            hp = value.get("HostPort", "")
-            if not isinstance(hp, str) or not hp.isdecimal() or not 1 <= int(hp) <= 65535: raise ValueError("invalid host port")
-            actual.append(f"{int(hp)}:{target}")
-    expected = label.split(",") if label else []
-    if any(not re.fullmatch(r"[0-9]+:[0-9]+", p) for p in expected): raise ValueError("malformed port label")
-    if sorted(actual) != sorted(expected): raise ValueError("actual bindings do not match port label")
-except (ValueError, TypeError, json.JSONDecodeError) as e:
-    print(f"unsafe existing pod ports: {e}", file=sys.stderr); sys.exit(1)
-' "$1" "$2" "$3"
-}
+# A running agent is reused below only if it was started under the current profile and core limit.
+# Check it before any pod or sidecar is recreated or started, so a refusal changes nothing.
+if (( !NOLAUNCH && !MANAGED_MODE )) && [[ $(cstate "$AGENT") == running ]]; then running_agent_current; fi
 INHERITED_PG_VERIFIED=0
 if pod_exists; then
   have_ports=$(pm pod inspect "$POD" --format '{{index .Labels "oc.ports"}}') || die "could not read existing pod port label"
@@ -2742,21 +3234,35 @@ if pod_exists && (( !PORTS_SET )); then
     PORTS_SET=0
   fi
 fi
-want_podcfg="v1|$(ports_label)"
+EXCL_CSV=$(oc_net_run excluded-ports) || die "could not determine excluded ports"
+INST_HOST=$(oc_net_run hostname "$ILABEL") || die "could not determine instance hostname for '$ILABEL'"
+acquire_addr_lock
+INST_ADDR=$(oc_net_run allocate-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+  "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID") || {
+  release_addr_lock
+  die "could not allocate loopback address for pod '$POD'"
+}
+want_podcfg="v2|addr=$INST_ADDR|excl=$EXCL_CSV|$(ports_label)"
 recreate=""
 if pod_exists; then
   have_podcfg=$(pm pod inspect "$POD" --format '{{index .Labels "oc.podcfg"}}' 2>/dev/null || true)
   if (( REBUILD )); then recreate="rebuild (-r)"
-  elif (( PORTS_SET )) && [[ $have_podcfg != "$want_podcfg" ]]; then recreate="port mapping changed"
+  elif [[ $have_podcfg != "$want_podcfg" ]]; then recreate="pod network or port configuration changed"
   fi
 fi
 if [[ -n $recreate ]]; then
   if [[ $(cstate "$AGENT") == running ]]; then
+    oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+      "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+    release_addr_lock
     echo "Cannot recreate pod '$POD' ($recreate): OpenCode is running in instance '$ILABEL'." >&2
     echo "Exit it first, then rerun this command." >&2
     exit 1
   fi
   if any_relay_running "$POD"; then
+    oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+      "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+    release_addr_lock
     echo "Cannot recreate pod '$POD' ($recreate): Provider relay is running in instance '$ILABEL'." >&2
     echo "Exit it first, then rerun this command." >&2
     exit 1
@@ -2768,32 +3274,95 @@ if [[ -n $recreate ]]; then
     case $pg_exists_rc in
       0) PG=1; load_pg_config ;;
       1) ;;
-      *) die "could not determine whether Postgres container '$PGC' exists; pod retained" ;;
+      *)
+        oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+          "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+        release_addr_lock
+        die "could not determine whether Postgres container '$PGC' exists; pod retained" ;;
     esac
   fi
   if (( PG )); then
-    preflight_pg_secrets "$PGHBASECRET" "$PGPASSSECRET" "$PGSECRET" ||
+    preflight_pg_secrets "$PGHBASECRET" "$PGPASSSECRET" "$PGSECRET" || {
+      oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+        "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+      release_addr_lock
       die "refusing to recreate pod '$POD' without verified Postgres secrets"
+    }
   fi
   [[ $(cstate "$DINDC") != none ]] && DIND=1
   log "Recreating pod '$POD' ($recreate)"
   pm pod rm -f "$POD" >/dev/null
 fi
-prepared_pod_id=
+POD_PASTA_CONF=$(oc_net_run write-pasta "$NET_STATE" "$POD" "$INST_ADDR" "$EXCL_CSV" "$SB") || {
+  oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+    "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+  release_addr_lock
+  die "could not write per-instance pasta override for pod '$POD'"
+}
+prepared_pod_id= fresh_pod_target= LAUNCH_TOKEN=
+NEW_POD_CONFIRMED=0
+fresh_sidecar_labels=()
 if ! pod_exists; then
-  log "Creating pod '$POD'${PORTS[*]:+ (ports: $(ports_label))}"
+  log "Creating pod '$POD' (address $INST_ADDR, host $INST_HOST${PORTS[*]:+, ports: $(ports_label)})"
   podargs=()
   for p in "${PORTS[@]}"; do podargs+=(-p "127.0.0.1:$p"); done
-  prepared_pod_id=$(pm pod create --name "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
-    --label "oc.podcfg=$want_podcfg" --label "oc.ports=$(ports_label)" \
-    --network pasta:--host-lo-to-ns-lo --sysctl net.ipv4.ip_unprivileged_port_start=0 \
-    "${podargs[@]}")
+  if (( MANAGED_MODE && !NOLAUNCH )) && [[ -z $recreate ]]; then
+    LAUNCH_TOKEN=$(/usr/bin/python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+    recovery_state intent "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" || {
+      oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+        "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+      release_addr_lock
+      die "could not durably record managed launch intent for '$POD'"
+    }
+    podargs+=(--label "oc.launch=$LAUNCH_TOKEN")
+    fresh_sidecar_labels=(--label "oc.launch=$LAUNCH_TOKEN" --label oc.sandbox=1 --label "oc.instance=$ILABEL")
+  fi
+  pod_create_rc=0
+  prepared_pod_id=$(pm_pod pod create --name "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
+    --label "oc.addr=$INST_ADDR" --label "oc.podcfg=$want_podcfg" --label "oc.ports=$(ports_label)" \
+    --add-host "$INST_HOST:127.0.0.1" --network pasta --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+    "${podargs[@]}") || pod_create_rc=$?
+  if (( pod_create_rc != 0 )); then
+    oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+      "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+    release_addr_lock
+    exit "$pod_create_rc"
+  fi
+  oc_net_run commit-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" "$INST_ADDR" \
+    "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" || {
+    release_addr_lock
+    die "could not commit bound loopback address for pod '$POD'"
+  }
 elif (( MANAGED_MODE && !NOLAUNCH )); then
-  prepared_pod_id=$(pm pod inspect --format '{{.Id}}' "$POD") || die "could not verify prepared pod '$POD'"
+  prepared_pod_id=$(pm pod inspect --format '{{.Id}}' "$POD") || {
+    release_addr_lock
+    die "could not verify prepared pod '$POD'"
+  }
 fi
+release_addr_lock
 if (( MANAGED_MODE && !NOLAUNCH )); then
   [[ $prepared_pod_id =~ ^[0-9a-f]{64}$ ]] || die "Podman did not return a complete pod ID"
 fi
+
+if [[ -n $LAUNCH_TOKEN ]]; then
+  initial_members=$(fresh_pod_sidecars) && [[ -z $initial_members ]] ||
+    die "could not verify the newly created pod '$POD'"
+  recovery_state bind "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id" ||
+    die "could not durably record the new pod ID for '$POD'"
+  NEW_POD_CONFIRMED=1
+  fresh_pod_target=$prepared_pod_id
+fi
+
+# Start ONLY the pod infra container before applying/verifying netfilter + pasta so sidecars
+# never run unverified and stopped-pod sidecar guards remain intact.
+INFRA_ID=$(pm pod inspect --format '{{.InfraContainerID}}' "$POD") || die "could not inspect infra container for pod '$POD'"
+[[ -n $INFRA_ID ]] || die "pod '$POD' reported no infra container ID"
+if [[ $(cstate "$INFRA_ID") != running ]]; then
+  pm_pod start "$INFRA_ID" >/dev/null || die "could not start infra container for pod '$POD'"
+fi
+verify_pod_network "$POD" "$INST_ADDR" "$EXCL_CSV" "$(ports_label)" \
+  || die "pod '$POD' loopback forwarding verification failed; pod stopped"
+echo "Address: $INST_ADDR ($INST_HOST)"
 
 # ---- Chromium ---------------------------------------------------------------------------------------
 want_id=$(pm image inspect --format '{{.Id}}' "$CHROME_IMG")
@@ -2827,8 +3396,10 @@ while IFS= read -r n; do [[ -z $n ]] || devargs+=(--device "$n"); done <<<"$fido
 while IFS='|' read -r node name id; do
   [[ -n $node ]] && echo "Security key: $name [$id] -> $node"
 done <<<"$keys"
-# recreate the container only if its run command, policy, or security-key set changed
-cfg=$( { sed -n '/^# >>>chromium-run/,/^# <<<chromium-run/p' "$SCRIPT_REAL"; printf '%s\n' "$CHROMIUM_MODE" "$fido_nodes"; cat "$POLDIR/oc_chromium.cil"; } | sha256sum | cut -c1-16)
+ensure_seccomp || die "refusing to start Chromium without the sandbox seccomp profile"
+# recreate the container only if its run command, policy, security-key set, seccomp profile or
+# core limit changed
+cfg=$( { sed -n '/^# >>>chromium-run/,/^# <<<chromium-run/p' "$SCRIPT_REAL"; printf '%s\n' "$CHROMIUM_MODE" "$fido_nodes" "$HARDENING"; cat "$POLDIR/oc_chromium.cil"; } | sha256sum | cut -c1-16)
 if [[ -n $have_id && ( $have_id != "$want_id" || $have_cfg != "$cfg" ) ]]; then
   log "Chromium image/config changed; recreating container"
   pm rm -f "$CHROME" >/dev/null
@@ -2837,15 +3408,22 @@ fi
 if [[ -z $have_id ]]; then
   # A crash/reboot leaves SingletonLock naming the old pod's hostname; Chromium then refuses the profile.
   # No Chromium container for this instance exists at this point, so clearing the locks is safe.
-  pm run --rm --entrypoint sh --cap-drop=ALL --cap-add=DAC_OVERRIDE -v "$CHROMEVOL":/profile:Z "$CHROME_IMG" \
+  pm run --rm --entrypoint sh --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
+    -v "$CHROMEVOL":/profile:Z "$CHROME_IMG" \
      -c 'rm -f /profile/SingletonLock /profile/SingletonCookie /profile/SingletonSocket' >/dev/null 2>&1 || true
   log "Starting Chromium"
   # DAC_OVERRIDE: Chromium's crashpad handler aborts without it under --cap-drop=ALL.
   # label type oc_chromium.process: custom SELinux type (see policy dir) that may use the Wayland socket.
+  (
+    if [[ -n ${fresh_pod_target:-} ]]; then
+      POD=$fresh_pod_target
+      devargs+=("${fresh_sidecar_labels[@]}" --label oc.role=chromium)
+    fi
 # >>>chromium-run
-  pm run -d --name "$CHROME" --pod "$POD" --label "oc.cfg=$cfg" \
+  pm_pod run -d --name "$CHROME" --pod "$POD" --label "oc.cfg=$cfg" \
     --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges \
     --security-opt label=type:oc_chromium.process \
+    --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
     --pids-limit=1024 --memory="$CHROME_MEM" --shm-size=1g \
     -v "$CHROMEVOL":/profile:Z \
     "${devargs[@]}" "${display_args[@]}" \
@@ -2854,9 +3432,10 @@ if [[ -z $have_id ]]; then
       --no-first-run --no-default-browser-check --class="oc-$ILABEL" \
       --user-data-dir=/profile --remote-debugging-port=9222 "${starturl[@]}" >/dev/null
 # <<<chromium-run
+  )
 elif [[ $(cstate "$CHROME") != running ]]; then
   log "Starting existing Chromium container"
-  pm start "$CHROME" >/dev/null
+  pm_pod start "$CHROME" >/dev/null
 fi
 
 log "Waiting for Chromium DevTools (127.0.0.1:9222 inside pod '$POD')"
@@ -2888,7 +3467,7 @@ for p in "${PORTS[@]}"; do echo "Port: http://127.0.0.1:${p%%:*} on the host -> 
 prune_images
 
 if (( NOLAUNCH )); then
-  release_lifecycle_lock
+  release_launch_guards
   log "Setup complete for instance '$ILABEL' (-n: not launching OpenCode)."
   exit 0
 fi
@@ -2896,7 +3475,6 @@ fi
 # ---- launch OpenCode ------------------------------------------------------------------
 if (( MANAGED_MODE )); then
   if [[ $(cstate "$AGENT") == running ]] || any_relay_running "$POD"; then
-    release_lifecycle_lock
     die "OpenCode or provider relay is already running in instance '$ILABEL'; exit it first"
   fi
   ensure_volume "$OPENAI_HOMEVOL" "$ILABEL"
@@ -2904,7 +3482,7 @@ if (( MANAGED_MODE )); then
   if agent_pg_passfile; then agent_pg=1; fi
   dind_container_arg=""
   dind_run_arg=""
-  if [[ $(cstate "$DINDC") != none ]]; then dind_container_arg=$DINDC dind_run_arg=$DINDRUN; fi
+  if dind_attachable; then dind_container_arg=$DINDC dind_run_arg=$DINDRUN; fi
   pg_secret_arg=""
   pg_container_arg=""
   if (( agent_pg )); then pg_secret_arg=$PGPASSSECRET pg_container_arg=$PGC; fi
@@ -2919,33 +3497,40 @@ import json, sys
 keys = ("instance", "pod", "agent", "relay", "relay_image", "agent_image", "agent_mem",
         "level", "sandbox", "cwd", "home_vol", "chromium", "postgres", "pg_secret", "dind", "dind_run",
         "provider_filter", "cli_ui_mode")
-print(json.dumps({"spec": dict(zip(keys, sys.argv[3:], strict=True)), "pod_id": sys.argv[1],
-                  "lifecycle_pid": int(sys.argv[2])}))
-' "$prepared_pod_id" "$LIFECYCLE_LOCK_PID" \
+print(json.dumps({"spec": dict(zip(keys, sys.argv[4:], strict=True)), "pod_id": sys.argv[1],
+                  "lifecycle_pid": int(sys.argv[2]), "fresh_pod": sys.argv[3] == "1"}))
+' "$prepared_pod_id" "$LIFECYCLE_LOCK_PID" "$NEW_POD_CONFIRMED" \
   "$ILABEL" "$POD" "$AGENT" "$RELAY" "$relay_image_id" "$agent_image_id" "$AGENT_MEM" \
   "$LEVEL" "$SB" "$CWD" "$OPENAI_HOMEVOL" "$CHROME" "$pg_container_arg" "$pg_secret_arg" "$dind_container_arg" "$dind_run_arg" \
   "$PROVIDER" "$CLI_UI_MODE")
   managed_response_idle || fail_managed_phase "managed provider sent an unexpected preparation response"
+  PLACEMENT_SENT=1
   printf '%s\n' "$session_spec" >&"$MANAGED_WRITE_FD"
   expect_managed_phase CREATED 150
-  release_lifecycle_lock
+  MANAGED_CREATED=1
+  if (( NEW_POD_CONFIRMED )) &&
+     ! recovery_state clear "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" "$prepared_pod_id"; then
+    echo "Could not retire the recovery receipt for '$POD' in $WT_DIR." >&2
+  fi
+  release_launch_guards
   managed_status=0
   wait "$MANAGED_PID" || managed_status=$?
   MANAGED_PID=
   exit "$managed_status"
 fi
 if any_relay_running "$POD"; then
-  release_lifecycle_lock
+  release_launch_guards
   die "Provider relay is running in instance '$ILABEL'; exit the active provider session first"
 fi
 if ! remove_stale_relays "$POD"; then
-  release_lifecycle_lock
+  release_launch_guards
   die "Could not verify or remove stopped provider relay in instance '$ILABEL'"
 fi
 if [[ $(cstate "$AGENT") == running ]]; then
+  running_agent_current
   log "OpenCode is already running in instance '$ILABEL'; setup is up to date (acting like -n)."
   echo "Open a shell in it with:  ${0##*/}${INST:+ -i $INST} -x"
-  release_lifecycle_lock
+  release_launch_guards
   exit 0
 fi
 agent_pg=0
@@ -2956,15 +3541,17 @@ for v in "${FWD_ENV[@]}"; do [[ -n ${!v:-} ]] && envargs+=(-e "$v"); done
 if (( agent_pg )); then
   envargs+=(--secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 -e PGPASSFILE=/run/secrets/oc-pgpass)
 fi
-if [[ $(cstate "$DINDC") != none ]]; then
+if dind_attachable; then
   envargs+=(-v "$DINDRUN":/run/dind -e DOCKER_HOST=unix:///run/dind/podman.sock
             -e CONTAINER_HOST=unix:///run/dind/podman.sock)
 fi
 log "Preparing OpenCode (instance '$ILABEL') in /sandbox/$CWD"
 # Create while the lifecycle barrier is held; attach only after releasing it.
 # No ':Z' on the shared mounts: relabel_shared already gave them this level (see above).
+ensure_seccomp || die "refusing to start the agent without the sandbox seccomp profile"
 agent_id=$(pm create -it --rm --name "$AGENT" --pod "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
-  --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
+  --label "oc.hardening=$HARDENING" --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
+  --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
   --pids-limit=512 --memory="$AGENT_MEM" \
   -v "$SB":/sandbox \
   -v "$HOMEVOL":/root \
@@ -2972,6 +3559,6 @@ agent_id=$(pm create -it --rm --name "$AGENT" --pod "$POD" --label oc.sandbox=1 
   "${envargs[@]}" \
   "$AGENT_IMG")
 [[ $agent_id =~ ^[0-9a-f]{64}$ ]] || die "Podman did not return a complete agent container ID"
-release_lifecycle_lock
+release_launch_guards
 log "Launching OpenCode (instance '$ILABEL') in /sandbox/$CWD"
-exec "${H[@]}" podman start -ai "$agent_id"
+exec "${H[@]}" env CONTAINERS_CONF_OVERRIDE="$POD_PASTA_CONF" podman start -ai "$agent_id"

@@ -1,0 +1,477 @@
+{
+  "audit": {
+    "standard": "WCAG 2.2",
+    "targetLevel": "AA",
+    "page": "Fleet and crew workflow (final-6a40a74)",
+    "url": "/fleet.html on a strict-CSP loopback preview of out/",
+    "date": "2026-12-19",
+    "status": "incomplete",
+    "method": "Chromium 159 via Chrome DevTools MCP + probes.js (collect, interactive phase, keyboard walks, hover); WebKitGTK 2.54.3 offscreen runner with real GTK key events (same walks and route sweeps, deep Tab walk, settle recheck) and its AT-SPI accessibility tree.",
+    "scopeNotes": [
+      "Level A + AA only (55 criteria); AAA out of scope; 4.1.1 omitted (removed in 2.2).",
+      "41 routes: all 16 manifest pages plus every further route needed by the processes; 30 sample scenarios; shared-URL variants reached by recorded entry actions logged per step.",
+      "Processes: Crew acceptance process (Fleet → view menu Workflows → definition details → Start/Queue with restored inputs → Preview → Request lease → Tier A arming → Approve & Start → live ship lane → Verify → Settings/Extensions detour → Return to run with stage and filters → Finish verification → Tier B Human review → Mark reviewed → completed run, rcpt-pl-01). Stage advances use the prototype's Scenarios control (simulated). Run at 1440 and 320, light and dark, in both engines. | Extensions detour: local search (match, no match, Clear), Load unpacked → broken-addon → Preview → invalid package → Choose another folder; timeline-export → Preview → Register (disabled) → Enable → Disable → Remove → Cancel → Remove → Confirm. | Paged evidence (page order 3, 1, 3, 2 → Mark reviewed → rcpt-pl-02); too large; revised; paused gate; restart paused; batch changed → Refresh review → CARD_SUPERSEDED → Open recovered example → Resume review → Approve & Resume → rcpt-rs-01; choice gate; verify failed; superseded. | Definition: Transitions text view, Invalid save → Restore folder, Open host folder → Return to definition (focus back on Open host folder), Archive and recopy, Edit project copy, edit diff. | Inherited sandbox thread, Terminal → Attach (Tab and Shift+Tab out of the input) → Detach; diff drawer from the edit_file call with Escape return; watch holds and release; side turns; side question and Back; history → Continue from handoff; queue placements; live Browser stop, workspace Browser and saved captures. | Inherited sign-in (empty submit error, paste allowed, Session expired, Reconnecting), confirmation alertdialog (Cancel focused, arming, Escape), Licenses, Secrets, Extension discovery. | All 30 Samples scenarios entered from samples.html with the entry action and resulting state logged (Chromium and WebKitGTK).",
+      "Chromium: 369 route sweeps, 4714 Tab stops, 81 walks / 660 steps, deep Tab walk 764 unique stops.",
+      "WebKitGTK (not Safari, not Playwright WebKit): 328 route sweeps, 4708 Tab stops, 81 walks / 659 steps, deep Tab walk 3775 stops, AT-SPI table checks on 44 runs (68 tables).",
+      "Viewports 1440, 1280, 640, 390, 340-414, 320 and 320x256 CSS px; light and dark themes.",
+      "Offscreen WebKit needs a synthetic GTK focus-in for :focus-visible; WebKit Shift+Tab is a real GTK Shift+Tab event, verified on a control page.",
+      "200% zoom judged on a native 640 px viewport; CSS-zoom clip flags were probe artifacts.",
+      "No Safari, spoken screen-reader output or touch device; simulated outcomes are prototype evidence.",
+      "No coverage gaps: every required route and step was reached."
+    ],
+    "portableCopy": "Published with the supplement reference. The original audit URL was a loopback preview. Evidence files named in advisories (walk logs, captures, accessibility dumps) and the audit scripts and HTML report stay in the unpublished design lab and are not included. Verdicts, counts, notes and the 2.2.1 follow-up are unchanged."
+  },
+  "summary": {
+    "byStatus": {
+      "fail": 0,
+      "needsReview": 1,
+      "pass": 43,
+      "notApplicable": 11
+    },
+    "bySeverity": {
+      "critical": 0,
+      "serious": 0,
+      "moderate": 0,
+      "minor": 0
+    },
+    "note": "Counts cover the 55 Level A + AA criteria and match the HTML coverage table. The audit stays incomplete while the needs-review items lack evidence."
+  },
+  "resolvedByInteractivePhase": {
+    "toPass": {
+      "1.1.1": "Fleet row 7 Details toggle now named \"Details for local / مختبر-تجريبي\" in both engines; no broken references on any route.",
+      "1.4.12": "Select values use a one-line overlay with a clean ellipsis; nothing clipped under spacing in either engine.",
+      "1.3.1": "Fleet column headers exposed at narrow widths in both engines; WebKit AT-SPI: 68 table instances keep table semantics.",
+      "1.4.13": "Tooltip text is the button description only, no longer in the row-header text (WebKit AT-SPI).",
+      "2.4.3": "inbox.html at 320 px and the Tier B gate focus the pane heading.",
+      "4.1.3": "Focused results carry their text as the name; the live region stays quiet then. One gap noted as an advisory.",
+      "2.1.1": "Every process step and sample scenario completed by keyboard only in both engines.",
+      "2.1.2": "Tab and real Shift+Tab leave the attached terminal input in both engines.",
+      "2.4.7": "9,422 sweep Tab stops and 867 focused process steps all showed the ring.",
+      "2.4.11": "WebKit deep Tab walk and Chromium deep walk: no focused control hidden; Run name and six tall fields clear after Tab and Shift+Tab.",
+      "2.2.2": "Animations stop after 3.6 s in both engines (getAnimations).",
+      "1.4.4": "Native 640 px (200 %) sweep: no loss of text or function.",
+      "1.4.10": "No horizontal scroll at 320 px on any route or process step; 320×256 checked.",
+      "3.3.1": "Start, sign-in, package and save errors identified and focused.",
+      "3.3.7": "Verify detour returned with stage and filters intact.",
+      "2.5.2": "Confirm only accepts presses that begin after arming; actions on click.",
+      "3.2.3": "41 routes compared for navigation order."
+    },
+    "toFail": {}
+  },
+  "issues": [],
+  "needsReview": [
+    {
+      "criterion": "2.2.1",
+      "blocked": "session/app-level timing",
+      "whatToReview": "Whether every real time limit (approval decision window, run lease, sign-in code and session expiry) can be turned off, adjusted or extended before it runs out, or qualifies for the real-time, essential or 20-hour exception.",
+      "whyOpen": "Fixtures carry expires_at for approvals and leases, and sign-in has a \"Session expired\" state, but the prototype never counts down or enforces a limit, so behaviour at expiry cannot be observed. The designer notes no timer or extension was implemented in this pass.",
+      "howToConfirm": "In the product, or a build with a controllable service clock, let an approval, a lease and a session approach expiry. Pass if the operator is warned and given at least 20 seconds to extend with a simple keyboard action, repeatable at least ten times (or the limit can be adjusted to ten times the default, or is at least 20 hours, or is documented as essential). Fail if a decision or session silently expires with no way to extend it. An extension of review time must not extend execution authority.",
+      "title": "Timing Adjustable",
+      "level": "A"
+    }
+  ],
+  "advisories": [
+    {
+      "criterion": "4.1.3",
+      "note": "On the Tier B gate, Mark reviewed moves focus to the receipt and leaves the live region empty, so the run's own change (\"Run Completed. Terminal Completed\") is only announced after Return to run. The receipt does say \"Lane lease released\". Adding the run state to the receipt's name, or announcing only the parts the receipt does not say, would close the gap.",
+      "evidence": "Design-lab evidence, not published: evidence/cr-walk-P1-1440-light.jsonl steps 47-48; evidence/wk-walk-P1-1440-light.jsonl step 47"
+    },
+    {
+      "criterion": "4.1.3",
+      "note": "Focused results (#feedback, #panel-status, #receipt) become role=group with an aria-label that copies their whole text, and the label is set only when focus moves there. Some screen readers may speak the name and then the same contents. Spoken output was not checked; aria-labelledby pointing at the text (or no group name) avoids the copy.",
+      "evidence": "Design-lab evidence, not published: evidence/cr-walk-L-*.jsonl (active element names); dashboard.js:258-262"
+    },
+    {
+      "criterion": "1.4.12",
+      "note": "The Planning workflow overlay truncates with an ellipsis under text spacing at 340-414 px and, without spacing, at 320 px in WebKitGTK. This is not a failure: the value stays available in the option list and accessible value, and the helper line repeats it, but a two-line display would show it in full.",
+      "evidence": "Design-lab evidence, not published: evidence/cr-start-planner-spacing-375-dark-2x.png; evidence/wk-choice-light.json; evidence/wk-choice-dark.json"
+    }
+  ],
+  "coverage": [
+    {
+      "criterion": "1.1.1",
+      "title": "Non-text Content",
+      "level": "A",
+      "status": "Pass",
+      "note": "Every icon is aria-hidden beside text or named. All seven Fleet Details toggles, including the مختبر-تجريبي row, are named \"Details for <worker> / <sandbox>\" in both engines' accessibility trees on fleet.html, index.html and confirm.html, with no broken label references on any route. The token plot and sparklines are role=img with full labels plus data tables."
+    },
+    {
+      "criterion": "1.2.1",
+      "title": "Audio-only and Video-only (Prerecorded)",
+      "level": "A",
+      "status": "N/A",
+      "note": "No audio or video on any route (media probe empty on every route sweep)."
+    },
+    {
+      "criterion": "1.2.2",
+      "title": "Captions (Prerecorded)",
+      "level": "A",
+      "status": "N/A",
+      "note": "No prerecorded media."
+    },
+    {
+      "criterion": "1.2.3",
+      "title": "Audio Description or Media Alternative (Prerecorded)",
+      "level": "A",
+      "status": "N/A",
+      "note": "No prerecorded video."
+    },
+    {
+      "criterion": "1.2.4",
+      "title": "Captions (Live)",
+      "level": "AA",
+      "status": "N/A",
+      "note": "No live audio. The live Browser view is a simulated still with a Stop control."
+    },
+    {
+      "criterion": "1.2.5",
+      "title": "Audio Description (Prerecorded)",
+      "level": "AA",
+      "status": "N/A",
+      "note": "No prerecorded video."
+    },
+    {
+      "criterion": "1.3.1",
+      "title": "Info and Relationships",
+      "level": "A",
+      "status": "Pass",
+      "note": "Headings, landmarks, labelled fields, tree, tablists and tables are exposed in the Chromium accessibility tree. WebKit accessibility tree read over AT-SPI: 68 table instances on 44 route/width/theme runs keep table, caption, column-header (or row-header) and cell roles while restyled as cards. Fleet now keeps a visually hidden header row at narrow widths, so both engines expose the five column headers (Sandbox, Status, Attention, Health, Last change) at 320 and 640 px, without hidden sort-button stops."
+    },
+    {
+      "criterion": "1.3.2",
+      "title": "Meaningful Sequence",
+      "level": "A",
+      "status": "Pass",
+      "note": "DOM order matches visual order at every width; the card layout keeps label then value."
+    },
+    {
+      "criterion": "1.3.3",
+      "title": "Sensory Characteristics",
+      "level": "A",
+      "status": "Pass",
+      "note": "Instructions refer to named controls, never to shape, colour or position alone."
+    },
+    {
+      "criterion": "1.3.4",
+      "title": "Orientation",
+      "level": "AA",
+      "status": "Pass",
+      "note": "No orientation lock; 320×568, 390×844 and 320×256 layouts work."
+    },
+    {
+      "criterion": "1.3.5",
+      "title": "Identify Input Purpose",
+      "level": "AA",
+      "status": "N/A",
+      "note": "No field collects the user's own personal data (bootstrap code, run names, prompts, search and slot names only)."
+    },
+    {
+      "criterion": "1.4.1",
+      "title": "Use of Color",
+      "level": "A",
+      "status": "Pass",
+      "note": "States carry text (Stalled, Waiting, Warning:, Info:); diff lines carry +/− glyphs and counts; links are underlined."
+    },
+    {
+      "criterion": "1.4.2",
+      "title": "Audio Control",
+      "level": "A",
+      "status": "N/A",
+      "note": "No audio."
+    },
+    {
+      "criterion": "1.4.3",
+      "title": "Contrast (Minimum)",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Automated (probe resolves oklch through canvas): zero AA text failures on every route in both themes at 1440, 1280, 640, 390 and 320 px, in both engines."
+    },
+    {
+      "criterion": "1.4.4",
+      "title": "Resize Text",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Native 640 px viewport (200 % of 1280) and 320 px (400 %) keep all text and functions with no horizontal scroll or clipped text. CSS-zoom clip flags are probe artifacts (media queries do not react to CSS zoom)."
+    },
+    {
+      "criterion": "1.4.5",
+      "title": "Images of Text",
+      "level": "AA",
+      "status": "Pass",
+      "note": "All text is live text; icons are SVG glyphs."
+    },
+    {
+      "criterion": "1.4.10",
+      "title": "Reflow",
+      "level": "AA",
+      "status": "Pass",
+      "note": "No horizontal scroll on any of 41 routes at 320 px in either theme or engine, nor on any process step at 320 px; 320×256 keeps the focused control visible."
+    },
+    {
+      "criterion": "1.4.11",
+      "title": "Non-text Contrast",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Focus ring about 17:1 (light) and near-white on dark; field borders and icons pass. Two dark SVG flags are probe false positives (the svg element's unused fill; drawn strokes are light)."
+    },
+    {
+      "criterion": "1.4.12",
+      "title": "Text Spacing",
+      "level": "AA",
+      "status": "Pass",
+      "note": "With the four spacing overrides, no text is clipped or overlapped on any route in either engine. The six native selects now show their value through a one-line overlay that ends in a clean ellipsis when it does not fit (Planning workflow at 340–414 px). The full value stays in the select's accessible value and option list, and the helper line under it repeats the workflow and revision."
+    },
+    {
+      "criterion": "1.4.13",
+      "title": "Content on Hover or Focus",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Row tooltips appear on hover and focus, stay while the pointer moves onto them, and Escape hides them (tips-off) without moving focus. The tooltip text is now drawn from its aria-label, so it is the button's description and no longer part of the row-header text."
+    },
+    {
+      "criterion": "2.1.1",
+      "title": "Keyboard",
+      "level": "A",
+      "status": "Pass",
+      "note": "Every step of the crew process, every sample scenario and every linked state was completed with keyboard input only, in Chromium and WebKitGTK, at 1440 and 320 px."
+    },
+    {
+      "criterion": "2.1.2",
+      "title": "No Keyboard Trap",
+      "level": "A",
+      "status": "Pass",
+      "note": "Tab and Shift+Tab leave the attached terminal input in both engines (WebKit Shift+Tab verified with a real GTK Shift+Tab event); dialog, drawers and menus close with Escape and return focus."
+    },
+    {
+      "criterion": "2.1.4",
+      "title": "Character Key Shortcuts",
+      "level": "A",
+      "status": "N/A",
+      "note": "No single-character shortcuts: key handlers use only Escape, arrows, Home/End and Enter inside the focused widget."
+    },
+    {
+      "criterion": "2.2.1",
+      "title": "Timing Adjustable",
+      "level": "A",
+      "status": "Needs review",
+      "note": "Approvals, leases and sign-in codes carry expiry, but the prototype enforces no timer, so real time limits and their adjustment could not be observed."
+    },
+    {
+      "criterion": "2.2.2",
+      "title": "Pause, Stop, Hide",
+      "level": "A",
+      "status": "Pass",
+      "note": "Loading skeletons and the Reconnecting spinner run three 1.2 s cycles (3.6 s) and stop. getAnimations() reported 9 and 1 running at load and 0 after 5 s in Chromium and WebKitGTK. Reduced motion keeps them static."
+    },
+    {
+      "criterion": "2.3.1",
+      "title": "Three Flashes or Below Threshold",
+      "level": "A",
+      "status": "Pass",
+      "note": "Only a rotation spinner and a 1.2 s opacity pulse; nothing flashes more than three times per second."
+    },
+    {
+      "criterion": "2.4.1",
+      "title": "Bypass Blocks",
+      "level": "A",
+      "status": "Pass",
+      "note": "\"Skip to main content\" is the first Tab stop on every route; banner, navigation, main and contentinfo landmarks are present."
+    },
+    {
+      "criterion": "2.4.2",
+      "title": "Page Titled",
+      "level": "A",
+      "status": "Pass",
+      "note": "All 41 routes have page-specific titles (\"Approval Inbox, oc-sandbox\", \"Human Inbox, oc-sandbox\", ...; index.html shows Fleet). Every one of the logged in-app navigation states in Chromium carried the title of its route."
+    },
+    {
+      "criterion": "2.4.3",
+      "title": "Focus Order",
+      "level": "A",
+      "status": "Pass",
+      "note": "Focus order follows the layout. Detour return, drawer close, folder return, removal cancel and checkpoint Back return focus to a sensible control. Scenario changes, the Tier B gate and direct entry to inbox.html (also at 320 px) focus the pane heading, and results move focus to the result text."
+    },
+    {
+      "criterion": "2.4.4",
+      "title": "Link Purpose (In Context)",
+      "level": "A",
+      "status": "Pass",
+      "note": "No ambiguous or empty links on any route; the external link says \"(opens in a new tab)\"."
+    },
+    {
+      "criterion": "2.4.5",
+      "title": "Multiple Ways",
+      "level": "AA",
+      "status": "Pass",
+      "note": "View menu, workspace tree, breadcrumbs, header inbox links and in-page links reach each route."
+    },
+    {
+      "criterion": "2.4.6",
+      "title": "Headings and Labels",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Exactly one h1 on every route at every width (drawer headings become h1 when the pane behind is hidden); headings and labels describe their content."
+    },
+    {
+      "criterion": "2.4.7",
+      "title": "Focus Visible",
+      "level": "AA",
+      "status": "Pass",
+      "note": "A 2 px ring was visible on every Tab stop and every focused process step in both engines (WebKit after giving the offscreen window real focus)."
+    },
+    {
+      "criterion": "2.4.11",
+      "title": "Focus Not Obscured (Minimum)",
+      "level": "AA",
+      "status": "Pass",
+      "note": "No focused control ends fully hidden: WebKit deep Tab walk and Chromium deep walk found none. Run name (start.html, 1440×900) and six tall fields stay fully above the footer after Tab and Shift+Tab in WebKit, in both themes."
+    },
+    {
+      "criterion": "2.5.1",
+      "title": "Pointer Gestures",
+      "level": "A",
+      "status": "Pass",
+      "note": "No path-based or multipoint gestures."
+    },
+    {
+      "criterion": "2.5.2",
+      "title": "Pointer Cancellation",
+      "level": "A",
+      "status": "Pass",
+      "note": "Actions fire on click (up event). pointerdown only closes open menus; the confirm button counts a press only if it began after arming."
+    },
+    {
+      "criterion": "2.5.3",
+      "title": "Label in Name",
+      "level": "A",
+      "status": "Pass",
+      "note": "Accessible names start with or contain the visible label; the extension search is now named exactly \"Search installed\"."
+    },
+    {
+      "criterion": "2.5.4",
+      "title": "Motion Actuation",
+      "level": "A",
+      "status": "N/A",
+      "note": "No device-motion input."
+    },
+    {
+      "criterion": "2.5.7",
+      "title": "Dragging Movements",
+      "level": "AA",
+      "status": "N/A",
+      "note": "No drag interactions (no drag handlers in the code)."
+    },
+    {
+      "criterion": "2.5.8",
+      "title": "Target Size (Minimum)",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Automated: no target under 24 px fails the spacing test on any route at any width in either engine."
+    },
+    {
+      "criterion": "3.1.1",
+      "title": "Language of Page",
+      "level": "A",
+      "status": "Pass",
+      "note": "html lang=\"en\" on every route."
+    },
+    {
+      "criterion": "3.1.2",
+      "title": "Language of Parts",
+      "level": "AA",
+      "status": "Pass",
+      "note": "The Arabic sandbox name now carries lang=\"ar\" in the tree, Fleet, thread heading and States; it is also a proper name."
+    },
+    {
+      "criterion": "3.2.1",
+      "title": "On Focus",
+      "level": "A",
+      "status": "Pass",
+      "note": "Focus never triggers navigation or opens content."
+    },
+    {
+      "criterion": "3.2.2",
+      "title": "On Input",
+      "level": "A",
+      "status": "Pass",
+      "note": "Filter selects and checkboxes update results in place and announce counts; no context changes on input."
+    },
+    {
+      "criterion": "3.2.3",
+      "title": "Consistent Navigation",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Header, view menu, workspace tree and footer keep the same order on all 41 routes."
+    },
+    {
+      "criterion": "3.2.4",
+      "title": "Consistent Identification",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Repeated controls (Approval Inbox, Human Inbox, Bridge, Pause, theme, Account usage) keep the same names everywhere."
+    },
+    {
+      "criterion": "3.2.6",
+      "title": "Consistent Help",
+      "level": "A",
+      "status": "N/A",
+      "note": "No help mechanism (contact, help link or assistant) is offered on any route."
+    },
+    {
+      "criterion": "3.3.1",
+      "title": "Error Identification",
+      "level": "A",
+      "status": "Pass",
+      "note": "Empty Start preview, empty sign-in, invalid package and invalid save each set aria-invalid or show a text error, announce it and move focus to the field."
+    },
+    {
+      "criterion": "3.3.2",
+      "title": "Labels or Instructions",
+      "level": "A",
+      "status": "Pass",
+      "note": "All fields have visible labels; required inputs and Markdown fields are described."
+    },
+    {
+      "criterion": "3.3.3",
+      "title": "Error Suggestion",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Errors say how to fix them (\"Enter the bootstrap code first.\", \"Version is required\", \"Restore a valid target and save again\")."
+    },
+    {
+      "criterion": "3.3.4",
+      "title": "Error Prevention (Legal, Financial, Data)",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Removal, approvals and definition activation are confirmable, reviewable or cancellable; paid fallback is locked."
+    },
+    {
+      "criterion": "3.3.7",
+      "title": "Redundant Entry",
+      "level": "A",
+      "status": "Pass",
+      "note": "\"Restore supplied inputs\" and preserved filters, stage and drafts avoid re-entry; the Verify detour returned with stage and filters intact."
+    },
+    {
+      "criterion": "3.3.8",
+      "title": "Accessible Authentication (Minimum)",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Sign-in takes a bootstrap code with paste allowed; no cognitive test."
+    },
+    {
+      "criterion": "4.1.2",
+      "title": "Name, Role, Value",
+      "level": "A",
+      "status": "Pass",
+      "note": "Tree, tablists, toggles, menu buttons, alertdialog, disabled states, the current evidence page (aria-current) and the select values are exposed in both engines' accessibility trees. The select overlays are aria-hidden, and forced-colours mode falls back to the native select text."
+    },
+    {
+      "criterion": "4.1.3",
+      "title": "Status Messages",
+      "level": "AA",
+      "status": "Pass",
+      "note": "Each result is either focused (the receipt, #feedback or #panel-status, named with the full result text) or sent to the one persistent live region when focus stays elsewhere. Captured after every walk step in both engines: receipts with separated fields, evidence page and count, registration changes, attach/detach, errors, run and stage state."
+    }
+  ]
+}

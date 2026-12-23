@@ -11,8 +11,9 @@ SCRIPT=$REPO/oc-sandbox BRIDGE=$REPO/oc-bridge.py
 TEST_AGENT_IMG=${OC_TEST_AGENT_IMAGE:-oc-agent}
 [[ $TEST_AGENT_IMG == oc-agent || $TEST_AGENT_IMG =~ ^(sha256:)?[0-9a-f]{64}$ ]] \
   || { echo "OC_TEST_AGENT_IMAGE must be a complete image ID" >&2; exit 2; }
-T=$(mktemp -d "${TMPDIR:-/tmp}/oc-sec.XXXXXX")
-trap 'jobs -p | xargs -r kill 2>/dev/null; rm -rf "$T"' EXIT
+T=$(mktemp -d "${TMPDIR:-/tmp}/oc-sec.XXXXXX") || exit 2
+MANAGED_REPO=
+trap 'jobs -p | xargs -r kill 2>/dev/null; rm -rf "$T"; [[ -z ${MANAGED_REPO:-} ]] || rm -rf -- "$MANAGED_REPO"' EXIT
 pass=0 fail=0
 ok()   { pass=$((pass + 1)); printf '  ok    %s\n' "$*"; }
 bad()  { fail=$((fail + 1)); printf '  FAIL  %s\n' "$*"; }
@@ -41,6 +42,313 @@ pg_secret_functions() {
 SECRET=TOP-SECRET-HOST-DATA
 
 # ================================================================================================
+echo "protected ordinary shell entry"
+ordinary_entry="$REPO/tools/ordinary-entry/oc-sandbox"
+if [[ -f $ordinary_entry && ! -L $ordinary_entry && $(/usr/bin/stat -c %a -- "$ordinary_entry") == 755 ]] \
+        && /usr/bin/cmp -s -- "$ordinary_entry" - <<'EXPECTED_ENTRY'
+#!/usr/bin/bash -p
+set -euo pipefail
+exec -c -- /usr/libexec/oc-sandbox/ordinary-client "$@" </dev/null >/dev/null 2>&1
+EXPECTED_ENTRY
+then
+    ok "ordinary entry has the exact executable envelope"
+else
+    bad "ordinary entry has the exact executable envelope"
+fi
+
+desktop_entry="$REPO/tools/desktop-entry/oc-sandbox"
+if [[ -f $desktop_entry && ! -L $desktop_entry && $(/usr/bin/stat -c %a -- "$desktop_entry") == 755 ]] \
+        && /usr/bin/cmp -s -- "$desktop_entry" - <<'EXPECTED_DESKTOP_ENTRY'
+#!/usr/bin/bash -p
+set -euo pipefail
+exec -c -- /usr/bin/python3 -I -B -S /usr/libexec/oc-sandbox/desktop/ordinary_desktop_entry.py "$@"
+EXPECTED_DESKTOP_ENTRY
+then
+    ok "desktop entry has the exact executable envelope"
+else
+    bad "desktop entry has the exact executable envelope"
+fi
+
+desktop_helper="$REPO/oc_providers/ordinary_desktop_entry.py"
+desktop_scratch_helper="$T/desktop-entry-helper.py"
+cp -- "$desktop_helper" "$desktop_scratch_helper"
+chmod 0444 "$desktop_scratch_helper"
+desktop_stub_home="$T/desktop-entry-home"
+mkdir -p "$desktop_stub_home"
+desktop_hook="$T/desktop-entry-hook"
+desktop_hook_marker="$T/desktop-entry-hook-ran"
+printf '/usr/bin/touch -- %q\n' "$desktop_hook_marker" > "$desktop_hook"
+desktop_out="$T/desktop-entry-out"
+desktop_err="$T/desktop-entry-err"
+desktop_rc=0
+env -i HOME="$desktop_stub_home" PWD="$desktop_stub_home" PATH="$desktop_stub_home" \
+    BASH_ENV="$desktop_hook" ENV="$desktop_hook" PYTHONSTARTUP="$desktop_hook" \
+    PYTHONPATH="$desktop_stub_home" \
+    /usr/bin/python3 -I -B -S "$desktop_scratch_helper" --unexpected \
+    </dev/null >"$desktop_out" 2>"$desktop_err" || desktop_rc=$?
+if [[ $desktop_rc -eq 64 && ! -e $desktop_hook_marker && ! -s $desktop_out && ! -s $desktop_err ]]; then
+    ok "desktop entry helper rejects nonempty argv silently under isolated -I -B -S"
+else
+    bad "desktop entry helper rejects nonempty argv silently under isolated -I -B -S (rc=$desktop_rc)"
+fi
+
+desktop_decoys="$T/desktop-entry-decoys"
+mkdir -p "$desktop_decoys"
+for decoy_name in python3 oc-sandbox distrobox-host-exec podman; do
+    printf '#!/usr/bin/bash\n/usr/bin/touch -- %q\n' "$desktop_hook_marker" > "$desktop_decoys/$decoy_name"
+    chmod 0755 "$desktop_decoys/$decoy_name"
+done
+desktop_wrapper="$T/desktop-entry-wrapper"
+/usr/bin/python3 -I -B - "$desktop_entry" "$desktop_wrapper" "$desktop_scratch_helper" <<'PYCODE'
+import os, shlex, sys
+from pathlib import Path
+src, dst, helper = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+installed = "/usr/libexec/oc-sandbox/desktop/ordinary_desktop_entry.py"
+text = src.read_text(encoding="ascii")
+assert text.count(installed) == 1
+dst.write_text(text.replace(installed, shlex.quote(helper), 1), encoding="ascii")
+os.chmod(dst, 0o755)
+PYCODE
+desktop_wrap_out="$T/desktop-entry-wrap-out"
+desktop_wrap_err="$T/desktop-entry-wrap-err"
+desktop_wrap_rc=0
+env -i HOME="$desktop_stub_home" PWD="$desktop_stub_home" PATH="$desktop_decoys" \
+    BASH_ENV="$desktop_hook" ENV="$desktop_hook" PYTHONSTARTUP="$desktop_hook" \
+    PYTHONPATH="$desktop_stub_home" \
+    "$desktop_wrapper" --unexpected \
+    </dev/null >"$desktop_wrap_out" 2>"$desktop_wrap_err" || desktop_wrap_rc=$?
+if [[ $desktop_wrap_rc -eq 64 && ! -e $desktop_hook_marker && ! -s $desktop_wrap_out && ! -s $desktop_wrap_err ]]; then
+    ok "desktop entry disposable wrapper fixture exits silent 64 and ignores PATH decoys and startup hooks"
+else
+    bad "desktop entry disposable wrapper fixture exits silent 64 and ignores PATH decoys and startup hooks (rc=$desktop_wrap_rc)"
+fi
+
+if [[ ${OC_TEST_NO_PODMAN:-} == 1 ]]; then
+    echo "  skip  (ordinary entry namespace fixture unqualified in stub mode)"
+else
+    cat > "$T/ordinary-entry-probe.py" <<'PYCODE'
+import errno
+import json
+import os
+from pathlib import Path
+import select
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+
+LIBEXEC = Path("/usr/libexec")
+CLIENT = LIBEXEC / "oc-sandbox/ordinary-client"
+NAMESPACES = ("user", "mnt", "pid")
+BASH = "/usr/bin/bash"
+MOUNT = "/usr/bin/mount"
+UMOUNT = "/usr/bin/umount"
+PYTHON = "/usr/bin/python3"
+
+STUB = """#!/usr/bin/python3 -I
+import json
+import os
+from pathlib import Path
+import sys
+
+def identity(value):
+    return value.st_dev, value.st_ino
+
+assert Path("/proc/self/environ").read_bytes() == b""
+null = identity(os.stat("/dev/null"))
+assert all(identity(os.fstat(fd)) == null for fd in (0, 1, 2))
+assert os.read(0, 32) == b""
+for fd in (1, 2):
+    assert os.write(fd, b"fixture output") == len(b"fixture output")
+with Path({sentinel!r}).open("x", encoding="ascii") as receipt:
+    json.dump([os.getpid(), os.getcwd(), [os.fsencode(arg).hex() for arg in sys.argv[1:]]], receipt)
+raise SystemExit(41 if sys.argv[1:] == ["--invalid"] else 0)
+"""
+
+
+def identity(file):
+    state = file.lstat()
+    return state.st_dev, state.st_ino, state.st_mode
+
+
+def outside_view():
+    directory = identity(LIBEXEC)
+    assert stat.S_ISDIR(directory[2])
+    try:
+        client = identity(CLIENT)
+    except FileNotFoundError:
+        client = None
+    return directory, client
+
+
+def namespaces():
+    return tuple(os.readlink(f"/proc/self/ns/{name}") for name in NAMESPACES)
+
+
+def mount_rows():
+    for row in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        head, _ = row.split(b" - ", 1)
+        yield head.split()
+
+
+def require_private_mounts():
+    for row in mount_rows():
+        assert all(not field.startswith((b"shared:", b"master:", b"propagate_from:")) for field in row[6:])
+
+
+def require_readonly_view(source):
+    assert identity(source) == identity(LIBEXEC)
+    assert any(row[4] == os.fsencode(LIBEXEC) and b"ro" in row[5].split(b",") for row in mount_rows())
+    try:
+        with (LIBEXEC / "ordinary-entry-canary").open("xb"):
+            pass
+    except OSError as error:
+        assert error.errno == errno.EROFS
+    else:
+        (LIBEXEC / "ordinary-entry-canary").unlink()
+        raise AssertionError("ordinary entry fixture view is writable")
+
+
+def hostile_environment(case):
+    marker = case / "hook-ran"
+    touch = f"/usr/bin/touch -- {shlex.quote(str(marker))}"
+    hook = case / "hook"
+    hook.write_text(touch + "\n", encoding="ascii")
+    decoys = case / "decoys"
+    decoys.mkdir()
+    for name in ("oc-sandbox", "ordinary-client", "podman", "systemctl"):
+        decoy = decoys / name
+        decoy.write_text(f"#!/usr/bin/bash\n{touch}\n", encoding="ascii")
+        decoy.chmod(0o755)
+    function = "() { " + touch + "; }"
+    for command, variables in (
+        ([BASH, "-c", ":"], {"BASH_ENV": str(hook)}),
+        ([BASH, "-c", "exec"], {"BASH_FUNC_exec%%": function}),
+        ([str(decoys / "ordinary-client")], {}),
+    ):
+        subprocess.run(command, env=variables, check=True, timeout=2)
+        assert marker.is_file()
+        marker.unlink()
+    return marker, {
+        "BASH_ENV": str(hook), "ENV": str(hook), "BASH_FUNC_exec%%": function,
+        "SHELLOPTS": "xtrace:noclobber:noexec:posix", "BASHOPTS": "extdebug:expand_aliases",
+        "PS4": "$(" + touch + ") ", "POSIXLY_CORRECT": "1", "IFS": "x", "CDPATH": str(decoys),
+        "HOME": str(case / "absent-home"), "XDG_CONFIG_HOME": str(case / "absent-xdg"),
+        "PWD": str(decoys), "PATH": str(decoys),
+    }
+
+
+def close_stdio():
+    for descriptor in (0, 1, 2):
+        os.close(descriptor)
+
+
+def check_exec(case, argv, *, status, sentinel, client_present, closed=False):
+    marker, environment = hostile_environment(case)
+    cwd = case / "cwd"
+    cwd.mkdir()
+    with subprocess.Popen(
+        [str(case / "oc-sandbox"), *argv], cwd=cwd, env=environment,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        preexec_fn=close_stdio if closed else None,
+    ) as child:
+        try:
+            stdout, stderr = child.communicate(b"fixture input", timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate(timeout=2)
+            raise
+        assert child.returncode == status and stdout == stderr == b""
+        assert not marker.exists()
+        if client_present:
+            expected = [child.pid, str(cwd), [os.fsencode(arg).hex() for arg in argv]]
+            assert json.loads(sentinel.read_bytes()) == expected
+            sentinel.unlink()
+        else:
+            assert not sentinel.exists()
+
+
+def run_inside(case, source, outside, client_present):
+    assert os.getpid() == 1
+    inside = namespaces()
+    assert all(outer != inner for outer, inner in zip(outside, inside, strict=True))
+    assert os.readlink("/proc/1/ns/pid") == inside[2]
+    assert stat.S_ISDIR(identity(LIBEXEC)[2])
+    subprocess.run([MOUNT, "--make-rprivate", "/"], check=True, timeout=2)
+    require_private_mounts()
+    subprocess.run([MOUNT, "--bind", str(source), str(LIBEXEC)], check=True, timeout=2)
+    try:
+        subprocess.run([MOUNT, "-o", "remount,bind,ro", str(LIBEXEC)], check=True, timeout=2)
+        require_readonly_view(source)
+        if client_present:
+            assert identity(CLIENT) == identity(source / CLIENT.relative_to(LIBEXEC))
+            cases = (
+                ([], 0, False), (["--no-mini"], 0, False),
+                (["--mini"], 0, True), (["--provider", "claude/work"], 0, False),
+                (["-c", "-a", "--", "", "*", "two words", "x\ny"], 0, False),
+                (["--invalid"], 41, False),
+            )
+        else:
+            assert not os.path.lexists(CLIENT)
+            cases = (([], 127, False),)
+        for index, (argv, status, closed) in enumerate(cases):
+            run = case / f"call-{index}"
+            run.mkdir()
+            shutil.copy2(case / "oc-sandbox", run / "oc-sandbox")
+            # Each namespace exposes exactly one fixed client. Its baked sentinel is consumed between cases.
+            check_exec(run, argv, status=status, sentinel=case / "client-receipt",
+                       client_present=client_present, closed=closed)
+    finally:
+        subprocess.run([UMOUNT, str(LIBEXEC)], check=True, timeout=2)
+
+
+def run_case(scratch, entry, *, client_present):
+    case = scratch / ("present" if client_present else "absent")
+    case.mkdir()
+    source = case / "libexec"
+    source.mkdir()
+    shutil.copy2(entry, case / "oc-sandbox")
+    if client_present:
+        client = source / CLIENT.relative_to(LIBEXEC)
+        client.parent.mkdir()
+        client.write_text(STUB.format(sentinel=str(case / "client-receipt")), encoding="ascii")
+        client.chmod(0o755)
+    pinned_view = outside_view()
+    owner = subprocess.Popen([
+        "/usr/bin/unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork",
+        "--kill-child=SIGKILL", "--mount-proc", PYTHON, "-I", __file__,
+        str(case), str(source), str(int(client_present)), *namespaces(),
+    ], env={"PATH": "/usr/bin:/bin"})
+    try:
+        with os.fdopen(os.pidfd_open(owner.pid), "rb") as handle:
+            exit_poll = select.poll()
+            exit_poll.register(handle, select.POLLIN)
+            status = owner.wait(timeout=20)
+            ((descriptor, flags),) = exit_poll.poll(0)
+            assert descriptor == handle.fileno() and flags in (select.POLLIN, select.POLLIN | select.POLLHUP)
+        assert status == 0
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=3)
+        assert outside_view() == pinned_view
+
+
+if len(sys.argv) == 3:
+    scratch = Path(sys.argv[1]) / "ordinary-entry"
+    scratch.mkdir()
+    entry = Path(sys.argv[2])
+    run_case(scratch, entry, client_present=True)
+    run_case(scratch, entry, client_present=False)
+else:
+    run_inside(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4:], sys.argv[3] == "1")
+PYCODE
+    check "ordinary entry isolates native exec, argv, stdio and refusal" \
+        /usr/bin/python3 -I "$T/ordinary-entry-probe.py" "$T" "$ordinary_entry"
+fi
+
+# ================================================================================================
 echo "host Python invocation (source audit)"
 # The launcher inherits the caller's directory and PATH, and an agent can influence both. Every host
 # Python call must name the system interpreter by absolute path and pass isolated mode where it is
@@ -56,6 +364,7 @@ ISOLATED = r"(?:-I|-IB)"
 DISPATCH = '"$HOST_DISPATCH"'
 BINDING = "readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec"
 DISPATCH_PATH = "PATH=/usr/bin:/bin"
+CLIENT_TIMEOUT = "/usr/bin/timeout --kill-after=1s 14s"
 MENTION = re.compile(r"python[0-9.]*(?![\w-])")
 NAME = re.compile(r"python[0-9.]*")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\S*")
@@ -85,6 +394,9 @@ def command_prefix(before):
     dispatched = bool(words) and words[-1] == DISPATCH
     if dispatched:
         words.pop()
+        timeout = CLIENT_TIMEOUT.split()
+        if words[-len(timeout):] == timeout:
+            del words[-len(timeout):]
         if not words or words[-1] != DISPATCH_PATH:
             return True, "dispatcher runs without the fixed search path"
         words.pop()
@@ -123,13 +435,15 @@ def audit(text):
         if "HOST_DISPATCH" in rest:
             defined.append((scope, number, line))
         if DISPATCH in line:
-            used.append((number, line))
+            used.append((scope, number, line))
     bound = len(defined) == 1 and defined[0][0] == "" and defined[0][2].strip() == BINDING
     if (defined or used) and not bound:
-        number, line = (defined[0][1:] if defined else used[0])
+        number, line = (defined[0][1:] if defined else used[0][1:])
         report(number, line, "dispatcher is not bound once, read-only, to its installed path")
-    approved = re.compile(re.escape(f"{DISPATCH_PATH} {DISPATCH} {INTERPRETER} ") + ISOLATED + r"(\s|$)")
-    for number, line in used:
+    approved = re.compile(re.escape(DISPATCH_PATH) + r"\s+(?:" + re.escape(CLIENT_TIMEOUT) +
+                          r"\s+)?" + re.escape(DISPATCH) + r"\s+" + re.escape(INTERPRETER) +
+                          r"\s+" + ISOLATED + r"(\s|$)")
+    for _, number, line in used:
         if len(approved.findall(line)) != line.count(DISPATCH):
             report(number, line, "dispatcher is used for something other than an isolated host Python call")
 
@@ -432,6 +746,7 @@ cat > "$T/check-init-tree.sh" <<EOF
 set -euo pipefail
 $(host_input_functions)
 $(fn ensure_postgres)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 PG_INIT=$T/pg-init
 PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PGSECRET=oc-pg-password
 die() { echo "\$*"; exit 2; }
@@ -456,9 +771,11 @@ $(host_input_functions)
 $(pg_secret_functions)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 $(grep "^cstate()" "$SCRIPT")
 log() { echo "==> \$*"; }
 sleep() { :; }
+pm_pod() { pm "\$@"; }
 pm() {
   printf '%s\0' "\$@" >> $T/argv.log; printf '\n' >> $T/argv.log
   case "\$1 \${2:-}" in
@@ -547,16 +864,28 @@ check 'unverified password on first start fails before creating the data volume 
   ! grep -qE '^(secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
 check 'unverified password on first start prevents setup' test "$rc" -ne 0
 : > "$T/argv.log"
-FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img" \
+FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:seccomp-stub-core0" \
   FAKE_SECRET_LIST="$pg_fixture_id \"oc-pg-password\"" FAKE_SECRET_INSPECT="$pg_fixture_id \"oc-pg-password\" 0 \"\"" \
   bash "$T/pg.sh" > "$T/pg.out" 2>&1; rc=$?
 check 'a matching running Postgres does not preflight its unused bootstrap password' test "$rc" -eq 0
 check 'a matching running Postgres keeps its unused bootstrap password and container' \
   ! grep -qE '^(rm |stop |run |secret create .* oc-pg-password )' <(tr '\000' ' ' < "$T/argv.log")
+# A server started before this profile and core limit, or under another profile, is not reused.
+for pg_hardening in h1 seccomp-ffffffffffffffffffffffffffffffff-core0; do
+  : > "$T/argv.log"
+  FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:$pg_hardening" \
+    bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
+  check "Postgres under another profile ($pg_hardening) is set up again" test "$rc" -eq 0
+  check "Postgres under another profile ($pg_hardening) is removed" \
+    grep -qx 'rm -f oc-postgres ' <(tr '\000' ' ' < "$T/argv.log")
+  check "Postgres under another profile ($pg_hardening) restarts with the current label" \
+    grep -qF "run -d --name oc-postgres --pod oc --label oc.pg=v3:scram:$pg_fixture_sig:img:seccomp-stub-core0 " \
+    <(tr '\000' ' ' < "$T/argv.log")
+done
 
 for fault in FAKE_PG_INSPECT_FAIL=1 FAKE_PG_EXISTS_RC=125 FAKE_VOLUME_EXISTS_RC=125 FAKE_VOLUME_INSPECT_FAIL=1; do
   : > "$T/argv.log"
-  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img" \
+  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:seccomp-stub-core0" \
     bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
   check "uncertain Postgres state ($fault) refuses setup" test "$rc" -ne 0
   check "uncertain Postgres state ($fault) leaves the running server and storage intact" \
@@ -576,8 +905,10 @@ $(host_input_functions)
 $(pg_secret_functions)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
+ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 $(grep "^cstate()" "$SCRIPT")
 log() { :; }; sleep() { :; }
+pm_pod() { pm "\$@"; }
 pm() {
   case "\$1 \${2:-}" in
     "volume exists") return 0 ;;
@@ -1171,9 +1502,24 @@ check "race: at least one save was published or retained privately" \
 # distrobox-host-exec only log their arguments, and HOME is a scratch directory. A regression (an
 # argument that should be refused but is not) then deletes nothing real.
 mkdir -p "$T/stub" "$T/dhome"
+printf '%s' '{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read","keyctl"],"action":"SCMP_ACT_ALLOW"}]}' \
+  > "$T/seccomp-default.json"
 cat > "$T/stub/podman" <<EOF
 #!/bin/sh
+# The launcher's seccomp derivation asks for the host default profile; answer with a fixture, unlogged.
+if [ "\${0##*/}" = podman ] && [ "\$*" = 'info --format {{.Host.Security.SECCOMPProfilePath}}' ]; then
+  printf '%s\n' "$T/seccomp-default.json"; exit 0
+fi
+if [ "\${0##*/}" = podman ] && [ "\${1:-}" = --remote=false ]; then
+  printf '%s\n' 'host-local Podman' >> "$T/stub.log"
+  shift
+fi
 echo "\${0##*/} \$*" >> "$T/stub.log"
+if [ "\${0##*/}" = podman ] && [ -n "\${STUB_ROLLBACK:-}" ]; then
+  /usr/bin/python3 -IB "$REPO/tests/managed-launch-podman-fixture.py" "\$@"
+  rc=\$?
+  [ "\$rc" -eq 100 ] || exit "\$rc"
+fi
 list_volume_fixture() {
   mode=\$1 target=\${2:-}
   count=\$(grep -c '^podman volume ls -q\$' "$T/stub.log")
@@ -1214,7 +1560,12 @@ if [ -n "\${STUB_SETUP:-}" ]; then
     printf '%s\\n' "\$*" > "\$setup_dir/headless.args"
   fi
   case "\$1 \${2:-}" in
-    "pod ls") [ -s "\$setup_dir/builds" ] || exit 0;;
+    "pod ls")
+      case "\$*" in *--format\ json*) echo "[]"; exit 0;; esac
+      [ -s "\$setup_dir/builds" ] || exit 0;;
+    "pod inspect")
+      case "\$*" in *InfraContainerID*) echo "1111111111111111111111111111111111111111111111111111111111111111"; exit 0;; esac
+      exit 0;;
     "image inspect")
       case "\$4" in *RepoTags*) echo 1; exit 0;; esac
       name=\$5; record="\$setup_dir/images/\$name"
@@ -1226,7 +1577,14 @@ if [ -n "\${STUB_SETUP:-}" ]; then
         *) id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;; esac
       case "\$4" in *oc.hash*) printf '%s %s %s\n' "\$id" "\$hash" "\$epoch";; *) echo "\$id";; esac
       exit 0;;
-    "pod exists"|"container inspect") exit 1;;
+    "pod exists") exit 1;;
+    "container inspect")
+      case "\$*" in
+        *State.Pid*) echo "4242"; exit 0;;
+        *SandboxKey*) echo "/run/user/1000/netns/stub"; exit 0;;
+        *1111111111111111111111111111111111111111111111111111111111111111*) echo "running"; exit 0;;
+      esac
+      exit 1;;
     "pod create")
       if [ -n "\${STUB_HOLD_POD:-}" ]; then
         : > "\$setup_dir/entered"
@@ -1347,13 +1705,63 @@ if [[ $1 == /usr/bin/bash ]]; then
   fi
   exec "${args[@]}"
 fi
+if [[ -n ${STUB_ROLLBACK_STUB_PATH:-} ]]; then
+  export PATH="$STUB_ROLLBACK_STUB_PATH:/usr/bin:/bin"
+  if [[ $1 == timeout && ${2:-} == -k && ${3:-} == 5s &&
+        ${4:-} == 70s && ${5:-} == podman ]]; then
+    shift 5
+    exec podman "$@"
+  fi
+  if [[ $1 == /usr/bin/python3 && ${3:-} == */oc-launch-recovery.py &&
+        ${4:-} == run && ${STUB_ROLLBACK_DELAY_HOST:-} == 1 ]]; then
+    (
+      : > "$HOME/transport-dispatched"
+      for _ in {1..400}; do
+        if [[ -e $HOME/transport-continue ]]; then
+          "$@"
+          : > "$HOME/transport-finished"
+          exit
+        fi
+        sleep .02
+      done
+    ) </dev/null >/dev/null 2>&1 &
+    exit 124
+  fi
+fi
 case $1 in
-  cat|podman|systemctl|/usr/bin/python3) exec "$@" ;;
+  cat|env|podman|systemctl|/usr/bin/python3) exec "$@" ;;
   *) exit 1 ;;
 esac
 EOF
 chmod +x "$T/stub/distrobox-host-exec"
-stubbed() { env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/stub:$PATH" "$SCRIPT" "$@"; }
+write_dns_stub() {
+  local dst_tools=$1
+  mkdir -p "$dst_tools"
+  cat > "$dst_tools/oc_dns.py" <<PYEOF
+import os, sys
+cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
+with open(${T@Q} + "/stub.log", "a", encoding="utf-8") as fh:
+    fh.write("oc-dns " + " ".join(sys.argv[1:]) + "\n")
+if cmd == "ensure-route" and os.environ.get("STUB_DNS_ENSURE_FAIL") == "1":
+    raise SystemExit(1)
+if cmd == "teardown-route" and os.environ.get("STUB_DNS_TEARDOWN_FAIL") == "1":
+    raise SystemExit(1)
+if cmd == "ensure-route":
+    print("already-active")
+elif cmd == "teardown-route":
+    print("removed")
+PYEOF
+  chmod 0644 "$dst_tools/oc_dns.py"
+  printf '# stub route helper\n' > "$dst_tools/oc_dns_route.py"
+  chmod 0644 "$dst_tools/oc_dns_route.py"
+}
+mkdir -p "$T/stub-repo"
+cp -r "$REPO"/oc-*.py "$REPO"/oc_*/ "$REPO/README.md" "$REPO/tools" "$T/stub-repo/"
+cp "$SCRIPT" "$T/stub-repo/oc-sandbox"
+chmod +x "$T/stub-repo/oc-sandbox"
+write_dns_stub "$T/stub-repo/tools"
+STUB_SCRIPT="$T/stub-repo/oc-sandbox"
+stubbed() { env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/stub:$PATH" "$STUB_SCRIPT" "$@"; }
 seed_default_binding() {  # known fake installation used by deletion tests
   local state="$T/dhome/.local/share/oc-sandbox" directory="$T/dhome/.config/systemd/user/.oc-sandbox"
   (umask 077; mkdir -p "$directory"; printf '%s\n%s\n' "$state" "$state/bridge-stage" > "$directory/binding")
@@ -1399,14 +1807,15 @@ echo "host state outside the sandbox (stubbed)"
 # PATH cannot replace it. Runs that model a distrobox use a scratch copy of the launcher that differs
 # only in that one binding, which points at the stand-in dispatcher.
 mkdir "$T/fixture-launcher"
-cp -r "$REPO"/oc-*.py "$REPO"/oc_*/ "$REPO/README.md" "$T/fixture-launcher/"
+cp -r "$REPO"/oc-*.py "$REPO"/oc_*/ "$REPO/README.md" "$REPO/tools" "$T/fixture-launcher/"
+write_dns_stub "$T/fixture-launcher/tools"
 sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISPATCH=$T/stub/distrobox-host-exec|" \
   "$SCRIPT" > "$T/fixture-launcher/oc-sandbox"
 chmod +x "$T/fixture-launcher/oc-sandbox"
 check "distrobox fixture launcher differs from the launcher only in the dispatcher binding" \
   test "$(diff "$SCRIPT" "$T/fixture-launcher/oc-sandbox" | grep -c '^[<>]')" = 2
 pathrun() {  # VAR=value... -- script-args...: stderr+rc of a stubbed run with these variables
-  local envs=() rc=0 out next_setting=$1 default_binding=1 option launcher=$SCRIPT
+  local envs=() rc=0 out next_setting=$1 default_binding=1 option launcher=$STUB_SCRIPT
   while [[ $next_setting != -- ]]; do
     envs+=("$next_setting")
     case $next_setting in HOME=*|XDG_DATA_HOME=*) default_binding=0 ;; esac
@@ -1819,6 +2228,28 @@ check 'a secret naming the target ID blocks deletion' ! grep -q '^podman secret 
 check 'ambiguous secret ID retains state for retry' grep -qx 'rc=1' <<<"$out"
 
 echo "shared setup and teardown barrier (Podman stubbed; scratch HOME)"
+LIFE_REPO=$(mktemp -d /tmp/oc-life-sec.XXXXXX) || exit 2
+cp "$SCRIPT" "$LIFE_REPO/oc-sandbox"
+chmod +x "$LIFE_REPO/oc-sandbox"
+cp "$REPO"/oc-*.py "$LIFE_REPO/"
+mkdir -p "$LIFE_REPO/tools"
+cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$LIFE_REPO/tools/"
+write_dns_stub "$LIFE_REPO/tools"
+python3 -B - "$LIFE_REPO/tools/oc_net.py" "$T/stub/podman" <<'PYCODE'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+text = text.replace('PODMAN_BIN = "/usr/bin/podman"', f'PODMAN_BIN = {sys.argv[2]!r}', 1)
+text = text.replace('CLEAN_ENV_KEYS = (', 'CLEAN_ENV_KEYS = ("STUB_ROLLBACK", "STUB_SETUP", ', 1)
+text = text.replace(
+    'def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:',
+    'def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:\n    return 0\n\ndef _orig_cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:',
+    1,
+)
+p.write_text(text)
+PYCODE
+LIFE_SCRIPT="$LIFE_REPO/oc-sandbox"
 LHOME=$T/lifecycle/home LSTATE=$T/lifecycle/home/.local/share/oc-sandbox
 mkdir -p "$T/lifecycle/images" "$T/lifecycle/runtime" "$LHOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$LSTATE/policy"
 # Seed only the scratch policy marker, so these tests never invoke host SELinux tools.
@@ -1832,8 +2263,8 @@ life_run() {
     STUB_SETUP=1 "$@"
 }
 : > "$T/lifecycle/builds"; : > "$T/stub.log"
-life_run timeout 30 "$SCRIPT" -n -i first -K > "$T/lifecycle/first.out" 2>&1 </dev/null & P1=$!
-life_run timeout 30 "$SCRIPT" -n -i second -K > "$T/lifecycle/second.out" 2>&1 </dev/null & P2=$!
+life_run timeout 30 "$LIFE_SCRIPT" -n -i first -K > "$T/lifecycle/first.out" 2>&1 </dev/null & P1=$!
+life_run timeout 30 "$LIFE_SCRIPT" -n -i second -K > "$T/lifecycle/second.out" 2>&1 </dev/null & P2=$!
 r1=0; wait "$P1" || r1=$?; r2=0; wait "$P2" || r2=$?
 check "two scratch setups complete" test "$r1:$r2" = 0:0
 check "agent image built once across concurrent setups" test "$(grep -c '^oc-agent$' "$T/lifecycle/builds")" = 1
@@ -1841,29 +2272,29 @@ check "chromium image built once across concurrent setups" test "$(grep -c '^oc-
 check "keep skips update containers" ! grep -q 'oc-opencode-update' "$T/stub.log"
 check "waiting setup names the holder" grep -qE 'Waiting for setup \(pid=[0-9]+ instance=(first|second)\)' "$T/lifecycle/first.out" "$T/lifecycle/second.out"
 : > "$T/stub.log"
-life_run env -u OC_OPENCODE_VERSION timeout 30 "$SCRIPT" -n -i baked-default -K > "$T/lifecycle/baked.out" 2>&1 </dev/null
+life_run env -u OC_OPENCODE_VERSION timeout 30 "$LIFE_SCRIPT" -n -i baked-default -K > "$T/lifecycle/baked.out" 2>&1 </dev/null
 rc=$?
 check "default baked mode skips update containers" sh -c \
   "[ '$rc' -eq 0 ] && ! grep -q 'oc-opencode-update' '$T/stub.log' && ! grep -q 'warning: image' '$T/lifecycle/baked.out'"
 printf '%s\n' "$(( $(date -u +%s) - 20 * 86400 ))" > "$T/lifecycle/images/oc-chromium.epoch"
-life_run env -u OC_OPENCODE_VERSION timeout 30 "$SCRIPT" -n -i stale-chrome -K > "$T/lifecycle/stale.out" 2>&1 </dev/null
+life_run env -u OC_OPENCODE_VERSION timeout 30 "$LIFE_SCRIPT" -n -i stale-chrome -K > "$T/lifecycle/stale.out" 2>&1 </dev/null
 rc=$?
 check "stale Chromium image emits age warning with -r guidance" sh -c \
   "[ '$rc' -eq 0 ] && grep -q \"warning: image 'oc-chromium' is 20 days old\" '$T/lifecycle/stale.out' && grep -q 'oc-sandbox -r' '$T/lifecycle/stale.out'"
 printf '%s\n' "$(date -u +%s)" > "$T/lifecycle/images/oc-chromium.epoch"
 for mode in '' invalid; do
   : > "$T/stub.log"
-  life_run env OC_CHROMIUM_MODE="$mode" "$SCRIPT" -n -i invalid-mode > "$T/lifecycle/chrome-mode.out" 2>&1
+  life_run env OC_CHROMIUM_MODE="$mode" "$LIFE_SCRIPT" -n -i invalid-mode > "$T/lifecycle/chrome-mode.out" 2>&1
   rc=$?
   check "invalid Chromium mode ($mode) is refused before Podman" sh -c \
     "[ '$rc' -eq 2 ] && grep -q 'OC_CHROMIUM_MODE must be' '$T/lifecycle/chrome-mode.out' && [ ! -s '$T/stub.log' ]"
 done
-life_run env WAYLAND_DISPLAY=unused-socket "$SCRIPT" -n -i wayland-default > "$T/lifecycle/default.out" 2>&1
+life_run env WAYLAND_DISPLAY=unused-socket "$LIFE_SCRIPT" -n -i wayland-default > "$T/lifecycle/default.out" 2>&1
 rc=$?
 check "default Chromium still requires a Wayland socket" sh -c \
   "[ '$rc' -ne 0 ] && grep -q 'No Wayland socket' '$T/lifecycle/default.out'"
 : > "$T/lifecycle/headless.args"
-life_run env OC_CHROMIUM_MODE=headless WAYLAND_DISPLAY=unused-socket timeout 30 "$SCRIPT" -n -i headless \
+life_run env OC_CHROMIUM_MODE=headless WAYLAND_DISPLAY=unused-socket timeout 30 "$LIFE_SCRIPT" -n -i headless \
   > "$T/lifecycle/headless.out" 2>&1
 rc=$?
 check "headless setup succeeds without a Wayland socket or -K" test "$rc" -eq 0
@@ -1874,10 +2305,10 @@ check "headless Chromium uses no display or physical keys" sh -c '
 ' fixture "$browser_args"
 setup_inode=$(stat -c '%d:%i' "$LSTATE/setup.lock" 2>/dev/null || true)
 life_inode=$(stat -c '%d:%i' "$LSTATE/lifecycle.lock" 2>/dev/null || true)
-life_run env STUB_HOLD_POD=1 timeout 30 "$SCRIPT" -n -i third -K > "$T/lifecycle/third.out" 2>&1 </dev/null & P3=$!
+life_run env STUB_HOLD_POD=1 timeout 30 "$LIFE_SCRIPT" -n -i third -K > "$T/lifecycle/third.out" 2>&1 </dev/null & P3=$!
 for _ in $(seq 1 200); do [[ -e $T/lifecycle/entered ]] && break; sleep .02; done
 check "setup reached per-instance pod creation" test -e "$T/lifecycle/entered"
-life_run env STUB_DELETE_SIGNAL=1 timeout 30 "$SCRIPT" -d -a -y > "$T/lifecycle/delete.out" 2>&1 </dev/null & P4=$!
+life_run env STUB_DELETE_SIGNAL=1 timeout 30 "$LIFE_SCRIPT" -d -a -y > "$T/lifecycle/delete.out" 2>&1 </dev/null & P4=$!
 sleep .4
 check "global teardown waits while instance creation is active" test ! -e "$T/lifecycle/deleted"
 touch "$T/lifecycle/release"
@@ -1887,6 +2318,336 @@ check "teardown proceeds after instance creation" test -e "$T/lifecycle/deleted"
 check "setup lock inode survives global teardown" test "$setup_inode" = "$(stat -c '%d:%i' "$LSTATE/setup.lock" 2>/dev/null || true)"
 check "lifecycle lock inode survives global teardown" test "$life_inode" = "$(stat -c '%d:%i' "$LSTATE/lifecycle.lock" 2>/dev/null || true)"
 kill "$LSOCK" 2>/dev/null || true; wait "$LSOCK" 2>/dev/null || true
+rm -rf "$LIFE_REPO"
+
+echo "new pod rollback on failed managed launch (Podman stubbed; scratch HOME)"
+MANAGED_REPO=$(mktemp -d /tmp/oc-managed-launch.XXXXXX) || exit 2
+sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISPATCH=$T/stub/distrobox-host-exec|" \
+  "$SCRIPT" > "$MANAGED_REPO/oc-sandbox"
+chmod +x "$MANAGED_REPO/oc-sandbox"
+cp "$REPO"/oc-*.py "$MANAGED_REPO/"
+mkdir -p "$MANAGED_REPO/tools"
+cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$MANAGED_REPO/tools/"
+write_dns_stub "$MANAGED_REPO/tools"
+python3 -B - "$MANAGED_REPO/tools/oc_net.py" "$T/stub/podman" <<'PYCODE'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+text = text.replace('PODMAN_BIN = "/usr/bin/podman"', f'PODMAN_BIN = {sys.argv[2]!r}', 1)
+text = text.replace('CLEAN_ENV_KEYS = (', 'CLEAN_ENV_KEYS = ("STUB_ROLLBACK", "STUB_SETUP", ', 1)
+text = text.replace(
+    'def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:',
+    'def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:\n    return 0\n\ndef _orig_cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:',
+    1,
+)
+p.write_text(text)
+PYCODE
+if [[ -f $MANAGED_REPO/oc-launch-recovery.py ]]; then
+  python3 -B - "$MANAGED_REPO/oc-launch-recovery.py" "$T/stub/podman" <<'PYCODE'
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1])
+code = source.read_text()
+pin = f"\ndef _trusted_podman():\n    return {sys.argv[2]!r}\n\n"
+fault = """
+if os.environ.get("STUB_ANCESTOR_SYNC_FAILURE") == "1":
+    real_sync = os.fsync
+
+    def fixture_sync(fd):
+        if os.readlink(f"/proc/self/fd/{fd}").endswith("/.local/share"):
+            raise OSError("fixture ancestor sync failure")
+        real_sync(fd)
+
+    os.fsync = fixture_sync
+
+"""
+source.write_text(code.replace('if __name__ == "__main__":', pin + fault + 'if __name__ == "__main__":'))
+PYCODE
+fi
+cat > "$MANAGED_REPO/oc-openai-session.py" <<'PYCODE'
+import json, os, pathlib, signal, sys, time
+
+home = pathlib.Path(os.environ["HOME"])
+(home / "launcher-pid").write_text(str(os.getppid()))
+mode = (home / "rollback-mode").read_text().strip()
+with os.fdopen(3, "rb") as owner:
+    json.loads(owner.readline())
+    if mode == "early-failure":
+        sys.exit(19)
+    os.write(4, b"ADMITTED\n")
+    placement = owner.readline()
+    if not placement:
+        sys.exit(19)
+    (home / "placement-arrived").write_bytes(placement)
+    if mode == "ambiguous":
+        sys.exit(19)
+    if mode == "guard-lost":
+        lock = home / ".local/share/oc-sandbox/worktrees/default.lock"
+        guard = int(lock.read_text().split("guard=", 1)[1].strip())
+        try:
+            pidfd = os.pidfd_open(guard)
+        except ProcessLookupError:
+            pass  # Previous launchers release this guard before reaching the fixture.
+        else:
+            try:
+                process = pathlib.Path(f"/proc/{guard}")
+                parent = int((process / "stat").read_text().rpartition(") ")[2].split()[1])
+                command = (process / "cmdline").read_bytes().split(b"\0")
+                if (parent == os.getppid() and b"worktree" in command
+                        and os.fsencode(pathlib.Path(__file__).with_name("oc-setup-lock.py")) in command):
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            finally:
+                os.close(pidfd)
+    if mode == "created":
+        os.write(4, b"CREATED\n")
+        os.close(4)
+        time.sleep(.25)
+        sys.exit(23)
+    child_failure = b"FAILED_SAFE\n" if mode != "malformed" else b"FAILED_SAFE\nEXTRA"
+    os.write(4, child_failure)
+    os.close(4)
+    owner.read()
+    print("fixture: session lock failure after placement", file=sys.stderr)
+    sys.exit(19)
+PYCODE
+
+rollback_case() {
+  local name=$1 mode=$2 rc=0; shift 2
+  local -a transport=()
+  if [[ -n ${STUB_ROLLBACK_PATH_TRAP:-} ]]; then
+    transport=(PATH="$T/rollback-path-trap:$T/stub:$PATH" STUB_SETUP_PODMAN="$T/stub/podman")
+  fi
+  if [[ -n ${STUB_ROLLBACK_DELAY_HOST:-} ]]; then
+    transport=(CONTAINER_ID=fixture STUB_ROLLBACK_STUB_PATH="$T/stub")
+  fi
+  local scratch="$T/managed-homes/$name" state="$T/managed-homes/$name/.local/share/oc-sandbox"
+  mkdir -p "$scratch/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$state/policy" "$scratch/.config/oc-sandbox"
+  sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16 > "$state/policy/installed"
+  printf '# Fixture enables managed launch without a provider flag.\n' > "$scratch/.config/oc-sandbox/providers.toml"
+  printf '%s\n' "$mode" > "$scratch/rollback-mode"
+  : > "$T/stub.log"
+  life_run env HOME="$scratch" STUB_ROLLBACK=1 OC_CHROMIUM_MODE=headless "${transport[@]}" \
+    OC_PG_IMAGE=fixture OC_PG_USER=fixture OC_PG_PASSWORD=fixture OC_PG_DB=fixture OC_PG_INIT_DIR=/nonexistent \
+    timeout 35 "$MANAGED_REPO/oc-sandbox" "$@" > "$scratch/launch.out" 2>&1 </dev/null || rc=$?
+  printf '%s\n' "$rc" > "$scratch/launch.rc"
+}
+
+rollback_case safe safe
+safe_home=$T/managed-homes/safe
+check 'managed failure reaches accepted placement' test -s "$safe_home/placement-arrived"
+check 'managed failure keeps the broker exit status' grep -qx 19 "$safe_home/launch.rc"
+check 'managed pre-create broker failure retires the new pod and Chromium' test ! -e "$safe_home/stub-pods/oc.json"
+check 'fresh rollback selects Chromium by full ID and launch token' grep -Eq \
+  '^podman rm -f --filter id=\^([0-9a-f]{64})\$ --filter label=oc.launch=[0-9a-f]{32}$' "$T/stub.log"
+check 'fresh rollback removes only the full-ID pod without force' grep -Eq '^podman pod rm -- [0-9a-f]{64}$' "$T/stub.log"
+check 'fresh rollback preserves storage and secrets' ! grep -Eq '^podman (volume|secret|image) rm' "$T/stub.log"
+check 'fresh rollback confirms exact absence on host-local Podman' grep -Eq '^podman pod exists -- [0-9a-f]{64}$' "$T/stub.log"
+check 'fresh rollback clears the recovery receipt after exact absence' \
+  test ! -e "$safe_home/.local/share/oc-sandbox/worktrees/default.launch-rollback"
+
+rollback_case sidecar safe -D
+sidecar_home=$T/managed-homes/sidecar
+check 'managed failure retires the new pod with Chromium and DinD' test ! -e "$sidecar_home/stub-pods/oc.json"
+check 'each newly created sidecar gets its own verified removal' test "$(grep -c '^podman rm -f --filter id=' "$T/stub.log")" -eq 2
+
+rollback_case chromium chromium-failed
+chrome_home=$T/managed-homes/chromium
+check 'Chromium setup failure never delivers placement' test ! -e "$chrome_home/placement-arrived"
+check 'Chromium setup failure keeps the Podman exit status' grep -qx 125 "$chrome_home/launch.rc"
+check 'Chromium setup failure retires its partially created pod' test ! -e "$chrome_home/stub-pods/oc.json"
+
+for mode in ambiguous malformed foreign collision guard-lost; do
+  rollback_case "$mode" "$mode"
+  fixture_home=$T/managed-homes/$mode
+  check "managed failure retains the pod on $mode" test -e "$fixture_home/stub-pods/oc.json"
+  check "managed failure does not attempt removal on $mode" ! grep -Eq '^podman (rm|pod rm)' "$T/stub.log"
+  check "managed failure reports incomplete cleanup on $mode" grep -Fq 'Managed launch cleanup incomplete' "$fixture_home/launch.out"
+done
+
+rollback_case remove-failed remove-failed
+failed_home=$T/managed-homes/remove-failed
+check 'cleanup removal failure and second signal preserve broker status' grep -qx 19 "$failed_home/launch.rc"
+check 'failed removal and second signal preserve the labelled pod' test -e "$failed_home/stub-pods/oc.json"
+check 'failed removal and second signal still report incomplete cleanup' \
+  grep -Fq 'Managed launch cleanup incomplete' "$failed_home/launch.out"
+
+rollback_case inspect inspect-failed
+inspect_home=$T/managed-homes/inspect
+inspect_hold=$inspect_home/.local/share/oc-sandbox/worktrees/default.launch-rollback
+check 'failed post-create inspection retains the durable pre-create intent' test -s "$inspect_hold"
+check 'failed inspection makes no cleanup mutation' ! grep -Eq '^podman (rm|pod rm)' "$T/stub.log"
+rollback_case inspect safe
+check 'relaunch with an unresolved pre-create intent refuses setup' \
+  grep -Fq 'unresolved managed launch recovery' "$inspect_home/launch.out"
+check 'relaunch with a recovery intent performs no pod create' ! grep -Fq 'podman pod create' "$T/stub.log"
+rollback_case inspect empty-inventory -d -a -y
+check 'global teardown respects the receipt with an omitted Podman row' \
+  grep -Fq 'unresolved managed launch recovery' "$inspect_home/launch.out"
+check 'global teardown keeps a receipt despite empty inventory' test -s "$inspect_hold"
+check 'global teardown refuses before disarm or Podman mutation' \
+  ! grep -Eq '^systemctl|^podman (pod rm|volume rm|secret rm|rmi)' "$T/stub.log"
+printf '%s\n' malformed > "$inspect_hold"
+rollback_case inspect empty-inventory -d -a -y
+check 'global teardown refuses on a malformed receipt' \
+  grep -Fq 'unresolved managed launch recovery' "$inspect_home/launch.out"
+check 'global teardown retains malformed recovery evidence' grep -qx malformed "$inspect_hold"
+
+rollback_case partial partial -p
+partial_home=$T/managed-homes/partial
+check 'partial rollback keeps the original broker status' grep -qx 19 "$partial_home/launch.rc"
+check 'partial rollback removes only Chromium before Postgres fails' \
+  grep -q 'oc-postgres' "$partial_home/stub-pods/oc.json"
+check 'partial rollback no longer has a Chromium member' \
+  ! grep -q 'oc-chromium' "$partial_home/stub-pods/oc.json"
+check 'completed removal failure retains the recovery hold' \
+  test -s "$partial_home/.local/share/oc-sandbox/worktrees/default.launch-rollback"
+rollback_case partial safe -i default -d -y
+check 'named teardown respects the partial rollback hold' \
+  grep -Fq 'unresolved managed launch recovery' "$partial_home/launch.out"
+
+mkdir "$T/rollback-path-trap"
+cat > "$T/rollback-path-trap/podman" <<'EOF'
+#!/usr/bin/bash
+if [[ ${1:-} == --remote=false ]]; then
+  touch "$HOME/path-cleanup-invoked"
+  exit 87
+fi
+exec "$STUB_SETUP_PODMAN" "$@"
+EOF
+chmod +x "$T/rollback-path-trap/podman"
+STUB_ROLLBACK_PATH_TRAP=1 rollback_case pinned-path retained-pod
+pinned_home=$T/managed-homes/pinned-path
+check 'cleanup uses verified host Podman despite a conflicting PATH entry'   test -s "$pinned_home/placement-arrived" -a -e "$pinned_home/pod-remove-attempted"     -a ! -e "$pinned_home/path-cleanup-invoked"
+check 'pinned Podman reports a surviving full ID and preserves the recovery hold'   test -s "$pinned_home/.local/share/oc-sandbox/worktrees/default.launch-rollback"
+
+rollback_case retained retained-pod
+retained_home=$T/managed-homes/retained
+check 'a surviving full ID retains recovery after reported pod removal success' \
+  test -s "$retained_home/.local/share/oc-sandbox/worktrees/default.launch-rollback"
+
+STUB_ANCESTOR_SYNC_FAILURE=1 rollback_case ancestor safe
+ancestor_home=$T/managed-homes/ancestor
+check 'ancestor fsync failure prevents Podman pod create and cleanup'   ! grep -Eq '^podman (pod create|pod rm|rm -f --filter)' "$T/stub.log"
+check 'ancestor fault reaches receipt durability before creating a pod'   grep -Fq 'fixture ancestor sync failure' "$ancestor_home/launch.out"
+check 'ancestor fault leaves the new receipt directory in place'   test -d "$ancestor_home/.local/share/oc-sandbox/worktrees"
+rollback_case ancestor created
+check 'removing ancestor fault lets the same installation start' grep -qx 23 "$ancestor_home/launch.rc"
+check 'retry creates the pod and reaches CREATED after syncing the existing directories'   test -s "$ancestor_home/placement-arrived"
+
+group_home=$T/managed-homes/group
+mkdir -p "$group_home/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$group_home/.config/oc-sandbox"   "$group_home/.local/share/oc-sandbox/policy"
+sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16   > "$group_home/.local/share/oc-sandbox/policy/installed"
+touch "$group_home/.config/oc-sandbox/providers.toml"
+printf '%s\n' group-signal > "$group_home/rollback-mode"
+group_signal_rollback() {
+  life_run env HOME="$group_home" STUB_ROLLBACK=1 OC_CHROMIUM_MODE=headless     python3 -B - "$MANAGED_REPO/oc-sandbox" <<'PYCODE'
+import fcntl
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+home = Path(os.environ["HOME"])
+state = home / ".local/share/oc-sandbox"
+
+def wait_marker(marker, timeout):
+    deadline = time.monotonic() + timeout
+    while not (home / marker).exists() and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert (home / marker).exists(), f"missing {marker}"
+
+with (home / "launch.out").open("w") as log:
+    launch = subprocess.Popen([sys.argv[1]], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                              start_new_session=True)
+    launchers = [launch]
+    try:
+        wait_marker("chromium-started", 12)
+        os.killpg(launch.pid, signal.SIGTERM)
+        wait_marker("cleanup-started", 8)
+        for path in (state / "lifecycle.lock", state / "worktrees/default.lock"):
+            with path.open("rb") as guard:
+                try:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                raise RuntimeError(f"guard released during cleanup: {path.name}")
+        with (home / "same-launch.out").open("w") as same_log, (home / "other-launch.out").open("w") as other_log:
+            same = subprocess.Popen(
+                [sys.argv[1], "-n"], env={**os.environ, "STUB_SAME_INSTANCE": "1"},
+                stdin=subprocess.DEVNULL, stdout=same_log, stderr=same_log, start_new_session=True,
+            )
+            launchers.append(same)
+            other = subprocess.Popen(
+                [sys.argv[1], "-n", "-i", "parallel"], stdin=subprocess.DEVNULL,
+                stdout=other_log, stderr=other_log, start_new_session=True,
+            )
+            launchers.append(other)
+            deadline = time.monotonic() + 6
+            while "Waiting for worktree" not in (home / "same-launch.out").read_text():
+                assert same.poll() is None and time.monotonic() < deadline, "same launch did not wait for rollback"
+                time.sleep(.02)
+            wait_marker("other-create-attempt", max(0, deadline - time.monotonic()))
+            assert same.poll() is None
+            assert not (home / "same-create-attempt").exists()
+            assert (home / "stub-pods/oc.json").exists(), "rollback is no longer paused"
+            os.kill(launch.pid, signal.SIGTERM)
+            (home / "cleanup-continue").touch()
+            assert launch.wait(timeout=10) == 143
+            assert same.wait(timeout=10) == 38
+            assert other.wait(timeout=10) == 0
+            assert (home / "same-create-attempt").exists()
+            assert not (home / "stub-pods/oc.json").exists()
+            assert (home / "stub-pods/oc-parallel.json").exists()
+    finally:
+        for process in launchers:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+PYCODE
+}
+check 'public launches serialize by instance during group-signal rollback' group_signal_rollback
+
+STUB_ROLLBACK_DELAY_HOST=1 rollback_case delayed safe
+delayed_home=$T/managed-homes/delayed
+delayed_hold=$delayed_home/.local/share/oc-sandbox/worktrees/default.launch-rollback
+check 'timeout in distrobox leaves a dispatched host mutation and holds recovery' \
+  test -e "$delayed_home/transport-dispatched" -a -s "$delayed_hold"
+check 'timeout in distrobox retains original broker status' grep -qx 19 "$delayed_home/launch.rc"
+rollback_case delayed safe
+check 'late host mutation is fenced from new launches' \
+  grep -Fq 'unresolved managed launch recovery' "$delayed_home/launch.out"
+rollback_case delayed empty-inventory -d -a -y
+check 'late host mutation is fenced from global teardown' \
+  grep -Fq 'unresolved managed launch recovery' "$delayed_home/launch.out"
+touch "$delayed_home/transport-continue"
+for _ in {1..100}; do [[ -e $delayed_home/transport-finished ]] && break; sleep .02; done
+check 'a late host command cannot clear the hold on its own' \
+  test -e "$delayed_home/transport-finished" -a -s "$delayed_hold"
+
+LAUNCH_TOKEN=forged NEW_POD_CONFIRMED=1 MANAGED_QUIESCENT=1 MANAGED_FAILED_SAFE=1 \
+  PLACEMENT_SENT=1 MANAGED_PHASE_ERROR=forged rollback_case inherited early-failure
+check 'inherited phase state cannot dispatch pod mutation after admission failure' \
+  ! grep -Eq '^podman (pod create|pod rm|rm -f --filter)' "$T/stub.log"
+
+rollback_case created created
+created_home=$T/managed-homes/created
+check 'successful handoff keeps later worker exit status' grep -qx 23 "$created_home/launch.rc"
+check 'successful handoff retains the prepared pod on later worker exit' test -e "$created_home/stub-pods/oc.json"
+
+rollback_case reused safe -n
+reuse_home=$T/managed-homes/reused
+check 'managed setup-only still succeeds and keeps its pod' grep -qx 0 "$reuse_home/launch.rc"
+reuse_pod=$(< "$reuse_home/stub-pods/oc.json")
+rollback_case reused safe
+check 'broker failure does not alter an existing pod or Chromium config' \
+  test "$(cat "$reuse_home/stub-pods/oc.json")" = "$reuse_pod"
+check 'failed worker launch never rolls back an existing pod' ! grep -Eq '^podman (rm|pod rm)' "$T/stub.log"
 
 echo "SELinux module teardown (all calls stubbed; scratch HOME)"
 # No privileged mutation or real -d/-a occurs in these cases.
@@ -2062,8 +2823,15 @@ PYCODE
     VOL=oc-sectest-$$
     cat > "$T/lib.sh" <<EOF
 H=(${H[*]}); pm() { "\${H[@]}" podman "\$@"; }
-AGENT_IMG=$TEST_AGENT_IMG AGENT_MEM=512m HOMEVOL=$VOL LEVEL=s0:c7,c9 SB=\$1; shift
-$(sed -n '/^safe_run() {/,/; }$/p' "$SCRIPT")
+AGENT_IMG=$TEST_AGENT_IMG AGENT_MEM=512m HOMEVOL=$VOL LEVEL=\${TEST_LEVEL:-s0:c7,c9} MANAGED_MODE=\${TEST_MANAGED_MODE:-0} SB=\$1; shift
+STATE=$T/real-state; readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec; SECCOMP=""
+$(fn host_python)
+$(fn atomic_host_file)
+$(sed -n "/^SECCOMP_PY='/,/^sys.stdout.write.*'\$/p" "$SCRIPT")
+$(sed -n "/^SECCOMP_CHECK_PY='/,/unsafe seccomp profile: \" + path)'\$/p" "$SCRIPT")
+$(sed -n "/^SECCOMP_WRITE_PY='/,/^os.close(handle)'\$/p" "$SCRIPT")
+$(sed -n '/^SECCOMP="" SECCOMP_DIGEST=""/,/^}/p' "$SCRIPT")
+$(fn safe_run)
 $(fn tree_run)
 $(sed -n "/^SANDBOX_TREE_PY=/,/os.makedirs(dest, exist_ok=True)'$/p" "$SCRIPT")
 $(fn init_sandbox_tree)
@@ -2076,6 +2844,7 @@ if [[ \$1 == init_sandbox_tree ]] && declare -F tree_run >/dev/null; then
 fi
 "\$@"
 EOF
+    mkdir -m 700 -p "$T/real-state"
     lib() { bash "$T/lib.sh" "$@"; }
     inbox() {
       local shell_code=$1
@@ -2087,6 +2856,18 @@ EOF
     lib "$T/isb" init_sandbox_tree construct >/dev/null 2>&1
     check "working directory created" [ -d "$T/isb/construct" ]
     check "bridge request spool created" [ -d "$T/isb/.bridge/requests" ]
+    real_keyring_refused() {
+      local out
+      out=$(lib "$T/isb" safe_run --entrypoint sh "$TEST_AGENT_IMG" -c 'ulimit -c; python3 -I -c "
+import ctypes, os, platform
+numbers = {\"x86_64\": (250, 248, 249), \"aarch64\": (219, 217, 218)}[platform.machine()]
+libc = ctypes.CDLL(None, use_errno=True)
+for number in numbers:  # keyctl, add_key, request_key
+    print(libc.syscall(number, 0, 0, 0, 0, 0), os.strerror(ctypes.get_errno()))
+"' 2>&1) || return 1
+      [[ $out == $'0\n-1 Function not implemented\n-1 Function not implemented\n-1 Function not implemented' ]]
+    }
+    check "real: sandbox containers refuse the keyring calls and have a core limit of 0" real_keyring_refused
     for target in "$T/iv" ../iv; do
       mk; ln -s "$target" "$T/isb/construct"; lib "$T/isb" init_sandbox_tree construct/sub >/dev/null 2>&1
       check "cwd construct -> $target: nothing written on the host" [ "$(ls -A "$T/iv")" = keep ]
@@ -2114,8 +2895,217 @@ EOF
     "${H[@]}" podman volume rm -f "$VOL" >/dev/null
     check "relabel: sandbox file gets the agents' level" [ "$(stat -c %C "$T/isb/f")" = system_u:object_r:container_file_t:s0:c7,c9 ]
     check "relabel: symlink targets on the host untouched" [ "$(stat -c %C "$T/iv/keep")" = "$before" ]
+    # Managed workers have a separate per-instance home. A shared legacy volume may still
+    # exist from earlier launches; changing its SELinux label also changes its ctime.
+    "${H[@]}" podman volume create "$VOL" >/dev/null
+    "${H[@]}" podman run --rm --network=none --security-opt=label=disable \
+      -v "$VOL":/home-vol --entrypoint python3 "$TEST_AGENT_IMG" -I -c \
+      'from pathlib import Path; Path("/home-vol/legacy-marker").write_bytes(b"fixture")' >/dev/null
+    lib "$T/isb" relabel_shared >/dev/null 2>&1
+    legacy_identity() {
+      "${H[@]}" podman run --rm --network=none --security-opt=label=disable \
+        -v "$VOL":/home-vol:ro --entrypoint python3 "$TEST_AGENT_IMG" -I -c '
+import hashlib, os
+p = "/home-vol/legacy-marker"
+s = os.stat(p)
+print(s.st_ino, s.st_ctime_ns, os.getxattr(p, "security.selinux").rstrip(b"\0").decode(),
+      hashlib.sha256(open(p, "rb").read()).hexdigest())'
+    }
+    legacy_before=$(legacy_identity)
+    managed_relabel_output=$(TEST_MANAGED_MODE=1 TEST_LEVEL=s0:c8,c10 lib "$T/isb" relabel_shared 2>&1)
+    legacy_after=$(legacy_identity)
+    check "managed relabel has no warnings" ! grep -q 'relabel:' <<< "$managed_relabel_output"
+    check "managed relabel leaves legacy home marker identity unchanged" [ "$legacy_before" = "$legacy_after" ]
+    check "managed relabel still updates sandbox contents" [ "$(stat -c %C "$T/isb/f")" = system_u:object_r:container_file_t:s0:c8,c10 ]
+    "${H[@]}" podman volume rm -f "$VOL" >/dev/null
   fi
 fi
+
+echo "per-instance loopback networking and infra-only start (podman stubbed)"
+NET_REPO=$(mktemp -d /tmp/oc-net-sec.XXXXXX) || exit 2
+NET_HOME=$T/net-bad-home
+NET_STATE=$NET_HOME/.local/share/oc-sandbox
+mkdir -p "$NET_HOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$NET_STATE/policy" "$NET_HOME/opencode-sandbox" "$T/net-lifecycle/images"
+sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16 > "$NET_STATE/policy/installed"
+cp "$SCRIPT" "$NET_REPO/oc-sandbox"
+chmod +x "$NET_REPO/oc-sandbox"
+cp "$REPO"/oc-*.py "$NET_REPO/"
+mkdir -p "$NET_REPO/tools"
+write_dns_stub "$NET_REPO/tools"
+ln -s "$NET_HOME/opencode-sandbox/oc_net.py" "$NET_REPO/tools/oc_net.py"
+: > "$NET_HOME/opencode-sandbox/oc_net.py"
+net_sandbox_rc=0
+net_sandbox_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$NET_HOME" PATH="$T/stub:$PATH" \
+  OC_CHROMIUM_MODE=headless OC_OPENCODE_VERSION=keep STUB_SETUP=1 STUB_SETUP_DIR="$T/net-lifecycle" \
+  "$NET_REPO/oc-sandbox" -n -K -i netbad 2>&1 </dev/null) || net_sandbox_rc=$?
+check "sandbox-linked tools/oc_net.py refused" bash -c '[ "$1" -ne 0 ] && grep -q "missing or unsafe tools/oc_net.py" <<<"$2"' _ "$net_sandbox_rc" "$net_sandbox_out"
+rm -f "$NET_REPO/tools/oc_net.py"
+cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$NET_REPO/tools/"
+net_ctrl_out=$(bash -c '
+  set -euo pipefail
+  SCRIPT_DIR=$1 SB=$2
+  sb_real=$(/usr/bin/realpath -m -- "$SB")
+  '"$(fn in_sb)"'
+  '"$(fn trusted_path)"'
+  '"$(fn trusted_file)"'
+  '"$(fn oc_net_helper)"'
+  oc_net_helper
+' _ "$NET_REPO" "$NET_HOME/opencode-sandbox" 2>&1)
+check "regular tools/oc_net.py accepted by helper resolver" test "$net_ctrl_out" = "$(/usr/bin/realpath -e -- "$NET_REPO/tools/oc_net.py")"
+
+mkdir -p "$T/net-bin"
+cat > "$T/net-bin/podman" <<EOF
+#!/usr/bin/bash
+printf '%s|%s\n' "\${CONTAINERS_CONF_OVERRIDE:-NONE}" "\$*" >> "$T/net-pm.log"
+case "\$1 \${2:-}" in
+  "pod inspect") echo "infra123" ;;
+  "container inspect")
+    if [[ "\$*" == *State.Pid* ]]; then echo "4242"
+    elif [[ "\$*" == *SandboxKey* ]]; then echo "/run/user/1000/netns/stub"
+    fi ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$T/net-bin/podman"
+cat > "$T/net-unit.sh" <<EOF
+set -euo pipefail
+H=()
+die() { echo "die: \$*" >&2; exit 2; }
+$(grep "^pm()" "$SCRIPT")
+$(fn pm_pod)
+$(fn podcfg_excl_csv)
+$(fn verify_pod_network)
+POD=oc-t1 SB=$T/dhome/opencode-sandbox
+# 1. pm_pod fails closed without POD_PASTA_CONF
+POD_PASTA_CONF=""
+if ( pm_pod pod ls >/dev/null 2>&1 ); then echo "UNEXPECTED_PM_POD_OK"; exit 1; fi
+# 2. pm_pod scopes CONTAINERS_CONF_OVERRIDE strictly to pm_pod, never plain pm
+PATH="$T/net-bin:/usr/bin:/bin"
+POD_PASTA_CONF="$T/pasta-oc-t1.conf"
+pm info >/dev/null
+pm_pod start infra123 >/dev/null
+pm info >/dev/null
+# 3. podcfg_excl_csv extracts excl list from v2 and rejects v1
+excl=\$(podcfg_excl_csv "v2|addr=127.0.1.2|excl=5432,9222|18080:3000")
+[[ \$excl == "5432,9222" ]]
+! podcfg_excl_csv "v1|18080:3000"
+# 4. verify_pod_network failure stops the pod fail-closed
+oc_net_run() { return 1; }
+if verify_pod_network oc-t1 127.0.1.2 5432,9222 ""; then echo "UNEXPECTED_VERIFY_OK"; exit 1; fi
+EOF
+: > "$T/net-pm.log"
+bash "$T/net-unit.sh" > "$T/net-unit.out" 2>&1; net_rc=$?
+check "pm_pod scoping and fail-closed verify_pod_network" [ "$net_rc" -eq 0 ]
+check "plain pm never sees CONTAINERS_CONF_OVERRIDE" sh -c "grep -qx 'NONE|info' '$T/net-pm.log'"
+check "pm_pod exports per-instance CONTAINERS_CONF_OVERRIDE" sh -c "grep -qx '$T/pasta-oc-t1.conf|start infra123' '$T/net-pm.log'"
+check "verify_pod_network stops pod on mismatch" sh -c "grep -qx 'NONE|pod stop -t 5 oc-t1' '$T/net-pm.log'"
+
+# 5. Source-level and stubbed -x attach + infra-only start + cold v1 migration checks
+check "oc-sandbox starts only INFRA_ID before verification (no pod start)" \
+  sh -c "grep -q 'pm_pod start \"\$INFRA_ID\"' '$SCRIPT' && ! grep -q 'pm_pod pod start' '$SCRIPT'"
+check "oc-sandbox recreates legacy v1 pod without -P" \
+  sh -c "grep -q 'elif \[\[ \$have_podcfg != \"\$want_podcfg\" \]\]; then recreate=' '$SCRIPT'"
+check "oc-sandbox -x attach verifies pod network before podman exec" \
+  sh -c "python3 -c 's=open(\"$SCRIPT\").read(); b=s[s.index(\"if (( EXEC )); then\"):]; b=b[:b.index(\"\\nfi\\n\")]; assert b.index(\"verify_pod_network\") < b.index(\"podman exec -it\")'"
+check "oc-sandbox final exec scopes CONTAINERS_CONF_OVERRIDE" \
+  sh -c "grep -q 'exec \"\${H\[@\]}\" env CONTAINERS_CONF_OVERRIDE=\"\$POD_PASTA_CONF\" podman start -ai \"\$agent_id\"' '$SCRIPT'"
+
+# 6. Stubbed -l shows ADDRESS and NAME columns
+cat > "$T/stub-list-podman" <<'STUBLP'
+#!/usr/bin/bash
+case "$1 ${2:-}" in
+  "pod ls") printf 'oc\noc-feat\n' ;;
+  "pod exists") exit 0 ;;
+  "pod inspect")
+    if [[ "$*" == *oc.addr* ]]; then
+      if [[ "$*" == *" oc "* ]]; then echo "127.0.1.2"; else echo "127.0.1.3"; fi
+    elif [[ "$*" == *oc.ports* ]]; then echo ""
+    fi ;;
+  "container inspect") exit 1 ;;
+  *) exit 0 ;;
+esac
+STUBLP
+chmod +x "$T/stub-list-podman"
+mkdir -p "$T/lbin"
+cp "$T/stub-list-podman" "$T/lbin/podman"
+for c in systemctl pkexec sudo semodule; do ln -sf "$T/stub/$c" "$T/lbin/$c"; done
+list_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/lbin:$PATH" "$SCRIPT" -l 2>&1 </dev/null || true)
+check "-l header includes ADDRESS and NAME" grep -q 'ADDRESS.*NAME' <<<"$list_out"
+check "-l shows default address and oc-sandbox.internal" grep -q 'default.*127\.0\.1\.2.*oc-sandbox\.internal' <<<"$list_out"
+check "-l shows named instance address and hostname" grep -q 'feat.*127\.0\.1\.3.*feat\.oc-sandbox\.internal' <<<"$list_out"
+
+# 7. Stubbed -x attach refuses legacy v1 pod, inconsistent oc.podcfg, and published sensitive ports
+cat > "$T/stub-exec-podman" <<EOF
+#!/usr/bin/bash
+printf '%s\n' "\$*" >> "$T/exec-pm.log"
+case "\$1 \${2:-}" in
+  "info --format")
+    printf '%s\n' "$T/stub-seccomp.json" ;;
+  "container inspect")
+    if [[ "\$*" == *State.Status* ]]; then echo "running"
+    elif [[ "\$*" == *oc.hardening* ]]; then echo "|openai"
+    fi ;;
+  "pod inspect")
+    if [[ "\$*" == *oc.addr* ]]; then printf '%s\n' "\${STUB_EXEC_ADDR:-}"
+    elif [[ "\$*" == *oc.podcfg* ]]; then printf '%s\n' "\${STUB_EXEC_PODCFG:-v1|}"
+    elif [[ "\$*" == *oc.ports* ]]; then printf '%s\n' "\${STUB_EXEC_PORTS:-}"
+    elif [[ "\$*" == *PortBindings* ]]; then printf '%s\n' "\${STUB_EXEC_BINDINGS:-null}"
+    fi ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$T/stub-exec-podman"
+printf '{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}\n' > "$T/stub-seccomp.json"
+mkdir -p "$T/ebin"
+cp "$T/stub-exec-podman" "$T/ebin/podman"
+for c in systemctl pkexec sudo semodule; do ln -sf "$T/stub/$c" "$T/ebin/$c"; done
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses legacy v1 pod without oc.addr" [ "$exec_rc" -ne 0 ]
+check "-x explains missing v2 loopback configuration" grep -q 'missing or invalid v2 loopback configuration' <<<"$exec_out"
+check "-x stops unverified pod before refusing" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.9|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|" \
+  STUB_EXEC_PORTS="" STUB_EXEC_BINDINGS="null" \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses inconsistent oc.podcfg addr mismatch" [ "$exec_rc" -ne 0 ]
+check "-x stops pod on inconsistent oc.podcfg" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.2|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|18080:9222" \
+  STUB_EXEC_PORTS="18080:9222" \
+  STUB_EXEC_BINDINGS='{"9222/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}' \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses pod with published DevTools port 9222" [ "$exec_rc" -ne 0 ]
+check "-x reports unsafe published port bindings" grep -q 'unsafe published port bindings' <<<"$exec_out"
+check "-x stops pod with published DevTools port 9222" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.2|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|18080:8080" \
+  STUB_EXEC_PORTS="18080:8080" \
+  STUB_EXEC_BINDINGS='{"08080/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}' \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses leading-zero PortBindings key 08080/tcp" [ "$exec_rc" -ne 0 ]
+check "-x stops pod on leading-zero PortBindings key" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.2|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|18080:80" \
+  STUB_EXEC_PORTS="18080:80" \
+  STUB_EXEC_BINDINGS=$'{"\u0668\u0660/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}' \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses non-ASCII digit PortBindings key" [ "$exec_rc" -ne 0 ]
+check "-x stops pod on non-ASCII digit PortBindings key" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+rm -rf "$NET_REPO"
 
 echo "image ledger under parallel use (podman stubbed)"
 cat > "$T/ledger.sh" <<EOF
@@ -2177,6 +3167,372 @@ EOF
   check "real: ...and removed once it is unused"    ! has "$ours3"
   "${H[@]}" podman rmi "$IT" "$IT-backup" "$foreign" "$derived" "$dangling" >/dev/null 2>&1 || true
 fi
+
+echo "per-instance host DNS responder and teardown (stubbed; scratch HOME)"
+# 1. validate_host_state refuses symlinked or unsafe DNS artifacts
+dns_h=$T/dns-host-home
+mkdir -p "$dns_h/.local/bin" "$dns_h/.config/systemd/user" "$dns_h/.local/share/oc-sandbox/dns"
+chmod 700 "$dns_h/.local/share/oc-sandbox" "$dns_h/.local/share/oc-sandbox/dns"
+ln -s /bin/true "$dns_h/.local/bin/oc-dns"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses symlinked ~/.local/bin/oc-dns" grep -q 'unsafe host state' <<<"$out"
+rm -f "$dns_h/.local/bin/oc-dns"
+ln -s /etc/hosts "$dns_h/.config/systemd/user/oc-dns.socket"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses symlinked oc-dns.socket" grep -q 'unsafe host state' <<<"$out"
+rm -f "$dns_h/.config/systemd/user/oc-dns.socket"
+printf '{}\n' > "$dns_h/.local/share/oc-sandbox/dns/route-installed.json"
+chmod 644 "$dns_h/.local/share/oc-sandbox/dns/route-installed.json"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses non-0600 route-installed.json" grep -q 'unsafe host state' <<<"$out"
+chmod 600 "$dns_h/.local/share/oc-sandbox/dns/route-installed.json"
+printf '{}\n' > "$dns_h/.local/share/oc-sandbox/dns/user-units.json"
+chmod 644 "$dns_h/.local/share/oc-sandbox/dns/user-units.json"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses non-0600 user-units.json" grep -q 'unsafe host state' <<<"$out"
+chmod 600 "$dns_h/.local/share/oc-sandbox/dns/user-units.json"
+ln -s /tmp "$dns_h/.local/share/oc-sandbox/dns/pending-backup"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses symlinked dns/pending-backup" grep -q 'unsafe host state' <<<"$out"
+rm -f "$dns_h/.local/share/oc-sandbox/dns/pending-backup"
+mkdir -p "$dns_h/.local/share/oc-sandbox/dns/pending-backup"
+chmod 700 "$dns_h/.local/share/oc-sandbox/dns/pending-backup"
+printf 'bak\n' > "$dns_h/.local/share/oc-sandbox/dns/pending-backup/unit"
+chmod 644 "$dns_h/.local/share/oc-sandbox/dns/pending-backup/unit"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses non-0600 file in dns/pending-backup" grep -q 'unsafe host state' <<<"$out"
+chmod 600 "$dns_h/.local/share/oc-sandbox/dns/pending-backup/unit"
+
+# 1b. install_dns restarts active oc-dns.service only when units changed, and respects DNS_MODE
+dns_restart_log=$(bash -c '
+  set -euo pipefail
+  HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st DNS_MODE=host
+  log=$(mktemp)
+  trap "rm -f \"\$log\"" EXIT
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; [[ $1 == install-user-units ]] && echo changed; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 0; return 0; }
+  '"$(fn install_dns)"'
+  install_dns
+  cat "$log"
+')
+check "install_dns restarts active oc-dns.service when units changed" grep -q '^sc restart oc-dns.service$' <<<"$dns_restart_log"
+check "install_dns invokes ensure-route in host DNS_MODE" grep -q '^dns ensure-route$' <<<"$dns_restart_log"
+dns_unchanged_log=$(bash -c '
+  set -euo pipefail
+  HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st DNS_MODE=host
+  log=$(mktemp)
+  trap "rm -f \"\$log\"" EXIT
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; [[ $1 == install-user-units ]] && echo unchanged; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 0; return 0; }
+  '"$(fn install_dns)"'
+  install_dns
+  cat "$log"
+')
+check "install_dns skips restart when active oc-dns.service units are unchanged" bash -c '! grep -q "^sc restart oc-dns.service$" <<<"$1"' _ "$dns_unchanged_log"
+dns_no_restart_log=$(bash -c '
+  set -euo pipefail
+  HOME=/tmp/h SB=/tmp/h/opencode-sandbox STATE=/tmp/h/.local/share/oc-sandbox DNS_MODE=isolated
+  log=$(mktemp)
+  trap "rm -f \"\$log\"" EXIT
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; [[ $1 == install-user-units ]] && echo changed; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 3; return 0; }
+  '"$(fn verify_isolated_dns_mode)"'
+  '"$(fn install_dns)"'
+  install_dns
+  cat "$log"
+')
+check "install_dns skips restart when oc-dns.service is inactive" bash -c '! grep -q "^sc restart oc-dns.service$" <<<"$1"' _ "$dns_no_restart_log"
+check "install_dns skips ensure-route in isolated DNS_MODE" bash -c '! grep -q "^dns ensure-route$" <<<"$1"' _ "$dns_no_restart_log"
+dns_iso_rec_calls=$(bash -c '
+  set -euo pipefail
+  td=$(mktemp -d)
+  trap "rm -rf \"\$td\"" EXIT
+  HOME=$td/h SB=$td/h/opencode-sandbox STATE=$td/h/.local/share/oc-sandbox DNS_MODE=isolated
+  mkdir -p "$STATE/dns"
+  printf "{}\n" > "$STATE/dns/route-installed.json"
+  log=$td/calls.log; : > "$log"
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; echo changed; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; return 0; }
+  '"$(fn verify_isolated_dns_mode)"'
+  '"$(fn install_dns)"'
+  if install_dns >/dev/null 2>&1; then echo UNEXPECTED_OK; else echo REFUSED; fi
+  cat "$log"
+')
+check "install_dns refuses isolated DNS_MODE when route-installed.json exists without calling oc_dns_run or sc" \
+  [ "$dns_iso_rec_calls" = REFUSED ]
+dns_iso_home_calls=$(bash -c '
+  set -euo pipefail
+  td=$(mktemp -d)
+  trap "rm -rf \"\$td\"" EXIT
+  acct=$(/usr/bin/getent passwd "$EUID" | cut -d: -f6)
+  HOME=$acct SB=$acct/opencode-sandbox STATE=$td/st-no-route DNS_MODE=isolated
+  log=$td/calls.log; : > "$log"
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; echo changed; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; return 0; }
+  '"$(fn verify_isolated_dns_mode)"'
+  '"$(fn install_dns)"'
+  if install_dns >/dev/null 2>&1; then echo UNEXPECTED_OK; else echo REFUSED; fi
+  cat "$log"
+')
+check "install_dns refuses isolated DNS_MODE on real account HOME without calling oc_dns_run or sc" \
+  [ "$dns_iso_home_calls" = REFUSED ]
+dns_iso_xdg_calls=$(bash -c '
+  set -euo pipefail
+  td=$(mktemp -d)
+  trap "rm -rf \"\$td\"" EXIT
+  HOME=$td/priv-home SB=$td/priv-home/opencode-sandbox STATE=$td/other-xdg/oc-sandbox DNS_MODE=isolated
+  log=$td/calls.log; : > "$log"
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; echo changed; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; return 0; }
+  '"$(fn verify_isolated_dns_mode)"'
+  '"$(fn install_dns)"'
+  if install_dns >/dev/null 2>&1; then echo UNEXPECTED_OK; else echo REFUSED; fi
+  cat "$log"
+')
+check "install_dns refuses isolated DNS_MODE when STATE escapes private HOME (XDG_DATA_HOME alias)" \
+  [ "$dns_iso_xdg_calls" = REFUSED ]
+out=$(pathrun "HOME=$dns_h" "OC_DNS_MODE=bogus" -- -l)
+check "OC_DNS_MODE rejects unknown mode fail-closed" grep -q 'OC_DNS_MODE must be host or isolated' <<<"$out"
+# Early startup refusal: OC_DNS_MODE=isolated with aliased XDG_DATA_HOME/XDG_CONFIG_HOME refuses BEFORE podman/systemctl!
+iso_early_priv=$T/iso-early-priv
+iso_early_stub=$T/iso-early-stub
+iso_early_log=$T/iso-early.log
+mkdir -p "$iso_early_priv/opencode-sandbox" "$iso_early_stub"
+: > "$iso_early_log"
+for cmd in podman systemctl; do
+  cat > "$iso_early_stub/$cmd" <<'SH'
+#!/usr/bin/bash
+printf '%s %s\n' "$(basename "$0")" "$*" >> "$ISO_EARLY_LOG"
+exit 99
+SH
+  chmod +x "$iso_early_stub/$cmd"
+done
+iso_early_rc=0
+iso_early_out=$(env -u CONTAINER_ID -u XDG_CONFIG_HOME HOME="$iso_early_priv" XDG_DATA_HOME="$dns_h/.local/share" \
+  ISO_EARLY_LOG="$iso_early_log" PATH="$iso_early_stub:$T/stub:$PATH" OC_DNS_MODE=isolated "$SCRIPT" -n -K -i isoearly 2>&1 </dev/null) || iso_early_rc=$?
+check "OC_DNS_MODE=isolated refuses XDG_DATA_HOME outside private HOME at early startup without calling podman/systemctl" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "refused outside a private test home" <<<"$2" && [ ! -s "$3" ]' _ "$iso_early_rc" "$iso_early_out" "$iso_early_log"
+iso_cfg_rc=0
+iso_cfg_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME HOME="$iso_early_priv" XDG_CONFIG_HOME="$dns_h/.config" \
+  ISO_EARLY_LOG="$iso_early_log" PATH="$iso_early_stub:$T/stub:$PATH" OC_DNS_MODE=isolated "$SCRIPT" -n -K -i isoearly 2>&1 </dev/null) || iso_cfg_rc=$?
+check "OC_DNS_MODE=isolated refuses XDG_CONFIG_HOME outside private HOME at early startup without calling podman/systemctl" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "refused outside a private test home" <<<"$2" && [ ! -s "$3" ]' _ "$iso_cfg_rc" "$iso_cfg_out" "$iso_early_log"
+# Inert contract test: global teardown (-d -a -y) under OC_DNS_MODE=isolated MUST fail and retain receipts/binding!
+mkdir -p "$dns_h/.config/systemd/user/.oc-sandbox"
+printf 'binding-sentinel\n' > "$dns_h/.config/systemd/user/.oc-sandbox/binding"
+chmod 600 "$dns_h/.config/systemd/user/.oc-sandbox/binding"
+iso_del_rc=0
+iso_del_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$dns_h" PATH="$T/stub:$PATH" \
+  OC_DNS_MODE=isolated "$SCRIPT" -d -a -y 2>&1 </dev/null) || iso_del_rc=$?
+check "OC_DNS_MODE=isolated refuses global teardown (-d -a)" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "cannot be used with global teardown" <<<"$2"' _ "$iso_del_rc" "$iso_del_out"
+check "OC_DNS_MODE=isolated global teardown refusal retains route-installed.json" \
+  [ -f "$dns_h/.local/share/oc-sandbox/dns/route-installed.json" ]
+check "OC_DNS_MODE=isolated global teardown refusal retains installation binding" \
+  [ -f "$dns_h/.config/systemd/user/.oc-sandbox/binding" ]
+fix_rc=0
+/usr/bin/bash "$REPO/tests/bridge-manager-fixture.sh" is-active -q oc-sandbox-dns-route.service >/dev/null 2>&1 || fix_rc=$?
+check "bridge-manager-fixture does not false-pass system is-active" [ "$fix_rc" -eq 3 ]
+par_rc=0
+OC_PTEST_ISOLATED=1 OC_PTEST_HOST_DNS=1 /usr/bin/bash "$REPO/tests/parallel.sh" >/dev/null 2>&1 || par_rc=$?
+check "parallel.sh refuses conflicting isolated and host-dns modes" [ "$par_rc" -eq 2 ]
+par_stub=$T/par-stub
+mkdir -p "$par_stub"
+cat > "$par_stub/podman" <<'SH'
+#!/usr/bin/bash
+if [[ ${1:-} == pod && ${2:-} == exists && ${3:-} == oc-dnsprobe1 ]]; then exit 0; fi
+exit 1
+SH
+chmod +x "$par_stub/podman"
+par_way_rc=0
+par_way_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED PATH="$par_stub:/usr/bin:/bin" \
+  OC_PTEST_HOST_DNS=1 OC_CHROMIUM_MODE=wayland /usr/bin/bash "$REPO/tests/parallel.sh" 2>&1) || par_way_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 with OC_CHROMIUM_MODE=wayland hits dnsprobe guard (not Wayland ptest1)" \
+  bash -c '[ "$1" -eq 2 ] && grep -q "refusing to overwrite existing pod oc-dnsprobe1" <<<"$2" && ! grep -q "Wayland smoke" <<<"$2"' _ "$par_way_rc" "$par_way_out"
+cat > "$par_stub/podman" <<'SH'
+#!/usr/bin/bash
+if [[ ${1:-} == volume && ${2:-} == exists && ${3:-} == oc-dnsprobe1-chrome ]]; then exit 0; fi
+exit 1
+SH
+chmod +x "$par_stub/podman"
+par_vol_rc=0
+par_vol_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED PATH="$par_stub:/usr/bin:/bin" \
+  OC_PTEST_HOST_DNS=1 /usr/bin/bash "$REPO/tests/parallel.sh" 2>&1) || par_vol_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 refuses pre-existing oc-dnsprobe1-chrome volume" \
+  bash -c '[ "$1" -eq 2 ] && grep -q "refusing to overwrite existing volume oc-dnsprobe1-chrome" <<<"$2"' _ "$par_vol_rc" "$par_vol_out"
+cat > "$par_stub/podman" <<'SH'
+#!/usr/bin/bash
+if [[ ${1:-} == container && ${2:-} == exists && ${3:-} == dnsprobe1-echo ]]; then exit 0; fi
+exit 1
+SH
+chmod +x "$par_stub/podman"
+par_ctr_rc=0
+par_ctr_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED PATH="$par_stub:/usr/bin:/bin" \
+  OC_PTEST_HOST_DNS=1 /usr/bin/bash "$REPO/tests/parallel.sh" 2>&1) || par_ctr_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 refuses pre-existing dnsprobe1-echo container" \
+  bash -c '[ "$1" -eq 2 ] && grep -q "refusing to overwrite existing container dnsprobe1-echo" <<<"$2"' _ "$par_ctr_rc" "$par_ctr_out"
+# Inert stubbed real-host acceptance cleanup-failure test: passing DNS checks + leftover pod MUST fail!
+par_clean_dir=$T/par-clean-harness
+mkdir -p "$par_clean_dir/tests" "$par_clean_dir/bin" "$par_clean_dir/state"
+cp "$REPO/tests/parallel.sh" "$par_clean_dir/tests/parallel.sh"
+chmod +x "$par_clean_dir/tests/parallel.sh"
+cat > "$par_clean_dir/oc-sandbox" <<'SH'
+#!/usr/bin/bash
+st=$PAR_STUB_STATE
+if [[ $1 == -n && $2 == -K && $3 == -i ]]; then
+  touch "$st/pod-oc-$4" "$st/vol-oc-$4-chrome" "$st/up-$4"
+  exit 0
+fi
+if [[ $1 == -d && $2 == -i ]]; then
+  if [[ $3 == dnsprobe2 && ${PAR_FAIL_CLEANUP_2:-0} == 1 ]]; then
+    exit 1
+  fi
+  rm -f "$st/pod-oc-$3" "$st/vol-oc-$3-chrome" "$st/up-$3" "$st/ctr-$3-echo"
+  exit 0
+fi
+exit 0
+SH
+chmod +x "$par_clean_dir/oc-sandbox"
+cat > "$par_clean_dir/bin/podman" <<'SH'
+#!/usr/bin/bash
+st=$PAR_STUB_STATE
+case "${1:-}:${2:-}" in
+  pod:exists) [[ -f "$st/pod-$3" ]]; exit ;;
+  volume:exists) [[ -f "$st/vol-$3" ]]; exit ;;
+  container:exists) [[ -f "$st/ctr-$3" ]]; exit ;;
+  pod:inspect)
+    if [[ $3 == oc-dnsprobe1 ]]; then echo 127.0.1.21; else echo 127.0.1.22; fi ;;
+  pod:stop|pod:kill)
+    name=${!#}
+    rm -f "$st/up-${name#oc-}" ;;
+  run:*)
+    for a in "$@"; do
+      case $a in dnsprobe1-echo|dnsprobe2-echo) touch "$st/ctr-$a" ;; esac
+    done ;;
+esac
+exit 0
+SH
+cat > "$par_clean_dir/bin/systemctl" <<'SH'
+#!/usr/bin/bash
+exit 0
+SH
+cat > "$par_clean_dir/bin/resolvectl" <<'SH'
+#!/usr/bin/bash
+printf 'Default Route: no\n~oc-sandbox.internal\n'
+SH
+cat > "$par_clean_dir/bin/getent" <<'SH'
+#!/usr/bin/bash
+st=$PAR_STUB_STATE
+case "${2:-}" in
+  dnsprobe1.oc-sandbox.internal) [[ -f "$st/up-dnsprobe1" ]] && echo "127.0.1.21 STREAM" || exit 2 ;;
+  dnsprobe2.oc-sandbox.internal)
+    [[ ${PAR_FAIL_DNS2:-0} == 1 ]] && exit 2
+    [[ -f "$st/up-dnsprobe2" ]] && echo "127.0.1.22 STREAM" || exit 2 ;;
+  *) exit 2 ;;
+esac
+SH
+cat > "$par_clean_dir/bin/curl" <<'SH'
+#!/usr/bin/bash
+case "${!#}" in
+  *dnsprobe1*) echo dnsprobe1 ;;
+  *dnsprobe2*) echo dnsprobe2 ;;
+esac
+SH
+cat > "$par_clean_dir/bin/sleep" <<'SH'
+#!/usr/bin/bash
+exit 0
+SH
+chmod +x "$par_clean_dir/bin"/*
+par_cf_rc=0
+par_cf_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED HOME="$par_clean_dir" PATH="$par_clean_dir/bin:/usr/bin:/bin" \
+  PAR_STUB_STATE="$par_clean_dir/state" PAR_FAIL_CLEANUP_2=1 OC_PTEST_HOST_DNS=1 \
+  /usr/bin/bash "$par_clean_dir/tests/parallel.sh" 2>&1) || par_cf_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 fails when dnsprobe2 cleanup leaves pod behind" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "cleanup: pod oc-dnsprobe2 still exists" <<<"$2" && grep -q "FAIL  real-host split-DNS probe cleanup verified complete" <<<"$2"' _ "$par_cf_rc" "$par_cf_out"
+rm -f "$par_clean_dir/state"/*
+par_both_rc=0
+par_both_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED HOME="$par_clean_dir" PATH="$par_clean_dir/bin:/usr/bin:/bin" \
+  PAR_STUB_STATE="$par_clean_dir/state" PAR_FAIL_DNS2=1 PAR_FAIL_CLEANUP_2=1 OC_PTEST_HOST_DNS=1 \
+  /usr/bin/bash "$par_clean_dir/tests/parallel.sh" 2>&1) || par_both_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 preserves both DNS failure and cleanup failure" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "FAIL  host DNS resolves dnsprobe2" <<<"$2" && grep -q "FAIL  real-host split-DNS probe cleanup verified complete" <<<"$2"' _ "$par_both_rc" "$par_both_out"
+rm -f "$par_clean_dir/state"/*
+par_ok_rc=0
+par_ok_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED HOME="$par_clean_dir" PATH="$par_clean_dir/bin:/usr/bin:/bin" \
+  PAR_STUB_STATE="$par_clean_dir/state" OC_PTEST_HOST_DNS=1 \
+  /usr/bin/bash "$par_clean_dir/tests/parallel.sh" 2>&1) || par_ok_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 verifies SIGKILL stale-entry recovery and passes clean teardown" \
+  bash -c '[ "$1" -eq 0 ] && grep -q "ok    killed dnsprobe2.oc-sandbox.internal stops resolving" <<<"$2" && grep -q "ok    ...and restores host DNS after SIGKILL" <<<"$2"' _ "$par_ok_rc" "$par_ok_out"
+
+# 2. Sandbox-linked tools/oc_dns.py and tools/oc_dns_route.py refused
+DNS_REPO=$(mktemp -d /tmp/oc-dns-sec.XXXXXX) || exit 2
+DNS_BAD_HOME=$T/dns-bad-home
+DNS_BAD_STATE=$DNS_BAD_HOME/.local/share/oc-sandbox
+mkdir -p "$DNS_BAD_HOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$DNS_BAD_STATE/policy" "$DNS_BAD_HOME/opencode-sandbox" "$T/dns-lifecycle/images"
+sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16 > "$DNS_BAD_STATE/policy/installed"
+cp "$SCRIPT" "$DNS_REPO/oc-sandbox"
+chmod +x "$DNS_REPO/oc-sandbox"
+cp "$REPO"/oc-*.py "$DNS_REPO/"
+mkdir -p "$DNS_REPO/tools"
+cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$DNS_REPO/tools/"
+: > "$DNS_BAD_HOME/opencode-sandbox/oc_dns.py"
+ln -s "$DNS_BAD_HOME/opencode-sandbox/oc_dns.py" "$DNS_REPO/tools/oc_dns.py"
+dns_sb_rc=0
+dns_sb_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$DNS_BAD_HOME" PATH="$T/stub:$PATH" \
+  OC_CHROMIUM_MODE=headless OC_OPENCODE_VERSION=keep STUB_SETUP=1 STUB_SETUP_DIR="$T/dns-lifecycle" \
+  "$DNS_REPO/oc-sandbox" -n -K -i dnsbad 2>&1 </dev/null) || dns_sb_rc=$?
+check "sandbox-linked tools/oc_dns.py refused" bash -c '[ "$1" -ne 0 ] && grep -q "could not configure per-instance host DNS" <<<"$2"' _ "$dns_sb_rc" "$dns_sb_out"
+rm -f "$DNS_REPO/tools/oc_dns.py"
+cp "$REPO/tools/oc_dns.py" "$DNS_REPO/tools/"
+dns_ctrl_out=$(bash -c '
+  set -euo pipefail
+  SCRIPT_DIR=$1 SB=$2
+  sb_real=$(/usr/bin/realpath -m -- "$SB")
+  '"$(fn in_sb)"'
+  '"$(fn trusted_path)"'
+  '"$(fn trusted_file)"'
+  '"$(fn oc_dns_helper)"'
+  oc_dns_helper
+' _ "$DNS_REPO" "$DNS_BAD_HOME/opencode-sandbox" 2>&1)
+check "regular tools/oc_dns.py accepted by helper resolver" test "$dns_ctrl_out" = "$(/usr/bin/realpath -e -- "$DNS_REPO/tools/oc_dns.py")"
+rm -rf "$DNS_REPO"
+
+# 3. Plain -d preserves DNS route; -d -a runs teardown-route and retains $STATE on failure
+plain_del_log=$(del -d)
+check "plain -d does not run teardown-route" bash -c '! grep -q "oc-dns teardown-route" <<<"$1"' _ "$plain_del_log"
+all_del_log=$(del -d -a -y)
+check "-d -a invokes teardown-route" grep -q 'oc-dns teardown-route' <<<"$all_del_log"
+seed_default_binding
+mkdir -p "$T/dhome/.local/share/oc-sandbox/dns"
+chmod 700 "$T/dhome/.local/share/oc-sandbox" "$T/dhome/.local/share/oc-sandbox/dns"
+printf '{"version":2}\n' > "$T/dhome/.local/share/oc-sandbox/dns/route-installed.json"
+chmod 600 "$T/dhome/.local/share/oc-sandbox/dns/route-installed.json"
+out=$(pathrun "STUB_DNS_TEARDOWN_FAIL=1" -- -d -a -y)
+check "-d -a teardown-route failure exits non-zero" grep -q 'Cleanup incomplete; state retained' <<<"$out"
+check "-d -a teardown-route failure retains route-installed.json" test -f "$T/dhome/.local/share/oc-sandbox/dns/route-installed.json"
+
+# 4. Real tools/oc_dns.py install-user-units in scratch HOME writes hardened user units
+real_dns_h=$T/real-dns-home
+mkdir -p "$real_dns_h/opencode-sandbox"
+chmod 700 "$real_dns_h" "$real_dns_h/opencode-sandbox"
+python3 -IB "$REPO/tools/oc_dns.py" install-user-units \
+  --home "$real_dns_h" --sandbox-home "$real_dns_h/opencode-sandbox" --script-src "$REPO/tools/oc_dns.py"
+check "real oc_dns.py installs 0755 ~/.local/bin/oc-dns" test "$(stat -c %a "$real_dns_h/.local/bin/oc-dns")" = 755
+check "real oc_dns.py installs hardened oc-dns.socket" grep -q 'SocketMode=0600' "$real_dns_h/.config/systemd/user/oc-dns.socket"
+check "real oc_dns.py installs hardened oc-dns.service without [Install]" \
+  sh -c "grep -q 'TimeoutStopSec=5' '$real_dns_h/.config/systemd/user/oc-dns.service' && ! grep -q '^\[Install\]' '$real_dns_h/.config/systemd/user/oc-dns.service'"
 
 echo; echo "$pass passed, $fail failed"
 (( fail == 0 ))

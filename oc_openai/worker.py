@@ -210,36 +210,27 @@ def run_worker(responses, *, model, before_dispatch, worker_image=WORKER_IMAGE, 
     root = Path(tempfile.mkdtemp(prefix="oc-i4a-", dir=SHARED_TMP))
     job = Job(root, worker_image, relay_image, model, "inc_" + secrets.token_hex(16))
     broker_ref = [None]
-    verified = False
-    clean = False
-    try:
-        with ExitStack() as stack:
+    with ExitStack() as stack:
+        try:
+            _execute_worker_turn(
+                job, stack, responses, before_dispatch, broker_ref,
+                lease_guard=lease_guard, allow_progress=allow_progress, allow_metadata=allow_metadata,
+            )
+        finally:
             try:
-                _execute_worker_turn(
-                    job, stack, responses, before_dispatch, broker_ref,
-                    lease_guard=lease_guard, allow_progress=allow_progress, allow_metadata=allow_metadata,
-                )
-                verified = True
-            finally:
                 try:
-                    try:
-                        _cleanup(job, broker_ref[0])
-                    finally:
-                        # Drain the guard after attempting terminal/resource
-                        # cleanup. Its retained registration may need the
-                        # receipt even when both containers are gone.
-                        stack.close()
-                    clean = True
-                except (OSError, RuntimeError, ValueError):
-                    raise WorkerCleanupError(root.name) from None
-    finally:
-        if clean:
+                    _cleanup(job, broker_ref[0])
+                finally:
+                    # Drain the guard after attempting terminal/resource
+                    # cleanup. Its retained registration may need the
+                    # receipt even when both containers are gone.
+                    stack.close()
+            except (OSError, RuntimeError, ValueError):
+                raise WorkerCleanupError(root.name) from None
+            # Only a confirmed cleanup removes the private receipt directory.
             try:
                 shutil.rmtree(root)
             except OSError:
                 raise WorkerCleanupError(root.name) from None
-    if not clean:
-        raise WorkerCleanupError(root.name)
-    if not verified:
-        raise WorkerError("Managed worker result could not be verified")
+    # Every path that leaves the turn unverified or the cleanup unconfirmed raises above.
     return WorkerEvidence()

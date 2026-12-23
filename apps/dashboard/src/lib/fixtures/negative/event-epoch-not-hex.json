@@ -1,0 +1,44 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "events": {
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "kind": "event",
+      "event": "invalidate",
+      "delivery": "invalidate",
+      "epoch": "dmn-pl-02",
+      "seq": 5,
+      "session": {
+        "read_session_id": "fx6c1dmecth2nqnwu67vw7dhnmf2xgdl",
+        "session_generation": 1
+      },
+      "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjV9",
+      "data": {
+        "topics": [
+          {
+            "topic": "header"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/epoch",
+    "stage": "schema",
+    "keyword": "pattern"
+  },
+  "defect": "an event epoch of the old dmn-pl-0N shape (a cursor that decodes to one gets stream.reset cursor_expired)",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/epoch",
+      "value": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c"
+    }
+  ]
+}

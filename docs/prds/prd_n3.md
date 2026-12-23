@@ -24,17 +24,18 @@ Long-running workflows and autonomous supervision need two things in the worksta
 
 ### 1. Three-tier Human Inbox (strict separation from `oc_controller` Approvals)
 
-Extend the `Workspace Header` from [prd_m3](prd_m3.md):
+Use the host-owned regions from [M3](prd_m3.md). Tier names below describe authority.
+Product labels use the action, the inbox name and its accessible symbol.
 
 ```text
-Workspace Header (Trusted Host Chrome)
- ├── Root Orchestrator ('-o')
+Workspace (Trusted Host Chrome)
+ ├── Sidebar                  [Pinned Root Orchestrator and project tree]
  ├── Tier A: Approval Inbox   [RED / LOCK   · Blocking cryptographic oc_controller grants ONLY]
  ├── Tier B: Human Inbox      [AMBER / BLUE · Non-blocking PRD gates, holds, escalations, drift]
- ├── Workflows                [Active/available workflow@1 runs · oc-ui@1 surfaces]
+ ├── View selector            [Fleet, Workflows, Settings, Browser, Metrics and design views]
  ├── Tier C: Health Ribbon    [Inline auto-clearing telemetry & auto-nudge status pills]
  ├── Browser Wall (PiP, Optional)
- └── Global Quota Bar         [5h + 7d multi-window meters + Paid-Fallback lock]
+ └── Account usage            [Separate bottom strip · 5h + 7d meters + Paid-Fallback lock]
 ```
 
 | Tier | Backing Store & Authority | Blocks Agents? | Typical Items |
@@ -205,12 +206,14 @@ host-owned Svelte component catalog:
     chips, always rendered with canonical host-derived action labels (never arbitrary `-o` text) and
     **never** `approve_controller_request` or `take_input_lease`.
 - **Unforgeable provenance & strict Markdown AST:**
-  - **`[Deterministic Workflow]`** surfaces compile directly from `workflow@1`, update from
+  These display labels preserve the existing `workflow_default` and `orchestrator_overlay`
+  owner kinds and their respective permissions.
+  - **`[Host-generated]`** surfaces compile directly from `workflow@1`, update from
     host-authoritative metrics with zero LLM tokens, and are **immutable** to `-o`. Because a
     workflow can be proposed by `-o`, the pill vouches only for the host-computed values and
     closed-enum action labels; authored surface titles and column labels still render as inert
     labelled text with the workflow's source label per [§4](#4-workflow-views-and-change-review).
-  - **`[Orchestrator Overlay]`** surfaces (max 8 per workflow run) are authored by `-o` via
+  - **`[Orchestrator-authored]`** surfaces (max 8 per workflow run) are authored by `-o` via
     `dashboard_surface_upsert/patch`, rendered strictly via an inert Markdown AST with raw HTML
     disabled, `javascript:` / `data:` URLs rejected, and external `https:` image/media loads
     blocked (`img-src 'none'` / host-bundled local assets only) under Trusted Chrome's
@@ -225,7 +228,7 @@ token + strict JSON + closed param allowlists; leaf sandboxes receive zero acces
 | Namespace | MCP Tools | Guardrails |
 |---|---|---|
 | **Config (existing `prd_l`)** | `config_list/get/schema/diff/history/propose_revision(kind="workflow", ...)` | Human-gated via Tier-A `Approval Inbox` with 10 `SECURITY_DELTA_TRIGGERS`; `builtin/*` immutable. |
-| **Workflow** | `workflow_plan_preview`, `workflow_start`, `workflow_status`, `workflow_signal`, `workflow_pause`, `workflow_resume`, `workflow_stop` | `observe_only` + `$0` spend auto-admits **only** when compiled reachable effects pass the observe-only allowlist (zero launches/patches/nudges/lane-pausing/factories), attaches strictly via a **nonexclusive observer subscription** (never acquiring or retaining `workflow_lane_leases`), and stays within `SubtreeBudget` and `max_active_workflow_runs` / rate limits; all other runs and **every** live migration to a new digest require a Tier-A `WorkflowRunLease`. `-o` may `pause`/`resume`/`stop`/`signal` **only** `-o`-owned runs (or allowlisted signals in `WorkflowRunLease`), never operator-owned supervisors. |
+| **Workflow** | `workflow_plan_preview`, `workflow_start`, `workflow_status`, `workflow_signal`, `workflow_pause`, `workflow_resume`, `workflow_stop` | `observe_only` + `$0` spend auto-admits **only** when compiled reachable effects pass the observe-only allowlist (zero launches/patches/nudges/lane-pausing/factories), attaches strictly via a **nonexclusive observer subscription** (never acquiring or retaining `workflow_lane_leases`), and stays within `SubtreeBudget` and `max_active_workflow_runs` / rate limits; [scoped planning permission](prd_n1.md#scoped-planning-permission) is the only additional automatic start path and still requires a bound per-run lease. Other orchestrator starts and **every** live migration to a new digest require explicit Tier A review. `-o` may `pause`/`resume`/`stop`/`signal` **only** `-o`-owned runs (or allowlisted signals in `WorkflowRunLease`), never operator-owned supervisors. |
 | **Metrics & Bearings** | `metrics_query`, `metrics_anomalies`, `fleet_bearings_snapshot(format="toon")` | Strictly read-only, enforcing per-record `(caller, run_id, SubtreeBudget, target_incarnation)` authorization on every row and aggregate input. TOON table emits **only** host-authoritative numeric/enum/validated-identifier fields (preventing TOON row spoofing); any opted-in untrusted snippets are emitted separately inside 128-bit random-nonce `<oc-untrusted-data nonce="...">` blocks. |
 | **Human Inbox** | `inbox_post`, `inbox_list`, `inbox_get`, `inbox_note`, `inbox_receipts` | Per-record `(caller, run_id, SubtreeBudget, target_incarnation)` authorization on every read/write/note/receipt; rate-limited; partitioned `dedupe_key` prevents collision with operator gates; `<= 16 KiB`; `-o`'s `inbox_post` creates advisory (`lane_paused = 0`) items only. |
 | **Dashboard** | `dashboard_surface_upsert`, `dashboard_surface_patch`, `dashboard_surface_delete` | Per-record `(caller, run_id, SubtreeBudget, target_incarnation)` authorization; restricted to `owner_kind="orchestrator_overlay"`, closed `oc-ui@1` catalog, read-only navigation `action_chips` only, max 8 overlays/run, `<= 32 KiB`; cannot modify `workflow_default` surfaces. |
@@ -238,8 +241,8 @@ host-owned `0o700`/`0o600` source, 0 base tokens until invoked). The skill teach
 1. Required `run_parameters` and how to invoke `workflow_plan_preview` / `workflow_start`.
 2. How to read `fleet_bearings_snapshot(format="toon")` and `metrics_query` instead of polling raw
    threads.
-3. Which `[Orchestrator Overlay]` surface schema to maintain (e.g., milestone checklist or PR matrix)
-   alongside the baked-in `[Deterministic Workflow]` health card.
+3. Which `[Orchestrator-authored]` surface schema to maintain (e.g., milestone checklist or PR matrix)
+   alongside the baked-in `[Host-generated]` health card.
 4. How to post non-blocking advisory notices via `inbox_post` (`lane_paused = 0`) and monitor
    host-posted `human_gate_async` gates via `inbox_list` asynchronously while sibling lanes keep
    running.
@@ -284,15 +287,52 @@ approving a workflow does not turn its text into host text.
   fixtures, and check they cannot imitate a host label in the list, the diagram, the run view or
   the change review.
 
-- **Workflow list.** Available workflows and active runs, with owner (operator or `-o`), mode,
-  autonomy level, status and lease state.
-- **Workflow definition.** A diagram the host generates from the compiled plan
+- **Workflow list & synchronized Fleet / Left-Nav filtering.** Available workflows and active
+  runs, with owner (operator or `-o`), mode, autonomy level, status and lease state. Entering
+  Workflows from the selector opens Definitions, the first tab. Runs comes second.
+  View runs scopes the Runs tab to that workflow. Preserve explicit links into Runs.
+  Keep direct links to a run, stage or revision. Put matching project queue rows below Runs.
+  Give Fleet and the tree common Status, Workers, Projects and Workflows filters with an
+  active count, readable scope summary and Clear. Filter state stays sticky and synchronized
+  between left navigation and Fleet Overview. Viewing or editing a workflow automatically applies
+  that workflow filter to left navigation so its sandboxes stay visible; the Orchestrator stays
+  pinned, top-level project groupings remain visible, and hosts/remotes with no matching entries
+  collapse out. Clicking a sandbox or thread displays its active workflow instance in detail with
+  a direct link to the run view.
+  Use a compact attributed inline workflow symbol and underlined name without a visible Open
+  prefix; preserve its accessible action name and contextual return. Keep complete Attention
+  icon-and-reason links separated by an 8 px gap, wrapping between complete groups.
+- **Workflow definition (Option C — view-only diagram + disk file link + `/btw` staged edits).**
+  A view-only diagram the host generates from the compiled plan
   ([prd_n1](prd_n1.md#authoring-surface-and-authored-deterministic-steps)): stages, lanes, gates
   and transitions. Each stage is marked as an LLM lane, a deterministic host action or a human
-  gate. Beside it sit the reachable effects, the limits and the plan digest.
-- **Workflow run.** The same diagram with the run's current position, per-lane state and the
-  step log. Each lane links to its sandbox thread, each gate to its Human Inbox item or
-  approval. `oc-ui@1` surfaces for the run appear here with their provenance pills.
+  gate. Beside it sit the reachable effects, the limits, the plan digest, and a clickable link
+  opening the workflow file's host folder in the system file explorer for out-of-band editing.
+  The host watches the file on disk and validates every save fail-closed, surfacing inline
+  validation errors without activating an invalid definition. Use the nested
+  [workflow editor](#editing-a-workflow-with-the-orchestrator) for in-app changes.
+  Workflow controls and definition changes retain their separate approval requests.
+- **Workflow run (Option A — diagram canvas + right-hand Node Inspector drawer).** The same
+  diagram with the run's current position, per-lane state, and a right-hand Node Inspector drawer
+  showing the selected stage's step log, status, and linked artifacts. Each lane links to its
+  sandbox thread, each gate to its Human Inbox item or approval. `oc-ui@1` surfaces for the run
+  appear here with their provenance pills. Let the operator close and reopen the inspector.
+  Distinguish current position, inspected stage and keyboard focus. Return focus to the stage
+  on dismissal. Keep a complete, expandable text view of transitions.
+  Omit visible Inspect and Inspecting labels on stage nodes. Retain stage names and accessible
+  names, pointer/hover/pressed feedback and a visibly selected inspector node. The current-stage
+  double border and independent keyboard focus remain distinguishable, including on touch.
+- **Start / Queue Run.** Use a dedicated [planning and draft page](prd_n4.md) with the
+  protected approval in context. Let Request changes return feedback to the same planning
+  thread. Retire the old request and require fresh review for changed inputs. Support multiple concurrent
+  instances of the same workflow (each with its own `instance_name` and run parameters) while
+  enforcing per-workstation and per-remote concurrency caps and orchestrator-managed queueing.
+  An agent belongs to at most one owning workflow at a time. Separate agents on the same
+  workstation or remote may run separate workflows. An orchestrator-of-orchestrators is deferred.
+  The planning page, approval pane and queue show a `Blocked` state that disables
+  `Approve & Start Run` while upstream blockers remain unresolved. Automated ingestion of
+  external `blocked by` links (such as Jira) is deferred to a later PRD pass. Visual design for all views above stays with
+  **Dashboard design** ([prd_m3a1](prd_m3a1.md#design-supplement)).
 - **Change review (Wave 2 / [Gap M3.7](prd_m3.md#concrete-gaps-and-checkboxes)).** A proposed
   workflow revision arrives as a Tier A approval from `config_propose_revision`. Show what changed
   in the workflow's own terms: stages, transitions, effects, limits and templates added, removed or
@@ -312,20 +352,125 @@ approving a workflow does not turn its text into host text.
 
 ---
 
+#### Editing a workflow with the orchestrator
+
+- [ ] On Definitions, initially show multiple collapsed Extensions-style rows, with attributed
+      name, effective revision and active count when supplied. Toggle from the whole summary in
+      either state with one keyboard disclosure and announced expansion; independent controls
+      do not toggle it. Expand in place for the description and aligned scope table, source
+      version, usage and actions. Keep help and secondary evidence light. Identify the effective
+      copy for the selected project. View opens the exact definition and revision named in that row. Keep a
+      historical run’s pinned definition distinct from the copy used for new starts.
+- [ ] Offer Edit global, Edit project copy or Copy to project and edit as applicable.
+      For a new copy, select the destination and create a private working draft from the
+      chosen source before editing. Show source and destination separately. The seed stays
+      immutable. Publishing a new override or replacing a copy requires approval. Existing
+      effective definitions stay active until then.
+- [ ] Open **Workflows / Definitions / PRD delivery pipeline / Edit** as a nested page.
+      Keep Start / Queue run on the definition page and out of Edit. Show the edit target,
+      current revision and recipient above a dedicated `/btw` conversation. Use an authorized
+      project orchestrator for its project or an authorized workstation orchestrator for
+      the selected scope. Editing a workflow never starts a [planning workflow](prd_n4.md).
+- [ ] Attach the target before every message as visible, read-only context supplied by the
+      host. For example, **Edit PRD delivery pipeline · Project crew-demo · Base revision 4**.
+      The operator edits only the request, such as “Ask for review again after a failed retry.”
+      Bind the workflow identity, scope, base revision and current draft to the tool request
+      independently of prompt text. Recheck permissions and target on every proposal.
+      Text in a message cannot retarget the draft. Changing scope requires explicit selection
+      and a separate edit context. If the base changes, stop and compare before continuing.
+- [ ] Show the conversation and cumulative Before / After diff on the same page. Update the
+      comparison below the conversation after each successful edit against the original base.
+      Preserve the last valid diff on failure and explain which request failed. Include stages,
+      transitions, prompts, effects, limits, grants and leases. On narrow screens preserve
+      both views and return focus when moving between them. Elsewhere in Threads, show the
+      same conversation with compact tool results and a link to the current comparison.
+- [ ] Stage for approval defers review. Review and approve now opens the same bound change
+      in the protected Approval Inbox pane. Follow the change review rules above. Every
+      changed candidate invalidates the previous review. Cancel returns to the initiating
+      definition or row without publishing. Approval updates the effective revision and
+      notifies the main orchestrator. Further edits start from the newly approved base.
+- [ ] Verify a new project copy, a Global edit, two follow-up requests, a failed edit,
+      a conflicting external save, a stale approval and a successful resubmission. Check
+      that an existing run keeps its original revision throughout.
+
+#### Navigation and review outcomes
+
+- [ ] Place breadcrumbs above the title to show the object hierarchy. Show **Return to**
+      only for an actual detour, including a prefiltered primary view reached from another
+      section. Ordinary top-level navigation and tab switches create no return link.
+      In a sandbox’s Workflow tab, place one Open active step action beside the stage name.
+      Return restores the originating sandbox or thread and tab. Breadcrumbs still lead up
+      through the run, workflow and Definitions.
+      Omit repeated Settings and tab breadcrumbs on primary Settings tabs; keep nested
+      destinations and genuine detours. Align proportional breadcrumb links, separators,
+      source labels and monospaced names, and align Health with its snapshot timestamp.
+- [ ] Use a single contextual pane for stage inspection, evidence, lease approval and inbox
+      content. A new explicit selection replaces unrelated content in either direction. On
+      tab, project, thread, artifact or inbox changes, dismiss stale context and focus the new
+      destination. Preserve unsent drafts by exact target, selected versus current stage,
+      filters and scroll on a genuine return. Close or Escape restores the latest opener.
+      Switching never approves, cancels or releases a persistent hold. Remask secret values
+      before scope changes, including mobile panes.
+- [ ] Give each project a right-aligned hammer named Edit project plus the project name.
+      It opens Settings → Projects with that project expanded, focused and visible; it does
+      not toggle the project folder. Return to that initiating control with its prior view
+      and filters. Use whole-summary disclosures for project rows with independent copy,
+      explorer and other controls. Link orchestrator names directly to their threads and
+      keep pinned Root separate from safely confirmed removable project entries.
+- [ ] Name a genuine Browser detour Return to Workspace Browser and restore its capture and
+      position. Show a green play with Live, changing to a red square with Stop on hover or
+      keyboard focus and offering a discoverable touch equivalent. Only explicit activation
+      stops observation; preserve reconnect, provenance and checkpoint links.
+- [ ] Keep the header lists distinct from scoped entry. From Fleet, a run row, thread or stage,
+      select the exact request or gate. For several matches show a scoped list. For absent
+      identifiers explain unavailable details. Restore the invoking row or message, filters,
+      stage, expansion, scroll and focus. Include browser Back and keyboard dismissal.
+- [ ] Show pending approvals first. **Show resolved** reveals separate read-only history with
+      target, outcome, time and available receipt. Require review of the exact current inputs,
+      effects and security changes. In a refreshed batch rebuild eligible and excluded runs,
+      reasons, counts, heads and identity together. A superseded card cannot be re-enabled
+      on the same stale evidence. Route a single paused gate to its own lease.
+- [ ] Expand each Human Inbox item directly below its row. Show the requested action,
+      author, warning severity, evidence summary and Full evidence link. Put base commit,
+      commit, tree, digests and review pin in Full evidence. Keep the exact evidence available
+      before deciding. Reply goes to the author. Open conversation goes to the blocked step.
+      Explain a two-nudge advisory separately from a decision. Require all distinct evidence pages
+      before a positive decision. For oversized evidence offer only allowed negative actions
+      and explain how to request a smaller submission. An artifact link cannot unlock approval.
+      A replacement revision resets viewed evidence. Show success only for the matching
+      outcome and receipt. On a changed PR head return to verification. Keep pinned workflow
+      evidence independent of unrelated live head movement.
+- [ ] Show every queue entry on its run, a single-project eligible group on its project and
+      a single eligible sandbox in that sandbox. Distinguish waiting for capacity, approval,
+      human action and execution. Keep queued or blocked states out of running counts.
+
 ## Concrete checkboxes and open decisions
 
 The order these are delivered in is in [prd_n](prd_n.md#delivery-order). The Human Inbox and the
-minimal crew pipeline come first.
+minimal crew pipeline come first. Backend Gate 1 design for `dashboard_surfaces` (`oc-ui@1` store
+and TOCTOU verification) and per-record-authorized `-o` MCP tools is documented in
+[N3_SURFACES_MCP_GATE1_WALKTHROUGH.md](spikes/n/N3_SURFACES_MCP_GATE1_WALKTHROUGH.md) (default-deny
+capability gates keep the project-scoped overlay decision below open).
 
 - [ ] Build the [workflow list, definition and run views](#4-workflow-views-and-change-review)
       (Wave 1) and the change review (Wave 2), from the
       [design supplement](prd_m3a1.md#design-supplement).
 
-- [ ] Add `human_inbox_items` and `dashboard_surfaces` tables + TOCTOU fingerprint verification +
-      `HumanDecisionReceipt` audit trail in `oc_registry.py` / `oc_daemon.py`.
-- [ ] Expose `workflow_*`, `metrics_*`, `fleet_bearings_snapshot`, `inbox_*`, `dashboard_*`, and
-      `calibration_*` MCP tools on `-o`'s private UDS RPC server (`oc_coord_rpc.py` /
-      `oc_config_mcp.py`).
+- [ ] Add `dashboard_surfaces`, `dashboard_surface_seq`, `metrics_rollups_by_target`, and
+      `human_inbox_notes` STRICT tables + surface TOCTOU verification in `oc_workflow/store.py` and
+      `oc_workflow/surfaces.py` (building on `human_inbox_items` and `HumanDecisionReceipt` already
+      landed in `oc_workflow/store.py` / `oc_workflow/inbox.py` in Wave 1B/1C; see
+      [N3_SURFACES_MCP_GATE1_WALKTHROUGH.md](spikes/n/N3_SURFACES_MCP_GATE1_WALKTHROUGH.md)).
+- [x] Wave 1C: item-local `gate_kind` and `audience_role` columns, the resolver-role mapping, separate
+      stored and projected digests, the `inbox_resolve` classifier order, replacement identity
+      with history and current-item indexes, and a compile-time rule that every `code_review` gate
+      offers `reject`. Decided by the maintainer on 2026-11-29; see
+      [Wave 1 walkthrough §3.6](spikes/n/WAVE1_GATE1_WALKTHROUGH.md#6-maintainer-rulings-2026-11-29-inbox-item-authority-digests--replacement-identity-wave-1c)
+      (implemented in PR #215).
+- [ ] Expose per-record-authorized `workflow_*`, `metrics_*`, `fleet_bearings_snapshot`, `inbox_*`,
+      `dashboard_*`, and `calibration_*` MCP tools over `-o`'s private `0o700` UDS server via
+      `oc_workflow/mcp_server.py` and `oc_workflow/mcp_tools.py` (`config_*` stays under [prd_l](prd_l.md);
+      see [N3_SURFACES_MCP_GATE1_WALKTHROUGH.md](spikes/n/N3_SURFACES_MCP_GATE1_WALKTHROUGH.md)).
 - [ ] Build Trusted Host Chrome views in the shell the
       [control-plane decision](prd_m.md#control-plane-decision) selects: the
       [M3b Tauri](prd_m3b.md) app if Tauri qualification passes, the
@@ -333,16 +478,20 @@ minimal crew pipeline come first.
       qualification first. The views are:
       `Tier B Human Inbox` drawer (strictly separate from `Tier A Approval Inbox`), `Tier C Health
       Ribbon`, `Workflows` panel, and closed `oc-ui@1` Svelte component catalog with provenance pills.
-- [ ] Author minimal `builtin/prd-delivery-pipeline.toml` + `SKILL.md` (Wave 1: single `ship_lane`,
-      one `safe_run` verification step, and one non-blocking `human_gate_async` gate).
+- [x] Author minimal `builtin/prd-delivery-pipeline.toml` + `SKILL.md` (Wave 1: single `ship_lane`,
+      one `safe_run` verification step, and one non-blocking `human_gate_async` gate; implemented
+      in `oc_workflow/builtin_pipeline.py`, PR #126).
 - [ ] Extend `builtin/prd-delivery-pipeline.toml` + `SKILL.md` (Wave 2: parallel implementor /
       adversarial-reviewer lanes and scout lane).
-- [ ] **(decision needed)** Should `-o` be allowed to register `[Orchestrator Overlay]` dashboard
+- [ ] **(later PRD pass)** External issue-tracker
+      `blocked by` ingestion (e.g., Jira) driving the `Blocked` queue state automatically, and
+      orchestrator-of-orchestrators coordination.
+- [ ] **(decision needed)** Should `-o` be allowed to register `[Orchestrator-authored]` dashboard
       surfaces *outside* an active workflow run (e.g., an ad-hoc project status card), or only bound
       to a `workflow_run_id`?
   - **Option A (Recommended):** Allow both workflow-bound overlays and a small bounded set (max 4)
     of project-scoped `-o` overlays under the exact same closed `oc-ui@1` catalog and
-    `[Orchestrator Overlay]` provenance badge.
+    `[Orchestrator-authored]` provenance badge.
     - *Pros:* Lets `-o` surface ad-hoc fleet/project trackers even when no formal `workflow@1` run
       is active.
     - *Cons:* Requires a project-level cleanup rule when all sandboxes in a project stop.

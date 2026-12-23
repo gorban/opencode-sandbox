@@ -6,7 +6,9 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from oc_providers import config as provider_config
 from oc_providers.config import (
     CONFIG_FILENAME,
     MAX_CONFIG_BYTES,
@@ -171,6 +173,8 @@ class ProviderProfileSetTests(unittest.TestCase):
             (_SAMPLE.replace(_LAUNCH, _LAUNCH + 'default_model = "gpt-6.2-sol"\n'), "conflicts"),
             ("unexpected = 0\n" + _SAMPLE, "unexpected top-level"),
             ("profile_sets = true\n", "must be a table"),
+            ("[profile_sets]\nsubscriptions = 5\n", "invalid name or fields"),
+            ("launch = 5\n" + _SET, "invalid fields in .*launch"),
             (_SAMPLE.replace("[profile_sets.subscriptions.members]", 'billing = "subscription"\n[profile_sets.subscriptions.members]'), "invalid name or fields"),
             (_SAMPLE.split('"openai/harbor" = [')[0], "requires 1 to .* members"),
             (_SAMPLE.replace('["gpt-6.2-sol", "gpt-extra"]', "[]"), "requires 1 to .* models"),
@@ -223,6 +227,16 @@ class ProviderProfileSetTests(unittest.TestCase):
         with self.assertRaisesRegex(ProviderConfigError, "must use subscription") as caught:
             self.parse(instances=(api_key, *_EXPECTED_INSTANCES[1:]))
         self.assertEqual(caught.exception.code, "invalid_provider_config")
+
+    def test_member_refusals_are_raised_by_the_member_parser_itself(self):
+        # Called directly as well: under Python 3.12, Coverage.py's pure-Python tracer drops the
+        # final arc of a frame that raises inside the set parser's generator expression.
+        instances = {(spec.kind, spec.label): spec for spec in _EXPECTED_INSTANCES}
+        with self.assertRaisesRegex(ProviderConfigError, "undeclared provider instance"):
+            provider_config._parse_profile_set_member("openai/missing", ["gpt-6.2-sol"], instances)
+        api_key = {**instances, ("openai", "harbor"): replace(_EXPECTED_INSTANCES[0], auth_mode="api_key")}
+        with self.assertRaisesRegex(ProviderConfigError, "must use subscription"):
+            provider_config._parse_profile_set_member("openai/harbor", ["gpt-6.2-sol"], api_key)
 
     def test_set_member_and_model_caps_apply_independently(self):
         capped_sets = self.parse("".join(
@@ -280,6 +294,45 @@ class ProviderProfileSetTests(unittest.TestCase):
                 config_path.write_text(_DECLARATIONS + addition, encoding="utf-8")
                 with self.assertRaisesRegex(ProviderConfigError, "invalid fields in .*launch|unexpected top-level"):
                     load_provider_config(config_dir=directory, sandbox_dir=directory.parent / "unused-sandbox")
+
+    def test_managed_snapshot_keeps_legacy_selection_and_digests_dormant_declarations(self):
+        legacy = _DECLARATIONS + '[launch]\nmini = true\ndefault_provider = "openai/meridian"\n'
+        with tempfile.TemporaryDirectory(prefix="oc-profile-set-test-") as tmp:
+            directory = Path(tmp)
+            options = {"config_dir": directory, "sandbox_dir": directory.parent / "unused-sandbox"}
+            load = provider_config.load_managed_provider_config_with_digest
+            self.assertEqual(load(**options), (None, None))
+            path = directory / CONFIG_FILENAME
+            path.write_text(legacy, encoding="utf-8")
+            path.chmod(0o600)
+            baseline = provider_config.load_provider_config_with_digest(**options)
+            self.assertEqual(load(**options), baseline)
+
+            dormant = (legacy + _SET).encode("utf-8")
+            path.write_bytes(dormant)
+            reader = provider_config._read_trusted_toml_bytes
+            with patch.object(provider_config, "_read_trusted_toml_bytes", wraps=reader) as read:
+                snapshot, digest = load(**options)
+            read.assert_called_once()
+            self.assertEqual(snapshot, baseline[0])
+            self.assertEqual(digest, hash_providers_config_bytes(dormant))
+            self.assertNotEqual(digest, baseline[1])
+
+    def test_managed_snapshot_rejects_malformed_sets_and_disabled_selected_defaults(self):
+        disabled = _DECLARATIONS.replace("[providers.openai.harbor]\nenabled = true",
+                                         "[providers.openai.harbor]\nenabled = false")
+        malformed = _SET.replace('"gpt-extra"', 'false')
+        for raw, reason in (
+            (_DECLARATIONS + malformed, "invalid profile set member model ID"),
+            (disabled + _SAMPLE, "selected profile set default is disabled"),
+            ("unexpected = 0\n" + _DECLARATIONS, "unexpected top-level"),
+        ):
+            with (self.subTest(reason=reason),
+                  patch.object(provider_config, "_read_trusted_toml_bytes", return_value=raw.encode("utf-8")),
+                  self.assertRaisesRegex(ProviderConfigError, reason)):
+                provider_config.load_managed_provider_config_with_digest(
+                    config_dir=Path("/fixture-config"), sandbox_dir=Path("/fixture-sandbox")
+                )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,318 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.workspace.tree": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dfmuijswtg3vscbfr5cg55qw5q6",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 20,
+      "data": {
+        "projects": [
+          {
+            "id": "synthetic-project-1",
+            "label": {
+              "text": "Fixture Workshop",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "synthetic-sandbox-10",
+                "addr": "synthetic-sandbox-10",
+                "worker_ref": "local",
+                "incarnation_id": "inc-s-10",
+                "status": "running",
+                "attention": 0,
+                "grants": [],
+                "last_meaningful_change": 1795640400000,
+                "health": {
+                  "code": "on_track"
+                },
+                "threads": [
+                  {
+                    "thread_id": "synthetic-thread-1",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Build thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "thread_id": "synthetic-thread-2",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Review thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "synthetic-sandbox-11",
+                "addr": "synthetic-sandbox-11",
+                "worker_ref": "local",
+                "incarnation_id": "inc-s-11",
+                "status": "running",
+                "attention": 0,
+                "grants": [],
+                "last_meaningful_change": 1795640400000,
+                "health": {
+                  "code": "on_track"
+                },
+                "threads": [
+                  {
+                    "thread_id": "synthetic-thread-1",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Build thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "thread_id": "synthetic-thread-2",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Review thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "synthetic-sandbox-12",
+                "addr": "synthetic-sandbox-12",
+                "worker_ref": "local",
+                "incarnation_id": "inc-s-12",
+                "status": "running",
+                "attention": 0,
+                "grants": [],
+                "last_meaningful_change": 1795640400000,
+                "health": {
+                  "code": "on_track"
+                },
+                "threads": [
+                  {
+                    "thread_id": "synthetic-thread-1",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Build thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "thread_id": "synthetic-thread-2",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Review thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "synthetic-sandbox-13",
+                "addr": "synthetic-sandbox-13",
+                "worker_ref": "local",
+                "incarnation_id": "inc-s-13",
+                "status": "running",
+                "attention": 0,
+                "grants": [],
+                "last_meaningful_change": 1795640400000,
+                "health": {
+                  "code": "on_track"
+                },
+                "threads": [
+                  {
+                    "thread_id": "synthetic-thread-1",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Build thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "thread_id": "synthetic-thread-2",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Review thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "synthetic-sandbox-14",
+                "addr": "synthetic-sandbox-14",
+                "worker_ref": "local",
+                "incarnation_id": "inc-s-14",
+                "status": "running",
+                "attention": 0,
+                "grants": [],
+                "last_meaningful_change": 1795640400000,
+                "health": {
+                  "code": "on_track"
+                },
+                "threads": [
+                  {
+                    "thread_id": "synthetic-thread-1",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Build thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "thread_id": "synthetic-thread-2",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Review thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "synthetic-sandbox-15",
+                "addr": "synthetic-sandbox-15",
+                "worker_ref": "local",
+                "incarnation_id": "inc-s-15",
+                "status": "running",
+                "attention": 0,
+                "grants": [],
+                "last_meaningful_change": 1795640400000,
+                "health": {
+                  "code": "on_track"
+                },
+                "threads": [
+                  {
+                    "thread_id": "synthetic-thread-1",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Build thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "thread_id": "synthetic-thread-2",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Review thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "synthetic-sandbox-16",
+                "addr": "synthetic-sandbox-16",
+                "worker_ref": "local",
+                "incarnation_id": "inc-s-16",
+                "status": "running",
+                "attention": 0,
+                "grants": [],
+                "last_meaningful_change": 1795640400000,
+                "health": {
+                  "code": "on_track"
+                },
+                "threads": [
+                  {
+                    "thread_id": "synthetic-thread-1",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Build thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "thread_id": "synthetic-thread-2",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Review thread",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "synthetic-project-2",
+            "label": {
+              "text": "Fixture Archive",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "synthetic-sandbox-2",
+                "addr": "synthetic-sandbox-2",
+                "worker_ref": "local",
+                "incarnation_id": "inc-synthetic-sandbox-2",
+                "status": "offline",
+                "attention": 0,
+                "grants": [],
+                "last_meaningful_change": 1795640400000,
+                "health": {
+                  "code": "offline"
+                },
+                "threads": []
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/projects/0/sandboxes",
+    "stage": "schema",
+    "keyword": "maxItems"
+  },
+  "defect": "H23: more sandboxes in one project than the schema bound of 6 (the spike bound was 16 in total)",
+  "repair": [
+    {
+      "op": "truncate",
+      "path": "/data/projects/0/sandboxes",
+      "max": 6
+    }
+  ]
+}

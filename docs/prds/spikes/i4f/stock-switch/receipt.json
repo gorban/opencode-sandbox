@@ -1,0 +1,515 @@
+{
+  "version": "opencode v2.3.0",
+  "sha256": "2e0e4656521ca56e5ba16a00d48429958b8105b3fa6466710a4350e68759381f",
+  "interfaces": [
+    "lo"
+  ],
+  "unrun": [
+    "stale epoch replay",
+    "request held across grant change"
+  ],
+  "cases": [
+    {
+      "mode": "full",
+      "projection": "directory",
+      "turns": [
+        {
+          "epoch": 1,
+          "stock_pid": 21,
+          "picker_row": "Opal v2 - claude/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn"
+          ],
+          "visible_ok_count": 1
+        },
+        {
+          "epoch": 2,
+          "stock_pid": 21,
+          "picker_row": "Opal v2 - google/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn",
+            "Fixture B middle turn"
+          ],
+          "visible_ok_count": 2
+        },
+        {
+          "epoch": 3,
+          "stock_pid": 21,
+          "picker_row": "Opal v2 - claude/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn",
+            "Fixture B middle turn",
+            "Fixture A final turn"
+          ],
+          "visible_ok_count": 3
+        }
+      ],
+      "transitions": [
+        {
+          "from": 1,
+          "open_picker_refresh_s": 0.255
+        },
+        {
+          "from": 2,
+          "open_picker_refresh_s": 0.255
+        }
+      ],
+      "session_id": "ses_dd99a9528ffeKyobO1cg2jI1BK",
+      "workspace_marker": {
+        "device": 52,
+        "inode": 3537304,
+        "bytes": "synthetic workspace continuity\n",
+        "unchanged": true
+      },
+      "requests": [
+        {
+          "method": "POST",
+          "target": "/1/claude--personal/v1/chat/completions",
+          "epoch": 1,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        },
+        {
+          "method": "POST",
+          "target": "/2/google--personal/v1/chat/completions",
+          "epoch": 2,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture B middle turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        },
+        {
+          "method": "POST",
+          "target": "/3/claude--personal/v1/chat/completions",
+          "epoch": 3,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture B middle turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture A final turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        }
+      ]
+    },
+    {
+      "mode": "mini",
+      "projection": "directory",
+      "turns": [
+        {
+          "epoch": 1,
+          "stock_pid": 218,
+          "picker_row": "Opal v2 - claude/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn"
+          ],
+          "visible_ok_count": 1
+        },
+        {
+          "epoch": 2,
+          "stock_pid": 218,
+          "picker_row": "Opal v2 - google/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn",
+            "Fixture B middle turn"
+          ],
+          "visible_ok_count": 2
+        },
+        {
+          "epoch": 3,
+          "stock_pid": 218,
+          "picker_row": "Opal v2 - claude/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn",
+            "Fixture B middle turn",
+            "Fixture A final turn"
+          ],
+          "visible_ok_count": 3
+        }
+      ],
+      "transitions": [
+        {
+          "from": 1,
+          "open_picker_refresh_s": 0.253
+        },
+        {
+          "from": 2,
+          "open_picker_refresh_s": 0.252
+        }
+      ],
+      "session_id": "ses_dd99a8710ffee8IkHjmk8welbd",
+      "workspace_marker": {
+        "device": 52,
+        "inode": 3537304,
+        "bytes": "synthetic workspace continuity\n",
+        "unchanged": true
+      },
+      "requests": [
+        {
+          "method": "POST",
+          "target": "/1/claude--personal/v1/chat/completions",
+          "epoch": 1,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        },
+        {
+          "method": "POST",
+          "target": "/2/google--personal/v1/chat/completions",
+          "epoch": 2,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture B middle turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        },
+        {
+          "method": "POST",
+          "target": "/3/claude--personal/v1/chat/completions",
+          "epoch": 3,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture B middle turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture A final turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        }
+      ]
+    },
+    {
+      "mode": "full",
+      "projection": "file",
+      "turns": [
+        {
+          "epoch": 1,
+          "stock_pid": 409,
+          "picker_row": "Opal v2 - claude/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn"
+          ],
+          "visible_ok_count": 1
+        },
+        {
+          "epoch": 2,
+          "stock_pid": 594,
+          "picker_row": "Opal v2 - google/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn",
+            "Fixture B middle turn"
+          ],
+          "visible_ok_count": 2
+        },
+        {
+          "epoch": 3,
+          "stock_pid": 776,
+          "picker_row": "Opal v2 - claude/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn",
+            "Fixture B middle turn",
+            "Fixture A final turn"
+          ],
+          "visible_ok_count": 3
+        }
+      ],
+      "transitions": [
+        {
+          "from": 1,
+          "stale_after_seconds": 5,
+          "stale_after_reopen": true,
+          "stale_after_full_reload": true,
+          "retired_pid": 409,
+          "replacement_pid": 594,
+          "explicit_session_id": "ses_dd99a73b2ffejPegj6NlyD11Du"
+        },
+        {
+          "from": 2,
+          "stale_after_seconds": 5,
+          "stale_after_reopen": true,
+          "stale_after_full_reload": true,
+          "retired_pid": 594,
+          "replacement_pid": 776,
+          "explicit_session_id": "ses_dd99a73b2ffejPegj6NlyD11Du"
+        }
+      ],
+      "session_id": "ses_dd99a73b2ffejPegj6NlyD11Du",
+      "workspace_marker": {
+        "device": 52,
+        "inode": 3537304,
+        "bytes": "synthetic workspace continuity\n",
+        "unchanged": true
+      },
+      "requests": [
+        {
+          "method": "POST",
+          "target": "/1/claude--personal/v1/chat/completions",
+          "epoch": 1,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        },
+        {
+          "method": "POST",
+          "target": "/2/google--personal/v1/chat/completions",
+          "epoch": 2,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture B middle turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        },
+        {
+          "method": "POST",
+          "target": "/3/claude--personal/v1/chat/completions",
+          "epoch": 3,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture B middle turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture A final turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        }
+      ]
+    },
+    {
+      "mode": "mini",
+      "projection": "file",
+      "turns": [
+        {
+          "epoch": 1,
+          "stock_pid": 935,
+          "picker_row": "Opal v2 - claude/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn"
+          ],
+          "visible_ok_count": 1
+        },
+        {
+          "epoch": 2,
+          "stock_pid": 1101,
+          "picker_row": "Opal v2 - google/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn",
+            "Fixture B middle turn"
+          ],
+          "visible_ok_count": 2
+        },
+        {
+          "epoch": 3,
+          "stock_pid": 1267,
+          "picker_row": "Opal v2 - claude/personal [subscription]",
+          "visible_prompts": [
+            "Fixture A first turn",
+            "Fixture B middle turn",
+            "Fixture A final turn"
+          ],
+          "visible_ok_count": 3
+        }
+      ],
+      "transitions": [
+        {
+          "from": 1,
+          "stale_after_seconds": 5,
+          "stale_after_reopen": true,
+          "retired_pid": 935,
+          "replacement_pid": 1101,
+          "explicit_session_id": "ses_dd99a0dd8ffeB0iCQxNhGjjImz"
+        },
+        {
+          "from": 2,
+          "stale_after_seconds": 5,
+          "stale_after_reopen": true,
+          "retired_pid": 1101,
+          "replacement_pid": 1267,
+          "explicit_session_id": "ses_dd99a0dd8ffeB0iCQxNhGjjImz"
+        }
+      ],
+      "session_id": "ses_dd99a0dd8ffeB0iCQxNhGjjImz",
+      "workspace_marker": {
+        "device": 52,
+        "inode": 3537304,
+        "bytes": "synthetic workspace continuity\n",
+        "unchanged": true
+      },
+      "requests": [
+        {
+          "method": "POST",
+          "target": "/1/claude--personal/v1/chat/completions",
+          "epoch": 1,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        },
+        {
+          "method": "POST",
+          "target": "/2/google--personal/v1/chat/completions",
+          "epoch": 2,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture B middle turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        },
+        {
+          "method": "POST",
+          "target": "/3/claude--personal/v1/chat/completions",
+          "epoch": 3,
+          "model": "opal-v2",
+          "messages": [
+            [
+              "user",
+              "Fixture A first turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture B middle turn"
+            ],
+            [
+              "assistant",
+              "ok"
+            ],
+            [
+              "user",
+              "Fixture A final turn"
+            ]
+          ],
+          "tools": false,
+          "accepted": true
+        }
+      ]
+    }
+  ]
+}

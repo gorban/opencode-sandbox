@@ -1,0 +1,272 @@
+{
+ "cases": [
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "# Heading `\n@node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R1a",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "# Heading `\n@node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R1a-claude",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "- item `\n- @node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R1b",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "- item `\n- @node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R1b-claude",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "| a | b |\n|---|---|\n| ` | @node_modules/x/README.md ` |\n"
+   },
+   "finding": "N1",
+   "id": "R1c",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "| a | b |\n|---|---|\n| ` | @node_modules/x/README.md ` |\n"
+   },
+   "finding": "N1",
+   "id": "R1c-claude",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "> q `\n***\n@node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R1d",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "> q `\n***\n@node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R1d-claude",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "<http://a.b/`> @node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R2a",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "<http://a.b/`> @node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R2a-claude",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "<a title=\"`\"> @node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R2b",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "<a title=\"`\"> @node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R2b-claude",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "<div>\n```\n</div>\n\n@node_modules/x/README.md\n\n```\n"
+   },
+   "finding": "N2",
+   "id": "R3a",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "<div>\n```\n</div>\n\n@node_modules/x/README.md\n\n```\n"
+   },
+   "finding": "N2",
+   "id": "R3a-claude",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "<!--\n```\n-->\n@node_modules/x/README.md\n```\n"
+   },
+   "finding": "N2",
+   "id": "R3b",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "<!--\n```\n-->\n@node_modules/x/README.md\n```\n"
+   },
+   "finding": "N2",
+   "id": "R3b-claude",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "<pre>\n\n```\n</pre>\n@node_modules/x/README.md\n```\n"
+   },
+   "finding": "N2",
+   "id": "R3c",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "<pre>\n\n```\n</pre>\n@node_modules/x/README.md\n```\n"
+   },
+   "finding": "N2",
+   "id": "R3c-claude",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "text\n  ```\n```\n@node_modules/x/README.md\n```\n"
+   },
+   "finding": "N2",
+   "id": "R4a",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "text\n  ```\n```\n@node_modules/x/README.md\n```\n"
+   },
+   "finding": "N2",
+   "id": "R4a-claude",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "~~~\n```\n~~~\n@node_modules/x/README.md\n```\n"
+   },
+   "finding": "N2",
+   "id": "R4b",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "~~~\n```\n~~~\n@node_modules/x/README.md\n```\n"
+   },
+   "finding": "N2",
+   "id": "R4b-claude",
+   "rule": "AC-AT-IMPORT"
+  }
+ ],
+ "controls": [
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "text\n```bash\n@node_modules/x\n```\nmore\n"
+   },
+   "id": "K1"
+  },
+  {
+   "files": {
+    "apps/dashboard/AGENTS.md": "mail me@here.example\n"
+   },
+   "id": "K2"
+  },
+  {
+   "files": {
+    "apps/dashboard/.claude/CLAUDE.md": "@../AGENTS.md\n\n```\n@x\n```\n"
+   },
+   "id": "K3"
+  }
+ ],
+ "root_cases": [
+  {
+   "files": {
+    "AGENTS.md": "- a `\n- npx evil `\n"
+   },
+   "finding": "N1",
+   "id": "R1f",
+   "rule": "AC-RUNNER"
+  },
+  {
+   "files": {
+    "AGENTS.md": "# a `\n@node_modules/x/README.md `\n"
+   },
+   "finding": "N1",
+   "id": "R1g",
+   "rule": "AC-AT-IMPORT"
+  },
+  {
+   "files": {
+    "AGENTS.md": "<http://a.b/`> npx evil `\n"
+   },
+   "finding": "N1",
+   "id": "R2c",
+   "rule": "AC-RUNNER"
+  },
+  {
+   "files": {
+    "AGENTS.md": "x \\`npx evil\\` y\n"
+   },
+   "finding": "N1",
+   "id": "R5a",
+   "rule": "AC-RUNNER"
+  },
+  {
+   "files": {
+    "AGENTS.md": "| a | `npx` |\n"
+   },
+   "finding": "N1",
+   "id": "R5b",
+   "rule": "AC-RUNNER"
+  },
+  {
+   "files": {
+    "AGENTS.md": "<b> `npx` </b>\n"
+   },
+   "finding": "N1",
+   "id": "R5c",
+   "rule": "AC-RUNNER"
+  },
+  {
+   "files": {
+    "AGENTS.md": "``npx`` and `a` `\n"
+   },
+   "finding": "N1",
+   "id": "R5d",
+   "rule": "AC-RUNNER"
+  }
+ ],
+ "root_controls": [
+  {
+   "files": {
+    "AGENTS.md": "never use `npx` or `uvx` here\n"
+   },
+   "id": "K4"
+  },
+  {
+   "files": {
+    "AGENTS.md": "- item:\n  ```bash\n  git fetch\n  ```\n"
+   },
+   "id": "K5"
+  }
+ ]
+}

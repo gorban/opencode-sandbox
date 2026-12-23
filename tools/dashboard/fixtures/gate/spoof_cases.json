@@ -1,0 +1,44 @@
+{
+ "cases": [
+  {
+   "id": "P1",
+   "text": "name: ${{ format('oc-sandbox dashboard-trusted / {0}', 'required') }}\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs:\n  x:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo\n"
+  },
+  {
+   "id": "P2",
+   "text": "name: matrix\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs:\n  x:\n    name: ${{ matrix.n }}\n    strategy:\n      matrix:\n        n: [a]\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo\n"
+  },
+  {
+   "id": "P3",
+   "text": "name: oc-sandbox dashboard-trusted\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs:\n  caller:\n    uses: ./.github/workflows/ci-baselines.yml\n"
+  },
+  {
+   "id": "P4",
+   "text": "name: post\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs:\n  x:\n    runs-on: ubuntu-24.04\n    permissions:\n      statuses: write\n    steps:\n      - run: echo\n"
+  },
+  {
+   "id": "P5",
+   "text": "name: post\non:\n  pull_request:\n    branches: [main]\npermissions: write-all\njobs:\n  x:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo\n"
+  },
+  {
+   "id": "P6",
+   "text": "name: post\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs:\n  x:\n    runs-on: ubuntu-24.04\n    permissions:\n      checks: write\n    steps:\n      - run: echo\n"
+  },
+  {
+   "id": "P7",
+   "text": "name: m\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs:\n  required:\n    strategy:\n      matrix:\n        n: [a]\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo\n"
+  },
+  {
+   "id": "P8",
+   "text": "name: OC-SANDBOX DASHBOARD\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs:\n  required:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo\n"
+  },
+  {
+   "id": "P9",
+   "text": "name: ${{ github.event.pull_request.title }}\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs:\n  x:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo\n"
+  },
+  {
+   "id": "P10",
+   "text": "name: ok\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs:\n  x:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo \"dashboard-trusted\"\n"
+  }
+ ]
+}

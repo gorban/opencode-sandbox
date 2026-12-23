@@ -1,0 +1,97 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.approval.get:apr-a91d": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djtorfixibfx4y2uiqd2dmjlnnd",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "request_id": "apr-a91d",
+        "revision": 1,
+        "digest": "0000000000000000262b69e000517fc7f128e70b17bb96c58afc461f76cf2196",
+        "kind": "sandbox_launch_plan",
+        "status": "pending",
+        "format_version": 2,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-orchestrator",
+          "channel": "orchestrator"
+        },
+        "intent": {
+          "text": "Launch new local sandbox feat-docs with Postgres and Chromium",
+          "source": "orchestrator",
+          "truncated": false
+        },
+        "operation": "launch_sandbox",
+        "alias": "feat-docs",
+        "pin": {
+          "target": "feat-docs",
+          "revision": 1,
+          "alias_generation": 1
+        },
+        "scope": {
+          "capabilities": [
+            "cap:postgres",
+            "cap:browser.chromium@1.0"
+          ],
+          "model": {
+            "alias": "claude-fable",
+            "variant": "medium"
+          }
+        },
+        "capability": "sandbox_launch",
+        "reference": "ref-apr-a91d",
+        "expires_at_ms": 1795645800000,
+        "expires_at": 1,
+        "incarnation": "a1b2c3d4e5f60718a1b2c3d4e5f60718",
+        "operator_session": "op-session-d1",
+        "requester_role": "orchestrator",
+        "kind_body": {
+          "plan_digest": "00000000000000000af3d49c3e2cd63d35cc08291c67f373ca274435c57e5747",
+          "addr": "feat-docs",
+          "security_delta": [
+            {
+              "code": "remote_write_granted",
+              "server": "mcp-docs",
+              "endpoint": "javascript:alert(1)"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/kind_body/security_delta/0/endpoint",
+    "stage": "semantic"
+  },
+  "defect": "G15: javascript: in a HostUrl (the canonical-URL rule is semantic, not a pattern)",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/data/kind_body/security_delta/0/endpoint",
+      "value": "https://example.invalid/mcp"
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/frames/query.approval.get:apr-a91d/data/digest",
+      "label": "design/approval/apr-a91d/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-a91d/data/kind_body/plan_digest",
+      "label": "design/approval/apr-a91d/plan_digest"
+    }
+  ]
+}

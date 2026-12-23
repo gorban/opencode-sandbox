@@ -32,6 +32,7 @@ from oc_providers.catalog import (
     validate_opencode_config,
 )
 from oc_providers.config import (
+    LaunchDefaults,
     ProviderConfigError,
     _account_home,
     _check_dir_stat,
@@ -45,7 +46,26 @@ from oc_providers.contracts import (
     RELAY_PORT_MIN,
     RelayMountPaths,
     SlotHandle,
+    UiMode,
 )
+from oc_providers.launch_limits import (
+    BudgetExceededError,
+    LaunchBudgetCoordinator,
+    compute_worst_case_turn_tokens,
+    has_replayed_reasoning_items,
+    resolve_effective_instance_limits,
+)
+from oc_providers.ordinary_holds import (
+    LiveSlotLock,
+    OrdinaryHoldActiveError,
+    OrdinaryHoldError,
+    OrdinaryHoldLockBusyError,
+    OrdinaryHoldRecord,
+    OrdinaryHoldStore,
+    PendingSendEntry,
+    PendingWriteDirSyncError,
+)
+from oc_providers.prepared_route import PreparedRouteGrant, build_prepared_worker_config
 from oc_providers.registry import default_session_adapters
 from .cli import Reason, RouteUnavailable, StreamTerminal, report_failure
 from .connection import ConnectionError
@@ -54,6 +74,7 @@ from .exposure import ExposureError, ExposureLedger
 from .live import make_backend
 from .profiles import ProfileError
 from .proof_gate import ProofGateError
+from .responses import encode_responses_body
 from .session_attach import filtered_attach_evidence, private_shared_file, verify_shared_file
 from .session_relay import READY_MARKER, readiness_mac
 from .managed import relay as relay_mod
@@ -127,6 +148,11 @@ _SPEC_KEYS = _BASE_SPEC_KEYS | _OPTIONAL_SPEC_KEYS
 _VALID_CLI_UI_MODES = frozenset({"default", "full", "mini"})
 
 _ERR_PROOF_NOT_ARMED = "proof_gate_not_armed"
+_EXPOSURE_REFUSALS = frozenset({
+    "exposure_hold_active", "exposure_hold_changed", "invalid_exposure_record",
+    "untrusted_exposure_store", "exposure_store_unavailable",
+})
+_OPERATION_CANCELLED = "openai_operation_cancelled"
 
 _ERROR_MAP = {
     "chatgpt_usage_limit": (429, "rate_limit_exceeded", "ChatGPT plan usage limit reached."),
@@ -140,10 +166,11 @@ _ERROR_MAP = {
     "openai_model_unavailable": (400, "model_unavailable", "Requested model is unavailable on this plan."),
     "connection_retired": (401, "session_revoked", "ChatGPT session has been disconnected or revoked."),
     "openai_operation_timed_out": (504, "timeout", "Upstream response timed out."),
-    "openai_operation_cancelled": (503, "cancelled", "Request was cancelled."),
+    _OPERATION_CANCELLED: (503, "cancelled", "Request was cancelled."),
     "exposure_hold_active": (403, "exposure_hold", "ChatGPT interactive dispatch is blocked by an exposure hold."),
     "exposure_hold_changed": (403, "exposure_hold", "ChatGPT exposure hold changed; interactive dispatch blocked."),
     "exposure_lock_busy": (503, "exposure_busy", "ChatGPT exposure ledger is temporarily busy; retry shortly."),
+    "ordinary_hold_lock_busy": (503, "ordinary_hold_busy", "Ordinary hold store is temporarily busy; retry shortly."),
     "invalid_exposure_record": (403, "exposure_hold", "ChatGPT exposure record is invalid; interactive dispatch blocked."),
     "untrusted_exposure_store": (403, "exposure_hold", "ChatGPT exposure store failed trust checks."),
     _ERR_PROOF_NOT_ARMED: (403, _ERR_PROOF_NOT_ARMED, "Proof gate is closed during discovery."),
@@ -218,6 +245,11 @@ class SessionPolicy:
     on_revoke: object = None
     proof_gate: object = None
     job_incarnation: str | None = None
+    request_budget: object = None
+    ordinary_hold_store: object = None
+    account_key: str | None = None
+    launch_id: str | None = None
+    hold_on_ambiguity: bool = False
 
 
 @dataclass(frozen=True)
@@ -272,18 +304,29 @@ class SessionBroker:
         self._on_revoke = active_policy.on_revoke
         self._proof_gate = active_policy.proof_gate
         self._job_incarnation = active_policy.job_incarnation
+        self._request_budget = active_policy.request_budget
+        self._ordinary_hold_store = active_policy.ordinary_hold_store
+        self._account_key = active_policy.account_key
+        self._launch_id = active_policy.launch_id or secrets.token_hex(16)
+        self._slot_live_id = secrets.token_hex(16)
+        self._hold_on_ambiguity = bool(active_policy.hold_on_ambiguity)
+        self._live_lock: LiveSlotLock | None = None
+        self._active_turns: dict[str, dict[str, object]] = {}
+        self._pending_removals: set[str] = set()
         self._vault = ReasoningVault()
         self._vault_lock = threading.Lock()
         self._turn_counter = 0
         self._stopped = threading.Event()
         self._revoked = threading.Event()
-        self._exposure_revoked = threading.Event()
+        self._exposure_revoked = False
+        self._generic_revoked = False
         self._revoke_notified = False
         self._lock = threading.Lock()
         self._clients: dict[socket.socket, threading.Thread] = {}
         self._client_arrivals: dict[socket.socket, object] = {}
-        self._streaming_peers: set[socket.socket] = set()
-        self._cancels: set[threading.Event] = set()
+        self._possible_send_peers: set[socket.socket] = set()
+        # True only when exposure revocation first set this request's event.
+        self._cancels: dict[threading.Event, bool] = {}
         self._listener: socket.socket | None = None
         self._wake_r: int | None = None
         self._wake_w: int | None = None
@@ -335,12 +378,22 @@ class SessionBroker:
         self._wake_accept_loop()
 
     def start(self) -> None:
-        wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self._ordinary_hold_store is not None and self._account_key is not None:
+            self._live_lock = self._ordinary_hold_store.acquire_live_slot(
+                self._account_key, slot_live_id=self._slot_live_id,
+            )
         try:
-            listener, self._socket_id = self._bind_nonblocking_listener(self.socket_path)
+            wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                listener, self._socket_id = self._bind_nonblocking_listener(self.socket_path)
+            except BaseException:
+                os.close(wake_r)
+                os.close(wake_w)
+                raise
         except BaseException:
-            os.close(wake_r)
-            os.close(wake_w)
+            if self._live_lock is not None:
+                self._ordinary_hold_store.release_live_slot_clean(self._live_lock)
+                self._live_lock = None
             raise
         self._wake_r = wake_r
         self._wake_w = wake_w
@@ -374,47 +427,66 @@ class SessionBroker:
         return self._acknowledged_exposure_digest is not None
 
     def _trigger_revocation(self, *, exposure: bool = False, exclude_peer: socket.socket | None = None) -> None:
-        if exposure:
-            self._exposure_revoked.set()
-        self._revoked.set()
-        self._cancel_active_turns(exclude_peer=exclude_peer, streaming_only=exposure)
-        notify = False
         with self._lock:
-            if not self._revoke_notified:
-                self._revoke_notified = True
-                notify = True
+            if not exposure and self._generic_revoked:
+                self._revoked.set()
+                return
+            if exposure:
+                self._exposure_revoked = True
+            else:
+                self._generic_revoked = True
+            self._revoked.set()
+            self._cancel_active_turns_locked(exposure=exposure, exclude_peer=exclude_peer)
+            notify = not self._revoke_notified
+            self._revoke_notified = True
         if notify and self._on_revoke is not None:
             with suppress(Exception):
                 self._on_revoke()
 
+    def _binding_or_profile_is_retired(self) -> bool:
+        try:
+            self._connection.require_active(self._binding)
+            return self._is_selected is not None and not self._is_selected()
+        except ConnectionError:
+            return True
+
     def _watch_revocation(self) -> None:
         while not self._stopped.is_set():
-            retired = False
-            exposure_changed = False
-            try:
-                self._connection.require_active(self._binding)
-                if self._is_selected is not None and not self._is_selected():
-                    retired = True
-            except ConnectionError:
-                retired = True
-            if not retired and self._exposure_mutated():
-                exposure_changed = True
-                retired = True
-            if retired or self._lease.status() == "terminal":
-                self._trigger_revocation(exposure=exposure_changed)
+            with self._lock:
+                if self._generic_revoked:
+                    return
+            if self._binding_or_profile_is_retired() or self._lease.status() == "terminal":
+                self._trigger_revocation()
                 return
+            with self._lock:
+                if self._stopped.is_set() or self._generic_revoked:
+                    return
+                check_exposure = not self._exposure_revoked
+            if check_exposure and self._exposure_mutated():
+                self._trigger_revocation(exposure=True)
             self._stopped.wait(0.15)
 
-    def _cancel_active_turns(self, *, exclude_peer: socket.socket | None = None, streaming_only: bool = False) -> None:
-        with self._lock:
-            for event in self._cancels:
-                event.set()
-            targets = self._streaming_peers if streaming_only else self._clients
-            for peer in targets:
-                if peer is exclude_peer:
-                    continue
-                with suppress(OSError):
-                    peer.shutdown(socket.SHUT_RDWR)
+    def _cancel_active_turns_locked(self, *, exposure: bool = False, exclude_peer: socket.socket | None = None) -> None:
+        exposure_only = exposure and not (self._generic_revoked or self._stopped.is_set())
+        for event in self._cancels:
+            if exposure_only and not event.is_set():
+                self._cancels[event] = True
+            event.set()
+        targets = self._possible_send_peers if exposure else self._clients
+        for peer in targets:
+            if peer is exclude_peer:
+                continue
+            with suppress(OSError):
+                peer.shutdown(socket.SHUT_RDWR)
+
+    def _revocation_error_locked(self) -> str | None:
+        if self._stopped.is_set() or self._generic_revoked:
+            return "connection_retired"
+        if self._exposure_revoked:
+            return "exposure_hold_active"
+        if self._revoked.is_set():
+            return "connection_retired"
+        return None
 
     def _try_accept_from(self, listener: socket.socket | None) -> tuple[socket.socket | None, bool]:
         """Return (peer, fatal_error). BlockingIOError/EINTR/ECONNABORTED are non-fatal empty drains."""
@@ -575,17 +647,25 @@ class SessionBroker:
     def _exposure_fence(self, peer: socket.socket | None = None):
         if self._exposure_dir is None:
             raise ConnectionError("exposure_store_unavailable")
+        write_error = None
         try:
             with ExposureLedger(self._exposure_dir).dispatch_fence(
                 acknowledged_digest=self._acknowledged_exposure_digest,
                 wait=0.5,
             ):
-                yield
+                try:
+                    yield
+                except OSError as exc:
+                    # The ledger translates OSError inside its context as an
+                    # unavailable store. Preserve failures from the write itself.
+                    write_error = exc
         except ExposureError as exc:
             code = exc.args[0] if exc.args and type(exc.args[0]) is str else "exposure_hold_active"
             if code != "exposure_lock_busy":
                 self._trigger_revocation(exposure=True, exclude_peer=peer)
             raise ConnectionError(code) from None
+        if write_error is not None:
+            raise write_error
 
     def _require_turn_active(self) -> None:
         if self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
@@ -637,8 +717,31 @@ class SessionBroker:
             offset += self._send_slice_fenced(peer, view[offset:])
 
     @contextmanager
-    def _first_write_fence(self, peer: socket.socket | None = None):
-        with self._lease.fence(), self._exposure_fence(peer):
+    def _ordinary_hold_fence(self, write_ctx: dict[str, object] | None = None):
+        if self._ordinary_hold_store is None or not self._account_key:
+            yield
+            return
+        try:
+            with self._ordinary_hold_store.write_fence(self._account_key, wait=0.5) as acct:
+                if write_ctx is not None:
+                    write_ctx["acct"] = acct
+                try:
+                    yield
+                finally:
+                    if write_ctx is not None:
+                        write_ctx["acct"] = None
+        except OrdinaryHoldLockBusyError:
+            raise ConnectionError("ordinary_hold_lock_busy") from None
+        except OrdinaryHoldActiveError:
+            raise
+        except OrdinaryHoldError as exc:
+            self._latch_in_memory_hold(exc.code)
+            raise OrdinaryHoldActiveError(exc.code, exc.message) from None
+
+    @contextmanager
+    def _first_write_fence(self, peer: socket.socket | None = None, *, write_ctx: dict[str, object] | None = None):
+        # Lock order: profiles/state.lock -> conn state.lock -> lease.fence -> exposure.lock -> ordinary-hold.lock -> leaf locks.
+        with self._lease.fence(), self._exposure_fence(peer), self._ordinary_hold_fence(write_ctx):
             yield
 
     def _claim_proof_write(self, arrival, outbound_body) -> None:
@@ -656,6 +759,309 @@ class SessionBroker:
         except Exception:
             raise ConnectionError(_ERR_PROOF_NOT_ARMED) from None
 
+    def _require_first_write_active(self) -> None:
+        with self._lock:
+            reason = self._revocation_error_locked()
+        if reason == "connection_retired" or not self._lease.active():
+            raise ConnectionError("connection_retired")
+        if reason is not None:
+            raise ConnectionError(reason)
+        if self._authorization is None and self._is_selected is not None and not self._is_selected():
+            raise ConnectionError("connection_retired")
+
+    def _enroll_possible_send(self, peer: socket.socket, cancel: threading.Event) -> None:
+        with self._lock:
+            reason = self._revocation_error_locked()
+            if reason is not None:
+                raise ConnectionError(reason)
+            if cancel.is_set():
+                raise ConnectionError(_OPERATION_CANCELLED)
+            self._possible_send_peers.add(peer)
+
+    def _latch_in_memory_hold(self, reason: str) -> None:
+        latch = getattr(self._request_budget, "latch_hold", None)
+        if callable(latch):
+            latch(reason, account_key=self._account_key)
+
+    def _prepare_turn_budget(self, outbound_body: dict) -> tuple[int, int, int]:
+        if self._request_budget is None and self._proof_gate is None:
+            raise ProviderIntegrityError(
+                "missing_request_budget",
+                "Interactive OpenAI turn requires a launch request budget.",
+            )
+        if (
+            self._proof_gate is None
+            and self._request_budget is not None
+            and self._exposure_dir is not None
+            and (self._ordinary_hold_store is None or not self._account_key)
+        ):
+            raise ProviderIntegrityError(
+                "missing_ordinary_hold_store",
+                "Interactive OpenAI turn requires a durable ordinary hold store.",
+            )
+        wire_bytes = len(encode_responses_body(outbound_body, max_json=INTERACTIVE_STREAM_LIMITS.max_json))
+        return compute_worst_case_turn_tokens(
+            wire_bytes,
+            has_replayed_encrypted_reasoning=has_replayed_reasoning_items(outbound_body),
+        )
+
+    def _record_budget_warnings(self, model: str, claim: object) -> None:
+        warnings = getattr(claim, "warnings", ()) if claim is not None else ()
+        if not warnings:
+            return
+        with suppress(Exception):
+            self._record_usage(model=model, outcome="budget_warning:" + ",".join(warnings))
+
+    def _build_hold_record(
+        self, model: str, claim, reason: str, usage_pair: tuple[int, int] | None,
+    ) -> OrdinaryHoldRecord:
+        missing_streak = int(getattr(self._request_budget, "consecutive_missing_usage", 0))
+        return OrdinaryHoldRecord(
+            provider="openai",
+            account_key=str(self._account_key),
+            reason=reason,
+            created_at_unix=int(time.time()),
+            launch_id=self._launch_id,
+            slot_live_id=self._slot_live_id,
+            operation_id=claim.claim_id,
+            model=model,
+            worst_case_input=claim.worst_case_input,
+            worst_case_output=claim.worst_case_output,
+            worst_case_units=claim.worst_case_units,
+            observed_input=usage_pair[0] if usage_pair is not None else None,
+            observed_output=usage_pair[1] if usage_pair is not None else None,
+            consecutive_missing_usage=missing_streak,
+        )
+
+    def _fail_closed_durable_settlement(self, reason: str) -> None:
+        self._latch_in_memory_hold(reason)
+        self._trigger_revocation(exposure=False)
+        if self._live_lock is not None:
+            self._live_lock.release_without_unlink()
+
+    def _drain_pending_removals(self, *, wait: float = 0.5) -> None:
+        if self._ordinary_hold_store is None or not self._account_key:
+            return
+        with self._lock:
+            pending = list(self._pending_removals)
+        for op_id in pending:
+            try:
+                self._ordinary_hold_store.settle_pending_send(
+                    self._account_key,
+                    operation_id=op_id,
+                    settlement_outcome="ok",
+                    hold_on_ambiguity=self._hold_on_ambiguity,
+                    wait=wait,
+                )
+            except OrdinaryHoldLockBusyError:
+                return
+            except (OrdinaryHoldError, OSError):
+                self._fail_closed_durable_settlement("hold_store_untrusted")
+                return
+            with self._lock:
+                self._pending_removals.discard(op_id)
+
+    def _durable_hold_reason(self, result: str) -> str | None:
+        if result in ("overage_hold", "telemetry_missing_hold"):
+            return result
+        if result == "uncertain_charged" and self._hold_on_ambiguity:
+            return "ambiguous_send_hold"
+        return None
+
+    def _settle_durable_hold(
+        self, model: str, claim, result: str, usage_pair: tuple[int, int] | None, *, wait: float = 2.0,
+    ) -> None:
+        if self._ordinary_hold_store is None or not self._account_key:
+            return
+        hold_reason = self._durable_hold_reason(result)
+        hold_record = (
+            self._build_hold_record(model, claim, hold_reason, usage_pair)
+            if hold_reason is not None else None
+        )
+        try:
+            self._ordinary_hold_store.settle_pending_send(
+                self._account_key,
+                operation_id=claim.claim_id,
+                settlement_outcome=result,
+                hold_on_ambiguity=self._hold_on_ambiguity,
+                hold_record=hold_record,
+                wait=wait,
+            )
+            if hold_reason is not None:
+                self._latch_in_memory_hold(hold_reason)
+            self._drain_pending_removals(wait=0.2)
+        except OrdinaryHoldLockBusyError:
+            if hold_reason is not None:
+                self._fail_closed_durable_settlement(hold_reason)
+            else:
+                with self._lock:
+                    self._pending_removals.add(claim.claim_id)
+        except (OrdinaryHoldError, OSError):
+            self._fail_closed_durable_settlement(hold_reason or "hold_store_untrusted")
+
+    def _settle_turn_budget(
+        self, model: str, attempt_state: dict[str, object], projector: SessionStreamProjector, *, wait: float = 2.0,
+    ) -> None:
+        claim = attempt_state.get("claim")
+        if self._request_budget is None or claim is None:
+            return
+        with self._lock:
+            if attempt_state.get("settled"):
+                return
+            attempt_state["settled"] = True
+            turn_rec = self._active_turns.get(claim.claim_id)
+        try:
+            usage_pair = (projector.usage[0], projector.usage[1]) if projector.usage is not None else None
+            result = self._request_budget.record_completed_usage(
+                claim, actual_usage=usage_pair, upstream_completed=projector.completed_seen,
+            )
+            self._settle_durable_hold(model, claim, result, usage_pair, wait=wait)
+            if result in ("overage_hold", "telemetry_missing_hold", "telemetry_missing_warn"):
+                with suppress(Exception):
+                    self._record_usage(model=model, outcome=result, usage=projector.usage)
+        finally:
+            with self._lock:
+                if turn_rec is not None:
+                    turn_rec["done"].set()
+                self._active_turns.pop(claim.claim_id, None)
+
+    def _record_pending_and_register_turn(
+        self,
+        peer: socket.socket,
+        model: str,
+        attempt_state: dict[str, object],
+        projector: SessionStreamProjector | None,
+        claim,
+        write_ctx: dict[str, object],
+    ) -> None:
+        if self._ordinary_hold_store is None or not self._account_key:
+            return
+        if projector is None:
+            err = OrdinaryHoldError("hold_store_untrusted", "Ordinary hold requires an active turn projector.")
+            self._rollback_unwritten_pending(peer, attempt_state, claim, None, err)
+            raise err
+        acct = write_ctx.get("acct")
+        entry = PendingSendEntry(
+            operation_id=claim.claim_id,
+            launch_id=self._launch_id,
+            slot_live_id=self._slot_live_id,
+            model=model,
+            worst_case_input=claim.worst_case_input,
+            worst_case_output=claim.worst_case_output,
+            worst_case_units=claim.worst_case_units,
+            created_at_unix=int(time.time()),
+        )
+        try:
+            self._ordinary_hold_store.record_pending_send_locked(acct, entry)
+        except (OrdinaryHoldError, OSError) as exc:
+            self._rollback_unwritten_pending(peer, attempt_state, claim, acct, exc)
+            raise OrdinaryHoldActiveError(
+                getattr(exc, "code", "hold_store_untrusted"),
+                str(exc),
+            ) from None
+        with self._lock:
+            self._active_turns[claim.claim_id] = {
+                "model": model,
+                "attempt_state": attempt_state,
+                "projector": projector,
+                "done": threading.Event(),
+            }
+
+    def _rollback_unwritten_pending(
+        self, peer: socket.socket, attempt_state: dict[str, object], claim, acct, error: BaseException,
+    ) -> None:
+        abort = getattr(self._request_budget, "abort_unwritten_claim", None)
+        if callable(abort):
+            abort(attempt_state, claim)
+        with self._lock:
+            self._possible_send_peers.discard(peer)
+        if isinstance(error, PendingWriteDirSyncError) and acct is not None:
+            try:
+                self._ordinary_hold_store.remove_pending_send_locked(acct, claim.claim_id)
+            except (OrdinaryHoldError, OSError):
+                with self._lock:
+                    self._pending_removals.add(claim.claim_id)
+        self._latch_in_memory_hold(getattr(error, "code", "hold_store_untrusted"))
+
+    def _check_ordinary_hold_before_write(self, active_write_ctx: dict[str, object]) -> None:
+        if self._ordinary_hold_store is None or not self._account_key:
+            return
+        if self._live_lock is None or not self._live_lock.active:
+            self._latch_in_memory_hold("live_slot_lock_inactive")
+            raise OrdinaryHoldActiveError("live_slot_lock_inactive", "Broker slot live lock is not active.")
+        acct = active_write_ctx.get("acct")
+        if acct is None:
+            self._latch_in_memory_hold("hold_store_untrusted")
+            raise OrdinaryHoldActiveError("hold_store_untrusted", "Ordinary hold write fence was not entered.")
+        try:
+            self._ordinary_hold_store.check_dispatch_allowed_locked(
+                acct, own_slot_live_id=self._slot_live_id,
+            )
+        except OrdinaryHoldError as exc:
+            self._latch_in_memory_hold(exc.code)
+            raise OrdinaryHoldActiveError(exc.code, exc.message) from None
+
+    def _make_before_write_hook(
+        self,
+        peer: socket.socket,
+        cancel: threading.Event,
+        arrival,
+        outbound_body: dict,
+        attempt_state: dict[str, object],
+        bounds: tuple[int, int, int],
+        *,
+        model: str = "",
+        projector: SessionStreamProjector | None = None,
+        write_ctx: dict[str, object] | None = None,
+    ):
+        wc_in, wc_out, wc_total = bounds
+        active_write_ctx = write_ctx if write_ctx is not None else {}
+
+        def before_write():
+            self._require_first_write_active()
+            if self._request_budget is not None:
+                self._request_budget.check_claimable(worst_case_units=wc_total, attempts=1)
+            self._check_ordinary_hold_before_write(active_write_ctx)
+            self._claim_proof_write(arrival, outbound_body)
+            self._enroll_possible_send(peer, cancel)
+            if self._request_budget is not None:
+                op_id = secrets.token_hex(16)
+                try:
+                    claim = self._request_budget.claim_before_write(
+                        attempt_state, worst_case_input=wc_in, worst_case_output=wc_out,
+                        attempts=1, claim_id=op_id,
+                    )
+                except BudgetExceededError:
+                    with self._lock:
+                        self._possible_send_peers.discard(peer)
+                    raise
+                self._record_pending_and_register_turn(
+                    peer, model, attempt_state, projector, claim, active_write_ctx,
+                )
+
+        return before_write
+
+    def _pump_upstream_events(
+        self, peer: socket.socket, upstream_events, projector: SessionStreamProjector,
+        state: dict, claim: object,
+    ) -> None:
+        peer.settimeout(5)
+        headers = sse_response_headers(budget_claim=claim)
+        state["headers_sent"] = True
+        self._send_fenced(peer, headers)
+        for event in upstream_events:
+            self._require_turn_active()
+            with self._vault_lock:
+                frames = projector.feed(event)
+            for frame in frames:
+                self._send_fenced(peer, encode_chunk(frame))
+        self._require_turn_active()
+        with self._vault_lock:
+            tail = projector.finalize()
+        for frame in tail:
+            self._send_fenced(peer, encode_chunk(frame))
+        self._send_fenced(peer, b"0\r\n\r\n")
+
     def _stream_responses_turn(self, peer: socket.socket, parsed, cancel: threading.Event,
                                state: dict, *, arrival=None) -> tuple[str, tuple[int, int, int] | None]:
         turn_deadline = min(time.monotonic() + TURN_TIMEOUT_SECONDS, self._lease.deadline_ns / 1e9)
@@ -663,83 +1069,197 @@ class SessionBroker:
         allowed_tools = parsed.allowed_tools
         if self._proof_gate is not None:
             outbound_body = self._proof_gate.validate_and_canonicalize(
-                parsed.raw_body,
-                arrival=arrival,
-                job_incarnation=self._job_incarnation or "",
+                parsed.raw_body, arrival=arrival, job_incarnation=self._job_incarnation or "",
             )
             allowed_tools = frozenset()
+        bounds = self._prepare_turn_budget(outbound_body)
         projector = SessionStreamProjector(
             model=parsed.model, local_response_id=self._next_response_id(), vault=self._vault,
             allowed_tools=allowed_tools,
         )
+        attempt_cm = (
+            self._request_budget.attempt(worst_case_units=bounds[2], attempts=1)
+            if self._request_budget is not None
+            else nullcontext({"claimed": False, "claim": None})
+        )
+        with attempt_cm as attempt_state:
+            write_ctx: dict[str, object] = {"acct": None}
+            before_write = self._make_before_write_hook(
+                peer, cancel, arrival, outbound_body, attempt_state, bounds,
+                model=parsed.model, projector=projector, write_ctx=write_ctx,
+            )
+            try:
+                with self._connection.interactive_responses(
+                    self._binding, outbound_body, before_write,
+                    authorization=self._authorization,
+                    write_fence=lambda: self._first_write_fence(peer, write_ctx=write_ctx),
+                    limits=INTERACTIVE_STREAM_LIMITS, deadline=turn_deadline,
+                    cancelled=cancel, inspect_media=True, observe_media=lambda _kind: None,
+                ) as upstream_events:
+                    claim = attempt_state.get("claim")
+                    self._record_budget_warnings(parsed.model, claim)
+                    self._pump_upstream_events(peer, upstream_events, projector, state, claim)
+                    if self._proof_gate is not None:
+                        self._proof_gate.record_delivery_complete(
+                            usage=projector.usage,
+                            completed_text=projector.completed_assistant_text,
+                            streamed_text=projector.streamed_assistant_text,
+                            tool_calls=projector.tool_calls,
+                        )
+                    return "completed", projector.usage
+            except ConnectionError as error:
+                if error.code in ("exposure_lock_busy", "ordinary_hold_lock_busy"):
+                    attempt_state["skip_backoff"] = True
+                raise
+            finally:
+                self._settle_turn_budget(parsed.model, attempt_state, projector)
 
-        def before_write():
-            if self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
-                raise ConnectionError("connection_retired")
-            if self._authorization is None and self._is_selected is not None and not self._is_selected():
-                raise ConnectionError("connection_retired")
-            self._claim_proof_write(arrival, outbound_body)
-
-        with self._connection.interactive_responses(
-            self._binding, outbound_body, before_write,
-            authorization=self._authorization,
-            write_fence=lambda: self._first_write_fence(peer),
-            limits=INTERACTIVE_STREAM_LIMITS, deadline=turn_deadline,
-            cancelled=cancel, inspect_media=True, observe_media=lambda _kind: None,
-        ) as upstream_events:
-            peer.settimeout(5)
-            self._send_fenced(peer, sse_response_headers())
-            state["headers_sent"] = True
-            for event in upstream_events:
-                self._require_turn_active()
-                with self._vault_lock:
-                    frames = projector.feed(event)
-                for frame in frames:
-                    self._send_fenced(peer, encode_chunk(frame))
-            self._require_turn_active()
-            with self._vault_lock:
-                tail = projector.finalize()
-            for frame in tail:
-                self._send_fenced(peer, encode_chunk(frame))
-            self._send_fenced(peer, b"0\r\n\r\n")
-            if self._proof_gate is not None:
-                self._proof_gate.record_delivery_complete(
-                    usage=projector.usage,
-                    completed_text=projector.completed_assistant_text,
-                    streamed_text=projector.streamed_assistant_text,
-                    tool_calls=projector.tool_calls,
-                )
-            return "completed", projector.usage
-
-    def _send_peer_error(self, peer: socket.socket, headers_sent: bool, status: int, code: str, message: str) -> None:
+    def _send_peer_error(
+        self, peer: socket.socket, headers_sent: bool, status: int, code: str, message: str,
+        *, retry_after: int | None = None,
+    ) -> None:
         if not headers_sent:
             with suppress(OSError):
-                peer.sendall(format_error_response(status, code, message))
+                peer.sendall(format_error_response(status, code, message, retry_after=retry_after))
+
+    def _classify_peer_error(self, peer: socket.socket, cancel: threading.Event, code: str) -> str | None:
+        explicit_exposure = code in _EXPOSURE_REFUSALS
+        cancelled = code == _OPERATION_CANCELLED
+        if not (explicit_exposure or cancelled):
+            return code
+        lease_active = self._lease.active()
+        with self._lock:
+            exposure_cancelled = cancelled and self._cancels.get(cancel, False)
+            broker_cancelled = cancelled and cancel in self._cancels and cancel.is_set()
+            if peer in self._possible_send_peers and (explicit_exposure or broker_cancelled):
+                return None
+            if not (explicit_exposure or broker_cancelled):
+                return code
+            if not lease_active or self._revocation_error_locked() == "connection_retired":
+                return "connection_retired"
+            return "exposure_hold_active" if exposure_cancelled else code
+
+    def _reply_peer_error(self, peer: socket.socket, code: str) -> None:
+        status, error, message = _ERROR_MAP.get(code, (502, "provider_error", "OpenAI request failed."))
+        with suppress(OSError):
+            if code in _EXPOSURE_REFUSALS:
+                timeout = peer.gettimeout()
+                peer.settimeout(5 if timeout is None else min(5, timeout))
+            peer.sendall(format_error_response(status, error, message))
+
+    def _register_peer_cancel(self, cancel: threading.Event) -> None:
+        reason = self._revocation_error_locked()
+        self._cancels[cancel] = reason == "exposure_hold_active"
+        if reason is not None:
+            cancel.set()
+
+    def _early_peer_refusal(self) -> str | None:
+        if not self._lease.active():
+            return "connection_retired"
+        with self._lock:
+            return self._revocation_error_locked()
+
+    def _reply_early_peer_refusal(self, peer: socket.socket, refusal: str) -> None:
+        if refusal == "connection_retired":
+            self._send_peer_error(peer, False, 401, "session_revoked", "ChatGPT session is no longer active.")
+        else:
+            self._reply_peer_error(peer, refusal)
+
+    def _classify_unstarted_peer_error(
+        self, peer: socket.socket, cancel: threading.Event, headers_sent: bool, code: str,
+    ) -> str | None:
+        if headers_sent:
+            return None
+        return self._classify_peer_error(peer, cancel, code)
+
+    def _handle_peer_exception(
+        self, peer: socket.socket, cancel: threading.Event, state: dict, error: BaseException,
+    ) -> None:
+        if isinstance(error, BudgetExceededError):
+            state["outcome"] = error.code
+            retry = error.retry_after if error.http_status == 429 else None
+            self._send_peer_error(
+                peer, state["headers_sent"], error.http_status, error.code, error.user_message(),
+                retry_after=retry,
+            )
+            return
+        if isinstance(error, OrdinaryHoldActiveError):
+            state["outcome"] = error.code
+            msg = (
+                f"ChatGPT registration '{self._profile_label}' is held ({error.code}). "
+                f"Exit OpenCode and run `oc-sandbox openai recover-hold {self._profile_label}` on the workstation."
+            )
+            self._send_peer_error(peer, state["headers_sent"], 400, error.code, msg)
+            return
+        if isinstance(error, OrdinaryHoldLockBusyError):
+            state["outcome"] = error.code
+            self._send_peer_error(peer, state["headers_sent"], 503, error.code, "Ordinary hold state is temporarily busy; retry.")
+            return
+        if isinstance(error, OrdinaryHoldError):
+            state["outcome"] = error.code
+            self._send_peer_error(peer, state["headers_sent"], 400, error.code, "Ordinary hold state unavailable.")
+            return
+        if isinstance(error, ProviderIntegrityError):
+            state["outcome"] = error.code
+            self._send_peer_error(peer, state["headers_sent"], 400, error.code, "Interactive request budget unavailable.")
+            return
+        if isinstance(error, RequestRefused):
+            state["outcome"] = error.code
+            self._send_peer_error(peer, state["headers_sent"], error.status, error.code, error.message)
+            return
+        if isinstance(error, StreamAborted):
+            state["outcome"] = error.code
+            self._send_peer_error(peer, state["headers_sent"], 502, error.code, "Upstream response failed safety checks.")
+            return
+        if isinstance(error, RouteUnavailable):
+            state["outcome"] = "connection_retired"
+            self._send_peer_error(peer, state["headers_sent"], 401, "session_revoked", "ChatGPT session is no longer active.")
+            return
+        if isinstance(error, (ConnectionError, StreamFailure)):
+            refusal = self._classify_unstarted_peer_error(peer, cancel, state["headers_sent"], error.code)
+            if refusal is not None:
+                state["outcome"] = refusal
+                self._reply_peer_error(peer, refusal)
+                return
+            state["outcome"] = error.code
+            return
+        state["outcome"] = "transport_error"
+
+    def _cleanup_peer(
+        self, peer: socket.socket, cancel: threading.Event,
+        model: str | None, outcome: str, usage: tuple[int, int, int] | None,
+    ) -> None:
+        if model is not None:
+            with suppress(Exception):
+                self._record_usage(model=model, outcome=outcome, usage=usage)
+        with self._lock:
+            self._cancels.pop(cancel, None)
+            self._possible_send_peers.discard(peer)
+            with suppress(OSError):
+                peer.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                peer.close()
+            self._clients.pop(peer, None)
+            self._client_arrivals.pop(peer, None)
 
     def _handle_peer(self, peer: socket.socket) -> None:
         cancel = threading.Event()
         with self._lock:
             arrival = self._client_arrivals.pop(peer, None)
-            self._cancels.add(cancel)
-        if arrival is None and self._proof_gate is not None:
-            arrival = self._proof_gate.snapshot_arrival()
-        state = {"headers_sent": False}
+            self._register_peer_cancel(cancel)
+        state = {"headers_sent": False, "outcome": "error"}
         model: str | None = None
-        outcome = "error"
         usage = None
         try:
+            if arrival is None and self._proof_gate is not None:
+                arrival = self._proof_gate.snapshot_arrival()
             raw = self._read_peer_request(peer)
             if raw is None:
                 return
-            if self._exposure_revoked.is_set():
-                peer.sendall(format_error_response(
-                    403, "exposure_hold", "ChatGPT interactive dispatch is blocked by an exposure hold.",
-                ))
-                outcome = "exposure_hold_active"
-                return
-            if self._revoked.is_set() or not self._lease.active():
-                peer.sendall(format_error_response(401, "session_revoked", "ChatGPT session is no longer active."))
-                outcome = "session_revoked"
+            refusal = self._early_peer_refusal()
+            if refusal is not None:
+                state["outcome"] = "session_revoked" if refusal == "connection_retired" else refusal
+                self._reply_early_peer_refusal(peer, refusal)
                 return
             with self._vault_lock:
                 parsed = parse_worker_request(
@@ -749,44 +1269,17 @@ class SessionBroker:
                 )
             if parsed.route == "models":
                 peer.sendall(format_models_response(self._models))
-                outcome = "models_ok"
+                state["outcome"] = "models_ok"
                 return
             model = parsed.model
-            with self._lock:
-                self._streaming_peers.add(peer)
-            try:
-                outcome, usage = self._stream_responses_turn(peer, parsed, cancel, state, arrival=arrival)
-            finally:
-                with self._lock:
-                    self._streaming_peers.discard(peer)
-        except RequestRefused as error:
-            outcome = error.code
-            self._send_peer_error(peer, state["headers_sent"], error.status, error.code, error.message)
-        except StreamAborted as error:
-            outcome = error.code
-            # If headers were already sent, intentionally omit terminating chunk 0\r\n\r\n.
-            self._send_peer_error(peer, state["headers_sent"], 502, error.code, "Upstream response failed safety checks.")
-        except RouteUnavailable:
-            outcome = "connection_retired"
-            self._send_peer_error(peer, state["headers_sent"], 401, "session_revoked", "ChatGPT session is no longer active.")
-        except (ConnectionError, StreamFailure) as error:
-            outcome = error.code
-            status, code, msg = _ERROR_MAP.get(error.code, (502, "provider_error", "OpenAI request failed."))
-            self._send_peer_error(peer, state["headers_sent"], status, code, msg)
-        except (OSError, EOFError):
-            outcome = "transport_error"
+            state["outcome"], usage = self._stream_responses_turn(peer, parsed, cancel, state, arrival=arrival)
+        except (
+            BudgetExceededError, OrdinaryHoldError, ProviderIntegrityError, RequestRefused, StreamAborted,
+            RouteUnavailable, ConnectionError, StreamFailure, OSError, EOFError,
+        ) as error:
+            self._handle_peer_exception(peer, cancel, state, error)
         finally:
-            if model is not None:
-                with suppress(Exception):
-                    self._record_usage(model=model, outcome=outcome, usage=usage)
-            with self._lock:
-                self._cancels.discard(cancel)
-                with suppress(OSError):
-                    peer.shutdown(socket.SHUT_RDWR)
-                with suppress(OSError):
-                    peer.close()
-                self._clients.pop(peer, None)
-                self._client_arrivals.pop(peer, None)
+            self._cleanup_peer(peer, cancel, model, state["outcome"], usage)
 
     def _close_wake_pipe(self) -> None:
         for attr in ("_wake_r", "_wake_w"):
@@ -796,13 +1289,34 @@ class SessionBroker:
                 with suppress(OSError):
                     os.close(fd)
 
+    def _finalize_ordinary_hold_shutdown(self) -> None:
+        with self._lock:
+            remaining = list(self._active_turns.values())
+        for turn_rec in remaining:
+            with suppress(Exception):
+                self._settle_turn_budget(
+                    str(turn_rec["model"]),
+                    turn_rec["attempt_state"],
+                    turn_rec["projector"],
+                    wait=2.0,
+                )
+            turn_rec["done"].wait(timeout=2.0)
+        self._drain_pending_removals(wait=2.0)
+        live_lock = self._live_lock
+        self._live_lock = None
+        if live_lock is not None and self._ordinary_hold_store is not None:
+            with suppress(Exception):
+                self._ordinary_hold_store.release_live_slot_clean(live_lock, wait=2.0)
+
     def close(self) -> None:
-        self._stopped.set()
+        with self._lock:
+            self._stopped.set()
         unreg_drain = getattr(self._proof_gate, "unregister_accept_drain", None)
         if callable(unreg_drain):
             unreg_drain(self._rotate_listener_locked)
         self._wake_accept_loop()
-        self._cancel_active_turns()
+        with self._lock:
+            self._cancel_active_turns_locked()
         if self._listener is not None:
             with suppress(OSError):
                 self._listener.close()
@@ -818,6 +1332,7 @@ class SessionBroker:
         for thread in threads:
             if thread is not current:
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        self._finalize_ordinary_hold_shutdown()
         if self._socket_id is not None and self.socket_path.exists():
             info = self.socket_path.lstat()
             if (info.st_dev, info.st_ino) == self._socket_id:
@@ -2193,8 +2708,8 @@ def _poll_agent_exit(child: subprocess.Popen, stop_event: threading.Event) -> in
 
 
 def _launch_agent_tty(
-    agent_id: str, stop_event: threading.Event, *, container_selector: tuple[str, ...] | None = None,
-    attach_evidence=None,
+    agent_id: str, stop_event: threading.Event, *, ui_mode: UiMode,
+    container_selector: tuple[str, ...] | None = None, attach_evidence=None,
 ) -> int:
     uid = os.getuid()
     runtime_dir = f"/run/user/{uid}"
@@ -2217,11 +2732,13 @@ def _launch_agent_tty(
         host_env.update(attach_evidence.variables)
     selector = container_selector if container_selector is not None else (agent_id,)
     options = () if attach_evidence is None else attach_evidence.options
+    # Podman's default detach sequence buffers the Ctrl-P used by Mini's Commands palette.
+    detach_options = ("--detach-keys=",) if ui_mode == "mini" else ()
     cmd = [
         HOST_SPAWN, "--env=", "/usr/bin/env", "-i",
         *(f"{k}={v}" for k, v in host_env.items()),
         "/usr/bin/podman", "--remote=false", "--default-mounts-file=/dev/null",
-        *options, "start", "-ai", *selector,
+        *options, "start", "-ai", *detach_options, *selector,
     ]
     if stop_event.is_set():
         raise ConnectionError("connection_retired")
@@ -2604,21 +3121,17 @@ class _SessionSlotCoordinator:
 
     def _claim_retire_ownership(self, state: _SlotState) -> tuple[bool, bool, str | None]:
         """Return (already_done, claimed, fallback_relay_id_to_remove)."""
-        timed_out = False
-        fallback_rid: str | None = None
         with self._lock:
             if state.exited and state.lease_confirmed_released and not state.retire_timed_out:
                 return True, False, None
-            if state.retire_owner_active or state.retire_timed_out:
-                state.retire_timed_out = True
-                timed_out = True
-                rid = state.relay_id
-                fallback_rid = rid if (rid is not None and rid not in self._removed_containers) else None
-            else:
+            if not (state.retire_owner_active or state.retire_timed_out):
                 state.retire_owner_active = True
                 return False, True, None
-        if timed_out:
-            self._deny_slot_release(state)
+            # Another owner is still retiring this slot, or already timed out: never release it here.
+            state.retire_timed_out = True
+            rid = state.relay_id
+            fallback_rid = rid if (rid is not None and rid not in self._removed_containers) else None
+        self._deny_slot_release(state)
         return False, False, fallback_rid
 
     def _run_slot_shutdown_step(self, state: _SlotState, action: Callable[[], None], flag_attr: str) -> None:
@@ -3129,12 +3642,57 @@ def _notify_slot_lease_released(proof_options, slot_key: str) -> None:
         proof_options.on_slot_lease_released(slot_key)
 
 
+def _make_launch_budget_coordinator(plan) -> LaunchBudgetCoordinator:
+    launch = getattr(plan, "launch", None)
+    if not isinstance(launch, LaunchDefaults):
+        launch = LaunchDefaults()
+    return LaunchBudgetCoordinator(
+        max_total_requests=launch.max_total_requests_per_launch,
+        max_total_usage_tokens=launch.max_total_usage_tokens_per_launch,
+    )
+
+
+def _budget_for_admitted_item(budget_coord: LaunchBudgetCoordinator, plan, item):
+    launch = getattr(plan, "launch", None)
+    if not isinstance(launch, LaunchDefaults):
+        launch = LaunchDefaults()
+    spec = item.spec
+    eff_req, eff_conc, eff_tok = resolve_effective_instance_limits(launch, spec)
+    return budget_coord.budget_for(
+        spec.scoped_id,
+        spec.qualified_name,
+        max_requests=eff_req,
+        max_concurrent=eff_conc,
+        max_usage_tokens=eff_tok,
+    )
+
+
+def _open_fn_accepts_request_budget(open_fn) -> bool:
+    try:
+        sig = inspect.signature(open_fn)
+    except (TypeError, ValueError):
+        return True
+    params = sig.parameters
+    return "request_budget" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _slot_budget_kwargs(
+    budget_coord: LaunchBudgetCoordinator | None, plan, item, open_fn, *, allow_legacy: bool,
+) -> dict:
+    if budget_coord is None:
+        return {}
+    if allow_legacy and not _open_fn_accepts_request_budget(open_fn):
+        return {}
+    return {"request_budget": _budget_for_admitted_item(budget_coord, plan, item)}
+
+
 class _ProofTurnCutover:
     """Manage two-phase discovery-to-turn relay cutover for the single approved proof slot."""
 
     def __init__(self, *, spec: dict, pod_id: str, coordinator: _SessionSlotCoordinator,
                  sidecars: list[str], started_relay_ids: list[str], stop_event: threading.Event,
-                 proof_options: ProofSessionOptions):
+                 proof_options: ProofSessionOptions, budget_coord: LaunchBudgetCoordinator | None = None,
+                 plan=None):
         self._spec = spec
         self._pod_id = pod_id
         self._coordinator = coordinator
@@ -3142,6 +3700,8 @@ class _ProofTurnCutover:
         self._started_relay_ids = started_relay_ids
         self._stop_event = stop_event
         self._proof_options = proof_options
+        self._budget_coord = budget_coord
+        self._plan = plan
         self._approved_info: dict[str, object] | None = None
         self.tracked_slot_keys: list[str] = []
         self.tracked_slot_indices: dict[str, int] = {}
@@ -3207,6 +3767,9 @@ class _ProofTurnCutover:
         worker_token = str(self._approved_info["worker_token"])
         ack_digest = self._approved_info["ack_digest"]
         allow_legacy = _adapter_allows_legacy(adapter, item.spec.kind)
+        budget_kwargs = _slot_budget_kwargs(
+            self._budget_coord, self._plan, item, adapter.open_slot, allow_legacy=True,
+        )
         slot_cm = adapter.open_slot(
             item,
             slot_index=turn_slot_index,
@@ -3215,6 +3778,7 @@ class _ProofTurnCutover:
             worker_token=worker_token,
             acknowledged_exposure_digest=ack_digest,
             on_revoke=self._coordinator.on_revoke,
+            **budget_kwargs,
         )
         handle = slot_cm.__enter__()
         try:
@@ -3274,6 +3838,9 @@ def _open_single_admitted_slot(
     worker_token = session_ctx["slot_tokens"][item.spec.scoped_id]
 
     adapter = adapters[item.spec.kind]
+    prepared_route = session_ctx.get("prepared_route")
+    if (getattr(adapter, "requires_prepared_grant", False) is True) != (prepared_route is not None):
+        raise ProviderIntegrityError("prepared_slot_authority_mismatch")
     allow_legacy = _adapter_allows_legacy(adapter, item.spec.kind)
     ack_digest = (
         session_ctx["plan"].acknowledged_digests.get(item.exposure_hold.scope_id)
@@ -3290,6 +3857,12 @@ def _open_single_admitted_slot(
         cutover.tracked_slot_indices[slot_key] = idx
     _notify_slot_prepare(proof_options, slot_key, container_name=cname, slot_root=str(slot_root))
     open_fn = adapter.open_discovery_slot if is_approved_disc else adapter.open_slot
+    prepared_kwargs = (
+        {"prepared_grant": prepared_route.for_open_slot(item)} if prepared_route is not None else {}
+    )
+    budget_kwargs = _slot_budget_kwargs(
+        session_ctx.get("budget_coord"), session_ctx["plan"], item, open_fn, allow_legacy=allow_legacy,
+    )
     slot_cm = open_fn(
         item,
         slot_index=idx,
@@ -3298,6 +3871,8 @@ def _open_single_admitted_slot(
         worker_token=worker_token,
         acknowledged_exposure_digest=ack_digest,
         on_revoke=coordinator.on_revoke,
+        **prepared_kwargs,
+        **budget_kwargs,
     )
     handle = slot_cm.__enter__()
     try:
@@ -3315,10 +3890,10 @@ def _open_single_admitted_slot(
     except BaseException:
         slot_cm.__exit__(None, None, None)
         raise
-    grant_dir = ""
     if handle.relay_paths is not None:
         grant_dir = str(handle.relay_paths.grant_dir)
-    elif _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+    else:
+        # _validate_slot_handle above admits a handle without relay_paths only as a legacy OpenAI handle.
         grant_dir = str(getattr(handle.job, "grant", ""))
     _notify_slot_begin(
         proof_options, slot_key, container_name=cname,
@@ -3444,7 +4019,7 @@ def _release_session_creation_guard(coordinator, stop_event, cleanup_state):
             raise ConnectionError("connection_retired")
 
 
-def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover):
+def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, *, ui_mode: UiMode):
     proof_options = cleanup_state.get("proof_options")
     if stop_event.is_set() or not coordinator.any_active():
         raise ConnectionError("connection_retired")
@@ -3453,17 +4028,40 @@ def _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_stat
         return proof_options.agent_runner(agent_id, stop_event, cutover.arm_turn_route)
     try:
         if cleanup_state.get("prepared_pod") is None:
-            return _launch_agent_tty(agent_id, stop_event)
+            return _launch_agent_tty(agent_id, stop_event, ui_mode=ui_mode)
         receipt = coordinator.verified_receipt(agent_id)
         if receipt is None:
             raise RuntimeError("Prepared worker has no verified launch receipt")
         with filtered_attach_evidence(root, agent_id) as evidence:
             _verify_prepared_create(receipt)
             _release_session_creation_guard(coordinator, stop_event, cleanup_state)
-            return _launch_agent_tty(agent_id, stop_event, container_selector=receipt.selector, attach_evidence=evidence)
+            return _launch_agent_tty(
+                agent_id, stop_event, ui_mode=ui_mode, container_selector=receipt.selector, attach_evidence=evidence,
+            )
     except _AgentTransportUnverified as error:
         coordinator._record_error(error)
         raise
+
+
+def _session_worker_config(plan, adapters, slot_ports, slot_tokens, projection, proof_options):
+    if projection is not None:
+        config_payload = build_prepared_worker_config(projection, adapters, slot_ports, slot_tokens)
+    else:
+        config_payload = build_multi_provider_opencode_config(
+            plan=plan, adapters=adapters, slot_ports=slot_ports, slot_tokens=slot_tokens,
+        )
+    if proof_options is not None:
+        config_payload = proof_options.proof_gate.harden_opencode_config(config_payload)
+        approval = proof_options.proof_gate.approval
+        validate_opencode_config(
+            config_payload,
+            plan=plan,
+            slot_ports=slot_ports,
+            slot_tokens=slot_tokens,
+            proof_hardened=True,
+            expected_model=f"{approval.scoped_provider_id}/{approval.approved_model}",
+        )
+    return config_payload
 
 
 def _run_multi_slot_session(
@@ -3477,6 +4075,7 @@ def _run_multi_slot_session(
 ) -> int:
     coordinator = _SessionSlotCoordinator(stop_event)
     proof_options = cleanup_state.get("proof_options")
+    prepared_route = cleanup_state.get("prepared_route")
     prepared_pod = cleanup_state.get("prepared_pod")
     if prepared_pod is not None:
         coordinator.guarded_creation = True
@@ -3486,29 +4085,25 @@ def _run_multi_slot_session(
     cleanup_budget = cleanup_state.get("cleanup_budget") or nullcontext
     cutover: _ProofTurnCutover | None = None
     agent_id: str | None = None
+    budget_coord: LaunchBudgetCoordinator | None = None
     rc = 1
     try:
         checkpoint()
+        projection = None
+        if prepared_route is not None:
+            if proof_options is not None:
+                raise ProviderIntegrityError("conflicting_session_authority")
+            projection = prepared_route.project_launch(plan)
+            plan = projection.worker_plan
         pod_id, pod_containers = _verify_pod_with_containers(spec)
         spec = _spec_for_verified_pod(spec, pod_id, prepared_pod)
         slot_ports = {item.spec.scoped_id: RELAY_PORT_MIN + idx for idx, item in enumerate(plan.admitted)}
         slot_tokens = {item.spec.scoped_id: secrets.token_urlsafe(32) for item in plan.admitted}
         slot_names = [f"{spec['pod']}-relay-{idx}" for idx in range(len(plan.admitted))]
 
-        config_payload = build_multi_provider_opencode_config(
-            plan=plan, adapters=adapters, slot_ports=slot_ports, slot_tokens=slot_tokens,
+        config_payload = _session_worker_config(
+            plan, adapters, slot_ports, slot_tokens, projection, proof_options,
         )
-        if proof_options is not None:
-            config_payload = proof_options.proof_gate.harden_opencode_config(config_payload)
-            approval = proof_options.proof_gate.approval
-            validate_opencode_config(
-                config_payload,
-                plan=plan,
-                slot_ports=slot_ports,
-                slot_tokens=slot_tokens,
-                proof_hardened=True,
-                expected_model=f"{approval.scoped_provider_id}/{approval.approved_model}",
-            )
         config_path = _write_session_opencode_config(root, config_payload)
 
         sidecars = [name for name in (spec["chromium"], spec["postgres"], spec["dind"]) if name]
@@ -3519,12 +4114,14 @@ def _run_multi_slot_session(
             **({"expected_pod": prepared_pod} if prepared_pod is not None else {}),
         )
 
+        budget_coord = _make_launch_budget_coordinator(plan)
         started_relay_ids: list[str] = []
         if proof_options is not None:
             cutover = _ProofTurnCutover(
                 spec=spec, pod_id=pod_id, coordinator=coordinator,
                 sidecars=sidecars, started_relay_ids=started_relay_ids,
                 stop_event=stop_event, proof_options=proof_options,
+                budget_coord=budget_coord, plan=plan,
             )
         approved_scoped = (
             proof_options.proof_gate.approval.scoped_provider_id
@@ -3538,6 +4135,8 @@ def _run_multi_slot_session(
             "proof_options": proof_options, "cutover": cutover,
             "approved_scoped": approved_scoped, "slot_ports": slot_ports,
             "slot_tokens": slot_tokens,
+            "prepared_route": prepared_route,
+            "budget_coord": budget_coord,
         }
         for idx, item in enumerate(plan.admitted):
             checkpoint()
@@ -3550,14 +4149,24 @@ def _run_multi_slot_session(
             raise ConnectionError("connection_retired")
         agent_id = _start_session_agent(spec, plan, config_path, coordinator, proof_options)
 
-        rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover)
+        rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, ui_mode=plan.ui_mode)
     finally:
+        if prepared_route is not None:
+            prepared_route.retire()
         with cleanup_budget():
             if not _finalize_session_teardown(
                 coordinator, agent_id, cutover, proof_options, cleanup_state, root, terminal,
             ):
                 rc = 1
+        _emit_budget_summary(terminal, budget_coord)
     return rc
+
+
+def _emit_budget_summary(terminal: StreamTerminal, budget_coord: LaunchBudgetCoordinator | None) -> None:
+    if budget_coord is None:
+        return
+    for summary_line in budget_coord.post_exit_summary_lines():
+        terminal.write(f"[budget] {summary_line}")
 
 
 def _report_session_error(terminal: StreamTerminal, error: BaseException) -> int:
@@ -3565,6 +4174,14 @@ def _report_session_error(terminal: StreamTerminal, error: BaseException) -> int
         terminal.error(str(error))
         return 1
     return report_failure(terminal, error, operation="Provider session")
+
+
+def _spec_limits_match(plan_spec, cfg_spec) -> bool:
+    return (
+        getattr(plan_spec, "max_requests_per_instance", None) == getattr(cfg_spec, "max_requests_per_instance", None)
+        and getattr(plan_spec, "max_concurrent_requests", None) == getattr(cfg_spec, "max_concurrent_requests", None)
+        and getattr(plan_spec, "max_usage_tokens_per_instance", None) == getattr(cfg_spec, "max_usage_tokens_per_instance", None)
+    )
 
 
 def _validate_plan_entries_against_config(plan, config, err_plan_mismatch: str, err_config_mismatch: str) -> dict:
@@ -3576,7 +4193,13 @@ def _validate_plan_entries_against_config(plan, config, err_plan_mismatch: str, 
             raise LaunchRefusedError(err_plan_mismatch, "Preconfirmed plan contains duplicate admitted provider slots.")
         seen_ids.add(sid)
         cfg_item = enabled_by_scoped.get(sid)
-        if cfg_item is None or cfg_item.kind != item.spec.kind or cfg_item.label != item.spec.label or cfg_item.auth_mode != item.spec.auth_mode:
+        if (
+            cfg_item is None
+            or cfg_item.kind != item.spec.kind
+            or cfg_item.label != item.spec.label
+            or cfg_item.auth_mode != item.spec.auth_mode
+            or not _spec_limits_match(item.spec, cfg_item)
+        ):
             raise LaunchRefusedError(err_config_mismatch, "Preconfirmed plan slot is no longer enabled in current providers.toml.")
     return enabled_by_scoped
 
@@ -3618,6 +4241,8 @@ def _validate_preconfirmed_plan(
         raise LaunchRefusedError(err_plan_mismatch, "Approved proof route is not uniquely admitted in preconfirmed plan.")
     if config is None:
         raise LaunchRefusedError(err_config_mismatch, "Current provider configuration does not admit the approved proof route.")
+    if getattr(plan, "launch", LaunchDefaults()) != getattr(config, "launch", LaunchDefaults()):
+        raise LaunchRefusedError(err_config_mismatch, "Preconfirmed plan launch limits do not match current providers.toml.")
     enabled_by_scoped = _validate_plan_entries_against_config(plan, config, err_plan_mismatch, err_config_mismatch)
     _validate_plan_adapters_qualified(plan, active_adapters)
     approved_cfg = enabled_by_scoped.get(approval.scoped_provider_id)
@@ -3664,8 +4289,8 @@ def _resolve_session_plan(
 
 def _load_session_config(config_dir: Path | None, proof_options: ProofSessionOptions | None):
     if proof_options is not None and proof_options.preconfirmed_plan is not None:
-        from oc_providers.config import load_provider_config_with_digest
-        return load_provider_config_with_digest(config_dir=config_dir)
+        from oc_providers.config import load_managed_provider_config_with_digest
+        return load_managed_provider_config_with_digest(config_dir=config_dir)
     return load_provider_config(config_dir=config_dir), None
 
 
@@ -3743,6 +4368,7 @@ def run_interactive_session(
 def _run_admitted_session(
     spec, plan, adapters, lock_dir, terminal, proof_options, *,
     stop_event, prepared_pod=None, checkpoint=None, before_lease=None, created=None, cleanup_budget=None,
+    prepared_route: PreparedRouteGrant | None = None,
 ):
     try:
         if checkpoint is not None:
@@ -3761,7 +4387,7 @@ def _run_admitted_session(
     cleanup_state = {
         "clean": False, "proof_options": proof_options, "prepared_pod": prepared_pod,
         "checkpoint": checkpoint, "before_lease": before_lease,
-        "created": created, "cleanup_budget": cleanup_budget,
+        "created": created, "cleanup_budget": cleanup_budget, "prepared_route": prepared_route,
     }
     try:
         root = Path(tempfile.mkdtemp(prefix="oc-chat-", dir=SHARED_TMP))

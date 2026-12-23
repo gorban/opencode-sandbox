@@ -310,3 +310,92 @@ class PrerequisiteAndBootstrapTests(unittest.TestCase):
                         with self.assertRaises(ci.CheckError):
                             tc.extract_mise(archive, output, Supervisor())
                         self.assertFalse(os.access(output, os.X_OK))
+
+
+class ToolchainEdgeTests(unittest.TestCase):
+    """Refusals and paths the scenario tests above do not reach."""
+
+    manage = ManagedQualityTests.manage
+
+    def test_inputs_must_be_bounded_regular_files(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            big = Path(scratch) / 'big.toml'
+            big.write_bytes(b'x' * (tc.CONFIG_LIMIT + 1))
+            with self.assertRaisesRegex(ci.CheckError, 'regular file of at most'):
+                tc.config_bytes(big)
+            small = Path(scratch) / 'small.toml'
+            small.write_bytes(b'x')
+            real_fstat = os.fstat
+
+            def shrunk(number):
+                info = real_fstat(number)
+                return os.stat_result((*tuple(info)[:6], 0, *tuple(info)[7:]))
+
+            with patch.object(tc.os, 'fstat', side_effect=shrunk), \
+                    patch.object(tc, 'CONFIG_LIMIT', 0), self.assertRaisesRegex(ci.CheckError, 'Overlong mise input'):
+                tc.config_bytes(small)
+
+    def test_a_hosted_probe_failure_is_reported_unless_interrupted(self):
+        supervisor = Supervisor()
+        with patch.object(ci, 'run', side_effect=OSError('exec format error')), \
+                self.assertRaisesRegex(ci.CheckError, 'observed probe failure: exec format error'):
+            tc.hosted_shellcheck(supervisor)
+        supervisor.pending = 15
+        with patch.object(ci, 'run', side_effect=OSError('interrupted')), self.assertRaisesRegex(OSError, 'interrupted'):
+            tc.hosted_shellcheck(supervisor)
+
+    def test_other_archive_members_are_skipped_and_a_corrupt_archive_is_refused(self):
+        content = b'pinned'
+        with tempfile.TemporaryDirectory() as scratch:
+            archive, output = Path(scratch) / 'mise.tar.xz', Path(scratch) / 'mise'
+            with tarfile.open(archive, 'w:xz') as target:
+                for name, data in (('README', b'docs'), (tc.MISE_MEMBER, content)):
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    target.addfile(member, io.BytesIO(data))
+            sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+            with patch.object(tc, 'MISE_ARCHIVE_SHA', sha), \
+                    patch.object(tc, 'MISE_BINARY_SHA', hashlib.sha256(content).hexdigest()), \
+                    patch.object(tc, 'MISE_BINARY_SIZE', len(content)):
+                tc.extract_mise(archive, output, Supervisor())
+            self.assertEqual(output.read_bytes(), content)
+            corrupt = Path(scratch) / 'corrupt.tar.xz'
+            corrupt.write_bytes(b'not an xz archive')
+            with patch.object(tc, 'MISE_ARCHIVE_SHA', hashlib.sha256(b'not an xz archive').hexdigest()), \
+                    self.assertRaisesRegex(ci.CheckError, 'Could not read verified mise archive'):
+                tc.extract_mise(corrupt, Path(scratch) / 'mise2', Supervisor())
+
+    def test_bootstrap_downloads_then_extracts(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.object(ci, 'run') as run, \
+                patch.object(tc, 'extract_mise') as extract:
+            self.assertEqual(tc.bootstrap_mise(Path(scratch), {}, Supervisor()), Path(scratch) / 'mise')
+        self.assertIn('/usr/bin/curl', run.call_args.args[0])
+        extract.assert_called_once()
+
+    def test_mise_must_name_exactly_one_shellcheck(self):
+        with self.assertRaisesRegex(ci.CheckError, 'exactly one managed ShellCheck path'):
+            tc.managed_shellcheck('a\nb\n', Path('/install'))
+
+    def test_a_changed_empty_config_aborts(self):
+        fake = FakeMise()
+        original = fake.call
+
+        def call(command, env, timeout, supervisor, *, scratch, print_output=True):
+            if list(command[3:]) == ['trust', str(scratch / 'project' / 'mise.toml')]:
+                (scratch / 'empty.toml').write_text('[tools]\n')
+            return original(command, env, timeout, supervisor, scratch=scratch, print_output=print_output)
+
+        fake.call = call
+        with self.assertRaisesRegex(ci.CheckError, 'Private empty mise config changed'):
+            self.manage(fake)
+
+    def test_the_script_entry_point_parses_its_flag_and_runs_supervised(self):
+        with patch.object(ci, 'run_supervised', return_value=0) as supervised, \
+                patch('sys.argv', ['toolchain.py', '--hosted']):
+            self.assertEqual(tc.main(), 0)
+        supervised.assert_called_once()
+        import runpy
+        with patch('sys.argv', ['toolchain.py']), patch.object(ci, 'run_supervised', return_value=3), \
+                patch.dict('sys.modules', {'run': ci}), self.assertRaises(SystemExit) as exited:
+            runpy.run_path(tc.__file__, run_name='__main__')
+        self.assertEqual(exited.exception.code, 3)

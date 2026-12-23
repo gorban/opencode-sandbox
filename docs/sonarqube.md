@@ -2,7 +2,9 @@
 
 [Development](development.md) · [PRD K](prds/prd_k.md#first-merge-gate--sonarqube-cloud)
 
-For coverage import, see [Publish coverage from a trusted host](sonar-publisher.md).
+For coverage import, see [CI coverage for SonarQube Cloud](sonar-ci.md), which is dormant until
+the owner switches it on. The attended host path is
+[Publish coverage from a trusted host](sonar-publisher.md).
 
 ## Project setup
 

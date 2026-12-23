@@ -1,0 +1,73 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "mini-gen2",
+  "_origin": "web-ui-spike",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.thread.events:synthetic-sandbox-1:synthetic-thread-1": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1ddnjl5o3kmv34ml2dffoqog7rdu",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss2",
+        "session_generation": 2
+      },
+      "snapshot_seq": 21,
+      "data": {
+        "sandbox_addr": "synthetic-sandbox-1",
+        "thread_id": "synthetic-thread-1",
+        "incarnation_id": "inc-synthetic-sandbox-1",
+        "entries": [
+          {
+            "msg_id": "m1",
+            "seq": 1,
+            "msg_kind": "status_report",
+            "badge": "sandbox_local_unverified",
+            "authority_rank": 0,
+            "provenance_anomaly": false,
+            "untrusted_content": true,
+            "time": 1795640401000,
+            "body": {
+              "text": "<b>fixture literal</b>\nhttps://example.invalid/",
+              "source": "sandbox",
+              "truncated": false
+            }
+          },
+          {
+            "msg_id": "m2",
+            "seq": 2,
+            "msg_kind": "status_report",
+            "badge": "sandbox_local_unverified",
+            "authority_rank": 0,
+            "provenance_anomaly": false,
+            "untrusted_content": true,
+            "time": 1795640402000,
+            "body": {
+              "text": "Synthetic worker report",
+              "source": "sandbox",
+              "truncated": false
+            }
+          },
+          {
+            "msg_id": "m3",
+            "seq": 3,
+            "msg_kind": "status_report",
+            "badge": "sandbox_local_unverified",
+            "authority_rank": 0,
+            "provenance_anomaly": false,
+            "untrusted_content": true,
+            "time": 1795640403000,
+            "body": {
+              "text": "Workspace ready for review",
+              "source": "sandbox",
+              "truncated": false
+            }
+          }
+        ]
+      }
+    }
+  }
+}

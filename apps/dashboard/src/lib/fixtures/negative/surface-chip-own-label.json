@@ -1,0 +1,68 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.run.surfaces:wf-0192:8": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1duchmwdggpjzwaucfwxewvd7iic",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "run_id": "wf-0192",
+        "surface_count": 8,
+        "surface": {
+          "surface_id": "srf-action-chips",
+          "owner_kind": "orchestrator_overlay",
+          "priority": 8,
+          "kind": "action_chips",
+          "chips": [
+            {
+              "chip_kind": "open_thread",
+              "target_id": "t1",
+              "label": {
+                "text": "Approve",
+                "source": "orchestrator",
+                "truncated": false
+              }
+            },
+            {
+              "chip_kind": "open_diff",
+              "target_id": "diff-feat-dashboard"
+            },
+            {
+              "chip_kind": "open_inbox_item",
+              "target_id": "hi-1"
+            }
+          ],
+          "title": {
+            "text": "title",
+            "source": "orchestrator",
+            "truncated": false
+          }
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/surface/chips/0/label",
+    "stage": "schema",
+    "keyword": "additionalProperties"
+  },
+  "defect": "G13: an overlay chip with its own label (the label comes from the client by chip_kind)",
+  "repair": [
+    {
+      "op": "delete",
+      "path": "/data/surface/chips/0/label"
+    }
+  ]
+}

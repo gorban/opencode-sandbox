@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 from errno import ENOTTY
 from fcntl import ioctl
@@ -19,9 +20,9 @@ ORCHESTRATOR_INPUT = (
     "Propose the disposable oc-sandbox worker proof. "
     "Reply with exactly OC_SANDBOX_WORKER_PROOF and no other text."
 )
-_LABEL_COMMANDS = ("connect", "select")
+_LABEL_COMMANDS = ("connect", "select", "recover-hold")
 _LOCAL_COMMANDS = ("status", "verify", "disconnect")
-USAGE = "Usage: oc-sandbox openai {connect LABEL [--no-browser]|select LABEL|status|verify|disconnect [LABEL]}"
+USAGE = "Usage: oc-sandbox openai {connect LABEL [--no-browser]|select LABEL|status|verify|disconnect [LABEL]|recover-hold LABEL}"
 BrowserHandoff = Callable[[str, Callable[[], bool]], None]
 # The Linux device identity also matches the PTY master, so exclude that side explicitly.
 _TIOCGDEV = 0x80045432
@@ -50,6 +51,7 @@ class SavedProfile:
     connected: bool
     revocation_unconfirmed: bool = False
     published: bool = True
+    hold_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -320,7 +322,9 @@ def _local_status(backend: Backend) -> ConnectionStatus:
         if (
             type(entry) is not SavedProfile or not valid_label(entry.label)
             or type(entry.connected) is not bool or type(entry.revocation_unconfirmed) is not bool
-            or type(entry.published) is not bool or entry.label in labels
+            or type(entry.published) is not bool
+            or (entry.hold_reason is not None and (type(entry.hold_reason) is not str or not entry.hold_reason))
+            or entry.label in labels
         ):
             raise RouteUnavailable
         labels.add(entry.label)
@@ -339,7 +343,8 @@ def _show_status(terminal: Terminal, status: ConnectionStatus) -> None:
         if not entry.published:
             connection = "sign-in incomplete"
         revocation = ", remote revocation unconfirmed" if entry.revocation_unconfirmed else ""
-        terminal.write(f"{entry.label} ({connection}{active}{revocation})")
+        held = f", held ({entry.hold_reason})" if entry.hold_reason else ""
+        terminal.write(f"{entry.label} ({connection}{active}{revocation}{held})")
     if status.active is None:
         terminal.write("No saved registration is active.")
 
@@ -437,6 +442,67 @@ def _run_disconnect(terminal: Terminal, backend: Backend, target_label: str | No
     return 1
 
 
+def _format_recovery_plan_lines(plan) -> list[str]:
+    affected = ", ".join(plan.affected_labels)
+    lines = [
+        f"Ordinary hold for {affected}: reason={plan.reason}, hold={plan.hold_id}",
+    ]
+    rec = plan.hold_record
+    if rec is not None:
+        ts = datetime.fromtimestamp(rec.created_at_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines.append(
+            f"Incident: at={ts}, model={rec.model}, reserved={rec.worst_case_input:,}/{rec.worst_case_output:,} "
+            f"(total {rec.worst_case_units:,}), observed={rec.observed_input}/{rec.observed_output}, "
+            f"missing_streak={rec.consecutive_missing_usage}, operation={rec.operation_id}"
+        )
+    if plan.dead_pending:
+        lines.append(f"Unsettled dead pending send(s): {len(plan.dead_pending)}")
+    if plan.corrupt_detail:
+        lines.append(f"Damaged hold record detail: {plan.corrupt_detail}")
+    lines.append(
+        "Verify your ChatGPT account and billing state before clearing this hold. "
+        "Clearing archives the incident record and re-enables sends for this account."
+    )
+    return lines
+
+
+def _run_recover_hold(terminal: Terminal, backend: Backend, label: str) -> int:
+    from oc_providers.ordinary_holds import OrdinaryHoldError
+
+    try:
+        plan = backend.prepare_ordinary_hold_recovery(label)
+    except OrdinaryHoldError as error:
+        terminal.error(error.message)
+        return 1
+    except OSError:
+        terminal.error(
+            f"Could not inspect ordinary hold for openai/{label} (storage error); nothing was cleared."
+        )
+        return 1
+    if plan is None:
+        terminal.write(f"No ordinary hold is active for openai/{label}.")
+        return 0
+    for line in _format_recovery_plan_lines(plan):
+        terminal.write(line)
+    affected = ", ".join(plan.affected_labels)
+    if not terminal.confirm(f"Clear ordinary hold {plan.hold_id} for {affected} and archive the incident record?"):
+        terminal.error("Cancelled.")
+        return 1
+    try:
+        archive_name = backend.execute_ordinary_hold_recovery(plan)
+    except OrdinaryHoldError as error:
+        terminal.error(error.message)
+        return 1
+    except OSError:
+        terminal.error(
+            f"Could not finish clearing ordinary hold {plan.hold_id} for {affected} (storage error); "
+            "hold state may not be fully cleared — check disk and permissions, then re-run recover-hold."
+        )
+        return 1
+    terminal.write(f"Cleared ordinary hold {plan.hold_id} for {affected} (archived in recovered/{archive_name}).")
+    return 0
+
+
 def run(
     argv: Sequence[str], *, terminal: Terminal, backend_factory: Callable[[], Backend] = _production_backend,
 ) -> int:
@@ -446,7 +512,7 @@ def run(
     if not _valid_argv(argv, command, labelled=labelled, manual=manual):
         terminal.error(USAGE)
         return 2
-    if command == "connect" and not terminal.attended():
+    if command in ("connect", "recover-hold") and not terminal.attended():
         terminal.error("An attended workstation terminal in the foreground is required.")
         return 2
     try:
@@ -458,6 +524,8 @@ def run(
             backend.select(label)
             terminal.write(f"Selected ChatGPT registration {label}.")
             return 0
+        if command == "recover-hold":
+            return _run_recover_hold(terminal, backend, argv[1])
         if command == "status":
             _show_status(terminal, _local_status(backend))
             return 0

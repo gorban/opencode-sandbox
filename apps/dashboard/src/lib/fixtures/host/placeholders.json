@@ -1,0 +1,204 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "host-vectors",
+  "_origin": "m3.6-new",
+  "note": "Every digest value that a host function must produce and that this lane cannot compute yet. Each is 16 zero hex characters then 48 characters derived from the label. A spec test lists them; replace each by the host function output and delete the entry.",
+  "rows": [
+    {
+      "label": "contract.describe/schema_sha256",
+      "value": "000000000000000000df86184554f34499404669a6797686113e4bebe8efa690",
+      "why": "DIGEST of the merged schema directory (2.1), recomputed at integration"
+    },
+    {
+      "label": "crew/approval/apr-hostile-1/r1/digest",
+      "value": "00000000000000006148acfd1c48fa2cb481000b7e12ed4cee40062d04a36bca",
+      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+    },
+    {
+      "label": "crew/approval/apr-pl-01/r1/digest",
+      "value": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d",
+      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+    },
+    {
+      "label": "crew/approval/apr-pl-02/r1/digest",
+      "value": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8",
+      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+    },
+    {
+      "label": "crew/approval/apr-pl-03/r1/digest",
+      "value": "000000000000000026f82b0d0a7e777f45fe9c1a1bdf612ed754f426d2c701ef",
+      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+    },
+    {
+      "label": "crew/approval/apr-pl-04/r1/digest",
+      "value": "000000000000000062b11bf1036bc8ea47bf657d18b279d6b9b9a18ffd8da69f",
+      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+    },
+    {
+      "label": "crew/approval/apr-pl-05/r1/digest",
+      "value": "0000000000000000c6b171bd3bbd70d796d0b506c75e0b0b28d13686e699812b",
+      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+    },
+    {
+      "label": "crew/approval/apr-pl-06/r1/digest",
+      "value": "00000000000000002339199bb861d5573f2c506a7f5660ef3448dcfd6da78bd2",
+      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+    },
+    {
+      "label": "crew/change/after_sha256",
+      "value": "0000000000000000b0eb4e313c9db752c54d14eff8cfcd4397ff4021da4f0a7f",
+      "why": "recomputed from the frame with the 2.4 canonical JSON; the covered object is not named exactly (3.3)"
+    },
+    {
+      "label": "crew/change/before_sha256",
+      "value": "00000000000000007e2aea31dbc00ace69a145db9f6262f91d84ba2676c2c35e",
+      "why": "recomputed from the frame with the 2.4 canonical JSON; the covered object is not named exactly (3.3)"
+    },
+    {
+      "label": "crew/gate/expected_artifact_digest",
+      "value": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+      "why": "staged review artifact digest (T7), owned by PRD N"
+    },
+    {
+      "label": "crew/inbox/hi-pl-01/r1/content_digest",
+      "value": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+      "why": "Tier B content_digest; covered set owned by the oracle (2.4)"
+    },
+    {
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256",
+      "value": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226",
+      "why": "review_pin_v2_sha256; inputs owned by PRD N"
+    },
+    {
+      "label": "crew/inbox/hi-pl-01/r2/content_digest",
+      "value": "000000000000000007cb470c755d8d638d89e9f71ddb1bb91c9c0fbf12e888f1",
+      "why": "Tier B content_digest; covered set owned by the oracle (2.4)"
+    },
+    {
+      "label": "crew/inbox/hi-pl-01/r2/review_pin_v2_sha256",
+      "value": "0000000000000000cf8bce37fe2d3a80cbc942a07f025258d04a0b37ed2ce14d",
+      "why": "review_pin_v2_sha256; inputs owned by PRD N"
+    },
+    {
+      "label": "crew/inbox/hi-pl-03/r1/content_digest",
+      "value": "000000000000000050ec285d610081d6f596ed75c2d589712d0d27260c819412",
+      "why": "Tier B content_digest; covered set owned by the oracle (2.4)"
+    },
+    {
+      "label": "crew/inbox/hi-pl-03/r2/content_digest",
+      "value": "0000000000000000b3696fc13e983e83a5ccd46d3a4ee53091dad65da4d90a54",
+      "why": "Tier B content_digest; covered set owned by the oracle (2.4)"
+    },
+    {
+      "label": "crew/plan/builtin/prd-delivery-pipeline",
+      "value": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+      "why": "workflow_plan_digest keeps its owner canonicalisation (PRD N compiler)"
+    },
+    {
+      "label": "crew/plan/fixture/choose-review-order",
+      "value": "000000000000000067b180894c59ebc030b2dc7698a3ad8a1d002ae43f1582e0",
+      "why": "workflow_plan_digest keeps its owner canonicalisation (PRD N compiler)"
+    },
+    {
+      "label": "crew/plan/user/approve",
+      "value": "0000000000000000ecfa2dd801ff4459a51e7b7269d4969464a5e8e4650a1074",
+      "why": "workflow_plan_digest keeps its owner canonicalisation (PRD N compiler)"
+    },
+    {
+      "label": "crew/plan/user/docs-lint/3",
+      "value": "00000000000000001ad28865600d0a2470865b7241c91ac49ef17da09596b5b7",
+      "why": "workflow_plan_digest keeps its owner canonicalisation (PRD N compiler)"
+    },
+    {
+      "label": "crew/resume/run-pl-01/head_hash",
+      "value": "0000000000000000f687d2f587745c8016518b85abcf17b29738fde73945802d",
+      "why": "event chain head hash, owned by PRD N"
+    },
+    {
+      "label": "crew/resume/run-pl-05/head_hash",
+      "value": "00000000000000008d359715667d580be2705448d4c449fa8214b206ec58890f",
+      "why": "event chain head hash, owned by PRD N"
+    },
+    {
+      "label": "crew/skill/choose-review-order",
+      "value": "0000000000000000f673535a9d0600b147c47565ec7493f017f68a50b40ddb72",
+      "why": "skill file digest"
+    },
+    {
+      "label": "crew/skill/docs-lint",
+      "value": "0000000000000000cbfb5fc51c3d9a34f4c9a6b5899bf55498518914dc58c658",
+      "why": "skill file digest"
+    },
+    {
+      "label": "crew/skill/prd-delivery-pipeline",
+      "value": "0000000000000000b99b1d807412db19a9a96d6210b6533afdc4c1e77128c7c2",
+      "why": "skill file digest, owned by PRD N"
+    },
+    {
+      "label": "crew/spec/builtin/prd-delivery-pipeline",
+      "value": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+      "why": "spec_digest keeps its owner canonicalisation (PRD N compiler)"
+    },
+    {
+      "label": "crew/spec/fixture/choose-review-order",
+      "value": "00000000000000007aad715098e470b47ef9464d7970c6d106777af22ff704f2",
+      "why": "spec_digest keeps its owner canonicalisation (PRD N compiler)"
+    },
+    {
+      "label": "crew/spec/user/approve",
+      "value": "00000000000000001610eadc654b20906b47021dfa0ce192487fa5949233a72f",
+      "why": "spec_digest keeps its owner canonicalisation (PRD N compiler)"
+    },
+    {
+      "label": "crew/spec/user/docs-lint/3",
+      "value": "0000000000000000315a4116245123d7674ae96791b2bbcbab31704444a0155e",
+      "why": "spec_digest keeps its owner canonicalisation (PRD N compiler)"
+    },
+    {
+      "label": "design/approval/apr-7f3c/digest",
+      "value": "0000000000000000088329fa06a9dbc25f0d4e274d7601e077c6838d9164daf7",
+      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+    },
+    {
+      "label": "design/approval/apr-a91d/digest",
+      "value": "0000000000000000262b69e000517fc7f128e70b17bb96c58afc461f76cf2196",
+      "why": "Tier A digest = Payload.digest() over the DP-47 Payload (kind, expires_at_ms, body); the Payload change has not landed"
+    },
+    {
+      "label": "design/approval/apr-a91d/plan_digest",
+      "value": "00000000000000000af3d49c3e2cd63d35cc08291c67f373ca274435c57e5747",
+      "why": "sandbox plan digest, owned by PRD L/M3"
+    },
+    {
+      "label": "design/inbox/hi-1/content_digest",
+      "value": "0000000000000000c3b5b69df8a7e08b1ead579baefb2f0d65205dfab4d1455b",
+      "why": "Tier B content_digest; covered set owned by the oracle (2.4)"
+    },
+    {
+      "label": "design/inbox/hi-1/expected_artifact_digest",
+      "value": "0000000000000000c8a27280af96641cf153755e703f989bf0bddb33bbc40787",
+      "why": "staged review artifact digest (T7), owned by PRD N"
+    },
+    {
+      "label": "design/inbox/hi-1/review_pin_v2_sha256",
+      "value": "00000000000000008379eb708af9ac266466d7a5880a3db474891d92785827a1",
+      "why": "review pin digest, owned by PRD N"
+    },
+    {
+      "label": "design/inbox/hi-3/content_digest",
+      "value": "0000000000000000f06cf0b977372255a8cad4b891faaa16e5de6706698a03fc",
+      "why": "Tier B content_digest; covered set owned by the oracle (2.4)"
+    },
+    {
+      "label": "design/plan/wf-0192",
+      "value": "0000000000000000cdd94c0c3c04fc386e5221305dbef6d333f497c388afa737",
+      "why": "owner canonicalisation (PRD N)"
+    },
+    {
+      "label": "design/spec/wf-0192",
+      "value": "00000000000000003fc0e445a43233f1a64ac32f0a40b370b1f3469efa1bf97d",
+      "why": "owner canonicalisation (PRD N)"
+    }
+  ]
+}

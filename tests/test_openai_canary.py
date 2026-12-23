@@ -98,31 +98,36 @@ def _http_get(path: str, token: str, *, port: int = PORT) -> bytes:
     ).encode("ascii")
 
 
-def _send_via_uds(sock_path: Path, proof: bytes, request_bytes: bytes, *, port: int) -> bytes:
+@contextmanager
+def _open_loopback_listener():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1", port))
-        listener.listen(1)
-        actual_port = listener.getsockname()[1]
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
-            client.settimeout(5)
-            client.connect(("127.0.0.1", actual_port))
-            accepted, _ = listener.accept()
-            with accepted:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as uds:
-                    uds.settimeout(5)
-                    uds.connect(str(sock_path))
-                    uds.sendall(proof)
-                    rights = (socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [accepted.fileno()]))
-                    uds.sendmsg([b"F"], [rights])
-            client.sendall(request_bytes)
-            chunks = []
-            while True:
-                data = client.recv(8192)
-                if not data:
-                    break
-                chunks.append(data)
-            return b"".join(chunks)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        listener.settimeout(5)
+        yield listener, listener.getsockname()[1]
+
+
+def _send_via_uds(sock_path: Path, proof: bytes, request_bytes: bytes, *, listener: socket.socket) -> bytes:
+    actual_port = listener.getsockname()[1]
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+        client.settimeout(5)
+        client.connect(("127.0.0.1", actual_port))
+        accepted, _ = listener.accept()
+        with accepted:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as uds:
+                uds.settimeout(5)
+                uds.connect(str(sock_path))
+                uds.sendall(proof)
+                rights = (socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [accepted.fileno()]))
+                uds.sendmsg([b"F"], [rights])
+        client.sendall(request_bytes)
+        chunks = []
+        while True:
+            data = client.recv(8192)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
 
 
 def _valid_inbound_payload(model: str = "gpt-6.2-sol", instructions: str = _MEASURED_INSTRUCTIONS_HEADER) -> dict:
@@ -646,69 +651,70 @@ class CanaryProtocolAndBrokerTests(unittest.TestCase):
             upstream_bodies.append(body)
             yield _ok_events()
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-
-        broker = canary.CanaryBroker(
-            sock_path, canary.CanaryBrokerConfig(
-                proof=proof, worker_token=token, bound_model=MODEL,
-                ledger=self.ledger, run_id="1" * 32, binding_hash=self.binding,
-                history_digest=snap.digest, upstream_stream=fake_upstream,
-                fenced_client_write=lambda fn: fn(), check_alive=lambda: None, port=port,
-            ),
-        )
-        broker.start()
-        try:
-            # GET /v1/models with wrong token refused; valid token returns only bound model (0 upstream calls).
-            bad_m = _send_via_uds(sock_path, proof, _http_get("/v1/models", "wrong", port=port), port=port)
-            self.assertTrue(bad_m.startswith(b"HTTP/1.1 403"))
-            ok_m = _send_via_uds(sock_path, proof, _http_get("/v1/models", token, port=port), port=port)
-            self.assertTrue(ok_m.startswith(b"HTTP/1.1 200"))
-            self.assertIn(b"gpt-6.2-sol", ok_m)
-            self.assertEqual(upstream_bodies, [])
-
-            # Lone UTF-16 surrogate in JSON instructions returns HTTP 403 without crashing broker thread.
-            surrogate_raw = (
-                b'{"model":"gpt-6.2-sol","stream":true,"store":false,'
-                b'"instructions":"Today\'s date: Mon Nov 23 2026\\n\\ud800",'
-                b'"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply with exactly: ok"}]}]}'
+        with _open_loopback_listener() as (listener, port):
+            broker = canary.CanaryBroker(
+                sock_path, canary.CanaryBrokerConfig(
+                    proof=proof, worker_token=token, bound_model=MODEL,
+                    ledger=self.ledger, run_id="1" * 32, binding_hash=self.binding,
+                    history_digest=snap.digest, upstream_stream=fake_upstream,
+                    fenced_client_write=lambda fn: fn(), check_alive=lambda: None, port=port,
+                ),
             )
-            surr_resp = _send_via_uds(sock_path, proof, _http_post_raw("/v1/responses", token, surrogate_raw, port=port), port=port)
-            self.assertTrue(surr_resp.startswith(b"HTTP/1.1 403"))
-            self.assertEqual(upstream_bodies, [])
+            broker.start()
+            try:
+                # GET /v1/models with wrong token refused; valid token returns only bound model (0 upstream calls).
+                bad_m = _send_via_uds(sock_path, proof, _http_get("/v1/models", "wrong", port=port), listener=listener)
+                self.assertTrue(bad_m.startswith(b"HTTP/1.1 403"))
+                ok_m = _send_via_uds(sock_path, proof, _http_get("/v1/models", token, port=port), listener=listener)
+                self.assertTrue(ok_m.startswith(b"HTTP/1.1 200"))
+                self.assertIn(b"gpt-6.2-sol", ok_m)
+                self.assertEqual(upstream_bodies, [])
 
-            # Tool-free auxiliary request FIRST -> HTTP 403 and 0 upstream inference POSTs.
-            aux = _valid_inbound_payload()
-            aux["input"][0]["content"][0]["text"] = "Summarize this title"
-            aux_resp = _send_via_uds(sock_path, proof, _http_post("/v1/responses", token, aux, port=port), port=port)
-            self.assertTrue(aux_resp.startswith(b"HTTP/1.1 403"))
-            self.assertEqual(upstream_bodies, [])
+                # Lone UTF-16 surrogate in JSON instructions returns HTTP 403 without crashing broker thread.
+                surrogate_raw = (
+                    b'{"model":"gpt-6.2-sol","stream":true,"store":false,'
+                    b'"instructions":"Today\'s date: Mon Nov 23 2026\\n\\ud800",'
+                    b'"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply with exactly: ok"}]}]}'
+                )
+                surr_resp = _send_via_uds(
+                    sock_path, proof, _http_post_raw("/v1/responses", token, surrogate_raw, port=port), listener=listener,
+                )
+                self.assertTrue(surr_resp.startswith(b"HTTP/1.1 403"))
+                self.assertEqual(upstream_bodies, [])
 
-            # Outbound tools -> HTTP 403 and 0 upstream POSTs.
-            with_tools = _valid_inbound_payload()
-            with_tools["tools"] = [{"type": "function", "name": "bash", "parameters": {}}]
-            t_resp = _send_via_uds(sock_path, proof, _http_post("/v1/responses", token, with_tools, port=port), port=port)
-            self.assertTrue(t_resp.startswith(b"HTTP/1.1 403"))
-            self.assertEqual(upstream_bodies, [])
+                # Tool-free auxiliary request FIRST -> HTTP 403 and 0 upstream inference POSTs.
+                aux = _valid_inbound_payload()
+                aux["input"][0]["content"][0]["text"] = "Summarize this title"
+                aux_resp = _send_via_uds(sock_path, proof, _http_post("/v1/responses", token, aux, port=port), listener=listener)
+                self.assertTrue(aux_resp.startswith(b"HTTP/1.1 403"))
+                self.assertEqual(upstream_bodies, [])
 
-            # Valid turn -> HTTP 200, 1 upstream POST, canonical 4-key body.
-            ok_resp = _send_via_uds(
-                sock_path, proof, _http_post("/v1/responses", token, _valid_inbound_payload(), port=port), port=port,
-            )
-            self.assertTrue(ok_resp.startswith(b"HTTP/1.1 200"))
-            self.assertEqual(len(upstream_bodies), 1)
-            self.assertEqual(set(upstream_bodies[0]), {"model", "input", "store", "stream"})
-            self.assertEqual(broker.ledger_outcome, "ok_settled")
+                # Outbound tools -> HTTP 403 and 0 upstream POSTs.
+                with_tools = _valid_inbound_payload()
+                with_tools["tools"] = [{"type": "function", "name": "bash", "parameters": {}}]
+                t_resp = _send_via_uds(
+                    sock_path, proof, _http_post("/v1/responses", token, with_tools, port=port), listener=listener,
+                )
+                self.assertTrue(t_resp.startswith(b"HTTP/1.1 403"))
+                self.assertEqual(upstream_bodies, [])
 
-            # Second valid request AFTER valid turn -> HTTP 403 and STILL 1 total upstream POST.
-            second = _send_via_uds(
-                sock_path, proof, _http_post("/v1/responses", token, _valid_inbound_payload(), port=port), port=port,
-            )
-            self.assertTrue(second.startswith(b"HTTP/1.1 403"))
-            self.assertEqual(len(upstream_bodies), 1)
-        finally:
-            broker.close()
+                # Valid turn -> HTTP 200, 1 upstream POST, canonical 4-key body.
+                ok_resp = _send_via_uds(
+                    sock_path, proof, _http_post("/v1/responses", token, _valid_inbound_payload(), port=port), listener=listener,
+                )
+                self.assertTrue(ok_resp.startswith(b"HTTP/1.1 200"))
+                self.assertEqual(len(upstream_bodies), 1)
+                self.assertEqual(set(upstream_bodies[0]), {"model", "input", "store", "stream"})
+                self.assertEqual(broker.ledger_outcome, "ok_settled")
+
+                # Second valid request AFTER valid turn -> HTTP 403 and STILL 1 total upstream POST.
+                second = _send_via_uds(
+                    sock_path, proof, _http_post("/v1/responses", token, _valid_inbound_payload(), port=port), listener=listener,
+                )
+                self.assertTrue(second.startswith(b"HTTP/1.1 403"))
+                self.assertEqual(len(upstream_bodies), 1)
+            finally:
+                broker.close()
 
     def test_post_reserve_authority_loss_retains_slot_and_sends_zero_bytes(self):
         token = secrets.token_hex(32)
@@ -731,31 +737,29 @@ class CanaryProtocolAndBrokerTests(unittest.TestCase):
             if not alive["ok"]:
                 raise OwnerLost("TTY or owner lost during reservation")
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-
-        broker = canary.CanaryBroker(
-            sock_path, canary.CanaryBrokerConfig(
-                proof=proof, worker_token=token, bound_model=MODEL,
-                ledger=self.ledger, run_id="2" * 32, binding_hash=self.binding,
-                history_digest=snap.digest, upstream_stream=upstream_after_reserve,
-                fenced_client_write=lambda fn: fn(), check_alive=check_alive,
-                port=port, after_reserve=drop_tty_after_reserve,
-            ),
-        )
-        broker.start()
-        try:
-            resp = _send_via_uds(
-                sock_path, proof, _http_post("/v1/responses", token, _valid_inbound_payload(), port=port), port=port,
+        with _open_loopback_listener() as (listener, port):
+            broker = canary.CanaryBroker(
+                sock_path, canary.CanaryBrokerConfig(
+                    proof=proof, worker_token=token, bound_model=MODEL,
+                    ledger=self.ledger, run_id="2" * 32, binding_hash=self.binding,
+                    history_digest=snap.digest, upstream_stream=upstream_after_reserve,
+                    fenced_client_write=lambda fn: fn(), check_alive=check_alive,
+                    port=port, after_reserve=drop_tty_after_reserve,
+                ),
             )
-            self.assertEqual(resp, b"")
-            self.assertEqual(writes, [])
-            record = json.loads((self.state / CANARY_FILE).read_text())
-            self.assertEqual(record["outcome"], "unsettled")
-            self.assertIsNone(record["actual"])
-        finally:
-            broker.close()
+            broker.start()
+            try:
+                resp = _send_via_uds(
+                    sock_path, proof, _http_post("/v1/responses", token, _valid_inbound_payload(), port=port),
+                    listener=listener,
+                )
+                self.assertEqual(resp, b"")
+                self.assertEqual(writes, [])
+                record = json.loads((self.state / CANARY_FILE).read_text())
+                self.assertEqual(record["outcome"], "unsettled")
+                self.assertIsNone(record["actual"])
+            finally:
+                broker.close()
 
     def test_revocation_at_both_write_boundaries_same_label_and_cleanup_gate(self):
         # Synchronous PipeLifeline.active() catches EOF without any watcher thread.
@@ -896,33 +900,30 @@ class CanaryProtocolAndBrokerTests(unittest.TestCase):
                     before_write()
                     yield _ok_events(extra=(ev,))
 
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                    probe.bind(("127.0.0.1", 0))
-                    port = probe.getsockname()[1]
-
-                broker = canary.CanaryBroker(
-                    sock_path, canary.CanaryBrokerConfig(
-                        proof=proof, worker_token=token, bound_model=MODEL,
-                        ledger=ledger, run_id="3" * 32, binding_hash=self.binding,
-                        history_digest=snap.digest, upstream_stream=refused_upstream,
-                        fenced_client_write=lambda fn: fn(), check_alive=lambda: None, port=port,
-                    ),
-                )
-                broker.start()
-                try:
-                    resp = _send_via_uds(
-                        sock_path, proof, _http_post("/v1/responses", token, _valid_inbound_payload(), port=port),
-                        port=port,
+                with _open_loopback_listener() as (listener, port):
+                    broker = canary.CanaryBroker(
+                        sock_path, canary.CanaryBrokerConfig(
+                            proof=proof, worker_token=token, bound_model=MODEL,
+                            ledger=ledger, run_id="3" * 32, binding_hash=self.binding,
+                            history_digest=snap.digest, upstream_stream=refused_upstream,
+                            fenced_client_write=lambda fn: fn(), check_alive=lambda: None, port=port,
+                        ),
                     )
-                    self.assertEqual(resp, b"")
-                    self.assertEqual(broker.delivered_bytes, 0)
-                    self.assertEqual(broker.ledger_outcome, "refused_settled")
-                    rec = json.loads((state_dir / CANARY_FILE).read_text())
-                    self.assertEqual(rec["outcome"], "refused_settled")
-                    self.assertEqual(rec["actual"], [11, 2])
-                    self.assertIs(rec["delivered"], False)
-                finally:
-                    broker.close()
+                    broker.start()
+                    try:
+                        resp = _send_via_uds(
+                            sock_path, proof, _http_post("/v1/responses", token, _valid_inbound_payload(), port=port),
+                            listener=listener,
+                        )
+                        self.assertEqual(resp, b"")
+                        self.assertEqual(broker.delivered_bytes, 0)
+                        self.assertEqual(broker.ledger_outcome, "refused_settled")
+                        rec = json.loads((state_dir / CANARY_FILE).read_text())
+                        self.assertEqual(rec["outcome"], "refused_settled")
+                        self.assertEqual(rec["actual"], [11, 2])
+                        self.assertIs(rec["delivered"], False)
+                    finally:
+                        broker.close()
 
     def test_queued_ping_keepalive_empty_reasoning_and_content_free_diagnostics(self):
         # Valid response.queued, type-only ping/keepalive, and empty reasoning with null content/encrypted_content.
@@ -1354,35 +1355,34 @@ class CanaryTransportAndPlacementTests(unittest.TestCase):
                 ) as events:
                     yield events
 
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.bind(("127.0.0.1", 0))
-                port = probe.getsockname()[1]
-
-            broker = canary.CanaryBroker(
-                root / "supp.sock", canary.CanaryBrokerConfig(
-                    proof=proof, worker_token=token, bound_model=MODEL,
-                    ledger=ledger, run_id="5" * 32, binding_hash=binding_digest("a" * 43, "b" * 43, "c" * 43),
-                    history_digest=snap.digest, upstream_stream=tls_upstream,
-                    fenced_client_write=lambda fn: fn(), check_alive=lambda: None, port=port,
-                ),
-            )
-            broker.start()
-            try:
-                norm_instr = _MEASURED_INSTRUCTIONS_HEADER.replace("Mon Nov 23 2026", "[date]")
-                with patch.object(canary_protocol, "SYSTEM_DIGEST", hashlib.sha256(norm_instr.encode("utf-8")).hexdigest()):
-                    resp = _send_via_uds(
-                        root / "supp.sock", proof,
-                        _http_post("/v1/responses", token, _valid_inbound_payload(), port=port), port=port,
-                    )
-                self.assertEqual(resp, b"")
-                self.assertEqual(broker.delivered_bytes, 0)
-                self.assertEqual(broker.ledger_outcome, "refused_settled")
-                rec = json.loads((state_dir / CANARY_FILE).read_text())
-                self.assertEqual(rec["outcome"], "refused_settled")
-                self.assertEqual(rec["actual"], [11, 2])
-                self.assertIs(rec["delivered"], False)
-            finally:
-                broker.close()
+            with _open_loopback_listener() as (listener, port):
+                broker = canary.CanaryBroker(
+                    root / "supp.sock", canary.CanaryBrokerConfig(
+                        proof=proof, worker_token=token, bound_model=MODEL,
+                        ledger=ledger, run_id="5" * 32, binding_hash=binding_digest("a" * 43, "b" * 43, "c" * 43),
+                        history_digest=snap.digest, upstream_stream=tls_upstream,
+                        fenced_client_write=lambda fn: fn(), check_alive=lambda: None, port=port,
+                    ),
+                )
+                broker.start()
+                try:
+                    norm_instr = _MEASURED_INSTRUCTIONS_HEADER.replace("Mon Nov 23 2026", "[date]")
+                    with patch.object(
+                        canary_protocol, "SYSTEM_DIGEST", hashlib.sha256(norm_instr.encode("utf-8")).hexdigest(),
+                    ):
+                        resp = _send_via_uds(
+                            root / "supp.sock", proof,
+                            _http_post("/v1/responses", token, _valid_inbound_payload(), port=port), listener=listener,
+                        )
+                    self.assertEqual(resp, b"")
+                    self.assertEqual(broker.delivered_bytes, 0)
+                    self.assertEqual(broker.ledger_outcome, "refused_settled")
+                    rec = json.loads((state_dir / CANARY_FILE).read_text())
+                    self.assertEqual(rec["outcome"], "refused_settled")
+                    self.assertEqual(rec["actual"], [11, 2])
+                    self.assertIs(rec["delivered"], False)
+                finally:
+                    broker.close()
 
     def test_mcs_categories_strict_stdout_allowlist_and_scm_rights_rejections(self):
         # MCS category pair comparison matches container_t vs container_file_t.
@@ -1905,105 +1905,102 @@ class CanaryTransportAndPlacementTests(unittest.TestCase):
                 def canary_fenced_write(self, _label, _epoch, _conn, _binding, fn):
                     return fn()
 
-            with socket.socket() as probe_sock:
-                probe_sock.bind(("127.0.0.1", 0))
-                free_port = probe_sock.getsockname()[1]
+            with _open_loopback_listener() as (e2e_listener, free_port):
+                class _FakeOwner:
+                    def __init__(self, model, worker_token):
+                        self.model = model
+                        self.worker_token = worker_token
+                        self.root = Path(tmp) / f"owner-{secrets.token_hex(4)}"
+                        self.proof = secrets.token_bytes(canary_protocol.PROOF_SIZE)
 
-            class _FakeOwner:
-                def __init__(self, model, worker_token):
-                    self.model = model
-                    self.worker_token = worker_token
-                    self.root = Path(tmp) / f"owner-{secrets.token_hex(4)}"
-                    self.proof = secrets.token_bytes(canary_protocol.PROOF_SIZE)
+                    def prepare(self):
+                        (self.root / "relay").mkdir(parents=True, mode=0o700)
+                        return self.root, self.proof
 
-                def prepare(self):
-                    (self.root / "relay").mkdir(parents=True, mode=0o700)
-                    return self.root, self.proof
+                    def check_alive(self):
+                        return None
 
-                def check_alive(self):
-                    return None
+                    def start_containers(self):
+                        self.sock = self.root / "relay" / canary._RELAY_SOCK
 
-                def start_containers(self):
-                    self.sock = self.root / "relay" / canary._RELAY_SOCK
-
-                def wait_opencode(self):
-                    req = _http_post(
-                        "/v1/responses", self.worker_token, _valid_inbound_payload(self.model), port=free_port,
-                    )
-                    try:
-                        resp = _send_via_uds(self.sock, self.proof, req, port=free_port)
-                    except OSError:
-                        resp = b""
-                    if b"200 OK" not in resp:
-                        return 1, b"", b"", True, None
-                    ok_ndjson = b"".join(
-                        (json.dumps(ev) + "\n").encode("ascii")
-                        for ev in (
-                            {"type": "step_start", "sessionID": "ses_1",
-                             "part": {"type": "step-start", "sessionID": "ses_1", "messageID": "msg_1"}},
-                            {"type": "text", "sessionID": "ses_1",
-                             "part": {"type": "text", "sessionID": "ses_1", "messageID": "msg_1", "text": EXPECTED_REPLY}},
-                            {"type": "step_finish", "sessionID": "ses_1",
-                             "part": {"type": "step-finish", "sessionID": "ses_1", "messageID": "msg_1", "reason": "stop"}},
+                    def wait_opencode(self):
+                        req = _http_post(
+                            "/v1/responses", self.worker_token, _valid_inbound_payload(self.model), port=free_port,
                         )
-                    )
-                    return 0, ok_ndjson, b"", True, None
+                        try:
+                            resp = _send_via_uds(self.sock, self.proof, req, listener=e2e_listener)
+                        except OSError:
+                            resp = b""
+                        if b"200 OK" not in resp:
+                            return 1, b"", b"", True, None
+                        ok_ndjson = b"".join(
+                            (json.dumps(ev) + "\n").encode("ascii")
+                            for ev in (
+                                {"type": "step_start", "sessionID": "ses_1",
+                                 "part": {"type": "step-start", "sessionID": "ses_1", "messageID": "msg_1"}},
+                                {"type": "text", "sessionID": "ses_1",
+                                 "part": {"type": "text", "sessionID": "ses_1", "messageID": "msg_1", "text": EXPECTED_REPLY}},
+                                {"type": "step_finish", "sessionID": "ses_1",
+                                 "part": {"type": "step-finish", "sessionID": "ses_1", "messageID": "msg_1", "reason": "stop"}},
+                            )
+                        )
+                        return 0, ok_ndjson, b"", True, None
 
-                def close(self):
-                    import shutil
-                    shutil.rmtree(self.root, ignore_errors=True)
-                    return 0
+                    def close(self):
+                        import shutil
+                        shutil.rmtree(self.root, ignore_errors=True)
+                        return 0
 
-            norm_inst = canary_protocol.SYSTEM_DATE.sub("Today's date: [date]", _MEASURED_INSTRUCTIONS_HEADER)
-            inst_hash = hashlib.sha256(norm_inst.encode("utf-8")).hexdigest()
-            orig_cfg = canary.CanaryBrokerConfig
+                norm_inst = canary_protocol.SYSTEM_DATE.sub("Today's date: [date]", _MEASURED_INSTRUCTIONS_HEADER)
+                inst_hash = hashlib.sha256(norm_inst.encode("utf-8")).hexdigest()
+                orig_cfg = canary.CanaryBrokerConfig
 
-            def _cfg_with_port(*args, **kwargs):
-                kwargs.setdefault("port", free_port)
-                return orig_cfg(*args, **kwargs)
+                def _cfg_with_port(*args, **kwargs):
+                    kwargs.setdefault("port", free_port)
+                    return orig_cfg(*args, **kwargs)
 
-            with (patch.object(canary, "PORT", free_port),
-                  patch.object(canary_protocol, "SYSTEM_DIGEST", inst_hash),
-                  patch.object(canary, "CanaryBrokerConfig", side_effect=_cfg_with_port)):
-                # 1. Interrupted run after dispatch leaves durable unsettled canary-e2e.json while historical files stay intact.
-                res1 = canary.run_live_canary_e2e(
-                    requested_model=MODEL, backend_factory=_FakeBackend, owner_factory=_FakeOwner,
-                )
-                self.assertFalse(res1.ok)
-                self.assertEqual(upstream_calls[0], 1)
-                self.assertEqual(hist_exp.read_bytes(), orig_exp_bytes)
-                self.assertEqual(hist_canary.read_bytes(), orig_canary_bytes)
-                e2e_file = state_dir / canary_ledger.CANARY_E2E_FILE
-                self.assertTrue(e2e_file.exists())
-                self.assertEqual(json.loads(e2e_file.read_text(encoding="ascii"))["outcome"], "unsettled")
-
-                # 2. Subsequent invocation MUST fail closed on the durable unsettled hold with 0 upstream calls.
-                with self.assertRaisesRegex(CanaryLedgerError, "canary_unsettled_hold"):
-                    canary.run_live_canary_e2e(
+                with (patch.object(canary, "PORT", free_port),
+                      patch.object(canary_protocol, "SYSTEM_DIGEST", inst_hash),
+                      patch.object(canary, "CanaryBrokerConfig", side_effect=_cfg_with_port)):
+                    # 1. Interrupted run after dispatch leaves durable unsettled canary-e2e.json while historical files stay intact.
+                    res1 = canary.run_live_canary_e2e(
                         requested_model=MODEL, backend_factory=_FakeBackend, owner_factory=_FakeOwner,
                     )
-                self.assertEqual(upstream_calls[0], 1)
+                    self.assertFalse(res1.ok)
+                    self.assertEqual(upstream_calls[0], 1)
+                    self.assertEqual(hist_exp.read_bytes(), orig_exp_bytes)
+                    self.assertEqual(hist_canary.read_bytes(), orig_canary_bytes)
+                    e2e_file = state_dir / canary_ledger.CANARY_E2E_FILE
+                    self.assertTrue(e2e_file.exists())
+                    self.assertEqual(json.loads(e2e_file.read_text(encoding="ascii"))["outcome"], "unsettled")
 
-                # 3. Clean settled run permits an explicit repeatable live run while serializing via canary.lock.
-                e2e_file.unlink()
-                interrupt_after_reserve[0] = False
-                with canary_ledger.E2ECanaryLedger(state_dir).exclusive_run():
-                    with self.assertRaisesRegex(CanaryLedgerError, "canary_busy"):
+                    # 2. Subsequent invocation MUST fail closed on the durable unsettled hold with 0 upstream calls.
+                    with self.assertRaisesRegex(CanaryLedgerError, "canary_unsettled_hold"):
                         canary.run_live_canary_e2e(
                             requested_model=MODEL, backend_factory=_FakeBackend, owner_factory=_FakeOwner,
                         )
-                res2 = canary.run_live_canary_e2e(
-                    requested_model=MODEL, backend_factory=_FakeBackend, owner_factory=_FakeOwner,
-                )
-                self.assertTrue(res2.ok)
-                self.assertEqual(res2.ledger_outcome, "ok_settled")
-                self.assertTrue(json.loads(e2e_file.read_text(encoding="ascii"))["delivered"])
-                res3 = canary.run_live_canary_e2e(
-                    requested_model=MODEL, backend_factory=_FakeBackend, owner_factory=_FakeOwner,
-                )
-                self.assertTrue(res3.ok)
-                self.assertEqual(hist_exp.read_bytes(), orig_exp_bytes)
-                self.assertEqual(hist_canary.read_bytes(), orig_canary_bytes)
+                    self.assertEqual(upstream_calls[0], 1)
+
+                    # 3. Clean settled run permits an explicit repeatable live run while serializing via canary.lock.
+                    e2e_file.unlink()
+                    interrupt_after_reserve[0] = False
+                    with canary_ledger.E2ECanaryLedger(state_dir).exclusive_run():
+                        with self.assertRaisesRegex(CanaryLedgerError, "canary_busy"):
+                            canary.run_live_canary_e2e(
+                                requested_model=MODEL, backend_factory=_FakeBackend, owner_factory=_FakeOwner,
+                            )
+                    res2 = canary.run_live_canary_e2e(
+                        requested_model=MODEL, backend_factory=_FakeBackend, owner_factory=_FakeOwner,
+                    )
+                    self.assertTrue(res2.ok)
+                    self.assertEqual(res2.ledger_outcome, "ok_settled")
+                    self.assertTrue(json.loads(e2e_file.read_text(encoding="ascii"))["delivered"])
+                    res3 = canary.run_live_canary_e2e(
+                        requested_model=MODEL, backend_factory=_FakeBackend, owner_factory=_FakeOwner,
+                    )
+                    self.assertTrue(res3.ok)
+                    self.assertEqual(hist_exp.read_bytes(), orig_exp_bytes)
+                    self.assertEqual(hist_canary.read_bytes(), orig_canary_bytes)
 
     def test_reciprocal_r2_source_digest_pin_rejects_owner_edit_before_exec(self):
         repo = Path(__file__).resolve().parents[1]

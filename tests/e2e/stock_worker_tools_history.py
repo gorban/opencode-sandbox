@@ -18,7 +18,7 @@ MAX_OUTPUT = 4_096
 MAX_WIRE = 2 * MAX_INPUT
 
 # From the pinned binary's ordinary request in the empty fixture workspace.
-_CHAT_INSTRUCTIONS = "ee1deb1f04992697a1a09fde5d559e9c714c1ea55ecaeba3d5081857bbde0bcd"
+_CHAT_INSTRUCTIONS = "1bf0f0cc91bb7db9c7201e4d7b13d1ab71baa7add3042c847995133300aeeb48"
 _TITLE_INSTRUCTIONS = "a8382db91f60f816e5a7c3057edc771476ae817e2bd53273577e4bf4ab3add02"
 _DATE_PREFIX = b"Today's date: "
 _REFERENCE_DATE_LINE = _DATE_PREFIX + b"Sat Nov 28 2026"

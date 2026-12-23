@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fleet, oc-sandbox</title>
+<link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="supplement.css">
+<script src="fixtures.js" defer></script>
+<script src="shell.js" defer></script>
+<script src="dashboard.js" defer></script>
+<script src="app.js" defer></script>
+
+</head>
+<body class="app">
+<main id="main" class="main" tabindex="-1" aria-labelledby="page-title">
+  <div class="pagehead">
+    <h1 id="page-title">Fleet overview</h1>
+    <ul class="sum" aria-label="Fleet summary">
+      <li><span class="num">3 of 7</span> sandboxes need you</li>
+      <li><span class="num" data-count data-n="4" data-apr="apr-7f3c@2">4</span> items waiting</li>
+      <li><span class="num">2</span> healthy</li>
+    </ul>
+    <p class="snap">Snapshot <svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><time class="num" datetime="2026-11-25T15:30:00-06:00">15:30 CST</time></p>
+  </div>
+
+  <fieldset class="toolbar" aria-label="Filter sandboxes">
+    <fieldset class="seg" aria-label="Show">
+      <button type="button" class="seg__btn" data-show="all" aria-pressed="true">All sandboxes<span class="seg__n num">7</span></button><button type="button" class="seg__btn" data-show="attention" aria-pressed="false">Needs attention<span class="seg__n num">3</span></button>
+    </fieldset>
+    <div class="toolbar__end">
+      <div class="mselect" id="status-filter">
+        <button type="button" class="btn mselect__btn" id="status-btn" aria-expanded="false" aria-controls="status-menu"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.6 4h10.8M4.6 8h6.8M6.6 12h2.8"/></svg><span id="status-label">All statuses</span><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 6L8 10.5 12.5 6"/></svg></button>
+        <fieldset class="mselect__menu" id="status-menu" hidden>
+          <legend class="vh">Show only these statuses. None ticked shows all.</legend>
+          <label class="mcheck"><input type="checkbox" value="error" data-status-opt><span>Error</span></label>
+          <label class="mcheck"><input type="checkbox" value="stalled" data-status-opt><span>Stalled</span></label>
+          <label class="mcheck"><input type="checkbox" value="idle" data-status-opt><span>Idle</span></label>
+          <label class="mcheck"><input type="checkbox" value="reconnecting" data-status-opt><span>Reconnecting</span></label>
+          <label class="mcheck"><input type="checkbox" value="running" data-status-opt><span>Running</span></label>
+          <label class="mcheck"><input type="checkbox" value="offline" data-status-opt><span>Offline</span></label>
+        </fieldset>
+      </div>
+      <label class="vh" for="fleet-worker">Worker</label>
+      <select id="fleet-worker" class="select">
+        <option value="all">All workers</option>
+        <option value="local">Local</option>
+        <option value="remote">Remote hosts</option>
+      </select>
+    </div>
+  </fieldset>
+  <div class="tablewrap">
+    <div class="sortpick"><label for="fleet-sort">Sort</label><select id="fleet-sort" class="select"><option value="attention:desc">Attention, most first</option><option value="attention:asc">Attention, fewest first</option><option value="status:asc">Status, most severe first</option><option value="status:desc">Status, least severe first</option><option value="name:asc">Sandbox, A to Z</option><option value="name:desc">Sandbox, Z to A</option><option value="changed:desc">Last change, newest first</option><option value="changed:asc">Last change, oldest first</option></select></div>
+    <table class="fleet" id="fleet-table">
+      <caption class="vh">All sandboxes, ranked by what needs you. Column headers sort.</caption>
+      <thead><tr>
+        <th scope="col" class="c-name" aria-sort="none"><button type="button" class="sort" data-sort="name"><span>Sandbox</span><svg class="i sort__i sort__i--none" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 13V3M2.8 5.2L5 3l2.2 2.2M11 3v10M8.8 10.8L11 13l2.2-2.2"/></svg><svg class="i sort__i sort__i--desc" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3v10M4 9l4 4 4-4"/></svg><svg class="i sort__i sort__i--asc" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 13V3M4 7l4-4 4 4"/></svg></button></th>
+        <th scope="col" class="c-status" aria-sort="none"><button type="button" class="sort" data-sort="status"><span>Status</span><svg class="i sort__i sort__i--none" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 13V3M2.8 5.2L5 3l2.2 2.2M11 3v10M8.8 10.8L11 13l2.2-2.2"/></svg><svg class="i sort__i sort__i--desc" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3v10M4 9l4 4 4-4"/></svg><svg class="i sort__i sort__i--asc" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 13V3M4 7l4-4 4 4"/></svg></button></th>
+        <th scope="col" class="c-attention" aria-sort="descending"><button type="button" class="sort" data-sort="attention"><span>Attention</span><svg class="i sort__i sort__i--none" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 13V3M2.8 5.2L5 3l2.2 2.2M11 3v10M8.8 10.8L11 13l2.2-2.2"/></svg><svg class="i sort__i sort__i--desc" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3v10M4 9l4 4 4-4"/></svg><svg class="i sort__i sort__i--asc" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 13V3M4 7l4-4 4 4"/></svg></button></th>
+        <th scope="col" class="c-health">Health</th>
+        <th scope="col" class="c-changed" aria-sort="none"><button type="button" class="sort" data-sort="changed"><span>Last change</span><svg class="i sort__i sort__i--none" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 13V3M2.8 5.2L5 3l2.2 2.2M11 3v10M8.8 10.8L11 13l2.2-2.2"/></svg><svg class="i sort__i sort__i--desc" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3v10M4 9l4 4 4-4"/></svg><svg class="i sort__i sort__i--asc" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 13V3M4 7l4-4 4 4"/></svg></button></th>
+      </tr></thead>
+      <tbody data-band="attention">
+        <tr class="band band--attention"><th colspan="5" scope="rowgroup"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.500l6 10.500H2z"/><path d="M8 6.500v3M8 11.200h.01"/></svg><span>Needs you</span><span class="band__n num">3</span></th></tr>
+        <tr data-row data-band="attention" data-worker="local" data-status="stalled" data-attn="2" data-sev="1" data-rank="0" data-changed="1795639923">
+          <th scope="row" class="c-name" data-label="Sandbox"><div class="rowhead">
+            <span class="tipwrap"><button type="button" class="rowbtn" data-toggle aria-expanded="false" aria-controls="row-2" aria-label="Details for local / review-auth" aria-describedby="tip-row-2"><svg class="i twist" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.500L10.5 8 6 12.5"/></svg></button><span class="tip" role="tooltip" aria-hidden="true" id="tip-row-2" aria-label="Show or hide branch, model and grants."></span></span>
+            <svg class="i rowhead__i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="3.5" width="10" height="6.5" rx="1"/><path d="M1.5 12.500h13"/></svg>
+            <span class="rowhead__t"><a class="rowlink" href="thread-2.html" aria-label="Open local / review-auth"><bdi>review-auth</bdi></a><span class="sub"><bdi>oc-sandbox</bdi> / Local</span></span>
+          </div></th>
+          <td class="c-status" data-label="Status"><span class="st st--caution"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 2.500h7M4.5 13.500h7M5 2.500c0 3 6 3.5 6 5.500s-6 2.5-6 5.500M11 2.500c0 3-6 3.5-6 5.500s6 2.5 6 5.5"/></svg><span>Stalled</span></span><span class="c-status__h"><span class="c-health__t"><bdi>possible stall</bdi></span><span class="sub"><bdi>38 min without progress</bdi></span></span></td>
+          <td class="c-attn" data-label="Attention"><span class="need"><span class="attn attn--caution" data-n="2" data-apr="apr-7f3c@2"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 2.500h7M4.5 13.500h7M5 2.500c0 3 6 3.5 6 5.500s-6 2.5-6 5.500M11 2.500c0 3-6 3.5-6 5.500s6 2.5 6 5.5"/></svg><span class="vh">Severity: stalled. </span><span class="num" data-attn-n>2</span><span class="vh" data-attn-w> need you</span></span><span class="need__why" data-why data-apr="apr-7f3c@2" data-inbox="1" data-other="">1 approval · 1 inbox item</span></span><span class="quiet" data-none hidden>None</span></td>
+          <td class="c-health" data-label="Health"><span class="c-health__t"><bdi>possible stall</bdi></span><span class="sub"><bdi>38 min without progress</bdi></span></td>
+          <td class="c-time" data-label="Last change"><span class="num">14:52</span><span class="sub">38 min ago</span></td>
+        </tr>
+        <tr class="detail" id="row-2" hidden><td colspan="5">
+          <dl class="facts facts--row">
+            <div class="facts__row"><dt>Branch</dt><dd><bdi>wt/oc-sandbox/review-auth</bdi></dd></div>
+            <div class="facts__row"><dt>Model</dt><dd><bdi>gpt-sol</bdi><span class="sub"><bdi>high</bdi></span></dd></div>
+            <div class="facts__row"><dt>Grants</dt><dd><ul class="grants"><li class="grant"><bdi>llm:openai-pro</bdi></li><li class="grant"><bdi>fs:worktree</bdi></li></ul></dd></div>
+          </dl>
+          <div class="acts"><button type="button" class="btn btn--sm" data-revoke data-agent-confirm="Removes llm:openai-pro and fs:worktree from local / review-auth. Its agent stops until grants are restored." aria-label="Revoke grants for local / review-auth"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3.5" y="7.5" width="9" height="6" rx="1"/><path d="M5.5 7.5V5.5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Revoke grants</span></button></div>
+        </td></tr>
+        <tr data-row data-band="attention" data-worker="local" data-status="error" data-attn="1" data-sev="0" data-rank="1" data-changed="1795629600">
+          <th scope="row" class="c-name" data-label="Sandbox"><div class="rowhead">
+            <span class="tipwrap"><button type="button" class="rowbtn" data-toggle aria-expanded="false" aria-controls="row-6" aria-label="Details for local / an-extremely-long-sandbox-name-that-keeps-going-to-test-truncation-and-wrapping" aria-describedby="tip-row-6"><svg class="i twist" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.500L10.5 8 6 12.5"/></svg></button><span class="tip" role="tooltip" aria-hidden="true" id="tip-row-6" aria-label="Show or hide branch, model and grants."></span></span>
+            <svg class="i rowhead__i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="3.5" width="10" height="6.5" rx="1"/><path d="M1.5 12.500h13"/></svg>
+            <span class="rowhead__t"><a class="rowlink" href="thread-6.html" aria-label="Open local / an-extremely-long-sandbox-name-that-keeps-going-to-test-truncation-and-wrapping"><bdi>an-extremely-long-sandbox-name-that-keeps-going-to-test-truncation-and-wrapping</bdi></a><span class="sub"><bdi>web-client</bdi> / Local</span></span>
+          </div></th>
+          <td class="c-status" data-label="Status"><span class="st st--bad"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5.5 2.500h5l3 3v5l-3 3h-5l-3-3v-5z"/><path d="M6 6l4 4M10 6l-4 4"/></svg><span>Error</span></span><span class="c-status__h"><span class="c-health__t"><bdi>exited with code 137</bdi></span></span></td>
+          <td class="c-attn" data-label="Attention"><span class="need"><span class="attn attn--bad" data-n="1" data-apr=""><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5.5 2.500h5l3 3v5l-3 3h-5l-3-3v-5z"/><path d="M6 6l4 4M10 6l-4 4"/></svg><span class="vh">Severity: error. </span><span class="num" data-attn-n>1</span><span class="vh" data-attn-w> needs you</span></span><span class="need__why" data-why data-apr="" data-inbox="0" data-other="Stopped with an error">Stopped with an error</span></span><span class="quiet" data-none hidden>None</span></td>
+          <td class="c-health" data-label="Health"><span class="c-health__t"><bdi>exited with code 137</bdi></span></td>
+          <td class="c-time" data-label="Last change"><span class="num">12:00</span><span class="sub">3 h 30 min ago</span></td>
+        </tr>
+        <tr class="detail" id="row-6" hidden><td colspan="5">
+          <dl class="facts facts--row">
+            <div class="facts__row"><dt>Branch</dt><dd><bdi>wt/web-client/long-name</bdi></dd></div>
+            <div class="facts__row"><dt>Model</dt><dd><bdi>gpt-sol</bdi><span class="sub"><bdi>low</bdi></span></dd></div>
+            <div class="facts__row"><dt>Grants</dt><dd><span class="quiet">None</span></dd></div>
+          </dl>
+
+        </td></tr>
+        <tr data-row data-band="attention" data-worker="local" data-status="running" data-attn="1" data-sev="4" data-rank="2" data-changed="1795642060">
+          <th scope="row" class="c-name" data-label="Sandbox"><div class="rowhead">
+            <span class="tipwrap"><button type="button" class="rowbtn" data-toggle aria-expanded="false" aria-controls="row-1" aria-label="Details for local / feat-dashboard" aria-describedby="tip-row-1"><svg class="i twist" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.500L10.5 8 6 12.5"/></svg></button><span class="tip" role="tooltip" aria-hidden="true" id="tip-row-1" aria-label="Show or hide branch, model and grants."></span></span>
+            <svg class="i rowhead__i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="3.5" width="10" height="6.5" rx="1"/><path d="M1.5 12.500h13"/></svg>
+            <span class="rowhead__t"><a class="rowlink" href="thread.html" aria-label="Open local / feat-dashboard"><bdi>feat-dashboard</bdi></a><span class="sub"><bdi>oc-sandbox</bdi> / Local</span></span>
+          </div></th>
+          <td class="c-status" data-label="Status"><span class="st st--ok"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 3.500l7 4.5-7 4.500z"/></svg><span>Running</span></span><span class="c-status__h"><span class="c-health__t"><bdi>on track</bdi></span></span></td>
+          <td class="c-attn" data-label="Attention"><span class="need"><span class="attn attn--note" data-n="1" data-apr=""><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.5 3.500h11v7h-6l-3 2.500v-2.500h-2z"/></svg><span class="vh">Unread work. </span><span class="num" data-attn-n>1</span><span class="vh" data-attn-w> needs you</span></span><span class="need__why" data-why data-apr="" data-inbox="0" data-other="4 unread in #main">4 unread in #main</span></span><span class="quiet" data-none hidden>None</span></td>
+          <td class="c-health" data-label="Health"><span class="c-health__t"><bdi>on track</bdi></span></td>
+          <td class="c-time" data-label="Last change"><span class="num">15:27</span><span class="sub">2 min ago</span></td>
+        </tr>
+        <tr class="detail" id="row-1" hidden><td colspan="5">
+          <dl class="facts facts--row">
+            <div class="facts__row"><dt>Branch</dt><dd><bdi>wt/oc-sandbox/feat-dashboard</bdi></dd></div>
+            <div class="facts__row"><dt>Model</dt><dd><bdi>claude-fable</bdi><span class="sub"><bdi>high</bdi></span></dd></div>
+            <div class="facts__row"><dt>Grants</dt><dd><ul class="grants"><li class="grant"><bdi>llm:claude-max</bdi></li><li class="grant"><bdi>fs:worktree</bdi></li></ul></dd></div>
+          </dl>
+          <div class="acts"><button type="button" class="btn btn--sm" data-revoke data-agent-confirm="Removes llm:claude-max and fs:worktree from local / feat-dashboard. Its agent stops until grants are restored." aria-label="Revoke grants for local / feat-dashboard"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3.5" y="7.5" width="9" height="6" rx="1"/><path d="M5.5 7.5V5.5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Revoke grants</span></button></div>
+        </td></tr>
+      </tbody>
+      <tbody data-band="degraded">
+        <tr class="band band--degraded"><th colspan="5" scope="rowgroup"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M13 8a5 5 0 0 1-9 3M3 8a5 5 0 0 1 9-3"/><path d="M12.5 2.500V5H10M3.5 13.500V11H6"/></svg><span>Degraded, no action needed</span><span class="band__n num">2</span></th></tr>
+        <tr data-row data-band="degraded" data-worker="remote" data-status="reconnecting" data-attn="0" data-sev="3" data-rank="3" data-changed="1795640700">
+          <th scope="row" class="c-name" data-label="Sandbox"><div class="rowhead">
+            <span class="tipwrap"><button type="button" class="rowbtn" data-toggle aria-expanded="false" aria-controls="row-3" aria-label="Details for gpu-box / bench-runner" aria-describedby="tip-row-3"><svg class="i twist" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.500L10.5 8 6 12.5"/></svg></button><span class="tip" role="tooltip" aria-hidden="true" id="tip-row-3" aria-label="Show or hide branch, model and grants."></span></span>
+            <svg class="i rowhead__i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2.5" y="3" width="11" height="4" rx="1"/><rect x="2.5" y="9" width="11" height="4" rx="1"/><path d="M5 5h.01M5 11h.01"/></svg>
+            <span class="rowhead__t"><a class="rowlink" href="thread-3.html" aria-label="Open gpu-box / bench-runner"><bdi>gpu-box</bdi> <span class="rowlink__sep">/</span> <bdi>bench-runner</bdi></a><span class="sub"><bdi>oc-sandbox</bdi> / <bdi>gpu-box</bdi></span></span>
+          </div></th>
+          <td class="c-status" data-label="Status"><span class="st st--caution"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M13 8a5 5 0 0 1-9 3M3 8a5 5 0 0 1 9-3"/><path d="M12.5 2.500V5H10M3.5 13.500V11H6"/></svg><span>Reconnecting</span></span><span class="c-status__h"><span class="c-health__t"><bdi>unknown</bdi></span><span class="sub"><bdi>telemetry stale</bdi></span></span></td>
+          <td class="c-attn" data-label="Attention"><span class="quiet">None</span></td>
+          <td class="c-health" data-label="Health"><span class="c-health__t"><bdi>unknown</bdi></span><span class="sub"><bdi>telemetry stale</bdi></span></td>
+          <td class="c-time" data-label="Last change"><span class="num">15:05</span><span class="sub">25 min ago</span></td>
+        </tr>
+        <tr class="detail" id="row-3" hidden><td colspan="5">
+          <dl class="facts facts--row">
+            <div class="facts__row"><dt>Branch</dt><dd><bdi>wt/oc-sandbox/bench-runner</bdi></dd></div>
+            <div class="facts__row"><dt>Model</dt><dd><bdi>gemini-neon</bdi><span class="sub"><bdi>medium</bdi></span></dd></div>
+            <div class="facts__row"><dt>Grants</dt><dd><ul class="grants"><li class="grant"><bdi>llm:gemini-ultra</bdi></li></ul></dd></div>
+          </dl>
+          <div class="acts"><button type="button" class="btn btn--sm" data-revoke data-agent-confirm="Removes llm:gemini-ultra from gpu-box / bench-runner. Its agent stops until grants are restored." aria-label="Revoke grants for gpu-box / bench-runner"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3.5" y="7.5" width="9" height="6" rx="1"/><path d="M5.5 7.5V5.5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Revoke grants</span></button></div>
+        </td></tr>
+        <tr data-row data-band="degraded" data-worker="local" data-status="offline" data-attn="0" data-sev="5" data-rank="4" data-changed="1795564800">
+          <th scope="row" class="c-name" data-label="Sandbox"><div class="rowhead">
+            <span class="tipwrap"><button type="button" class="rowbtn" data-toggle aria-expanded="false" aria-controls="row-7" aria-label="Details for local / مختبر-تجريبي" aria-describedby="tip-row-7"><svg class="i twist" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.500L10.5 8 6 12.5"/></svg></button><span class="tip" role="tooltip" aria-hidden="true" id="tip-row-7" aria-label="Show or hide branch, model and grants."></span></span>
+            <svg class="i rowhead__i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="3.5" width="10" height="6.5" rx="1"/><path d="M1.5 12.500h13"/></svg>
+            <span class="rowhead__t"><a class="rowlink" href="thread-7.html" aria-label="Open local / مختبر-تجريبي"><bdi lang="ar">مختبر-تجريبي</bdi></a><span class="sub"><bdi>Scratch / Ad-hoc</bdi> / Local</span></span>
+          </div></th>
+          <td class="c-status" data-label="Status"><span class="st st--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M4.2 4.200l7.6 7.6"/></svg><span>Offline</span></span><span class="c-status__h"><span class="c-health__t"><bdi>offline</bdi></span></span></td>
+          <td class="c-attn" data-label="Attention"><span class="quiet">None</span></td>
+          <td class="c-health" data-label="Health"><span class="c-health__t"><bdi>offline</bdi></span></td>
+          <td class="c-time" data-label="Last change"><span class="num">Tue 24 Nov, 18:00</span><span class="sub">yesterday</span></td>
+        </tr>
+        <tr class="detail" id="row-7" hidden><td colspan="5">
+          <dl class="facts facts--row">
+            <div class="facts__row"><dt>Branch</dt><dd><span class="quiet">None</span></dd></div>
+            <div class="facts__row"><dt>Model</dt><dd><span class="quiet">None</span></dd></div>
+            <div class="facts__row"><dt>Grants</dt><dd><span class="quiet">None</span></dd></div>
+          </dl>
+
+        </td></tr>
+      </tbody>
+      <tbody data-band="ok">
+        <tr class="band band--ok"><th colspan="5" scope="rowgroup"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M5.5 8.200l1.8 1.8 3.2-3.6"/></svg><span>On track or idle</span><span class="band__n num">2</span></th></tr>
+        <tr data-row data-band="ok" data-worker="remote" data-status="running" data-attn="0" data-sev="4" data-rank="5" data-changed="1795641675">
+          <th scope="row" class="c-name" data-label="Sandbox"><div class="rowhead">
+            <span class="tipwrap"><button type="button" class="rowbtn" data-toggle aria-expanded="false" aria-controls="row-4" aria-label="Details for build-host / feat-dashboard" aria-describedby="tip-row-4"><svg class="i twist" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.500L10.5 8 6 12.5"/></svg></button><span class="tip" role="tooltip" aria-hidden="true" id="tip-row-4" aria-label="Show or hide branch, model and grants."></span></span>
+            <svg class="i rowhead__i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2.5" y="3" width="11" height="4" rx="1"/><rect x="2.5" y="9" width="11" height="4" rx="1"/><path d="M5 5h.01M5 11h.01"/></svg>
+            <span class="rowhead__t"><a class="rowlink" href="thread-4.html" aria-label="Open build-host / feat-dashboard"><bdi>build-host</bdi> <span class="rowlink__sep">/</span> <bdi>feat-dashboard</bdi></a><span class="sub"><bdi>oc-sandbox</bdi> / <bdi>build-host</bdi></span></span>
+          </div></th>
+          <td class="c-status" data-label="Status"><span class="st st--ok"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 3.500l7 4.5-7 4.500z"/></svg><span>Running</span></span><span class="c-status__h"><span class="c-health__t"><bdi>on track</bdi></span></span></td>
+          <td class="c-attn" data-label="Attention"><span class="quiet">None</span></td>
+          <td class="c-health" data-label="Health"><span class="c-health__t"><bdi>on track</bdi></span></td>
+          <td class="c-time" data-label="Last change"><span class="num">15:21</span><span class="sub">9 min ago</span></td>
+        </tr>
+        <tr class="detail" id="row-4" hidden><td colspan="5">
+          <dl class="facts facts--row">
+            <div class="facts__row"><dt>Branch</dt><dd><bdi>wt/oc-sandbox/feat-dashboard</bdi></dd></div>
+            <div class="facts__row"><dt>Model</dt><dd><bdi>gpt-sol</bdi><span class="sub"><bdi>medium</bdi></span></dd></div>
+            <div class="facts__row"><dt>Grants</dt><dd><ul class="grants"><li class="grant"><bdi>llm:openai-pro</bdi></li><li class="grant"><bdi>fs:worktree</bdi></li></ul></dd></div>
+          </dl>
+          <div class="acts"><button type="button" class="btn btn--sm" data-revoke data-agent-confirm="Removes llm:openai-pro and fs:worktree from build-host / feat-dashboard. Its agent stops until grants are restored." aria-label="Revoke grants for build-host / feat-dashboard"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3.5" y="7.5" width="9" height="6" rx="1"/><path d="M5.5 7.5V5.5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Revoke grants</span></button></div>
+        </td></tr>
+        <tr data-row data-band="ok" data-worker="local" data-status="idle" data-attn="0" data-sev="2" data-rank="6" data-changed="1795633800">
+          <th scope="row" class="c-name" data-label="Sandbox"><div class="rowhead">
+            <span class="tipwrap"><button type="button" class="rowbtn" data-toggle aria-expanded="false" aria-controls="row-5" aria-label="Details for local / studio-polish" aria-describedby="tip-row-5"><svg class="i twist" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.500L10.5 8 6 12.5"/></svg></button><span class="tip" role="tooltip" aria-hidden="true" id="tip-row-5" aria-label="Show or hide branch, model and grants."></span></span>
+            <svg class="i rowhead__i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="3.5" width="10" height="6.5" rx="1"/><path d="M1.5 12.500h13"/></svg>
+            <span class="rowhead__t"><a class="rowlink" href="thread-5.html" aria-label="Open local / studio-polish"><bdi>studio-polish</bdi></a><span class="sub"><bdi>web-client</bdi> / Local</span></span>
+          </div></th>
+          <td class="c-status" data-label="Status"><span class="st st--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M5.5 8h5"/></svg><span>Idle</span></span><span class="c-status__h"><span class="c-health__t"><bdi>idle</bdi></span></span></td>
+          <td class="c-attn" data-label="Attention"><span class="quiet">None</span></td>
+          <td class="c-health" data-label="Health"><span class="c-health__t"><bdi>idle</bdi></span></td>
+          <td class="c-time" data-label="Last change"><span class="num">13:10</span><span class="sub">2 h 20 min ago</span></td>
+        </tr>
+        <tr class="detail" id="row-5" hidden><td colspan="5">
+          <dl class="facts facts--row">
+            <div class="facts__row"><dt>Branch</dt><dd><bdi>wt/web-client/studio-polish</bdi></dd></div>
+            <div class="facts__row"><dt>Model</dt><dd><bdi>claude-fable</bdi><span class="sub"><bdi>medium</bdi></span></dd></div>
+            <div class="facts__row"><dt>Grants</dt><dd><span class="quiet">None</span></dd></div>
+          </dl>
+
+        </td></tr>
+      </tbody>
+      <tfoot><tr>
+        <td colspan="5"><div class="fleet__foot"><output class="fleet__count" id="fleet-count">Showing 7 of 7 sandboxes</output><p class="tz fleet__tz"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><span>Times in CST</span></p></div></td>
+      </tr></tfoot>
+    </table>
+    <p class="empty" id="fleet-empty" hidden>No sandboxes match these filters. <button type="button" class="linkbtn" id="fleet-clear">Clear filters</button></p>
+  </div>
+</main>
+
+</body>
+</html>

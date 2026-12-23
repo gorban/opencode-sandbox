@@ -7,7 +7,7 @@ import json
 import unittest
 
 from e2e import claude_named_text_child as child
-from e2e import claude_named_text_protocol as wire
+from oc_claude import text_protocol as wire
 from oc_openai.session_protocol import RequestRefused
 
 

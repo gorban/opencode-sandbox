@@ -28,6 +28,7 @@ from .connection_state import (
     _STATE_VERSION,
     _STATE_VERSION_OWNED,
 )
+from .historical_catalog import _UNAVAILABLE, _identity, _lineage, read_receipt
 from .profiles import ProfileError
 from .responses import AUTH_HOST, API_HOST, DISCOVERY, INTERACTIVE_STREAM_LIMITS, JWKS, MODELS, TOKEN
 from .responses import Cancellation, OpenAITransport, StreamLimits, response_error
@@ -348,6 +349,12 @@ class Connection:
         self._expected_client = expected_client
         self._running = {}
         self._running_lock = threading.Lock()
+        self._models_cache_lock = threading.Lock()
+        self._models_cache: tuple[tuple[str, str, bytes], float, tuple[str, ...]] | None = None
+
+    def _clear_models_cache(self) -> None:
+        with self._models_cache_lock:
+            self._models_cache = None
 
     def require_prerequisites(self):
         self._verifier.preflight()
@@ -707,11 +714,12 @@ class Connection:
 
     def _dispatch(self, check, cancellation, before_send=None, *, journal=None,
                   authorization=contextlib.nullcontext, before_write=None,
-                  write_fence=contextlib.nullcontext):
+                  write_fence=contextlib.nullcontext, catalog_capture=None):
         used = False
 
         def dispatch(write):
             nonlocal used
+            on_read = catalog_capture.begin_dispatch() if catalog_capture is not None else None
             cancellation.check()
             if before_send is not None:
                 with self._store.locked() as directory:
@@ -721,7 +729,7 @@ class Connection:
                 used = True
                 before_send()
             with authorization(), self._store.locked() as directory:
-                record = self._store.read(directory)
+                record = self._store.read(directory, on_read=on_read)
                 check(record)
                 cancellation.check()
                 if journal is not None:
@@ -734,8 +742,15 @@ class Connection:
                 with write_fence():
                     if before_write is not None:
                         before_write()
-                    return write()
+                    return self._write_with_catalog_capture(write, catalog_capture)
         return dispatch
+
+    @staticmethod
+    def _write_with_catalog_capture(write, catalog_capture):
+        result = write()
+        if catalog_capture is not None:
+            catalog_capture.wrote(result)
+        return result
 
     def _try_browser(self, target, cancellation):
         cancellation.check()
@@ -1059,6 +1074,7 @@ class Connection:
                     record.pop("refresh_pending", None)
                     record.pop("refresh_retry_after", None)
                     self._store.write(directory, record)
+                self._clear_models_cache()
                 return replacement["access"]
         except ConnectionError as error:
             scope_missing = error.code == "chatgpt_plan_scope_missing"
@@ -1066,20 +1082,54 @@ class Connection:
         finally:
             self._finalize_refresh_slot(binding, ticket, outcome, scope_missing)
 
-    def _models(self, binding, access, cancellation):
+    def _models_cache_key(self, binding, access: str) -> tuple[str, str, bytes] | None:
+        profile = getattr(binding, "profile", None)
+        generation = getattr(binding, "generation", None)
+        if profile is None or generation is None or type(access) is not str:
+            return None
+        return (str(profile), str(generation), hashlib.sha256(access.encode("ascii")).digest())
+
+    def _read_cached_models(self, cache_key: tuple[str, str, bytes]) -> tuple[str, ...] | None:
+        now = self._clock()
+        with self._models_cache_lock:
+            cached = self._models_cache
+            if cached is not None and cached[0] == cache_key and cached[1] > now:
+                return cached[2]
+        return None
+
+    def _models(self, binding, access, cancellation, *, catalog_capture=None):
         status, value = self._transport.json(
             API_HOST, MODELS, bearer=access, cancellation=cancellation,
             dispatch=self._dispatch(
-                lambda record: self._require_dispatchable(record, binding, access), cancellation))
+                lambda record: self._require_dispatchable(record, binding, access), cancellation,
+                catalog_capture=catalog_capture))
         self.require_active(binding)
         if status != 200:
             raise ConnectionError(response_error(status, value))
         models = value.get("models")
         if not isinstance(models, list):
             raise ConnectionError("invalid_openai_models")
-        return tuple(model["slug"] for model in models if isinstance(model, dict)
-                     and model.get("visibility") == "list"
-                     and _value(model.get("slug"), max_length=128))
+        return tuple(
+            model["slug"] for model in models
+            if isinstance(model, dict)
+            and model.get("visibility") == "list"
+            and _value(model.get("slug"), max_length=128)
+        )
+
+    def _interactive_models(self, binding, access, cancellation, *, expected_model: str | None = None):
+        """Short-TTL (60s) positive model cache scoped strictly to _interactive_attempt()."""
+        cache_key = self._models_cache_key(binding, access)
+        if cache_key is None:
+            return self._models(binding, access, cancellation)
+        cached = self._read_cached_models(cache_key)
+        if cached is not None and (expected_model is None or expected_model in cached):
+            self.require_active(binding)
+            return cached
+        result = self._models(binding, access, cancellation)
+        if expected_model is None or expected_model in result:
+            with self._models_cache_lock:
+                self._models_cache = (cache_key, self._clock() + 60.0, result)
+        return result
 
     def _current(self, binding):
         def check(record):
@@ -1094,12 +1144,67 @@ class Connection:
             self._current(binding)(self._store.read(directory))
             yield
 
-    def models(self, binding, *, deadline=None, cancelled=None):
+    def account_subject(self, binding) -> str:
+        """Return the verified OIDC subject for an active binding (fail-closed if missing)."""
+        with self._store.locked() as directory:
+            record = self._store.read(directory)
+            self._current(binding)(record)
+            subject = record.get("subject")
+            if not _value(subject, max_length=256):
+                raise ConnectionError("invalid_openai_identity")
+            return subject
+
+    def saved_account_subject(self, *, expected_client: str | None = None) -> str | None:
+        """Read-only verified OIDC subject for saved (including disconnected/retiring) registrations."""
+        with self._store.locked() as directory:
+            record = self._store.read(directory)
+            if not record:
+                return None
+            if expected_client is not None and record.get("client") != expected_client:
+                return None
+            subject = record.get("subject")
+            return subject if _value(subject, max_length=256) else None
+
+    def models(self, binding, *, deadline=None, cancelled=None, catalog_capture=None):
         access = self._refresh(binding, deadline=deadline, cancelled=cancelled)
         with self._operation(
             binding.generation, self._current(binding), deadline=deadline, cancelled=cancelled
         ) as cancellation:
-            return self._models(binding, access, cancellation)
+            models = self._models(binding, access, cancellation, catalog_capture=catalog_capture)
+            if catalog_capture is not None:
+                catalog_capture.complete(models, self._clock, cancellation)
+            return models
+
+    def _historical_lineage(self, directory, record, profile):
+        if (
+            not record.get("tokens")
+            or profile.client_id is None or record.get("client") != profile.client_id
+            or record.get("host_id") != profile.host_id
+            or any(name in record for name in ("retiring", "worker_retiring", "pending", "refresh_pending"))
+            or record.get("scope_missing") or record.get("revocation_unconfirmed")
+            or self._store.lease_hold_names(directory) != frozenset()
+        ):
+            raise ConnectionError(_UNAVAILABLE)
+        return _lineage(record)
+
+    def publish_historical_catalog(self, profile, capture):
+        """Use only the exact still-current state accessed at model dispatch."""
+        current_identity = None
+
+        def sample(fd, _record):
+            nonlocal current_identity
+            current_identity = _identity(fd)
+
+        with self._store.locked(require_existing=True) as directory:
+            record = self._store.read(directory, require_existing=True, on_read=sample)
+            lineage = self._historical_lineage(directory, record, profile)
+            capture.publish_observation(directory, current_identity, lineage)
+
+    def read_historical_catalog(self, profile):
+        with self._store.locked(require_existing=True) as directory:
+            record = self._store.read(directory, require_existing=True)
+            lineage = self._historical_lineage(directory, record, profile)
+            return read_receipt(directory, lineage)
 
     @contextlib.contextmanager
     def responses(self, binding, body, before_send, *, deadline=None, cancelled=None, inspect_media=False,
@@ -1144,7 +1249,12 @@ class Connection:
         )
         with self._operation(binding.generation, self._current(binding),
                              timeout=op_timeout, deadline=deadline, cancelled=cancelled) as cancellation:
-            if body["model"] not in self._models(binding, access, cancellation):
+            models = (
+                self._interactive_models(binding, access, cancellation, expected_model=body["model"])
+                if cfg["allow_models_cache"]
+                else self._models(binding, access, cancellation)
+            )
+            if body["model"] not in models:
                 raise ConnectionError("openai_model_unavailable")
             dispatch = self._dispatch(
                 lambda record: self._require_dispatchable(record, binding, access),
@@ -1185,13 +1295,15 @@ class Connection:
     @contextlib.contextmanager
     def interactive_responses(self, binding, body, before_send=None, *, authorization=None,
                               write_fence=None, limits=INTERACTIVE_STREAM_LIMITS, deadline=None,
-                              cancelled=None, inspect_media=True, observe_media=None):
+                              cancelled=None, inspect_media=True, observe_media=None,
+                              _allow_models_cache: bool = True):
         """Stream one bounded interactive Responses turn with fenced first-write verification."""
         self._validate_interactive_request(body, limits, deadline)
         authorize = authorization or contextlib.nullcontext
         fence = write_fence or contextlib.nullcontext
 
-        for attempt in range(2):
+        retried = False
+        while True:
             access = self._refresh(binding, deadline=deadline, cancelled=cancelled)
             sent_hook_fired = False
 
@@ -1210,13 +1322,16 @@ class Connection:
                 "write_fence": fence,
                 "inspect_media": inspect_media,
                 "observe_media": observe_media,
+                "allow_models_cache": _allow_models_cache,
             }
             try:
                 with self._interactive_attempt(binding, body, access, cfg) as guarded:
                     yield guarded
                     return
             except ConnectionError as error:
-                if error.code == "openai_access_token_changed" and not sent_hook_fired and attempt == 0:
+                # One retry with a fresh token, and only when nothing was written yet.
+                if error.code == "openai_access_token_changed" and not sent_hook_fired and not retried:
+                    retried = True
                     continue
                 raise
 
@@ -1233,6 +1348,7 @@ class Connection:
             authorization=authorization,
             limits=limits, deadline=deadline, cancelled=cancelled,
             inspect_media=inspect_media, observe_media=observe_media,
+            _allow_models_cache=False,
         ) as guarded:
             yield guarded
 
@@ -1245,6 +1361,7 @@ class Connection:
             return action()
 
     def disconnect(self):
+        self._clear_models_cache()
         return self.finish_disconnect(self.begin_disconnect(
             physical_host=self.physical_host_for_retirement()))
 

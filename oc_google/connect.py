@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager, suppress
 import ctypes
+from datetime import datetime, timezone
 import errno
 from fcntl import F_GETFL, fcntl, ioctl
 import os
@@ -15,18 +16,21 @@ from threading import RLock
 import termios
 import time
 
-from oc_orchestrator.runtime import check_private_directory, host, scratch_parent
+from oc_orchestrator.runtime import Failure, check_private_directory, get_host_mode, host, scratch_parent
 from oc_providers.config import _account_home, _open_trusted_dir, load_provider_config
-from oc_providers.contracts import is_valid_instance_label
+from oc_providers.contracts import is_valid_instance_label, is_valid_model_slug
+from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldLockBusyError, OrdinaryHoldStore
 
 from .auth_offer import CallbackDiagnostic
 from .workstation_io import terminal
 from .metadata_destination import MetadataRoute, exchange
 from .metadata_workflow import CallbackWorkflowError, MetadataRuntime, enroll_metadata, reopen_metadata
-from .native_artifacts import stage_standalone, verify_standalone_source
+from .native_artifacts import pinned_build_digest, scan_verified_builds, stage_standalone, verify_standalone_source
 from .native_namespace import BROWSER_MOUNT_TARGET, public_certificate
 from .native_service import NativeRetirementUnconfirmed, retain_cleanup_failure
-from .registration import RegistrationJournal, _absent, _DIRECTORY, _write_private
+from .registration import (
+    Phase, RegistrationBusy, RegistrationJournal, RegistrationUnavailable, _absent, _DIRECTORY, _write_private,
+)
 from .token_diagnostic import (
     CurrentTierDetail, LoadBodyReason, OriginalProjectDetail, PostTokenDiagnostic, PostTokenStage, TokenDiagnostic,
     TokenStage,
@@ -279,7 +283,7 @@ class _TerminalOwner:
             self.cancelled = True
             raise ConnectError("Google sign-in terminal write did not settle.")
 
-    def consent(self, label):
+    def confirm_prompt(self, prompt_text: str) -> bool:
         if not self.authorized():
             return False
         try:
@@ -287,7 +291,7 @@ class _TerminalOwner:
         except OSError:
             self.cancelled = True
             return False
-        self.write_once(f"Google registration {label}\n{_CONSENT}")
+        self.write_once(prompt_text)
         deadline = time.monotonic() + 45
         answer = b""
         while len(answer) < 4 and self._ready(select.POLLIN, deadline):
@@ -304,6 +308,9 @@ class _TerminalOwner:
             answer += byte
         self.cancelled = True
         return False
+
+    def consent(self, label):
+        return self.confirm_prompt(f"Google registration {label}\n{_CONSENT}")
 
     def offer(self, offer):
         self.write_once(f"Google sign-in link for this workstation\n{offer.url}\n")
@@ -323,10 +330,38 @@ def _attended_owner():
         yield owner
 
 
-def _preflight(parent):
-    uid = os.geteuid()
-    if not uid or uid != os.getuid():
-        raise ConnectError("Google sign-in requires a non-root workstation account.")
+_MIN_RUNTIME_FREE_MIB = 2048
+_RUNTIME_DIR_RE = re.compile(r"oc-g-[0-9a-f]{24}\Z")
+_RUNTIME_RETIRE_RE = re.compile(r"\.oc-g-[0-9a-f]{24}-retire\Z")
+
+
+def _require_local_not_container() -> None:
+    if get_host_mode() == "local" and (
+        os.path.lexists("/run/.containerenv") or os.path.lexists("/.dockerenv")
+    ):
+        raise ConnectError("Google local host mode is refused inside a container.")
+
+
+def _check_runtime_free_space(parent) -> None:
+    try:
+        parent_fd = os.open(parent, _DIRECTORY)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise ConnectError("Google enrollment runtime parent is unavailable.") from None
+    try:
+        vfs = os.fstatvfs(parent_fd)
+    finally:
+        os.close(parent_fd)
+    avail_mib = (vfs.f_bavail * vfs.f_frsize) // (1024 * 1024)
+    if avail_mib < _MIN_RUNTIME_FREE_MIB:
+        raise ConnectError(
+            f"Insufficient free space in {parent}: {avail_mib} MiB available, "
+            f"{_MIN_RUNTIME_FREE_MIB} MiB required for standalone staging."
+        )
+
+
+def _verify_distrobox_bridge(uid: int) -> None:
     bridge = os.lstat("/usr/bin/host-spawn")
     if not stat.S_ISREG(bridge.st_mode) or bridge.st_uid != 0 or bridge.st_mode & 0o022:
         raise ConnectError("Google sign-in requires a trusted host bridge.")
@@ -334,7 +369,9 @@ def _preflight(parent):
             or host("readlink", "/proc/self/ns/net", timeout=2).stdout.strip()
             != os.readlink("/proc/self/ns/net").encode("ascii")):
         raise ConnectError("Google sign-in requires the workstation loopback and account.")
-    check_private_directory(parent)
+
+
+def _verify_workstation_tools() -> None:
     for path in ("/usr/bin/openssl", "/usr/bin/bwrap", "/usr/bin/systemd-run", "/usr/bin/systemctl",
                  "/usr/bin/python3", "/usr/bin/sh", "/usr/bin/env"):
         receipt = host("stat", "-Lc", "%u %a", "--", path, timeout=2).stdout.split()
@@ -342,6 +379,18 @@ def _preflight(parent):
             raise ConnectError("Google sign-in requires protected workstation tools.")
         host("test", "-f", path, timeout=2)
         host("test", "-x", path, timeout=2)
+
+
+def _preflight(parent):
+    uid = os.geteuid()
+    if not uid or uid != os.getuid():
+        raise ConnectError("Google sign-in requires a non-root workstation account.")
+    _require_local_not_container()
+    if get_host_mode() == "distrobox":
+        _verify_distrobox_bridge(uid)
+    check_private_directory(parent)
+    _check_runtime_free_space(parent)
+    _verify_workstation_tools()
 
     # Enrollment mounts the private offer shim over this leaf in the read-only /usr.
     receipt = host("stat", "-c", "%u %f", "--", BROWSER_MOUNT_TARGET, timeout=2, check=False)
@@ -358,7 +407,10 @@ def _artifacts():
     path = home / ".local/share/oc-sandbox/google/standalone-1.5.2"
     fd = _open_trusted_dir(path, sandbox=sandbox)
     if fd is None:
-        raise ConnectError("Install the pinned Google standalone ACP pair in the workstation artifact directory.")
+        raise ConnectError(
+            "Install the pinned Google standalone ACP pair (agy_acp_server.par and "
+            "localharness_external) in ~/.local/share/oc-sandbox/google/standalone-1.5.2."
+        )
     try:
         yield fd
         current = _open_trusted_dir(path, sandbox=sandbox)
@@ -547,7 +599,12 @@ def _connect_metadata_for(label):
     config = load_provider_config()
     spec = config.get("google", label) if config is not None else None
     if spec is None or not spec.enabled or spec.auth_mode != "subscription" or spec.cli_path is not None:
-        raise ConnectError("Enable the Google subscription registration without a CLI override in providers.toml.")
+        raise ConnectError(
+            f"Enable the Google subscription registration without a CLI override in ~/.config/oc-sandbox/providers.toml:\n"
+            f"  [providers.google.{label}]\n"
+            f"  enabled = true\n"
+            f'  auth_mode = "subscription"'
+        )
     parent = scratch_parent()
     with _attended_owner() as owner:
         _preflight(parent)
@@ -586,3 +643,401 @@ def connect_for(label):
     """Run the exact public command only on an attended workstation."""
     _connect_metadata_for(label)
     return 0
+
+
+def _format_age(seconds: float) -> str:
+    whole = max(0, int(seconds))
+    if whole < 60:
+        return f"{whole}s"
+    if whole < 3600:
+        return f"{whole // 60}m"
+    if whole < 86400:
+        return f"{whole // 3600}h"
+    return f"{whole // 86400}d"
+
+
+def _scan_runtime_leftovers(parent):
+    try:
+        entries = sorted(os.listdir(parent))
+    except OSError:
+        return ()
+    now = time.time()
+    found = []
+    for name in entries:
+        is_retire = bool(_RUNTIME_RETIRE_RE.fullmatch(name))
+        if not (is_retire or _RUNTIME_DIR_RE.fullmatch(name)):
+            continue
+        try:
+            info = (parent / name).lstat()
+        except OSError:
+            continue
+        found.append((name, max(0.0, now - info.st_mtime), is_retire))
+    return tuple(found)
+
+
+def _google_state_dir():
+    return _account_home() / ".local" / "state" / "oc-sandbox" / "google"
+
+
+def _make_google_hold_store() -> OrdinaryHoldStore:
+    return OrdinaryHoldStore(
+        _google_state_dir(),
+        "google",
+        sandbox_root=_account_home() / "opencode-sandbox",
+    )
+
+
+def _inspect_status_hold(st) -> tuple[str, str] | None:
+    if not st.account_hold_key:
+        return (
+            "inspection",
+            f"{st.label}: reconnect needed (missing shared account hold key; "
+            f"run: oc-sandbox google disconnect {st.label} && oc-sandbox google connect {st.label})",
+        )
+    store = _make_google_hold_store()
+    try:
+        insp = store.inspect_account(st.account_hold_key)
+    except OrdinaryHoldLockBusyError:
+        return "busy", st.label
+    if not insp.held:
+        return None
+    if insp.recoverable:
+        return "held", f"{st.label}: held ({insp.reason}; run: oc-sandbox google recover-hold {st.label})"
+    return "inspection", f"{st.label}: held ({insp.reason}; inspect permissions on {store.root})"
+
+
+def _format_ready_line(journal: RegistrationJournal, st, expected_digest: str) -> tuple[str, str]:
+    if st.build_digest != expected_digest:
+        return "mismatch", f"{st.label}: artifact_mismatch"
+    hold_status = _inspect_status_hold(st)
+    if hold_status is not None:
+        return hold_status
+    try:
+        catalog = journal.read_historical_catalog(
+            expected_build_digest=expected_digest, deadline=time.monotonic() + 2.0
+        )
+    except RegistrationUnavailable:
+        return "inspection", f"{st.label}: needs inspection"
+    safe_models = [m for m in catalog.models if is_valid_model_slug(m)]
+    models_text = ", ".join(safe_models) if safe_models else "none"
+    return "ready", f"{st.label}: ready ({st.phase.value}; models: {models_text})"
+
+
+def _classify_label(label: str, expected_digest: str):
+    journal = RegistrationJournal(label)
+    try:
+        st = journal.status()
+    except RegistrationBusy:
+        return "busy", label, None
+    except RegistrationUnavailable:
+        return "inspection", f"{label}: needs inspection", None
+    if st is None:
+        return "absent", None, None
+    if st.phase is Phase.COLD_RETIREMENT_OBSERVED:
+        bucket, line = _format_ready_line(journal, st, expected_digest)
+        return bucket, line, st.generation
+    return "incomplete", (label, st.phase.value), st.generation
+
+
+def _collect_status_buckets(inventory, expected_digest: str):
+    buckets = {"ready": [], "held": [], "mismatch": [], "busy": [], "incomplete": [], "inspection": []}
+    referenced: set[str] = set()
+    for label in inventory.valid:
+        kind, payload, generation = _classify_label(label, expected_digest)
+        if generation is not None:
+            referenced.add(generation)
+        if kind in buckets:
+            buckets[kind].append(payload)
+    for label in inventory.resumable_disconnects:
+        buckets["inspection"].append(
+            f"{label}: needs inspection (interrupted disconnect; run oc-sandbox google disconnect {label})"
+        )
+    return buckets, referenced
+
+
+def _render_status_warnings(out, orphan_report, runtime_leftovers, rt_parent, busy_labels, unsafe_reg_pos) -> bool:
+    wrote = False
+    if orphan_report.orphan_ages:
+        oldest = _format_age(max(orphan_report.orphan_ages))
+        newest = _format_age(min(orphan_report.orphan_ages))
+        note = " (a busy sign-in may own a newly created folder)" if busy_labels else ""
+        out.write(
+            f"Orphan profile directories: {len(orphan_report.orphan_ages)} "
+            f"(oldest {oldest}, newest {newest}) — inspect before removing{note}\n"
+        )
+        wrote = True
+    if runtime_leftovers:
+        note = " (a busy sign-in may own a live folder)" if busy_labels else ""
+        for name, age, _ in runtime_leftovers:
+            out.write(
+                f"Runtime directory in {rt_parent}: {name} (age {_format_age(age)}; "
+                f"may hold a staged login copy){note}\n"
+            )
+        wrote = True
+    if unsafe_reg_pos:
+        out.write(f"Unsafe entries in registrations/ at sorted position(s): {', '.join(map(str, unsafe_reg_pos))}\n")
+        wrote = True
+    if orphan_report.unsafe_positions:
+        pos = ", ".join(map(str, orphan_report.unsafe_positions))
+        out.write(f"Unsafe entries in profiles/ at sorted position(s): {pos}\n")
+        wrote = True
+    return wrote
+
+
+def _render_status_sections(out, buckets, unconnected) -> bool:
+    wrote = False
+    for line in (*buckets["ready"], *buckets["held"], *buckets["mismatch"]):
+        out.write(line + "\n")
+        wrote = True
+    for label in unconnected:
+        out.write(f"{label}: not connected (run: oc-sandbox google connect {label})\n")
+        wrote = True
+    for label in buckets["busy"]:
+        out.write(f"{label}: busy (sign-in in progress)\n")
+        wrote = True
+    if buckets["incomplete"]:
+        summary = ", ".join(f"{lbl} ({ph})" for lbl, ph in buckets["incomplete"])
+        out.write(f"Incomplete registrations ({len(buckets['incomplete'])}): {summary}\n")
+        out.write("Remove an old or incomplete registration with: oc-sandbox google disconnect LABEL\n")
+        wrote = True
+    for line in buckets["inspection"]:
+        out.write(line + "\n")
+        wrote = True
+    return wrote
+
+
+def _status_has_alarm(buckets, inventory, orphan_report, runtime_leftovers) -> bool:
+    busy = bool(buckets["busy"])
+    orphan_alarm = bool(orphan_report.orphan_ages) and (not busy or any(a > 300.0 for a in orphan_report.orphan_ages))
+    rt_alarm = bool(runtime_leftovers) and (
+        not busy or any(is_retire or a > 300.0 for _, a, is_retire in runtime_leftovers)
+    )
+    return bool(
+        buckets["inspection"]
+        or inventory.unsafe_positions
+        or orphan_report.unsafe_positions
+        or orphan_alarm
+        or rt_alarm
+    )
+
+
+def status_report(*, stream=None, runtime_parent=None) -> int:
+    """Print grouped workstation Google registration status without network or TTY."""
+    import sys
+
+    out = stream if stream is not None else sys.stdout
+    inventory = RegistrationJournal.list_labels()
+    config = load_provider_config()
+    enabled = [
+        spec.label for spec in (config.instances if config is not None else ())
+        if spec.kind == "google" and spec.enabled
+    ]
+    buckets, referenced = _collect_status_buckets(inventory, pinned_build_digest())
+    known = set(inventory.valid) | set(inventory.resumable_disconnects)
+    unconnected = [label for label in enabled if label not in known]
+
+    orphan_report = RegistrationJournal.scan_orphan_profiles(referenced)
+    rt_parent = runtime_parent if runtime_parent is not None else scratch_parent()
+    runtime_leftovers = _scan_runtime_leftovers(rt_parent)
+    build_scan = scan_verified_builds(_account_home() / ".local" / "state" / "oc-sandbox" / "google" / "verified-builds")
+
+    wrote_main = _render_status_sections(out, buckets, unconnected)
+    wrote_warn = _render_status_warnings(
+        out, orphan_report, runtime_leftovers, rt_parent, buckets["busy"], inventory.unsafe_positions
+    )
+    if build_scan.obsolete_digests or build_scan.stale_staging:
+        out.write(
+            f"Verified build store cleanup pending: {len(build_scan.obsolete_digests)} obsolete, "
+            f"{len(build_scan.stale_staging)} partial staging (cleaned automatically on next launch)\n"
+        )
+        wrote_warn = True
+    if not wrote_main and not wrote_warn:
+        out.write("No Google registrations found.\n")
+    return 1 if _status_has_alarm(buckets, inventory, orphan_report, runtime_leftovers) else 0
+
+
+def _check_unit_inactive(unit: str) -> None:
+    _require_local_not_container()
+    try:
+        result = host("systemctl", "--user", "show", "-p", "ActiveState,SubState", unit, timeout=5, check=False)
+    except Failure:
+        raise RegistrationUnavailable(
+            f"Could not confirm Google unit {unit} is inactive (systemctl unavailable); refusing disconnect."
+        ) from None
+    if result.returncode != 0:
+        raise RegistrationUnavailable(
+            f"Could not confirm Google unit {unit} is inactive (systemctl exit {result.returncode}); refusing disconnect."
+        )
+    fields = {
+        key: value
+        for key, _, value in (line.partition(b"=") for line in result.stdout.splitlines() if b"=" in line)
+    }
+    if fields.get(b"ActiveState") not in (b"inactive", b"failed"):
+        raise RegistrationUnavailable(
+            f"Google sign-in unit {unit} is still active or uncertain; wait for it to stop before disconnecting."
+        )
+
+
+def _format_disconnect_prompt(summary) -> str:
+    lines = [f"Disconnect local Google registration: {summary.label}", f"  Phase: {summary.phase_label}"]
+    if summary.is_empty_begin_stub:
+        lines.append("  Profile: none (uninitialized stub; check `oc-sandbox google status` for any orphan profiles)")
+    elif summary.generation is not None:
+        source_note = " (matched from subject key)" if summary.generation_from_subject_key else ""
+        if summary.profile_has_token:
+            state_note = "acp_token.json present"
+        elif summary.profile_present:
+            state_note = "present, no acp_token.json"
+        else:
+            state_note = "already removed"
+        lines.append(f"  Profile: {summary.profile_path} [{state_note}]{source_note}")
+    lines.append(f"  Record:  {summary.label_path}")
+    for rt in summary.runtime_targets:
+        lines.append(f"  Runtime: {rt.parent / rt.leaf}")
+    lines.append("Local delete only; also revoke access in your Google account settings.")
+    lines.append(f"Remove local Google registration {summary.label}? [y/N] ")
+    return "\n".join(lines)
+
+
+def disconnect_for(label: str, *, runtime_parent=None, _hook=None) -> int:
+    """Attended, crash-safe, profile-first local removal of one Google registration."""
+    if not is_valid_instance_label(label):
+        raise ConnectError("Invalid Google registration label.")
+    rt_parent = runtime_parent if runtime_parent is not None else scratch_parent()
+    journal = RegistrationJournal(label)
+    with (
+        _attended_owner() as owner,
+        journal.prepare_disconnect(check_unit_inactive=_check_unit_inactive, runtime_parent=rt_parent) as plan,
+    ):
+        if not owner.confirm_prompt(_format_disconnect_prompt(plan.summary)):
+            return 1
+        if plan.execute(_hook=_hook):
+            owner.write_once(
+                f"Removed local Google registration {plan.summary.label}. "
+                "Local delete only: also revoke access in your Google account settings.\n"
+            )
+    return 0
+
+
+def _co_affected_google_labels(label: str, account_hold_key: str) -> tuple[str, ...]:
+    matched: set[str] = {f"google/{label}"}
+    try:
+        inventory = RegistrationJournal.list_labels()
+    except (RegistrationUnavailable, OSError):
+        return (f"google/{label}",)
+    for other in inventory.valid:
+        if other == label:
+            continue
+        try:
+            other_st = RegistrationJournal(other).status()
+        except (RegistrationUnavailable, OSError):
+            continue
+        if other_st is not None and other_st.account_hold_key == account_hold_key:
+            matched.add(f"google/{other}")
+    return tuple(sorted(matched))
+
+
+def _format_google_recovery_prompt(plan) -> str:
+    affected = ", ".join(plan.affected_labels)
+    header = f"Ordinary hold for {affected}: reason={plan.reason}, hold={plan.hold_id}"
+    lines = [header]
+    if plan.hold_record is not None:
+        r = plan.hold_record
+        when = datetime.fromtimestamp(r.created_at_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines.append(
+            f"Incident: at={when}, model={r.model}, "
+            f"reserved={r.worst_case_input:,}/{r.worst_case_output:,} (total {r.worst_case_units:,}), "
+            f"observed={r.observed_input}/{r.observed_output}, "
+            f"missing_streak={r.consecutive_missing_usage}, operation={r.operation_id}"
+        )
+    extras = [
+        f"Unsettled dead pending send(s): {len(plan.dead_pending)}" if plan.dead_pending else "",
+        f"Damaged hold record detail: {plan.corrupt_detail}" if plan.corrupt_detail else "",
+    ]
+    lines.extend(line for line in extras if line)
+    lines.append(
+        "Verify your Google account and billing state before clearing this hold. "
+        "Clearing archives the incident record and re-enables sends for this account."
+    )
+    lines.append(f"Clear ordinary hold {plan.hold_id} for {affected} and archive the incident record? [y/N] ")
+    return "\n".join(lines)
+
+
+def _resolve_recovery_account_key(label: str, err) -> str | None:
+    try:
+        st = RegistrationJournal(label).status()
+    except (RegistrationUnavailable, OSError) as exc:
+        err.write(f"oc-sandbox google: {exc}\n")
+        return None
+    if st is None:
+        err.write(f"oc-sandbox google: No Google registration found for '{label}'.\n")
+        return None
+    if not st.account_hold_key:
+        err.write(
+            f"oc-sandbox google: Google registration '{label}' is missing its shared account hold key; "
+            f"reconnect with `oc-sandbox google disconnect {label}` and `oc-sandbox google connect {label}`.\n"
+        )
+        return None
+    return st.account_hold_key
+
+
+def _execute_google_recovery(owner, store: OrdinaryHoldStore, plan, err) -> int:
+    affected = ", ".join(plan.affected_labels)
+    if not owner.confirm_prompt(_format_google_recovery_prompt(plan)):
+        err.write("Cancelled.\n")
+        return 1
+    try:
+        archive_name = store.execute_recovery(plan)
+    except OrdinaryHoldError as error:
+        err.write(f"oc-sandbox google: {error.message}\n")
+        return 1
+    except OSError:
+        err.write(
+            f"oc-sandbox google: Could not finish clearing ordinary hold {plan.hold_id} for {affected} "
+            "(storage error); check disk and permissions, then re-run recover-hold.\n"
+        )
+        return 1
+    owner.write_once(
+        f"Cleared ordinary hold {plan.hold_id} for {affected} (archived in recovered/{archive_name}).\n"
+    )
+    return 0
+
+
+def recover_hold_for(label: str, *, stream=None, err_stream=None) -> int:
+    """Attended, TOCTOU-hardened workstation recovery for a Google ordinary hold."""
+    import sys
+
+    del stream
+    err = err_stream if err_stream is not None else sys.stderr
+    if not is_valid_instance_label(label):
+        err.write("oc-sandbox google: Invalid Google registration label.\n")
+        return 2
+    try:
+        owner_cm = _attended_owner()
+        owner = owner_cm.__enter__()
+    except ConnectError as error:
+        err.write(f"oc-sandbox google: {error}\n")
+        return 2
+    try:
+        account_key = _resolve_recovery_account_key(label, err)
+        if account_key is None:
+            return 1
+        affected = _co_affected_google_labels(label, account_key)
+        store = _make_google_hold_store()
+        try:
+            plan = store.prepare_recovery(account_key, affected_labels=affected)
+        except OrdinaryHoldError as error:
+            err.write(f"oc-sandbox google: {error.message}\n")
+            return 1
+        except OSError:
+            err.write(
+                f"oc-sandbox google: Could not inspect ordinary hold for google/{label} "
+                "(storage error); nothing was cleared.\n"
+            )
+            return 1
+        if plan is None:
+            owner.write_once(f"No ordinary hold is active for google/{label}.\n")
+            return 0
+        return _execute_google_recovery(owner, store, plan, err)
+    finally:
+        owner_cm.__exit__(None, None, None)

@@ -1,0 +1,8 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "now_ms": 1795642200000,
+  "tz": "America/Chicago",
+  "note": "Tests install one controlled clock that the re-arm dwell also reads; Playwright and Storybook pin timezoneId America/Chicago and a locale."
+}

@@ -114,6 +114,22 @@ class GoogleAccountBindingTest(unittest.TestCase):
         self.assertIsNone(denied.exception.__context__)
         self.assertNotIn("fixture-only-sensitive-input", str(denied.exception))
 
+    def test_shared_account_hold_key_matches_across_labels_and_validates_inputs(self):
+        from oc_google.account_binding import derive_shared_account_hold_key
+
+        shared_key = b"s" * 32
+        k1 = derive_shared_account_hold_key(shared_key, SUBJECT)
+        k2 = derive_shared_account_hold_key(shared_key, b' { "id": "00123456" }\n')
+        self.assertEqual(k1, k2)
+        self.assertEqual(len(k1), 64)
+        self.assertNotEqual(k1, derive_shared_account_hold_key(shared_key, b'{"id":"99999999"}'))
+        self.assertNotEqual(k1, derive_shared_account_hold_key(b"t" * 32, SUBJECT))
+        for bad_key in (b"", b"s" * 31, b"s" * 33, "s" * 32):
+            with self.subTest(bad_key=bad_key), self.assertRaises(AccountBindingError):
+                derive_shared_account_hold_key(bad_key, SUBJECT)  # type: ignore[arg-type]
+        with self.assertRaises(AccountBindingError):
+            derive_shared_account_hold_key(shared_key, b'{"id":"not-digits"}')
+
 
 if __name__ == "__main__":
     unittest.main()

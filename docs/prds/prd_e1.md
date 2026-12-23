@@ -2,17 +2,20 @@
 
 Parent: [prd_e](prd_e.md)
 
-**Decision (2026-11-15):** a dedicated CA created with OpenSSL, name-constrained to
-`.oc-sandbox.internal`. mkcert (pinned via mise, [prd_f](prd_f.md)) installs trust and issues leaves
-from that CAROOT. Rejected: a separate unconstrained mkcert CA, and reusing api-agent's mkcert CA.
+**Decision (2026-11-15; updated 2026-12-02 per [prd_f](prd_f.md)):** a dedicated CA created with
+OpenSSL, name-constrained to `.oc-sandbox.internal` (plus bare `oc-sandbox.internal`) with explicit
+IP constraints. Pinned OpenSSL issues leaves directly and pinned `certutil` installs/removes NSS
+trust directly (Option A in [prd_f](prd_f.md); supersedes the initial `mkcert` plan, and `mkcert`
+is dropped from `tools/mise.toml`). Rejected: a separate unconstrained mkcert CA, reusing
+api-agent's mkcert CA, and `mkcert -install` / `mkcert` leaf issuance.
 Note for testing: a few older clients ignore name constraints; list the ones found.
 
 **Spike result (2026-11-15, branch `spike-e1`):** all 9 clients tested (12 test paths) enforce the name
 constraint, including against two key-holder attacks (a re-issued CA twin and an unconstrained intermediate).
 The profile has traps, all measured: the bare name needs its own entry, IP SANs are unconstrained unless
 the CA says otherwise, and a CA that permits `localhost` also lets a leaked key impersonate every `*.localhost` and `127.x`
-HTTPS service on the host. **Recommended CA: variant E (instance names only, all IPs excluded); fallback
-D.** Probe: [`spikes/e1/probe.sh`](spikes/e1/probe.sh). Raw matrix: [`spikes/e1/results.txt`](spikes/e1/results.txt).
+HTTPS service on the host. **Selected CA (2026-12-04): variant E (instance names only, all IPs excluded).**
+Probe: [`spikes/e1/probe.sh`](spikes/e1/probe.sh). Raw matrix: [`spikes/e1/results.txt`](spikes/e1/results.txt).
 
 ## Spike: name-constraint enforcement
 
@@ -251,10 +254,10 @@ leaves in the same run; the message and separate control endpoint do not prove t
 
 ### CA (create once; host-only; key 0600)
 
-**Recommended: variant E** (instance names only; every IP SAN denied) with prd_e2 dropping the `localhost`,
-`127.0.0.1` and `::1` SANs. In pods the instance name already maps to `127.0.0.1` through `--add-host`, so
-tools use `https://feat-a.oc-sandbox.internal:PORT`. **Fallback: D** (keeps prd_e2 as it is) with the
-loopback risk in finding 4. C is not recommended: it keeps the `127.0.0.0/8` impersonation reach. Never A, B or F: they leave IP SANs
+**Recommended: variant E** (instance names only; every IP SAN denied) with prd_e2 issuing DNS-only
+SANs (dropping `localhost`, `127.0.0.1` and `::1`). In pods the instance name already maps to `127.0.0.1`
+through `--add-host`, so tools use `https://feat-a.oc-sandbox.internal:PORT`. **Fallback: D** (selects
+`prd_e2`'s optional `localhost` + loopback IP SAN profile) with the loopback risk in finding 4. C is not recommended: it keeps the `127.0.0.0/8` impersonation reach. Never A, B or F: they leave IP SANs
 unconstrained. Changing the constraints later means a new CA and a new trust installation (admin prompt on the host), so decide
 before the first `-i`.
 
@@ -342,10 +345,14 @@ NC='permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,permitt
 
 If the suffix changes (prd_d2), change the first two entries and keep both the dotted and the bare form.
 
-Rules the probes support: EC P-256; `CN` = the primary DNS name (never an IP; `localhost` only under D); every
-SAN inside the constraints; `serverAuth` only; `CA:FALSE`; short validity (30 days). Wildcards are accepted
-by all clients but not needed. The host script should issue leaves directly with OpenSSL (it knows the profile, and
-`mkcert` is then only needed for `-install`, if at all; see the open item on mkcert).
+Rules the historical `spike-e1` probes exercised: EC P-256; `CN` = the primary DNS name (never an IP;
+`localhost` only under D); every SAN inside the constraints; `serverAuth` only; `CA:FALSE`; short
+validity (30 days). Wildcards are accepted by all clients but not needed. Under the 2026-12-04 NSA
+PP-26-4956 / CNSA 2.0 alignment recorded in the production items below, production CA and leaf
+certificates upgrade keys and signatures from spike P-256 to EC P-384 (`secp384r1`) +
+`ecdsa-with-SHA384` (behind a single `ALGO_PROFILE` constant for future `ML-DSA-87`). The host script
+issues leaves directly with pinned OpenSSL using this profile and manages NSS trust directly with
+pinned `certutil` (Option A in [prd_f](prd_f.md); `mkcert` is not used for `-install` or leaf issuance).
 
 ### Risk statement for the PRD
 
@@ -374,18 +381,30 @@ by all clients but not needed. The host script should issue leaves directly with
 ## Items
 
 - [ ] Create the CA once with OpenSSL in `~/.local/share/oc-sandbox/ca/` (host-only, trusted path,
-      key 0600) with the **measured profile** above (`recommended.sh`): EC P-256, critical `basicConstraints
-      CA:TRUE,pathlen:0`, critical `keyUsage keyCertSign,cRLSign`, critical `nameConstraints` listing
-      `.<suffix>` **and** the bare `<suffix>`, and, for variant E, `excluded` all-IPv4 and all-IPv6 subtrees
-      (without an IP constraint any IP SAN is accepted). Variant D only if the decision below picks it.
+      key 0600) with the **measured Option E constraints** above and **NSA PP-26-4956 / CNSA 2.0
+      cryptographic alignment (2026-12-04)**: EC P-384 (`secp384r1`) + `ecdsa-with-SHA384` (upgraded
+      from the historical `spike-e1` P-256 probe, behind a single `ALGO_PROFILE` constant for clean
+      future migration to `ML-DSA-87`), critical `basicConstraints CA:TRUE,pathlen:0`, critical
+      `keyUsage keyCertSign,cRLSign`, critical `nameConstraints` listing `.<suffix>` **and** the
+      bare `<suffix>`, and `excluded` all-IPv4 and all-IPv6 subtrees (without an IP constraint any
+      IP SAN is accepted).
 - [ ] Host trust: determine and implement installation and removal for the system store (`trust anchor`,
       which needs an admin prompt), Firefox profiles, and the applicable Chrome user trust locations.
       [Chromium's Linux documentation](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/cert_management.md)
       says M146 and later use `~/.local/share/pki/nssdb` by default, but use the legacy `~/.pki/nssdb`
-      when it already exists. The tested Chrome GUI imports used the private profile's
-      `ServerCertificate` database. Verify the applicable paths and behavior before choosing
-      `CAROOT=… mkcert -install` or equivalent direct steps; the private-profile subset did not verify
-      system-store or installer behavior.
+      when it already exists; on this host, Flatpak Chrome uses
+      `~/.var/app/com.google.Chrome/data/pki/nssdb` and Flatpak Firefox uses its profile under
+      `~/.var/app/org.mozilla.firefox/{config/mozilla,.mozilla}/firefox/*`. Follow the measured
+      existing-DB target list in [prd_f](prd_f.md#where-the-browsers-keep-their-nss-dbs-on-this-host)
+      (non-Flatpak `~/.pki/nssdb`, `~/.local/share/pki/nssdb`, `~/.mozilla/firefox/*`,
+      `~/.config/mozilla/firefox/*`, Flatpak Firefox, and the explicit allowlist of Chromium-family
+      Flatpak app IDs — never a blind `~/.var/app/*` glob and never `/etc/pki/nssdb`, which
+      `libnsssysinit.so` redirects to the user's DB). Use pinned `certutil` directly with
+      SHA-256 fingerprint ownership tracking and no `sudo` instead of `mkcert -install` (which misses
+      Flatpak DBs, hits `/etc/pki/nssdb`, and escalates to `sudo` on read-only DBs). The tested
+      Chrome GUI imports used the private profile's `ServerCertificate` database; the private-profile
+      subset did not verify system-store or installer behavior, so verify real Flatpak Firefox and
+      Chrome acceptance during implementation.
 - [ ] Pod trust: mount the CA **certificate** (never the key) read-only into the agent (system bundle
       and `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`) and into the pod's Chromium NSS
       database.
@@ -398,23 +417,27 @@ by all clients but not needed. The host script should issue leaves directly with
       `Name Constraints: critical`.
 - [x] Spike: name-constraint enforcement across clients (branch `spike-e1`; results and profiles above;
       probe in `docs/prds/spikes/e1/`).
-- [ ] **(decision needed)** Which names may the CA vouch for? Options:
+- [x] **Decision (2026-12-04): Option E selected** (`*.oc-sandbox.internal` and bare
+      `oc-sandbox.internal` only; all IPv4 and IPv6 SANs excluded). Leaves carry `DNS:<instance-hostname>`
+      only (no `localhost`, `127.0.0.1`, or `::1` SANs). Options considered:
 
   | Option | Names the CA can vouch for | Pros | Cons | Time |
   |---|---|---|---|---|
-  | **E (recommended)** | `*.oc-sandbox.internal` and the bare name only; every IP denied | smallest blast radius: a leaked key cannot touch loopback services or any IP-literal site | prd_e2 drops `localhost`/`127.0.0.1`/`::1` SANs; tools and examples must use the instance name (already `127.0.0.1` in pods via `--add-host`) | CA: same as D; prd_e2 and examples: about 2-3 hours |
+  | **E (selected)** | `*.oc-sandbox.internal` and the bare name only; every IP denied | smallest blast radius: a leaked key cannot touch loopback services or any IP-literal site | prd_e2 drops `localhost`/`127.0.0.1`/`::1` SANs; tools and examples must use the instance name (already `127.0.0.1` in pods via `--add-host`) | CA: same as D; prd_e2 and examples: about 2-3 hours |
   | C | instance names + all of `127.0.0.0/8` and `::1` | IP SANs for loopback possible | a leaked key can still impersonate `https://127.x.y.z:PORT` services on the host; saves little over E | about 1 hour |
-  | D (fallback) | C + `localhost` and every `*.localhost` | prd_e2 unchanged; `localhost` URLs work in pods | a leaked key can impersonate every loopback HTTPS service, names and IPs (finding 4) | about 1 hour |
+  | D (fallback) | C + `localhost` and every `*.localhost` | selects `prd_e2`'s `localhost` + loopback IP SAN option; `localhost` URLs work in pods | a leaked key can impersonate every loopback HTTPS service, names and IPs (finding 4) | about 1 hour |
 
-  The choice is fixed when the CA is created.
-- [ ] **Correction for prd_e2** (cannot be edited from this branch): with E, issue the leaf with SAN
-      `DNS:NAME` only, `CN=NAME`; drop `localhost` and `127.0.0.1` (the plan as written is accepted only
-      by variant D; under A, B, C, E and F every client rejects the whole certificate). Leaf rules:
-      `keyUsage digitalSignature`, `extendedKeyUsage serverAuth`, 30 days, EC P-256, never `CN=<IP>`
-      (rejected by OpenSSL/curl/Python/Node/libpq).
-- [ ] Issue leaves with OpenSSL from the host script using the leaf profile (rather than `mkcert`): mkcert
-      leaf generation is untested here. If mkcert is kept for `-install`, test that it accepts an EC
-      PKCS#8 `rootCA-key.pem` and that its leaves have no CN outside the constraints.
+  The choice is fixed when the CA is created; implementation design is in
+  [Gate 1 walkthrough](spikes/e1/GATE1_WALKTHROUGH.md).
+- [x] **Correction for prd_e2** (applied in `prd-f-reserve`; crypto updated 2026-12-04): with E,
+      issue the leaf with SAN `DNS:NAME` only, `CN=NAME`; drop `localhost` and `127.0.0.1` (the plan
+      as written is accepted only by variant D; under A, B, C, E and F every client rejects the whole
+      certificate). Leaf rules: `keyUsage digitalSignature`, `extendedKeyUsage serverAuth`, 30 days,
+      EC P-384 (`secp384r1`) + `ecdsa-with-SHA384` (upgraded from spike P-256 under NSA PP-26-4956 /
+      CNSA 2.0 alignment, behind a single `ALGO_PROFILE` constant for future `ML-DSA-87`), never
+      `CN=<IP>` (rejected by OpenSSL/curl/Python/Node/libpq).
+- [ ] Issue leaves with pinned OpenSSL from the host script using the leaf profile above (Option A in
+      [prd_f](prd_f.md); `mkcert` is dropped and is not used for leaf issuance or `-install`).
 - [x] Verify on the real host: Firefox and Chrome in throwaway profiles rejected E's out-of-constraint
       DNS and IPv4 leaves, with E's in-constraint and all three X controls accepted (branch `spike-e1`;
       six-case subset and limits above).

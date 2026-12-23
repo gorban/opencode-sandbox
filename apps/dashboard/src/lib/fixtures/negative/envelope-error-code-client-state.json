@@ -1,0 +1,37 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.workspace.tree": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dv7redhrugu6ek342zq3dsc4ztm",
+      "ok": false,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "error": {
+        "code": "OUTCOME_UNKNOWN"
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/error/code",
+    "stage": "schema",
+    "keyword": "enum"
+  },
+  "defect": "a client state is never a wire code (1.6)",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/error/code",
+      "value": "UNAUTHORIZED"
+    }
+  ]
+}

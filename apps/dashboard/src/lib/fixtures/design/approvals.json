@@ -1,0 +1,264 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "design-triage",
+  "_origin": "design-locked",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.approvals.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1d3ytzernhkrqqsxgm5cjnbazkwc",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "approvals": [
+          {
+            "request_id": "apr-7f3c",
+            "revision": 2,
+            "digest": "0000000000000000088329fa06a9dbc25f0d4e274d7601e077c6838d9164daf7",
+            "kind": "paid_fallback_grant",
+            "status": "pending",
+            "subject": {
+              "worker_enrollment": "local",
+              "job_incarnation": "inc-orchestrator",
+              "channel": "orchestrator"
+            },
+            "intent": {
+              "text": "Route review-auth to paid API when openai-pro 5h quota is exhausted",
+              "source": "orchestrator",
+              "truncated": false
+            },
+            "operation": "grant_paid_fallback",
+            "alias": "review-auth",
+            "pin": {
+              "target": "review-auth",
+              "revision": 1,
+              "alias_generation": 1
+            },
+            "scope": {
+              "allowed_models": [
+                "gpt-sol"
+              ],
+              "max_spend_microusd": 15000000,
+              "max_concurrent": 1
+            },
+            "capability": "llm_paid_route",
+            "reference": "ref-apr-7f3c",
+            "expires_at_ms": 1795656600000,
+            "expires_at": 1,
+            "incarnation": "a1b2c3d4e5f60718a1b2c3d4e5f60718",
+            "operator_session": "op-session-d1",
+            "requester_role": "orchestrator"
+          },
+          {
+            "request_id": "apr-a91d",
+            "revision": 1,
+            "digest": "0000000000000000262b69e000517fc7f128e70b17bb96c58afc461f76cf2196",
+            "kind": "sandbox_launch_plan",
+            "status": "pending",
+            "subject": {
+              "worker_enrollment": "local",
+              "job_incarnation": "inc-orchestrator",
+              "channel": "orchestrator"
+            },
+            "intent": {
+              "text": "Launch new local sandbox feat-docs with Postgres and Chromium",
+              "source": "orchestrator",
+              "truncated": false
+            },
+            "operation": "launch_sandbox",
+            "alias": "feat-docs",
+            "pin": {
+              "target": "feat-docs",
+              "revision": 1,
+              "alias_generation": 1
+            },
+            "scope": {
+              "capabilities": [
+                "cap:postgres",
+                "cap:browser.chromium@1.0"
+              ],
+              "model": {
+                "alias": "claude-fable",
+                "variant": "medium"
+              }
+            },
+            "capability": "sandbox_launch",
+            "reference": "ref-apr-a91d",
+            "expires_at_ms": 1795645800000,
+            "expires_at": 1,
+            "incarnation": "a1b2c3d4e5f60718a1b2c3d4e5f60718",
+            "operator_session": "op-session-d1",
+            "requester_role": "orchestrator"
+          }
+        ]
+      }
+    },
+    "query.approval.get:apr-7f3c": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1d3ytzernhkrqqsxgm5cjnbazkwc",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "request_id": "apr-7f3c",
+        "revision": 2,
+        "digest": "0000000000000000088329fa06a9dbc25f0d4e274d7601e077c6838d9164daf7",
+        "kind": "paid_fallback_grant",
+        "status": "pending",
+        "format_version": 2,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-orchestrator",
+          "channel": "orchestrator"
+        },
+        "intent": {
+          "text": "Route review-auth to paid API when openai-pro 5h quota is exhausted",
+          "source": "orchestrator",
+          "truncated": false
+        },
+        "operation": "grant_paid_fallback",
+        "alias": "review-auth",
+        "pin": {
+          "target": "review-auth",
+          "revision": 1,
+          "alias_generation": 1
+        },
+        "scope": {
+          "allowed_models": [
+            "gpt-sol"
+          ],
+          "max_spend_microusd": 15000000,
+          "max_concurrent": 1
+        },
+        "capability": "llm_paid_route",
+        "reference": "ref-apr-7f3c",
+        "expires_at_ms": 1795656600000,
+        "expires_at": 1,
+        "incarnation": "a1b2c3d4e5f60718a1b2c3d4e5f60718",
+        "operator_session": "op-session-d1",
+        "requester_role": "orchestrator",
+        "kind_body": {
+          "grant_id": "grant-d-paid",
+          "source_bucket_id": "bucket-openai-pro",
+          "target_api_route_id": "route-gpt-sol-paid",
+          "api_key_id": "cred-gpt-sol-paid",
+          "allowed_models": [
+            "gpt-sol"
+          ],
+          "max_spend_microusd": 15000000,
+          "max_concurrent": 1,
+          "grant_expires_at_ms": 1795656600000,
+          "security_delta": [
+            {
+              "code": "new_paid_route"
+            },
+            {
+              "code": "spend_cap",
+              "max_spend_microusd": 15000000
+            }
+          ]
+        }
+      }
+    },
+    "query.approval.get:apr-a91d": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1d3ytzernhkrqqsxgm5cjnbazkwc",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "request_id": "apr-a91d",
+        "revision": 1,
+        "digest": "0000000000000000262b69e000517fc7f128e70b17bb96c58afc461f76cf2196",
+        "kind": "sandbox_launch_plan",
+        "status": "pending",
+        "format_version": 2,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-orchestrator",
+          "channel": "orchestrator"
+        },
+        "intent": {
+          "text": "Launch new local sandbox feat-docs with Postgres and Chromium",
+          "source": "orchestrator",
+          "truncated": false
+        },
+        "operation": "launch_sandbox",
+        "alias": "feat-docs",
+        "pin": {
+          "target": "feat-docs",
+          "revision": 1,
+          "alias_generation": 1
+        },
+        "scope": {
+          "capabilities": [
+            "cap:postgres",
+            "cap:browser.chromium@1.0"
+          ],
+          "model": {
+            "alias": "claude-fable",
+            "variant": "medium"
+          }
+        },
+        "capability": "sandbox_launch",
+        "reference": "ref-apr-a91d",
+        "expires_at_ms": 1795645800000,
+        "expires_at": 1,
+        "incarnation": "a1b2c3d4e5f60718a1b2c3d4e5f60718",
+        "operator_session": "op-session-d1",
+        "requester_role": "orchestrator",
+        "kind_body": {
+          "plan_digest": "00000000000000000af3d49c3e2cd63d35cc08291c67f373ca274435c57e5747",
+          "addr": "feat-docs",
+          "security_delta": [
+            {
+              "code": "new_sandbox"
+            },
+            {
+              "code": "browser_capability"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.approvals.list/data/approvals/0/digest",
+      "label": "design/approval/apr-7f3c/digest"
+    },
+    {
+      "path": "/frames/query.approvals.list/data/approvals/1/digest",
+      "label": "design/approval/apr-a91d/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-7f3c/data/digest",
+      "label": "design/approval/apr-7f3c/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-a91d/data/digest",
+      "label": "design/approval/apr-a91d/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-a91d/data/kind_body/plan_digest",
+      "label": "design/approval/apr-a91d/plan_digest"
+    }
+  ]
+}

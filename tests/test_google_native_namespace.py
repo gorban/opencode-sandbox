@@ -7,7 +7,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from oc_google import native_namespace
 from oc_google.native_artifacts import StagedNativeBuild
 from oc_google.native_namespace import (
     NativeNamespaceError, _OPEN_REPLICA, _REPLICA_FD, prepare_cold_namespace,
@@ -249,3 +251,246 @@ class NativeNamespaceTest(unittest.TestCase):
                     "/usr/bin/python3", "-IBS", "/run/oc-native/metadata-proxy.py", "enroll",
                 ),
             )
+
+
+class NativeNamespaceRefusalTest(unittest.TestCase):
+    certificate = NativeNamespaceTest.certificate
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root.chmod(0o700)
+        (self.root / "native").mkdir(mode=0o700)
+        self.build = StagedNativeBuild(self.root / "native/agy_acp_server.par", "fixture")
+
+    def mounts(self, *, browser=False):
+        profile = self.root / "profile"
+        profile.mkdir(mode=0o700)
+        cert = self.root / "ca.pem"
+        cert.write_bytes(self.certificate)
+        cert.chmod(0o600)
+        connector = self.root / "metadata.sock"
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        listener.bind(str(connector))
+        values = {"profile": profile, "connector": connector, "ca": cert, "mount_source": None}
+        if browser:
+            values["browser"] = self.root / "browser.sock"
+        return values
+
+    def test_staging_root_must_be_private_and_its_trees_new(self):
+        self.root.chmod(0o750)
+        with self.assertRaisesRegex(NativeNamespaceError, "Unverified"):
+            prepare_signed_out_namespace(self.root, self.build)
+        self.root.chmod(0o700)
+        (self.root / "etc").write_bytes(b"")
+        with self.assertRaisesRegex(NativeNamespaceError, "unavailable"):
+            prepare_signed_out_namespace(self.root, self.build)
+        with patch.object(native_namespace, "_private", return_value=False), \
+                self.assertRaisesRegex(NativeNamespaceError, "not private"):
+            native_namespace._new_tree(self.root / "fresh")
+
+    def test_a_reserved_unit_name_must_have_the_fixed_shape(self):
+        with self.assertRaisesRegex(NativeNamespaceError, "unit name"):
+            prepare_cold_namespace(self.root, self.build, unit="other.service", **self.mounts())
+
+    def test_signed_out_staging_refuses_an_existing_isolation_check(self):
+        (self.root / "native/metadata-proxy.py").write_bytes(b"")
+        with self.assertRaisesRegex(NativeNamespaceError, "isolation check"):
+            prepare_signed_out_namespace(self.root, self.build)
+
+    def test_metadata_mounts_need_real_sockets_and_a_fresh_public_certificate(self):
+        mounts = self.mounts()
+        (self.root / "native-public-ca.pem").write_bytes(b"")
+        with self.assertRaisesRegex(NativeNamespaceError, "metadata relay"):
+            prepare_cold_namespace(self.root, self.build, **mounts)
+
+    def test_a_plain_file_is_not_a_metadata_or_callback_socket(self):
+        mounts = self.mounts(browser=True)
+        mounts["browser"].write_bytes(b"")
+        with self.assertRaisesRegex(NativeNamespaceError, "callback mount"):
+            prepare_enrollment_namespace(self.root, self.build, **mounts)
+        for tree in ("etc", "work"):
+            (self.root / tree).rename(self.root / f"used-{tree}")
+        mounts["connector"].unlink()
+        mounts["connector"].write_bytes(b"")
+        with self.assertRaisesRegex(NativeNamespaceError, "metadata mounts"):
+            prepare_cold_namespace(self.root, self.build, **{k: v for k, v in mounts.items() if k != "browser"})
+
+    def test_certificate_must_be_a_protected_regular_file(self):
+        pem = self.root / "shared.pem"
+        pem.write_bytes(self.certificate)
+        pem.chmod(0o622)
+        with self.assertRaisesRegex(NativeNamespaceError, "not trusted"):
+            public_certificate(pem)
+        with self.assertRaisesRegex(NativeNamespaceError, "unavailable"):
+            public_certificate(self.root / "missing.pem")
+
+
+class InferenceNamespaceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.root = base / "slot-rt"
+        self.root.mkdir(mode=0o700)
+        self.verified = base / "verified-builds" / ("a" * 64)
+        self.verified.mkdir(parents=True, mode=0o700)
+        (self.verified / "agy_acp_server.par").write_bytes(b"par")
+        (self.verified / "localharness_external").write_bytes(b"harness")
+        (self.verified / "agy_acp_server.par").chmod(0o500)
+        (self.verified / "localharness_external").chmod(0o500)
+        self.verified.chmod(0o500)
+        self.addCleanup(lambda: self.verified.chmod(0o700))
+        self.build = StagedNativeBuild(self.verified / "agy_acp_server.par", "a" * 64)
+        self.acp_state = base / "acp-state"
+        self.acp_state.mkdir(mode=0o700)
+        self.settings = base / "settings.json"
+        self.settings.write_text('{"telemetry":{"enabled":false},"auth":{"type":"oauth-personal"}}', encoding="ascii")
+        self.settings.chmod(0o400)
+        self.token = base / "acp_token.json"
+        self.token.write_text('{"refresh_token":"tok"}', encoding="ascii")
+        self.token.chmod(0o400)
+        self.sock_dir = base / "sock"
+        self.sock_dir.mkdir(mode=0o700)
+        self.connector_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(self.connector_sock.close)
+        self.connector = self.sock_dir / "metadata.sock"
+        self.connector_sock.bind(str(self.connector))
+        self.lifeline_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(self.lifeline_sock.close)
+        self.lifeline = self.sock_dir / "lifeline.sock"
+        self.lifeline_sock.bind(str(self.lifeline))
+        self.ca = self.root / "metadata.pem"
+        self.ca.write_bytes(b"-----BEGIN CERTIFICATE-----\nQUFB\n-----END CERTIFICATE-----\n")
+        self.ca.chmod(0o400)
+
+    def test_prepare_inference_namespace_enforces_lifeline_12h_ro_mounts_and_per_slot_proxy(self):
+        import stat
+        from oc_google.native_namespace import prepare_inference_namespace
+
+        ns = prepare_inference_namespace(
+            self.root,
+            self.build,
+            acp_state_dir=self.acp_state,
+            settings_file=self.settings,
+            token_file=self.token,
+            connector=self.connector,
+            lifeline=self.lifeline,
+            ca=self.ca,
+        )
+        def _restore_work_perms():
+            for d in (self.root / "work", self.root / "work" / "empty", self.root / "work" / "home",
+                      self.root / "work" / "gemini", self.root / "work" / "gemini" / "antigravity-acp"):
+                if d.exists():
+                    d.chmod(0o700)
+        self.addCleanup(_restore_work_perms)
+        argv = list(ns.argv)
+        self.assertIn("--property=RuntimeMaxSec=12h", argv)
+        self.assertIn("--property=KillMode=control-group", argv)
+        self.assertIn("--property=NoNewPrivileges=yes", argv)
+        # No tmpfs on /run/oc-proof/home (settled RO $HOME).
+        for idx in range(len(argv) - 1):
+            if argv[idx] == "--tmpfs":
+                self.assertNotEqual(argv[idx + 1], "/run/oc-proof/home")
+        # The environment is cleared, so temporary files go to the default /tmp, which is private to this namespace.
+        self.assertIn("--clearenv", argv)
+        self.assertNotIn("TMPDIR", argv)
+        self.assertEqual([argv[i + 1] for i, arg in enumerate(argv) if arg == "--tmpfs"], ["/tmp"])
+        self.assertNotIn("/tmp", [target for i, arg in enumerate(argv) if arg in ("--bind", "--ro-bind")
+                                  for target in argv[i + 1:i + 3]])
+        # Verified build mounted RO at /run/oc-native; metadata-proxy.py staged under per-slot transport, NEVER verified-builds!
+        self.assertFalse((self.verified / "metadata-proxy.py").exists())
+        self.assertTrue((self.root / "transport" / "metadata-proxy.py").is_file())
+        self.assertEqual(argv[-4:], ["/usr/bin/python3", "-IBS", "/run/oc-transport/metadata-proxy.py", "inference"])
+        # Confirm RO overlays for work, settings.json, acp_token.json, lifeline.sock, metadata.sock, metadata-proxy.py.
+        ro_pairs = [
+            (argv[i + 1], argv[i + 2]) for i in range(len(argv) - 2) if argv[i] == "--ro-bind"
+        ]
+        self.assertIn((str(self.root / "work"), "/run/oc-proof"), ro_pairs)
+        self.assertIn((str(self.verified), "/run/oc-native"), ro_pairs)
+        self.assertIn((str(self.settings), "/run/oc-proof/gemini/antigravity-acp/settings.json"), ro_pairs)
+        self.assertIn((str(self.token), "/run/oc-proof/gemini/antigravity-acp/acp_token.json"), ro_pairs)
+        self.assertIn((str(self.lifeline), "/run/oc-transport/lifeline.sock"), ro_pairs)
+        self.assertIn((str(self.connector), "/run/oc-transport/metadata.sock"), ro_pairs)
+        self.assertIn((str(self.root / "transport" / "metadata-proxy.py"), "/run/oc-transport/metadata-proxy.py"), ro_pairs)
+        self.assertEqual(stat.S_IMODE((self.root / "work" / "empty").lstat().st_mode), 0o500)
+        self.assertEqual(stat.S_IMODE((self.root / "work" / "home").lstat().st_mode), 0o500)
+        self.assertEqual(stat.S_IMODE((self.root / "work" / "gemini").lstat().st_mode), 0o500)
+
+
+class InferenceNamespaceValidationCoverageTests(InferenceNamespaceTest):
+    def test_prepare_inference_namespace_rejects_untrusted_mounts_staging_oserror_and_bad_unit(self):
+        from oc_google.native_namespace import prepare_inference_namespace
+
+        # 1. Untrusted CA parent outside root triggers _validate_inference_inputs refusal.
+        outside_ca = self.acp_state / "outside.pem"
+        outside_ca.write_bytes(self.ca.read_bytes())
+        outside_ca.chmod(0o400)
+        with self.assertRaisesRegex(NativeNamespaceError, "Invalid private Google inference mounts"):
+            prepare_inference_namespace(
+                self.root,
+                self.build,
+                acp_state_dir=self.acp_state,
+                settings_file=self.settings,
+                token_file=self.token,
+                connector=self.connector,
+                lifeline=self.lifeline,
+                ca=outside_ca,
+            )
+
+        # 2. Pre-existing transport/metadata-ca.pem causes OSError during staging -> NativeNamespaceError.
+        transport = self.root / "transport"
+        transport.mkdir(mode=0o700)
+        (transport / "metadata-ca.pem").write_bytes(b"already-present")
+        with self.assertRaisesRegex(NativeNamespaceError, "staging is unavailable"):
+            prepare_inference_namespace(
+                self.root,
+                self.build,
+                acp_state_dir=self.acp_state,
+                settings_file=self.settings,
+                token_file=self.token,
+                connector=self.connector,
+                lifeline=self.lifeline,
+                ca=self.ca,
+            )
+
+        # 3. Clean root + explicit invalid unit name -> NativeNamespaceError; valid explicit unit succeeds.
+        clean_root = Path(self.temp.name) / "slot-rt-2"
+        clean_root.mkdir(mode=0o700)
+        ca2 = clean_root / "metadata.pem"
+        ca2.write_bytes(self.ca.read_bytes())
+        ca2.chmod(0o400)
+        with self.assertRaisesRegex(NativeNamespaceError, "Invalid native Google unit name"):
+            prepare_inference_namespace(
+                clean_root,
+                self.build,
+                acp_state_dir=self.acp_state,
+                settings_file=self.settings,
+                token_file=self.token,
+                connector=self.connector,
+                lifeline=self.lifeline,
+                ca=ca2,
+                unit="bad-unit.service",
+            )
+        clean_root3 = Path(self.temp.name) / "slot-rt-3"
+        clean_root3.mkdir(mode=0o700)
+        ca3 = clean_root3 / "metadata.pem"
+        ca3.write_bytes(self.ca.read_bytes())
+        ca3.chmod(0o400)
+        explicit_unit = "oc-google-acp-" + ("a1" * 12) + ".service"
+        ns = prepare_inference_namespace(
+            clean_root3,
+            self.build,
+            acp_state_dir=self.acp_state,
+            settings_file=self.settings,
+            token_file=self.token,
+            connector=self.connector,
+            lifeline=self.lifeline,
+            ca=ca3,
+            unit=explicit_unit,
+        )
+        for d in (clean_root / "work", clean_root3 / "work"):
+            for sub in (d, d / "empty", d / "home", d / "gemini", d / "gemini" / "antigravity-acp"):
+                if sub.exists():
+                    sub.chmod(0o700)
+        self.assertEqual(ns.unit, explicit_unit)
+        self.assertIn(f"--unit={explicit_unit}", ns.argv)

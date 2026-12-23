@@ -1,0 +1,217 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "event-scripts",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:30:00-06:00",
+  "t0": 1795642200000,
+  "note": "ends at the daemon restart (marker item) and resumes with a new epoch and session generation 2",
+  "script": [
+    {
+      "after_ms": 0,
+      "at": 1795642200000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "stream.open",
+        "delivery": "control",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 250,
+        "session": {
+          "read_session_id": "fx6c1dd3s5zc42sfx44ktno2jeu5q6r2",
+          "session_generation": 1
+        },
+        "data": {
+          "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+          "seq": 250,
+          "resumed": false
+        }
+      }
+    },
+    {
+      "after_ms": 190000,
+      "at": 1795642390000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 260,
+        "session": {
+          "read_session_id": "fx6c1dd3s5zc42sfx44ktno2jeu5q6r2",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjI2MH0",
+        "data": {
+          "topics": [
+            {
+              "topic": "workflows"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 250000,
+      "at": 1795642450000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 265,
+        "session": {
+          "read_session_id": "fx6c1dd3s5zc42sfx44ktno2jeu5q6r2",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjI2NX0",
+        "data": {
+          "topics": [
+            {
+              "topic": "workflows"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-05"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 320000,
+      "at": 1795642520000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 270,
+        "session": {
+          "read_session_id": "fx6c1dd3s5zc42sfx44ktno2jeu5q6r2",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjI3MH0",
+        "data": {
+          "topics": [
+            {
+              "topic": "workflows"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-02"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-04"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 660000,
+      "at": 1795642860000,
+      "marker": "daemon_restart"
+    },
+    {
+      "after_ms": 661000,
+      "at": 1795642861000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "stream.reset",
+        "delivery": "control",
+        "epoch": "37d9c716050f0b5a42e8ccdf1a2d6c7887caea1a8f02dcbf55eafbb413c7bf92",
+        "seq": 290,
+        "session": {
+          "read_session_id": "fx6c1dd3s5zc42sfx44ktno2jeu5q6r2",
+          "session_generation": 2
+        },
+        "data": {
+          "reason": "epoch_changed"
+        }
+      }
+    },
+    {
+      "after_ms": 661000,
+      "at": 1795642861000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "stream.open",
+        "delivery": "control",
+        "epoch": "37d9c716050f0b5a42e8ccdf1a2d6c7887caea1a8f02dcbf55eafbb413c7bf92",
+        "seq": 291,
+        "session": {
+          "read_session_id": "fx6c1dd3s5zc42sfx44ktno2jeu5q6r2",
+          "session_generation": 2
+        },
+        "data": {
+          "epoch": "37d9c716050f0b5a42e8ccdf1a2d6c7887caea1a8f02dcbf55eafbb413c7bf92",
+          "seq": 291,
+          "resumed": false
+        }
+      }
+    },
+    {
+      "after_ms": 690000,
+      "at": 1795642890000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "37d9c716050f0b5a42e8ccdf1a2d6c7887caea1a8f02dcbf55eafbb413c7bf92",
+        "seq": 300,
+        "session": {
+          "read_session_id": "fx6c1dd3s5zc42sfx44ktno2jeu5q6r2",
+          "session_generation": 2
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjM3ZDljNzE2MDUwZjBiNWE0MmU4Y2NkZjFhMmQ2Yzc4ODdjYWVhMWE4ZjAyZGNiZjU1ZWFmYmI0MTNjN2JmOTIiLCJzZXEiOjMwMH0",
+        "data": {
+          "topics": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-02"
+            },
+            {
+              "topic": "workflows"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-05"
+            },
+            {
+              "topic": "header"
+            },
+            {
+              "topic": "tree"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

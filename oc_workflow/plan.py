@@ -680,6 +680,56 @@ def _check_expected_pins(
     return True
 
 
+def _verified_lock(
+    plan_json_or_dict: str | bytes | Mapping[str, Any],
+    *,
+    expected_plan_digest: str,
+    expected_spec_digest: str,
+    expected_workflow_id: str,
+    expected_route_kind: str,
+    expected_semantics_version: str,
+    expected_skill_sha256: str | None,
+    expected_autonomy: str | None,
+) -> dict[str, Any] | None:
+    """Return the parsed lock only if every integrity check passes."""
+    try:
+        validate_hex_sha256(expected_plan_digest, label="expected_plan_digest")
+        validate_hex_sha256(expected_spec_digest, label="expected_spec_digest")
+        if expected_skill_sha256 is not None:
+            validate_hex_sha256(expected_skill_sha256, label="expected_skill_sha256")
+    except WorkflowSchemaError:
+        return None
+
+    lock = _parse_lock_dict(plan_json_or_dict)
+    if lock is None or not _check_top_level_envelope(lock):
+        return None
+    plan_body = lock.get("plan_body")
+    if not isinstance(plan_body, dict):
+        return None
+    try:
+        recomputed = domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)
+    except (TypeError, ValueError):
+        return None
+    if not hmac.compare_digest(recomputed, expected_plan_digest):
+        return None
+    if not _check_shared_key_parity(lock, plan_body):
+        return None
+    if not _check_expected_pins(
+        lock,
+        expected_plan_digest=expected_plan_digest,
+        expected_spec_digest=expected_spec_digest,
+        expected_workflow_id=expected_workflow_id,
+        expected_route_kind=expected_route_kind,
+        expected_semantics_version=expected_semantics_version,
+        expected_skill_sha256=expected_skill_sha256,
+        expected_autonomy=expected_autonomy,
+    ):
+        return None
+    if not _check_resolved_routes_shape(lock["resolved_routes"], expected_route_kind):
+        return None
+    return lock
+
+
 def verify_snapshot_integrity(
     plan_json_or_dict: str | bytes | Mapping[str, Any],
     *,
@@ -692,30 +742,8 @@ def verify_snapshot_integrity(
     expected_autonomy: str | None = None,
 ) -> bool:
     """Verify workflow_plan_digest recomputation and full top-level/plan_body/run parity."""
-    try:
-        validate_hex_sha256(expected_plan_digest, label="expected_plan_digest")
-        validate_hex_sha256(expected_spec_digest, label="expected_spec_digest")
-        if expected_skill_sha256 is not None:
-            validate_hex_sha256(expected_skill_sha256, label="expected_skill_sha256")
-    except WorkflowSchemaError:
-        return False
-
-    lock = _parse_lock_dict(plan_json_or_dict)
-    if lock is None or not _check_top_level_envelope(lock):
-        return False
-    plan_body = lock.get("plan_body")
-    if not isinstance(plan_body, dict):
-        return False
-    try:
-        recomputed = domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)
-    except (TypeError, ValueError):
-        return False
-    if not hmac.compare_digest(recomputed, expected_plan_digest):
-        return False
-    if not _check_shared_key_parity(lock, plan_body):
-        return False
-    if not _check_expected_pins(
-        lock,
+    return _verified_lock(
+        plan_json_or_dict,
         expected_plan_digest=expected_plan_digest,
         expected_spec_digest=expected_spec_digest,
         expected_workflow_id=expected_workflow_id,
@@ -723,9 +751,7 @@ def verify_snapshot_integrity(
         expected_semantics_version=expected_semantics_version,
         expected_skill_sha256=expected_skill_sha256,
         expected_autonomy=expected_autonomy,
-    ):
-        return False
-    return _check_resolved_routes_shape(lock["resolved_routes"], expected_route_kind)
+    ) is not None
 
 
 def require_snapshot_integrity(
@@ -740,7 +766,7 @@ def require_snapshot_integrity(
     expected_autonomy: str | None = None,
 ) -> dict[str, Any]:
     """Verify snapshot integrity and return parsed lock dict or raise WorkflowStoreError."""
-    if not verify_snapshot_integrity(
+    lock = _verified_lock(
         plan_json_or_dict,
         expected_plan_digest=expected_plan_digest,
         expected_spec_digest=expected_spec_digest,
@@ -749,12 +775,7 @@ def require_snapshot_integrity(
         expected_semantics_version=expected_semantics_version,
         expected_skill_sha256=expected_skill_sha256,
         expected_autonomy=expected_autonomy,
-    ):
-        raise WorkflowStoreError(
-            ERR_SNAPSHOT_INTEGRITY_FAILED,
-            f"Snapshot integrity check failed for {expected_workflow_id!r}",
-        )
-    lock = _parse_lock_dict(plan_json_or_dict)
+    )
     if lock is None:
         raise WorkflowStoreError(
             ERR_SNAPSHOT_INTEGRITY_FAILED,

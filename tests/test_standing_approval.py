@@ -9,11 +9,14 @@ import stat
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from oc_providers import config as provider_config
 from oc_providers import standing_approval as approval
+from oc_providers.config import ProviderConfigError, load_managed_provider_config_with_digest
 from oc_providers.standing_approval import (
     ApprovalAuthority,
+    ApprovalReceipt,
     Foreground,
     Publication,
     StandingApprovalError,
@@ -23,6 +26,32 @@ from oc_providers.standing_approval import (
 
 ORIGINAL_CONFIG = b"[launch]\nmini = false\n"
 NEW_CONFIG = b"[launch]\nmini = true\n"
+NAMED_CONFIG = b"""# Workstation subscription picks
+
+[providers.openai.harbor]
+enabled = true
+auth_mode = "subscription"
+
+[providers.google.orchard]
+enabled = true
+auth_mode = "subscription"
+
+[providers.claude.birch]
+enabled = true
+auth_mode = "subscription"
+
+[launch]
+profile_set   = "subscriptions" # Keep the exact operator formatting.
+
+[profile_sets.subscriptions]
+default_provider = "openai/harbor"
+default_model = "gpt-test"
+
+[profile_sets.subscriptions.members]
+"openai/harbor" = ["gpt-test"]
+"google/orchard" = ["gemini-test"]
+"claude/birch" = ["claude-test"]
+"""
 AUTHORITY = ApprovalAuthority(
     "1" * 64, "2" * 64, (("openai", "harbor", "a" * 32), ("openai", "meridian", "b" * 32)),
 )
@@ -162,6 +191,81 @@ class StandingApprovalTests(unittest.TestCase):
         self.assertEqual(after.receipt, approved.receipt)
         self.assertFalse(after.covers(AUTHORITY))
         self.assertTrue(os.path.samestat(lock_stat, self.lock.stat()))
+
+    def test_replace_config_rejects_invalid_bytes_before_preparing(self):
+        approved = self.commit(self.store.observe())
+        receipt_bytes = self.receipt.read_bytes()
+        config_stat = self.config.stat()
+        receipt_stat = self.receipt.stat()
+        sandbox_cli = self.sandbox_dir / "fake-cli"
+        invalid_configs = (
+            ("utf8", b"# \xff"),
+            ("toml", b"[launch\nmini = false\n"),
+            ("undeclared member", NAMED_CONFIG.replace(b'"google/orchard"', b'"google/unknown"')),
+            ("disabled default", NAMED_CONFIG.replace(b"enabled = true", b"enabled = false", 1)),
+            ("sandbox cli", NAMED_CONFIG.replace(
+                b"[providers.google.orchard]\n",
+                f'[providers.google.orchard]\ncli_path = "{sandbox_cli}"\n'.encode(),
+            )),
+        )
+        for label, data in invalid_configs:
+            with self.subTest(label=label), patch.object(
+                approval, "_prepare", side_effect=AssertionError("invalid config staged"),
+            ) as stage:
+                checkpoint = Mock(return_value=Foreground.LIVE)
+                with self.assertRaisesRegex(StandingApprovalError, "^approval_invalid_config$") as raised:
+                    self.store.replace_config(approved, data, checkpoint=checkpoint)
+                self.assertEqual(raised.exception.code, "approval_invalid_config")
+                self.assertIs(raised.exception.publication, Publication.UNCHANGED)
+                stage.assert_not_called()
+                checkpoint.assert_not_called()
+                self.assertEqual(self.config.read_bytes(), ORIGINAL_CONFIG)
+                self.assertEqual(self.receipt.read_bytes(), receipt_bytes)
+                self.assertTrue(os.path.samestat(config_stat, self.config.stat()))
+                self.assertTrue(os.path.samestat(receipt_stat, self.receipt.stat()))
+
+    def test_replace_config_rejects_cli_path_encoding_failure_before_preparing(self):
+        approved = self.commit(self.store.observe())
+        cli_path = str(self.sandbox_dir.parent / "caf\u00e9")
+        data = NAMED_CONFIG.replace(
+            b"[providers.google.orchard]\n",
+            f'[providers.google.orchard]\ncli_path = "{cli_path}"\n'.encode(),
+        )
+        encoding_error = UnicodeEncodeError("ascii", cli_path, len(cli_path) - 1, len(cli_path), "ordinal out of range")
+        checkpoint = Mock(return_value=Foreground.LIVE)
+        with (
+            patch.object(provider_config.os.path, "realpath", side_effect=encoding_error) as realpath,
+            patch.object(approval, "_prepare", side_effect=AssertionError("invalid config staged")) as stage,
+            self.assertRaisesRegex(StandingApprovalError, "^approval_invalid_config$") as raised,
+        ):
+            self.store.replace_config(approved, data, checkpoint=checkpoint)
+        self.assertIs(raised.exception.publication, Publication.UNCHANGED)
+        realpath.assert_called_once_with(cli_path)
+        stage.assert_not_called()
+        checkpoint.assert_not_called()
+        self.assertEqual(self.store.observe(), approved)
+
+    def test_replace_config_validates_even_while_writer_lock_is_held(self):
+        expected = self.store.observe()
+        with self.lock.open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(approval, "_LOCK_WAIT_SECONDS", 0.02):
+                self.assert_refusal(
+                    lambda: self.store.replace_config(expected, b"[launch", checkpoint=live),
+                    "approval_invalid_config",
+                )
+
+    def test_replace_config_preserves_exact_named_bytes_and_launch_refusal(self):
+        approved = self.commit(self.store.observe())
+        installed = self.store.replace_config(approved, NAMED_CONFIG, checkpoint=live)
+        self.assertEqual(installed.config_bytes, NAMED_CONFIG)
+        self.assertEqual(self.config.read_bytes(), NAMED_CONFIG)
+        self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
+        self.assertEqual(installed.receipt, approved.receipt)
+        self.assertFalse(installed.covers(AUTHORITY))
+        with self.assertRaises(ProviderConfigError) as raised:
+            load_managed_provider_config_with_digest(config_dir=self.config_dir, sandbox_dir=self.sandbox_dir)
+        self.assertEqual(raised.exception.code, "named_profile_set_unavailable")
 
     def test_config_change_during_prompt_including_same_bytes_replacement(self):
         for data in (NEW_CONFIG, ORIGINAL_CONFIG):
@@ -494,6 +598,161 @@ class StandingApprovalTests(unittest.TestCase):
         self.config.unlink()
         self.config.symlink_to(self.sandbox_dir / "providers.toml")
         self.assert_refusal(self.store.observe, "approval_storage_unavailable")
+
+
+    def test_a_name_that_appears_or_changes_after_reading_is_refused(self):
+        directory = os.open(self.config_dir, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        with self.assertRaises(StandingApprovalError) as raised:
+            approval._verify_name(directory, "providers.toml", None, private=False)
+        self.assertEqual(raised.exception.code, "approval_snapshot_changed")
+
+    def test_a_lock_created_by_another_writer_after_the_first_open_is_reopened(self):
+        self.store.observe()  # creates the permanent lock
+        real_open = os.open
+        attempts = []
+
+        def lost_race(path, flags, *args, **kwargs):
+            # The first plain open misses the lock, as if another writer created it just after.
+            if path == approval._LOCK and not flags & os.O_CREAT and not attempts:
+                attempts.append(path)
+                raise FileNotFoundError(path)
+            return real_open(path, flags, *args, **kwargs)
+
+        lock = self.lock.stat()
+        with patch.object(approval.os, "open", side_effect=lost_race):
+            self.store.observe()
+        self.assertEqual(attempts, [approval._LOCK])
+        self.assertTrue(os.path.samestat(lock, self.lock.stat()))
+
+    def test_authority_records_refuse_malformed_digests_and_lineages(self):
+        row = ("openai", "harbor", "a" * 32)
+        for name, digests, lineages, code in (
+            ("short delegation digest", ("1" * 63, "2" * 64), (row,), "approval_invalid_authority"),
+            ("placement digest not text", ("1" * 64, None), (row,), "approval_invalid_authority"),
+            ("lineages not a tuple", ("1" * 64, "2" * 64), [row], "approval_invalid_lineages"),
+            ("no lineages", ("1" * 64, "2" * 64), (), "approval_invalid_lineages"),
+            ("too many lineages", ("1" * 64, "2" * 64),
+             tuple(("openai", f"slot-{index}", "a" * 32) for index in range(17)), "approval_invalid_lineages"),
+            ("unknown kind", ("1" * 64, "2" * 64), (("mistral", "harbor", "a" * 32),), "approval_invalid_lineages"),
+            ("short row", ("1" * 64, "2" * 64), (("openai", "harbor"),), "approval_invalid_lineages"),
+        ):
+            with self.subTest(name), self.assertRaises(StandingApprovalError) as raised:
+                ApprovalAuthority(*digests, lineages)
+            self.assertEqual(raised.exception.code, code)
+
+    def test_canonical_receipt_with_an_invalid_revision_or_config_digest_is_corrupt(self):
+        current = self.commit(self.store.observe())
+        for revision, config_digest in (("Z" * 32, "5" * 64), ("a" * 32, "not-a-digest")):
+            with self.subTest(revision=revision):
+                self.receipt.write_bytes(ApprovalReceipt(revision, config_digest, AUTHORITY).encode())
+                self.assert_refusal(lambda: self.commit(current), "approval_corrupt_receipt")
+
+    def test_receipt_changed_while_it_is_synced_refuses_admission(self):
+        current = self.commit(self.store.observe())
+        real_sync = os.fsync
+
+        def touch_receipt(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                os.utime(self.receipt, ns=(1, 1))
+            real_sync(fd)
+
+        with patch.object(approval.os, "fsync", side_effect=touch_receipt):
+            self.assert_refusal(lambda: self.store.verify_admission(
+                current, AUTHORITY, authority_fence=self.fence(AUTHORITY), checkpoint=live,
+            ), "approval_snapshot_changed")
+
+    def test_a_write_that_makes_no_progress_is_a_storage_failure(self):
+        current = self.store.observe()
+        with patch.object(approval.os, "write", return_value=0):
+            self.assert_refusal(lambda: self.commit(current), "approval_storage_unavailable")
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(list(self.state_dir.glob(".standing-*")), [])
+
+    def test_a_staging_close_failure_surfaces_after_publication(self):
+        current = self.store.observe()
+        real_open, real_close = os.open, os.close
+        staged = set()
+
+        def track_open(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if isinstance(path, str) and path.startswith(".standing-"):
+                staged.add(fd)
+            return fd
+
+        def fail_staged_close(fd):
+            real_close(fd)
+            if fd in staged:
+                staged.discard(fd)
+                raise OSError("injected close failure")
+
+        with patch.object(approval.os, "open", side_effect=track_open), \
+                patch.object(approval.os, "close", side_effect=fail_staged_close):
+            self.assert_refusal(lambda: self.commit(current), "approval_storage_unavailable",
+                                Publication.PUBLISHED)
+        self.assertTrue(self.store.observe().covers(AUTHORITY))
+
+    def test_store_directories_must_be_named_and_present(self):
+        for config_dir, state_dir, code in ((Path("/"), self.state_dir, "approval_untrusted_directory"),
+                                            (self.config_dir, self.state_dir / "missing",
+                                             "approval_directory_missing")):
+            store = StandingApprovalStore(config_dir=config_dir, state_dir=state_dir, sandbox_dir=self.sandbox_dir)
+            with self.subTest(code=code):
+                self.assert_refusal(store.observe, code)
+
+    def test_lock_replaced_during_the_owner_prompt_refuses_the_decision(self):
+        current = self.store.observe()
+
+        def replace_lock():
+            replacement = self.lock.with_suffix(".replacement")
+            replacement.touch(mode=0o600)
+            replacement.replace(self.lock)
+            return Foreground.LIVE
+
+        self.assert_refusal(lambda: self.commit(current, checkpoint=replace_lock), "approval_lock_changed")
+        self.assertFalse(self.receipt.exists())
+
+    def test_config_directory_replaced_while_the_snapshot_is_read_refuses(self):
+        real_read = approval._read
+        moved = []
+
+        def read_then_move(directory, name, *args, **kwargs):
+            result = real_read(directory, name, *args, **kwargs)
+            if name == approval._RECEIPT and not moved:
+                moved.append(self.config_dir.rename(self.config_dir.with_name("old-config")))
+                self.config_dir.mkdir(mode=0o700)
+                self.config.write_bytes(ORIGINAL_CONFIG)
+            return result
+
+        with patch.object(approval, "_read", side_effect=read_then_move):
+            self.assert_refusal(self.store.observe, "approval_snapshot_changed")
+
+    def test_published_files_replaced_before_readback_are_refused(self):
+        real_replace = os.replace
+        current = self.store.observe()
+        other = ApprovalReceipt("f" * 32, current.config_digest, AUTHORITY).encode()
+
+        def publish_then_overwrite(source, target, **kwargs):
+            real_replace(source, target, **kwargs)
+            path = self.receipt if target == approval._RECEIPT else self.config
+            path.write_bytes(other if path == self.receipt else NEW_CONFIG + b"# other\n")
+
+        with patch.object(approval.os, "replace", side_effect=publish_then_overwrite):
+            self.assert_refusal(lambda: self.commit(current), "approval_snapshot_changed", Publication.PUBLISHED)
+            current = self.store.observe()
+            self.assert_refusal(lambda: self.store.replace_config(current, NEW_CONFIG, checkpoint=live),
+                                "approval_snapshot_changed", Publication.PUBLISHED)
+
+    def test_replace_config_refuses_non_bytes_oversize_and_storage_failure(self):
+        current = self.store.observe()
+        for data in ("[launch]\n", b"#" * (provider_config.MAX_CONFIG_BYTES + 1)):
+            with self.subTest(size=len(data)):
+                self.assert_refusal(lambda: self.store.replace_config(current, data, checkpoint=live),
+                                    "approval_invalid_config")
+        with patch.object(approval.os, "fsync", side_effect=OSError("injected")):
+            self.assert_refusal(lambda: self.store.replace_config(current, NEW_CONFIG, checkpoint=live),
+                                "approval_storage_unavailable")
+        self.assertEqual(self.config.read_bytes(), ORIGINAL_CONFIG)
 
 
 if __name__ == "__main__":

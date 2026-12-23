@@ -1,0 +1,3539 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "merge-map",
+  "_origin": "neutral",
+  "lock_note": "Synthetic data for design prototypes only. Do not invent additional numbers.",
+  "sources": {
+    "design": {
+      "path": "docs/prds/spikes/m/dashboard-design/brief/fixtures/workspace.json",
+      "sha256": "9f18cfdb0c73a53a01371b129678f4785175bb85bdb3293266155481fac8ab64"
+    },
+    "ws": {
+      "path": "docs/prds/spikes/m/web-ui/fixtures/workspace.mjs",
+      "sha256": "4da6b2cfcb324005f6a1489d0562294f375d6f3a3ae3a2c9024974301dd595fb"
+    }
+  },
+  "labels": {
+    "window": {
+      "five_hour": "5h",
+      "seven_day": "7d"
+    },
+    "kind": {
+      "paid_fallback_grant": "PaidFallbackGrant",
+      "sandbox_launch_plan": "Sandbox launch plan",
+      "prd_human_review": "PRD Human review",
+      "captain_hold": "captain_hold",
+      "stuck_lane_escalation": "Stuck-lane escalation"
+    },
+    "role": {
+      "orchestrator": "-o"
+    },
+    "capabilities": {
+      "cap:postgres": "Postgres",
+      "cap:browser.chromium@1.0": "Chromium"
+    },
+    "suggested_check": {
+      "inspect_test_runner_output": "inspect test runner output"
+    },
+    "delta": {
+      "new_paid_route": "new paid route",
+      "new_sandbox": "new sandbox",
+      "browser_capability": "browser capability"
+    },
+    "chip": {
+      "open_thread": "Open thread",
+      "open_diff": "Open diff",
+      "open_inbox_item": "Open inbox item"
+    },
+    "badge": {
+      "operator": "Operator",
+      "agent": "Agent",
+      "tool_call": "Tool call",
+      "orchestrator": "Orchestrator -o",
+      "tui_input": "TUI Input \u00b7 In-Sandbox",
+      "sandbox_local_unverified": "Sandbox-Local / Unverified"
+    },
+    "action": {
+      "mark_reviewed": "Mark reviewed",
+      "request_changes": "Request changes",
+      "snooze": "Snooze",
+      "navigate": "Open thread",
+      "dismiss": "Dismiss"
+    }
+  },
+  "rows": [
+    {
+      "source_file": "design",
+      "source": "version",
+      "transform": "drop",
+      "reason": "the contract id replaces it"
+    },
+    {
+      "source_file": "design",
+      "source": "note",
+      "transform": "keep",
+      "to": {
+        "file": "merge-map.json",
+        "path": "/lock_note"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "now",
+      "transform": "keep",
+      "to": {
+        "file": "clock.json",
+        "path": "/now"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.approval_inbox_pending",
+      "transform": "keep",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/approval_inbox_pending"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.human_inbox_open",
+      "transform": "keep",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/human_inbox_open"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.health_ribbon[0].id",
+      "transform": "drop",
+      "reason": "the schema pill has no id member"
+    },
+    {
+      "source_file": "design",
+      "source": "header.health_ribbon[0].level",
+      "transform": "keep",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/health_ribbon/0/level"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.health_ribbon[0].text",
+      "transform": "code",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/health_ribbon/0"
+      },
+      "template": "{provider_id} {window:window} quota {percent}%",
+      "reason": "a oneOf tagged by code with typed parameters"
+    },
+    {
+      "source_file": "design",
+      "source": "header.health_ribbon[1].id",
+      "transform": "drop",
+      "reason": "the schema pill has no id member"
+    },
+    {
+      "source_file": "design",
+      "source": "header.health_ribbon[1].level",
+      "transform": "keep",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/health_ribbon/1/level"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.health_ribbon[1].text",
+      "transform": "code",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/health_ribbon/1"
+      },
+      "template": "{subject} auto-nudged {count}/{cap}",
+      "reason": "a oneOf tagged by code with typed parameters"
+    },
+    {
+      "source_file": "design",
+      "source": "header.health_ribbon[2].id",
+      "transform": "drop",
+      "reason": "the schema pill has no id member"
+    },
+    {
+      "source_file": "design",
+      "source": "header.health_ribbon[2].level",
+      "transform": "keep",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/health_ribbon/2/level"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.health_ribbon[2].text",
+      "transform": "code",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/health_ribbon/2"
+      },
+      "template": "{subject} reconnecting",
+      "reason": "a oneOf tagged by code with typed parameters"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[0].account",
+      "transform": "keep",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/0/provider_id"
+      },
+      "reason": "provider_id"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[0].account",
+      "transform": "wrap",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/0/label"
+      },
+      "wrap_source": "operator"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[0].window_5h_pct",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/0/window_5h_pct"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[0].window_7d_pct",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/0/window_7d_pct"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[0].resets_5h",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/0/resets_5h"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[0].resets_7d",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/0/resets_7d"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[1].account",
+      "transform": "keep",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/1/provider_id"
+      },
+      "reason": "provider_id"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[1].account",
+      "transform": "wrap",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/1/label"
+      },
+      "wrap_source": "operator"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[1].window_5h_pct",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/1/window_5h_pct"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[1].window_7d_pct",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/1/window_7d_pct"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[1].resets_5h",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/1/resets_5h"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[1].resets_7d",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/1/resets_7d"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[2].account",
+      "transform": "keep",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/2/provider_id"
+      },
+      "reason": "provider_id"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[2].account",
+      "transform": "wrap",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/2/label"
+      },
+      "wrap_source": "operator"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[2].window_5h_pct",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/2/window_5h_pct"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[2].window_7d_pct",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/2/window_7d_pct"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[2].resets_5h",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/2/resets_5h"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "header.quota[2].resets_7d",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/quota/2/resets_7d"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "header.paid_fallback.locked",
+      "transform": "keep",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/paid_fallback/locked"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "header.paid_fallback.label",
+      "transform": "code",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/paid_fallback"
+      },
+      "fixed": "Paid fallback locked",
+      "when": {
+        "locked": true
+      },
+      "reason": "a client string"
+    },
+    {
+      "source_file": "design",
+      "source": "orchestrator.addr",
+      "transform": "code",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/orchestrator"
+      },
+      "fixed": "-o",
+      "when": {
+        "kind": "orchestrator"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "orchestrator.status",
+      "transform": "keep",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/orchestrator/status"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "orchestrator.model",
+      "transform": "code",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/orchestrator/model"
+      },
+      "template": "{alias} \u00b7 {variant}"
+    },
+    {
+      "source_file": "design",
+      "source": "orchestrator.last_activity",
+      "transform": "num",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/orchestrator/last_activity"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "orchestrator.summary",
+      "transform": "code",
+      "to": {
+        "file": "design/header.json",
+        "path": "/frames/query.workspace.header/data/orchestrator"
+      },
+      "template": "Coordinating {sandboxes} sandboxes across {projects} projects.",
+      "positional": {
+        "field": "summary_params",
+        "names": [
+          "sandboxes",
+          "projects"
+        ]
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].label",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/label"
+      },
+      "wrap_source": "operator"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].addr",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/addr"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].worker",
+      "transform": "rename",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/worker_ref"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].status",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/status"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].attention",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/attention"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].model",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/model"
+      },
+      "template": "{alias} \u00b7 {variant}",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].branch",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/branch"
+      },
+      "wrap_source": "sandbox",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].last_meaningful_change",
+      "transform": "num",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/last_meaningful_change"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].health",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/health"
+      },
+      "templates_by": "code",
+      "templates": {
+        "on_track": "on track",
+        "possible_stall": "possible stall \u00b7 {minutes} min without progress",
+        "unknown_telemetry_stale": "unknown \u00b7 telemetry stale",
+        "idle": "idle",
+        "exited": "exited with code {exit_code}",
+        "offline": "offline"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].grants[0]",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/grants/0"
+      },
+      "template": "{kind}:{name}"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].grants[1]",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/grants/1"
+      },
+      "template": "{kind}:{name}"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/0/thread_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[0].label",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/0"
+      },
+      "fixed": "#main",
+      "when": {
+        "kind": "main"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[0].unread",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/0/unread"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[0].children[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/1/thread_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[0].children[0].label",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/1/title"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[0].children[0].unread",
+      "transform": "add",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/1/unread"
+      },
+      "reason": "child nodes get unread 0"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[0].children[0].id",
+      "transform": "add",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/1/parent_id"
+      },
+      "reason": "the schema tree is flat: a child thread names its parent_id"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[0].children[0].children",
+      "transform": "drop",
+      "reason": "flattened: the schema thread_node has no children member"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[0].children",
+      "transform": "drop",
+      "reason": "flattened: the schema thread_node has no children member"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[1].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/2/thread_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[1].label",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/2/title"
+      },
+      "wrap_source": "orchestrator"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[1].unread",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/2/unread"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[0].threads[1].children",
+      "transform": "drop",
+      "reason": "flattened: the schema thread_node has no children member"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].addr",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/addr"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].worker",
+      "transform": "rename",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/worker_ref"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].status",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/status"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].attention",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/attention"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].model",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/model"
+      },
+      "template": "{alias} \u00b7 {variant}",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].branch",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/branch"
+      },
+      "wrap_source": "sandbox",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].last_meaningful_change",
+      "transform": "num",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/last_meaningful_change"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].health",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/health"
+      },
+      "templates_by": "code",
+      "templates": {
+        "on_track": "on track",
+        "possible_stall": "possible stall \u00b7 {minutes} min without progress",
+        "unknown_telemetry_stale": "unknown \u00b7 telemetry stale",
+        "idle": "idle",
+        "exited": "exited with code {exit_code}",
+        "offline": "offline"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].grants[0]",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/grants/0"
+      },
+      "template": "{kind}:{name}"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].grants[1]",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/grants/1"
+      },
+      "template": "{kind}:{name}"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].threads[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/threads/0/thread_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].threads[0].label",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/threads/0"
+      },
+      "fixed": "#main",
+      "when": {
+        "kind": "main"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].threads[0].unread",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/1/threads/0/unread"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[1].threads[0].children",
+      "transform": "drop",
+      "reason": "flattened: the schema thread_node has no children member"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].addr",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/addr"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].worker",
+      "transform": "rename",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/worker_ref"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].status",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/status"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].attention",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/attention"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].model",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/model"
+      },
+      "template": "{alias} \u00b7 {variant}",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].branch",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/branch"
+      },
+      "wrap_source": "sandbox",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].last_meaningful_change",
+      "transform": "num",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/last_meaningful_change"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].health",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/health"
+      },
+      "templates_by": "code",
+      "templates": {
+        "on_track": "on track",
+        "possible_stall": "possible stall \u00b7 {minutes} min without progress",
+        "unknown_telemetry_stale": "unknown \u00b7 telemetry stale",
+        "idle": "idle",
+        "exited": "exited with code {exit_code}",
+        "offline": "offline"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].grants[0]",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/grants/0"
+      },
+      "template": "{kind}:{name}"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].threads[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/threads/0/thread_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].threads[0].label",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/threads/0"
+      },
+      "fixed": "#main",
+      "when": {
+        "kind": "main"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].threads[0].unread",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/2/threads/0/unread"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[2].threads[0].children",
+      "transform": "drop",
+      "reason": "flattened: the schema thread_node has no children member"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].addr",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/addr"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].worker",
+      "transform": "rename",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/worker_ref"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].status",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/status"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].attention",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/attention"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].model",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/model"
+      },
+      "template": "{alias} \u00b7 {variant}",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].branch",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/branch"
+      },
+      "wrap_source": "sandbox",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].last_meaningful_change",
+      "transform": "num",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/last_meaningful_change"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].health",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/health"
+      },
+      "templates_by": "code",
+      "templates": {
+        "on_track": "on track",
+        "possible_stall": "possible stall \u00b7 {minutes} min without progress",
+        "unknown_telemetry_stale": "unknown \u00b7 telemetry stale",
+        "idle": "idle",
+        "exited": "exited with code {exit_code}",
+        "offline": "offline"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].grants[0]",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/grants/0"
+      },
+      "template": "{kind}:{name}"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].grants[1]",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/grants/1"
+      },
+      "template": "{kind}:{name}"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].threads[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/threads/0/thread_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].threads[0].label",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/threads/0"
+      },
+      "fixed": "#main",
+      "when": {
+        "kind": "main"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].threads[0].unread",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/3/threads/0/unread"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[0].sandboxes[3].threads[0].children",
+      "transform": "drop",
+      "reason": "flattened: the schema thread_node has no children member"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].label",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/label"
+      },
+      "wrap_source": "operator"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[0].addr",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/addr"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[0].worker",
+      "transform": "rename",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/worker_ref"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[0].status",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/status"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[0].attention",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/attention"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[0].model",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/model"
+      },
+      "template": "{alias} \u00b7 {variant}",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[0].branch",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/branch"
+      },
+      "wrap_source": "sandbox",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[0].last_meaningful_change",
+      "transform": "num",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/last_meaningful_change"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[0].health",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/health"
+      },
+      "templates_by": "code",
+      "templates": {
+        "on_track": "on track",
+        "possible_stall": "possible stall \u00b7 {minutes} min without progress",
+        "unknown_telemetry_stale": "unknown \u00b7 telemetry stale",
+        "idle": "idle",
+        "exited": "exited with code {exit_code}",
+        "offline": "offline"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[0].grants",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/grants"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[0].threads",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/threads"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].addr",
+      "transform": "drop",
+      "reason": "DP-36: the name breaks the address grammar; it moves to the hostile world (H06, H07); a synthetic addr is added"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].addr",
+      "transform": "add",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/1/addr"
+      },
+      "reason": "valid synthetic addr, recorded exception to the locked rendering"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].worker",
+      "transform": "rename",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/1/worker_ref"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].status",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/1/status"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].attention",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/1/attention"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].model",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/1/model"
+      },
+      "template": "{alias} \u00b7 {variant}",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].branch",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/1/branch"
+      },
+      "wrap_source": "sandbox",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].last_meaningful_change",
+      "transform": "num",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/1/last_meaningful_change"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].health",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/1/health"
+      },
+      "templates_by": "code",
+      "templates": {
+        "on_track": "on track",
+        "possible_stall": "possible stall \u00b7 {minutes} min without progress",
+        "unknown_telemetry_stale": "unknown \u00b7 telemetry stale",
+        "idle": "idle",
+        "exited": "exited with code {exit_code}",
+        "offline": "offline"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].grants",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/1/grants"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[1].sandboxes[1].threads",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/1/threads"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].label",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/label"
+      },
+      "wrap_source": "operator"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].addr",
+      "transform": "drop",
+      "reason": "DP-36: the name breaks the address grammar; it moves to the hostile world (H06, H07); a synthetic addr is added"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].addr",
+      "transform": "add",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/sandboxes/0/addr"
+      },
+      "reason": "valid synthetic addr, recorded exception to the locked rendering"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].worker",
+      "transform": "rename",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/sandboxes/0/worker_ref"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].status",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/sandboxes/0/status"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].attention",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/sandboxes/0/attention"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].model",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/sandboxes/0/model"
+      },
+      "template": "{alias} \u00b7 {variant}",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].branch",
+      "transform": "wrap",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/sandboxes/0/branch"
+      },
+      "wrap_source": "sandbox",
+      "absent_for": "\u2014"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].last_meaningful_change",
+      "transform": "num",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/sandboxes/0/last_meaningful_change"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].health",
+      "transform": "code",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/sandboxes/0/health"
+      },
+      "templates_by": "code",
+      "templates": {
+        "on_track": "on track",
+        "possible_stall": "possible stall \u00b7 {minutes} min without progress",
+        "unknown_telemetry_stale": "unknown \u00b7 telemetry stale",
+        "idle": "idle",
+        "exited": "exited with code {exit_code}",
+        "offline": "offline"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].grants",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/sandboxes/0/grants"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "projects[2].sandboxes[0].threads",
+      "transform": "keep",
+      "to": {
+        "file": "design/workspace.json",
+        "path": "/frames/query.workspace.tree/data/projects/2/sandboxes/0/threads"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.sandbox",
+      "transform": "keep",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/sandbox_addr"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.thread",
+      "transform": "code",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data"
+      },
+      "fixed": "#main",
+      "when": {
+        "thread_id": "t1"
+      },
+      "reason": "the main thread renders its own name"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/0/msg_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[0].badge",
+      "transform": "code",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/0"
+      },
+      "template_by": "badge",
+      "templates": {
+        "operator": "Operator",
+        "agent": "Agent",
+        "tool_call": "Tool call",
+        "orchestrator": "Orchestrator -o",
+        "tui_input": "TUI Input \u00b7 In-Sandbox",
+        "sandbox_local_unverified": "Sandbox-Local / Unverified"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[0].time",
+      "transform": "num",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/0/time"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[0].text",
+      "transform": "wrap",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/0/body"
+      },
+      "wrap_source": "operator"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[1].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/1/msg_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[1].badge",
+      "transform": "code",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/1"
+      },
+      "template_by": "badge",
+      "templates": {
+        "operator": "Operator",
+        "agent": "Agent",
+        "tool_call": "Tool call",
+        "orchestrator": "Orchestrator -o",
+        "tui_input": "TUI Input \u00b7 In-Sandbox",
+        "sandbox_local_unverified": "Sandbox-Local / Unverified"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[1].time",
+      "transform": "num",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/1/time"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[1].text",
+      "transform": "wrap",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/1/body"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[2].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/2/msg_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[2].badge",
+      "transform": "code",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/2"
+      },
+      "template_by": "badge",
+      "templates": {
+        "operator": "Operator",
+        "agent": "Agent",
+        "tool_call": "Tool call",
+        "orchestrator": "Orchestrator -o",
+        "tui_input": "TUI Input \u00b7 In-Sandbox",
+        "sandbox_local_unverified": "Sandbox-Local / Unverified"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[2].time",
+      "transform": "num",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/2/time"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[2].tool",
+      "transform": "wrap",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/2/tool"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[2].summary",
+      "transform": "wrap",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/2/summary"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[2].collapsed",
+      "transform": "keep",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/2/collapsed"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[3].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/3/msg_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[3].badge",
+      "transform": "code",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/3"
+      },
+      "template_by": "badge",
+      "templates": {
+        "operator": "Operator",
+        "agent": "Agent",
+        "tool_call": "Tool call",
+        "orchestrator": "Orchestrator -o",
+        "tui_input": "TUI Input \u00b7 In-Sandbox",
+        "sandbox_local_unverified": "Sandbox-Local / Unverified"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[3].time",
+      "transform": "num",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/3/time"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[3].text",
+      "transform": "wrap",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/3/body"
+      },
+      "wrap_source": "orchestrator"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[4].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/4/msg_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[4].badge",
+      "transform": "code",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/4"
+      },
+      "fixed": "Peer: gpu-box / bench-runner",
+      "when": {
+        "badge": "peer"
+      },
+      "template": "Peer: {sender}"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[4].time",
+      "transform": "num",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/4/time"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[4].text",
+      "transform": "wrap",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/4/body"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[5].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/5/msg_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[5].badge",
+      "transform": "code",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/5"
+      },
+      "template_by": "badge",
+      "templates": {
+        "operator": "Operator",
+        "agent": "Agent",
+        "tool_call": "Tool call",
+        "orchestrator": "Orchestrator -o",
+        "tui_input": "TUI Input \u00b7 In-Sandbox",
+        "sandbox_local_unverified": "Sandbox-Local / Unverified"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[5].time",
+      "transform": "num",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/5/time"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[5].text",
+      "transform": "wrap",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/5/body"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[6].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/6/msg_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[6].badge",
+      "transform": "code",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/6"
+      },
+      "template_by": "badge",
+      "templates": {
+        "operator": "Operator",
+        "agent": "Agent",
+        "tool_call": "Tool call",
+        "orchestrator": "Orchestrator -o",
+        "tui_input": "TUI Input \u00b7 In-Sandbox",
+        "sandbox_local_unverified": "Sandbox-Local / Unverified"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[6].time",
+      "transform": "num",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/6/time"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[6].text",
+      "transform": "wrap",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/6/body"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[7].id",
+      "transform": "keep",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/7/msg_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[7].badge",
+      "transform": "code",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/7"
+      },
+      "template_by": "badge",
+      "templates": {
+        "operator": "Operator",
+        "agent": "Agent",
+        "tool_call": "Tool call",
+        "orchestrator": "Orchestrator -o",
+        "tui_input": "TUI Input \u00b7 In-Sandbox",
+        "sandbox_local_unverified": "Sandbox-Local / Unverified"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[7].time",
+      "transform": "num",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/7/time"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.messages[7].text",
+      "transform": "wrap",
+      "to": {
+        "file": "design/thread.feat-dashboard.main.json",
+        "path": "/frames/query.thread.events:feat-dashboard:t1/data/entries/7/body"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.composer_targets[0]",
+      "transform": "code",
+      "to": {
+        "file": "design/composer-targets.json",
+        "path": "/frames/query.targets.list/data/targets/0"
+      },
+      "template": "{addr}"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.composer_targets[1]",
+      "transform": "code",
+      "to": {
+        "file": "design/composer-targets.json",
+        "path": "/frames/query.targets.list/data/targets/1"
+      },
+      "template": "{addr}"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.composer_targets[2]",
+      "transform": "code",
+      "to": {
+        "file": "design/composer-targets.json",
+        "path": "/frames/query.targets.list/data/targets/2"
+      },
+      "template": "{addr}"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.composer_targets[3]",
+      "transform": "code",
+      "to": {
+        "file": "design/composer-targets.json",
+        "path": "/frames/query.targets.list/data/targets/3"
+      },
+      "template": "{addr}"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.composer_targets[4]",
+      "transform": "code",
+      "to": {
+        "file": "design/composer-targets.json",
+        "path": "/frames/query.targets.list/data/targets/4"
+      },
+      "template": "{addr}"
+    },
+    {
+      "source_file": "design",
+      "source": "thread_example.composer_targets[5]",
+      "transform": "code",
+      "to": {
+        "file": "design/composer-targets.json",
+        "path": "/frames/query.targets.list/data/targets/5"
+      },
+      "fixed": "-o",
+      "when": {
+        "kind": "orchestrator"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].request_id",
+      "transform": "keep",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/request_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].revision",
+      "transform": "keep",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/revision"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].kind",
+      "transform": "code",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data"
+      },
+      "template_by": "kind",
+      "templates": {
+        "paid_fallback_grant": "PaidFallbackGrant",
+        "sandbox_launch_plan": "Sandbox launch plan",
+        "prd_human_review": "PRD Human review",
+        "captain_hold": "captain_hold",
+        "stuck_lane_escalation": "Stuck-lane escalation"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].requested_by",
+      "transform": "code",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data"
+      },
+      "template_by": "requester_role",
+      "templates": {
+        "orchestrator": "-o"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].target",
+      "transform": "keep",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/pin/target"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].operation",
+      "transform": "wrap",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/intent"
+      },
+      "wrap_source": "orchestrator",
+      "reason": "the schema carries the operation sentence as the Authored intent, not as a code with parameters (listed contradiction)"
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].scope.allowed_models",
+      "transform": "keep",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/scope/allowed_models"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].scope.max_spend_usd",
+      "transform": "num",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/scope/max_spend_microusd"
+      },
+      "scale": 1000000,
+      "reason": "R6: money is micro-USD"
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].scope.max_concurrent",
+      "transform": "keep",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/scope/max_concurrent"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].expires_at",
+      "transform": "num",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/expires_at_ms"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].security_delta[0]",
+      "transform": "code",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/kind_body/security_delta/0"
+      },
+      "template_by": "code",
+      "templates": {
+        "new_paid_route": "new paid route",
+        "spend_cap": "spend up to ${max_spend_microusd|usd}",
+        "new_sandbox": "new sandbox",
+        "browser_capability": "browser capability"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0].security_delta[1]",
+      "transform": "code",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/kind_body/security_delta/1"
+      },
+      "template_by": "code",
+      "templates": {
+        "new_paid_route": "new paid route",
+        "spend_cap": "spend up to ${max_spend_microusd|usd}",
+        "new_sandbox": "new sandbox",
+        "browser_capability": "browser capability"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[0]",
+      "transform": "add",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-7f3c/data/digest"
+      },
+      "reason": "digest and target_kind are added (placeholder digest, DP-47)"
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].request_id",
+      "transform": "keep",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data/request_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].revision",
+      "transform": "keep",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data/revision"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].kind",
+      "transform": "code",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data"
+      },
+      "template_by": "kind",
+      "templates": {
+        "paid_fallback_grant": "PaidFallbackGrant",
+        "sandbox_launch_plan": "Sandbox launch plan",
+        "prd_human_review": "PRD Human review",
+        "captain_hold": "captain_hold",
+        "stuck_lane_escalation": "Stuck-lane escalation"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].requested_by",
+      "transform": "code",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data"
+      },
+      "template_by": "requester_role",
+      "templates": {
+        "orchestrator": "-o"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].target",
+      "transform": "keep",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data/pin/target"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].operation",
+      "transform": "wrap",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data/intent"
+      },
+      "wrap_source": "orchestrator",
+      "reason": "the schema carries the operation sentence as the Authored intent, not as a code with parameters (listed contradiction)"
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].scope.capabilities",
+      "transform": "keep",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data/scope/capabilities"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].scope.model",
+      "transform": "code",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data/scope/model"
+      },
+      "template": "{alias} \u00b7 {variant}"
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].expires_at",
+      "transform": "num",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data/expires_at_ms"
+      },
+      "as": "epoch_ms"
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].security_delta[0]",
+      "transform": "code",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data/kind_body/security_delta/0"
+      },
+      "template_by": "code",
+      "templates": {
+        "new_paid_route": "new paid route",
+        "spend_cap": "spend up to ${max_spend_microusd|usd}",
+        "new_sandbox": "new sandbox",
+        "browser_capability": "browser capability"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1].security_delta[1]",
+      "transform": "code",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data/kind_body/security_delta/1"
+      },
+      "template_by": "code",
+      "templates": {
+        "new_paid_route": "new paid route",
+        "spend_cap": "spend up to ${max_spend_microusd|usd}",
+        "new_sandbox": "new sandbox",
+        "browser_capability": "browser capability"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "approval_inbox[1]",
+      "transform": "add",
+      "to": {
+        "file": "design/approvals.json",
+        "path": "/frames/query.approval.get:apr-a91d/data/digest"
+      },
+      "reason": "digest and target_kind are added (placeholder digest, DP-47)"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[0].item_id",
+      "transform": "keep",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-1/data/item_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[0].kind",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-1/data"
+      },
+      "template_by": "kind",
+      "templates": {
+        "paid_fallback_grant": "PaidFallbackGrant",
+        "sandbox_launch_plan": "Sandbox launch plan",
+        "prd_human_review": "PRD Human review",
+        "captain_hold": "captain_hold",
+        "stuck_lane_escalation": "Stuck-lane escalation"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[0].severity",
+      "transform": "keep",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-1/data/severity"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[0].title",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-1/data/text_template"
+      },
+      "template": "{prd_id} ready for human review"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[0].summary",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-1/data/text_template"
+      },
+      "template": "All checkboxes complete except Human review. Commit {commit|short7}.",
+      "reason": "the locked text prints a 7 character commit; the wire carries the whole object id"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[0].actions[0]",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-1/data/actions/0"
+      },
+      "template_by": "kind",
+      "templates": {
+        "mark_reviewed": "Mark reviewed",
+        "request_changes": "Request changes",
+        "snooze": "Snooze",
+        "navigate": "Open thread",
+        "dismiss": "Dismiss"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[0].actions[1]",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-1/data/actions/1"
+      },
+      "template_by": "kind",
+      "templates": {
+        "mark_reviewed": "Mark reviewed",
+        "request_changes": "Request changes",
+        "snooze": "Snooze",
+        "navigate": "Open thread",
+        "dismiss": "Dismiss"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[0].actions[2]",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-1/data/actions/2"
+      },
+      "template_by": "kind",
+      "templates": {
+        "mark_reviewed": "Mark reviewed",
+        "request_changes": "Request changes",
+        "snooze": "Snooze",
+        "navigate": "Open thread",
+        "dismiss": "Dismiss"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[0]",
+      "transform": "add",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-1/data/item_revision"
+      },
+      "reason": "item_revision, status, source_kind, lane_paused added; gate leaves add gate_kind and a placeholder content_digest; an advisory has neither"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[1].item_id",
+      "transform": "keep",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-2/data/item_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[1].kind",
+      "transform": "drop",
+      "reason": "PENDING(design-advisory-leaf): the -o advisory leaf has its own kind advisory; captain_hold is a host gate kind",
+      "pending": "design-advisory-leaf"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[1].severity",
+      "transform": "keep",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-2/data/severity"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[1].title",
+      "transform": "wrap",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-2/data/title"
+      },
+      "wrap_source": "orchestrator"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[1].summary",
+      "transform": "wrap",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-2/data/summary_md"
+      },
+      "wrap_source": "orchestrator"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[1].actions[0]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-2/data/evidence/0"
+      },
+      "wrap_source": "orchestrator",
+      "pending": "design-advisory-leaf",
+      "reason": "PENDING(design-advisory-leaf): the advisory leaf has no choose_option, so the option text is an evidence line"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[1].actions[1]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-2/data/evidence/1"
+      },
+      "wrap_source": "orchestrator",
+      "pending": "design-advisory-leaf",
+      "reason": "PENDING(design-advisory-leaf): the advisory leaf has no choose_option, so the option text is an evidence line"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[1].actions[2]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-2/data/evidence/2"
+      },
+      "wrap_source": "orchestrator",
+      "pending": "design-advisory-leaf",
+      "reason": "PENDING(design-advisory-leaf): the advisory leaf has no choose_option, so the option text is an evidence line"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[1]",
+      "transform": "add",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-2/data/item_revision"
+      },
+      "reason": "item_revision, status, source_kind, lane_paused added; gate leaves add gate_kind and a placeholder content_digest; an advisory has neither"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[2].item_id",
+      "transform": "keep",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-3/data/item_id"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[2].kind",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-3/data"
+      },
+      "template_by": "kind",
+      "templates": {
+        "paid_fallback_grant": "PaidFallbackGrant",
+        "sandbox_launch_plan": "Sandbox launch plan",
+        "prd_human_review": "PRD Human review",
+        "captain_hold": "captain_hold",
+        "stuck_lane_escalation": "Stuck-lane escalation"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[2].severity",
+      "transform": "keep",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-3/data/severity"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[2].title",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-3/data/text_template"
+      },
+      "template": "{subject}: no progress after {nudges} nudges"
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[2].summary",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-3/data/text_template"
+      },
+      "template": "Last meaningful change {minutes} min ago. Suggested check: {suggested_check:suggested_check}."
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[2].actions[0]",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-3/data/actions/0"
+      },
+      "template_by": "kind",
+      "templates": {
+        "mark_reviewed": "Mark reviewed",
+        "request_changes": "Request changes",
+        "snooze": "Snooze {minutes} min",
+        "navigate": "Open thread",
+        "dismiss": "Dismiss"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[2].actions[1]",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-3/data/actions/1"
+      },
+      "template_by": "kind",
+      "templates": {
+        "mark_reviewed": "Mark reviewed",
+        "request_changes": "Request changes",
+        "snooze": "Snooze {minutes} min",
+        "navigate": "Open thread",
+        "dismiss": "Dismiss"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[2].actions[2]",
+      "transform": "code",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-3/data/actions/2"
+      },
+      "template_by": "kind",
+      "templates": {
+        "mark_reviewed": "Mark reviewed",
+        "request_changes": "Request changes",
+        "snooze": "Snooze {minutes} min",
+        "navigate": "Open thread",
+        "dismiss": "Dismiss"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "human_inbox[2]",
+      "transform": "add",
+      "to": {
+        "file": "design/human-inbox.json",
+        "path": "/frames/query.inbox.get:hi-3/data/item_revision"
+      },
+      "reason": "item_revision, status, source_kind, lane_paused added; gate leaves add gate_kind and a placeholder content_digest; an advisory has neither"
+    },
+    {
+      "source_file": "design",
+      "source": "diff_example.file",
+      "transform": "keep",
+      "to": {
+        "file": "design/diff.json",
+        "path": "/diff/file"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "diff_example.added",
+      "transform": "num",
+      "to": {
+        "file": "design/diff.json",
+        "path": "/diff/added"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "diff_example.removed",
+      "transform": "num",
+      "to": {
+        "file": "design/diff.json",
+        "path": "/diff/removed"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "diff_example.hunks[0].header",
+      "transform": "wrap",
+      "to": {
+        "file": "design/diff.json",
+        "path": "/diff/hunks/0/header"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "diff_example.hunks[0].lines[0]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/diff.json",
+        "path": "/diff/hunks/0/lines/0"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "diff_example.hunks[0].lines[1]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/diff.json",
+        "path": "/diff/hunks/0/lines/1"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "diff_example.hunks[0].lines[2]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/diff.json",
+        "path": "/diff/hunks/0/lines/2"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "diff_example.hunks[0].lines[3]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/diff.json",
+        "path": "/diff/hunks/0/lines/3"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "diff_example.hunks[0].lines[4]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/diff.json",
+        "path": "/diff/hunks/0/lines/4"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "diff_example.hunks[0].lines[5]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/diff.json",
+        "path": "/diff/hunks/0/lines/5"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[0].kind",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:1/data/surface/kind"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[0].provenance",
+      "transform": "drop",
+      "reason": "derived from the added owner_kind"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[0].title",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:1/data/surface/title"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[0].status",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:1/data/surface/status"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[0].detail",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:1/data/surface/detail"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[1].kind",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:2/data/surface/kind"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[1].provenance",
+      "transform": "drop",
+      "reason": "derived from the added owner_kind"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[1].label",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:2/data/surface/label"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[1].value",
+      "transform": "code",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:2/data/surface"
+      },
+      "template": "{value} / {of}"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[2].kind",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:3/data/surface/kind"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[2].provenance",
+      "transform": "drop",
+      "reason": "derived from the added owner_kind"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[2].rows[0][0]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:3/data/surface/rows/0/key"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[2].rows[0][1]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:3/data/surface/rows/0/value"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[2].rows[1][0]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:3/data/surface/rows/1/key"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[2].rows[1][1]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:3/data/surface/rows/1/value"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[2].rows[2][0]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:3/data/surface/rows/2/key"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[2].rows[2][1]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:3/data/surface/rows/2/value"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[3].kind",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:4/data/surface/kind"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[3].provenance",
+      "transform": "drop",
+      "reason": "derived from the added owner_kind"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[3].lanes[0].lane",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:4/data/surface/lanes/0/lane_ref"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[3].lanes[0].state",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:4/data/surface/lanes/0/state"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[3].lanes[1].lane",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:4/data/surface/lanes/1/lane_ref"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[3].lanes[1].state",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:4/data/surface/lanes/1/state"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[3].lanes[2].lane",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:4/data/surface/lanes/2/lane_ref"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[3].lanes[2].state",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:4/data/surface/lanes/2/state"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[4].kind",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:5/data/surface/kind"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[4].provenance",
+      "transform": "drop",
+      "reason": "derived from the added owner_kind"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[4].events[0][0]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:5/data/surface/events/0/at"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[4].events[0][1]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:5/data/surface/events/0/text"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[4].events[1][0]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:5/data/surface/events/1/at"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[4].events[1][1]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:5/data/surface/events/1/text"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[4].events[2][0]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:5/data/surface/events/2/at"
+      },
+      "as": "clock_hhmm"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[4].events[2][1]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:5/data/surface/events/2/text"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[5].kind",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:6/data/surface/kind"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[5].provenance",
+      "transform": "drop",
+      "reason": "derived from the added owner_kind"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[5].title",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:6/data/surface/title"
+      },
+      "wrap_source": "orchestrator"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[5].items[0][0]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:6/data/surface/items/0/text"
+      },
+      "wrap_source": "orchestrator"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[5].items[0][1]",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:6/data/surface/items/0/done"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[5].items[1][0]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:6/data/surface/items/1/text"
+      },
+      "wrap_source": "orchestrator"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[5].items[1][1]",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:6/data/surface/items/1/done"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[5].items[2][0]",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:6/data/surface/items/2/text"
+      },
+      "wrap_source": "orchestrator"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[5].items[2][1]",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:6/data/surface/items/2/done"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].kind",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/kind"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].provenance",
+      "transform": "drop",
+      "reason": "derived from the added owner_kind"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].label",
+      "transform": "wrap",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/label"
+      },
+      "wrap_source": "builtin"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].values[0]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/values/0"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].values[1]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/values/1"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].values[2]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/values/2"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].values[3]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/values/3"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].values[4]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/values/4"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].values[5]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/values/5"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].values[6]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/values/6"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].values[7]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/values/7"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].values[8]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/values/8"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[6].values[9]",
+      "transform": "num",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:7/data/surface/values/9"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[7].kind",
+      "transform": "keep",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:8/data/surface/kind"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[7].provenance",
+      "transform": "drop",
+      "reason": "derived from the added owner_kind"
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[7].chips[0]",
+      "transform": "code",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:8/data/surface/chips/0"
+      },
+      "template_by": "chip_kind",
+      "templates": {
+        "open_thread": "Open thread",
+        "open_diff": "Open diff",
+        "open_inbox_item": "Open inbox item"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[7].chips[1]",
+      "transform": "code",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:8/data/surface/chips/1"
+      },
+      "template_by": "chip_kind",
+      "templates": {
+        "open_thread": "Open thread",
+        "open_diff": "Open diff",
+        "open_inbox_item": "Open inbox item"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "workflow_surfaces[7].chips[2]",
+      "transform": "code",
+      "to": {
+        "file": "design/surfaces.catalog.json",
+        "path": "/frames/query.run.surfaces:wf-0192:8/data/surface/chips/2"
+      },
+      "template_by": "chip_kind",
+      "templates": {
+        "open_thread": "Open thread",
+        "open_diff": "Open diff",
+        "open_inbox_item": "Open inbox item"
+      }
+    },
+    {
+      "source_file": "design",
+      "source": "hostile_strings[0]",
+      "transform": "keep",
+      "to": {
+        "file": "hostile/strings.json",
+        "path": "/strings/0/text"
+      },
+      "catalogue_id": "H01"
+    },
+    {
+      "source_file": "design",
+      "source": "hostile_strings[1]",
+      "transform": "keep",
+      "to": {
+        "file": "hostile/strings.json",
+        "path": "/strings/1/text"
+      },
+      "catalogue_id": "H02"
+    },
+    {
+      "source_file": "design",
+      "source": "hostile_strings[2]",
+      "transform": "keep",
+      "to": {
+        "file": "hostile/strings.json",
+        "path": "/strings/2/text"
+      },
+      "catalogue_id": "H03"
+    },
+    {
+      "source_file": "design",
+      "source": "hostile_strings[3]",
+      "transform": "keep",
+      "to": {
+        "file": "hostile/strings.json",
+        "path": "/strings/3/text"
+      },
+      "catalogue_id": "H04"
+    },
+    {
+      "source_file": "design",
+      "source": "hostile_strings[4]",
+      "transform": "keep",
+      "to": {
+        "file": "hostile/strings.json",
+        "path": "/strings/4/text"
+      },
+      "catalogue_id": "H05"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().version",
+      "transform": "drop",
+      "reason": "the contract id replaces it"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().read_session_id",
+      "transform": "drop",
+      "reason": "the session echo is in the envelope; fixture session ids are in session/"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().session_generation",
+      "transform": "drop",
+      "reason": "the session echo is in the envelope"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/id"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].label",
+      "transform": "wrap",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/label"
+      },
+      "wrap_source": "operator"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/id"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].label",
+      "transform": "drop",
+      "reason": "the schema sandbox_summary has no label member (listed contradiction)"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].status",
+      "transform": "keep",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/status"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/0/thread_id"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[0].label",
+      "transform": "wrap",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/0/title"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[0].mailbox[0].text",
+      "transform": "wrap",
+      "to": {
+        "file": "mini/thread.synthetic-thread-1.json",
+        "path": "/frames/query.thread.events:synthetic-sandbox-1:synthetic-thread-1/data/entries/0/body"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[0].provenance[0].text",
+      "transform": "wrap",
+      "to": {
+        "file": "mini/thread.synthetic-thread-1.json",
+        "path": "/frames/query.thread.events:synthetic-sandbox-1:synthetic-thread-1/data/entries/1/body"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[0].provenance[0].label",
+      "transform": "drop",
+      "reason": "a free-text label on the wire is a host-voice slot"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[0].events[0].text",
+      "transform": "wrap",
+      "to": {
+        "file": "mini/thread.synthetic-thread-1.json",
+        "path": "/frames/query.thread.events:synthetic-sandbox-1:synthetic-thread-1/data/entries/2/body"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[0].events[0].label",
+      "transform": "drop",
+      "reason": "a free-text label on the wire is a host-voice slot"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[1].id",
+      "transform": "keep",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/1/thread_id"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[1].label",
+      "transform": "wrap",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/0/sandboxes/0/threads/1/title"
+      },
+      "wrap_source": "sandbox"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[1].mailbox",
+      "transform": "keep",
+      "reason": "an empty list has no entry"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[1].provenance",
+      "transform": "keep",
+      "reason": "an empty list has no entry"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[0].sandboxes[0].threads[1].events",
+      "transform": "keep",
+      "reason": "an empty list has no entry"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[1].id",
+      "transform": "keep",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/id"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[1].label",
+      "transform": "wrap",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/label"
+      },
+      "wrap_source": "operator"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[1].sandboxes[0].id",
+      "transform": "keep",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/id"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[1].sandboxes[0].label",
+      "transform": "drop",
+      "reason": "the schema sandbox_summary has no label member (listed contradiction)"
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[1].sandboxes[0].status",
+      "transform": "keep",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/status"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "snapshot().projects[1].sandboxes[0].threads",
+      "transform": "keep",
+      "to": {
+        "file": "mini/workspace.gen1.json",
+        "path": "/frames/query.workspace.tree/data/projects/1/sandboxes/0/threads"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "session(g, ttl).read_session_id",
+      "transform": "drop",
+      "reason": "replaced by the file canary (R7): a 32 character [a-z2-7] value is a valid read_session_id"
+    },
+    {
+      "source_file": "ws",
+      "source": "session(g, ttl).session_generation",
+      "transform": "keep",
+      "to": {
+        "file": "session/session.gen1.json",
+        "path": "/session/session_generation"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "session(g, ttl).csrf_token",
+      "transform": "keep",
+      "to": {
+        "file": "session/session.gen1.json",
+        "path": "/session/csrf_token"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "session(g, ttl).expires_in_ms",
+      "transform": "keep",
+      "to": {
+        "file": "session/session.gen1.json",
+        "path": "/session/expires_in_ms"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "fixtureCode",
+      "transform": "keep",
+      "to": {
+        "file": "session/auth.json",
+        "path": "/auth/code"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "literalText",
+      "transform": "keep",
+      "to": {
+        "file": "hostile/strings.json",
+        "path": "/strings/10/text",
+        "catalogue_id": "H12"
+      }
+    },
+    {
+      "source_file": "ws",
+      "source": "mutators",
+      "transform": "drop",
+      "reason": "test mutators become mini/replace-sandbox.json, replace-project.json and negative/ files (code to data)"
+    },
+    {
+      "source_file": "ws",
+      "source": "bootstrap.html",
+      "transform": "drop",
+      "reason": "left in the spike: it fixtures scripts/csp.mjs over HTML bytes, a foundation-lane check (3.2)"
+    },
+    {
+      "source_file": "ws",
+      "source": "csp-manifest.json",
+      "transform": "drop",
+      "reason": "left in the spike (3.2)"
+    }
+  ]
+}

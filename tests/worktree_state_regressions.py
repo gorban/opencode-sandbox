@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix='oc-wt-host-') as temp:
     (state / 'worktrees').symlink_to(sb, target_is_directory=True)
     start = s.index('# Serialize worktree selection') if '# Serialize worktree selection' in s else s.index('# Serialize each instance')
     if '# Serialize worktree selection' in s:
-        end = s.index('release_worktree_lock', start) + len('release_worktree_lock')
+        end = s.index('# New worktree/directory entries', start)
     else: end = s.index('exec {wt_fd}>&-', start) + len('exec {wt_fd}>&-')
     functions = '\n'.join(func(n) for n in ('trusted_path', 'trusted_dir'))
     for name in ('trusted_file', 'worktree_state', 'acquire_guard', 'release_worktree_lock'):
@@ -35,6 +35,7 @@ with tempfile.TemporaryDirectory(prefix='oc-wt-host-') as temp:
 CALLER_PWD=/; CALLER_PHYSICAL=/; CWD_ARG=x; WT_ARG=; WT_REPO=; WT_BRANCH=; CWD=x
 in_sb() { [[ $1/ == "$sb_real"/* ]]; }; die() { echo "$*" >&2; exit 2; }
 valid_relpath() { return 0; }; init_sandbox_tree() { :; }
+recovery_state() { :; }
 ''' + functions + '\n' + s[start:end]
     env = {**os.environ, 'TEST_SB': str(sb), 'TEST_STATE': str(state), 'TEST_REPO': str(repo)}
     result = sh(body, t, env)

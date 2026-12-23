@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
@@ -27,9 +28,15 @@ from unittest.mock import MagicMock, call, patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
 
-from oc_openai.session_broker import SessionBroker
+from oc_openai.session_broker import SessionBroker, SessionPolicy
 from oc_openai.session_protocol import ReasoningVault, SessionStreamProjector, StreamAborted, encode_chunk
+from oc_providers.catalog import plan_interactive_launch
+from oc_providers.config import LaunchDefaults, ProviderConfig
+from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
 import stock_worker_tools_capture as capture_fixture
+import stock_worker_tools_guest as guest_fixture
+import stock_worker_tools_history as history_fixture
+import stock_worker_tools_projection as projection_fixture
 from stock_worker_tools_capture import AUTHORITY, Observer, Terminal, WireHandler, await_idle, capture, verify_scope
 from stock_worker_tools_history import CaptureDate, digest, stock_history, upstream_body
 from stock_worker_tools_stream import project_stream, scripted_response
@@ -44,6 +51,201 @@ from stock_worker_tools_protocol import (
     LABEL, MODEL, PROMPT, PROVIDER, REFUSED_FILE, TITLE, TITLE_PROMPT, TOOL_NAMES, FixtureMismatch, ToolScript, call_id,
     expected_result, refused_events, response_events,
 )
+
+from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
+    return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
+
+
+class SealedGuestInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.sealed = {"containers": ["devbox"], "images": ["base"], "networks": ["podman"],
+                       "secrets": [], "pods": [], "volumes": []}
+        self.warm = {**self.sealed, "containers": ["browser", "devbox", "infra"], "pods": ["support"],
+                     "volumes": ["oc-chrome", "oc-openai-home"]}
+        self.seeded = {**self.warm, "volumes": ["oc-chrome", "oc-home", "oc-openai-home"]}
+        self.current = self.sealed
+        self.phases = []
+        self.marker_checks = 0
+        self.drift = ""
+
+    def launch(self, state, case, verify_active=None, *, verify_inventory):
+        self.phases.append(case)
+        if case == "tools" or (case == "decline" and self.drift == "decline"):
+            self.current = self.warm
+        if case == "hosted" and self.drift == "warm":
+            self.current = self.sealed
+        verify_inventory()
+        if case == "held" and self.drift == "final":
+            self.current = self.sealed
+
+    def inventory(self, podman, uid):
+        return self.current
+
+    def inspect_support(self, *args):
+        if args == ("volume", "create", "--label", "oc.sandbox=1", "--label", "oc.instance=shared", "oc-home"):
+            self.phases.append("volume-create")
+            self.current = self.seeded
+            return SimpleNamespace(stdout=b"oc-home\n")
+        self.assertEqual(args, ("pod", "inspect", "support"))
+        self.phases.append("support")
+        result = {"Name": "oc", "InfraContainerID": "infra", "Containers": [
+            {"Id": "infra"}, {"Id": "browser", "Name": "oc-chromium"},
+        ]}
+        return SimpleNamespace(stdout=json.dumps(result))
+
+    def seed_marker(self):
+        self.phases.append("seed")
+        return "marker"
+
+    def verify_marker(self, identity):
+        self.assertEqual(identity, "marker")
+        self.marker_checks += 1
+        if (self.drift, self.marker_checks) in {("marker", 2), ("final-marker", 11)}:
+            raise FixtureMismatch("The synthetic legacy marker changed")
+
+    def run_guest(self):
+        output = StringIO()
+        state = SimpleNamespace(uid=os.getuid(), source_sha256="source", projection_sha256="projection")
+        with (patch.object(sys, "argv", ["fixture"]), patch.object(sys, "stdout", output),
+              patch.object(guest_fixture, "capsule", return_value=state),
+              patch.object(guest_fixture, "verify", return_value={"inventory": self.sealed}),
+              patch.object(guest_fixture, "bootstrap"), patch.object(guest_fixture, "launch", self.launch),
+              patch.object(guest_fixture, "inventory", self.inventory),
+              patch.object(guest_fixture, "podman", self.inspect_support),
+              patch.object(guest_fixture, "seed_legacy_marker", self.seed_marker),
+              patch.object(guest_fixture, "verify_legacy_marker", self.verify_marker, create=True)):
+            guest_fixture.main()
+        return json.loads(output.getvalue())
+
+    def test_sealed_guest_decline_precedes_warm_setup_and_final_report(self):
+        result = self.run_guest()
+        self.assertEqual(self.phases, ["decline", "tools", "support", "support", "volume-create", "seed",
+                                      "hosted", "undeclared", "vault", "vault", "held"])
+        self.assertEqual(self.marker_checks, 11)
+        self.assertEqual(result["decline_inventory"], self.sealed)
+        self.assertEqual(result["inventory"], self.seeded)
+
+    def test_sealed_guest_decline_rejects_support_creation_before_tools(self):
+        self.drift = "decline"
+        with self.assertRaisesRegex(FixtureMismatch, "sealed inventory changed"):
+            self.run_guest()
+        self.assertEqual(self.phases, ["decline"])
+
+    def test_sealed_guest_warm_inventory_and_marker_drift_stop_success(self):
+        for drift, message in (("warm", "resource survived"), ("marker", "legacy marker changed"),
+                               ("final", "resource survived"), ("final-marker", "legacy marker changed")):
+            with self.subTest(drift=drift):
+                self.current = self.sealed
+                self.phases.clear()
+                self.marker_checks = 0
+                self.drift = drift
+                with self.assertRaisesRegex(FixtureMismatch, message):
+                    self.run_guest()
+                self.assertEqual(self.phases[-1], "held" if drift.startswith("final") else "hosted")
+
+
+class SealedGuestLegacyMarkerTests(unittest.TestCase):
+    def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        home = Path(scratch).resolve()
+        host_anchors = {(info.st_dev, info.st_ino) for info in (path.stat() for path in home.parents)}
+        self.real_fstat = os.fstat
+        self.walked = set()
+
+        def synthetic_anchors(fd):
+            info = self.real_fstat(fd)
+            if (info.st_dev, info.st_ino) in host_anchors:
+                return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino,
+                                       st_uid=0, st_mode=info.st_mode & ~0o022)
+            self.walked.add((info.st_dev, info.st_ino))
+            return info
+
+        # Model the sealed guest's protected ancestors outside the owned fixture.
+        # Directory traversal, ownership and file checks below this boundary use real metadata.
+        self.enterContext(patch.object(guest_fixture.os, "fstat", side_effect=synthetic_anchors))
+        self.storage = home / ".local/share/containers/storage"
+        self.mountpoint = self.storage / "volumes/oc-home/_data"
+        current = home
+        for part in self.mountpoint.relative_to(home).parts:
+            current /= part
+            current.mkdir(mode=0o700)
+        self.marker = self.mountpoint / "legacy-credential-marker"
+        self.enterContext(patch.object(guest_fixture, "TEST_HOME", home))
+        self.enterContext(patch.object(guest_fixture, "podman", self.inspect_volume))
+
+    def inspect_volume(self, *args):
+        self.assertEqual(args, ("volume", "inspect", "oc-home"))
+        return SimpleNamespace(stdout=json.dumps([{"Name": "oc-home", "Mountpoint": str(self.mountpoint)}]))
+
+    def test_sealed_guest_legacy_marker_rejects_unsafe_ancestor(self):
+        ancestor = self.mountpoint.parent
+        outside = self.storage / "target"
+        ancestor.rename(outside)
+        ancestor.symlink_to(outside)
+        with self.assertRaises(OSError):
+            guest_fixture.seed_legacy_marker()
+        self.assertFalse((outside / self.mountpoint.name / self.marker.name).exists())
+
+    def test_sealed_guest_legacy_marker_rejects_writable_volume_or_parent(self):
+        for directory in (self.mountpoint, self.mountpoint.parent):
+            with self.subTest(directory=directory.name):
+                self.walked.clear()
+                directory.chmod(0o770)
+                info = directory.stat()
+                with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
+                    guest_fixture.seed_legacy_marker()
+                self.assertIn((info.st_dev, info.st_ino), self.walked)
+                self.assertFalse(self.marker.exists())
+                directory.chmod(0o700)
+
+    def test_sealed_guest_legacy_volume_refuses_a_real_writable_host_ancestor(self):
+        public_tmp = Path("/tmp").resolve()
+        if not public_tmp.stat().st_mode & 0o022:
+            self.skipTest("The actual /tmp directory is protected")
+        with (tempfile.TemporaryDirectory(dir=public_tmp) as scratch,
+              patch.object(guest_fixture.os, "fstat", self.real_fstat)):
+            directory = Path(scratch)
+            with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
+                guest_fixture.open_legacy_volume(directory, os.getuid())
+
+    def test_sealed_guest_legacy_marker_rejects_wrong_owner(self):
+        target = self.mountpoint.stat()
+        fstat = os.fstat
+        rejected = []
+
+        def wrong_owner(fd):
+            info = fstat(fd)
+            if (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+                rejected.append(info.st_ino)
+                return SimpleNamespace(st_uid=target.st_uid + 1, st_mode=info.st_mode)
+            return info
+
+        with patch.object(guest_fixture.os, "fstat", side_effect=wrong_owner):
+            with self.assertRaisesRegex(FixtureMismatch, "unsafe directory"):
+                guest_fixture.seed_legacy_marker()
+        self.assertEqual(rejected, [target.st_ino])
+        self.assertFalse(self.marker.exists())
+
+    def test_sealed_guest_legacy_marker_rejects_changed_contents_and_mode(self):
+        identity = guest_fixture.seed_legacy_marker()
+        guest_fixture.verify_legacy_marker(identity)
+        self.marker.chmod(0o644)
+        with self.assertRaisesRegex(FixtureMismatch, "unsafe metadata"):
+            guest_fixture.verify_legacy_marker(identity)
+        self.marker.chmod(0o600)
+        self.marker.write_text("different")
+        with self.assertRaisesRegex(FixtureMismatch, "legacy marker changed"):
+            guest_fixture.verify_legacy_marker(identity)
+
+    def test_sealed_guest_legacy_marker_rejects_absence_and_replacement(self):
+        identity = guest_fixture.seed_legacy_marker()
+        self.marker.rename(self.marker.with_suffix(".original"))
+        with self.assertRaises(FileNotFoundError):
+            guest_fixture.verify_legacy_marker(identity)
+        guest_fixture.seed_legacy_marker()
+        with self.assertRaisesRegex(FixtureMismatch, "marker identity changed"):
+            guest_fixture.verify_legacy_marker(identity)
 
 
 class StockDateFenceTests(unittest.TestCase):
@@ -137,6 +339,77 @@ class StockDateFenceTests(unittest.TestCase):
             observer.dispatch(candidate, upstream_body(SimpleNamespace(body=candidate)))
             self.assertEqual(observer.upstream.instructions, [original.encode("utf-8")])
             self.assertEqual((len(observer.turns.records()), observer.upstream.writes), (1, 1))
+
+    def test_real_stock_config_matches_pinned_prompt_and_envelope_contract(self):
+        config = capture_fixture.stock_config()
+        self.assertEqual(config["model"], f"{PROVIDER}/{MODEL}")
+        provider = config["providers"][PROVIDER]
+        model = provider["models"][MODEL]
+        settings = provider["settings"]
+        expected_name = "GPT-6.2 Sol - harbor"
+        # Stock OpenCode embeds model["name"] verbatim on line 43 of instructions ("- Name: ...").
+        # If catalog formatting drifts from expected_name, _CHAT_INSTRUCTIONS must be re-pinned and re-captured.
+        self.assertEqual(model["name"], expected_name)
+        self.assertEqual(model["limit"]["output"], 16_384)
+        self.assertIs(model["capabilities"]["tools"], True)
+        self.assertIs(settings["store"], False)
+        self.assertEqual(settings["include"], ["reasoning.encrypted_content"])
+        self.assertEqual(
+            history_fixture._CHAT_INSTRUCTIONS,
+            "1bf0f0cc91bb7db9c7201e4d7b13d1ab71baa7add3042c847995133300aeeb48",
+        )
+
+    def test_single_digit_utc_dates_with_real_stock_config_name_stay_strictly_pinned(self):
+        config = capture_fixture.stock_config()
+        model_name = config["providers"][PROVIDER]["models"][MODEL]["name"]
+        prefix = (
+            "Measured preface\n"
+            "# Your Model\n"
+            f"- Name: {model_name}\n"
+            f"- Provider ID: {PROVIDER}\n"
+            f"- Model ID: {MODEL}\n"
+        )
+        tail = "\nMeasured tail\n"
+        reference = prefix + "Today's date: Sat Nov 28 2026" + tail
+        tools = [{"type": "function", "name": name, "parameters": {"properties": properties}}
+                 for name, properties in (("patch", {"patchText": {}}), ("read", {"path": {}}), ("shell", {}))]
+        body = {"model": MODEL, "input": [{"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": PROMPT}]}], "stream": True,
+                "store": False, "prompt_cache_key": "ses_capture", "max_output_tokens": 16_384,
+                "include": ["reasoning.encrypted_content"], "tools": tools}
+        cases = (
+            (date(2026, 12, 4), "Today's date: Fri Dec 04 2026",
+             ("Today's date: Fri Dec 4 2026", "Today's date: Fri Dec  4 2026", "Today's date: Thu Dec 04 2026")),
+            (date(2027, 1, 1), "Today's date: Fri Jan 01 2027",
+             ("Today's date: Fri Jan 1 2027", "Today's date: Fri Jan  1 2027", "Today's date: Thu Jan 01 2027")),
+        )
+        for day, expected_date_line, bad_date_lines in cases:
+            capture_date = CaptureDate(lambda d=day: d)
+            self.assertEqual(capture_date.clock_mode, "injected")
+            self.assertEqual(capture_date.line, expected_date_line.encode("ascii"))
+            original = prefix + expected_date_line + tail
+            bad_prompts = (
+                reference,
+                *(prefix + bad + tail for bad in bad_date_lines),
+                original.replace(f"- Name: {model_name}", f"- Name: {MODEL}"),
+                original.replace(f"- Name: {model_name}", "- Name: GPT-6.2 Sol"),
+            )
+            with self.subTest(day=day.isoformat()), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(capture_fixture, "PORT", 0), \
+                    patch.multiple("stock_worker_tools_history",
+                                   _CHAT_INSTRUCTIONS=hashlib.sha256(reference.encode()).hexdigest(),
+                                   _TOOL_DEFINITIONS={tool["name"]: digest(tool) for tool in tools}), \
+                    Observer("tools", Path(directory) / "exposure.sqlite", capture_date=capture_date) as observer:
+                for instructions in bad_prompts:
+                    with self.subTest(instructions=instructions), \
+                            self.assertRaisesRegex(FixtureMismatch, "inference envelope"):
+                        candidate = {**body, "instructions": instructions}
+                        observer.dispatch(candidate, upstream_body(SimpleNamespace(body=candidate)))
+                    self.assertEqual((observer.turns.records(), observer.upstream.writes), ([], 0))
+                candidate = {**body, "instructions": original}
+                observer.dispatch(candidate, upstream_body(SimpleNamespace(body=candidate)))
+                self.assertEqual(observer.upstream.instructions, [original.encode("utf-8")])
+                self.assertEqual((len(observer.turns.records()), observer.upstream.writes), (1, 1))
 
     def test_initial_clock_failure_precedes_scratch_and_child_authority(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(capture_fixture, "Observer") as observe, \
@@ -1610,6 +1883,66 @@ class CaptureGuardTests(unittest.TestCase):
 
 
 class DriverGuardTests(unittest.TestCase):
+    def test_measured_admission_supervisor_and_driver_have_distinct_exact_argv(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project = root / "measured"
+            project.mkdir()
+            proc = root / "proc/25"
+            proc.mkdir(parents=True)
+            python = Path(sys.executable)
+            (proc / "exe").symlink_to(python.resolve())
+            (proc / "cwd").symlink_to(project)
+            (proc / "status").write_text("Uid:\t1001\t1001\t1001\t1001\n")
+            supervisor = project / projection_fixture.SUPERVISOR
+            supervisor.write_text("measured supervisor")
+            driver = project / projection_fixture.LAUNCH_DRIVER
+            driver.parent.mkdir(parents=True)
+            driver.write_text("measured fixture driver")
+            state = SimpleNamespace(uid=1001, supervisor_sha256=projection_fixture.path_digest(supervisor),
+                                    driver_sha256=projection_fixture.path_digest(driver))
+
+            def argv(source, *arguments, executable=python):
+                (proc / "cmdline").write_bytes(b"\0".join((os.fsencode(executable), b"-IB", os.fsencode(source),
+                                                          *arguments, b"")))
+
+            with patch.multiple(
+                projection_fixture, PROJECTED_TREE=project, PYTHON=python, Path=lambda _: root / "proc",
+                checked_node=MagicMock(), process_start=lambda _: 9,
+            ):
+                argv(supervisor, b"--admission")
+                projection_fixture.verify_supervisor(25, 9, state)
+                for extra in ((), (b"--admission", b"--admission"), (b"--other",),
+                              (b"--other", b"--admission")):
+                    argv(supervisor, *extra)
+                    with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                        projection_fixture.verify_supervisor(25, 9, state)
+                argv(supervisor, b"--admission")
+                (proc / "cmdline").write_bytes((proc / "cmdline").read_bytes().removesuffix(b"\0"))
+                with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                    projection_fixture.verify_supervisor(25, 9, state)
+                for source, executable in ((driver, python), (supervisor, "/other/python3")):
+                    argv(source, b"--admission", executable=executable)
+                    with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                        projection_fixture.verify_supervisor(25, 9, state)
+                argv(supervisor, b"--admission")
+                for start, uid in ((8, 1001), (9, 1002)):
+                    refused = SimpleNamespace(uid=uid, supervisor_sha256=state.supervisor_sha256)
+                    with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                        projection_fixture.verify_supervisor(25, start, refused)
+                argv(driver)
+                projection_fixture.verify_process(25, 9, state, projection_fixture.LAUNCH_DRIVER,
+                                                  state.driver_sha256)
+                argv(driver, b"--admission")
+                with self.assertRaisesRegex(RuntimeError, "outside the measured"):
+                    projection_fixture.verify_process(25, 9, state, projection_fixture.LAUNCH_DRIVER,
+                                                      state.driver_sha256)
+
+    def test_measured_process_rejects_invalid_argument_types(self):
+        for arguments in ([b"--admission"], (b"",), ("--admission",), (b"--admission\0",)):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, "Invalid measured"):
+                projection_fixture.verify_process(25, 9, None, "unused", "unused", arguments=arguments)
+
     def test_foreground_wait_returns_the_matching_terminal_capture(self):
         term = Terminal(Path("/tmp/unopened"), {})
         expected = "Start interactive OpenCode session for instance 'default'? [y/N]"
@@ -1679,7 +2012,7 @@ class DriverGuardTests(unittest.TestCase):
         upstream = MagicMock(side_effect=AssertionError("Local model catalog must not dispatch upstream"))
         broker = SessionBroker(socket_path=root / "provider/provider.sock", relay_proof=proof,
                                worker_token="test-token", lease=lease, connection=support["_FakeConn"](upstream),
-                               binding=object(), models=(MODEL,), profile_label=LABEL)
+                               binding=object(), models=(MODEL,), profile_label=LABEL, policy=SessionPolicy(request_budget=_l1_test_budget()))
         broker.start()
         self.addCleanup(broker.close)
         # The earlier unframed probe closes regardless of whether the caller knows the actual proof.
@@ -1693,28 +2026,90 @@ class DriverGuardTests(unittest.TestCase):
         upstream.assert_not_called()
 
     def test_foreground_checks_complete_disclosure_before_sending_yes(self):
-        provider = (f"Provider openai/{LABEL} [{PROVIDER}]: auth=subscription, "
+        provider = (f"Provider {LABEL} [{PROVIDER}]: auth=subscription, "
                     f"policy=subscription (no verified spending ceiling) (models: {MODEL})")
         launch = (f"Initial active model: {PROVIDER}/{MODEL} | UI: OpenCode (default) | "
-                  "Workspace: /sandbox/construct")
+                  f"Workspace: automatic selection for {ascii(str(guest_fixture.PROJECTED_TREE))}")
         prompt = "Start interactive OpenCode session for instance 'default'? [y/N]"
         term = MagicMock()
-        for altered in (launch.replace(MODEL, MODEL + "-unexpected"), launch + "/unexpected"):
+        fallback = "No API-key fallback will be forwarded. Provider tokens stay on the workstation"
+        valid = (provider, launch, fallback, "behind isolated relays.", prompt)
+        for altered in (launch.replace(MODEL, MODEL + "-unexpected"), launch + "/unexpected",
+                        launch.replace("automatic selection for", "explicit selection for")):
             with self.subTest(altered=altered), patch("stock_worker_tools_guest.assert_no_slot") as no_slot:
                 term.await_screen.return_value = "\n".join(
-                    (provider, altered, "No API-key fallback will be forwarded.", prompt))
-                # Both prefixes matched the earlier launcher predicate.
+                    (provider, altered, fallback, prompt))
                 self.assertIn(f"Initial active model: {PROVIDER}/{MODEL}", altered)
-                self.assertIn("Workspace: /sandbox/construct", altered)
                 with self.assertRaisesRegex(FixtureMismatch, "differs from the approved launch"):
                     confirm_foreground(term, approve=True)
                 term.type_line.assert_not_called()
                 no_slot.assert_not_called()
-        term.await_screen.return_value = "\n".join((provider, launch, "No API-key fallback will be forwarded.", prompt))
+        for altered in (valid[:1] + valid[:1] + valid[1:],
+                        (launch, provider, *valid[2:]),
+                        (*valid[:-1], prompt, "Unexpected trailing text"),
+                        ("Excluded provider google/other", *valid),
+                        (provider, launch, prompt, fallback)):
+            with self.subTest(altered=altered), patch("stock_worker_tools_guest.assert_no_slot") as no_slot:
+                term.await_screen.return_value = "\n".join(altered)
+                with self.assertRaisesRegex(FixtureMismatch, "differs from the approved launch"):
+                    confirm_foreground(term, approve=True)
+                term.type_line.assert_not_called()
+                no_slot.assert_not_called()
+        term.await_screen.return_value = "\n".join(valid)
         with patch("stock_worker_tools_guest.assert_no_slot") as no_slot:
             confirm_foreground(term, approve=True)
         no_slot.assert_called_once_with()
         term.type_line.assert_called_once_with("y")
+        term.type_line.reset_mock()
+        with patch("stock_worker_tools_guest.assert_no_slot"):
+            confirm_foreground(term, approve=False)
+        term.type_line.assert_called_once_with("n")
+
+    def test_foreground_launch_directory_is_explicit_and_absolute(self):
+        term = Terminal(Path("/tmp/unused-stock-terminal"), {})
+        with patch.object(term, "run") as run:
+            term.start("/source/oc-sandbox", width=160, cwd=guest_fixture.PROJECTED_TREE)
+            self.assertEqual(run.call_args.args[0:11],
+                             ("new-session", "-d", "-s", "stock", "-x", "160", "-y", "38", "-c",
+                              str(guest_fixture.PROJECTED_TREE), "/usr/bin/bash"))
+            run.reset_mock()
+            with self.assertRaisesRegex(ValueError, "absolute"):
+                term.start("/source/oc-sandbox", cwd="relative")
+            run.assert_not_called()
+
+    def test_current_admission_disclosure_survives_terminal_wrapping(self):
+        spec = ProviderInstanceSpec("openai", LABEL, True, "subscription")
+        ready = InstancePreflight(spec, ReadinessState.READY, (MODEL,),
+                                  route_policy="subscription (no verified spending ceiling)")
+        config = ProviderConfig((spec,), {}, LaunchDefaults(("openai", LABEL), MODEL))
+        adapter = MagicMock(requires_prepared_grant=False)
+        adapter.is_qualified.return_value = True
+        lines = []
+        terminal = MagicMock()
+        terminal.write.side_effect = lines.append
+        terminal.confirm.side_effect = lambda prompt: lines.append(prompt + " [y/N]") or True
+        plan_interactive_launch(
+            instance_name="default", cwd="construct", provider_filter="", cli_ui_mode="default",
+            config=config, adapters={"openai": adapter}, terminal=terminal,
+            workspace_description=f"automatic selection for {ascii(str(guest_fixture.PROJECTED_TREE))}",
+            preflight=lambda _adapter, _spec: ready,
+        )
+        wrapped = "\n".join(part for line in lines for part in textwrap.wrap(line, width=160))
+        self.assertIn("No API-key fallback will be forwarded.", wrapped)
+        screen = MagicMock()
+        screen.await_screen.return_value = wrapped + "\n" * 33
+        with patch("stock_worker_tools_guest.assert_no_slot"):
+            confirm_foreground(screen, approve=False)
+        screen.type_line.assert_called_once_with("n")
+
+    def test_worker_directory_is_verified_before_any_worker_command(self):
+        worker = {"Id": "worker", "Pod": "owned", "State": {"Running": True},
+                  "Config": {"WorkingDir": "/wrong"}}
+        relay = {"Id": "relay", "Pod": "owned", "State": {"Running": True}}
+        with patch("stock_worker_tools_guest.run_worker") as run_worker:
+            with self.assertRaisesRegex(FixtureMismatch, "working directory"):
+                guest_fixture.verify_isolation(worker, relay)
+            run_worker.assert_not_called()
 
     def test_idle_requires_the_final_title(self):
         pending = {"messages": [{"type": "idle"}], "info": {"title": "pending"}}

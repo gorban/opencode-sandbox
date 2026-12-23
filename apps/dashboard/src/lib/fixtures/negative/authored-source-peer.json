@@ -1,0 +1,300 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.workspace.tree": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dq5576fjc3fepazbfizulk4srre",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "projects": [
+          {
+            "id": "p1",
+            "label": {
+              "text": "oc-sandbox",
+              "source": "peer",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "sb-feat-dashboard",
+                "addr": "feat-dashboard",
+                "worker_ref": "local",
+                "incarnation_id": "inc-feat-dashboard",
+                "status": "running",
+                "attention": 1,
+                "grants": [
+                  {
+                    "kind": "llm",
+                    "name": "claude-max"
+                  },
+                  {
+                    "kind": "fs",
+                    "name": "worktree"
+                  }
+                ],
+                "health": {
+                  "code": "on_track"
+                },
+                "last_meaningful_change": 1795642060000,
+                "threads": [
+                  {
+                    "thread_id": "t1",
+                    "kind": "main",
+                    "unread": 4
+                  },
+                  {
+                    "thread_id": "t1a",
+                    "kind": "task",
+                    "unread": 0,
+                    "parent_id": "t1",
+                    "title": {
+                      "text": "task: write tests",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "thread_id": "t2",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "#review",
+                      "source": "orchestrator",
+                      "truncated": false
+                    }
+                  }
+                ],
+                "model": {
+                  "alias": "claude-fable",
+                  "variant": "high"
+                },
+                "branch": {
+                  "text": "wt/oc-sandbox/feat-dashboard",
+                  "source": "sandbox",
+                  "truncated": false
+                }
+              },
+              {
+                "id": "sb-review-auth",
+                "addr": "review-auth",
+                "worker_ref": "local",
+                "incarnation_id": "inc-review-auth",
+                "status": "stalled",
+                "attention": 2,
+                "grants": [
+                  {
+                    "kind": "llm",
+                    "name": "openai-pro"
+                  },
+                  {
+                    "kind": "fs",
+                    "name": "worktree"
+                  }
+                ],
+                "health": {
+                  "code": "possible_stall",
+                  "minutes": 38
+                },
+                "last_meaningful_change": 1795639923000,
+                "threads": [
+                  {
+                    "thread_id": "t3",
+                    "kind": "main",
+                    "unread": 1
+                  }
+                ],
+                "model": {
+                  "alias": "gpt-sol",
+                  "variant": "high"
+                },
+                "branch": {
+                  "text": "wt/oc-sandbox/review-auth",
+                  "source": "sandbox",
+                  "truncated": false
+                }
+              },
+              {
+                "id": "sb-gpu-box--bench-runner",
+                "addr": "gpu-box / bench-runner",
+                "worker_ref": "gpu-box",
+                "incarnation_id": "inc-gpu-box-bench-runner",
+                "status": "reconnecting",
+                "attention": 0,
+                "grants": [
+                  {
+                    "kind": "llm",
+                    "name": "gemini-ultra"
+                  }
+                ],
+                "health": {
+                  "code": "unknown_telemetry_stale"
+                },
+                "last_meaningful_change": 1795640700000,
+                "threads": [
+                  {
+                    "thread_id": "t4",
+                    "kind": "main",
+                    "unread": 0
+                  }
+                ],
+                "model": {
+                  "alias": "gemini-neon",
+                  "variant": "medium"
+                },
+                "branch": {
+                  "text": "wt/oc-sandbox/bench-runner",
+                  "source": "sandbox",
+                  "truncated": false
+                }
+              },
+              {
+                "id": "sb-build-host--feat-dashboard",
+                "addr": "build-host / feat-dashboard",
+                "worker_ref": "build-host",
+                "incarnation_id": "inc-build-host-feat-dashboard",
+                "status": "running",
+                "attention": 0,
+                "grants": [
+                  {
+                    "kind": "llm",
+                    "name": "openai-pro"
+                  },
+                  {
+                    "kind": "fs",
+                    "name": "worktree"
+                  }
+                ],
+                "health": {
+                  "code": "on_track"
+                },
+                "last_meaningful_change": 1795641675000,
+                "threads": [
+                  {
+                    "thread_id": "t5",
+                    "kind": "main",
+                    "unread": 0
+                  }
+                ],
+                "model": {
+                  "alias": "gpt-sol",
+                  "variant": "medium"
+                },
+                "branch": {
+                  "text": "wt/oc-sandbox/feat-dashboard",
+                  "source": "sandbox",
+                  "truncated": false
+                }
+              }
+            ]
+          },
+          {
+            "id": "p2",
+            "label": {
+              "text": "web-client",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "sb-studio-polish",
+                "addr": "studio-polish",
+                "worker_ref": "local",
+                "incarnation_id": "inc-studio-polish",
+                "status": "idle",
+                "attention": 0,
+                "grants": [],
+                "health": {
+                  "code": "idle"
+                },
+                "last_meaningful_change": 1795633800000,
+                "threads": [],
+                "model": {
+                  "alias": "claude-fable",
+                  "variant": "medium"
+                },
+                "branch": {
+                  "text": "wt/web-client/studio-polish",
+                  "source": "sandbox",
+                  "truncated": false
+                }
+              },
+              {
+                "id": "sb-long-name-row",
+                "addr": "long-name-row",
+                "worker_ref": "local",
+                "incarnation_id": "inc-long-name-row",
+                "status": "error",
+                "attention": 1,
+                "grants": [],
+                "health": {
+                  "code": "exited",
+                  "exit_code": 137
+                },
+                "last_meaningful_change": 1795629600000,
+                "threads": [],
+                "model": {
+                  "alias": "gpt-sol",
+                  "variant": "low"
+                },
+                "branch": {
+                  "text": "wt/web-client/long-name",
+                  "source": "sandbox",
+                  "truncated": false
+                }
+              }
+            ]
+          },
+          {
+            "id": "p3",
+            "label": {
+              "text": "Scratch / Ad-hoc",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "sb-arabic-name-row",
+                "addr": "arabic-name-row",
+                "worker_ref": "local",
+                "incarnation_id": "inc-arabic-name-row",
+                "status": "offline",
+                "attention": 0,
+                "grants": [],
+                "health": {
+                  "code": "offline"
+                },
+                "last_meaningful_change": 1795564800000,
+                "threads": []
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/projects/0/label/source",
+    "stage": "schema",
+    "keyword": "enum"
+  },
+  "defect": "source has no peer value (4.1)",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/data/projects/0/label/source",
+      "value": "operator"
+    }
+  ]
+}

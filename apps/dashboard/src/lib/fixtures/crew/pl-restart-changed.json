@@ -1,0 +1,1481 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "pl-restart-changed",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:42:50-06:00",
+  "frames": {
+    "query.contract.describe": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "schema_sha256": "000000000000000000df86184554f34499404669a6797686113e4bebe8efa690",
+        "epoch": "37d9c716050f0b5a42e8ccdf1a2d6c7887caea1a8f02dcbf55eafbb413c7bf92",
+        "host": "fixture",
+        "enabled_ops": [
+          "command.approval.decide",
+          "command.inbox.resolve",
+          "command.workflow.start"
+        ],
+        "limits": {
+          "request_bytes": 20480,
+          "response_bytes": 262144,
+          "event_bytes": 65536,
+          "cursor_bytes": 512
+        }
+      }
+    },
+    "query.workspace.header": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "approval_inbox_pending": 1,
+        "human_inbox_open": 0,
+        "health_ribbon": [],
+        "quota": [],
+        "paid_fallback": {
+          "locked": true
+        },
+        "orchestrator": {
+          "kind": "orchestrator",
+          "status": "offline",
+          "summary_code": "idle",
+          "summary_params": [],
+          "last_activity": 1795642200000
+        }
+      }
+    },
+    "query.workspace.tree": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "projects": [
+          {
+            "id": "pl-proj-1",
+            "label": {
+              "text": "crew-demo",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "pl-sb-impl",
+                "addr": "crew-impl",
+                "worker_ref": "local",
+                "incarnation_id": "inc-pl-impl-01",
+                "status": "offline",
+                "attention": 0,
+                "grants": [
+                  {
+                    "kind": "fs",
+                    "name": "worktree"
+                  }
+                ],
+                "model": {
+                  "alias": "synthetic-impl",
+                  "variant": "fixture"
+                },
+                "health": {
+                  "code": "offline"
+                },
+                "last_meaningful_change": 1795642725000,
+                "branch": {
+                  "text": "wt/crew-demo/crew-impl",
+                  "source": "sandbox",
+                  "truncated": false
+                },
+                "threads": [
+                  {
+                    "thread_id": "pl-th-impl",
+                    "kind": "main",
+                    "unread": 0,
+                    "title": {
+                      "text": "main",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "pl-sb-rev",
+                "addr": "crew-review",
+                "worker_ref": "local",
+                "incarnation_id": "inc-pl-rev-01",
+                "status": "offline",
+                "attention": 0,
+                "grants": [
+                  {
+                    "kind": "fs",
+                    "name": "worktree"
+                  }
+                ],
+                "model": {
+                  "alias": "synthetic-rev",
+                  "variant": "fixture"
+                },
+                "health": {
+                  "code": "offline"
+                },
+                "last_meaningful_change": 1795642420000,
+                "branch": {
+                  "text": "wt/crew-demo/crew-review",
+                  "source": "sandbox",
+                  "truncated": false
+                },
+                "threads": [
+                  {
+                    "thread_id": "pl-th-rev",
+                    "kind": "main",
+                    "unread": 0,
+                    "title": {
+                      "text": "main",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "pl-sb-b-impl",
+                "addr": "crew-b-impl",
+                "worker_ref": "local",
+                "incarnation_id": "inc-pl-b-impl-01",
+                "status": "offline",
+                "attention": 0,
+                "grants": [
+                  {
+                    "kind": "fs",
+                    "name": "worktree"
+                  }
+                ],
+                "model": {
+                  "alias": "synthetic-impl",
+                  "variant": "fixture"
+                },
+                "health": {
+                  "code": "offline"
+                },
+                "last_meaningful_change": 1795642480000,
+                "branch": {
+                  "text": "wt/crew-demo/crew-b-impl",
+                  "source": "sandbox",
+                  "truncated": false
+                },
+                "threads": [
+                  {
+                    "thread_id": "pl-th-impl",
+                    "kind": "main",
+                    "unread": 0,
+                    "title": {
+                      "text": "main",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "pl-sb-c-impl",
+                "addr": "crew-c-impl",
+                "worker_ref": "local",
+                "incarnation_id": "inc-pl-c-impl-01",
+                "status": "offline",
+                "attention": 0,
+                "grants": [
+                  {
+                    "kind": "fs",
+                    "name": "worktree"
+                  }
+                ],
+                "model": {
+                  "alias": "synthetic-impl",
+                  "variant": "fixture"
+                },
+                "health": {
+                  "code": "offline"
+                },
+                "last_meaningful_change": 1795642510000,
+                "branch": {
+                  "text": "wt/crew-demo/crew-c-impl",
+                  "source": "sandbox",
+                  "truncated": false
+                },
+                "threads": [
+                  {
+                    "thread_id": "pl-th-impl",
+                    "kind": "main",
+                    "unread": 0,
+                    "title": {
+                      "text": "main",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "pl-sb-d-impl",
+                "addr": "crew-d-impl",
+                "worker_ref": "local",
+                "incarnation_id": "inc-pl-d-impl-01",
+                "status": "offline",
+                "attention": 0,
+                "grants": [
+                  {
+                    "kind": "fs",
+                    "name": "worktree"
+                  }
+                ],
+                "model": {
+                  "alias": "synthetic-impl",
+                  "variant": "fixture"
+                },
+                "health": {
+                  "code": "offline"
+                },
+                "last_meaningful_change": 1795642530000,
+                "branch": {
+                  "text": "wt/crew-demo/crew-d-impl",
+                  "source": "sandbox",
+                  "truncated": false
+                },
+                "threads": [
+                  {
+                    "thread_id": "pl-th-impl",
+                    "kind": "main",
+                    "unread": 0,
+                    "title": {
+                      "text": "main",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "query.targets.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "targets": [
+          {
+            "id": "tgt-crew-impl",
+            "kind": "local",
+            "addr": "crew-impl"
+          },
+          {
+            "id": "tgt-crew-review",
+            "kind": "local",
+            "addr": "crew-review"
+          },
+          {
+            "id": "tgt-crew-b-impl",
+            "kind": "local",
+            "addr": "crew-b-impl"
+          },
+          {
+            "id": "tgt-crew-c-impl",
+            "kind": "local",
+            "addr": "crew-c-impl"
+          },
+          {
+            "id": "tgt-crew-d-impl",
+            "kind": "local",
+            "addr": "crew-d-impl"
+          }
+        ]
+      }
+    },
+    "query.approvals.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "approvals": [
+          {
+            "request_id": "apr-pl-02",
+            "revision": 1,
+            "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8",
+            "kind": "workflow_resume_batch",
+            "status": "pending",
+            "subject": {
+              "worker_enrollment": "local",
+              "job_incarnation": "inc-pl-dashboard",
+              "channel": "operator"
+            },
+            "intent": {
+              "text": "Resume 2 paused workflows",
+              "source": "operator",
+              "truncated": false
+            },
+            "operation": "resume_workflows",
+            "alias": "apr-pl-02",
+            "pin": {
+              "target": "apr-pl-02",
+              "revision": 1,
+              "alias_generation": 1
+            },
+            "scope": {},
+            "capability": "workflow_resume",
+            "reference": "ref-apr-pl-02",
+            "expires_at_ms": 1795644690000,
+            "expires_at": 1,
+            "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+            "operator_session": "op-session-pl-01",
+            "requester_role": "operator"
+          }
+        ]
+      }
+    },
+    "query.approval.get:apr-pl-02": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "request_id": "apr-pl-02",
+        "revision": 1,
+        "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8",
+        "kind": "workflow_resume_batch",
+        "status": "pending",
+        "format_version": 2,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-pl-dashboard",
+          "channel": "operator"
+        },
+        "intent": {
+          "text": "Resume 2 paused workflows",
+          "source": "operator",
+          "truncated": false
+        },
+        "operation": "resume_workflows",
+        "alias": "apr-pl-02",
+        "pin": {
+          "target": "apr-pl-02",
+          "revision": 1,
+          "alias_generation": 1
+        },
+        "scope": {},
+        "capability": "workflow_resume",
+        "reference": "ref-apr-pl-02",
+        "expires_at_ms": 1795644690000,
+        "expires_at": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "operator_session": "op-session-pl-01",
+        "requester_role": "operator",
+        "kind_body": {
+          "daemon_incarnation": "37d9c716050f0b5a42e8ccdf1a2d6c7887caea1a8f02dcbf55eafbb413c7bf92",
+          "runs": [
+            {
+              "run_id": "run-pl-01",
+              "workflow_id": "builtin/prd-delivery-pipeline",
+              "instance_name": "crew-ship-01",
+              "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+              "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+              "route_kind": "synthetic",
+              "reachable_effects": [
+                "acquire_lane_lease",
+                "post_human_gate",
+                "run_safe_verify",
+                "spawn_lane",
+                "terminal_complete",
+                "terminal_fail",
+                "terminal_reject"
+              ],
+              "owner_role": "operator",
+              "autonomy": "nudge_bounded",
+              "remaining_limits": [
+                {
+                  "code": "max_turns",
+                  "value": 8
+                },
+                {
+                  "code": "max_review_rounds",
+                  "value": 2
+                },
+                {
+                  "code": "max_spawns",
+                  "value": 3
+                },
+                {
+                  "code": "max_nudges",
+                  "value": 0
+                },
+                {
+                  "code": "max_decisions",
+                  "value": 0
+                },
+                {
+                  "code": "max_blind_checks",
+                  "value": 0
+                }
+              ],
+              "grant_generation": 7,
+              "target_scope": [],
+              "allowed_orchestrator_signals": [],
+              "lease_expires_at_ms": 1795649400000,
+              "state_version": 4,
+              "last_event_seq": 2,
+              "head_hash": "0000000000000000f687d2f587745c8016518b85abcf17b29738fde73945802d"
+            },
+            {
+              "run_id": "run-pl-05",
+              "workflow_id": "builtin/prd-delivery-pipeline",
+              "instance_name": "crew-ship-02",
+              "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+              "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+              "route_kind": "synthetic",
+              "reachable_effects": [
+                "acquire_lane_lease",
+                "post_human_gate",
+                "run_safe_verify",
+                "spawn_lane",
+                "terminal_complete",
+                "terminal_fail",
+                "terminal_reject"
+              ],
+              "owner_role": "operator",
+              "autonomy": "nudge_bounded",
+              "remaining_limits": [
+                {
+                  "code": "max_turns",
+                  "value": 10
+                },
+                {
+                  "code": "max_review_rounds",
+                  "value": 2
+                },
+                {
+                  "code": "max_spawns",
+                  "value": 3
+                },
+                {
+                  "code": "max_nudges",
+                  "value": 0
+                },
+                {
+                  "code": "max_decisions",
+                  "value": 0
+                },
+                {
+                  "code": "max_blind_checks",
+                  "value": 0
+                }
+              ],
+              "grant_generation": 8,
+              "target_scope": [],
+              "allowed_orchestrator_signals": [],
+              "lease_expires_at_ms": 1795649400000,
+              "state_version": 3,
+              "last_event_seq": 2,
+              "head_hash": "00000000000000008d359715667d580be2705448d4c449fa8214b206ec58890f"
+            }
+          ],
+          "held_apart": [
+            {
+              "run_id": "run-pl-02",
+              "workflow_id": "builtin/prd-delivery-pipeline",
+              "reason": "needs_reconcile"
+            },
+            {
+              "run_id": "run-pl-04",
+              "workflow_id": "builtin/prd-delivery-pipeline",
+              "reason": "digest_mismatch"
+            }
+          ]
+        }
+      }
+    },
+    "query.inbox.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "items": []
+      }
+    },
+    "query.workflows.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "workflows": [
+          {
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "origin": "builtin",
+            "workflow_rev": 1,
+            "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+            "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "name": {
+              "text": "PRD delivery pipeline",
+              "source": "builtin",
+              "truncated": false
+            }
+          }
+        ],
+        "runs": [
+          {
+            "run_id": "run-pl-01",
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "instance_name": "crew-ship-01",
+            "started_by_role": "operator",
+            "owner_role": "operator",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "status": "paused",
+            "lease_state": "reconfirm_required"
+          },
+          {
+            "run_id": "run-pl-05",
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "instance_name": "crew-ship-02",
+            "started_by_role": "operator",
+            "owner_role": "operator",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "status": "paused",
+            "lease_state": "reconfirm_required"
+          },
+          {
+            "run_id": "run-pl-02",
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "instance_name": "crew-ship-03",
+            "started_by_role": "operator",
+            "owner_role": "operator",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "status": "paused",
+            "lease_state": "reconfirm_required"
+          },
+          {
+            "run_id": "run-pl-04",
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "instance_name": "crew-ship-04",
+            "started_by_role": "operator",
+            "owner_role": "operator",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "status": "paused",
+            "lease_state": "reconfirm_required"
+          }
+        ]
+      }
+    },
+    "query.workflow.definition:builtin/prd-delivery-pipeline": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "workflow_id": "builtin/prd-delivery-pipeline",
+        "origin": "builtin",
+        "workflow_rev": 1,
+        "name": {
+          "text": "PRD delivery pipeline",
+          "source": "builtin",
+          "truncated": false
+        },
+        "description": {
+          "text": "Ship one lane, verify it with a deterministic probe, then wait for a human review that pauses only this lane.",
+          "source": "builtin",
+          "truncated": false
+        },
+        "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+        "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+        "skill_sha256": "0000000000000000b99b1d807412db19a9a96d6210b6533afdc4c1e77128c7c2",
+        "mode": "statechart",
+        "autonomy": "nudge_bounded",
+        "stages": [
+          {
+            "node_ref": 0,
+            "kind": "ship_lane",
+            "name": {
+              "text": "Ship lane",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "ship",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 1,
+            "kind": "deterministic",
+            "name": {
+              "text": "Verify",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "verify",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 2,
+            "kind": "human_gate_async",
+            "name": {
+              "text": "PRD human review",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "prd_human_review",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 3,
+            "kind": "terminal",
+            "name": {
+              "text": "Completed",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "completed",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 4,
+            "kind": "terminal",
+            "name": {
+              "text": "Rejected",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "rejected",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 5,
+            "kind": "terminal",
+            "name": {
+              "text": "Failed",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "failed",
+              "source": "builtin",
+              "truncated": false
+            }
+          }
+        ],
+        "transitions": [
+          {
+            "from_ref": 0,
+            "to_ref": 1,
+            "guard_present": true
+          },
+          {
+            "from_ref": 0,
+            "to_ref": 5,
+            "guard_present": true
+          },
+          {
+            "from_ref": 1,
+            "to_ref": 2,
+            "guard_present": true
+          },
+          {
+            "from_ref": 1,
+            "to_ref": 0,
+            "guard_present": true
+          },
+          {
+            "from_ref": 1,
+            "to_ref": 5,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 3,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 0,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 4,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 5,
+            "guard_present": true
+          }
+        ],
+        "effects": [
+          {
+            "code": "acquire_lane_lease"
+          },
+          {
+            "code": "post_human_gate"
+          },
+          {
+            "code": "run_safe_verify"
+          },
+          {
+            "code": "spawn_lane"
+          },
+          {
+            "code": "terminal_complete"
+          },
+          {
+            "code": "terminal_fail"
+          },
+          {
+            "code": "terminal_reject"
+          }
+        ],
+        "limits": [
+          {
+            "code": "max_turns",
+            "value": 12
+          },
+          {
+            "code": "max_review_rounds",
+            "value": 2
+          },
+          {
+            "code": "max_spawns",
+            "value": 4
+          },
+          {
+            "code": "max_nudges",
+            "value": 0
+          },
+          {
+            "code": "max_decisions",
+            "value": 0
+          },
+          {
+            "code": "max_blind_checks",
+            "value": 0
+          }
+        ],
+        "triggers": []
+      }
+    },
+    "query.workflow.run:run-pl-01": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-01",
+        "workflow_id": "builtin/prd-delivery-pipeline",
+        "instance_name": "crew-ship-01",
+        "started_by_role": "operator",
+        "owner_role": "operator",
+        "status": "paused",
+        "lease_state": "reconfirm_required",
+        "autonomy": "nudge_bounded",
+        "mode": "statechart",
+        "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+        "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+        "grant_generation": 1,
+        "lanes": [
+          {
+            "lane_key": "ship",
+            "state": "ok",
+            "target_addr": "crew-impl"
+          }
+        ],
+        "step_log": [
+          {
+            "seq": 1,
+            "at": 1795642390000,
+            "node_ref": 0,
+            "event_code": "run_started",
+            "outcome_code": "ok",
+            "params": []
+          },
+          {
+            "seq": 2,
+            "at": 1795642860000,
+            "node_ref": 0,
+            "event_code": "run_paused",
+            "outcome_code": "ok",
+            "params": []
+          }
+        ],
+        "links": [],
+        "surface_count": 2,
+        "surface_owners": [
+          "workflow_default"
+        ],
+        "current_node_ref": 0
+      }
+    },
+    "query.run.surfaces:run-pl-01:1": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-01",
+        "surface_count": 2,
+        "surface": {
+          "surface_id": "srf-run-pl-01-status",
+          "owner_kind": "workflow_default",
+          "priority": 1,
+          "title": {
+            "text": "PRD delivery pipeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "kind": "status_card",
+          "status": "paused",
+          "detail": {
+            "text": "Run paused",
+            "source": "builtin",
+            "truncated": false
+          }
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjoyfQ"
+      }
+    },
+    "query.run.surfaces:run-pl-01:2": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-01",
+        "surface_count": 2,
+        "surface": {
+          "surface_id": "srf-run-pl-01-timeline",
+          "owner_kind": "workflow_default",
+          "priority": 2,
+          "title": {
+            "text": "Run timeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "kind": "timeline_log",
+          "events": [
+            {
+              "at": 1795642390000,
+              "text": {
+                "text": "run started",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "at": 1795642860000,
+              "text": {
+                "text": "run paused",
+                "source": "builtin",
+                "truncated": false
+              }
+            }
+          ]
+        }
+      }
+    },
+    "query.workflow.run:run-pl-05": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-05",
+        "workflow_id": "builtin/prd-delivery-pipeline",
+        "instance_name": "crew-ship-02",
+        "started_by_role": "operator",
+        "owner_role": "operator",
+        "status": "paused",
+        "lease_state": "reconfirm_required",
+        "autonomy": "nudge_bounded",
+        "mode": "statechart",
+        "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+        "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+        "grant_generation": 2,
+        "lanes": [],
+        "step_log": [
+          {
+            "seq": 1,
+            "at": 1795642450000,
+            "node_ref": 0,
+            "event_code": "run_started",
+            "outcome_code": "ok",
+            "params": []
+          },
+          {
+            "seq": 2,
+            "at": 1795642860000,
+            "node_ref": 0,
+            "event_code": "run_paused",
+            "outcome_code": "ok",
+            "params": []
+          },
+          {
+            "seq": 3,
+            "at": 1795642960000,
+            "node_ref": 0,
+            "event_code": "run_paused",
+            "outcome_code": "ok",
+            "params": []
+          }
+        ],
+        "links": [],
+        "surface_count": 2,
+        "surface_owners": [
+          "workflow_default"
+        ],
+        "current_node_ref": 0
+      }
+    },
+    "query.run.surfaces:run-pl-05:1": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-05",
+        "surface_count": 2,
+        "surface": {
+          "surface_id": "srf-run-pl-05-status",
+          "owner_kind": "workflow_default",
+          "priority": 1,
+          "title": {
+            "text": "PRD delivery pipeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "kind": "status_card",
+          "status": "paused",
+          "detail": {
+            "text": "Run paused",
+            "source": "builtin",
+            "truncated": false
+          }
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjoyfQ"
+      }
+    },
+    "query.run.surfaces:run-pl-05:2": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-05",
+        "surface_count": 2,
+        "surface": {
+          "surface_id": "srf-run-pl-05-timeline",
+          "owner_kind": "workflow_default",
+          "priority": 2,
+          "title": {
+            "text": "Run timeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "kind": "timeline_log",
+          "events": [
+            {
+              "at": 1795642450000,
+              "text": {
+                "text": "run started",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "at": 1795642860000,
+              "text": {
+                "text": "run paused",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "at": 1795642960000,
+              "text": {
+                "text": "run paused",
+                "source": "builtin",
+                "truncated": false
+              }
+            }
+          ]
+        }
+      }
+    },
+    "query.workflow.run:run-pl-02": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-02",
+        "workflow_id": "builtin/prd-delivery-pipeline",
+        "instance_name": "crew-ship-03",
+        "started_by_role": "operator",
+        "owner_role": "operator",
+        "status": "paused",
+        "lease_state": "reconfirm_required",
+        "autonomy": "nudge_bounded",
+        "mode": "statechart",
+        "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+        "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+        "grant_generation": 3,
+        "lanes": [],
+        "step_log": [
+          {
+            "seq": 1,
+            "at": 1795642480000,
+            "node_ref": 0,
+            "event_code": "run_started",
+            "outcome_code": "ok",
+            "params": []
+          },
+          {
+            "seq": 2,
+            "at": 1795642860000,
+            "node_ref": 0,
+            "event_code": "run_paused",
+            "outcome_code": "ok",
+            "params": []
+          }
+        ],
+        "links": [],
+        "surface_count": 2,
+        "surface_owners": [
+          "workflow_default"
+        ],
+        "current_node_ref": 0
+      }
+    },
+    "query.run.surfaces:run-pl-02:1": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-02",
+        "surface_count": 2,
+        "surface": {
+          "surface_id": "srf-run-pl-02-status",
+          "owner_kind": "workflow_default",
+          "priority": 1,
+          "title": {
+            "text": "PRD delivery pipeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "kind": "status_card",
+          "status": "paused",
+          "detail": {
+            "text": "Run paused",
+            "source": "builtin",
+            "truncated": false
+          }
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjoyfQ"
+      }
+    },
+    "query.run.surfaces:run-pl-02:2": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-02",
+        "surface_count": 2,
+        "surface": {
+          "surface_id": "srf-run-pl-02-timeline",
+          "owner_kind": "workflow_default",
+          "priority": 2,
+          "title": {
+            "text": "Run timeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "kind": "timeline_log",
+          "events": [
+            {
+              "at": 1795642480000,
+              "text": {
+                "text": "run started",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "at": 1795642860000,
+              "text": {
+                "text": "run paused",
+                "source": "builtin",
+                "truncated": false
+              }
+            }
+          ]
+        }
+      }
+    },
+    "query.workflow.run:run-pl-04": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-04",
+        "workflow_id": "builtin/prd-delivery-pipeline",
+        "instance_name": "crew-ship-04",
+        "started_by_role": "operator",
+        "owner_role": "operator",
+        "status": "paused",
+        "lease_state": "reconfirm_required",
+        "autonomy": "nudge_bounded",
+        "mode": "statechart",
+        "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+        "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+        "grant_generation": 4,
+        "lanes": [],
+        "step_log": [
+          {
+            "seq": 1,
+            "at": 1795642500000,
+            "node_ref": 0,
+            "event_code": "run_started",
+            "outcome_code": "ok",
+            "params": []
+          },
+          {
+            "seq": 2,
+            "at": 1795642860000,
+            "node_ref": 0,
+            "event_code": "run_paused",
+            "outcome_code": "ok",
+            "params": []
+          }
+        ],
+        "links": [],
+        "surface_count": 2,
+        "surface_owners": [
+          "workflow_default"
+        ],
+        "current_node_ref": 0
+      }
+    },
+    "query.run.surfaces:run-pl-04:1": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-04",
+        "surface_count": 2,
+        "surface": {
+          "surface_id": "srf-run-pl-04-status",
+          "owner_kind": "workflow_default",
+          "priority": 1,
+          "title": {
+            "text": "PRD delivery pipeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "kind": "status_card",
+          "status": "paused",
+          "detail": {
+            "text": "Run paused",
+            "source": "builtin",
+            "truncated": false
+          }
+        },
+        "next_cursor": "v1.eyJrIjoic3VyZmFjZXMiLCJwIjoyfQ"
+      }
+    },
+    "query.run.surfaces:run-pl-04:2": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dmaidguh4ecwpwpkonm7ttogolk",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 303,
+      "data": {
+        "run_id": "run-pl-04",
+        "surface_count": 2,
+        "surface": {
+          "surface_id": "srf-run-pl-04-timeline",
+          "owner_kind": "workflow_default",
+          "priority": 2,
+          "title": {
+            "text": "Run timeline",
+            "source": "builtin",
+            "truncated": false
+          },
+          "kind": "timeline_log",
+          "events": [
+            {
+              "at": 1795642500000,
+              "text": {
+                "text": "run started",
+                "source": "builtin",
+                "truncated": false
+              }
+            },
+            {
+              "at": 1795642860000,
+              "text": {
+                "text": "run paused",
+                "source": "builtin",
+                "truncated": false
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.contract.describe/data/schema_sha256",
+      "label": "contract.describe/schema_sha256"
+    },
+    {
+      "path": "/frames/query.approvals.list/data/approvals/0/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/0/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/0/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/0/head_hash",
+      "label": "crew/resume/run-pl-01/head_hash"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/1/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/1/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/1/head_hash",
+      "label": "crew/resume/run-pl-05/head_hash"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/0/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/0/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.definition:builtin~1prd-delivery-pipeline/data/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.definition:builtin~1prd-delivery-pipeline/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.definition:builtin~1prd-delivery-pipeline/data/skill_sha256",
+      "label": "crew/skill/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.run:run-pl-01/data/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.run:run-pl-01/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.run:run-pl-05/data/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.run:run-pl-05/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.run:run-pl-02/data/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.run:run-pl-02/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.run:run-pl-04/data/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.run:run-pl-04/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    }
+  ]
+}

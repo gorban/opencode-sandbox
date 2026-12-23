@@ -1,0 +1,274 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "command-pairs",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:30:00-06:00",
+  "pairs": [
+    {
+      "name": "approval.decide.ok",
+      "scenario": "pl-lease-pending",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "AxLF6TcvukzHaYC1TGUa3EInj33lqj-Jsjsbe0U9CHs",
+        "binding": {
+          "request_id": "apr-pl-01",
+          "revision": 1,
+          "digest": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 111,
+        "data": {
+          "status": "approved",
+          "receipt_id": "rcpt-ap-01",
+          "invalidates": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "approval.decide.deny",
+      "scenario": "pl-lease-pending",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "the wire value is reject (oc_controller.Decision); Deny is the button text",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "reject"
+        },
+        "idempotency_key": "gSJbbC_UkYyYIN6kB6fRtZdjoQINwUAKsK7IbIh7Ga0",
+        "binding": {
+          "request_id": "apr-pl-01",
+          "revision": 1,
+          "digest": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 111,
+        "data": {
+          "status": "rejected",
+          "receipt_id": "rcpt-ap-02",
+          "invalidates": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "approval.decide.STALE_APPROVAL_REVISION",
+      "scenario": "pl-lease-pending",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "revision moved after display",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "O3gZZt0NqZAm3vqJ3ea9l96UdEqymr3XWETK0HmLk8U",
+        "binding": {
+          "request_id": "apr-pl-01",
+          "revision": 2,
+          "digest": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "STALE_APPROVAL_REVISION"
+        }
+      }
+    },
+    {
+      "name": "approval.decide.DIGEST_MISMATCH",
+      "scenario": "pl-lease-pending",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "digest differs from live (an intentionally wrong digest, not a placeholder)",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "rDp8HwRraoH5yDrgJl8S8g2Rf9cYiYWUWlHjmAhQAno",
+        "binding": {
+          "request_id": "apr-pl-01",
+          "revision": 1,
+          "digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6",
+        "ok": false,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "error": {
+          "code": "DIGEST_MISMATCH"
+        }
+      }
+    },
+    {
+      "name": "approval.decide.expired",
+      "scenario": "pl-lease-pending",
+      "pending": [
+        "dp-47-payload-change",
+        "dp-50-controller-decide"
+      ],
+      "note": "EXPIRED is a status, not an error",
+      "request": {
+        "kind": "request",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6",
+        "op": "command.approval.decide",
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "params": {
+          "decision": "approve"
+        },
+        "idempotency_key": "113sJOMw5mKEfPsAa1CyMl-rwV3TZEYKjxYcY4YHFL0",
+        "binding": {
+          "request_id": "apr-pl-01",
+          "revision": 1,
+          "digest": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d"
+        }
+      },
+      "response": {
+        "kind": "response",
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "id": "fx6c1dgmjdw4y5be7vei6wejxnm5kbr6",
+        "ok": true,
+        "session": {
+          "read_session_id": "sssssssssssssssssssssssssssssss1",
+          "session_generation": 1
+        },
+        "snapshot_seq": 111,
+        "data": {
+          "status": "expired",
+          "receipt_id": "rcpt-ap-03",
+          "invalidates": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/pairs/0/request/binding/digest",
+      "label": "crew/approval/apr-pl-01/r1/digest"
+    },
+    {
+      "path": "/pairs/1/request/binding/digest",
+      "label": "crew/approval/apr-pl-01/r1/digest"
+    },
+    {
+      "path": "/pairs/2/request/binding/digest",
+      "label": "crew/approval/apr-pl-01/r1/digest"
+    },
+    {
+      "path": "/pairs/4/request/binding/digest",
+      "label": "crew/approval/apr-pl-01/r1/digest"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "name": "oc-ui-contract-lane-harness",
+  "private": true,
+  "type": "module",
+  "description": "Draft-only test harness for apps/dashboard/src/lib/{contract,fixtures} until the foundation lane seeds apps/dashboard. Not shipped.",
+  "devDependencies": {
+    "@types/node": "24.19.3",
+    "@vitest/coverage-v8": "5.1.0",
+    "ajv": "8.20.0",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vitest": "5.1.0"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/envelope.schema.json",
+  "$defs": {
+    "error_response": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": false
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

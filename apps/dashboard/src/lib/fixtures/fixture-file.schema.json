@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "OC-FIXTURE-DO-NOT-SHIP-6c1d: wrapper of every contract fixture file (3.3); loaded only by test tooling, never by the contract loaders",
+  "title": "Fixture file wrapper",
+  "type": "object",
+  "properties": {
+    "_fixture_marker": {
+      "const": "OC-FIXTURE-DO-NOT-SHIP-6c1d"
+    },
+    "contract": {
+      "const": "oc.dashboard@1"
+    },
+    "scenario": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "_origin": {
+      "enum": [
+        "design-locked",
+        "web-ui-spike",
+        "m3.6-new",
+        "neutral"
+      ]
+    },
+    "now": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40
+    },
+    "_placeholders": {
+      "type": "array",
+      "maxItems": 512,
+      "items": {
+        "type": "object"
+      }
+    },
+    "frames": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object"
+      }
+    },
+    "strings": {
+      "type": "array",
+      "maxItems": 512,
+      "items": {
+        "type": "object"
+      }
+    },
+    "scrub": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object"
+      }
+    },
+    "pairs": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "object"
+      }
+    },
+    "script": {
+      "type": "array",
+      "maxItems": 512,
+      "items": {
+        "type": "object"
+      }
+    },
+    "diff": {
+      "type": "object"
+    },
+    "expect": {
+      "type": "object"
+    },
+    "defect": {
+      "type": "string"
+    },
+    "expand": {
+      "type": "object"
+    },
+    "repair": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object"
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object"
+      }
+    },
+    "uses": {
+      "type": "array",
+      "maxItems": 512,
+      "items": {
+        "type": "object"
+      }
+    },
+    "note": {
+      "type": "string"
+    },
+    "canary": {
+      "type": "string",
+      "minLength": 32,
+      "maxLength": 32
+    },
+    "t0": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "epoch": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "payloads": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object"
+      }
+    },
+    "vectors": {
+      "type": "object"
+    },
+    "rows": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object"
+      }
+    },
+    "branches": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object"
+      }
+    },
+    "allocations": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object"
+      }
+    },
+    "bad_proofs": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object"
+      }
+    },
+    "host_cases": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object"
+      }
+    },
+    "lock_note": {
+      "type": "string"
+    },
+    "sources": {
+      "type": "object"
+    },
+    "labels": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "_fixture_marker",
+    "contract",
+    "scenario",
+    "_origin"
+  ],
+  "additionalProperties": false
+}

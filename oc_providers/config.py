@@ -21,14 +21,36 @@ from .contracts import (
     is_valid_model_slug,
 )
 
+from .launch_limits import (
+    DEFAULT_MAX_CONCURRENT_REQUESTS,
+    DEFAULT_MAX_REQUESTS_PER_INSTANCE,
+    DEFAULT_MAX_TOTAL_REQUESTS_PER_LAUNCH,
+    DEFAULT_MAX_TOTAL_USAGE_TOKENS_PER_LAUNCH,
+    DEFAULT_MAX_USAGE_TOKENS_PER_INSTANCE,
+    MAX_CONCURRENT_REQUESTS_CEILING,
+    MAX_REQUESTS_PER_INSTANCE_CEILING,
+    MAX_TOTAL_REQUESTS_PER_LAUNCH_CEILING,
+    MAX_TOTAL_USAGE_TOKENS_PER_LAUNCH_CEILING,
+    MAX_USAGE_TOKENS_PER_INSTANCE_CEILING,
+    MIN_USAGE_TOKENS_LIMIT,
+    require_int_range,
+)
+
 CONFIG_FILENAME = "providers.toml"
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_PROFILE_SETS = 16
 MAX_PROFILE_SET_MODELS_PER_MEMBER = 64
 
 _TOP_LEVEL_KEYS = frozenset({"provider_defaults", "providers", "launch"})
-_INSTANCE_KEYS = frozenset({"enabled", "auth_mode", "credential_ref", "cli_path", "default_model"})
-_LAUNCH_KEYS = frozenset({"default_provider", "default_model", "mini"})
+_INSTANCE_KEYS = frozenset({
+    "enabled", "auth_mode", "credential_ref", "cli_path", "default_model",
+    "max_requests_per_instance", "max_concurrent_requests", "max_usage_tokens_per_instance",
+})
+_LAUNCH_KEYS = frozenset({
+    "default_provider", "default_model", "mini",
+    "max_requests_per_instance", "max_total_requests_per_launch", "max_concurrent_requests",
+    "max_usage_tokens_per_instance", "max_total_usage_tokens_per_launch",
+})
 _PROFILE_SET_KEYS = frozenset({"default_provider", "default_model", "members"})
 _CRED_REF_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z", re.ASCII)
 _SECRET_PREFIXES = (
@@ -36,6 +58,9 @@ _SECRET_PREFIXES = (
 )
 _ERR_UNTRUSTED = "untrusted_provider_config"
 _ERR_INVALID = "invalid_provider_config"
+_LAUNCH_SECTION = "[launch]"
+_ERR_UNKNOWN_SECTION = "unexpected top-level section in providers.toml"
+_ERR_NAMED_SET = "The selected provider profile set is not yet qualified for managed sandbox launches."
 
 
 class ProviderConfigError(ProviderIntegrityError):
@@ -49,6 +74,11 @@ class LaunchDefaults:
     default_provider: tuple[ProviderId, str] | None = None
     default_model: str | None = None
     mini: bool = False
+    max_requests_per_instance: int = DEFAULT_MAX_REQUESTS_PER_INSTANCE
+    max_total_requests_per_launch: int = DEFAULT_MAX_TOTAL_REQUESTS_PER_LAUNCH
+    max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS
+    max_usage_tokens_per_instance: int = DEFAULT_MAX_USAGE_TOKENS_PER_INSTANCE
+    max_total_usage_tokens_per_launch: int = DEFAULT_MAX_TOTAL_USAGE_TOKENS_PER_LAUNCH
 
 
 @dataclass(frozen=True)
@@ -261,23 +291,40 @@ def _validate_cli_path(kind: str, raw_path: object, *, sandbox: Path) -> str | N
     return raw_path
 
 
+def _parse_optional_limit(
+    table: dict, key: str, minimum: int, maximum: int, context: str
+) -> int | None:
+    if key not in table:
+        return None
+    try:
+        return require_int_range(f"{context}.{key}", table[key], minimum, maximum)
+    except ValueError as exc:
+        raise ProviderConfigError(_ERR_INVALID, str(exc)) from None
+
+
 def _parse_single_instance(
     kind: ProviderId, label: str, table: object, *, sandbox: Path
 ) -> ProviderInstanceSpec:
     if type(table) is not dict or not set(table) <= _INSTANCE_KEYS:
         raise ProviderConfigError(_ERR_INVALID, f"invalid fields in [providers.{kind}.{label}]")
+    ctx = f"[providers.{kind}.{label}]"
     enabled = table.get("enabled")
     auth_mode = table.get("auth_mode")
     if type(enabled) is not bool:
-        raise ProviderConfigError(_ERR_INVALID, f"enabled must be boolean in [providers.{kind}.{label}]")
+        raise ProviderConfigError(_ERR_INVALID, f"enabled must be boolean in {ctx}")
     descriptor = PROVIDER_DESCRIPTORS[kind]
     if type(auth_mode) is not str or auth_mode not in descriptor.supported_auth_modes:
-        raise ProviderConfigError(_ERR_INVALID, f"unsupported auth_mode in [providers.{kind}.{label}]")
+        raise ProviderConfigError(_ERR_INVALID, f"unsupported auth_mode in {ctx}")
     credential_ref = _validate_credential_ref(auth_mode, table.get("credential_ref"))
     cli_path = _validate_cli_path(kind, table.get("cli_path"), sandbox=sandbox)
     default_model = table.get("default_model")
     if default_model is not None and not is_valid_model_slug(default_model):
-        raise ProviderConfigError(_ERR_INVALID, f"invalid default_model in [providers.{kind}.{label}]")
+        raise ProviderConfigError(_ERR_INVALID, f"invalid default_model in {ctx}")
+    max_req = _parse_optional_limit(table, "max_requests_per_instance", 1, MAX_REQUESTS_PER_INSTANCE_CEILING, ctx)
+    max_conc = _parse_optional_limit(table, "max_concurrent_requests", 1, MAX_CONCURRENT_REQUESTS_CEILING, ctx)
+    max_tok = _parse_optional_limit(
+        table, "max_usage_tokens_per_instance", MIN_USAGE_TOKENS_LIMIT, MAX_USAGE_TOKENS_PER_INSTANCE_CEILING, ctx,
+    )
     return ProviderInstanceSpec(
         kind=kind,
         label=label,
@@ -286,6 +333,9 @@ def _parse_single_instance(
         credential_ref=credential_ref,
         cli_path=cli_path,
         default_model=default_model,
+        max_requests_per_instance=max_req,
+        max_concurrent_requests=max_conc,
+        max_usage_tokens_per_instance=max_tok,
     )
 
 
@@ -294,15 +344,12 @@ def _parse_provider_kind(
 ) -> list[ProviderInstanceSpec]:
     if kind not in PROVIDER_DESCRIPTORS or type(kind_table) is not dict:
         raise ProviderConfigError(_ERR_INVALID, f"unsupported provider table '{kind}'")
-    seen_normalized: set[str] = set()
     parsed: list[ProviderInstanceSpec] = []
     for label, entry in sorted(kind_table.items()):
+        # Canonical labels are lowercase with single hyphens, and TOML keys are unique, so two
+        # accepted labels can never name the same instance.
         if not is_valid_instance_label(label):
             raise ProviderConfigError(_ERR_INVALID, f"invalid instance label '{label}'")
-        normalized = label.lower().replace("_", "-")
-        if normalized in seen_normalized:
-            raise ProviderConfigError(_ERR_INVALID, f"colliding instance label '{label}'")
-        seen_normalized.add(normalized)
         parsed.append(_parse_single_instance(kind, label, entry, sandbox=sandbox))  # type: ignore[arg-type]
     return parsed
 
@@ -367,6 +414,30 @@ def _parse_default_provider(
     return provider
 
 
+def _validate_effective_limits(instances: tuple[ProviderInstanceSpec, ...], launch: LaunchDefaults) -> None:
+    conc_cap = min(MAX_CONCURRENT_REQUESTS_CEILING, launch.max_requests_per_instance, launch.max_total_requests_per_launch)
+    if launch.max_concurrent_requests > conc_cap:
+        raise ProviderConfigError(
+            _ERR_INVALID, "[launch].max_concurrent_requests exceeds effective request limit",
+        )
+    for item in instances:
+        eff_req = (
+            item.max_requests_per_instance
+            if item.max_requests_per_instance is not None
+            else launch.max_requests_per_instance
+        )
+        eff_conc = (
+            item.max_concurrent_requests
+            if item.max_concurrent_requests is not None
+            else launch.max_concurrent_requests
+        )
+        if eff_conc > min(MAX_CONCURRENT_REQUESTS_CEILING, eff_req, launch.max_total_requests_per_launch):
+            raise ProviderConfigError(
+                _ERR_INVALID,
+                f"[providers.{item.kind}.{item.label}].max_concurrent_requests exceeds effective request limit",
+            )
+
+
 def _parse_launch_defaults(raw_launch: object, known: set[tuple[str, str]]) -> LaunchDefaults:
     if raw_launch is None:
         return LaunchDefaults()
@@ -382,7 +453,39 @@ def _parse_launch_defaults(raw_launch: object, known: set[tuple[str, str]]) -> L
             raise ProviderConfigError(_ERR_INVALID, "[launch].default_model requires [launch].default_provider")
         if not is_valid_model_slug(default_model):
             raise ProviderConfigError(_ERR_INVALID, "invalid [launch].default_model")
-    return LaunchDefaults(default_provider=default_provider, default_model=default_model, mini=mini)
+    max_req = _parse_optional_limit(
+        raw_launch, "max_requests_per_instance", 1, MAX_REQUESTS_PER_INSTANCE_CEILING, _LAUNCH_SECTION,
+    )
+    max_total_req = _parse_optional_limit(
+        raw_launch, "max_total_requests_per_launch", 1, MAX_TOTAL_REQUESTS_PER_LAUNCH_CEILING, _LAUNCH_SECTION,
+    )
+    max_conc = _parse_optional_limit(
+        raw_launch, "max_concurrent_requests", 1, MAX_CONCURRENT_REQUESTS_CEILING, _LAUNCH_SECTION,
+    )
+    max_tok = _parse_optional_limit(
+        raw_launch, "max_usage_tokens_per_instance", MIN_USAGE_TOKENS_LIMIT, MAX_USAGE_TOKENS_PER_INSTANCE_CEILING, _LAUNCH_SECTION,
+    )
+    max_total_tok = _parse_optional_limit(
+        raw_launch,
+        "max_total_usage_tokens_per_launch",
+        MIN_USAGE_TOKENS_LIMIT,
+        MAX_TOTAL_USAGE_TOKENS_PER_LAUNCH_CEILING,
+        _LAUNCH_SECTION,
+    )
+    return LaunchDefaults(
+        default_provider=default_provider,
+        default_model=default_model,
+        mini=mini,
+        max_requests_per_instance=max_req if max_req is not None else DEFAULT_MAX_REQUESTS_PER_INSTANCE,
+        max_total_requests_per_launch=(
+            max_total_req if max_total_req is not None else DEFAULT_MAX_TOTAL_REQUESTS_PER_LAUNCH
+        ),
+        max_concurrent_requests=max_conc if max_conc is not None else DEFAULT_MAX_CONCURRENT_REQUESTS,
+        max_usage_tokens_per_instance=max_tok if max_tok is not None else DEFAULT_MAX_USAGE_TOKENS_PER_INSTANCE,
+        max_total_usage_tokens_per_launch=(
+            max_total_tok if max_total_tok is not None else DEFAULT_MAX_TOTAL_USAGE_TOKENS_PER_LAUNCH
+        ),
+    )
 
 
 def _decode_provider_config_bytes(raw: bytes) -> dict:
@@ -397,11 +500,12 @@ def _decode_provider_config_bytes(raw: bytes) -> dict:
 def _parse_provider_config_bytes(raw: bytes, *, sandbox: Path) -> ProviderConfig:
     parsed = _decode_provider_config_bytes(raw)
     if type(parsed) is not dict or not set(parsed) <= _TOP_LEVEL_KEYS:
-        raise ProviderConfigError(_ERR_INVALID, "unexpected top-level section in providers.toml")
+        raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
     instances = _parse_providers(parsed.get("providers"), sandbox=sandbox)
     known = {(item.kind, item.label) for item in instances}
     provider_defaults = _parse_provider_defaults(parsed.get("provider_defaults"), known)
     launch = _parse_launch_defaults(parsed.get("launch"), known)
+    _validate_effective_limits(instances, launch)
     return ProviderConfig(instances=instances, provider_defaults=provider_defaults, launch=launch)
 
 
@@ -462,9 +566,11 @@ def _parse_profile_set(
     return ProfileSet(name, default_provider, default_model, members)
 
 
-def _parse_profile_set_launch(raw_launch: object, known: set[tuple[str, str]]) -> str | None:
+def _parse_profile_set_launch(
+    raw_launch: object, known: set[tuple[str, str]]
+) -> tuple[LaunchDefaults, str | None]:
     if raw_launch is None:
-        return None
+        return LaunchDefaults(), None
     if type(raw_launch) is not dict:
         raise ProviderConfigError(_ERR_INVALID, "invalid fields in [launch]")
     launch = dict(raw_launch)
@@ -474,8 +580,7 @@ def _parse_profile_set_launch(raw_launch: object, known: set[tuple[str, str]]) -
             raise ProviderConfigError(_ERR_INVALID, "invalid [launch].profile_set")
         if "default_provider" in launch or "default_model" in launch:
             raise ProviderConfigError(_ERR_INVALID, "[launch].profile_set conflicts with launch defaults")
-    _parse_launch_defaults(launch, known)
-    return selector
+    return _parse_launch_defaults(launch, known), selector
 
 
 def parse_profile_set_config(
@@ -489,11 +594,18 @@ def parse_profile_set_config(
     """
     parsed = _decode_provider_config_bytes(raw)
     if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
-        raise ProviderConfigError(_ERR_INVALID, "unexpected top-level section in providers.toml")
+        raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
+    _, sets = _provider_and_sets_from_snapshot(parsed, raw, expected_instances)
+    return sets
+
+
+def _provider_and_sets_from_snapshot(
+    parsed: dict, raw: bytes, expected_instances: tuple[ProviderInstanceSpec, ...]
+) -> tuple[ProviderConfig, ProfileSetConfig]:
     instances = {(item.kind, item.label): item for item in expected_instances}
     known = set(instances)
-    _parse_provider_defaults(parsed.get("provider_defaults"), known)
-    selector = _parse_profile_set_launch(parsed.get("launch"), known)
+    defaults = _parse_provider_defaults(parsed.get("provider_defaults"), known)
+    launch, selector = _parse_profile_set_launch(parsed.get("launch"), known)
     raw_sets = parsed.get("profile_sets", {})
     if type(raw_sets) is not dict or len(raw_sets) > MAX_PROFILE_SETS:
         raise ProviderConfigError(_ERR_INVALID, f"[profile_sets] must be a table with at most {MAX_PROFILE_SETS} sets")
@@ -504,7 +616,39 @@ def parse_profile_set_config(
     selected = sets.get(selector) if selector is not None else None
     if selector is not None and selected is None:
         raise ProviderConfigError(_ERR_INVALID, "[launch].profile_set must reference a declared profile set")
-    return ProfileSetConfig(selected, tuple(sets.values()), hash_providers_config_bytes(raw))
+    return ProviderConfig(expected_instances, defaults, launch), ProfileSetConfig(
+        selected, tuple(sets.values()), hash_providers_config_bytes(raw)
+    )
+
+
+def _parse_standing_policy_config(
+    raw: bytes, *, sandbox: Path
+) -> tuple[tuple[ProviderInstanceSpec, ...], ProfileSetConfig]:
+    """Validate instances and selected set from a single protected snapshot."""
+    parsed = _decode_provider_config_bytes(raw)
+    if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
+        raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
+    instances = _parse_providers(parsed.get("providers"), sandbox=sandbox)
+    _, sets = _provider_and_sets_from_snapshot(parsed, raw, instances)
+    _require_enabled_set_default(sets)
+    return instances, sets
+
+
+def _require_enabled_set_default(sets: ProfileSetConfig) -> None:
+    selected = sets.selected
+    if selected is not None and not any(
+        member.provider == selected.default_provider and member.enabled for member in selected.members
+    ):
+        raise ProviderConfigError(_ERR_INVALID, "selected profile set default is disabled")
+
+
+def _read_provider_config_snapshot(
+    config_dir: Path | None, sandbox_dir: Path | None
+) -> tuple[bytes | None, Path]:
+    pw_home = _account_home()
+    target_dir = default_config_dir() if config_dir is None else Path(config_dir)
+    sandbox = (pw_home / "opencode-sandbox").resolve() if sandbox_dir is None else Path(sandbox_dir).resolve()
+    return _read_trusted_toml_bytes(target_dir, sandbox=sandbox), sandbox
 
 
 def load_provider_config_with_digest(
@@ -513,13 +657,38 @@ def load_provider_config_with_digest(
     sandbox_dir: Path | None = None,
 ) -> tuple[ProviderConfig | None, str | None]:
     """Atomically read, hash, and strictly validate providers.toml from one captured byte buffer."""
-    pw_home = _account_home()
-    target_dir = default_config_dir() if config_dir is None else Path(config_dir)
-    sandbox = (pw_home / "opencode-sandbox").resolve() if sandbox_dir is None else Path(sandbox_dir).resolve()
-    raw = _read_trusted_toml_bytes(target_dir, sandbox=sandbox)
+    raw, sandbox = _read_provider_config_snapshot(config_dir, sandbox_dir)
     if raw is None:
         return None, None
     return _parse_provider_config_bytes(raw, sandbox=sandbox), hash_providers_config_bytes(raw)
+
+
+def _parse_managed_provider_config_bytes(
+    raw: bytes, *, sandbox: Path,
+) -> tuple[ProviderConfig, ProfileSetConfig]:
+    parsed = _decode_provider_config_bytes(raw)
+    if not set(parsed) <= _TOP_LEVEL_KEYS | {"profile_sets"}:
+        raise ProviderConfigError(_ERR_INVALID, _ERR_UNKNOWN_SECTION)
+    instances = _parse_providers(parsed.get("providers"), sandbox=sandbox)
+    config, sets = _provider_and_sets_from_snapshot(parsed, raw, instances)
+    _require_enabled_set_default(sets)
+    return config, sets
+
+
+def load_managed_provider_config_with_digest(
+    *,
+    config_dir: Path | None = None,
+    sandbox_dir: Path | None = None,
+) -> tuple[ProviderConfig | None, str | None]:
+    """Permit dormant declarations, but never project a selected set as an ordinary launch."""
+    raw, sandbox = _read_provider_config_snapshot(config_dir, sandbox_dir)
+    if raw is None:
+        return None, None
+    config, sets = _parse_managed_provider_config_bytes(raw, sandbox=sandbox)
+    if sets.selected is not None:
+        raise ProviderConfigError("named_profile_set_unavailable", _ERR_NAMED_SET)
+
+    return config, sets.config_digest
 
 
 def load_provider_config(

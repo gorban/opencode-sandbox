@@ -1,0 +1,43 @@
+{
+  "generator": "contract/codegen.ts",
+  "files": [
+    "types.ts",
+    "validators-events.ts",
+    "validators-requests.ts",
+    "validators-responses.ts"
+  ],
+  "type_names": [
+    "DeepThree",
+    "ErrorFrame",
+    "ErrorResponse",
+    "EvOne",
+    "EventFrames",
+    "Flag",
+    "Id",
+    "Leaf1",
+    "Leaf2",
+    "Leaf3",
+    "LeafKindNumber1",
+    "LeafKindNumber2",
+    "LeafKindNumber3",
+    "LeafKindNumber4",
+    "LeafKindNumber5",
+    "LeafKindNumber6",
+    "LeafKindNumber7",
+    "LeafKindNumber8",
+    "Leaves",
+    "LongEnum",
+    "ManyLeaves",
+    "Mixed",
+    "Nothing",
+    "Nullable",
+    "Num",
+    "Open",
+    "ReqOne",
+    "RequestFrames",
+    "ResOne",
+    "ResponseFrames",
+    "Tag",
+    "Wrapped"
+  ]
+}

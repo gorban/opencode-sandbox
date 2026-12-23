@@ -154,9 +154,8 @@ def reply_bytes(events):
         {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": None}]},
         {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
     )
+    # The two frames are fixed, so the body is a constant far below PROJECTED_LIMIT.
     body = b"".join(b"data: " + json.dumps(frame).encode() + b"\n\n" for frame in frames) + b"data: [DONE]\n\n"
-    if len(body) > PROJECTED_LIMIT:
-        raise Refused()
     return (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n"
             + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
 

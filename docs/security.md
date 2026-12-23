@@ -7,6 +7,23 @@ capabilities dropped under SELinux. DevTools, Postgres and the Docker sidecar ar
 default. The containers share your host kernel. A microVM runtime such as libkrun
 (`--runtime=krun`) can provide stronger isolation and would require a separate setup.
 
+- **Seccomp:** the containers the `oc-sandbox` script starts itself (the agent,
+  Chromium, Postgres, the Docker sidecar and short-lived helpers) use a seccomp profile derived
+  from Podman's own default (the path `podman info` reports) without the kernel keyring calls
+  `keyctl`, `add_key` and `request_key`. The launcher refuses to start containers if the host's
+  default profile has keys it does not recognise, or has no default profile it can read, so check
+  a new Podman release before upgrading. A Postgres, Chromium or Docker sidecar started under
+  another profile or core limit is not reused. Chromium is recreated on the next start. A plain
+  relaunch refuses such a Postgres or Docker sidecar until `-p` or `-D` recreates it.
+- **Crash collection is the host's:** these containers run with a core-file limit of 0, so no
+  core file is written inside a container or its volumes. The limit does not stop the host's
+  crash collector. When the host's `core_pattern` pipes to a program, the kernel passes that
+  program the crashed process's memory whatever the limit. `systemd-coredump` (the Fedora
+  default) honours the limit and stores no core image, but it still writes the process's command
+  line and environment to the journal. Another collector may keep the whole image. The agent's
+  environment holds any provider API key you export (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …),
+  and any process may hold credentials in memory. Where that matters, use a collector that
+  honours the limit and keep the journal private, or turn host crash collection off.
 - **Shared files:** every agent mounts all of `~/opencode-sandbox` and shares one SELinux
   level and the `oc-home` volume. Each pod has its own network namespace and volumes for
   Chromium, Postgres and the Docker sidecar.

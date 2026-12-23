@@ -9,10 +9,17 @@ import sqlite3
 import threading
 from typing import Any
 
+from oc_workflow.builtin_pipeline import (
+    StepInputVerificationStamp,
+    close_step_input_stamp,
+    precheck_step_inputs_for_dispatch,
+    verify_step_inputs_unchanged_in_tx,
+)
 from oc_workflow.canonical import (
     FIELD_RE,
     canonical_json_str,
     check_no_control_or_bidi,
+    compute_repinned_v2_if_valid_in_tx,
     compute_run_parameters_digest,
     domain_sha256,
     require_strict_bool,
@@ -25,6 +32,7 @@ from oc_workflow.canonical import (
 from oc_workflow.errors import (
     ERR_AWAKEABLE_EXPIRED,
     ERR_HUMAN_INPUT_LEASE_ACTIVE,
+    ERR_INVALID_ACTION_FOR_REVISION,
     ERR_LEASE_EXPIRED_REVOKE_REQUIRED,
     ERR_MAX_ACTIVE_RUNS_EXCEEDED,
     ERR_OBSERVE_ONLY_EFFECT_FORBIDDEN,
@@ -34,8 +42,11 @@ from oc_workflow.errors import (
     ERR_SNAPSHOT_INTEGRITY_FAILED,
     ERR_STALE_GRANT_GENERATION_OR_LEASE,
     ERR_STALE_SUPERVISOR_EPOCH,
+    ERR_STEP_SUPERSEDED,
     ERR_STORE_DEGRADED_HALT,
+    ERR_TARGET_CHANGED,
     ERR_UNSUPPORTED_ROLE,
+    MaterializationError,
     WorkflowAuthError,
     WorkflowDegradedError,
     WorkflowLeaseError,
@@ -43,6 +54,7 @@ from oc_workflow.errors import (
     WorkflowSchemaError,
     WorkflowStaleError,
     WorkflowStoreError,
+    WorkspaceProbeError,
 )
 from oc_workflow.plan import (
     CompiledWorkflowPlan,
@@ -66,10 +78,17 @@ from oc_workflow.ports import (
     WorkflowLeaseProposalReceipt,
     WorkflowRunLeaseGrant,
     WorkflowRunLeaseRequest,
+    persisted_lease_expiry_reason,
+    read_clock_bracket,
 )
 from oc_workflow.schema import (
     ALLOWED_WAVE1_AUTONOMY,
+    APPROVING_GATE_ACTIONS,
     GATE_ACTION_TO_WHEN,
+)
+from oc_workflow.spool import (
+    VerifyEvidence,
+    canonicalize_verify_evidence,
 )
 from oc_workflow.staging import (
     WorkflowStagingManager,
@@ -130,6 +149,9 @@ class LeasedStepDispatch:
     spec_digest: str
     target_addr: str | None
     target_incarnation_id: str | None
+    input_spool_relpath: str | None = None
+    task_brief_sha256: str | None = None
+    feedback_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +234,8 @@ def _build_lease_request(
     autonomy: AutonomyMode,
     requested_ttl_us: int,
     limits_digest: str | None = None,
+    run_id: str | None = None,
+    inputs: Mapping[str, str] | None = None,
 ) -> WorkflowRunLeaseRequest:
     owner_role = "operator" if actor.role == Role.OPERATOR else "orchestrator"
     return WorkflowRunLeaseRequest(
@@ -232,6 +256,8 @@ def _build_lease_request(
         max_blind_check_spend_microusd=plan.spec.limits.max_blind_check_spend_microusd,
         requested_ttl_us=requested_ttl_us,
         limits_digest=limits_digest,
+        run_id=run_id,
+        inputs=dict(inputs) if inputs is not None else None,
     )
 
 
@@ -384,7 +410,8 @@ def _insert_admitted_run_in_tx(
                 mode, route_kind, semantics_version, status, pause_reasons_json,
                 autonomy, is_exclusive, state_version, state_json,
                 run_parameters_json, run_parameters_digest, lease_request_id,
-                grant_generation, lease_expires_at_us, effective_target_scope_json,
+                grant_generation, lease_expires_at_us, lease_boot_id,
+                lease_boottime_expires_at_us, effective_target_scope_json,
                 lease_caps_json, cumulative_usage_json, owner_principal, owner_role,
                 started_by, started_by_role, survives_restart, last_event_seq,
                 last_tick_at_us, paused_at_us, created_at_us, updated_at_us
@@ -394,6 +421,7 @@ def _insert_admitted_run_in_tx(
                 ?, ?, 1, '{}',
                 ?, ?, ?,
                 ?, ?, ?,
+                ?, ?,
                 ?, '{}', ?, ?,
                 ?, ?, ?, 0,
                 NULL, NULL, ?, ?
@@ -415,6 +443,8 @@ def _insert_admitted_run_in_tx(
                 grant.lease_request_id,
                 grant.grant_generation,
                 grant.expires_at_us,
+                grant.boot_id,
+                grant.boottime_expires_at_us,
                 canonical_json_str(grant.effective_target_scope.to_canonical_dict()),
                 lease_caps_json,
                 grant.owner_principal,
@@ -707,6 +737,7 @@ def _awakeable_lane_step_matches(
         and int(lane["lane_seq"]) == int(aw["expected_lane_seq"])
         and lane["awaiting_awakeable_ref"] == token_hash
         and str(step["status"]) == "awaiting_gate"
+        and str(step["step_kind"]) == "await_human_gate"
     )
 
 
@@ -876,6 +907,7 @@ class WorkflowEngine:
         inputs: Mapping[str, Any],
         requested_ttl_us: int,
         displayed_workflow_plan_digest: str | None = None,
+        run_id: str | None = None,
     ) -> WorkflowLeaseProposalReceipt:
         """Flow A dashboard entry: strictly proposal-only, never starts a run or mints a lease."""
         self.assert_store_not_degraded()
@@ -907,6 +939,8 @@ class WorkflowEngine:
             autonomy=plan.spec.autonomy,
             requested_ttl_us=requested_ttl_us,
             limits_digest=_compute_limits_digest(plan),
+            run_id=run_id,
+            inputs=params,
         )
         return self.lease_port.propose_run_lease(
             actor,
@@ -984,7 +1018,14 @@ class WorkflowEngine:
     ) -> WorkflowRunLeaseGrant:
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
-            decision_now_us = self.clock.wall_us()
+            from oc_workflow.queue import assert_instance_not_blocked_in_tx
+
+            assert_instance_not_blocked_in_tx(
+                conn,
+                params["instance_name"],
+                starting_role="operator" if actor.role == Role.OPERATOR else "orchestrator",
+            )
+            boot_before_us, decision_now_us, _, current_boot_id = read_clock_bracket(self.clock)
             active_row = conn.execute(
                 """
                 SELECT COUNT(*) AS cnt FROM workflow_runs
@@ -1004,6 +1045,8 @@ class WorkflowEngine:
                 req,
                 display_confirmation=display_confirmation,
                 now_us=decision_now_us,
+                boottime_us=boot_before_us,
+                boot_id=current_boot_id,
             )
             try:
                 _persist_spec_snapshot_in_tx(conn, plan, lock_json_str, decision_now_us)
@@ -1068,9 +1111,13 @@ class WorkflowEngine:
         )
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
-            promote_now_us = self.clock.wall_us()
+            _, promote_now_us, promote_boot_after, promote_boot_id = read_clock_bracket(self.clock)
             run = conn.execute(
-                "SELECT status, lease_expires_at_us FROM workflow_runs WHERE run_id = ?",
+                """
+                SELECT status, lease_expires_at_us, lease_boot_id, lease_boottime_expires_at_us
+                  FROM workflow_runs
+                 WHERE run_id = ?
+                """,
                 (grant.run_id,),
             ).fetchone()
             if run is None or str(run["status"]) != "admitted_staging":
@@ -1078,9 +1125,16 @@ class WorkflowEngine:
                     "RUN_NOT_IN_ADMITTED_STAGING",
                     f"Run {grant.run_id} is no longer in admitted_staging",
                 )
-            if int(run["lease_expires_at_us"]) <= promote_now_us:
+            exp_reason = persisted_lease_expiry_reason(
+                run,
+                wall_us=promote_now_us,
+                boottime_us=promote_boot_after,
+                boot_id=promote_boot_id,
+            )
+            if exp_reason is not None:
                 raise WorkflowLeaseError(
-                    "LEASE_EXPIRED", f"Lease expired during staging for {grant.run_id}"
+                    "LEASE_EXPIRED",
+                    f"Lease expired during staging for {grant.run_id}: {exp_reason}",
                 )
             self.lease_port.verify_active_lease(
                 conn,
@@ -1093,6 +1147,8 @@ class WorkflowEngine:
                 expected_instance_name=instance_name,
                 expected_run_parameters_digest=params_digest,
                 now_us=promote_now_us,
+                boottime_us=promote_boot_after,
+                boot_id=promote_boot_id,
             )
             initial = plan.initial_state
             step_id = "main.s1"
@@ -1182,6 +1238,9 @@ class WorkflowEngine:
                 (fail_now_us, run_id),
             )
             if cur.rowcount == 1:
+                from oc_workflow.queue import release_worker_reservation_in_tx
+
+                release_worker_reservation_in_tx(conn, run_id=run_id)
                 self.lease_port.release_run_lease_in_tx(
                     conn,
                     run_id=run_id,
@@ -1293,10 +1352,22 @@ class WorkflowEngine:
         run: Mapping[str, Any],
         *,
         now_us: int,
+        boottime_us: int | None = None,
+        boot_id: str | None = None,
     ) -> None:
-        if int(run["lease_expires_at_us"]) <= now_us:
+        eff_boottime = boottime_us
+        eff_boot_id = boot_id
+        if eff_boottime is None or eff_boot_id is None:
+            _, _, eff_boottime, eff_boot_id = read_clock_bracket(self.clock)
+        exp_reason = persisted_lease_expiry_reason(
+            run,
+            wall_us=now_us,
+            boottime_us=eff_boottime,
+            boot_id=eff_boot_id,
+        )
+        if exp_reason is not None:
             raise WorkflowLeaseError(
-                "LEASE_EXPIRED", f"Lease expired for run {run['run_id']}"
+                "LEASE_EXPIRED", f"Lease expired for run {run['run_id']}: {exp_reason}"
             )
         self.lease_port.verify_active_lease(
             conn,
@@ -1309,6 +1380,8 @@ class WorkflowEngine:
             expected_instance_name=str(run["instance_name"]),
             expected_run_parameters_digest=str(run["run_parameters_digest"]),
             now_us=now_us,
+            boottime_us=eff_boottime,
+            boot_id=eff_boot_id,
         )
 
     def _fail_exhausted_step_attempts_in_tx(
@@ -1345,6 +1418,46 @@ class WorkflowEngine:
             failure_reason="MAX_ATTEMPTS_EXCEEDED",
         )
 
+    def _verify_ship_lane_inputs_for_lease_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        run_id: str,
+        lane_key: str,
+        step: Mapping[str, Any],
+        explicit_run_id: str | None,
+        prechecks: Mapping[
+            tuple[str, str, str],
+            tuple[StepInputVerificationStamp | None, Exception | None],
+        ],
+    ) -> tuple[bool, StepInputVerificationStamp | None]:
+        step_id = str(step["step_id"])
+        step_order = int(step["step_order"])
+        stamp, precheck_exc = prechecks.get((run_id, lane_key, step_id), (None, None))
+        if step_order > 1:
+            if precheck_exc is not None:
+                if (
+                    explicit_run_id is None
+                    and isinstance(precheck_exc, MaterializationError)
+                    and precheck_exc.code == "STEP_INPUTS_NOT_MATERIALIZED"
+                ):
+                    return False, None
+                raise precheck_exc
+            if stamp is None:
+                if explicit_run_id is None:
+                    return False, None
+                raise MaterializationError(
+                    "STEP_INPUTS_NOT_MATERIALIZED",
+                    f"Step inputs for {run_id}:{lane_key}/{step_id} are not materialized",
+                )
+            verify_step_inputs_unchanged_in_tx(conn, stamp)
+            return True, stamp
+        if precheck_exc is not None:
+            raise precheck_exc
+        if stamp is not None:
+            verify_step_inputs_unchanged_in_tx(conn, stamp)
+        return True, stamp
+
     def _lease_candidate_step_in_tx(
         self,
         conn: sqlite3.Connection,
@@ -1354,6 +1467,12 @@ class WorkflowEngine:
         step: Mapping[str, Any],
         state_dict: Mapping[str, Any],
         now_us: int,
+        explicit_run_id: str | None = None,
+        prechecks: Mapping[
+            tuple[str, str, str],
+            tuple[StepInputVerificationStamp | None, Exception | None],
+        ]
+        | None = None,
     ) -> LeasedStepDispatch | None:
         run_id = str(run["run_id"])
         lane_key = str(lane["lane_key"])
@@ -1363,6 +1482,7 @@ class WorkflowEngine:
                 conn, run=run, lane=lane, step_id=step_id, now_us=now_us
             )
             return None
+        verified_stamp: StepInputVerificationStamp | None = None
         if state_dict["shape"] == "ship_lane":
             if int(lane["spawns_used"]) >= int(state_dict["max_spawns"]):
                 conn.execute(
@@ -1384,6 +1504,16 @@ class WorkflowEngine:
                     outcome_code="lane_spawn_limit",
                     now_us=now_us,
                 )
+                return None
+            ready, verified_stamp = self._verify_ship_lane_inputs_for_lease_in_tx(
+                conn,
+                run_id=run_id,
+                lane_key=lane_key,
+                step=step,
+                explicit_run_id=explicit_run_id,
+                prechecks=prechecks or {},
+            )
+            if not ready:
                 return None
             conn.execute(
                 """
@@ -1422,18 +1552,24 @@ class WorkflowEngine:
             """,
             (now_us, now_us, run_id),
         )
+        lease_event_payload: dict[str, Any] = {
+            "attempt_no": next_attempt,
+            "grant_generation": grant_gen,
+            "idempotency_key": idem_key,
+            "lease_epoch": self.supervisor_epoch,
+        }
+        if verified_stamp is not None:
+            lease_event_payload["input_spool_relpath"] = verified_stamp.spool_relpath
+            lease_event_payload["task_brief_sha256"] = verified_stamp.task_brief_sha256
+            if verified_stamp.feedback_sha256 is not None:
+                lease_event_payload["feedback_sha256"] = verified_stamp.feedback_sha256
         seq, _ = append_workflow_event_in_tx(
             conn,
             run_id=run_id,
             event_type="step_leased",
             lane_key=lane_key,
             step_id=step_id,
-            payload={
-                "attempt_no": next_attempt,
-                "grant_generation": grant_gen,
-                "idempotency_key": idem_key,
-                "lease_epoch": self.supervisor_epoch,
-            },
+            payload=lease_event_payload,
             now_us=now_us,
         )
         conn.execute(
@@ -1459,7 +1595,84 @@ class WorkflowEngine:
             spec_digest=str(run["spec_digest"]),
             target_addr=lane["target_addr"],
             target_incarnation_id=lane["target_incarnation_id"],
+            input_spool_relpath=(
+                verified_stamp.spool_relpath if verified_stamp is not None else None
+            ),
+            task_brief_sha256=(
+                verified_stamp.task_brief_sha256 if verified_stamp is not None else None
+            ),
+            feedback_sha256=(
+                verified_stamp.feedback_sha256 if verified_stamp is not None else None
+            ),
         )
+
+    def _precheck_schedule_candidates(
+        self,
+        *,
+        run_id: str | None,
+    ) -> dict[tuple[str, str, str], tuple[StepInputVerificationStamp | None, Exception | None]]:
+        prechecks: dict[
+            tuple[str, str, str], tuple[StepInputVerificationStamp | None, Exception | None]
+        ] = {}
+        try:
+            with self.store.read_conn() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT r.run_id, l.lane_key, s.step_id, s.step_order, s.state_name,
+                           r.workflow_plan_digest, r.spec_digest, r.workflow_id,
+                           r.route_kind, r.semantics_version, r.autonomy
+                      FROM workflow_runs r
+                      JOIN workflow_lane_state l ON l.run_id = r.run_id
+                      JOIN workflow_steps s
+                        ON s.run_id = l.run_id AND s.step_id = l.active_step_id
+                     WHERE r.status = 'running'
+                       AND l.status = 'active'
+                       AND s.status = 'pending'
+                       AND s.step_kind = 'execute'
+                       AND (? IS NULL OR r.run_id = ?)
+                     ORDER BY r.created_at_us ASC, l.lane_key ASC
+                    """,
+                    (run_id, run_id),
+                ).fetchall()
+                ship_candidates: list[tuple[str, str, str, int]] = []
+                for row in rows:
+                    try:
+                        plan_body = _load_plan_body_in_tx(conn, row)
+                        state_dict = _find_state_dict(plan_body, str(row["state_name"]))
+                    except (WorkflowStoreError, WorkflowSchemaError):
+                        continue
+                    if state_dict.get("shape") == "ship_lane":
+                        ship_candidates.append(
+                            (
+                                str(row["run_id"]),
+                                str(row["lane_key"]),
+                                str(row["step_id"]),
+                                int(row["step_order"]),
+                            )
+                        )
+            for cand_run_id, lane_key, step_id, step_order in ship_candidates:
+                try:
+                    stamp = precheck_step_inputs_for_dispatch(
+                        self.store,
+                        state_root=self.store.state_dir,
+                        run_id=cand_run_id,
+                        lane_key=lane_key,
+                        step_id=step_id,
+                        require_materialized=step_order > 1,
+                    )
+                    prechecks[(cand_run_id, lane_key, step_id)] = (stamp, None)
+                except (
+                    WorkflowStoreError,
+                    WorkflowStaleError,
+                    WorkflowSchemaError,
+                    WorkflowAuthError,
+                ) as exc:
+                    prechecks[(cand_run_id, lane_key, step_id)] = (None, exc)
+            return prechecks
+        except Exception:
+            for stamp, _ in prechecks.values():
+                close_step_input_stamp(stamp)
+            raise
 
     def _try_schedule_single_candidate_in_tx(
         self,
@@ -1468,6 +1681,10 @@ class WorkflowEngine:
         candidate: Mapping[str, Any],
         explicit_run_id: str | None,
         decision_now_us: int,
+        prechecks: Mapping[
+            tuple[str, str, str],
+            tuple[StepInputVerificationStamp | None, Exception | None],
+        ],
     ) -> tuple[LeasedStepDispatch | None, str | None]:
         cand_run_id = str(candidate["run_id"])
         run = conn.execute(_SQL_SELECT_RUN_BY_ID, (cand_run_id,)).fetchone()
@@ -1513,6 +1730,8 @@ class WorkflowEngine:
             step=step,
             state_dict=state_dict,
             now_us=decision_now_us,
+            explicit_run_id=explicit_run_id,
+            prechecks=prechecks,
         )
         return dispatch, None
 
@@ -1522,6 +1741,10 @@ class WorkflowEngine:
         *,
         run_id: str | None,
         decision_now_us: int,
+        prechecks: Mapping[
+            tuple[str, str, str],
+            tuple[StepInputVerificationStamp | None, Exception | None],
+        ],
     ) -> tuple[LeasedStepDispatch | None, str | None]:
         candidates = conn.execute(
             """
@@ -1545,6 +1768,7 @@ class WorkflowEngine:
                 candidate=candidate,
                 explicit_run_id=run_id,
                 decision_now_us=decision_now_us,
+                prechecks=prechecks,
             )
             if dispatch is not None or expired_detail is not None:
                 return dispatch, expired_detail
@@ -1557,14 +1781,20 @@ class WorkflowEngine:
     ) -> LeasedStepDispatch | None:
         """Flow B: lease next pending execute step strictly for 'running' runs."""
         self.assert_store_not_degraded()
-        with self.store.write_tx() as conn:
-            self.assert_store_not_degraded()
-            decision_now_us = self.clock.wall_us()
-            dispatch, expired_detail = self._try_schedule_candidate_in_tx(
-                conn,
-                run_id=run_id,
-                decision_now_us=decision_now_us,
-            )
+        prechecks = self._precheck_schedule_candidates(run_id=run_id)
+        try:
+            with self.store.write_tx() as conn:
+                self.assert_store_not_degraded()
+                decision_now_us = self.clock.wall_us()
+                dispatch, expired_detail = self._try_schedule_candidate_in_tx(
+                    conn,
+                    run_id=run_id,
+                    decision_now_us=decision_now_us,
+                    prechecks=prechecks,
+                )
+        finally:
+            for stamp, _ in prechecks.values():
+                close_step_input_stamp(stamp)
         if expired_detail is not None:
             raise WorkflowLeaseError(ERR_LEASE_EXPIRED_REVOKE_REQUIRED, expired_detail)
         return dispatch
@@ -1654,6 +1884,10 @@ class WorkflowEngine:
         )
         conn.execute(
             "DELETE FROM workflow_lane_leases WHERE owner_workflow_run_id = ?",
+            (run_id,),
+        )
+        conn.execute(
+            "DELETE FROM workflow_worker_reservations WHERE run_id = ?",
             (run_id,),
         )
         conn.execute(
@@ -1785,6 +2019,26 @@ class WorkflowEngine:
             )
         next_lane_seq = int(lane["lane_seq"]) + 1
         new_step_id = f"{lane_key}.s{next_lane_seq}"
+        open_lane_items = conn.execute(
+            """
+            SELECT awakeable_ref FROM human_inbox_items
+             WHERE workflow_run_id = ?
+               AND lane_key = ?
+               AND step_id = ?
+               AND status = 'open'
+               AND awakeable_ref IS NOT NULL
+            """,
+            (run_id, lane_key, completed_step_id),
+        ).fetchall()
+        for open_row in open_lane_items:
+            supersede_gate_in_tx(
+                conn,
+                run_id=run_id,
+                awakeable_ref=str(open_row["awakeable_ref"]),
+                new_status="superseded",
+                reason="lane_advanced",
+                now_us=now_us,
+            )
         conn.execute(
             """
             UPDATE workflow_lane_state
@@ -1915,6 +2169,85 @@ class WorkflowEngine:
         _verify_target_ownership_in_tx(conn, run, lane)
         return run, lane, step
 
+    def _check_verify_evidence_against_run(
+        self,
+        *,
+        run: Mapping[str, Any],
+        outcome_code: str,
+        output_digest: str | None,
+        verify_evidence: VerifyEvidence,
+    ) -> tuple[str, dict[str, Any]]:
+        try:
+            run_params = json.loads(str(run["run_parameters_json"]))
+        except ValueError as exc:
+            raise WorkflowStoreError(
+                "RUN_PARAMETERS_JSON_INVALID", "Invalid run_parameters_json"
+            ) from exc
+        run_base_sha = (
+            str(run_params["base_commit_sha"])
+            if isinstance(run_params, dict) and type(run_params.get("base_commit_sha")) is str
+            else ""
+        )
+        try:
+            verify_doc, _, verify_digest = canonicalize_verify_evidence(
+                verify_evidence, expected_base_commit_sha=run_base_sha
+            )
+        except WorkspaceProbeError as exc:
+            if exc.code in ("INVALID_VERIFY_PROVENANCE", "VERIFY_BASE_COMMIT_MISMATCH"):
+                raise WorkflowPolicyError(exc.code, exc.detail) from exc
+            raise WorkflowSchemaError(exc.code, exc.detail) from exc
+        expected_passed = outcome_code == "verify_passed"
+        if outcome_code in ("verify_failed", "verify_passed") and (
+            verify_evidence.passed is not expected_passed
+        ):
+            raise WorkflowPolicyError(
+                "VERIFY_VERDICT_MISMATCH",
+                f"verify_evidence.passed={verify_evidence.passed!r} mismatches {outcome_code!r}",
+            )
+        if output_digest is not None and not _safe_str_equal(output_digest, verify_digest):
+            raise WorkflowPolicyError(
+                "VERIFY_OUTPUT_DIGEST_MISMATCH",
+                "output_digest does not match canonical VerifyEvidence digest",
+            )
+        return verify_digest, verify_doc
+
+    def _validate_step_verify_evidence_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        run: Mapping[str, Any],
+        step: Mapping[str, Any],
+        outcome_code: str,
+        output_digest: str | None,
+        verify_evidence: VerifyEvidence | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        plan_body = _load_plan_body_in_tx(conn, run)
+        state_dict = _find_state_dict(plan_body, str(step["state_name"]))
+        is_verify_state = (
+            state_dict.get("shape") == "deterministic"
+            and state_dict.get("action") == "safe_run_verify"
+        )
+        if not is_verify_state or outcome_code == "verify_probe_error":
+            if verify_evidence is not None:
+                raise WorkflowPolicyError(
+                    "UNEXPECTED_VERIFY_EVIDENCE",
+                    "verify_evidence is only allowed on safe_run_verify outcomes",
+                )
+            return output_digest, None
+        if outcome_code == "verify_failed" and verify_evidence is None:
+            raise WorkflowSchemaError(
+                "VERIFY_EVIDENCE_REQUIRED",
+                "Settling verify_failed requires bounded VerifyEvidence",
+            )
+        if verify_evidence is None:
+            return output_digest, None
+        return self._check_verify_evidence_against_run(
+            run=run,
+            outcome_code=outcome_code,
+            output_digest=output_digest,
+            verify_evidence=verify_evidence,
+        )
+
     def apply_step_or_tool_result(
         self,
         *,
@@ -1925,6 +2258,7 @@ class WorkflowEngine:
         outcome_code: str,
         output_digest: str | None = None,
         failure_reason: str | None = None,
+        verify_evidence: VerifyEvidence | None = None,
     ) -> StepTransitionResult:
         """Flow C: apply step result strictly after passing post-lock epoch/generation/lease fence."""
         self.assert_store_not_degraded()
@@ -1946,6 +2280,14 @@ class WorkflowEngine:
                 grant_generation=grant_generation,
                 decision_now_us=decision_now_us,
             )
+            effective_digest, verify_doc = self._validate_step_verify_evidence_in_tx(
+                conn,
+                run=run,
+                step=step,
+                outcome_code=outcome_code,
+                output_digest=output_digest,
+                verify_evidence=verify_evidence,
+            )
             conn.execute(
                 """
                 UPDATE workflow_steps
@@ -1956,19 +2298,22 @@ class WorkflowEngine:
                        updated_at_us = ?
                  WHERE run_id = ? AND step_id = ? AND status = 'leased'
                 """,
-                (outcome_code, output_digest, failure_reason, decision_now_us, run_id, step_id),
+                (outcome_code, effective_digest, failure_reason, decision_now_us, run_id, step_id),
             )
+            event_payload: dict[str, Any] = {
+                "failure_reason": failure_reason,
+                "outcome_code": outcome_code,
+                "output_digest": effective_digest,
+            }
+            if verify_doc is not None:
+                event_payload["verify_evidence"] = verify_doc
             seq, _ = append_workflow_event_in_tx(
                 conn,
                 run_id=run_id,
                 event_type="step_completed",
                 lane_key=str(lane["lane_key"]),
                 step_id=step_id,
-                payload={
-                    "failure_reason": failure_reason,
-                    "outcome_code": outcome_code,
-                    "output_digest": output_digest,
-                },
+                payload=event_payload,
                 now_us=decision_now_us,
             )
             if step["idempotency_key"] is not None:
@@ -1981,7 +2326,7 @@ class WorkflowEngine:
                            recorded_seq = ?
                      WHERE run_id = ? AND idempotency_key = ?
                     """,
-                    (output_digest, failure_reason, seq, run_id, str(step["idempotency_key"])),
+                    (effective_digest, failure_reason, seq, run_id, str(step["idempotency_key"])),
                 )
             return self._advance_statechart_in_tx(
                 conn,
@@ -2273,6 +2618,111 @@ class WorkflowEngine:
                     now_us=now_us,
                 )
 
+    def verify_gate_plan_and_state_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        run: Mapping[str, Any],
+        step: Mapping[str, Any],
+        action_id: str,
+        expected_gate_kind: str,
+        verified_snapshot_pin: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any], str]:
+        """Verify ruling 6.7 rows 9-10 and ruling 6.8 gate_kind & GateSnapshotPin proof."""
+        if expected_gate_kind not in ("code_review", "decision"):
+            raise WorkflowPolicyError(
+                ERR_TARGET_CHANGED,
+                f"Invalid expected_gate_kind: {expected_gate_kind!r}",
+            )
+        if type(verified_snapshot_pin) is not bool:
+            raise WorkflowPolicyError(
+                ERR_TARGET_CHANGED,
+                "verified_snapshot_pin must be a bool",
+            )
+        plan_body = _load_plan_body_in_tx(conn, run)
+        state_name = str(step["state_name"])
+        try:
+            state_dict = _find_state_dict(plan_body, state_name)
+        except WorkflowStoreError as exc:
+            raise WorkflowStoreError(ERR_SNAPSHOT_INTEGRITY_FAILED, str(exc)) from exc
+        if str(state_dict.get("shape")) != "human_gate_async":
+            raise WorkflowPolicyError(
+                ERR_TARGET_CHANGED,
+                f"State {state_name!r} is not human_gate_async",
+            )
+        require_pin = bool(state_dict.get("require_commit_pin", False))
+        plan_gate_kind = "code_review" if require_pin else "decision"
+        if plan_gate_kind != expected_gate_kind:
+            raise WorkflowPolicyError(
+                ERR_TARGET_CHANGED,
+                f"Plan gate_kind {plan_gate_kind!r} disagrees with item gate_kind {expected_gate_kind!r}",
+            )
+        if (
+            require_pin
+            and action_id in APPROVING_GATE_ACTIONS
+            and verified_snapshot_pin is not True
+        ):
+            raise WorkflowPolicyError(
+                ERR_TARGET_CHANGED,
+                "Approving action on require_commit_pin gate requires verified GateSnapshotPin",
+            )
+        if action_id not in state_dict.get("actions", ()):
+            raise WorkflowPolicyError(
+                ERR_INVALID_ACTION_FOR_REVISION,
+                f"Action {action_id!r} is not declared on gate state {state_name!r}",
+            )
+        outcome_code = GATE_ACTION_TO_WHEN[action_id]
+        tr = _find_transition_dict(plan_body, state_name, outcome_code)
+        if tr is None:
+            raise WorkflowPolicyError(
+                ERR_INVALID_ACTION_FOR_REVISION,
+                f"Gate state {state_name!r} declares no {outcome_code!r} transition",
+            )
+        if action_id == "reject" and require_pin:
+            dst_state = _find_state_dict(plan_body, str(tr["dst"]))
+            if not dst_state.get("terminal") or str(dst_state.get("action")) != "terminal_reject":
+                raise WorkflowPolicyError(
+                    ERR_INVALID_ACTION_FOR_REVISION,
+                    f"Gate state {state_name!r} gate_reject does not target terminal_reject",
+                )
+        return plan_body, state_dict, outcome_code
+
+    def verify_gate_run_lease_and_lane_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        aw: Mapping[str, Any],
+        awakeable_token_hash: str,
+        now_us: int,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Run ruling 6.7 rows 4-8 in exact order using awakeable-sourced run/lane/step."""
+        run_id = str(aw["run_id"])
+        lane_key = str(aw["lane_key"])
+        step_id = str(aw["step_id"])
+        run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
+        if run is None:
+            raise WorkflowStaleError(ERR_STEP_SUPERSEDED, f"Unknown run {run_id}")
+        if str(run["status"]) == "paused" or str(run["pause_reasons_json"]) != "[]":
+            raise WorkflowPolicyError(ERR_RUN_PAUSED, f"Run {run_id} is paused")
+        if str(run["status"]) != "running":
+            raise WorkflowStaleError(ERR_STEP_SUPERSEDED, f"Run {run_id} not running")
+        try:
+            self._verify_run_lease_in_tx(conn, run, now_us=now_us)
+        except (WorkflowLeaseError, WorkflowStaleError) as exc:
+            raise WorkflowStaleError(ERR_STEP_SUPERSEDED, str(exc)) from exc
+        lane = conn.execute(_SQL_SELECT_LANE, (run_id, lane_key)).fetchone()
+        step = conn.execute(_SQL_SELECT_STEP, (run_id, step_id)).fetchone()
+        if (
+            lane is None
+            or step is None
+            or not _awakeable_lane_step_matches(lane, step, aw, awakeable_token_hash)
+        ):
+            raise WorkflowStaleError(
+                ERR_STEP_SUPERSEDED,
+                f"Lane/step state does not match awakeable for {run_id}:{step_id}",
+            )
+        return dict(run), dict(lane), dict(step)
+
     def consume_gate_in_tx(
         self,
         conn: sqlite3.Connection,
@@ -2284,6 +2734,8 @@ class WorkflowEngine:
         action_id: str,
         now_us: int,
         receipt_digest: str | None = None,
+        expected_gate_kind: str,
+        verified_snapshot_pin: bool,
     ) -> StepTransitionResult:
         """Advance lane state inside inbox_resolve's BEGIN IMMEDIATE after awakeable consumption."""
         if not conn.in_transaction:
@@ -2319,34 +2771,20 @@ class WorkflowEngine:
                 ERR_AWAKEABLE_EXPIRED,
                 f"Awakeable {awakeable_token_hash} expired at {aw['expires_at_us']} <= {now_us}",
             )
-        run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
-        if run is None:
-            raise WorkflowStaleError(ERR_STALE_GRANT_GENERATION_OR_LEASE, f"Unknown run {run_id}")
-        if str(run["status"]) == "paused":
-            raise WorkflowPolicyError(ERR_RUN_PAUSED, f"Run {run_id} is paused")
-        if str(run["status"]) != "running":
-            raise WorkflowStaleError(ERR_STALE_GRANT_GENERATION_OR_LEASE, f"Run {run_id} not running")
-        self._verify_run_lease_in_tx(conn, run, now_us=now_us)
-
-        lane = conn.execute(_SQL_SELECT_LANE, (run_id, lane_key)).fetchone()
-        step = conn.execute(_SQL_SELECT_STEP, (run_id, step_id)).fetchone()
-        if (
-            lane is None
-            or step is None
-            or not _awakeable_lane_step_matches(lane, step, aw, awakeable_token_hash)
-        ):
-            raise WorkflowStaleError(
-                ERR_STALE_GRANT_GENERATION_OR_LEASE,
-                f"Lane/step state does not match consumed awakeable for {run_id}:{step_id}",
-            )
-        plan_body = _load_plan_body_in_tx(conn, run)
-        state_dict = _find_state_dict(plan_body, str(step["state_name"]))
-        if action_id not in state_dict.get("actions", ()):
-            raise WorkflowPolicyError(
-                "GATE_ACTION_NOT_DECLARED",
-                f"Action {action_id!r} is not declared on gate state {step['state_name']!r}",
-            )
-        outcome_code = GATE_ACTION_TO_WHEN[action_id]
+        run, lane, step = self.verify_gate_run_lease_and_lane_in_tx(
+            conn,
+            aw=aw,
+            awakeable_token_hash=awakeable_token_hash,
+            now_us=now_us,
+        )
+        _, _, outcome_code = self.verify_gate_plan_and_state_in_tx(
+            conn,
+            run=run,
+            step=step,
+            action_id=action_id,
+            expected_gate_kind=expected_gate_kind,
+            verified_snapshot_pin=verified_snapshot_pin,
+        )
         conn.execute(
             """
             UPDATE workflow_steps
@@ -2412,20 +2850,42 @@ class WorkflowEngine:
         )
         if cur.rowcount != 1:
             return False
-        inbox_cur = conn.execute(
-            """
-            UPDATE human_inbox_items
-               SET severity = CASE WHEN severity = 'critical' THEN 'critical' ELSE 'high' END,
-                   snooze_until_us = NULL,
-                   item_revision = item_revision + 1,
-                   updated_at_us = ?
-             WHERE workflow_run_id = ?
-               AND awakeable_ref = ?
-               AND status = 'open'
-            """,
-            (now_us, run_id, token_hash),
-        )
-        if inbox_cur.rowcount > 0:
+        open_items = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM human_inbox_items
+                 WHERE workflow_run_id = ?
+                   AND awakeable_ref = ?
+                   AND status = 'open'
+                """,
+                (run_id, token_hash),
+            ).fetchall()
+        ]
+        bumped = False
+        for item_row in open_items:
+            old_rev = int(item_row["item_revision"])
+            new_rev = old_rev + 1
+            new_pin = compute_repinned_v2_if_valid_in_tx(
+                conn, item_row, new_item_revision=new_rev
+            )
+            inbox_cur = conn.execute(
+                """
+                UPDATE human_inbox_items
+                   SET severity = CASE WHEN severity = 'critical' THEN 'critical' ELSE 'high' END,
+                       snooze_until_us = NULL,
+                       item_revision = ?,
+                       review_pin_v2_sha256 = ?,
+                       updated_at_us = ?
+                 WHERE item_id = ?
+                   AND item_revision = ?
+                   AND status = 'open'
+                """,
+                (new_rev, new_pin, now_us, str(item_row["item_id"]), old_rev),
+            )
+            if inbox_cur.rowcount > 0:
+                bumped = True
+        if bumped:
             conn.execute("UPDATE human_inbox_seq SET last_seq = last_seq + 1 WHERE id = 1")
         append_workflow_event_in_tx(
             conn,
@@ -2558,6 +3018,10 @@ class WorkflowEngine:
         step = conn.execute(_SQL_SELECT_STEP, (run_id, str(aw["step_id"]))).fetchone()
         if lane is None or step is None or not _awakeable_lane_step_matches(lane, step, aw, token_hash):
             return None
+        try:
+            _load_plan_body_in_tx(conn, run)
+        except WorkflowStoreError:
+            return None
         return self._dispatch_awakeable_timeout_action_in_tx(
             conn,
             run=run,
@@ -2612,7 +3076,17 @@ class WorkflowEngine:
                 "revoke_run_in_tx must be called inside an active SQLite transaction",
             )
         self.assert_store_not_degraded()
-        return store_revoke_run_in_tx(
+        notify_fn = getattr(self.lease_port, "notify_run_revoked_local_first", None)
+        hook_err: str | None = None
+        if callable(notify_fn):
+            try:
+                try:
+                    hook_err = notify_fn(run_id, reason, conn=conn)
+                except TypeError:
+                    hook_err = notify_fn(run_id, reason)
+            except Exception as exc:
+                hook_err = f"revocation_hook_failed:{type(exc).__name__}"
+        cancelled = store_revoke_run_in_tx(
             conn,
             run_id=run_id,
             actor_id=actor_id,
@@ -2620,6 +3094,17 @@ class WorkflowEngine:
             now_us=now_us,
             lease_port=self.lease_port,
         )
+        if isinstance(hook_err, str) and hook_err:
+            append_audit_log_in_tx(
+                conn,
+                actor=actor_id,
+                action="supervision_revocation_hook_incomplete",
+                target=run_id,
+                outcome="incomplete",
+                detail={"error": hook_err, "reason": reason, "run_id": run_id},
+                now_us=now_us,
+            )
+        return cancelled
 
     def stop_paused_run(
         self,

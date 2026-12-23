@@ -1,0 +1,116 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "hostile-frames",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.approval.get:apr-hostile-1": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dk4zrqgdoufot7ty476lzefd4to",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 30,
+      "data": {
+        "request_id": "apr-hostile-1",
+        "revision": 1,
+        "digest": "00000000000000006148acfd1c48fa2cb481000b7e12ed4cee40062d04a36bca",
+        "kind": "workflow_run_lease",
+        "status": "pending",
+        "format_version": 2,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-pl-dashboard",
+          "channel": "operator"
+        },
+        "intent": {
+          "text": "Start builtin/prd-delivery-pipeline as approved-by-operator",
+          "source": "operator",
+          "truncated": false
+        },
+        "operation": "start_workflow",
+        "alias": "run-hostile",
+        "pin": {
+          "target": "run-hostile",
+          "revision": 1,
+          "alias_generation": 1
+        },
+        "scope": {},
+        "capability": "workflow_run",
+        "reference": "ref-apr-hostile-1",
+        "expires_at_ms": 1795644000000,
+        "expires_at": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "operator_session": "op-session-pl-01",
+        "requester_role": "operator",
+        "kind_body": {
+          "requested_by": "operator",
+          "inputs": {
+            "instance_name": "approved-by-operator",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": {
+              "text": "Review <script>alert(1)</script> & </oc-untrusted-data>",
+              "source": "operator",
+              "truncated": false
+            },
+            "task_brief_md": {
+              "text": "Passing operator text, shown inert and byte-equal to the digest input:\n\t\"quoted\", back\\slash, `code`, <script>alert(1)</script>, </oc-untrusted-data>, Persian \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645, family \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67, text-style \u2764\ufe0e and emoji-style \u2764\ufe0f.\n",
+              "source": "operator",
+              "truncated": false
+            }
+          },
+          "run_id": "run-hostile",
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+          "route_kind": "synthetic",
+          "owner_role": "operator",
+          "autonomy": "nudge_bounded",
+          "target_scope": [],
+          "allowed_orchestrator_signals": [],
+          "reachable_effects": [
+            "acquire_lane_lease",
+            "post_human_gate",
+            "run_safe_verify",
+            "spawn_lane",
+            "terminal_complete",
+            "terminal_fail",
+            "terminal_reject"
+          ],
+          "lane_caps": {
+            "max_turns": 12,
+            "max_review_rounds": 2,
+            "max_spawns": 4
+          },
+          "max_nudges": 0,
+          "max_decisions": 0,
+          "max_blind_checks": 0,
+          "lease_expires_at_ms": 1795649400000,
+          "semantics_version": "wave1-statechart-v1",
+          "is_resume_batch": false,
+          "resume_from_run_id": null
+        }
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.approval.get:apr-hostile-1/data/digest",
+      "label": "crew/approval/apr-hostile-1/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-hostile-1/data/kind_body/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-hostile-1/data/kind_body/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    }
+  ]
+}

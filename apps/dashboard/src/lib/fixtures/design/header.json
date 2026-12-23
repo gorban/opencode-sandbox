@@ -1,0 +1,137 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "design-triage",
+  "_origin": "design-locked",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.contract.describe": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dzci3haxp5vpwvwn5l5kgm26rkp",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "schema_sha256": "000000000000000000df86184554f34499404669a6797686113e4bebe8efa690",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "host": "fixture",
+        "enabled_ops": [
+          "command.approval.decide",
+          "command.inbox.resolve",
+          "command.workflow.start"
+        ],
+        "limits": {
+          "request_bytes": 20480,
+          "response_bytes": 262144,
+          "event_bytes": 65536,
+          "cursor_bytes": 512
+        }
+      }
+    },
+    "query.workspace.header": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dzci3haxp5vpwvwn5l5kgm26rkp",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "approval_inbox_pending": 2,
+        "human_inbox_open": 3,
+        "health_ribbon": [
+          {
+            "code": "quota_high",
+            "level": "warning",
+            "provider_id": "claude-max",
+            "window": "five_hour",
+            "percent": 88
+          },
+          {
+            "code": "auto_nudged",
+            "level": "info",
+            "subject": "review-auth",
+            "count": 1,
+            "cap": 2
+          },
+          {
+            "code": "worker_reconnecting",
+            "level": "warning",
+            "subject": "gpu-box"
+          }
+        ],
+        "quota": [
+          {
+            "provider_id": "openai-pro",
+            "label": {
+              "text": "openai-pro",
+              "source": "operator",
+              "truncated": false
+            },
+            "window_5h_pct": 41,
+            "window_7d_pct": 63,
+            "resets_5h": 1795648200000,
+            "resets_7d": 1795878000000
+          },
+          {
+            "provider_id": "claude-max",
+            "label": {
+              "text": "claude-max",
+              "source": "operator",
+              "truncated": false
+            },
+            "window_5h_pct": 88,
+            "window_7d_pct": 52,
+            "resets_5h": 1795644300000,
+            "resets_7d": 1795971600000
+          },
+          {
+            "provider_id": "gemini-ultra",
+            "label": {
+              "text": "gemini-ultra",
+              "source": "operator",
+              "truncated": false
+            },
+            "window_5h_pct": 12,
+            "window_7d_pct": 30,
+            "resets_5h": 1795653600000,
+            "resets_7d": 1795809600000
+          }
+        ],
+        "paid_fallback": {
+          "locked": true
+        },
+        "orchestrator": {
+          "kind": "orchestrator",
+          "status": "running",
+          "model": {
+            "alias": "gpt-sol",
+            "variant": "high"
+          },
+          "summary_code": "coordinating",
+          "summary_params": [
+            7,
+            3
+          ],
+          "last_activity": 1795642152000
+        }
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.contract.describe/data/schema_sha256",
+      "label": "contract.describe/schema_sha256"
+    }
+  ]
+}

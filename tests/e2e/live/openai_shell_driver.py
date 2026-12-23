@@ -51,6 +51,7 @@ from oc_openai.shell_cleanup_owner import (
 )
 from oc_providers.catalog import ResolvedLaunchPlan, _preflight_default_catalog
 from oc_providers.config import load_provider_config_with_digest
+from oc_providers.contracts import format_model_name
 
 
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
@@ -145,13 +146,19 @@ def _is_explicit_assistant_header(line: str) -> bool:
     return low in ("assistant", "assistant:") or low.startswith("assistant:") or low.startswith("assistant ")
 
 
+def _shown_model_pattern(model: str, label: str = "[a-z0-9/-]+") -> str:
+    """Match a model as OpenCode shows it: the exact id, or the picker row "<model and version> - <label>"."""
+    return rf"(?:{re.escape(model)}|{re.escape(format_model_name('openai', model))} - {label})"
+
+
 def _is_model_turn_footer(line: str, approved_model: str) -> bool:
     if not approved_model or PROOF_PROMPT in line:
         return False
+    shown = re.compile(_shown_model_pattern(approved_model))
     if "·" in line:
         parts = [seg.strip() for seg in line.split("·")]
-        return len(parts) >= 2 and bool(parts[0]) and parts[1] == approved_model
-    return line.startswith("▣") and line[1:].strip() == approved_model
+        return len(parts) >= 2 and bool(parts[0]) and shown.fullmatch(parts[1]) is not None
+    return line.startswith("▣") and shown.fullmatch(line[1:].strip()) is not None
 
 
 def _is_wrapped_prompt_tail(lines: list[str], idx: int) -> bool:
@@ -1145,8 +1152,12 @@ def _pair_matches_route(
 def _screen_has_conflicting_route(lines: list[str], approval: ProofApproval, model_re: re.Pattern[str]) -> bool:
     esc_model = re.escape(approval.approved_model)
     any_slash_re = re.compile(rf"(?<![A-Za-z0-9._/-])openai--([a-z0-9][a-z0-9-]*)/{esc_model}(?![A-Za-z0-9._/-])")
+    row_name = re.escape(format_model_name("openai", approval.approved_model))
+    any_row_re = re.compile(rf"(?<![A-Za-z0-9._/-]){row_name} - ([a-z0-9/-]+)(?![A-Za-z0-9._/-])")
     for line in lines:
         if any(f"openai--{lbl}" != approval.scoped_provider_id for lbl in any_slash_re.findall(line)):
+            return True
+        if any(lbl != approval.instance_label for lbl in any_row_re.findall(line)):
             return True
         if _line_has_conflicting_provider(line, approval) and model_re.search(line) is not None:
             return True
@@ -1175,12 +1186,15 @@ def extract_observed_route_row(clean: str, approval: ProofApproval) -> str | Non
     esc_scoped = re.escape(approval.scoped_provider_id)
     esc_label = re.escape(approval.instance_label)
     exact_route_re = re.compile(rf"(?<![A-Za-z0-9._/-]){esc_scoped}/{esc_model}(?![A-Za-z0-9._/-])")
-    model_re = re.compile(rf"(?<![A-Za-z0-9._/-]){esc_model}(?![A-Za-z0-9._/-])")
+    model_re, any_label_model_re = (
+        re.compile(rf"(?<![A-Za-z0-9._/-]){_shown_model_pattern(approval.approved_model, *label)}(?![A-Za-z0-9._/-])")
+        for label in ((esc_label,), ())
+    )
     scoped_re = re.compile(rf"(?<![A-Za-z0-9_-]){esc_scoped}(?![A-Za-z0-9_-])")
     label_re = re.compile(rf"(?<![A-Za-z0-9_-])(?:ChatGPT\s+Subscription|OpenAI)\s*\({esc_label}\)(?![A-Za-z0-9_-])")
 
     lines = [ln for ln in (" ".join(raw.split()) for raw in rendered.splitlines()) if ln]
-    if _screen_has_conflicting_route(lines, approval, model_re):
+    if _screen_has_conflicting_route(lines, approval, any_label_model_re):
         return None
     for line in lines:
         if _line_matches_route(line, approval, exact_route_re, model_re, scoped_re, label_re):

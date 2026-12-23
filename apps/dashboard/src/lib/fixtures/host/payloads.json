@@ -1,0 +1,171 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "host-vectors",
+  "_origin": "m3.6-new",
+  "note": "Synthetic oc_controller.Payload records of the current format_version 1 shape (14 fields). The DP-47 Payload (kind, expires_at_ms, body) has not landed, so Tier A card digests in the frames are placeholders.",
+  "payloads": [
+    {
+      "id": "ascii",
+      "payload": {
+        "format_version": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "request_id": "req-synth-ascii",
+        "revision": 1,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-synth-01",
+          "channel": "dashboard"
+        },
+        "operator_session": "op-session-synth",
+        "intent": "apply_once",
+        "operation": "apply",
+        "alias": "synth-alias",
+        "pin": {
+          "target": "synth-target",
+          "revision": "rev-synth",
+          "alias_generation": 1
+        },
+        "scope": "synthetic-scope",
+        "reference": "ref-synth",
+        "capability": "cap-synth",
+        "expires_at": 1000
+      }
+    },
+    {
+      "id": "non-ascii",
+      "payload": {
+        "format_version": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "request_id": "req-synth-non-ascii",
+        "revision": 1,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-synth-01",
+          "channel": "dashboard"
+        },
+        "operator_session": "op-session-synth",
+        "intent": "apply_once",
+        "operation": "apply",
+        "alias": "caf\u00e9-alias",
+        "pin": {
+          "target": "synth-target",
+          "revision": "rev-synth",
+          "alias_generation": 1
+        },
+        "scope": "synthetic-scope",
+        "reference": "ref-synth",
+        "capability": "cap-synth",
+        "expires_at": 1000
+      }
+    },
+    {
+      "id": "astral",
+      "payload": {
+        "format_version": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "request_id": "req-synth-astral",
+        "revision": 1,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-synth-01",
+          "channel": "dashboard"
+        },
+        "operator_session": "op-session-synth",
+        "intent": "apply_once",
+        "operation": "apply",
+        "alias": "synth-alias",
+        "pin": {
+          "target": "synth-target",
+          "revision": "rev-synth",
+          "alias_generation": 1
+        },
+        "scope": "tree-\ud83c\udf32",
+        "reference": "ref-synth",
+        "capability": "cap-synth",
+        "expires_at": 1000
+      }
+    },
+    {
+      "id": "u2028",
+      "payload": {
+        "format_version": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "request_id": "req-synth-u2028",
+        "revision": 1,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-synth-01",
+          "channel": "dashboard"
+        },
+        "operator_session": "op-session-synth",
+        "intent": "apply_once",
+        "operation": "apply",
+        "alias": "synth-alias",
+        "pin": {
+          "target": "synth-target",
+          "revision": "rev-synth",
+          "alias_generation": 1
+        },
+        "scope": "line\u2028break",
+        "reference": "ref-synth",
+        "capability": "cap-synth",
+        "expires_at": 1000
+      }
+    },
+    {
+      "id": "del",
+      "payload": {
+        "format_version": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "request_id": "req-synth-del",
+        "revision": 1,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-synth-01",
+          "channel": "dashboard"
+        },
+        "operator_session": "op-session-synth",
+        "intent": "apply_once",
+        "operation": "apply",
+        "alias": "synth-alias",
+        "pin": {
+          "target": "synth-target",
+          "revision": "rev-synth",
+          "alias_generation": 1
+        },
+        "scope": "del\u007fchar",
+        "reference": "ref-synth",
+        "capability": "cap-synth",
+        "expires_at": 1000
+      }
+    },
+    {
+      "id": "quotes-and-controls",
+      "payload": {
+        "format_version": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "request_id": "req-synth-qc",
+        "revision": 1,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-synth-01",
+          "channel": "dashboard"
+        },
+        "operator_session": "op-session-synth",
+        "intent": "apply_once",
+        "operation": "apply",
+        "alias": "synth-alias",
+        "pin": {
+          "target": "synth-target",
+          "revision": "rev-synth",
+          "alias_generation": 1
+        },
+        "scope": "q\"uote\\back\ttab\nnl",
+        "reference": "ref-synth",
+        "capability": "cap-synth",
+        "expires_at": 1000
+      }
+    }
+  ]
+}

@@ -19,9 +19,21 @@ import warnings
 
 
 MODULES = ('core_coverage', 'sonar_exec', 'sonar_checkout', 'sonar_cloud', 'sonar_http',
-           'sonar_coverage', 'sonar_sandbox', 'sonar_state')
+           'sonar_coverage', 'sonar_sandbox', 'sonar_state', 'sonar_c', 'sonar_go', 'sonar_js',
+           'sonar_r5_python_copy', 'sonar_r5_roles', 'sonar_r5_source', 'sonar_r5_stage')
 SHA = re.compile(r'[0-9a-f]{40}')
 PUBLISHER_FILES = ('.sonarcloud.properties', *(f'tools/ci/{module}.py' for module in MODULES))
+PUBLISHER_SETTINGS = 'tools/ci/sonar-project.properties'
+PUBLISHER_ASSETS = (
+    'tests/coverage/c_native_namespace.py',
+    'tests/coverage/native_namespace_model.c',
+    'tests/go-tls-coverage/go_tls_test.go',
+    'tests/js-generator-coverage/coverage-edges.test.mjs',
+    'tests/js-generator-coverage/expected-fixture-paths.txt',
+    'tests/js-generator-coverage/fixture-generation.test.mjs',
+    'tests/js-generator-coverage/pack.mjs',
+)
+SCANNER_SETTINGS_NAME = 'sonar-project.properties'
 GIT = ('/usr/bin/git', '--no-pager', '--literal-pathspecs', '-c', 'core.hooksPath=/dev/null',
        '-c', 'core.fsmonitor=false')
 GIT_ENV = {'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent', 'LANG': 'C', 'GIT_CONFIG_NOSYSTEM': '1',
@@ -62,15 +74,32 @@ def publisher_blob(repo, revision, path):
     )
 
 
+def bounded_publisher_blob(repo, revision, path, budget):
+    from sonar_exec import PublishError, capture
+
+    if not SHA.fullmatch(revision) or path not in (*PUBLISHER_ASSETS, PUBLISHER_SETTINGS):
+        raise PublishError('Publisher asset is outside the reviewed Git inventory')
+    status, entry, errors = capture([*GIT, 'ls-tree', '-l', '-z', revision, '--', path],
+                                    cwd=repo, env=GIT_ENV, timeout=15, limit=4096)
+    match = re.fullmatch(rb'100644 blob ([0-9a-f]{40}) +([1-9][0-9]{0,7})\t([^\0]+)\0', entry)
+    if status or errors or not match or match[3] != path.encode('ascii') or int(match[2]) > budget:
+        raise PublishError('Publisher asset is not one bounded mode-100644 Git blob')
+    size = int(match[2])
+    status, data, errors = capture([*GIT, 'cat-file', 'blob', match[1].decode('ascii')],
+                                   cwd=repo, env=GIT_ENV, timeout=15, limit=size)
+    if status or errors or len(data) != size:
+        raise PublishError('Publisher asset bytes do not match the admitted Git blob size')
+    return data
+
+
 def trusted_directory(path, home):
     if not path.is_relative_to(home):
         raise ValueError('Use a trusted publisher checkout under your host home')
     sandbox = (home / 'opencode-sandbox').resolve()
     if path.is_relative_to(sandbox):
         raise ValueError('The publisher checkout must be outside the sandbox home')
-    for item in (path, *path.parents):
-        if not item.is_relative_to(home):
-            break
+    # The path and its parents up to and including home: the ancestors under home form a prefix.
+    for item in (path, *(parent for parent in path.parents if parent.is_relative_to(home))):
         info = item.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise ValueError('Publisher checkout or Git directory is not owner-controlled')
@@ -102,22 +131,30 @@ def stage_modules(code, opts):
         data = publisher_blob(opts.checkout, opts.publisher, f'tools/ci/{module}.py')
         (code / f'{module}.py').write_bytes(data)
     sys.path.insert(0, str(code))
+    from sonar_coverage import GENERIC_COHORTS
+
+    if GENERIC_COHORTS:
+        return None
     config = publisher_blob(opts.checkout, opts.publisher, '.sonarcloud.properties')
     return config + b'\nsonar.sca.enabled=false\nsonar.scm.exclusions.disabled=true\n'
 
 
 def token_from_terminal():
+    value = None
     try:
-        with open('/dev/tty', 'w', encoding='utf-8') as tty, warnings.catch_warnings():
-            if not tty.isatty():
-                raise OSError('Not a terminal')
-            warnings.simplefilter('error', GetPassWarning)
-            value = getpass('SonarCloud analysis-only token (hidden): ', stream=tty)
-    except (OSError, EOFError, GetPassWarning) as error:
-        raise ValueError('A local terminal with hidden input is required') from error
-    if not re.fullmatch(r'[A-Za-z0-9_-]{25,128}', value):
-        raise ValueError('Unexpected token format')
-    return value.encode('ascii')
+        try:
+            with open('/dev/tty', 'w', encoding='utf-8') as tty, warnings.catch_warnings():
+                if not tty.isatty():
+                    raise OSError('Not a terminal')
+                warnings.simplefilter('error', GetPassWarning)
+                value = getpass('SonarCloud analysis-only token (hidden): ', stream=tty)
+        except (OSError, EOFError, GetPassWarning) as error:
+            raise ValueError('A local terminal with hidden input is required') from error
+        if type(value) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{25,128}', value):
+            raise ValueError('Unexpected token format')
+        return value.encode('ascii')
+    finally:
+        del value
 
 
 def parse_args(argv):
@@ -141,20 +178,15 @@ def parse_args(argv):
     return opts
 
 
-def scanner_properties(revision, cloud):
-    args = [f'sonar.host.url={cloud.SONAR}', f'sonar.organization={cloud.ORGANIZATION}',
-            f'sonar.projectKey={cloud.PROJECT}', 'project.settings=/inputs/sonar-project.properties',
-            f'sonar.scm.revision={revision.head}', 'sonar.scm.provider=git',
-            'sonar.python.coverage.reportPaths=/inputs/coverage.xml',
-            'sonar.working.directory=/scan/scanner', 'sonar.qualitygate.wait=true',
-            'sonar.qualitygate.timeout=120', 'sonar.scanner.skipJreProvisioning=true']
-    if revision.number is not None:
-        args += [f'sonar.pullrequest.key={revision.number}', f'sonar.pullrequest.branch={revision.branch}',
-                 'sonar.pullrequest.base=main']
-    return args
+def scanner_properties(revision, cloud, *, generic=False):
+    from sonar_sandbox import scanner_properties as properties
+
+    return properties(revision, cloud, generic=generic)
 
 
-def verify_baseline(cloud, checkout, revision, state, identity, policy):
+def verify_baseline(cloud, checkout, revision, state, identity, policy, *, exact_scope=None):
+    import core_coverage as wheel
+    import sonar_coverage as coverage
     from sonar_exec import PublishError
     from sonar_state import read_baseline
 
@@ -165,14 +197,14 @@ def verify_baseline(cloud, checkout, revision, state, identity, policy):
         raise PublishError('Current main or publisher policy differs from the attested baseline')
     baseline = checkout.Revision(revision.base, revision.base)
     metrics = old['result']['measures']
-    if set(metrics) != set(identity['cores']):
-        raise PublishError('The main baseline does not contain both measured cores')
+    if not set(wheel.CORES) <= set(metrics) or not coverage.baseline_scope(metrics, exact_scope):
+        raise PublishError('The main baseline does not contain the measured files')
     cloud.verify_metrics(baseline, metrics, set(metrics))
     if cloud.latest_main() != current:
         raise PublishError('The main analysis changed during verification')
 
 
-def verify_admission(opts, revision, checkout, cloud, state, identity, policy=None):
+def verify_admission(opts, revision, checkout, cloud, state, identity, policy=None, *, exact_scope=None):
     from sonar_exec import PublishError
 
     if checkout.resolve(cloud.github, opts.head, opts.base, opts.pr) != revision:
@@ -181,8 +213,46 @@ def verify_admission(opts, revision, checkout, cloud, state, identity, policy=No
     if automatic or (policy is not None and current != policy):
         raise PublishError('Automatic Analysis is enabled or the gate policy changed')
     if revision.number:
-        verify_baseline(cloud, checkout, revision, state, identity, current)
+        verify_baseline(cloud, checkout, revision, state, identity, current, exact_scope=exact_scope)
     return current
+
+
+def active_configuration(opts, coverage):
+    from sonar_exec import PublishError
+
+    if set(PUBLISHER_ASSETS) != coverage.generic_asset_digests().keys():
+        raise PublishError('The attended publisher has no reviewed asset inventory for these cohorts')
+
+    def read(path, budget):
+        return bounded_publisher_blob(opts.checkout, opts.publisher, path, budget)
+
+    assets = coverage.capture_generic_assets(read)
+    return read(PUBLISHER_SETTINGS, 65_536), assets
+
+
+def active_report_fields(source, git_env, merge_base, revision, report, python_digest):
+    import sonar_coverage as coverage
+    from sonar_exec import PublishError
+
+    if not report.generic_xml or sha256(report.generic_xml).hexdigest() == python_digest:
+        raise PublishError('The generic report is missing or matches the Python report')
+    return {'generic_report_sha256': sha256(report.generic_xml).hexdigest(),
+            'new_coverable': coverage.new_coverable(source, git_env, merge_base, revision, report.xml, report.generic_xml)}
+
+
+def stage_reports(scan, report, config, receipt):
+    import sonar_coverage as coverage
+    import sonar_sandbox as sandbox
+
+    scan.mkdir(mode=0o700)
+    (scan / 'coverage.xml').write_bytes(report.xml)
+    (scan / SCANNER_SETTINGS_NAME).write_bytes(config)
+    if 'generic_report_sha256' not in receipt:
+        return None, None
+    (scan / coverage.GENERIC_REPORT).write_bytes(report.generic_xml)
+    hashes = {'coverage.xml': receipt['report_sha256'], coverage.GENERIC_REPORT: receipt['generic_report_sha256'],
+              SCANNER_SETTINGS_NAME: receipt['identity']['properties']}
+    return hashes, sandbox.scanner_inputs(scan, hashes)
 
 
 def publish(opts, root, state, config):
@@ -191,49 +261,64 @@ def publish(opts, root, state, config):
     import sonar_cloud as cloud
     import sonar_coverage as coverage
     import sonar_sandbox as sandbox
+    from sonar_exec import PublishError
     from sonar_state import record_baseline
 
+    generic = bool(coverage.GENERIC_COHORTS)
+    assets = None
+    if generic:
+        config, assets = active_configuration(opts, coverage)
     revision = checkout.resolve(cloud.github, opts.head, opts.base, opts.pr)
-    identity = {'publisher': opts.publisher, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON,
-                'wheel': wheel.WHEEL_HASH, 'properties': sha256(config).hexdigest(),
-                'cores': sorted(wheel.CORES)}
+    identity = sandbox.coverage_identity('publisher', opts.publisher, config)
+    exact_scope = wheel.measured_files(opts.checkout)[0] if generic and revision.base == opts.publisher else None
     if not opts.prepare_only:
-        policy = verify_admission(opts, revision, checkout, cloud, state, identity)
+        policy = verify_admission(opts, revision, checkout, cloud, state, identity, exact_scope=exact_scope)
     source, git_env, merge_base = checkout.checkout(root, revision)
-    required = checkout.changed_cores(source, git_env, merge_base, revision, wheel.CORES)
-    measurement = root / 'measure'
-    measurement.mkdir(mode=0o700)
-    sandbox.measurement_inputs(measurement, wheel, cloud.download(wheel.WHEEL, 300_000, mode='wheel'))
+    if (source / SCANNER_SETTINGS_NAME).exists():
+        raise PublishError('The analyzed tree has its own sonar-project.properties')
+    try:
+        measured = wheel.measured_files(source)
+    except (OSError, RecursionError, SyntaxError, ValueError) as error:
+        raise PublishError(f'Could not list the measured files: {error}') from error
     print(f'Measuring coverage for {revision.head} without credentials.', flush=True)
-    with sandbox.private_store(root / 'measure-store') as store:
-        raw = sandbox.measure(store, source, measurement, wheel)
-    report = coverage.canonical_report(raw, source, wheel.CORES)
+    if generic:
+        measurement = root / sandbox.MEASUREMENT_SCRATCH
+        measurement.mkdir(mode=0o700)
+        report = sandbox.measure_checkout(source, measurement / 'tooling', measurement / sandbox.MEASURE_STORE,
+                                          measured, assets=assets, trusted_settings=config,
+                                          scanner_inputs=(root / 'scan',))
+    else:
+        report = sandbox.measure_checkout(source, root / 'measure', root / sandbox.MEASURE_STORE, measured, assets=assets)
+    required = checkout.changed_cores(source, git_env, merge_base, revision, report.metrics)
     receipt = {'identity': identity, 'head': revision.head, 'base': revision.base, 'pr': revision.number,
                'head_repository': revision.repository, 'merge_base': merge_base,
                'report_sha256': sha256(report.xml).hexdigest()}
+    if generic:
+        receipt.update(active_report_fields(source, git_env, merge_base, revision, report, receipt['report_sha256']))
     if opts.prepare_only:
         print(json.dumps({**receipt, 'phase': 'prepared', 'expected_measures': report.metrics}, sort_keys=True))
         return 0
 
     scan = root / 'scan'
-    scan.mkdir(mode=0o700)
-    (scan / 'coverage.xml').write_bytes(report.xml)
-    (scan / 'sonar-project.properties').write_bytes(config)
-    with sandbox.private_store(root / 'scan-store') as store:
-        store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
-        verify_admission(opts, revision, checkout, cloud, state, identity, policy)
-        print(f'Ready to publish {revision.head} to SonarCloud.', flush=True)
-        token = token_from_terminal()
-        try:
-            verify_admission(opts, revision, checkout, cloud, state, identity, policy)
+    hashes, staged = stage_reports(scan, report, config, receipt)
+    token = None
+    try:
+        with sandbox.private_store(root / sandbox.SCAN_STORE) as store:
+            store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
+            verify_admission(opts, revision, checkout, cloud, state, identity, policy, exact_scope=exact_scope)
+            print(f'Ready to publish {revision.head} to SonarCloud.', flush=True)
+            token = token_from_terminal()
+            verify_admission(opts, revision, checkout, cloud, state, identity, policy, exact_scope=exact_scope)
             previous_check_id = cloud.native_check_id(revision) if revision.number else None
             since = cloud.now()
-            result = sandbox.scanner(store, source, scan, scanner_properties(revision, cloud), token)
-        finally:
-            del token
-
-    outcome = cloud.confirm(revision, result, since, report.metrics, required, previous_check_id)
-    verify_admission(opts, revision, checkout, cloud, state, identity, policy)
+            if generic and sandbox.scanner_inputs(scan, hashes) != staged:
+                raise PublishError('The prepared scanner input identities changed')
+            result = sandbox.scanner(store, source, scan, scanner_properties(revision, cloud, generic=generic), token)
+        outcome = cloud.confirm(revision, result, since, report.metrics, required, previous_check_id,
+                                receipt.get('new_coverable'), ce_credential=token)
+    finally:
+        del token
+    verify_admission(opts, revision, checkout, cloud, state, identity, policy, exact_scope=exact_scope)
     receipt.update(policy=policy, result=outcome, phase='published', previous_check_id=previous_check_id)
     if revision.number is None:
         record_baseline(*state, receipt)
@@ -244,6 +329,7 @@ def publish(opts, root, state, config):
 def run(opts, home):
     with tempfile.TemporaryDirectory(prefix='.oc-sonar-code-', dir=home) as temporary:
         config = stage_modules(Path(temporary), opts)
+        import sonar_sandbox as sandbox
         from sonar_state import state_directory
 
         with state_directory(home) as state:
@@ -251,7 +337,7 @@ def run(opts, home):
             try:
                 return publish(opts, root, state, config)
             finally:
-                if any((root / name).exists() for name in ('measure-store', 'scan-store')):
+                if sandbox.retained_store(root) or sandbox.retained_store(root / sandbox.MEASUREMENT_SCRATCH):
                     print(f'Private Podman cleanup needs attention at {root}', file=sys.stderr)
                 else:
                     shutil.rmtree(root)

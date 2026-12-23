@@ -45,6 +45,12 @@ part of "implement X and get it reviewed". Every commit on a feature branch must
 4. For every review finding, a regression test that **fails on the previous commit and passes on the new
    one**. Check the old commit by running the new tests against `git show HEAD:oc-sandbox` in a scratch
    copy, with Podman stubbed.
+5. When measured Python code or one of its tests changes: measure coverage before the first push.
+   Every measured file must be in the report, with 100% of its statements and branches.
+   Code that only a subprocess runs needs an in-process test too. `tools/ci/coverage_check.py`
+   measures as CI does, in a container; `tools/ci/core_coverage.py` measures on the host, where
+   results can differ. Report the result and name any suite that could not run. See
+   [Python coverage](docs/ci-baselines.md#python-coverage).
 
 Commit messages say what was wrong and why the fix is right, not only what changed. Fix review findings
 as new commits on the same branch. Don't rewrite history that a reviewer has already seen.

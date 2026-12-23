@@ -14,7 +14,14 @@ import stat
 import time
 from typing import NamedTuple
 
-from .config import CONFIG_FILENAME, MAX_CONFIG_BYTES, _open_trusted_dir, hash_providers_config_bytes
+from .config import (
+    CONFIG_FILENAME,
+    MAX_CONFIG_BYTES,
+    ProviderConfigError,
+    _open_trusted_dir,
+    _parse_standing_policy_config,
+    hash_providers_config_bytes,
+)
 from .contracts import MAX_PROVIDER_SLOTS, PROVIDERS, ProviderIntegrityError, is_valid_instance_label
 
 
@@ -469,15 +476,20 @@ class StandingApprovalStore:
     def replace_config(
         self, expected: ApprovalSnapshot, data: bytes, *, checkpoint: Checkpoint,
     ) -> ApprovalSnapshot:
-        """Publish already validated, owner-approved config using the same writer lock.
+        """Validate and publish owner-approved config using the same writer lock.
 
+        Check TOML syntax, named-set schema, and sandbox cli_path placement.
+        Callers still verify executable identity, registry, account, billing,
+        and launch eligibility. The installed file is mode 0600.
         The receipt left by this operation still covers only its original bytes.
         Any new standing decision uses commit() with a fresh observation.
-        The caller must validate the bytes before calling. The installed file is
-        mode 0600.
         """
         if type(data) is not bytes or len(data) > MAX_CONFIG_BYTES:
             raise StandingApprovalError("approval_invalid_config")
+        try:
+            _parse_standing_policy_config(data, sandbox=self._sandbox_dir)
+        except (ProviderConfigError, UnicodeEncodeError):
+            raise StandingApprovalError("approval_invalid_config") from None
         publication = Publication.UNCHANGED
         try:
             with self._locked() as held, self._directory(self._config_dir, private=False) as directory:

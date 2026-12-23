@@ -18,6 +18,11 @@ and reuse from the intended workstation placement remain open.
   Claude.ai method, rejecting alternate billing or identity routes. Project only readiness and
   any supported expiry indicator. Test missing binary, signed-out profile, cancel, unusable
   status and absent or expired expiry. Verify there are zero model prompts.
+- [x] Validate the negative status schema candidate using bounded synthetic output and
+  independent receipt fields in `codex/claude-stock-status-schema`. The
+  [offline probe](spikes/i4f/claude-live-route/stock_status_schema.py) reports only
+  a redacted schema verdict. Observing the exact native status in an isolated profile
+  remains part of the open fresh-process check above.
 - [ ] Record native sign-in evidence and keep subscription routing subject to
   [I4 Stage 0](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing).
   Keep fresh sign-in and credential isolation qualification separate from worker acceptance.
@@ -36,8 +41,20 @@ open.
   holder in separate namespaces in the local synthetic proof. The stock OpenCode
   CLI returned the distinct fixture reply. Killing the launcher while the native
   child was active retired both placements and their private scratch with no reply.
+- [x] Exercise an offline named Claude holder in a delegated Linux cgroup
+  (`codex/named-claude-holder`). Both native phases read the same sealed synthetic
+  snapshot. Contended pathname changes refuse before dispatch, expiry survives
+  clock rollback, and owner EOF triggers verified retirement. The separate
+  supervisor-crash test holds recovery state until ownership and quiescence are
+  proven. The [fixture tests](../../tests/test_claude_text_fixture.py) use synthetic
+  credentials and have no live provider traffic. Run the delegated test under an
+  exclusive, trusted nonroot test account. The native fixture cannot access the
+  cgroup filesystem. The test account owns all host-side cgroup mutations.
 - [ ] Qualify the project's exact live topology and registration placement before
   enabling subscription inference through that launcher.
+- [ ] Qualify the offline native text holder with a fake child before wiring the
+      ordinary Full and Mini managed launch. See the
+      [native text walkthrough](spikes/i4f/claude-native-text/WALKTHROUGH.md).
 
 [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference) ·
 [Claude Code authentication and compliance](https://code.claude.com/docs/en/legal-and-compliance)

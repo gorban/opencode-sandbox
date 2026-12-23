@@ -1,0 +1,12 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "scenario": "session",
+  "_origin": "web-ui-spike",
+  "session": {
+    "read_session_id": "fx6c1dznitn7zjqxqbdrz4ci5vmmyf5r",
+    "session_generation": 1,
+    "csrf_token": "ccccccccccccccccccccccccccccccccccccccccccc",
+    "expires_in_ms": 50,
+    "canary": "fx6c1dznitn7zjqxqbdrz4ci5vmmyf5r"
+  }
+}
