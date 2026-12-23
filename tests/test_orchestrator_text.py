@@ -824,5 +824,38 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual(removals, [placement.ids["relay"], placement.ids["open-code"]])
 
 
+from oc_orchestrator import runtime as _orch_rt
+
+
+class RuntimeLocalHostModeTests(unittest.TestCase):
+    def tearDown(self):
+        _orch_rt.configure_host_mode("distrobox")
+
+    def test_configure_host_mode_distrobox_vs_local_and_private_directory(self):
+        _orch_rt.configure_host_mode("distrobox")
+        self.assertEqual(_orch_rt.get_host_mode(), "distrobox")
+        with patch.object(_orch_rt, "capture", return_value=subprocess.CompletedProcess([], 0, b"ok", b"")) as cap:
+            _orch_rt.host("id", "-ru")
+            self.assertEqual(cap.call_args.args[0][0], "/usr/bin/host-spawn")
+
+        _orch_rt.configure_host_mode("local")
+        self.assertEqual(_orch_rt.get_host_mode(), "local")
+        with patch.object(_orch_rt, "capture", return_value=subprocess.CompletedProcess([], 0, b"ok", b"")) as cap:
+            _orch_rt.host("id", "-ru")
+            cmd = cap.call_args.args[0]
+            self.assertEqual(cmd[0], "/usr/bin/env")
+            self.assertNotIn("/usr/bin/host-spawn", cmd)
+            self.assertNotIn("/run/host", cap.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"])
+
+        scratch = Path(self.enterContext(TemporaryDirectory()))
+        scratch.chmod(0o700)
+        with patch.object(_orch_rt, "host") as host_mock:
+            _orch_rt.check_private_directory(scratch)
+            host_mock.assert_not_called()
+
+        with self.assertRaises(Failure):
+            _orch_rt.configure_host_mode("bogus")
+
+
 if __name__ == "__main__":
     unittest.main()

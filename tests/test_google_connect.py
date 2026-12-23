@@ -1746,3 +1746,702 @@ class EnrollmentDetailAndRuntimeTest(unittest.TestCase):
             runtime = connect._prepare_runtime(custody, 3)
         self.assertEqual((runtime.root, runtime.build, runtime.custody), (custody.root, "build", custody))
         self.assertIn(names.encode(), (custody.root / "openssl.cnf").read_bytes())
+
+
+# ---------------------------------------------------------------------------
+# PR 1a standalone Google CLI (`oc-sandbox google {connect|status|disconnect}`)
+# ---------------------------------------------------------------------------
+
+import fcntl as _cli_fcntl
+import hashlib as _cli_hashlib
+import io as _cli_io
+import json as _cli_json
+import secrets as _cli_secrets
+import shutil as _cli_shutil
+import subprocess as _cli_subprocess
+import time as _cli_time
+from types import SimpleNamespace as _cli_NS
+
+from oc_google import native_artifacts as _cli_artifacts
+from oc_google import native_service as _cli_service
+from oc_google import registration as _cli_reg
+from oc_orchestrator import runtime as _cli_orch_runtime
+from oc_providers import config as _cli_provider_config
+
+
+_CLI_SOURCE = Path(__file__).resolve().parents[1]
+
+
+def _cli_write_json(directory: Path, name: str, payload: dict) -> Path:
+    path = directory / name
+    path.write_text(_cli_json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii")
+    path.chmod(0o600)
+    return path
+
+
+def _cli_fake_reg(
+    home: Path,
+    label: str,
+    *,
+    phase=_cli_reg.Phase.COLD_RETIREMENT_OBSERVED,
+    build_digest: str | None = None,
+    models: tuple[str, ...] = ("gemini-2.5-flash",),
+    lock_marker: bytes = _cli_reg._LOCK_READY,
+    parked_lock: bool = False,
+    with_token: bool = True,
+    corrupt_record: bool = False,
+    extra_subject_keys: int = 0,
+    no_subject_key: bool = False,
+) -> dict:
+    state = home / ".local" / "state" / "oc-sandbox" / "google"
+    for ancestor in (home / ".local", home / ".local" / "state", home / ".local" / "state" / "oc-sandbox"):
+        ancestor.mkdir(mode=0o700, exist_ok=True)
+    for sub in (state, state / "registrations", state / "profiles"):
+        sub.mkdir(mode=0o700, exist_ok=True)
+        sub.chmod(0o700)
+    reg_dir = state / "registrations" / label
+    reg_dir.mkdir(mode=0o700)
+    reg_dir.chmod(0o700)
+
+    generation = _cli_secrets.token_hex(16)
+    reg_id = _cli_secrets.token_hex(16)
+    attempt = _cli_secrets.token_hex(16)
+    digest = build_digest if build_digest is not None else _cli_artifacts.pinned_build_digest()
+
+    prof_dir = state / "profiles" / generation
+    prof_dir.mkdir(mode=0o700)
+    prof_dir.chmod(0o700)
+    prof_info = prof_dir.lstat()
+
+    acp_dir = prof_dir / "antigravity-acp"
+    acp_dir.mkdir(mode=0o700)
+    acp_dir.chmod(0o700)
+    cred_id = None
+    token_path = acp_dir / "acp_token.json"
+    if with_token:
+        token_path.write_text('{"refresh_token":"fake-token-never-real"}\n', encoding="ascii")
+        token_path.chmod(0o600)
+        cred_id = _cli_reg.FileIdentity.of(token_path.lstat())
+
+    lock_name = f".registration-held-{_cli_secrets.token_hex(16)}" if parked_lock else "registration.lock"
+    lock_path = reg_dir / lock_name
+    lock_path.write_bytes(lock_marker)
+    lock_path.chmod(0o600)
+    lock_info = lock_path.lstat()
+
+    key_id = _cli_reg.FileIdentity(0, 1)
+    if not no_subject_key:
+        key_path = reg_dir / f"subject-{generation}.key"
+        key_path.write_bytes(_cli_secrets.token_bytes(32))
+        key_path.chmod(0o600)
+        key_id = _cli_reg.FileIdentity.of(key_path.lstat())
+    for _ in range(extra_subject_keys):
+        extra = reg_dir / f"subject-{_cli_secrets.token_hex(16)}.key"
+        extra.write_bytes(_cli_secrets.token_bytes(32))
+        extra.chmod(0o600)
+
+    rec_path = reg_dir / "registration.json"
+    if corrupt_record:
+        rec_path.write_text("{corrupt-json", encoding="ascii")
+        rec_path.chmod(0o600)
+    else:
+        has_cred = phase in (
+            _cli_reg.Phase.ENROLLMENT_RETIRED,
+            _cli_reg.Phase.COLD_PENDING,
+            _cli_reg.Phase.COLD_CHECKING,
+            _cli_reg.Phase.COLD_RETIREMENT_OBSERVED,
+        )
+        has_nonce = phase in (_cli_reg.Phase.COLD_PENDING, _cli_reg.Phase.COLD_CHECKING)
+        is_terminal = phase is _cli_reg.Phase.COLD_RETIREMENT_OBSERVED
+        payload = {
+            "version": 2 if is_terminal else 1,
+            "enrollment": {
+                "label": label,
+                "registration_id": reg_id,
+                "generation": generation,
+                "attempt": attempt,
+                "build_digest": digest,
+                "profile_identity": {"device": prof_info.st_dev, "inode": prof_info.st_ino},
+                "subject_key_identity": {"device": key_id.device, "inode": key_id.inode},
+            },
+            "lock_identity": {"device": lock_info.st_dev, "inode": lock_info.st_ino},
+            "phase": phase.value,
+            "check_nonce": _cli_secrets.token_hex(16) if has_nonce else None,
+            "credential_identity": (
+                {"device": cred_id.device, "inode": cred_id.inode} if (has_cred and cred_id is not None) else None
+            ),
+            "subject_digest": _cli_hashlib.sha256(b"fake-subject").hexdigest() if has_cred else None,
+            "cold_subject_observed": False,
+            "enrollment_metadata_spent": 3 if has_cred else 0,
+            "cold_metadata_spent": 4 if is_terminal else 0,
+            "metadata_pending": False,
+        }
+        if is_terminal:
+            payload["historical_catalog_models"] = list(models)
+        _cli_write_json(reg_dir, "registration.json", payload)
+
+    return {
+        "state": state,
+        "reg_dir": reg_dir,
+        "prof_dir": prof_dir,
+        "token_path": token_path,
+        "lock_path": lock_path,
+        "generation": generation,
+        "registration_id": reg_id,
+    }
+
+
+class _CliFakeOwner:
+    def __init__(self, *, confirm_answer: bool = True):
+        self.confirm_answer = confirm_answer
+        self.written: list[str] = []
+        self.prompts: list[str] = []
+
+    def authorized(self) -> bool:
+        return True
+
+    def write_once(self, message: str) -> None:
+        self.written.append(message)
+
+    def confirm_prompt(self, prompt: str) -> bool:
+        self.prompts.append(prompt)
+        return self.confirm_answer
+
+
+class GoogleStandaloneDisconnectTests(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(self.enterContext(TemporaryDirectory()))
+        scratch.chmod(0o700)
+        self.home = scratch / "home"
+        self.runtime = scratch / "runtime"
+        self.home.mkdir(mode=0o700)
+        self.runtime.mkdir(mode=0o700)
+        self.enterContext(patch.object(_cli_reg, "_account_home", return_value=self.home))
+        self.enterContext(patch.object(connect, "_account_home", return_value=self.home))
+        self.enterContext(patch.object(connect, "scratch_parent", return_value=self.runtime))
+        self.enterContext(patch.object(_cli_orch_runtime, "_HOST_MODE", "distrobox"))
+
+    def _run_disconnect(self, label: str, *, confirm: bool = True, hook=None, unit_host=None):
+        owner = _CliFakeOwner(confirm_answer=confirm)
+
+        def fake_host(program, *args, **kwargs):
+            if unit_host is not None:
+                return unit_host(program, *args, **kwargs)
+            return _cli_NS(returncode=0, stdout=b"ActiveState=inactive\nSubState=dead\n", stderr=b"")
+
+        with (
+            patch.object(connect, "_attended_owner") as attended,
+            patch.object(connect, "host", side_effect=fake_host),
+        ):
+            attended.return_value.__enter__.return_value = owner
+            attended.return_value.__exit__.return_value = False
+            rc = connect.disconnect_for(label, runtime_parent=self.runtime, _hook=hook)
+        return rc, owner
+
+    def _assert_clean(self, state: Path, generation: str, label: str):
+        for dirpath, dirnames, filenames in os.walk(state):
+            for name in (*dirnames, *filenames):
+                self.assertNotIn(generation, name, f"leftover generation entry: {dirpath}/{name}")
+                self.assertNotEqual(name, label)
+                self.assertNotEqual(name, f".disconnect-{label}")
+
+    def test_disconnect_removes_sibling_profile_and_label_completely(self):
+        target = _cli_fake_reg(self.home, "personal")
+        sibling = _cli_fake_reg(self.home, "work")
+        rc, owner = self._run_disconnect("personal")
+        self.assertEqual(rc, 0)
+        self._assert_clean(target["state"], target["generation"], "personal")
+        self.assertTrue(sibling["token_path"].exists())
+        self.assertTrue(sibling["reg_dir"].exists())
+        self.assertIn("Removed local Google registration personal", "".join(owner.written))
+        self.assertIn("Google account settings", "".join(owner.written))
+        self.assertIn(target["generation"], "".join(owner.prompts))
+
+    def test_disconnect_crash_resume_at_every_deletion_step(self):
+        stages = (
+            "after_runtime_token_unlink",
+            "after_runtime_rename",
+            "after_profile_token_unlink",
+            "after_profile_rename",
+            "after_profile_removed",
+            "after_label_rename",
+        )
+        for stage in stages:
+            with self.subTest(stage=stage):
+                label = f"crash-{stage.replace('_', '-')}"[:30]
+                info = _cli_fake_reg(self.home, label)
+                rt_name = "oc-g-" + _cli_secrets.token_hex(12)
+                rt_dir = self.runtime / rt_name
+                rt_dir.mkdir(mode=0o700)
+                (rt_dir / "metadata-key.pem").write_text("fake-key\n", encoding="ascii")
+                (rt_dir / "metadata-key.pem").chmod(0o600)
+                rt_profile = rt_dir / "profile"
+                rt_profile.mkdir(mode=0o700)
+                rt_profile.chmod(0o700)
+                rt_acp = rt_profile / "antigravity-acp"
+                rt_acp.mkdir(mode=0o700)
+                rt_acp.chmod(0o700)
+                (rt_acp / "acp_token.json").write_text('{"refresh_token":"copy"}\n', encoding="ascii")
+                (rt_acp / "acp_token.json").chmod(0o600)
+                rt_stat = rt_dir.lstat()
+                unit = f"oc-google-acp-{_cli_secrets.token_hex(12)}.service"
+                _cli_write_json(
+                    info["reg_dir"],
+                    "enrollment-native-launch.json",
+                    {
+                        "label": label,
+                        "registration": info["registration_id"],
+                        "generation": info["generation"],
+                        "root": str(rt_dir),
+                        "device": rt_stat.st_dev,
+                        "inode": rt_stat.st_ino,
+                        "unit": unit,
+                    },
+                )
+
+                class _Crash(RuntimeError):
+                    pass
+
+                def fail_at(cur):
+                    if cur == stage:
+                        raise _Crash(stage)
+
+                with self.assertRaises(_Crash):
+                    self._run_disconnect(label, hook=fail_at)
+                if stage == "after_profile_token_unlink":
+                    self.assertFalse(info["token_path"].exists())
+                    self.assertTrue(info["prof_dir"].exists())
+                if stage == "after_profile_rename":
+                    self.assertTrue((info["state"] / "profiles" / f".disconnect-profile-{info['generation']}").exists())
+                if stage == "after_label_rename":
+                    self.assertTrue((info["state"] / "registrations" / f".disconnect-{label}").exists())
+
+                rc, second_owner = self._run_disconnect(label)
+                self.assertEqual(rc, 0)
+                self._assert_clean(info["state"], info["generation"], label)
+                self.assertFalse(rt_dir.exists())
+                self.assertIn(f"Removed local Google registration {label}", "".join(second_owner.written))
+
+    def test_begin_refuses_interrupted_disconnect_and_dual_moved_live_does_not_enotempty(self):
+        # Regression for Gate 2 Security P2-1 & General P2-1:
+        # 1. Crash after label rename -> begin() on same label MUST refuse naming disconnect.
+        info = _cli_fake_reg(self.home, "work")
+
+        class _Crash(RuntimeError):
+            pass
+
+        with self.assertRaises(_Crash):
+            self._run_disconnect("work", hook=lambda s: (_ for _ in ()).throw(_Crash()) if s == "after_label_rename" else None)
+        moved = info["state"] / "registrations" / ".disconnect-work"
+        self.assertTrue(moved.exists())
+        with self.assertRaisesRegex(_cli_reg.RegistrationUnavailable, r"oc-sandbox google disconnect work"):
+            _cli_reg.RegistrationJournal("work").begin(_cli_artifacts.pinned_build_digest())
+
+        # 2. Even if both live `work` and non-empty `.disconnect-work` exist on disk, disconnect drains
+        # `.disconnect-work` first and then removes `work` without OSError ENOTEMPTY!
+        second = _cli_fake_reg(self.home, "work")
+        self.assertTrue(moved.exists() and second["reg_dir"].exists())
+        rc, owner = self._run_disconnect("work")
+        self.assertEqual(rc, 0)
+        self._assert_clean(second["state"], second["generation"], "work")
+        self.assertIn("Removed local Google registration work", "".join(owner.written))
+
+    def test_disconnect_handles_readonly_profile_subdir_and_wraps_oserror_cleanly(self):
+        # Regression for Gate 2 Security P2-2 & General P2-1:
+        # 1. Read-only (0500) subfolder inside profiles/<gen> is chmodded 0700 via dir_fd and removed cleanly.
+        ro_info = _cli_fake_reg(self.home, "rosub")
+        ro_sub = ro_info["prof_dir"] / "readonly-cache"
+        ro_sub.mkdir(mode=0o700)
+        (ro_sub / "leaf.dat").write_text("data\n", encoding="ascii")
+        ro_sub.chmod(0o500)
+        rc, _ = self._run_disconnect("rosub")
+        self.assertEqual(rc, 0)
+        self._assert_clean(ro_info["state"], ro_info["generation"], "rosub")
+
+        # 2. Unrecoverable OSError during deletion turns into redacted RegistrationUnavailable (no traceback),
+        # reporting what was already removed and that disconnect can be repeated.
+        err_info = _cli_fake_reg(self.home, "fsfail")
+        with (
+            patch.object(_cli_reg, "_remove_label_stage", side_effect=OSError(5, "EIO")),
+            self.assertRaises(_cli_reg.RegistrationUnavailable) as ctx,
+        ):
+            self._run_disconnect("fsfail")
+        msg = str(ctx.exception)
+        self.assertIn("already removed: login profile", msg)
+        self.assertIn("oc-sandbox google disconnect fsfail", msg)
+        # Re-running without the fault completes cleanly.
+        rc2, _ = self._run_disconnect("fsfail")
+        self.assertEqual(rc2, 0)
+        self._assert_clean(err_info["state"], err_info["generation"], "fsfail")
+
+    def test_disconnect_absent_profiles_dir_never_prints_none(self):
+        # Regression for Gate 2 Security P3-3:
+        info = _cli_fake_reg(self.home, "noprof")
+        _cli_shutil.rmtree(info["state"] / "profiles")
+        rc, owner = self._run_disconnect("noprof")
+        self.assertEqual(rc, 0)
+        prompt_text = "".join(owner.prompts)
+        self.assertNotIn("Profile: None", prompt_text)
+        self.assertIn(info["generation"], prompt_text)
+        self.assertIn("[already removed]", prompt_text)
+
+    def test_disconnect_unreadable_record_parked_lock_crashed_begin_receipts_and_quarantine(self):
+        # Single key recovers generation; zero/multiple keys delete nothing.
+        single = _cli_fake_reg(self.home, "singlekey", corrupt_record=True)
+        rc, owner = self._run_disconnect("singlekey")
+        self.assertEqual(rc, 0)
+        self.assertIn(single["generation"], "".join(owner.prompts))
+        self._assert_clean(single["state"], single["generation"], "singlekey")
+
+        zero = _cli_fake_reg(self.home, "zerokey", corrupt_record=True, no_subject_key=True)
+        with self.assertRaises(_cli_reg.RegistrationUnavailable):
+            self._run_disconnect("zerokey")
+        self.assertTrue(zero["token_path"].exists())
+
+        multi = _cli_fake_reg(self.home, "multikey", corrupt_record=True, extra_subject_keys=1)
+        with self.assertRaises(_cli_reg.RegistrationUnavailable):
+            self._run_disconnect("multikey")
+        self.assertTrue(multi["token_path"].exists())
+
+        # Parked lock busy -> RegistrationBusy; released -> removed.
+        parked = _cli_fake_reg(self.home, "parked", parked_lock=True)
+        fd = os.open(parked["lock_path"], os.O_RDWR)
+        try:
+            _cli_fcntl.flock(fd, _cli_fcntl.LOCK_EX | _cli_fcntl.LOCK_NB)
+            with patch.object(_cli_reg, "_LOCK_TIME", 0.05), self.assertRaises(_cli_reg.RegistrationBusy):
+                self._run_disconnect("parked")
+        finally:
+            os.close(fd)
+        self.assertEqual(self._run_disconnect("parked")[0], 0)
+        self._assert_clean(parked["state"], parked["generation"], "parked")
+
+        # Crashed begin() empty & 0-byte-lock-only stubs removed; unexpected non-empty missing-lock refused.
+        regs = parked["state"] / "registrations"
+        (regs / "emptystub").mkdir(mode=0o700)
+        self.assertEqual(self._run_disconnect("emptystub")[0], 0)
+        (regs / "lockstub").mkdir(mode=0o700)
+        (regs / "lockstub" / "registration.lock").write_bytes(b"")
+        (regs / "lockstub" / "registration.lock").chmod(0o600)
+        self.assertEqual(self._run_disconnect("lockstub")[0], 0)
+        (regs / "badnolock").mkdir(mode=0o700)
+        (regs / "badnolock" / "stray.json").write_text("{}\n", encoding="ascii")
+        (regs / "badnolock" / "stray.json").chmod(0o600)
+        with self.assertRaises(_cli_reg.RegistrationUnavailable):
+            self._run_disconnect("badnolock")
+
+        # Enrollment native launch receipt active unit / systemctl failure / container / bad unit pattern refused.
+        live = _cli_fake_reg(self.home, "enrolling", phase=_cli_reg.Phase.ENROLLING)
+        unit = f"oc-google-acp-{_cli_secrets.token_hex(12)}.service"
+        rt_dir = self.runtime / ("oc-g-" + _cli_secrets.token_hex(12))
+        rt_dir.mkdir(mode=0o700)
+        rt_stat = rt_dir.lstat()
+        _cli_write_json(
+            live["reg_dir"],
+            "enrollment-native-launch.json",
+            {
+                "label": "enrolling",
+                "registration": live["registration_id"],
+                "generation": live["generation"],
+                "root": str(rt_dir),
+                "device": rt_stat.st_dev,
+                "inode": rt_stat.st_ino,
+                "unit": unit,
+            },
+        )
+        with self.assertRaises(_cli_reg.RegistrationUnavailable):
+            self._run_disconnect(
+                "enrolling",
+                unit_host=lambda *a, **k: _cli_NS(returncode=0, stdout=b"ActiveState=active\n", stderr=b""),
+            )
+        with self.assertRaises(_cli_reg.RegistrationUnavailable):
+            self._run_disconnect("enrolling", unit_host=lambda *a, **k: (_ for _ in ()).throw(_cli_orch_runtime.Failure("timeout")))
+        with (
+            patch.object(_cli_orch_runtime, "_HOST_MODE", "local"),
+            patch.object(connect.os.path, "lexists", side_effect=lambda p: p == "/run/.containerenv"),
+            self.assertRaises(connect.ConnectError),
+        ):
+            self._run_disconnect("enrolling")
+        _cli_write_json(
+            live["reg_dir"],
+            "enrollment-native-launch.json",
+            {
+                "label": "enrolling",
+                "registration": live["registration_id"],
+                "generation": live["generation"],
+                "root": str(rt_dir),
+                "device": rt_stat.st_dev,
+                "inode": rt_stat.st_ino,
+                "unit": "sshd.service",
+            },
+        )
+        with self.assertRaises(_cli_reg.RegistrationUnavailable):
+            self._run_disconnect("enrolling")
+
+        # Quarantined .oc-g-<24hex>-retire/runtime child identity match vs mismatch.
+        q_info = _cli_fake_reg(self.home, "quarantined")
+        q_leaf = "oc-g-" + _cli_secrets.token_hex(12)
+        q_dir = self.runtime / f".{q_leaf}-retire"
+        q_dir.mkdir(mode=0o700)
+        q_child = q_dir / "runtime"
+        q_child.mkdir(mode=0o700)
+        q_stat = q_child.lstat()
+        _cli_write_json(
+            q_info["reg_dir"],
+            "cold-custody.json",
+            {
+                "registration": q_info["registration_id"],
+                "generation": q_info["generation"],
+                "check": _cli_secrets.token_hex(16),
+                "root": str(self.runtime / q_leaf),
+                "device": q_stat.st_dev,
+                "inode": q_stat.st_ino,
+                "uid": os.geteuid(),
+                "unit": unit,
+            },
+        )
+        self.assertEqual(self._run_disconnect("quarantined")[0], 0)
+        self.assertFalse(q_dir.exists())
+
+
+class GoogleStandaloneStatusAndErrorTests(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(self.enterContext(TemporaryDirectory()))
+        scratch.chmod(0o700)
+        self.home = scratch / "home"
+        self.runtime = scratch / "runtime"
+        self.home.mkdir(mode=0o700)
+        self.runtime.mkdir(mode=0o700)
+        self.enterContext(patch.object(_cli_reg, "_account_home", return_value=self.home))
+        self.enterContext(patch.object(connect, "_account_home", return_value=self.home))
+        self.enterContext(patch.object(connect, "scratch_parent", return_value=self.runtime))
+
+    def tearDown(self):
+        _cli_orch_runtime.configure_host_mode("distrobox")
+
+    def test_status_grouping_busy_type_orphan_profiles_zero_token_reads_and_unsafe_positions(self):
+        cfg_dir = self.home / ".config" / "oc-sandbox"
+        (self.home / ".config").mkdir(mode=0o700)
+        cfg_dir.mkdir(mode=0o700)
+        (cfg_dir / "providers.toml").write_text(
+            '[providers.google.personal]\nenabled = true\nauth_mode = "subscription"\n'
+            '[providers.google.unconnected]\nenabled = true\nauth_mode = "subscription"\n',
+            encoding="utf-8",
+        )
+        (cfg_dir / "providers.toml").chmod(0o600)
+
+        ready = _cli_fake_reg(self.home, "personal", phase=_cli_reg.Phase.COLD_RETIREMENT_OBSERVED)
+        _cli_fake_reg(self.home, "oldbuild", phase=_cli_reg.Phase.COLD_RETIREMENT_OBSERVED, build_digest="0" * 64)
+        for i in range(11):
+            _cli_fake_reg(self.home, f"inc-{i}", phase=_cli_reg.Phase.PENDING if i % 2 == 0 else _cli_reg.Phase.COLD_PENDING)
+        busy = _cli_fake_reg(self.home, "live-busy", phase=_cli_reg.Phase.ENROLLING)
+
+        real_read = os.read
+        token_reads = []
+        token_ino = ready["token_path"].lstat().st_ino
+
+        def spy_read(fd, n):
+            if os.fstat(fd).st_ino == token_ino:
+                token_reads.append(fd)
+            return real_read(fd, n)
+
+        real_cat = _cli_reg.RegistrationJournal.read_historical_catalog
+
+        def cat_with_bad(self_j, **kw):
+            c = real_cat(self_j, **kw)
+            return _cli_reg.HistoricalGoogleCatalog((*c.models, "bad\x1b[31mmodel"))
+
+        lock_fd = os.open(busy["lock_path"], os.O_RDWR)
+        try:
+            _cli_fcntl.flock(lock_fd, _cli_fcntl.LOCK_EX | _cli_fcntl.LOCK_NB)
+            out = _cli_io.StringIO()
+            with (
+                patch.object(_cli_reg, "_LOCK_TIME", 0.05),
+                patch.object(os, "read", side_effect=spy_read),
+                patch.object(_cli_reg.RegistrationJournal, "read_historical_catalog", cat_with_bad),
+                patch.object(
+                    connect, "load_provider_config",
+                    side_effect=lambda: _cli_provider_config.load_provider_config(config_dir=cfg_dir),
+                ),
+            ):
+                rc = connect.status_report(stream=out, runtime_parent=self.runtime)
+        finally:
+            os.close(lock_fd)
+
+        text = out.getvalue()
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(token_reads, [])
+        self.assertIn("personal: ready", text)
+        self.assertNotIn("\x1b", text)
+        self.assertIn("oldbuild: artifact_mismatch", text)
+        self.assertIn("unconnected: not connected", text)
+        self.assertIn("live-busy: busy", text)
+        self.assertIn("Incomplete registrations (11):", text)
+
+        orphan = ready["state"] / "profiles" / _cli_secrets.token_hex(16)
+        orphan.mkdir(mode=0o700)
+        old_ts = _cli_time.time() - 7200
+        os.utime(orphan, (old_ts, old_ts))
+        (ready["state"] / "registrations" / "RAW_BAD_NAME_999").mkdir(mode=0o755)
+        leftover = self.runtime / ("oc-g-" + _cli_secrets.token_hex(12))
+        leftover.mkdir(mode=0o700)
+        os.utime(leftover, (old_ts, old_ts))
+
+        out2 = _cli_io.StringIO()
+        with patch.object(
+            connect, "load_provider_config",
+            side_effect=lambda: _cli_provider_config.load_provider_config(config_dir=cfg_dir),
+        ):
+            rc2 = connect.status_report(stream=out2, runtime_parent=self.runtime)
+        text2 = out2.getvalue()
+        self.assertEqual(rc2, 1)
+        self.assertIn("Orphan profile directories: 1", text2)
+        self.assertNotIn("RAW_BAD_NAME_999", text2)
+        self.assertIn(leftover.name, text2)
+
+    def test_host_mode_preflight_native_service_and_actionable_errors(self):
+        _cli_orch_runtime.configure_host_mode("local")
+        ns = _cli_NS(argv=("/usr/bin/systemd-run", "--user"))
+        with patch.object(_cli_service.subprocess, "Popen") as popen:
+            _cli_service._spawn(ns)
+            self.assertEqual(popen.call_args.args[0][0], "/usr/bin/env")
+            self.assertNotIn("/run/host", popen.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"])
+
+        for marker in ("/run/.containerenv", "/.dockerenv"):
+            with (
+                patch.object(connect.os.path, "lexists", side_effect=lambda p, m=marker: p == m),
+                self.assertRaisesRegex(connect.ConnectError, "container"),
+            ):
+                connect._preflight(self.runtime)
+
+        fake_vfs = _cli_NS(f_frsize=4096, f_bavail=100 * 256)
+        with (
+            patch.object(connect.os.path, "lexists", return_value=False),
+            patch.object(connect.os, "fstatvfs", return_value=fake_vfs),
+            self.assertRaisesRegex(connect.ConnectError, r"100 MiB.*2048 MiB"),
+        ):
+            connect._preflight(self.runtime)
+
+        with patch.object(connect, "load_provider_config", return_value=None), self.assertRaises(connect.ConnectError) as ctx:
+            connect._connect_metadata_for("personal")
+        self.assertIn("[providers.google.personal]", str(ctx.exception))
+
+        self.assertRegex(_cli_artifacts.pinned_build_digest(), r"^[0-9a-f]{64}$")
+        art = self.home / "art"
+        art.mkdir(mode=0o700)
+        fd = os.open(art, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        with self.assertRaisesRegex(_cli_artifacts.NativeArtifactError, r"agy_acp_server\.par.*missing"):
+            _cli_artifacts.verify_standalone_source(fd)
+        (art / "agy_acp_server.par").symlink_to(art / "other")
+        with self.assertRaisesRegex(_cli_artifacts.NativeArtifactError, r"unsafe permissions"):
+            _cli_artifacts.verify_standalone_source(fd)
+
+
+class GoogleStandaloneLauncherDispatchTests(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(self.enterContext(TemporaryDirectory()))
+        scratch.chmod(0o700)
+        self.home = scratch / "home"
+        self.checkout = scratch / "checkout"
+        self.home.mkdir(mode=0o700)
+        self.checkout.mkdir(mode=0o700)
+        self.launcher = self.checkout / "oc-sandbox"
+        _cli_shutil.copy2(_CLI_SOURCE / "oc-sandbox", self.launcher)
+        for pkg in ("oc_providers", "oc_orchestrator", "oc_google"):
+            d = self.checkout / pkg
+            d.mkdir(mode=0o700)
+            (d / "__init__.py").write_text("", encoding="ascii")
+        self.bootstrap = self.checkout / "oc_google" / "cli_entry.py"
+        _cli_shutil.copy2(_CLI_SOURCE / "oc_google" / "cli_entry.py", self.bootstrap)
+        (self.checkout / "oc_providers" / "config.py").write_text(
+            "class ProviderConfigError(RuntimeError): pass\n", encoding="ascii"
+        )
+        (self.checkout / "oc_orchestrator" / "runtime.py").write_text(
+            "MODE = None\nclass Failure(RuntimeError): pass\ndef configure_host_mode(m):\n    global MODE; MODE = m\n",
+            encoding="ascii",
+        )
+        (self.checkout / "oc_google" / "native_artifacts.py").write_text(
+            "class NativeArtifactError(RuntimeError): pass\n", encoding="ascii"
+        )
+        (self.checkout / "oc_google" / "registration.py").write_text(
+            "class RegistrationUnavailable(RuntimeError): pass\n", encoding="ascii"
+        )
+        (self.checkout / "oc_google" / "connect.py").write_text(
+            "from pathlib import Path\n"
+            "from oc_orchestrator import runtime\n"
+            "from oc_providers.config import ProviderConfigError\n"
+            "class ConnectError(RuntimeError): pass\n"
+            "class CustodyUnconfirmed(ConnectError): pass\n"
+            "def connect_for(label):\n"
+            "    if label == 'badcfg': raise ProviderConfigError('bad providers.toml')\n"
+            "    print(f'STUB connect {label} mode={runtime.MODE} cwd={Path.cwd()}')\n"
+            "    return 0\n"
+            "def status_report(stream=None):\n"
+            "    print(f'STUB status mode={runtime.MODE}')\n"
+            "    return 0\n"
+            "def disconnect_for(label):\n"
+            "    print(f'STUB disconnect {label} mode={runtime.MODE}')\n"
+            "    return 0\n",
+            encoding="ascii",
+        )
+        self.env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "PYTHONPATH": str(self.home)}
+
+    def _launch(self, *args, extra_env=None):
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return _cli_subprocess.run(
+            [str(self.launcher), *args],
+            cwd=self.home,
+            env=env,
+            stdin=_cli_subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    def test_launcher_dispatch_strict_verify_package_and_error_handling(self):
+        help_res = self._launch("-h")
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("google {connect LABEL|status|disconnect LABEL}", help_res.stdout)
+
+        for bad in (("google",), ("google", "bogus"), ("google", "status", "extra"), ("google", "disconnect")):
+            r = self._launch(*bad)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("usage: oc-sandbox google", r.stderr)
+
+        for bad_label in ("--all", "UPPER", "bad_name", "../x", "a" * 33):
+            self.assertEqual(self._launch("google", "connect", bad_label).returncode, 2)
+            self.assertEqual(self._launch("google", "disconnect", bad_label).returncode, 2)
+
+        r_local = self._launch("google", "status")
+        self.assertEqual(r_local.returncode, 0, r_local.stderr)
+        self.assertIn("STUB status mode=local", r_local.stdout)
+
+        r_box = self._launch("google", "connect", "personal", extra_env={"CONTAINER_ID": "devbox"})
+        self.assertEqual(r_box.returncode, 0, r_box.stderr)
+        self.assertIn("STUB connect personal mode=distrobox", r_box.stdout)
+        self.assertIn(f"cwd={self.checkout}", r_box.stdout)
+
+        r_cfg = self._launch("google", "connect", "badcfg")
+        self.assertEqual(r_cfg.returncode, 1)
+        self.assertIn("bad providers.toml", r_cfg.stderr)
+        self.assertNotIn("Traceback", r_cfg.stderr)
+
+        # Non-isolated python refused.
+        r_noiso = _cli_subprocess.run(
+            ["/usr/bin/python3", str(self.bootstrap), "local", "status"],
+            cwd=self.home, env=self.env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(r_noiso.returncode, 0)
+
+        # Regression for Security P3-1 & General P2-3: __pycache__ and non-.py files rejected!
+        cache_dir = self.checkout / "oc_orchestrator" / "__pycache__"
+        cache_dir.mkdir(mode=0o700)
+        self.assertEqual(self._launch("google", "status").returncode, 1)
+        cache_dir.rmdir()
+        extra_txt = self.checkout / "oc_providers" / "junk.txt"
+        extra_txt.write_text("x", encoding="ascii")
+        self.assertEqual(self._launch("google", "status").returncode, 1)
+        extra_txt.unlink()
+        self.assertEqual(self._launch("google", "status").returncode, 0)

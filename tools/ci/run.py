@@ -357,6 +357,7 @@ PYTHON_FILES = (
     'oc_egress/tun_bridge.py',
     'oc_google/account_binding.py',
     'oc_google/auth_offer.py',
+    'oc_google/cli_entry.py',
     'oc_google/cold_catalog.py',
     'oc_google/connect.py',
     'oc_google/enrollment.py',
