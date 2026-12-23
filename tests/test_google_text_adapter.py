@@ -3468,6 +3468,7 @@ class GoogleSessionAdapterCoverageTests(unittest.TestCase):
             resp_200 = t_sock.recv(128)
             self.assertIn(b"200 Connection established", resp_200)
             cctx = ssl.create_default_context(cafile=str(cert))
+            cctx.minimum_version = ssl.TLSVersion.TLSv1_2
             cctx.check_hostname = False
             cctx.verify_mode = ssl.CERT_NONE
             with cctx.wrap_socket(t_sock, server_hostname="oauth2.googleapis.com") as tls_cli:
