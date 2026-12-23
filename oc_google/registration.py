@@ -29,6 +29,7 @@ from .oauth_exchange import validate_refresh_form
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_ACP_TOKEN = "acp_token.json"
 _RECORD = "registration.json"
 _LOCK = "registration.lock"
 _LOCK_HOLD = b"!"
@@ -696,7 +697,7 @@ def _profile(pins, slot, generation, *, create=False):
 def _open_credential(pins, profile):
     profile.verify()
     native, _ = _child(pins, profile, "antigravity-acp", private=True)
-    leaf = "acp_token.json"
+    leaf = _ACP_TOKEN
     fd = os.open(leaf, os.O_RDONLY | _FILE, dir_fd=native.fd)
     pins.callback(os.close, fd)
     info = os.fstat(fd)
@@ -876,7 +877,7 @@ class _HeldProfile:
                                             self.reserve_cold_spawn, self.abandon_cold_replica)
                 try:
                     _write_private(native, "settings.json", b'{"telemetry":{"enabled":false},"auth":{"type":"oauth-personal"}}')
-                    _write_private(native, "acp_token.json", body)
+                    _write_private(native, _ACP_TOKEN, body)
                     self.verify_cold_source()
                     self._check_authority(authorized)
                     self._replica.mount_path()
@@ -1783,7 +1784,7 @@ def _profile_has_token(profile_fd: int) -> bool:
     except FileNotFoundError:
         return False
     try:
-        return not _absent("acp_token.json", directory=acp_fd)
+        return not _absent(_ACP_TOKEN, directory=acp_fd)
     finally:
         os.close(acp_fd)
 
@@ -1886,7 +1887,7 @@ def _unlink_profile_token(profile_fd: int) -> None:
     except FileNotFoundError:
         return
     try:
-        _unlink_if_present(acp_fd, "acp_token.json")
+        _unlink_if_present(acp_fd, _ACP_TOKEN)
     finally:
         os.close(acp_fd)
     os.fsync(profile_fd)
