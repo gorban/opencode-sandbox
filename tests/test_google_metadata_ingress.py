@@ -531,5 +531,346 @@ class InferenceIngressBoundaryCoverageTests(unittest.TestCase):
         self.assertFalse(gate.admit_metadata(MetadataRoute.TOKEN, now=ts))
 
 
+class ToolsInferenceIngressTests(unittest.TestCase):
+    def _tools_payload(self, *, contents=None, tools=None, model="gemini-2.5-pro"):
+        if contents is None:
+            contents = [{"role": "user", "parts": [{"text": "list files"}]}]
+        if tools is None:
+            tools = [{
+                "functionDeclarations": [
+                    {
+                        "name": "mcp_oc_read",
+                        "description": "Read a workspace file",
+                        "parametersJsonSchema": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "required": ["path"],
+                        },
+                    },
+                    {"name": "list_resources"},
+                    {"name": "read_resource"},
+                ]
+            }]
+        return {
+            "model": model,
+            "project": "proj-tools-1",
+            "request": {
+                "contents": contents,
+                "generationConfig": {"maxOutputTokens": 4096},
+                "sessionId": "sess-tools-1",
+                "systemInstruction": {"role": "user", "parts": [{"text": "system"}]},
+                "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+                "tools": tools,
+            },
+        }
+
+    def test_read_inference_request_per_turn_512kib_vs_768kib_cap(self):
+        from oc_google import metadata_ingress as ingress
+
+        body_600k = b'{"x":"' + (b"a" * 600_000) + b'"}'
+        raw_600k = packet(MetadataRoute.STREAM_GENERATE_CONTENT, body=body_600k)
+        # Text-only (allow_tools=False) refuses > 512 KiB.
+        with self.assertRaises(MetadataIngressError):
+            ingress.read_inference_request(
+                FakePeer(raw_600k, TimeoutError()),
+                route=MetadataRoute.STREAM_GENERATE_CONTENT,
+                deadline=time.monotonic() + 10.0,
+            )
+        # Tools-enabled (allow_tools=True) accepts up to 768 KiB.
+        parsed = ingress.read_inference_request(
+            FakePeer(raw_600k, TimeoutError()),
+            route=MetadataRoute.STREAM_GENERATE_CONTENT,
+            deadline=time.monotonic() + 10.0,
+            allow_tools=True,
+        )
+        self.assertEqual(parsed.body, body_600k)
+        # Tools-enabled still refuses 768 KiB + 1.
+        raw_over = packet(MetadataRoute.STREAM_GENERATE_CONTENT, body=b"x" * (ingress._MAX_TOOLS_INFERENCE_BODY + 1))
+        with self.assertRaises(MetadataIngressError):
+            ingress.read_inference_request(
+                FakePeer(raw_over, TimeoutError()),
+                route=MetadataRoute.STREAM_GENERATE_CONTENT,
+                deadline=time.monotonic() + 10.0,
+                allow_tools=True,
+            )
+
+    def test_tools_enabled_validation_accepts_closed_declarations_calls_responses_and_observed_signatures(self):
+        import json
+        from oc_google import metadata_ingress as ingress
+
+        declared = frozenset({"mcp_oc_read", "list_resources", "read_resource"})
+        callable_tools = frozenset({"mcp_oc_read"})
+        sigs = frozenset({"sig-observed-abc"})
+        denied = frozenset({("list_resources", "fc-lr"), ("view_file", None)})
+
+        contents = [
+            {"role": "user", "parts": [{"text": "inspect README.md"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"text": "Checking README.md"},
+                    {
+                        "functionCall": {"id": "fc-1", "name": "mcp_oc_read", "args": {"path": "README.md", "limit": 50.5, "ok": True, "extra": None, "tags": ["a"]}},
+                        "thoughtSignature": "sig-observed-abc",
+                    },
+                    {"functionCall": {"id": "fc-lr", "name": "list_resources", "args": {"server": "oc"}}},
+                    {"functionCall": {"name": "view_file", "args": {"AbsolutePath": "/etc/hosts"}}},
+                ],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {"functionResponse": {"id": "fc-1", "name": "mcp_oc_read", "response": {"output": "README contents"}}},
+                    {"functionResponse": {"id": "fc-lr", "name": "list_resources", "response": {"error": "Denied by user"}}},
+                    {"functionResponse": {"name": "view_file", "response": {"output": "unknown_tool"}}},
+                ],
+            },
+        ]
+        payload = self._tools_payload(contents=contents)
+        reencoded, wc_in = ingress.validate_inference_request_body(
+            json.dumps(payload).encode("utf-8"),
+            expected_model="gemini-2.5-pro",
+            secret_canaries=(b"secret-tok-xyz",),
+            allowed_declared_tools=declared,
+            allowed_callable_tools=callable_tools,
+            allowed_thought_signatures=sigs,
+            observed_denied_or_unknown_calls=denied,
+        )
+        decoded = json.loads(reencoded.decode("utf-8"))
+        self.assertEqual(len(decoded["request"]["tools"][0]["functionDeclarations"]), 3)
+        self.assertEqual(wc_in, len(reencoded) + ingress._SERVER_OVERHEAD_TOKENS)
+
+        # Tools-enabled accepts > 512 KiB up to 768 KiB.
+        big_payload = self._tools_payload(contents=[{"role": "user", "parts": [{"text": "a" * 600_000}]}])
+        big_reenc, _ = ingress.validate_inference_request_body(
+            json.dumps(big_payload).encode("utf-8"),
+            expected_model="gemini-2.5-pro",
+            allowed_declared_tools=declared,
+            allowed_callable_tools=callable_tools,
+        )
+        self.assertGreater(len(big_reenc), 524_288)
+        self.assertLessEqual(len(big_reenc), ingress._MAX_TOOLS_INFERENCE_BODY)
+
+    def test_tools_enabled_validation_refuses_duplicates_smuggling_multimodal_and_unobserved_parts(self):
+        import json
+        from oc_google import metadata_ingress as ingress
+
+        declared = frozenset({"mcp_oc_read", "list_resources", "read_resource"})
+        callable_tools = frozenset({"mcp_oc_read"})
+        sigs = frozenset({"sig-observed-abc"})
+        denied = frozenset({("list_resources", "fc-lr")})
+
+        def check_bad(payload_dict):
+            with self.assertRaises(MetadataIngressError):
+                ingress.validate_inference_request_body(
+                    json.dumps(payload_dict).encode("utf-8"),
+                    expected_model="gemini-2.5-pro",
+                    secret_canaries=(b"canary-secret",),
+                    allowed_declared_tools=declared,
+                    allowed_callable_tools=callable_tools,
+                    allowed_thought_signatures=sigs,
+                    observed_denied_or_unknown_calls=denied,
+                )
+
+        # Missing tools key when allow_tools=True.
+        no_tools = self._tools_payload()
+        del no_tools["request"]["tools"]
+        check_bad(no_tools)
+
+        # Bad tools container shapes: googleSearch, empty list, non-list functionDeclarations, wrong count, duplicate name.
+        check_bad(self._tools_payload(tools=[{"googleSearch": {}}]))
+        check_bad(self._tools_payload(tools=[]))
+        check_bad(self._tools_payload(tools=[{"functionDeclarations": "bad"}]))
+        check_bad(self._tools_payload(tools=[{"functionDeclarations": [{"name": "mcp_oc_read"}]}]))
+        check_bad(self._tools_payload(tools=[{"functionDeclarations": [
+            {"name": "mcp_oc_read"}, {"name": "mcp_oc_read"}, {"name": "list_resources"},
+        ]}]))
+        check_bad(self._tools_payload(tools=[{"functionDeclarations": [
+            {"name": "mcp_oc_read", "extra": 1}, {"name": "list_resources"}, {"name": "read_resource"},
+        ]}]))
+        check_bad(self._tools_payload(tools=[{"functionDeclarations": [
+            {"name": "mcp_oc_read", "description": "x" * 8193}, {"name": "list_resources"}, {"name": "read_resource"},
+        ]}]))
+        check_bad(self._tools_payload(tools=[{"functionDeclarations": [
+            {"name": "mcp_oc_read", "parametersJsonSchema": "not-a-dict"}, {"name": "list_resources"}, {"name": "read_resource"},
+        ]}]))
+
+        # Bad model tool parts: empty/non-list, non-dict, unknown part, bad functionCall, bad thoughtSignature,
+        # functionResponse.parts multimodal smuggling, unlisted tool in functionResponse, bad denied response shape.
+        bad_contents_cases = [
+            [{"role": "model", "parts": []}],
+            [{"role": "model", "parts": ["not-a-dict"]}],
+            [{"role": "model", "parts": [{"inlineData": {"data": "AA=="}}]}],
+            [{"role": "model", "parts": [{"text": 123}]}],
+            [{"role": "user", "parts": [{"functionResponse": {"name": "mcp_oc_read", "response": {"output": "x"}}}]}],
+            [{"role": "model", "parts": [{"functionCall": {"name": "mcp_oc_read", "args": {}}, "extra": 1}]}],
+            [{"role": "model", "parts": [{"functionCall": "not-a-dict"}]}],
+            [{"role": "model", "parts": [{"functionCall": {"name": "", "args": {}}}]}],
+            [{"role": "model", "parts": [{"functionCall": {"id": "", "name": "mcp_oc_read", "args": {}}}]}],
+            [{"role": "model", "parts": [{"functionCall": {"name": "unlisted_tool", "args": {}}}]}],
+            [{"role": "model", "parts": [{"functionCall": {"name": "mcp_oc_read", "args": "not-a-dict"}}]}],
+            [{"role": "model", "parts": [{"functionCall": {"name": "mcp_oc_read", "args": {}}, "thoughtSignature": "unobserved"}]}],
+            [{"role": "model", "parts": [{"functionResponse": {"name": "mcp_oc_read", "response": {}}, "extra": 1}]}],
+            [{"role": "model", "parts": [{"functionResponse": {"name": "mcp_oc_read", "response": {}, "parts": [{"inlineData": {}}]}}]}],
+            [{"role": "model", "parts": [{"functionResponse": {"name": "unlisted_tool", "response": {"output": "x"}}}]}],
+            [{"role": "model", "parts": [{"functionResponse": {"name": "mcp_oc_read", "response": "not-a-dict"}}]}],
+            [{"role": "model", "parts": [{"functionResponse": {"id": "fc-lr", "name": "list_resources", "response": {}}}]}],
+            [{"role": "model", "parts": [{"functionResponse": {"id": "fc-lr", "name": "list_resources", "response": {"output": 1}}}]}],
+            [{"role": "model", "parts": [{"functionResponse": {"id": "fc-lr", "name": "list_resources", "response": {"other": "x"}}}]}],
+            [{"role": "model", "parts": [{"functionResponse": {"name": "mcp_oc_read", "response": {"output": "leak canary-secret"}}}]}],
+        ]
+        for idx, bad_contents in enumerate(bad_contents_cases):
+            with self.subTest(bad_contents_case=idx):
+                check_bad(self._tools_payload(contents=bad_contents))
+
+        # Direct _validate_json_tree boundary tests: depth, nodes, non-str dict key, non-finite float, bad object.
+        with self.assertRaises(MetadataIngressError):
+            ingress._validate_json_tree({"a": {"b": 1}}, max_depth=1, max_nodes=10, error_msg="bad")
+        with self.assertRaises(MetadataIngressError):
+            ingress._validate_json_tree([1, 2, 3], max_depth=5, max_nodes=2, error_msg="bad")
+        with self.assertRaises(MetadataIngressError):
+            ingress._validate_json_tree({1: "a"}, max_depth=5, max_nodes=10, error_msg="bad")
+        with self.assertRaises(MetadataIngressError):
+            ingress._validate_json_tree(float("nan"), max_depth=5, max_nodes=10, error_msg="bad")
+        with self.assertRaises(MetadataIngressError):
+            ingress._validate_json_tree(object(), max_depth=5, max_nodes=10, error_msg="bad")
+
+    def test_contains_secret_canary_variants_and_turn_permit_close(self):
+        import json
+        from urllib.parse import quote_from_bytes
+        from oc_google import metadata_ingress as ingress
+
+        secret = b"tok+secret/123="
+        self.assertFalse(ingress.contains_secret_canary(b"clean", ()))
+        self.assertFalse(ingress.contains_secret_canary(b"clean", (b"",)))
+        self.assertFalse(ingress.contains_secret_canary(b"clean", (secret,)))
+        self.assertTrue(ingress.contains_secret_canary(b"x " + secret, (secret,)))
+        self.assertTrue(ingress.contains_secret_canary(base64.b64encode(secret).rstrip(b"="), (secret,)))
+        self.assertTrue(ingress.contains_secret_canary(quote_from_bytes(secret, safe=b"").encode("ascii"), (secret,)))
+        # Decoded string catches \uXXXX escaped JSON payload.
+        self.assertTrue(ingress.contains_secret_canary(b"safe-raw", (secret,), decoded_strings=("prefix " + secret.decode(),)))
+        # Security P2-1: embedded base64 for non-multiple-of-3 secret length AND URL-safe base64 (+ -> -, / -> _).
+        s31 = b"ya29.secret_token_with_31_bytes"
+        self.assertEqual(len(s31), 31)
+        self.assertTrue(ingress.contains_secret_canary(base64.b64encode(s31 + b"trailing"), (s31,)))
+        s_url = b"\xfb\xff\xfe\xfb\xff\xfe\xfb\xff\xfe"  # produces '+' and '/' in standard b64, '-' and '_' in urlsafe b64
+        self.assertNotEqual(base64.b64encode(s_url), base64.urlsafe_b64encode(s_url))
+        self.assertTrue(ingress.contains_secret_canary(base64.urlsafe_b64encode(s_url), (s_url,)))
+        self.assertTrue(ingress.contains_secret_canary(b"alnum123456789", (b"alnum123456789",)))
+
+        # Security P2-3: TurnPermit & validate_inference_request_body enforce callable <= declared subset,
+        # and read_inference_request enforces strict bool allow_tools.
+        with self.assertRaisesRegex(ValueError, "subset"):
+            ingress.TurnPermit(
+                expected_model="gemini-2.5-pro",
+                allowed_declared_tools=frozenset({"mcp_oc_read"}),
+                allowed_callable_tools=frozenset({"view_file"}),
+            )
+        with self.assertRaisesRegex(MetadataIngressError, "tool policy"):
+            ingress.validate_inference_request_body(
+                b"{}",
+                expected_model="gemini-2.5-pro",
+                allowed_declared_tools=frozenset({"mcp_oc_read"}),
+                allowed_callable_tools=frozenset({"view_file"}),
+            )
+        for bad_flag in ("yes", 1, ["x"]):
+            with self.assertRaisesRegex(MetadataIngressError, "allow_tools"):
+                ingress.read_inference_request(
+                    None, route=MetadataRoute.STREAM_GENERATE_CONTENT, deadline=time.monotonic() + 5.0, allow_tools=bad_flag,  # type: ignore[arg-type]
+                )
+
+        # Request-side lone UTF-16 surrogates (e.g. JS truncated half-emoji "\ud83d"):
+        # - in user prompt text and tool result string values -> replaced with U+FFFD (no crash, no refusal)
+        # - valid surrogate pair "\ud83d\ude00" -> preserved as U+1F600
+        # - in object key or identifier -> refused cleanly with MetadataIngressError (no crash)
+        declared = frozenset({"mcp_oc_read", "list_resources", "read_resource"})
+        callable_tools = frozenset({"mcp_oc_read"})
+        raw_half_emoji = (
+            b'{"model":"gemini-2.5-pro","project":"proj-1","request":{'
+            b'"tools":[{"functionDeclarations":[{"name":"mcp_oc_read"},{"name":"list_resources"},{"name":"read_resource"}]}],'
+            b'"contents":['
+            b'{"role":"user","parts":[{"text":"cut \\ud83d ok \\ud83d\\ude00"}]},'
+            b'{"role":"model","parts":[{"functionResponse":{"id":"fc-1","name":"mcp_oc_read","response":{"output":"out \\ud83d"}}}]}'
+            b']}}'
+        )
+        reenc_sur, _ = ingress.validate_inference_request_body(
+            raw_half_emoji,
+            expected_model="gemini-2.5-pro",
+            allowed_declared_tools=declared,
+            allowed_callable_tools=callable_tools,
+        )
+        dec_sur = json.loads(reenc_sur.decode("utf-8"))
+        self.assertEqual(dec_sur["request"]["contents"][0]["parts"][0]["text"], "cut \ufffd ok \U0001f600")
+        self.assertEqual(
+            dec_sur["request"]["contents"][1]["parts"][0]["functionResponse"]["response"]["output"],
+            "out \ufffd",
+        )
+        bad_key_sur = (
+            b'{"model":"gemini-2.5-pro","project":"proj-1","request":{"contents":['
+            b'{"role":"user","parts":[{"text":"hi","bad\\ud800key":"v"}]}]}}'
+        )
+        with self.assertRaisesRegex(MetadataIngressError, "surrogate"):
+            ingress.validate_inference_request_body(bad_key_sur, expected_model="gemini-2.5-pro")
+        bad_id_sur = (
+            b'{"model":"gemini-2.5-pro","project":"proj-1","request":{'
+            b'"tools":[{"functionDeclarations":[{"name":"mcp_oc_read"},{"name":"list_resources"},{"name":"read_resource"}]}],'
+            b'"contents":[{"role":"model","parts":[{"functionCall":{"id":"fc\\ud800","name":"mcp_oc_read","args":{}}}]}]}}'
+        )
+        with self.assertRaises(MetadataIngressError):
+            ingress.validate_inference_request_body(
+                bad_id_sur,
+                expected_model="gemini-2.5-pro",
+                allowed_declared_tools=declared,
+                allowed_callable_tools=callable_tools,
+            )
+
+        # Security r2 P2-1: contains_secret_canary with lone-surrogate decoded_strings never raises UnicodeEncodeError.
+        from oc_google.metadata_destination import extract_sse_decoded_strings
+        raw_surr_sse = (
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"\\ud800"}]}}]}}\r\n\r\n'
+        )
+        self.assertFalse(
+            ingress.contains_secret_canary(
+                raw_surr_sse, (b"secret-tok",), decoded_strings=extract_sse_decoded_strings(raw_surr_sse),
+            )
+        )
+        raw_surr_plus_canary = raw_surr_sse + b'data: {"traceId":"\\u0073ecret-tok"}\r\n\r\n'
+        self.assertTrue(
+            ingress.contains_secret_canary(
+                raw_surr_plus_canary, (b"secret-tok",), decoded_strings=extract_sse_decoded_strings(raw_surr_plus_canary),
+            )
+        )
+
+        # Security & General r2 P2-2: deeply nested JSON dicts and lists (depth 1000) raise MetadataIngressError.
+        deep_dict = (b'{"a":' * 1000) + b"1" + (b"}" * 1000)
+        deep_list = (b"[" * 1000) + b"1" + (b"]" * 1000)
+        for deep_json in (deep_dict, deep_list):
+            with self.assertRaisesRegex(MetadataIngressError, "nesting depth"):
+                ingress.validate_inference_request_body(deep_json, expected_model="gemini-2.5-pro")
+        # Direct edge checks on _sanitize_request_surrogates for scalar & string roots and lists with scalars/strings.
+        self.assertEqual(ingress._sanitize_request_surrogates("a\ud800b"), "a\ufffdb")
+        self.assertEqual(ingress._sanitize_request_surrogates(42), 42)
+        self.assertEqual(ingress._sanitize_request_surrogates(["x\ud83d", 1, {"k": [2, "y"]}]), ["x\ufffd", 1, {"k": [2, "y"]}])
+
+        # TurnPermit allow_tools, max_request_bytes, and close().
+        p_text = ingress.TurnPermit(expected_model="gemini-2.5-pro")
+        self.assertFalse(p_text.allow_tools)
+        self.assertEqual(p_text.max_request_bytes, ingress._MAX_INFERENCE_BODY)
+        p_text.close()
+        self.assertTrue(p_text.closed)
+        self.assertFalse(p_text.claim_call())
+        self.assertTrue(p_text.refused_extra_call)
+
+        p_tools = ingress.TurnPermit(
+            expected_model="gemini-2.5-pro",
+            allowed_declared_tools=frozenset({"mcp_oc_read", "list_resources", "read_resource"}),
+            allowed_callable_tools=frozenset({"mcp_oc_read"}),
+        )
+        self.assertTrue(p_tools.allow_tools)
+        self.assertEqual(p_tools.max_request_bytes, ingress._MAX_TOOLS_INFERENCE_BODY)
+        self.assertTrue(p_tools.claim_call())
+        self.assertFalse(p_tools.claim_call())
+
+
 if __name__ == "__main__":
     unittest.main()
