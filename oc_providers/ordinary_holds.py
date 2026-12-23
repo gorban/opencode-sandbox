@@ -761,7 +761,7 @@ class OrdinaryHoldStore:
         raw, _ = loaded
         try:
             parsed = _parse_json_bytes(raw)
-        except (ValueError, RecursionError, UnicodeDecodeError):
+        except (ValueError, RecursionError):
             raise OrdinaryHoldError("ordinary_hold_corrupt", "Hold file JSON is corrupt.") from None
         return _validate_hold_payload(parsed, expected_provider=self.provider, expected_account_key=account_key), raw
 
@@ -772,7 +772,7 @@ class OrdinaryHoldStore:
         raw, _ = loaded
         try:
             parsed = _parse_json_bytes(raw)
-        except (ValueError, RecursionError, UnicodeDecodeError):
+        except (ValueError, RecursionError):
             raise OrdinaryHoldError("ordinary_hold_corrupt", "Pending send file JSON is corrupt.") from None
         return _validate_pending_payload(parsed, expected_provider=self.provider, expected_account_key=account_key), raw
 
@@ -934,14 +934,8 @@ class OrdinaryHoldStore:
     @contextmanager
     def write_fence(self, account_key: str, *, wait: float = 0.5):
         """Hold ordinary-hold.lock across pre-write checks, pending journal fsync, and sock.send."""
-        inner_error: BaseException | None = None
         with self._locked_account(account_key, create=True, wait=wait) as acct:
-            try:
-                yield acct
-            except BaseException as exc:
-                inner_error = exc
-        if inner_error is not None:
-            raise inner_error
+            yield acct
 
     def _promote_dead_pending_locked(
         self, acct: _LockedAccountDir, entries: dict[str, PendingSendEntry], dead: list[PendingSendEntry],

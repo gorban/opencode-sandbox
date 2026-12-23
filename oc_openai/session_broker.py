@@ -953,7 +953,7 @@ class SessionBroker:
         )
         try:
             self._ordinary_hold_store.record_pending_send_locked(acct, entry)
-        except (PendingWriteDirSyncError, OrdinaryHoldError, OSError) as exc:
+        except (OrdinaryHoldError, OSError) as exc:
             self._rollback_unwritten_pending(peer, attempt_state, claim, acct, exc)
             raise OrdinaryHoldActiveError(
                 getattr(exc, "code", "hold_store_untrusted"),

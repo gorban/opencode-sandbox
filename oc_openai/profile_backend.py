@@ -6,7 +6,6 @@ import sys
 
 from oc_providers.ordinary_holds import (
     OrdinaryHoldError,
-    OrdinaryHoldLockBusyError,
     OrdinaryHoldStore,
     RecoveryPlan,
     derive_openai_account_key,
@@ -80,7 +79,7 @@ class ProfileBackend:
             return None
         try:
             insp = self._ordinary_holds.inspect_account(derive_openai_account_key(subject))
-        except (OrdinaryHoldLockBusyError, OrdinaryHoldError) as error:
+        except OrdinaryHoldError as error:
             return error.code
         return insp.reason if insp.held else None
 

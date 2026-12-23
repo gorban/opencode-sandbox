@@ -872,6 +872,14 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
             child.kill()
             child.wait(timeout=5)
 
+        # write_fence passes on the very error raised inside it, and its lock is free again afterwards.
+        for error in (KeyboardInterrupt(), ValueError("inside")):
+            with self.assertRaises(type(error)) as inside, store.write_fence(acct_b):
+                raise error
+            self.assertIs(inside.exception, error)
+            with store.write_fence(acct_b, wait=0.0) as free:
+                self.assertIsNotNone(free)
+
         # Next broker write_fence promotes dead pending to durable ordinary-hold.json and sweeps dead idle locks.
         dead_idle = store.acquire_live_slot(acct_a, slot_live_id="9" * 32)
         dead_idle.release_without_unlink()
