@@ -38,19 +38,22 @@ def _repo_root() -> Path:
     return Path(__file__).parent.parent
 
 
-def _load_package(name: str):
+def _verified_spec(name: str):
     package_dir = _repo_root() / name
     verify_package(package_dir)
-    package = importlib.util.spec_from_file_location(
-        name,
-        package_dir / "__init__.py",
-        submodule_search_locations=[str(package_dir)],
+    spec = importlib.util.spec_from_file_location(
+        name, package_dir / "__init__.py", submodule_search_locations=[str(package_dir)]
     )
-    if package is None or package.loader is None:
+    if spec is None or spec.loader is None:
         raise ValueError(f"{name} package is unavailable")
-    module = importlib.util.module_from_spec(package)
-    sys.modules[package.name] = module
-    package.loader.exec_module(module)
+    return spec
+
+
+def _load_package(name: str):
+    spec = _verified_spec(name)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
     return module
 
 

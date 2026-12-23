@@ -825,7 +825,10 @@ def _check_unit_inactive(unit: str) -> None:
         raise RegistrationUnavailable(
             f"Could not confirm Google unit {unit} is inactive (systemctl exit {result.returncode}); refusing disconnect."
         )
-    fields = dict(line.split(b"=", 1) for line in result.stdout.splitlines() if b"=" in line)
+    fields = {
+        key: value
+        for key, _, value in (line.partition(b"=") for line in result.stdout.splitlines() if b"=" in line)
+    }
     if fields.get(b"ActiveState") not in (b"inactive", b"failed"):
         raise RegistrationUnavailable(
             f"Google sign-in unit {unit} is still active or uncertain; wait for it to stop before disconnecting."
@@ -859,15 +862,15 @@ def disconnect_for(label: str, *, runtime_parent=None, _hook=None) -> int:
         raise ConnectError("Invalid Google registration label.")
     rt_parent = runtime_parent if runtime_parent is not None else scratch_parent()
     journal = RegistrationJournal(label)
-    with _attended_owner() as owner:
-        with journal.prepare_disconnect(
-            check_unit_inactive=_check_unit_inactive, runtime_parent=rt_parent
-        ) as plan:
-            if not owner.confirm_prompt(_format_disconnect_prompt(plan.summary)):
-                return 1
-            if plan.execute(_hook=_hook):
-                owner.write_once(
-                    f"Removed local Google registration {plan.summary.label}. "
-                    "Local delete only: also revoke access in your Google account settings.\n"
-                )
+    with (
+        _attended_owner() as owner,
+        journal.prepare_disconnect(check_unit_inactive=_check_unit_inactive, runtime_parent=rt_parent) as plan,
+    ):
+        if not owner.confirm_prompt(_format_disconnect_prompt(plan.summary)):
+            return 1
+        if plan.execute(_hook=_hook):
+            owner.write_once(
+                f"Removed local Google registration {plan.summary.label}. "
+                "Local delete only: also revoke access in your Google account settings.\n"
+            )
     return 0

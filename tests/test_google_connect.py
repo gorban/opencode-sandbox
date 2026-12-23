@@ -1505,6 +1505,15 @@ class TerminalIdentityTest(unittest.TestCase):
             self.assertFalse(reader._ready(select.POLLIN, time.monotonic() + 1))
             self.assertTrue(reader.cancelled)
 
+    def test_readiness_polls_again_after_an_empty_poll(self):
+        owner = self.owner(7)
+        poll = Mock()
+        poll.poll.side_effect = [[], [(7, select.POLLIN)]]
+        with patch.object(owner, "_identify", return_value=(1, 2)), \
+                patch.object(connect.select, "poll", return_value=poll):
+            self.assertTrue(owner._ready(select.POLLIN, time.monotonic() + 30))
+        self.assertEqual(poll.poll.call_count, 2)
+
     def test_one_write_succeeds_whole_or_revokes(self):
         owner = self.owner(7)
         with patch.object(owner, "_ready", return_value=True), patch.object(owner, "_identify", return_value=(1, 2)):
