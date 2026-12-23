@@ -46,6 +46,7 @@ from oc_openai.session_broker import (
     MAX_REQUEST_FRAME,
     REQUEST_LENGTH,
     ProofSessionOptions,
+    SessionPolicy,
     _SessionJob,
     _SessionSlotCoordinator,
     _build_relay_args,
@@ -85,6 +86,10 @@ from oc_providers.contracts import (
     SlotRouteState,
 )
 from oc_providers.registry import UnqualifiedProviderAdapter
+
+from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
+    return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SYNTHETIC_MODEL = "shared-mini-model"
@@ -2100,7 +2105,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                     pref, slot_index=0, slot_root=slot_root, port=8401,
                     worker_token="tok-gc-" + "a" * 24,
                     acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-                )
+                 request_budget=_l1_test_budget(),)
                 handle = slot_cm.__enter__()
                 orig_confirm = handle.confirm_relay_removed
                 assert orig_confirm is not None
@@ -2162,7 +2167,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                         pref, slot_index=0, slot_root=slot_root, port=8401,
                         worker_token="tok-cls-" + "a" * 24,
                         acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-                    )
+                     request_budget=_l1_test_budget(),)
                     handle = slot_cm.__enter__()
                     coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
                     coord.record_container("b" * 64, slot_index=0)
@@ -2520,7 +2525,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                     pref, slot_index=0, slot_root=slot_root, port=8401,
                     worker_token="tok-sf-" + "a" * 24,
                     acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-                )
+                 request_budget=_l1_test_budget(),)
                 handle = slot_cm.__enter__()
                 coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
                 coord.record_container("a" * 64, slot_index=0)
@@ -2727,7 +2732,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             models=("gpt-6.2-sol",),
             profile_label="personal",
             expected_port=8401,
-            policy=SessionPolicy(exposure_dir=exp_dir, proof_gate=pg, job_incarnation=sb_inc),
+            policy=SessionPolicy(exposure_dir=exp_dir, proof_gate=pg, job_incarnation=sb_inc, request_budget=_l1_test_budget()),
         )
         orig_accept_one = sb._accept_one_serialized
         sb_paused = threading.Event()
@@ -2918,7 +2923,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             models=("gpt-6.2-sol",),
             profile_label="personal",
             expected_port=8401,
-            policy=SessionPolicy(exposure_dir=exp_dir, proof_gate=pg, job_incarnation=sb_inc),
+            policy=SessionPolicy(exposure_dir=exp_dir, proof_gate=pg, job_incarnation=sb_inc, request_budget=_l1_test_budget()),
         )
         sb.start()
         self.addCleanup(sb.close)
@@ -2999,7 +3004,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-inf-" + "a" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
             coord.record_container("a" * 64, slot_index=0)
@@ -3054,7 +3059,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-ds-" + "a" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
             coord.record_container("b" * 64, slot_index=0)
@@ -3095,7 +3100,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-dst-" + "a" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
             coord.record_container("c" * 64, slot_index=0)
@@ -3270,7 +3275,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 proof_gate=pg, job_incarnation=pg_inc,
                 exposure_dir=exp_dir,
                 acknowledged_exposure_digest=approval.history_digest_all_12_files,
-            ),
+             request_budget=_l1_test_budget(),),
         )
         sb.start()
         self.addCleanup(sb.close)
@@ -3325,7 +3330,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 proof_gate=pg2, job_incarnation=pg_inc2,
                 exposure_dir=exp_dir,
                 acknowledged_exposure_digest=approval.history_digest_all_12_files,
-            ),
+             request_budget=_l1_test_budget(),),
         )
         sb2.start()
         self.addCleanup(sb2.close)
@@ -3375,7 +3380,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-preh-" + "a" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
             coord.record_container("d" * 64, slot_index=0)
@@ -3464,7 +3469,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-clrs-" + "a" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
             coord.record_container("e" * 64, slot_index=0)
@@ -3668,7 +3673,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                         pref, slot_index=0, slot_root=slot_root, port=8401,
                         worker_token="tok-r7dag-" + "a" * 24,
                         acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-                    )
+                     request_budget=_l1_test_budget(),)
                     handle = slot_cm.__enter__()
                     coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
                     coord.record_container("a" * 64, slot_index=0)
@@ -3740,7 +3745,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-r7to-" + "b" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
             coord.record_container("c" * 64, slot_index=0)
@@ -3832,7 +3837,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                             pref, slot_index=0, slot_root=slot_root, port=8401,
                             worker_token="tok-r7pre-" + "a" * 24,
                             acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-                        )
+                         request_budget=_l1_test_budget(),)
                         handle = slot_cm.__enter__()
                         coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
                         coord.record_container("d" * 64, slot_index=0)
@@ -3895,7 +3900,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                         pref, slot_index=0, slot_root=slot_root, port=8401,
                         worker_token="tok-r7post-" + "c" * 24,
                         acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-                    )
+                     request_budget=_l1_test_budget(),)
                     handle = slot_cm.__enter__()
                     coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
                     coord.record_container("e" * 64, slot_index=0)
@@ -4023,7 +4028,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                         pref, slot_index=0, slot_root=slot_root, port=8401,
                         worker_token="tok-r7prepub-" + "f" * 24,
                         acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-                    )
+                     request_budget=_l1_test_budget(),)
                     handle = slot_cm.__enter__()
                     coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
                     coord.record_container("f" * 64, slot_index=0)
@@ -4145,7 +4150,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                                 pref, slot_index=0, slot_root=slot_root, port=8401,
                                 worker_token="tok-r7eio-" + "a" * 24,
                                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-                            )
+                             request_budget=_l1_test_budget(),)
                             handle = slot_cm.__enter__()
                             coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
                             coord.record_container("1" * 64, slot_index=0)
@@ -4206,7 +4211,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-r7gc1-" + "a" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
             coord.record_container("2" * 64, slot_index=0)
@@ -4589,7 +4594,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                         pref, slot_index=0, slot_root=slot_root, port=8401,
                         worker_token="tok-r8abs-" + "a" * 24,
                         acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-                    )
+                     request_budget=_l1_test_budget(),)
                     handle = slot_cm.__enter__()
                     coord.register_slot(slot_cm, handle, slot_root, allow_legacy=True)
                     coord.record_container("7" * 64, slot_index=0)
@@ -4923,7 +4928,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                     proof_gate=pg, job_incarnation=inc,
                     exposure_dir=exp_dir,
                     acknowledged_exposure_digest=approval.history_digest_all_12_files,
-                ),
+                 request_budget=_l1_test_budget(),),
             )
             sb.start()
             self.addCleanup(sb.close)
@@ -4994,7 +4999,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             worker_token=tok, lease=job.lease, connection=_MinConn(),
             binding=SimpleNamespace(generation=1), models=(SYNTHETIC_MODEL,),
             profile_label="personal", expected_port=8401,
-        )
+         policy=SessionPolicy(request_budget=_l1_test_budget()),)
         sb.start()
         self.addCleanup(sb.close)
 
@@ -5069,7 +5074,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             models=(SYNTHETIC_MODEL,),
             profile_label="personal",
             expected_port=8401,
-        )
+         policy=SessionPolicy(request_budget=_l1_test_budget()),)
         sb.start()
         self.addCleanup(sb.close)
 
@@ -5650,7 +5655,7 @@ class _SyntheticPodAdapter:
                 release_gate.record_outcome("retained_gate_closed")
 
     @contextmanager
-    def open_slot(self, preflight, *, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke):
+    def open_slot(self, preflight, *, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke, request_budget=None):
         cfg = {"slot_index": slot_index, "slot_root": slot_root, "port": port, "worker_token": worker_token}
         with self._open_phase(preflight, cfg, discovery_only=False) as handle:
             yield handle

@@ -31,6 +31,26 @@ from oc_providers.contracts import (
     SelectionState,
     SlotHandle,
 )
+from oc_providers.launch_limits import (
+    DEFAULT_MAX_CONCURRENT_REQUESTS,
+    DEFAULT_MAX_REQUESTS_PER_INSTANCE,
+    DEFAULT_MAX_USAGE_TOKENS_PER_INSTANCE,
+    InstanceRequestBudget,
+    LaunchBudgetCoordinator,
+)
+
+
+class _FixtureRequestBudget(InstanceRequestBudget):
+    """Synthetic fixture budget that does not trigger transport backoff on fixture-refused turns."""
+
+    @contextmanager
+    def attempt(self, *, worst_case_units: int, attempts: int = 1):
+        with super().attempt(worst_case_units=worst_case_units, attempts=attempts) as state:
+            try:
+                yield state
+            except RequestRefused:
+                state["skip_backoff"] = True
+                raise
 
 
 MODEL = "shared-text-model"
@@ -297,7 +317,7 @@ class PickerAdapter:
 
     @contextmanager
     def open_slot(self, preflight, *, slot_index, slot_root, port, worker_token,
-                  acknowledged_exposure_digest, on_revoke):
+                  acknowledged_exposure_digest, on_revoke, request_budget=None):
         if acknowledged_exposure_digest is not None or self.preflight_instance(preflight.spec) != preflight:
             raise ProviderIntegrityError("fixture_config_drift", "Synthetic slot preflight changed.")
         job = _SessionJob(slot_root, "inc_" + secrets.token_hex(16))
@@ -316,7 +336,22 @@ class PickerAdapter:
                 socket_path=job.provider_socket, relay_proof=job.relay_proof, worker_token=worker_token,
                 lease=job.lease, connection=connection, binding=binding, models=preflight.models,
                 profile_label=preflight.spec.label, expected_port=port,
-                policy=SessionPolicy(exposure_dir=self.attempt_dir, on_revoke=lambda: on_revoke(slot_index)),
+                policy=SessionPolicy(
+                    exposure_dir=self.attempt_dir,
+                    on_revoke=lambda: on_revoke(slot_index),
+                    request_budget=(
+                        request_budget
+                        if request_budget is not None
+                        else _FixtureRequestBudget(
+                            LaunchBudgetCoordinator(),
+                            preflight.spec.scoped_id,
+                            route,
+                            DEFAULT_MAX_REQUESTS_PER_INSTANCE,
+                            DEFAULT_MAX_CONCURRENT_REQUESTS,
+                            DEFAULT_MAX_USAGE_TOKENS_PER_INSTANCE,
+                        )
+                    ),
+                ),
             )
             broker.start()
 

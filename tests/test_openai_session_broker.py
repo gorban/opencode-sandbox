@@ -34,6 +34,10 @@ from oc_openai.session_broker import (
 from oc_openai.session_protocol import StreamAborted
 from oc_openai.session_relay import forward_stream
 
+from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
+    return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
+
 SOURCE = Path(__file__).resolve().parents[1]
 
 
@@ -142,7 +146,7 @@ class BrokerRefusalTests(unittest.TestCase):
             socket_path=Path("unused"), relay_proof=self.proof, worker_token=self.token,
             lease=lease, connection=self.connection, binding=SimpleNamespace(generation=1),
             models=(self.model,), profile_label="inert",
-            policy=SessionPolicy(is_selected=self.selected, on_revoke=self.notify),
+            policy=SessionPolicy(is_selected=self.selected, on_revoke=self.notify, request_budget=_l1_test_budget()),
         )
         self.broker._clients[self.peer] = threading.current_thread()
         self.broker._exposure_fence = lambda _peer: contextlib.nullcontext()
@@ -640,7 +644,7 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=conn, binding=object(), models=("gpt-6.2-sol",),
             profile_label="personal", usage_dir=self.usage_dir,
-        )
+         policy=SessionPolicy(request_budget=_l1_test_budget()),)
         broker.start()
         self.addCleanup(broker.close)
 
@@ -687,7 +691,7 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(bad_events), binding=object(), models=("gpt-6.2-sol",),
             profile_label="personal", usage_dir=self.usage_dir,
-        )
+         policy=SessionPolicy(request_budget=_l1_test_budget()),)
         broker.start()
         self.addCleanup(broker.close)
 
@@ -713,7 +717,7 @@ class SessionBrokerTests(unittest.TestCase):
         broker = SessionBroker(
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=conn, binding=object(), models=("gpt-6.2-sol",),
-            profile_label="personal", policy=SessionPolicy(on_revoke=revoked.set),
+            profile_label="personal", policy=SessionPolicy(on_revoke=revoked.set, request_budget=_l1_test_budget()),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -780,7 +784,7 @@ class SessionBrokerTests(unittest.TestCase):
         broker = SessionBroker(
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
-            profile_label="personal", usage_dir=missing_dir, policy=SessionPolicy(exposure_dir=self.usage_dir),
+            profile_label="personal", usage_dir=missing_dir, policy=SessionPolicy(exposure_dir=self.usage_dir, request_budget=_l1_test_budget()),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -1180,7 +1184,7 @@ class SessionBrokerTests(unittest.TestCase):
         broker = SessionBroker(
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
-            profile_label="personal", usage_dir=self.usage_dir, policy=SessionPolicy(exposure_dir=self.usage_dir),
+            profile_label="personal", usage_dir=self.usage_dir, policy=SessionPolicy(exposure_dir=self.usage_dir, request_budget=_l1_test_budget()),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -1209,7 +1213,7 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=sock2, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
             profile_label="personal", usage_dir=self.usage_dir,
-            policy=SessionPolicy(exposure_dir=self.usage_dir, acknowledged_exposure_digest=hold.digest),
+            policy=SessionPolicy(exposure_dir=self.usage_dir, acknowledged_exposure_digest=hold.digest, request_budget=_l1_test_budget()),
         )
         broker2.start()
         self.addCleanup(broker2.close)
@@ -1506,7 +1510,7 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=sock_rev, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(revoke_after_completed), binding=object(),
             models=("gpt-6.2-sol",), profile_label="personal", usage_dir=self.usage_dir,
-            policy=SessionPolicy(exposure_dir=self.usage_dir, is_selected=lambda: selected[0]),
+            policy=SessionPolicy(exposure_dir=self.usage_dir, is_selected=lambda: selected[0], request_budget=_l1_test_budget()),
         )
         broker_rev.start()
         self.addCleanup(broker_rev.close)
@@ -1601,7 +1605,7 @@ class SessionBrokerTests(unittest.TestCase):
                 exposure_dir=backend._state,
                 authorization=lambda: backend.selected_fence(label, epoch),
                 is_selected=lambda: backend.active_selection() == (label, epoch),
-            ),
+             request_budget=_l1_test_budget(),),
         )
         broker_real.start()
         self.addCleanup(broker_real.close)
@@ -1676,7 +1680,7 @@ class SessionBrokerTests(unittest.TestCase):
                 exposure_dir=backend._state,
                 authorization=lambda: backend.selected_fence(label, epoch),
                 is_selected=lambda: backend.active_selection() == (label, epoch),
-            ),
+             request_budget=_l1_test_budget(),),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -1732,7 +1736,7 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=sock_mb, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(two_tool_events), binding=object(),
             models=("gpt-6.2-sol",), profile_label="personal", usage_dir=self.usage_dir,
-            policy=SessionPolicy(exposure_dir=self.usage_dir, is_selected=lambda: selected[0]),
+            policy=SessionPolicy(exposure_dir=self.usage_dir, is_selected=lambda: selected[0], request_budget=_l1_test_budget()),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -1841,7 +1845,7 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(lambda _b: iter(())), binding=object(),
             models=("gpt-6.2-sol",), profile_label="personal", usage_dir=self.usage_dir,
-            policy=SessionPolicy(exposure_dir=self.usage_dir, authorization=tracked_auth),
+            policy=SessionPolicy(exposure_dir=self.usage_dir, authorization=tracked_auth, request_budget=_l1_test_budget()),
         )
 
         # Create a stalled Unix socket pair whose peer stops reading so a large payload fills the kernel buffer.
@@ -1946,7 +1950,7 @@ class SessionBrokerTests(unittest.TestCase):
                 exposure_dir=backend._state,
                 authorization=lambda: backend.selected_fence(label, epoch),
                 is_selected=lambda: backend.active_selection() == (label, epoch),
-            ),
+             request_budget=_l1_test_budget(),),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -1991,7 +1995,7 @@ class SessionBrokerTests(unittest.TestCase):
                 exposure_dir=backend._state,
                 authorization=lambda: backend.selected_fence(label, epoch),
                 is_selected=lambda: backend.active_selection() == (label, epoch),
-            ),
+             request_budget=_l1_test_budget(),),
         )
         broker_rw.start()
         self.addCleanup(broker_rw.close)
@@ -2091,11 +2095,11 @@ class SessionBrokerTests(unittest.TestCase):
         slot_a_cm = adapter.open_slot(
             pref_a, slot_index=0, slot_root=slot_a_root, port=8401,
             worker_token=tok_a, acknowledged_exposure_digest=None, on_revoke=coordinator.on_revoke,
-        )
+         request_budget=_l1_test_budget(),)
         slot_b_cm = adapter.open_slot(
             pref_b, slot_index=1, slot_root=slot_b_root, port=8402,
             worker_token=tok_b, acknowledged_exposure_digest=None, on_revoke=coordinator.on_revoke,
-        )
+         request_budget=_l1_test_budget(),)
         with patch.object(session_broker, "_remove_container_verified", side_effect=fake_remove):
             handle_a = slot_a_cm.__enter__()
             handle_b = slot_b_cm.__enter__()
@@ -3382,7 +3386,7 @@ with os.fdopen(3) as requests:
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-durable-" + "a" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root)
             coord.record_container("a" * 64, slot_index=0)
@@ -3431,7 +3435,7 @@ with os.fdopen(3) as requests:
             pref, slot_index=0, slot_root=slot_root, port=8401,
             worker_token="tok-exp-" + "a" * 24,
             acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-        )
+         request_budget=_l1_test_budget(),)
         e2e_path = backend._state / "canary-e2e.json"
         hold_payload = json.dumps({
             "run_id": "a" * 32, "binding": binding_digest("a" * 43, "b" * 43), "model": "gpt-6.2-sol",
@@ -3475,7 +3479,7 @@ with os.fdopen(3) as requests:
         broker = SessionBroker(
             socket_path=sock_e, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
-            profile_label="personal", usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir),
+            profile_label="personal", usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, request_budget=_l1_test_budget()),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -3615,7 +3619,7 @@ esac
             pref, slot_index=0, slot_root=slot_root, port=8401,
             worker_token="tok-ack-" + "a" * 24,
             acknowledged_exposure_digest=ack_hold.digest, on_revoke=coord.on_revoke,
-        )
+         request_budget=_l1_test_budget(),)
         with patch.object(session_broker, "_remove_container_verified", side_effect=lambda cid: removed.append(cid)):
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root)
@@ -3656,7 +3660,7 @@ esac
             socket_path=sock_ack, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
             profile_label="personal", usage_dir=exp_dir,
-            policy=SessionPolicy(exposure_dir=exp_dir, acknowledged_exposure_digest=hold2.digest),
+            policy=SessionPolicy(exposure_dir=exp_dir, acknowledged_exposure_digest=hold2.digest, request_budget=_l1_test_budget()),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -3700,7 +3704,7 @@ esac
             socket_path=sock_busy, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
             profile_label="personal", usage_dir=exp_dir,
-            policy=SessionPolicy(exposure_dir=exp_dir, on_revoke=lambda: revoked_cb.append("revoked")),
+            policy=SessionPolicy(exposure_dir=exp_dir, on_revoke=lambda: revoked_cb.append("revoked"), request_budget=_l1_test_budget()),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -3761,7 +3765,7 @@ esac
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-create-race-" + "a" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root)
 
@@ -4042,6 +4046,696 @@ esac
             expected_pat="simulated start failure", expect_retained=False,
         )
         self.assertEqual(removed_ids, [created_id])
+
+
+class _FakeClockBrokerL1:
+    def __init__(self, now: float = 1_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _AutoTerminalBrokerL1:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def attended(self) -> bool:
+        return True
+
+    def write(self, text: str) -> None:
+        self.lines.append(text)
+
+    def error(self, text: str) -> None:
+        self.lines.append(f"ERR: {text}")
+
+    def confirm(self, prompt: str) -> bool:
+        self.lines.append(prompt)
+        return True
+
+    def choose(self, prompt: str, options: list[str]) -> int:
+        return 0
+
+
+class _DummyLeaseL1:
+    def __init__(self) -> None:
+        self.deadline_ns = int((time.monotonic() + 3600) * 1e9)
+        self._active = True
+
+    def active(self) -> bool:
+        return self._active
+
+    def status(self) -> str:
+        return "active" if self._active else "terminal"
+
+    @contextlib.contextmanager
+    def fence(self):
+        yield
+
+
+class _FakeBrokerConnectionL1:
+    def __init__(self, stream_fn) -> None:
+        self._stream_fn = stream_fn
+        self.calls = 0
+
+    def require_active(self, _binding) -> None:
+        return None
+
+    @contextlib.contextmanager
+    def active_fence(self, _binding):
+        yield
+
+    @contextlib.contextmanager
+    def interactive_responses(self, _binding, body, before_send=None, **kwargs):
+        self.calls += 1
+        events = self._stream_fn(self.calls, body, before_send, kwargs)
+        yield iter(events)
+
+
+def _send_uds_http_l1(sock_path: Path, proof: bytes, raw_http: bytes) -> bytes:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(str(sock_path))
+        frame = relay_mod.PROOF_PREFIX + proof + len(raw_http).to_bytes(4, "big") + raw_http
+        s.sendall(frame)
+        chunks: list[bytes] = []
+        while True:
+            data = s.recv(16_384)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+
+def _http_post_responses_l1(token: str, model: str = "gpt-5.4", prompt: str = "hi", port: int = 8401) -> bytes:
+    body = json.dumps({
+        "model": model,
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+        "stream": True,
+        "store": False,
+    }).encode("utf-8")
+    return (
+        f"POST /v1/responses HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        f"Authorization: Bearer {token}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    ).encode("ascii") + body
+
+
+def _http_get_models_l1(token: str, port: int = 8401) -> bytes:
+    return (
+        f"GET /v1/models HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        f"Authorization: Bearer {token}\r\n\r\n"
+    ).encode("ascii")
+
+
+def _completed_sse_events_l1(resp_id: str, model: str, text: str, usage: dict | None) -> list[dict]:
+    msg = {
+        "id": f"msg_{resp_id}", "type": "message", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+    resp = {"id": resp_id, "object": "response", "model": model, "status": "completed", "output": [msg]}
+    if usage is not None:
+        resp["usage"] = usage
+    return [
+        {"type": "response.created", "response": {"id": resp_id, "object": "response", "model": model, "status": "in_progress", "output": []}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {**msg, "status": "in_progress", "content": []}},
+        {"type": "response.output_text.delta", "item_id": msg["id"], "output_index": 0, "content_index": 0, "delta": text},
+        {"type": "response.output_text.done", "item_id": msg["id"], "output_index": 0, "content_index": 0, "text": text},
+        {"type": "response.output_item.done", "output_index": 0, "item": msg},
+        {"type": "response.completed", "response": resp},
+    ]
+
+
+class LaunchLimitsProtocolAndConnectionTests(unittest.TestCase):
+    def test_protocol_retry_after_and_sse_budget_headers(self):
+        from oc_openai.session_protocol import format_error_response, sse_response_headers
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        r429 = format_error_response(429, "instance_prewrite_backoff", "Wait", retry_after=5)
+        self.assertIn(b"HTTP/1.1 429 Too Many Requests\r\n", r429)
+        self.assertIn(b"Retry-After: 5\r\n", r429)
+        with self.assertRaises(ValueError):
+            format_error_response(400, "x", "y", retry_after=5)
+        with self.assertRaises(ValueError):
+            format_error_response(429, "x", "y", retry_after=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            format_error_response(429, "x", "y", retry_after=0)
+
+        coord = LaunchBudgetCoordinator()
+        b = coord.budget_for("openai--w", "openai/w", max_requests=10, max_concurrent=2)
+        for _ in range(8):
+            with b.attempt(worst_case_units=200_000) as st:
+                claim = b.claim_before_write(st, worst_case_input=100_000, worst_case_output=100_000)
+                b.record_completed_usage(claim, actual_usage=(10, 5), upstream_completed=True)
+        hdrs = sse_response_headers(budget_claim=claim)
+        self.assertIn(b"X-OC-Requests-Used: 8\r\n", hdrs)
+        self.assertIn(b"X-OC-Requests-Limit: 10\r\n", hdrs)
+        self.assertIn(b"X-OC-Requests-Remaining: 2\r\n", hdrs)
+        self.assertIn(b"X-OC-Budget-Warning: instance:80\r\n", hdrs)
+
+        class _BadClaimCounts:
+            used, limit, remaining, warnings = -1, 5, 1, ()
+
+        class _BadClaimWarn:
+            used, limit, remaining, warnings = 1, 5, 4, ("evil\r\nheader",)
+
+        with self.assertRaises(ValueError):
+            sse_response_headers(budget_claim=_BadClaimCounts())
+        with self.assertRaises(ValueError):
+            sse_response_headers(budget_claim=_BadClaimWarn())
+
+    def test_models_cache_scoped_to_interactive_attempt_and_bypassed_by_canary(self):
+        from oc_openai.connection import Binding, Connection
+        from oc_openai.responses import API_HOST, MODELS
+
+        clock = _FakeClockBrokerL1(500.0)
+        calls: list[str] = []
+
+        class _FakeTransport:
+            def json(self, host, path, *, bearer, cancellation, dispatch):
+                assert host == API_HOST and path == MODELS
+                calls.append(bearer)
+                return 200, {"models": [{"slug": "gpt-5.4", "visibility": "list"}]}
+
+            @contextlib.contextmanager
+            def responses(self, body, bearer, cancellation, dispatch, **options):
+                yield iter([])
+
+        with tempfile.TemporaryDirectory() as td:
+            conn = Connection(Path(td), transport=_FakeTransport(), clock=clock)
+            conn.require_active = lambda _b: None  # type: ignore[method-assign]
+            conn._dispatch = lambda *a, **k: None  # type: ignore[method-assign]
+            conn._refresh = lambda _b, **_k: "tok_a"  # type: ignore[method-assign]
+            conn._operation = lambda *_a, **_k: contextlib.nullcontext(SimpleNamespace(check=lambda: None))  # type: ignore[method-assign]
+            binding = Binding("gen_1", "prof_1")
+
+            self.assertEqual(conn._models(binding, "tok_a", None), ("gpt-5.4",))
+            self.assertEqual(conn._models(binding, "tok_a", None), ("gpt-5.4",))
+            self.assertEqual(len(calls), 2)
+
+            self.assertEqual(conn._interactive_models(binding, "tok_a", None), ("gpt-5.4",))
+            self.assertEqual(conn._interactive_models(binding, "tok_a", None), ("gpt-5.4",))
+            self.assertEqual(len(calls), 3)
+
+            self.assertEqual(conn._models(binding, "tok_a", None, catalog_capture=object()), ("gpt-5.4",))
+            self.assertEqual(len(calls), 4)
+
+            self.assertEqual(conn._interactive_models(binding, "tok_b", None), ("gpt-5.4",))
+            self.assertEqual(len(calls), 5)
+
+            clock.advance(60.5)
+            self.assertEqual(conn._interactive_models(binding, "tok_b", None), ("gpt-5.4",))
+            self.assertEqual(len(calls), 6)
+
+            conn._clear_models_cache()
+            self.assertEqual(conn._interactive_models(binding, "tok_b", None), ("gpt-5.4",))
+            self.assertEqual(len(calls), 7)
+
+            # L1-P2-1 regression: interactive_responses warms cache (1 hit), second interactive_responses hits cache (still 1),
+            # then canary_responses MUST bypass cache and issue a fresh live GET /models (2 hits).
+            conn._clear_models_cache()
+            calls.clear()
+            body = {"model": "gpt-5.4", "input": [], "store": False, "stream": True}
+            with conn.interactive_responses(binding, body) as events:
+                list(events)
+            self.assertEqual(len(calls), 1)
+            with conn.interactive_responses(binding, body) as events:
+                list(events)
+            self.assertEqual(len(calls), 1)
+            with conn.canary_responses(
+                binding, body, authorization=contextlib.nullcontext, before_write=lambda: None,
+            ) as events:
+                list(events)
+            self.assertEqual(len(calls), 2)
+
+
+class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
+    def test_open_slot_refuses_missing_request_budget(self):
+        from oc_openai.profiles import Profile
+        from oc_openai.session_adapter import OpenAISessionAdapter, _OpenAISlotTarget
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
+
+        adapter = OpenAISessionAdapter(lambda: None)  # type: ignore[arg-type]
+        spec = ProviderInstanceSpec(kind="openai", label="work", enabled=True, auth_mode="subscription")
+        fake_prof = Profile(label="work", directory=Path("/tmp"), epoch=1, client_id="cid_1", host_id="h1")
+        pf_ok = InstancePreflight(
+            spec=spec, readiness=ReadinessState.READY, models=("gpt-5.4",),
+            handle=_OpenAISlotTarget(fake_prof, object(), object()),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ProviderIntegrityError) as err:
+                with adapter.open_slot(
+                    pf_ok, slot_index=0, slot_root=Path(td), port=8401, worker_token="tok",
+                    acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+                ):
+                    pass
+            self.assertEqual(err.exception.code, "missing_request_budget")
+
+    def test_broker_fail_closed_models_bypass_400_429_and_post_completed_disconnect_overage(self):
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="oc-l1-b-") as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            exp_dir = root / "exp"
+            exp_dir.mkdir(mode=0o700)
+            sock_path = root / "provider.sock"
+            proof = b"p" * relay_mod.PROOF_SIZE
+            token = "tok-broker-l1-test"
+
+            conn_unused = _FakeBrokerConnectionL1(lambda *a: [])
+            broker_nobudget = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=conn_unused, binding=object(), models=("gpt-5.4",), profile_label="work",
+                usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir),
+            )
+            broker_nobudget.start()
+            try:
+                raw = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertIn(b"HTTP/1.1 400 Bad Request", raw)
+                self.assertIn(b"missing_request_budget", raw)
+                self.assertEqual(conn_unused.calls, 0)
+            finally:
+                broker_nobudget.close()
+
+            clock = _FakeClockBrokerL1(1_000.0)
+            coord = LaunchBudgetCoordinator(clock=clock)
+            budget = coord.budget_for("openai--work", "openai/work", max_requests=1, max_concurrent=1)
+
+            def _ok_stream(call_idx, body, before_send, _kwargs):
+                before_send()
+                return _completed_sse_events_l1(f"r{call_idx}", "gpt-5.4", "ok", {"input_tokens": 50, "output_tokens": 5, "total_tokens": 55})
+
+            conn_ok = _FakeBrokerConnectionL1(_ok_stream)
+            broker = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=conn_ok, binding=object(), models=("gpt-5.4",), profile_label="work",
+                usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, request_budget=budget),
+            )
+            broker.start()
+            try:
+                r1 = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertIn(b"HTTP/1.1 200 OK", r1)
+                self.assertIn(b"X-OC-Requests-Used: 1\r\n", r1)
+                self.assertIn(b"X-OC-Requests-Limit: 1\r\n", r1)
+                self.assertIn(b"X-OC-Requests-Remaining: 0\r\n", r1)
+
+                r2 = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertIn(b"HTTP/1.1 400 Bad Request", r2)
+                self.assertIn(b"instance_request_limit_reached", r2)
+                self.assertNotIn(b"Retry-After", r2)
+                self.assertFalse(broker._revoked.is_set())
+
+                rm = _send_uds_http_l1(sock_path, proof, _http_get_models_l1(token))
+                self.assertIn(b"HTTP/1.1 200 OK", rm)
+            finally:
+                broker.close()
+
+            coord_bo = LaunchBudgetCoordinator(clock=clock)
+            budget_bo = coord_bo.budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+
+            def _abort_before_write(_idx, _body, _before_send, _kwargs):
+                raise OSError("network_down_before_write")
+
+            conn_bo = _FakeBrokerConnectionL1(_abort_before_write)
+            broker_bo = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=conn_bo, binding=object(), models=("gpt-5.4",), profile_label="work",
+                usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, request_budget=budget_bo),
+            )
+            broker_bo.start()
+            try:
+                _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertEqual(conn_bo.calls, 1)
+                r_bo = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertIn(b"HTTP/1.1 429 Too Many Requests", r_bo)
+                self.assertIn(b"Retry-After: 1\r\n", r_bo)
+                self.assertIn(b"instance_prewrite_backoff", r_bo)
+                self.assertEqual(conn_bo.calls, 1)
+            finally:
+                broker_bo.close()
+
+            # L1-P3-1: trigger a real BrokenPipeError during _send_fenced on the response.completed frame
+            # and verify finally: settlement still observes projector.usage, charges 950_010 (not uncertain), and latches overage_hold.
+            coord_ov = LaunchBudgetCoordinator(clock=clock)
+            budget_ov = coord_ov.budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+
+            def _overage_stream(call_idx, _body, before_send, _kwargs):
+                before_send()
+                return _completed_sse_events_l1(
+                    f"ov{call_idx}", "gpt-5.4", "hi",
+                    {"input_tokens": 950_000, "output_tokens": 10, "total_tokens": 950_010},
+                )
+
+            conn_ov = _FakeBrokerConnectionL1(_overage_stream)
+            broker_ov = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=conn_ov, binding=object(), models=("gpt-5.4",), profile_label="work",
+                usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, request_budget=budget_ov),
+            )
+            real_send_fenced = broker_ov._send_fenced
+
+            def _disconnect_on_completed(peer, data):
+                if b"response.completed" in data:
+                    raise BrokenPipeError("peer disconnected on completed frame")
+                return real_send_fenced(peer, data)
+
+            broker_ov._send_fenced = _disconnect_on_completed  # type: ignore[method-assign]
+            broker_ov.start()
+            try:
+                _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertEqual(budget_ov._held_reason, "overage_hold")
+                self.assertEqual(budget_ov._usage_used, 950_010)
+                self.assertEqual(budget_ov._uncertain_charges, 0)
+                r_ov2 = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertIn(b"HTTP/1.1 400 Bad Request", r_ov2)
+                self.assertIn(b"overage_hold", r_ov2)
+                self.assertEqual(conn_ov.calls, 1)
+            finally:
+                broker_ov.close()
+
+    def test_broker_before_write_order_warnings_proof_none_cutover_and_notice_enforcement_parity(self):
+        from oc_openai import session_broker
+        from oc_openai.session_broker import (
+            _ProofTurnCutover,
+            _budget_for_admitted_item,
+            _make_launch_budget_coordinator,
+            _open_fn_accepts_request_budget,
+            _run_multi_slot_session,
+        )
+        from oc_providers.catalog import plan_interactive_launch
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
+        from oc_providers.launch_limits import BudgetExceededError, DEFAULT_MAX_REQUESTS_PER_INSTANCE, LaunchBudgetCoordinator
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="oc-l1-edge-") as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            exp_dir = root / "exp"
+            exp_dir.mkdir(mode=0o700)
+            sock_path = root / "provider.sock"
+            proof = b"q" * relay_mod.PROOF_SIZE
+            token = "tok-broker-l1-edge"
+
+            coord = LaunchBudgetCoordinator()
+            budget = coord.budget_for("openai--w", "openai/w", max_requests=5, max_concurrent=2)
+            recorded: list[tuple[str, str]] = []
+
+            def _warn_stream(call_idx, _body, before_send, _kwargs):
+                before_send()
+                return _completed_sse_events_l1(f"w{call_idx}", "gpt-5.4", "ok", {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+
+            conn_w = _FakeBrokerConnectionL1(_warn_stream)
+            broker_w = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=conn_w, binding=object(), models=("gpt-5.4",), profile_label="w",
+                usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, request_budget=budget),
+            )
+            broker_w._record_usage = lambda *, model, outcome, usage=None: recorded.append((model, outcome))  # type: ignore[method-assign]
+            broker_w.start()
+            try:
+                for i in range(4):
+                    resp = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                    self.assertIn(b"HTTP/1.1 200 OK", resp)
+                    if i == 3:
+                        self.assertIn(b"X-OC-Budget-Warning: instance:80,instance:95\r\n", resp)
+                self.assertIn(("gpt-5.4", "budget_warning:instance:80,instance:95"), recorded)
+            finally:
+                broker_w.close()
+
+            fake_pg = SimpleNamespace(
+                snapshot_arrival=lambda: 1,
+                register_accept_drain=lambda _fn: None,
+                unregister_accept_drain=lambda _fn: None,
+                claim_for_write=Mock(),
+            )
+            broker_pg = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+                profile_label="w", usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, proof_gate=fake_pg),
+            )
+            fake_peer = object()
+            cancel_ev = threading.Event()
+            hook_none = broker_pg._make_before_write_hook(
+                fake_peer, cancel_ev, arrival=1, outbound_body={"model": "gpt-5.4", "input": []},
+                attempt_state={}, bounds=(100, 100, 200),
+            )
+            hook_none()
+            self.assertIn(fake_peer, broker_pg._possible_send_peers)
+            fake_pg.claim_for_write.assert_called_once()
+
+            order_log: list[str] = []
+            race_budget = Mock()
+            race_budget.check_claimable.side_effect = lambda **_k: order_log.append("check")
+            race_budget.claim_before_write.side_effect = BudgetExceededError(
+                "launch_total_request_limit_reached", http_status=400, scope_label="launch", used=1, limit=1,
+            )
+            broker_race = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+                profile_label="w", usage_dir=exp_dir,
+                policy=SessionPolicy(exposure_dir=exp_dir, request_budget=race_budget),
+            )
+            broker_race._claim_proof_write = lambda *_a: order_log.append("proof")  # type: ignore[method-assign]
+            race_peer = object()
+            hook_race = broker_race._make_before_write_hook(
+                race_peer, threading.Event(), arrival=None, outbound_body={"model": "gpt-5.4", "input": []},
+                attempt_state={}, bounds=(100, 100, 200),
+            )
+            with self.assertRaises(BudgetExceededError):
+                hook_race()
+            self.assertEqual(order_log, ["check", "proof"])
+            self.assertNotIn(race_peer, broker_race._possible_send_peers)
+
+            broker_race._settle_turn_budget(
+                "gpt-5.4", {"claimed": False, "claim": None}, SimpleNamespace(usage=None, completed_seen=False),
+            )
+            race_budget.record_completed_usage.assert_not_called()
+
+        # Notice-matches-enforcement parity (L1-P2-2 / claude-acp finding 2):
+        # Pre-launch disclosure and _budget_for_admitted_item use the same shared resolver.
+        spec_ovr = ProviderInstanceSpec(
+            kind="openai", label="home", enabled=True, auth_mode="subscription",
+            max_requests_per_instance=50_000, max_concurrent_requests=8,
+            max_usage_tokens_per_instance=2_000_000_000,
+        )
+
+        class _StubAdapterParity:
+            kind = "openai"
+            def is_qualified(self, a, p): return True
+            def preflight_instance(self, i): return InstancePreflight(spec=i, readiness=ReadinessState.READY, models=("gpt-5.4",))
+
+        term_p = _AutoTerminalBrokerL1()
+        plan_p = plan_interactive_launch(
+            instance_name="d", cwd="w", provider_filter="", cli_ui_mode="default",
+            config=ProviderConfig(instances=(spec_ovr,), provider_defaults={}, launch=LaunchDefaults()),
+            adapters={"openai": _StubAdapterParity()}, terminal=term_p,
+        )
+        enforced = _budget_for_admitted_item(_make_launch_budget_coordinator(plan_p), plan_p, plan_p.admitted[0])
+        self.assertEqual(enforced.limits_tuple(), (50_000, 8, 2_000_000_000))
+        ovr_lines = [line for line in term_p.lines if "Per-launch limits override for openai/home:" in line]
+        self.assertEqual(len(ovr_lines), 1)
+        self.assertIn("50000 req, 8 concurrent, 2,000,000,000 tokens", ovr_lines[0])
+
+        spec = ProviderInstanceSpec(kind="openai", label="w", enabled=True, auth_mode="subscription")
+        item = InstancePreflight(spec=spec, readiness=ReadinessState.READY, models=("gpt-5.4",))
+        coord_fb = LaunchBudgetCoordinator()
+        b_fb = _budget_for_admitted_item(coord_fb, SimpleNamespace(launch="not-launch-defaults"), item)
+        self.assertEqual(b_fb.max_requests, DEFAULT_MAX_REQUESTS_PER_INSTANCE)
+        self.assertTrue(_open_fn_accepts_request_budget(object()))
+        self.assertEqual(session_broker._slot_budget_kwargs(None, fake_plan_none := SimpleNamespace(launch=LaunchDefaults()), item, lambda x: None, allow_legacy=True), {})
+        self.assertEqual(session_broker._slot_budget_kwargs(coord_fb, fake_plan_none, item, lambda x: None, allow_legacy=True), {})
+
+        seen_budget: list[object] = []
+
+        class _StopAfterOpen(RuntimeError):
+            pass
+
+        def _fake_open_slot(_item, **kwargs):
+            seen_budget.append(kwargs.get("request_budget"))
+            raise _StopAfterOpen("budget_captured")
+
+        fake_adapter = SimpleNamespace(open_slot=_fake_open_slot)
+        disc_handle = SimpleNamespace(lease_release_confirmed=True)
+        disc_state = SimpleNamespace(
+            retired=True, lease_confirmed_released=True, handle=disc_handle,
+            allow_legacy=True, relay_id="disc-relay-0",
+        )
+        fake_coord = SimpleNamespace(
+            _lock=threading.Lock(),
+            _slots={0: disc_state},
+            _retire_threads=[],
+            _cleanup_error=None,
+            retire_slot_for_cutover=lambda _idx: None,
+            _join_retire_threads=lambda _entries: None,
+            track_slot_root=lambda _p: None,
+            on_revoke=lambda _i: None,
+        )
+        fake_plan = SimpleNamespace(launch=LaunchDefaults())
+        fake_gate = SimpleNamespace(
+            approval=SimpleNamespace(scoped_provider_id=spec.scoped_id),
+            verify_ready_for_arm=lambda: None,
+        )
+        fake_proof_opts = SimpleNamespace(
+            proof_gate=fake_gate,
+            on_slot_lease_released=None,
+            on_slot_prepare=None,
+        )
+        cutover = _ProofTurnCutover(
+            spec={"pod": "p", "instance": "i", "relay": "r"},
+            pod_id="pod-1",
+            coordinator=fake_coord,
+            sidecars=[],
+            started_relay_ids=["disc-relay-0"],
+            stop_event=threading.Event(),
+            proof_options=fake_proof_opts,
+            budget_coord=coord_fb,
+            plan=fake_plan,
+        )
+        cutover.record_discovery_slot(
+            slot_index=0, item=item, adapter=fake_adapter, port=8401, worker_token="tok", ack_digest=None,
+        )
+        with tempfile.TemporaryDirectory() as td_cut, \
+                patch.object(session_broker, "SHARED_TMP", Path(td_cut)), \
+                patch.object(session_broker, "_slot_has_active_clients", return_value=False):
+            with self.assertRaises(_StopAfterOpen):
+                cutover.arm_turn_route("row", "digest")
+        self.assertEqual(len(seen_budget), 1)
+        self.assertIsNotNone(seen_budget[0])
+
+        # Post-exit summary printed in finally: on normal exit, on exception after work, and skipped if budget_coord never created.
+        def _fake_open_single(_idx, _item, ctx):
+            b_slot = _budget_for_admitted_item(ctx["budget_coord"], ctx["plan"], _item)
+            with b_slot.attempt(worst_case_units=200_000) as st:
+                c = b_slot.claim_before_write(st, worst_case_input=100_000, worst_case_output=100_000)
+                b_slot.record_completed_usage(c, actual_usage=None, upstream_completed=False)
+
+        fake_session_plan = SimpleNamespace(
+            admitted=(item,),
+            launch=LaunchDefaults(),
+            ui_mode="default",
+            initial_provider_id=spec.scoped_id,
+            initial_model="gpt-5.4",
+        )
+        fake_slot_coord = Mock()
+        fake_slot_coord.any_active.return_value = True
+        session_spec = {"pod": "p", "instance": "i", "relay": "r", "agent": "a", "chromium": "", "postgres": "", "dind": ""}
+        cleanup_base = {
+            "clean": False, "proof_options": None, "prepared_pod": None, "checkpoint": None,
+            "before_lease": None, "created": None, "cleanup_budget": None, "prepared_route": None,
+        }
+        with patch.object(session_broker, "_SessionSlotCoordinator", return_value=fake_slot_coord), \
+                patch.object(session_broker, "_verify_pod_with_containers", return_value=("pod-1", [])), \
+                patch.object(session_broker, "_spec_for_verified_pod", side_effect=lambda s, *_: s), \
+                patch.object(session_broker, "_session_worker_config", return_value={}), \
+                patch.object(session_broker, "_write_session_opencode_config", return_value=Path("/tmp/cfg.json")), \
+                patch.object(session_broker, "_ensure_containers_idle"), \
+                patch.object(session_broker, "_open_single_admitted_slot", side_effect=_fake_open_single), \
+                patch.object(session_broker, "_start_session_agent", return_value="agent-1"), \
+                patch.object(session_broker, "_finalize_session_teardown", return_value=True):
+            term_ok = _AutoTerminalBrokerL1()
+            with tempfile.TemporaryDirectory() as td_ms, \
+                    patch.object(session_broker, "_attach_session_worker", return_value=0):
+                rc = _run_multi_slot_session(
+                    session_spec, fake_session_plan, {"openai": fake_adapter},
+                    Path(td_ms), threading.Event(), term_ok, dict(cleanup_base),
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(any(line.startswith("[budget] openai/w:") for line in term_ok.lines))
+
+            term_exc = _AutoTerminalBrokerL1()
+            with tempfile.TemporaryDirectory() as td_ms2, \
+                    patch.object(session_broker, "_attach_session_worker", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    _run_multi_slot_session(
+                        session_spec, fake_session_plan, {"openai": fake_adapter},
+                        Path(td_ms2), threading.Event(), term_exc, dict(cleanup_base),
+                    )
+            self.assertTrue(any(line.startswith("[budget] openai/w:") for line in term_exc.lines))
+
+        # Early failure before budget_coord is created hits _emit_budget_summary(..., None) cleanly.
+        term_early = _AutoTerminalBrokerL1()
+        with patch.object(session_broker, "_SessionSlotCoordinator", return_value=fake_slot_coord), \
+                patch.object(session_broker, "_verify_pod_with_containers", side_effect=RuntimeError("pod_missing")), \
+                patch.object(session_broker, "_finalize_session_teardown", return_value=True):
+            with tempfile.TemporaryDirectory() as td_ms3:
+                with self.assertRaises(RuntimeError):
+                    _run_multi_slot_session(
+                        session_spec, fake_session_plan, {"openai": fake_adapter},
+                        Path(td_ms3), threading.Event(), term_early, dict(cleanup_base),
+                    )
+        self.assertEqual(term_early.lines, [])
+
+    def test_validate_preconfirmed_plan_refuses_launch_and_instance_limit_drift(self):
+        from oc_openai.session_broker import _validate_preconfirmed_plan
+        from oc_providers.catalog import LaunchRefusedError, ResolvedLaunchPlan
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
+
+        digest = "a" * 64
+        spec_cfg = ProviderInstanceSpec(
+            kind="openai", label="work", enabled=True, auth_mode="subscription",
+            max_requests_per_instance=250, max_concurrent_requests=2,
+            max_usage_tokens_per_instance=50_000_000,
+        )
+        cfg = ProviderConfig(
+            instances=(spec_cfg,),
+            provider_defaults={},
+            launch=LaunchDefaults(max_requests_per_instance=500, max_total_requests_per_launch=1000),
+        )
+        approval = SimpleNamespace(
+            ui_mode="default",
+            scoped_provider_id=spec_cfg.scoped_id,
+            approved_model="gpt-5.4",
+            auth_mode="subscription",
+            providers_config_digest=digest,
+        )
+        gate = SimpleNamespace(approval=approval)
+        plan_ok = ResolvedLaunchPlan(
+            admitted=(InstancePreflight(spec=spec_cfg, readiness=ReadinessState.READY, models=("gpt-5.4",)),),
+            excluded=(),
+            acknowledged_digests={},
+            initial_provider_id=spec_cfg.scoped_id,
+            initial_model="gpt-5.4",
+            ui_mode="default",
+            ui_source="default",
+            launch=cfg.launch,
+        )
+        _validate_preconfirmed_plan(plan_ok, gate, cfg, digest)
+
+        # Launch defaults drift refused.
+        plan_bad_launch = ResolvedLaunchPlan(
+            admitted=plan_ok.admitted, excluded=(), acknowledged_digests={},
+            initial_provider_id=spec_cfg.scoped_id, initial_model="gpt-5.4",
+            ui_mode="default", ui_source="default",
+            launch=LaunchDefaults(max_requests_per_instance=9999),
+        )
+        with self.assertRaises(LaunchRefusedError) as err_launch:
+            _validate_preconfirmed_plan(plan_bad_launch, gate, cfg, digest)
+        self.assertEqual(err_launch.exception.code, "proof_config_mismatch")
+
+        # Per-instance limit override drift refused.
+        spec_drift = ProviderInstanceSpec(
+            kind="openai", label="work", enabled=True, auth_mode="subscription",
+            max_requests_per_instance=9999, max_concurrent_requests=2,
+            max_usage_tokens_per_instance=50_000_000,
+        )
+        plan_bad_spec = ResolvedLaunchPlan(
+            admitted=(InstancePreflight(spec=spec_drift, readiness=ReadinessState.READY, models=("gpt-5.4",)),),
+            excluded=(), acknowledged_digests={},
+            initial_provider_id=spec_cfg.scoped_id, initial_model="gpt-5.4",
+            ui_mode="default", ui_source="default",
+            launch=cfg.launch,
+        )
+        with self.assertRaises(LaunchRefusedError) as err_spec:
+            _validate_preconfirmed_plan(plan_bad_spec, gate, cfg, digest)
+        self.assertEqual(err_spec.exception.code, "proof_config_mismatch")
 
 
 if __name__ == "__main__":

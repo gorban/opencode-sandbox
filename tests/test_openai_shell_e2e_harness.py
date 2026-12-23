@@ -64,6 +64,10 @@ from tests.e2e.live import openai_shell_driver as shell_driver
 from tests.e2e.live import run_openai_shell_live as snap_runner
 from tests.e2e.live import test_openai_shell_e2e as live_test_mod
 
+from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
+    return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIVE_FLAG = "--run-openai-shell-live"
@@ -912,7 +916,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                     exposure_dir=exposure_dir,
                     proof_gate=gate,
                     job_incarnation=job0.incarnation,
-                ),
+                 request_budget=_l1_test_budget(),),
             )
             broker1 = SessionBroker(
                 socket_path=job1.provider_socket,
@@ -928,7 +932,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                     exposure_dir=exposure_dir,
                     proof_gate=closed_slot_gate,
                     job_incarnation=job1.incarnation,
-                ),
+                 request_budget=_l1_test_budget(),),
             )
             broker0.start()
             broker1.start()
@@ -1068,7 +1072,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                         exposure_dir=exposure_dir,
                         proof_gate=gate,
                         job_incarnation=job.incarnation,
-                    ),
+                     request_budget=_l1_test_budget(),),
                 )
                 broker.start()
                 try:
@@ -1175,7 +1179,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                 models=(TEST_MODEL,),
                 profile_label="personal",
                 expected_port=8401,
-                policy=SessionPolicy(exposure_dir=exp, proof_gate=disc_gate, job_incarnation=disc_job.incarnation),
+                policy=SessionPolicy(exposure_dir=exp, proof_gate=disc_gate, job_incarnation=disc_job.incarnation, request_budget=_l1_test_budget()),
             )
             in_handler = threading.Event()
             release_handler = threading.Event()
@@ -1221,7 +1225,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                 models=(TEST_MODEL,),
                 profile_label="personal",
                 expected_port=8401,
-                policy=SessionPolicy(exposure_dir=exp, proof_gate=gate, job_incarnation=turn_job.incarnation),
+                policy=SessionPolicy(exposure_dir=exp, proof_gate=gate, job_incarnation=turn_job.incarnation, request_budget=_l1_test_budget()),
             )
             turn_broker.start()
             try:
@@ -1370,7 +1374,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                 fake_preflight, slot_index=0, slot_root=td / "adp_ord",
                 port=ord_port, worker_token="tok-ord",
                 acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
-            ) as h_ord:
+             request_budget=_l1_test_budget(),) as h_ord:
                 self.assertNotIn("--defer-bind", h_ord.build_relay_args(spec_stub))
 
             gate_adp = self._make_gate(td, exp)
@@ -1385,6 +1389,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                 fake_preflight, slot_index=0, slot_root=td / "adp_turn",
                 port=ord_port, worker_token="tok-turn",
                 acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+                request_budget=_l1_test_budget(),
             ) as h_turn:
                 self.assertEqual(h_turn.build_relay_args(spec_stub)[-2:], [str(ord_port), "--defer-bind"])
 
@@ -1475,7 +1480,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                     models=(TEST_MODEL,),
                     profile_label="personal",
                     expected_port=turn_port,
-                    policy=SessionPolicy(exposure_dir=exp, proof_gate=gate, job_incarnation=turn_job.incarnation),
+                    policy=SessionPolicy(exposure_dir=exp, proof_gate=gate, job_incarnation=turn_job.incarnation, request_budget=_l1_test_budget()),
                 )
                 broker.start()
                 with patch.object(relay_mod, "PROVIDER_SOCKET", str(turn_job.provider_socket)):
@@ -2184,7 +2189,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                 preflight, slot_index=0, slot_root=slot_root,
                 port=8401, worker_token="tok-fence-live",
                 acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
-            ) as handle:
+             request_budget=_l1_test_budget(),) as handle:
                 gate.arm(observed_row=f"{TEST_SCOPED}/{TEST_MODEL}", observed_screen_digest=TEST_HEX_C)
                 gate.mark_relay_verified(TEST_HEX_A)
                 handle.job.activate()

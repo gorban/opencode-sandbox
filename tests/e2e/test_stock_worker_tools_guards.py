@@ -27,7 +27,7 @@ from unittest.mock import MagicMock, call, patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
 
-from oc_openai.session_broker import SessionBroker
+from oc_openai.session_broker import SessionBroker, SessionPolicy
 from oc_openai.session_protocol import ReasoningVault, SessionStreamProjector, StreamAborted
 from oc_providers.catalog import plan_interactive_launch
 from oc_providers.config import LaunchDefaults, ProviderConfig
@@ -49,6 +49,10 @@ from stock_worker_tools_protocol import (
     LABEL, MODEL, PROMPT, PROVIDER, REFUSED_FILE, TITLE, TITLE_PROMPT, TOOL_NAMES, FixtureMismatch, ToolScript, call_id,
     expected_result, refused_events, response_events,
 )
+
+from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
+    return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
 
 
 class SealedGuestInventoryTests(unittest.TestCase):
@@ -1597,7 +1601,7 @@ class DriverGuardTests(unittest.TestCase):
         upstream = MagicMock(side_effect=AssertionError("Local model catalog must not dispatch upstream"))
         broker = SessionBroker(socket_path=root / "provider/provider.sock", relay_proof=proof,
                                worker_token="test-token", lease=lease, connection=support["_FakeConn"](upstream),
-                               binding=object(), models=(MODEL,), profile_label=LABEL)
+                               binding=object(), models=(MODEL,), profile_label=LABEL, policy=SessionPolicy(request_budget=_l1_test_budget()))
         broker.start()
         self.addCleanup(broker.close)
         # The earlier unframed probe closes regardless of whether the caller knows the actual proof.

@@ -16,6 +16,7 @@ from .contracts import (
     ProviderIntegrityError,
     ProviderSessionAdapter,
     ReadinessState,
+    RequestBudgetProtocol,
     SelectionState,
     SlotHandle,
 )
@@ -86,8 +87,9 @@ class UnqualifiedProviderAdapter:
         worker_token: str,
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
+        request_budget: RequestBudgetProtocol | None = None,
     ) -> AbstractContextManager[SlotHandle]:
-        del preflight, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke
+        del preflight, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke, request_budget
         return _RefusedSlotContext(self.kind)
 
     def open_discovery_slot(
@@ -100,6 +102,7 @@ class UnqualifiedProviderAdapter:
         worker_token: str,
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
+        request_budget: RequestBudgetProtocol | None = None,
     ) -> AbstractContextManager[SlotHandle]:
         return self.open_slot(
             preflight,
@@ -109,6 +112,7 @@ class UnqualifiedProviderAdapter:
             worker_token=worker_token,
             acknowledged_exposure_digest=acknowledged_exposure_digest,
             on_revoke=on_revoke,
+            request_budget=request_budget,
         )
 
 

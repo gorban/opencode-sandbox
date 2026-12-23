@@ -17,6 +17,7 @@ from oc_providers.contracts import (
     ProviderIntegrityError,
     ReadinessState,
     RelayMountPaths,
+    RequestBudgetProtocol,
     SelectionState,
     SlotHandle,
     SlotRouteState,
@@ -488,6 +489,12 @@ class OpenAISessionAdapter:
         worker_token = str(cfg["worker_token"])
         acknowledged_exposure_digest = cfg["acknowledged_exposure_digest"]
         on_revoke = cfg["on_revoke"]
+        request_budget = cfg.get("request_budget")
+        if not discovery_only and self._proof_gate is None and request_budget is None:
+            raise ProviderIntegrityError(
+                "missing_request_budget",
+                "Interactive OpenAI slot requires a launch request budget.",
+            )
 
         slot_root.mkdir(mode=0o700, exist_ok=True)
         job = _SessionJob(slot_root, "inc_" + secrets.token_hex(16))
@@ -530,6 +537,7 @@ class OpenAISessionAdapter:
                     on_revoke=lambda: on_revoke(slot_index),
                     proof_gate=slot_proof_gate,
                     job_incarnation=job.incarnation,
+                    request_budget=request_budget,
                 ),
             )
             broker.start()
@@ -604,6 +612,7 @@ class OpenAISessionAdapter:
         worker_token: str,
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
+        request_budget: RequestBudgetProtocol | None = None,
     ):
         cfg = {
             "slot_index": slot_index,
@@ -612,6 +621,7 @@ class OpenAISessionAdapter:
             "worker_token": worker_token,
             "acknowledged_exposure_digest": acknowledged_exposure_digest,
             "on_revoke": on_revoke,
+            "request_budget": request_budget,
         }
         with self._open_slot_phase(preflight, cfg, discovery_only=False) as handle:
             yield handle
@@ -627,6 +637,7 @@ class OpenAISessionAdapter:
         worker_token: str,
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
+        request_budget: RequestBudgetProtocol | None = None,
     ):
         cfg = {
             "slot_index": slot_index,
@@ -635,6 +646,7 @@ class OpenAISessionAdapter:
             "worker_token": worker_token,
             "acknowledged_exposure_digest": acknowledged_exposure_digest,
             "on_revoke": on_revoke,
+            "request_budget": request_budget,
         }
         with self._open_slot_phase(preflight, cfg, discovery_only=True) as handle:
             yield handle

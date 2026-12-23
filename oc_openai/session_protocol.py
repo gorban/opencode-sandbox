@@ -9,6 +9,8 @@ import secrets
 
 from .connection_state import decode_json
 
+from oc_providers.launch_limits import ALLOWED_WARNING_TOKENS
+
 MAX_INTERACTIVE_HEADER = 16 * 1024
 MAX_INTERACTIVE_BODY = 4 * 1024 * 1024
 MAX_INTERACTIVE_EVENTS = 16_384
@@ -1067,6 +1069,10 @@ class SessionStreamProjector:
         return []
 
     @property
+    def completed_seen(self) -> bool:
+        return self._completed_seen
+
+    @property
     def streamed_assistant_text(self) -> str:
         return "".join(self._streamed_text_deltas)
 
@@ -1234,12 +1240,19 @@ def format_models_response(models: tuple[str, ...]) -> bytes:
     )
 
 
-def format_error_response(status: int, code: str, message: str) -> bytes:
+def format_error_response(
+    status: int, code: str, message: str, *, retry_after: int | None = None
+) -> bytes:
     reasons = {
         400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
         404: "Not Found", 429: "Too Many Requests", 502: "Bad Gateway", 503: "Service Unavailable",
     }
     reason = reasons.get(status, "Error")
+    extra_headers = b""
+    if retry_after is not None:
+        if status != 429 or type(retry_after) is not int or not 1 <= retry_after <= 300:
+            raise ValueError("Retry-After is valid only on 429 with an integer in 1..300")
+        extra_headers = f"Retry-After: {retry_after}\r\n".encode("ascii")
     body = json.dumps(
         {"error": {"type": "broker_error", "code": code, "message": message}},
         separators=(",", ":"), ensure_ascii=True,
@@ -1248,17 +1261,40 @@ def format_error_response(status: int, code: str, message: str) -> bytes:
         f"HTTP/1.1 {status} {reason}\r\n".encode("ascii")
         + b"Content-Type: application/json\r\n"
         + b"Cache-Control: no-store\r\n"
+        + extra_headers
         + b"Connection: close\r\n"
         + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
         + body
     )
 
 
-def sse_response_headers() -> bytes:
+def _budget_header_lines(budget_claim: object) -> bytes:
+    if budget_claim is None:
+        return b""
+    used = getattr(budget_claim, "used", None)
+    limit = getattr(budget_claim, "limit", None)
+    remaining = getattr(budget_claim, "remaining", None)
+    if any(type(val) is not int or val < 0 for val in (used, limit, remaining)):
+        raise ValueError("Invalid budget claim integer counts")
+    lines = [
+        f"X-OC-Requests-Used: {used}\r\n",
+        f"X-OC-Requests-Limit: {limit}\r\n",
+        f"X-OC-Requests-Remaining: {remaining}\r\n",
+    ]
+    warnings = getattr(budget_claim, "warnings", ())
+    if warnings:
+        if any(type(tok) is not str or tok not in ALLOWED_WARNING_TOKENS for tok in warnings):
+            raise ValueError("Invalid budget warning header token")
+        lines.append(f"X-OC-Budget-Warning: {','.join(warnings)}\r\n")
+    return "".join(lines).encode("ascii")
+
+
+def sse_response_headers(*, budget_claim: object = None) -> bytes:
     return (
         b"HTTP/1.1 200 OK\r\n"
         b"Content-Type: text/event-stream\r\n"
         b"Cache-Control: no-store\r\n"
         b"Transfer-Encoding: chunked\r\n"
-        b"Connection: close\r\n\r\n"
+        + _budget_header_lines(budget_claim)
+        + b"Connection: close\r\n\r\n"
     )

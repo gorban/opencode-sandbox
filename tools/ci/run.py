@@ -402,6 +402,7 @@ PYTHON_FILES = (
     'oc_providers/config.py',
     'oc_providers/contracts.py',
     'oc_providers/exposure_accounting.py',
+    'oc_providers/launch_limits.py',
     'oc_providers/ordinary_active_turn.py',
     'oc_providers/ordinary_charge_publication.py',
     'oc_providers/ordinary_charged_candidate.py',
