@@ -66,14 +66,21 @@ class TrustAnchorTransportTest(unittest.TestCase):
         class WheelResponse(BytesIO):
             status = 200
 
-        with patch.object(http, 'HTTPSConnection', create=True) as connect:
-            connect.return_value.getresponse.return_value = WheelResponse(b'wheel')
-            self.assertEqual(http.request(wheel.WHEEL, 300_000, 'wheel'), b'wheel')
-            connect.assert_called_once_with('files.pythonhosted.org', timeout=12)
-            request = connect.return_value.request.call_args
-            self.assertEqual(request.args, ('GET', urlsplit(wheel.WHEEL).path))
-            self.assertNotIn('Accept', request.kwargs['headers'])
-        for url, mode in ((wheel.WHEEL, 'api'), (wheel.WHEEL + '?changed=1', 'wheel')):
+        for pinned_url in (wheel.WHEEL, sandbox.WHEEL_ROOT_X86_64):
+            with self.subTest(url=pinned_url), patch.object(http, 'HTTPSConnection', create=True) as connect:
+                connect.return_value.getresponse.return_value = WheelResponse(b'wheel')
+                self.assertEqual(http.request(pinned_url, 300_000, 'wheel'), b'wheel')
+                connect.assert_called_once_with('files.pythonhosted.org', timeout=12)
+                request = connect.return_value.request.call_args
+                self.assertEqual(request.args, ('GET', urlsplit(pinned_url).path))
+                self.assertNotIn('Accept', request.kwargs['headers'])
+        for url, mode in (
+            (wheel.WHEEL, 'api'),
+            (wheel.WHEEL + '?changed=1', 'wheel'),
+            (sandbox.WHEEL_ROOT_X86_64, 'api'),
+            (sandbox.WHEEL_ROOT_X86_64 + '?changed=1', 'wheel'),
+            ('https://files.pythonhosted.org/packages/other/coverage-7.11.0.whl', 'wheel'),
+        ):
             with self.subTest(url=url, mode=mode), self.assertRaises(ValueError):
                 http.request(url, 300_000, mode)
 
@@ -1061,7 +1068,8 @@ class SandboxTest(unittest.TestCase):
 
         store = Mock()
         store.run.side_effect = [(0, report('oc_bridge_merge.py'), b''), (0, report('tools/dashboard/b.py'), b'')]
-        with TemporaryDirectory() as tree:
+        with TemporaryDirectory() as tree, \
+                patch.object(sandbox.os, 'uname', return_value=SimpleNamespace(machine='x86_64')):
             (Path(tree) / 'tools/dashboard/tests').mkdir(parents=True)
             (Path(tree) / 'tools/dashboard/tests/test_box.py').write_text('')
             merged = sandbox.measure(store, Path(tree), Path('/inputs'), wheel)
@@ -1070,9 +1078,28 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(root.args[2][3:], [word for suite in wheel.SUITES for word in ('tests', 'tests', suite)])
         self.assertEqual(own.args[2][3:], ['tools/dashboard/tests', '.', 'test_*.py'])
         self.assertEqual(root.args[2][:3], own.args[2][:3])
-        # The later --env wins: the own container reads its own settings, with every other option the same.
+        # On x86_64 the root container adds its compiled-wheel requirements and tracer assertion;
+        # the own container stays on the portable wheel and adds only its own rcfile.
         self.assertEqual(root.args[1].count('--env=COVERAGE_RCFILE=/inputs/coverage.ini'), 1)
-        self.assertEqual(own.args[1], [*root.args[1], '--env=COVERAGE_RCFILE=/inputs/own.ini'])
+        self.assertEqual(root.args[1][-2:], [
+            '--env=COVERAGE_REQUIREMENTS=/inputs/requirements-root.txt',
+            '--env=OC_COVERAGE_EXPECT_TRACER=CTracer',
+        ])
+        self.assertEqual(own.args[1], [*root.args[1][:-2], '--env=COVERAGE_RCFILE=/inputs/own.ini'])
+        self.assertNotIn('--env=COVERAGE_REQUIREMENTS=/inputs/requirements-root.txt', own.args[1])
+        self.assertNotIn('--env=OC_COVERAGE_EXPECT_TRACER=CTracer', own.args[1])
+        # On non-x86_64 hosts both containers share the portable wheel with no root-only overrides.
+        store_arm = Mock()
+        store_arm.run.side_effect = [(0, report('oc_bridge_merge.py'), b''), (0, report('tools/dashboard/b.py'), b'')]
+        with TemporaryDirectory() as tree, \
+                patch.object(sandbox.os, 'uname', return_value=SimpleNamespace(machine='aarch64')):
+            (Path(tree) / 'tools/dashboard/tests').mkdir(parents=True)
+            (Path(tree) / 'tools/dashboard/tests/test_box.py').write_text('')
+            sandbox.measure(store_arm, Path(tree), Path('/inputs'), wheel)
+        arm_root, arm_own = store_arm.run.call_args_list
+        self.assertEqual(arm_own.args[1], [*arm_root.args[1], '--env=COVERAGE_RCFILE=/inputs/own.ini'])
+        self.assertNotIn('--env=COVERAGE_REQUIREMENTS=/inputs/requirements-root.txt', arm_root.args[1])
+        self.assertNotIn('--env=OC_COVERAGE_EXPECT_TRACER=CTracer', arm_root.args[1])
         self.assertEqual([call.args[2] for call in store.require.call_args_list if call.args[0] == 'pull'],
                          [sandbox.PYTHON, sandbox.PYTHON_OWN])
         for call in (root, own):
@@ -1114,6 +1141,8 @@ class SandboxTest(unittest.TestCase):
                 sandbox.measurement_inputs(Path(directory), wheel, data)
             root = (Path(directory) / 'coverage.ini').read_text()
             own = (Path(directory) / 'own.ini').read_text()
+            self.assertFalse((Path(directory) / 'requirements-root.txt').exists())
+            self.assertFalse((Path(directory) / 'check_tracer.py').exists())
         self.assertEqual((root, own), (wheel.coverage_config('root'), wheel.coverage_config('own')))
         include, _, omit = root.split('include =\n')[1].partition('omit =\n')
         self.assertEqual(include.split(), list(wheel.INCLUDE))
@@ -1121,6 +1150,33 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(omit.split(), [*wheel.OMIT, *wheel.OWN_INCLUDE])
         include, _, omit = own.split('include =\n')[1].partition('omit =\n')
         self.assertEqual((include.split(), omit.split()), (list(wheel.OWN_INCLUDE), list(wheel.OMIT)))
+        with TemporaryDirectory() as directory:
+            data, root_data = b'wheel', b'root-wheel'
+            root_hash = sha256(root_data).hexdigest()
+            with patch.object(wheel, 'WHEEL_HASH', sha256(data).hexdigest()), \
+                    patch.object(sandbox, 'WHEEL_ROOT_X86_64_HASH', root_hash):
+                sandbox.measurement_inputs(Path(directory), wheel, data, root_wheel_data=root_data)
+            root_name = Path(sandbox.WHEEL_ROOT_X86_64).name
+            self.assertEqual((Path(directory) / root_name).read_bytes(), root_data)
+            self.assertEqual(
+                (Path(directory) / 'requirements-root.txt').read_text(),
+                f'/inputs/{root_name} --hash=sha256:{root_hash}\n',
+            )
+            self.assertEqual((Path(directory) / 'check_tracer.py').read_text(), sandbox.ROOT_TRACER_CHECK)
+
+    def test_coverage_identity_binds_wheel_root_and_fails_closed_against_legacy_baseline(self):
+        with patch.object(sandbox.os, 'uname', return_value=SimpleNamespace(machine='x86_64')):
+            x64_id = sandbox.coverage_identity('publisher', BASE, b'config')
+        with patch.object(sandbox.os, 'uname', return_value=SimpleNamespace(machine='aarch64')):
+            arm_id = sandbox.coverage_identity('publisher', BASE, b'config')
+        self.assertEqual(x64_id['wheel'], wheel.WHEEL_HASH)
+        self.assertEqual(x64_id['wheel_root'], sandbox.WHEEL_ROOT_X86_64_HASH)
+        self.assertEqual(arm_id['wheel'], wheel.WHEEL_HASH)
+        self.assertEqual(arm_id['wheel_root'], wheel.WHEEL_HASH)
+        self.assertNotEqual(x64_id, arm_id)
+        legacy_id = {k: v for k, v in x64_id.items() if k != 'wheel_root'}
+        self.assertNotEqual(legacy_id, x64_id)
+        self.assertNotEqual(legacy_id, arm_id)
 
     def test_the_measurement_script_runs_each_job_from_its_start_directory_without_globbing_the_pattern(self):
         store = Mock()
@@ -1165,6 +1221,38 @@ class SandboxTest(unittest.TestCase):
         # Every run and the report that follows are made by the private environment's interpreter.
         self.assertEqual([call[0] for call in calls if 'discover' in call], ['-IB'] * 3)
         self.assertEqual(calls[-1][:3], ['-IB', '/inputs/measure.py', 'xml'])
+        pip_call = next(call for call in calls if 'pip' in call)
+        self.assertEqual(pip_call[-2:], ['-r', '/inputs/requirements.txt'])
+        self.assertFalse(any('/inputs/check_tracer.py' in call for call in calls))
+        # When COVERAGE_REQUIREMENTS and OC_COVERAGE_EXPECT_TRACER are passed (x86_64 root),
+        # pip installs from requirements-root.txt and check_tracer.py runs before discover.
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tools, scratch_root, source_root = root / 'bin', root / 'measure', root / 'src'
+            tools.mkdir()
+            scratch_root.mkdir()
+            source_root.mkdir()
+            (tools / 'tar').write_text('#!/bin/sh\nprev=\nfor a; do [ "$a" = . ] && touch "$prev"; prev=$a; done\n')
+            (tools / 'python').write_text('#!/bin/sh\nmkdir -p "$3/bin"\ncp "$0.log" "$3/bin/python"\n')
+            (tools / 'python.log').write_text(f'#!/bin/sh\nprintf "%s|" "$@" >>{root}/calls\nprintf "\\n" >>{root}/calls\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o755)
+            script = re.sub(r'/measure(?=[/\s])', str(scratch_root), entry[1])
+            script = re.sub(r'/src(?=[/\s])', str(source_root), script)
+            script = script.replace('kill -KILL -1 2>/dev/null || :', ':')
+            try:
+                capture(['/bin/sh', '-ec', script, *entry[2:]], cwd=root,
+                        env={'PATH': f'{tools}:/usr/bin:/bin',
+                             'COVERAGE_REQUIREMENTS': '/inputs/requirements-root.txt',
+                             'OC_COVERAGE_EXPECT_TRACER': 'CTracer'}, limit=65536)
+            finally:
+                capture(['/bin/chmod', '-R', 'u+w', str(root)], cwd=root, env={}, limit=4096)
+            root_calls = [line.split('|')[:-1] for line in (root / 'calls').read_text().splitlines()]
+        root_pip = next(call for call in root_calls if 'pip' in call)
+        self.assertEqual(root_pip[-2:], ['-r', '/inputs/requirements-root.txt'])
+        check_idx = next(i for i, call in enumerate(root_calls) if call == ['-IB', '/inputs/check_tracer.py'])
+        discover_idx = next(i for i, call in enumerate(root_calls) if 'discover' in call)
+        self.assertLess(check_idx, discover_idx)
 
     def test_store_runs_as_root_unless_told_otherwise(self):
         store = Mock(flags=['podman'])
