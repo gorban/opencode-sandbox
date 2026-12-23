@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import io
 import json
 import os
@@ -53,10 +54,33 @@ def _managed_link_json(name: str = "oc-dns0", kind: str = "dummy", alias: str = 
     return json.dumps([{"ifname": name, "ifalias": alias, "linkinfo": {"info_kind": kind}}]).encode("utf-8")
 
 
-def _free_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+def _free_loopback_port(*, max_probes: int = 64) -> int:
+    """Return a loopback port verified free on both UDP and TCP.
+
+    Linux maintains separate UDP and TCP port tables; probing only UDP can
+    return a port already bound on TCP, causing dual-bind callers to hit
+    EADDRINUSE. Rejected UDP sockets stay open during probing so the kernel
+    does not hand back the same TCP-occupied port twice.
+    """
+    held: list[socket.socket] = []
+    try:
+        for _ in range(max_probes):
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            held.append(udp)
+            udp.bind(("127.0.0.1", 0))
+            port = int(udp.getsockname()[1])
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+                try:
+                    tcp.bind(("127.0.0.1", port))
+                except OSError as exc:
+                    if exc.errno == errno.EADDRINUSE:
+                        continue
+                    raise
+                return port
+        raise RuntimeError(f"could not find a free UDP+TCP loopback port in {max_probes} probes")
+    finally:
+        for sock in held:
+            sock.close()
 
 
 def _make_fake_proc(
@@ -424,26 +448,111 @@ class TestDnsServersAndSelfCheck(unittest.TestCase):
             finally:
                 srv.close()
 
+    def _bind_tcp_only_port(self) -> tuple[socket.socket, int]:
+        """Bind a listening TCP loopback socket on a port verified free on UDP."""
+        for _ in range(32):
+            cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                cand.bind(("127.0.0.1", 0))
+                cand.listen(1)
+                cport = int(cand.getsockname()[1])
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_check:
+                    try:
+                        udp_check.bind(("127.0.0.1", cport))
+                    except OSError:
+                        cand.close()
+                        continue
+                return cand, cport
+            except BaseException:
+                cand.close()
+                raise
+        self.fail("could not find a TCP-occupied, UDP-free loopback port in 32 probes")
+
+    def test_free_loopback_port_skips_tcp_occupied_port(self) -> None:
+        # Deterministic regression (old-red / new-green): force the first UDP
+        # ephemeral probe onto a port already bound on TCP, while keeping UDP
+        # free on that port. Old _free_loopback_port() returns the TCP-busy port
+        # and _bind_loopback_sockets() fails with DnsError(EADDRINUSE).
+        tcp_blocker, busy_tcp_port = self._bind_tcp_only_port()
+        with tcp_blocker:
+            # Confirm production bind still fails closed on TCP EADDRINUSE.
+            with self.assertRaises(oc_dns.DnsError):
+                oc_dns._bind_loopback_sockets("127.0.0.1", busy_tcp_port)
+
+            real_socket = socket.socket
+            udp_probes = 0
+
+            class _FirstUdpHitsBusyTcp(real_socket):
+                def bind(self, address: object) -> None:
+                    nonlocal udp_probes
+                    if self.type == socket.SOCK_DGRAM and address == ("127.0.0.1", 0):
+                        udp_probes += 1
+                        if udp_probes == 1:
+                            super().bind(("127.0.0.1", busy_tcp_port))
+                            return
+                    super().bind(address)
+
+            with mock.patch("socket.socket", _FirstUdpHitsBusyTcp):
+                port = _free_loopback_port()
+
+            self.assertNotEqual(port, busy_tcp_port)
+            self.assertGreaterEqual(udp_probes, 2)
+            udp, tcp = oc_dns._bind_loopback_sockets("127.0.0.1", port)
+            udp.close()
+            tcp.close()
+
     def test_serve_loopback_udp_and_tcp(self) -> None:
         inv = oc_dns.PodInventory(lambda: {"default": "127.0.1.2"})
         with self.assertRaises(oc_dns.DnsError):
             oc_dns._bind_loopback_sockets("0.0.0.0", 15353)
         with self.assertRaises(oc_dns.DnsError):
             oc_dns._bind_loopback_sockets("127.0.0.1", 53)
-        port = _free_loopback_port()
-        # Bind failure when port occupied
-        blocker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        blocker.bind(("127.0.0.1", port))
-        try:
+        # Bind failure when UDP or TCP port is occupied (no probe-close race)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_blocker:
+            udp_blocker.bind(("127.0.0.1", 0))
             with self.assertRaises(oc_dns.DnsError):
-                oc_dns._bind_loopback_sockets("127.0.0.1", port)
-        finally:
-            blocker.close()
+                oc_dns._bind_loopback_sockets("127.0.0.1", int(udp_blocker.getsockname()[1]))
+        tcp_blocker, busy_tcp_port = self._bind_tcp_only_port()
+        with tcp_blocker:
+            with self.assertRaises(oc_dns.DnsError):
+                oc_dns._bind_loopback_sockets("127.0.0.1", busy_tcp_port)
+
+        orig_bind = oc_dns._bind_loopback_sockets
+
+        def _start_loopback(
+            bind_port: int,
+            *,
+            bind_wrapper=None,
+        ) -> tuple[threading.Thread, threading.Event, list[BaseException]]:
+            stop_ev = threading.Event()
+            ready_ev = threading.Event()
+            errors: list[BaseException] = []
+
+            def _wrapped_bind(h: str, p: int) -> tuple[socket.socket, socket.socket]:
+                result = bind_wrapper(h, p) if bind_wrapper is not None else orig_bind(h, p)
+                ready_ev.set()
+                return result
+
+            def _runner() -> None:
+                try:
+                    with mock.patch.object(oc_dns, "_bind_loopback_sockets", side_effect=_wrapped_bind):
+                        oc_dns.serve_loopback("127.0.0.1", bind_port, inv, stop_event=stop_ev)
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    ready_ev.set()
+
+            thr = threading.Thread(target=_runner, daemon=True)
+            thr.start()
+            self.assertTrue(ready_ev.wait(timeout=2.0), "serve_loopback did not finish binding in time")
+            if errors:
+                thr.join(timeout=2.0)
+                self.assertFalse(thr.is_alive())
+                raise errors[0]
+            return thr, stop_ev, errors
+
         port = _free_loopback_port()
-        stop = threading.Event()
-        t = threading.Thread(target=oc_dns.serve_loopback, args=("127.0.0.1", port, inv), kwargs={"stop_event": stop}, daemon=True)
-        t.start()
-        time.sleep(0.05)
+        t, stop, errors = _start_loopback(port)
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
                 u.settimeout(2.0)
@@ -462,45 +571,53 @@ class TestDnsServersAndSelfCheck(unittest.TestCase):
         finally:
             stop.set()
             t.join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [])
         # Semaphore drop + UDP sendto OSError coverage
         port2 = _free_loopback_port()
-        stop2 = threading.Event()
         fake_sem = mock.MagicMock()
         fake_sem.acquire.return_value = False
         with mock.patch("threading.BoundedSemaphore", return_value=fake_sem):
-            t2 = threading.Thread(target=oc_dns.serve_loopback, args=("127.0.0.1", port2, inv), kwargs={"stop_event": stop2}, daemon=True)
-            t2.start()
-            time.sleep(0.05)
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u2:
-                u2.sendto(_build_query("oc-sandbox.internal"), ("127.0.0.1", port2))
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as c2:
-                c2.connect(("127.0.0.1", port2))
-                self.assertEqual(c2.recv(1), b"")
-            stop2.set()
-            t2.join(timeout=2.0)
+            t2, stop2, errors2 = _start_loopback(port2)
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u2:
+                    u2.sendto(_build_query("oc-sandbox.internal"), ("127.0.0.1", port2))
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as c2:
+                    c2.settimeout(2.0)
+                    c2.connect(("127.0.0.1", port2))
+                    self.assertEqual(c2.recv(1), b"")
+            finally:
+                stop2.set()
+                t2.join(timeout=2.0)
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(errors2, [])
         # UDP sendto OSError inside worker
         port3 = _free_loopback_port()
-        stop3 = threading.Event()
-        orig_bind = oc_dns._bind_loopback_sockets
+        sendto_called = threading.Event()
+
+        def _fail_sendto(*_a: object, **_k: object) -> int:
+            sendto_called.set()
+            raise OSError("send fail")
 
         def _bad_udp_bind(h: str, p: int) -> tuple[socket.socket, socket.socket]:
             u, tc = orig_bind(h, p)
             wrapped = mock.MagicMock(wraps=u)
             wrapped.fileno.side_effect = u.fileno
             wrapped.recvfrom.side_effect = u.recvfrom
-            wrapped.sendto.side_effect = OSError("send fail")
+            wrapped.sendto.side_effect = _fail_sendto
             wrapped.close.side_effect = u.close
             return wrapped, tc
 
-        with mock.patch.object(oc_dns, "_bind_loopback_sockets", side_effect=_bad_udp_bind):
-            t3 = threading.Thread(target=oc_dns.serve_loopback, args=("127.0.0.1", port3, inv), kwargs={"stop_event": stop3}, daemon=True)
-            t3.start()
-            time.sleep(0.05)
+        t3, stop3, errors3 = _start_loopback(port3, bind_wrapper=_bad_udp_bind)
+        try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u3:
                 u3.sendto(_build_query("oc-sandbox.internal"), ("127.0.0.1", port3))
-            time.sleep(0.05)
+            self.assertTrue(sendto_called.wait(timeout=2.0), "UDP worker did not invoke sendto")
+        finally:
             stop3.set()
             t3.join(timeout=2.0)
+        self.assertFalse(t3.is_alive())
+        self.assertEqual(errors3, [])
 
     def test_user_units_and_verify_user_responder(self) -> None:
         uid = os.geteuid()
