@@ -504,6 +504,7 @@ def _transport_failure(stage, *, observed, post_reply, token_written, userinfo_p
 
 _SSE_IGNORED_PREFIXES = (b"event:", b"id:", b"retry:")
 _UTF8_BOM = b"\xef\xbb\xbf"
+_SSE_DONE = b"[DONE]"
 _KEY_RESPONSE = "response"
 _KEY_CANDIDATES = "candidates"
 _KEY_CONTENT = "content"
@@ -648,7 +649,7 @@ def _parse_sse_object(raw_frame: bytes) -> dict | None:
 
 
 def _parse_sse_frame(raw_frame: bytes) -> dict | None:
-    if raw_frame == b"[DONE]":
+    if raw_frame == _SSE_DONE:
         return None
     obj = _parse_sse_object(raw_frame)
     if obj is None:
@@ -993,7 +994,7 @@ def extract_sse_decoded_strings(raw_sse: bytes) -> tuple[str, ...]:
     """Extract all decoded JSON strings across every SSE frame before unknown keys are dropped."""
     strings: list[str] = []
     for raw_frame in _extract_sse_events(raw_sse)[0]:
-        if raw_frame == b"[DONE]":
+        if raw_frame == _SSE_DONE:
             continue
         try:
             parsed = json.loads(raw_frame.decode("utf-8", errors="replace"), object_pairs_hook=list)
@@ -1027,7 +1028,7 @@ def _accumulate_sse_frames(
     usage_tuple: tuple[int | None, int | None, int | None, int | None] = (None, None, None, None)
     canonical_chunks: list[bytes] = []
     for raw_frame in frames:
-        if raw_frame == b"[DONE]":
+        if raw_frame == _SSE_DONE:
             continue
         encoded, reason, parsed_usage, has_call, frame_mal = _process_one_sse_frame(raw_frame, collector)
         if reason is not None:

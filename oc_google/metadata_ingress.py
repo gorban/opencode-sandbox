@@ -654,7 +654,7 @@ class TurnPermit:
         self.expected_model = expected_model
         self.allowed_declared_tools = frozenset(allowed_declared_tools)
         self.allowed_callable_tools = frozenset(allowed_callable_tools)
-        if not self.allowed_callable_tools <= self.allowed_declared_tools:
+        if not self.allowed_callable_tools.issubset(self.allowed_declared_tools):
             raise ValueError("allowed_callable_tools must be a subset of allowed_declared_tools")
         self.allowed_thought_signatures = frozenset(allowed_thought_signatures)
         self.observed_denied_or_unknown_calls = frozenset(observed_denied_or_unknown_calls)
