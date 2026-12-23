@@ -35,7 +35,7 @@ class NativeBrowserTest(unittest.TestCase):
             owner.bind(str(path))
             owner.listen(1)
             owner.settimeout(3)
-            native.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            native.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             native.bind(("127.0.0.1", 0))
             native.listen(1)
             native.settimeout(3)
@@ -44,10 +44,10 @@ class NativeBrowserTest(unittest.TestCase):
                     patch.object(native_browser.sys, "stdout", SimpleNamespace(buffer=BytesIO())):
                 handoff = pool.submit(native_browser._handoff, offer(port))
                 with owner.accept()[0] as control, native.accept()[0] as exact, socket.socket() as replacement:
-                    native.close()
-                    replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
                     replacement.bind(("127.0.0.1", port))
                     replacement.listen(1)
+                    native.close()
                     replacement.settimeout(.1)
                     exact.settimeout(2)
                     control.settimeout(2)
@@ -94,8 +94,8 @@ class NativeBrowserRefusalTest(unittest.TestCase):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-        with self.assertRaises(ValueError):
-            native_browser._handoff(offer(port))
+            with self.assertRaises(ValueError):
+                native_browser._handoff(offer(port))
 
     def handoff_with_owner(self, *, after_callback):
         with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as owner, \
