@@ -142,14 +142,14 @@ instances covered by standing approval** for the selected placement. It projects
 instance under its stable provider label into OpenCode's read-only configuration behind isolated
 host brokers and relays. The operator can select and switch between models from multiple configured
 providers (for example, both OpenAI and Claude once each adapter and placement is qualified) without
-passing `--provider`. Same-session switching is the target after the trusted switch surface
-qualifies.
+passing `--provider`. Switching happens in the stock picker and keeps the conversation, as
+decided in [I4f](prd_i4f.md#same-worker-provider-switching).
 
 - **Standing subscription policy:** At workstation setup the operator connects and explicitly
   publishes approval through a protected foreground action. The
   [publication and revocation contract](prd_i4fa.md#standing-approval-for-named-subscription-profiles)
-  applies to every ordinary route in both placements, including bare, default, named and
-  replacement launches. A current approval binds the effective trusted config revision, stable
+  applies to every ordinary route in both placements, including bare, default and named
+  launches. A current approval binds the effective trusted config revision, stable
   instance, account and credential lineage, exact models and placements, billing terms and
   exposure scope. A TOML declaration, environment or CLI override, saved default and picker event
   can select or narrow only within that authority. Ordinary configured launch, selection and
@@ -343,7 +343,7 @@ the managed launch and live provider acceptance checks below open.
   fail-closed `--provider KIND[/INSTANCE]` narrowing for a single launch.
 - [ ] Obtain security and general design review before implementing ordinary no-prompt launch
   and stock picker use under the trusted subscription policy. Verify initial and subsequent
-  bare, default and replacement launches, model selection and successive authorized text turns
+  bare and default launches, model selection and successive authorized text turns
   without CLI confirmation. Exercise absent, revoked and uncertain approvals, recreated
   instances, stale configuration and paid or held exceptions with zero unauthorized dispatch.
   Verify credit and overage disclosure and the [broker and recovery cases](prd_i4fa.md#subscription-request-and-usage-bounds).
