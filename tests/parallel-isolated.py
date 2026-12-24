@@ -340,7 +340,7 @@ def descendants():
         try:
             stat = (path / 'stat').read_text().rsplit(')', 1)[1].split()
             parents[int(path.name)], starts[int(path.name)] = int(stat[1]), int(stat[19])
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
     owned = {os.getpid()}
     while True:

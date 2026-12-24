@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -214,19 +215,29 @@ class ACanaryListenerThatFails(test_images.Base):
         self.assertEqual(unhandled, [])
 
     def test_a_failure_of_one_attempt_is_not_reported_for_the_next(self):
-        """A taken port is retried; the failure of the attempt before is forgotten (here a first attempt that raised, then one that works)."""
+        """A taken port is retried; the failure of the attempt before is forgotten (deterministic ports, no host-port race)."""
         calls = []
+        chosen = iter((10001, 10002))
 
         class Flaky(test_images.FakeHost):
             def canary_listener(self, code, words, *, timeout):
-                calls.append(words)
+                calls.append(list(words))
+                directory = Path(words[0])
                 if len(calls) == 1:
-                    (Path(words[0]) / 'error').write_text('cannot listen on 127.0.0.1:1: Address already in use')
+                    (directory / 'error').write_text('cannot listen on 127.0.0.1:30001: Address already in use')
                     raise OSError('first attempt')
-                return super().canary_listener(code, words, timeout=timeout)
-        with images.CanaryListener(Flaky(self.tmp), self.tmp / 'canary-flaky', address='127.0.0.1') as listener:
-            self.assertEqual(listener.failure, None)
-        self.assertEqual(len(calls), 2)
+                (directory / 'ready').write_text('ready')
+                deadline = time.monotonic() + min(timeout, 5)
+                while not (directory / 'stop').exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                return test_images.HostResult(0, b'', b'')
+
+        with mock.patch.object(images.secrets, 'randbelow', side_effect=lambda _limit: next(chosen)):
+            with images.CanaryListener(Flaky(self.tmp), self.tmp / 'canary-flaky', address='127.0.0.1') as listener:
+                self.assertIsNone(listener.failure)
+                self.assertEqual(listener.port, 30002)
+        self.assertIsNone(listener.lost())
+        self.assertEqual([w[1] for w in calls], ['30001', '30002'])
 
 
 if __name__ == '__main__':
