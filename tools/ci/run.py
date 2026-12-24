@@ -69,6 +69,13 @@ PLAN_GIT_ENV = {
     'GIT_PROTOCOL_FROM_USER': '0',
 }
 ORDINARY_DUAL_PROVIDER_SPIKE = 'docs/prds/spikes/i4f/ordinary-dual-provider'
+INVARIANT_TEST_FILE = 'tests/test_ci.py'
+INVARIANT_TESTS = (
+    'tests.test_ci.CoverageTests.test_a_measured_file_may_not_import_code_from_a_package_test_directory',
+    'tests.test_ci.CoverageTests.test_every_root_script_is_measured_by_a_portable_suite',
+    'tests.test_ci.CoverageTests.test_measured_files_carry_no_coverage_exclusion_pragma',
+    'tests.test_ci.SonarWorkflowTests.test_every_tracked_coverable_file_has_one_owner_or_is_effectively_excluded',
+)
 
 
 @dataclass(frozen=True)
@@ -214,6 +221,9 @@ SUITES = (
     discover('Synthetic named Claude text fixture', 'test_claude_text_fixture.py'),
     discover('Claude offline native holder invariants', 'test_claude_native_holder.py'),
     discover('Claude offline upstream admission', 'test_claude_offline_upstream.py'),
+    discover('Claude multi-provider end-to-end integration', 'test_claude_t2c_multi_provider_e2e.py'),
+    discover('Claude egress bridge integration', 'test_claude_t2c_egress_bridge.py'),
+    discover('Claude profiles and CLI wiring', 'test_claude_t2c_profiles_and_cli.py'),
     discover('OpenAI zero-tool canary', 'test_openai_canary.py'),
     discover('OpenAI interactive shell e2e harness', 'test_openai_shell_e2e_harness.py'),
     discover('Interactive sandbox offline end-to-end', 'test_interactive_sandbox_e2e_offline.py'),
@@ -304,6 +314,11 @@ SUITES = (
     discover('Host tools direct certutil NSS trust management', 'test_nss_trust.py'),
     discover('Per-instance loopback address and netfilter verification', 'test_oc_net.py'),
     discover('Loopback DNS responder and split-DNS routing', 'test_oc_dns.py'),
+    discover('Remote sandbox SSH transport', 'test_remote_ssh.py'),
+    discover('Remote sandbox bundle preflight', 'test_remote_bundle_preflight.py'),
+    discover('Remote sandbox worker lifecycle', 'test_remote_worker.py'),
+    discover('Remote sandbox artifact transfer', 'test_remote_transfer.py'),
+    discover('Remote sandbox session wiring', 'test_remote_session.py'),
 )
 
 SHELL_FILES = (
@@ -339,6 +354,9 @@ PYTHON_FILES = (
     'oc_claude/native_dispatch.py',
     'oc_claude/native_text.py',
     'oc_claude/session_adapter.py',
+    'oc_claude/t2c_correlator.py',
+    'oc_claude/t2c_launch.py',
+    'oc_claude/t2c_protocol.py',
     'oc_claude/text_protocol.py',
     'oc_claude/text_turn.py',
     'oc_claude/tool_continuation.py',
@@ -477,6 +495,7 @@ PYTHON_FILES = (
     'oc_openai/session_relay.py',
     'oc_openai/shell_cleanup_owner.py',
     'oc_openai/worker.py',
+    'oc_remote/__init__.py',
     'oc_workflow/__init__.py',
     'oc_workflow/builtin_pipeline.py',
     'oc_workflow/builtin_supervisor.py',
@@ -561,6 +580,9 @@ PYTHON_FILES = (
     'tests/test_claude_picker_fixture.py',
     'tests/test_claude_text_fixture.py',
     'tests/test_claude_text_turn.py',
+    'tests/test_claude_t2c_egress_bridge.py',
+    'tests/test_claude_t2c_multi_provider_e2e.py',
+    'tests/test_claude_t2c_profiles_and_cli.py',
     'tests/test_exposure_accounting.py',
     'tests/test_controller_core.py',
     'tests/google_picker_fixture.py',
@@ -655,6 +677,11 @@ PYTHON_FILES = (
     'tests/test_provider_profile_sets.py',
     'tests/test_relay_launch_identity.py',
     'tests/test_relay_launch_observation.py',
+    'tests/test_remote_bundle_preflight.py',
+    'tests/test_remote_session.py',
+    'tests/test_remote_ssh.py',
+    'tests/test_remote_transfer.py',
+    'tests/test_remote_worker.py',
     'tests/test_sonar_ci.py',
     'tests/test_sonar_publisher.py',
     'tests/test_standing_approval.py',
@@ -798,31 +825,86 @@ def require_tools():
         tool_required(name, SYSTEM_PATH)
 
 
-def run_suites(suites, supervisor):
+def _format_timing_summary(title, entries, total_seconds, *, jobs=None):
+    ordered = sorted(entries, key=lambda item: (-item[2], item[0]))
+    header = f'### {title} ({total_seconds:.2f}s'
+    if jobs is not None:
+        header += f', jobs={jobs}'
+    lines = [f'{header})\n', '| Suite | Path | Seconds |', '| --- | --- | ---: |']
+    for name, path, elapsed in ordered:
+        lines.append(f'| {name} | `{path}` | {elapsed:.2f} |')
+    return '\n'.join(lines) + '\n\n'
+
+
+def write_timing_summary(title, entries, total_seconds, *, jobs=None):
+    ordered = sorted(entries, key=lambda item: (-item[2], item[0]))
+    top = ', '.join(f'{name}={elapsed:.2f}s' for name, _path, elapsed in ordered[:5])
+    print(f'TIMING total {total_seconds:.2f}s ({len(entries)} suites): {top}', flush=True)
+    summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
+    if not summary_path:
+        return
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    fd = os.open(summary_path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise CheckError(f'Summary path is not a regular file: {summary_path}')
+        payload = _format_timing_summary(title, entries, total_seconds, jobs=jobs).encode('utf-8')
+        with os.fdopen(fd, 'wb', closefd=False) as stream:
+            stream.write(payload)
+    finally:
+        os.close(fd)
+
+
+def run_suites(suites, supervisor, timings):
     for suite in suites:
         supervisor.check_interrupted()
         file_required(suite.path)
         print(f'== {suite.name} ==', flush=True)
+        started = time.monotonic()
         with suite_scratch(supervisor) as directory:
             env = suite_environment(directory)
             if suite.stub_security:
                 env['OC_TEST_NO_PODMAN'] = '1'
             timeout = SECURITY_SUITE_TIMEOUT if suite.stub_security else SUITE_TIMEOUT
             output = run(suite.command, env, timeout, supervisor, scratch=directory)
+        elapsed = max(0.0, time.monotonic() - started)
+        print(f'TIMING {elapsed:.2f}s {suite.name}', flush=True)
+        timings.append((suite.name, suite.path, elapsed))
         if suite.unittest:
             counts = re.findall(r'^Ran (\d+) tests? in [\d.]+s$', output, re.ASCII | re.MULTILINE)
             if len(counts) != 1 or int(counts[0]) < 1:
                 raise CheckError(f'{suite.name} did not report a positive unittest count')
 
 
+def invariants(supervisor):
+    require_tools()
+    file_required(INVARIANT_TEST_FILE)
+    started = time.monotonic()
+    command = ('python3', '-B', '-m', 'unittest', *INVARIANT_TESTS)
+    with suite_scratch(supervisor) as directory:
+        output = run(command, suite_environment(directory), SUITE_TIMEOUT, supervisor, scratch=directory)
+    counts = re.findall(r'^Ran (\d+) tests? in [\d.]+s$', output, re.ASCII | re.MULTILINE)
+    if len(counts) != 1 or int(counts[0]) != len(INVARIANT_TESTS):
+        raise CheckError(f'Invariants expected {len(INVARIANT_TESTS)} unittest results')
+    elapsed = max(0.0, time.monotonic() - started)
+    write_timing_summary(
+        'Repository-wide invariants',
+        [('Repository-wide invariants', INVARIANT_TEST_FILE, elapsed)],
+        elapsed,
+    )
+
+
 def tests(supervisor, *, jobs=1):
     if jobs < 1 or jobs > MAX_WORKERS:
         raise CheckError(f'Invalid worker count {jobs}; expected 1..{MAX_WORKERS}')
     require_tools()
+    started = time.monotonic()
+    timings = []
     if jobs == 1:
-        run_suites(SUITES, supervisor)
+        run_suites(SUITES, supervisor, timings)
     else:
-        run_parallel_tests(supervisor, jobs)
+        run_parallel_tests(supervisor, jobs, timings=timings)
+    write_timing_summary('Portable test suites', timings, max(0.0, time.monotonic() - started), jobs=jobs)
     print('SKIP real Podman security checks (portable profile has no configured isolated fixture)')
     print('SKIP real Postgres acceptance (portable profile has no configured isolated fixture)')
     print('SKIP SELinux/Wayland acceptance (portable profile has no configured isolated fixture)')
@@ -837,6 +919,7 @@ class ActiveWorker:
     pipe_fd: int | None
     output: bytearray
     deadline: float
+    started: float = 0.0
 
     def close_pipe(self):
         if self.pipe_fd is not None:
@@ -872,7 +955,7 @@ def worker_environment():
 
 def single_suite(supervisor, index):
     require_tools()
-    run_suites((SUITES[index],), supervisor)
+    run_suites((SUITES[index],), supervisor, [])
 
 
 def spawn_worker(python, script_path, index, env, supervisor):
@@ -892,8 +975,9 @@ def spawn_worker(python, script_path, index, env, supervisor):
     finally:
         os.close(write_fd)
     timeout = SECURITY_SUITE_TIMEOUT if suite.stub_security else SUITE_TIMEOUT
+    started = time.monotonic()
     return ActiveWorker(index, suite, proc, read_fd, bytearray(),
-                        time.monotonic() + timeout + WORKER_TIMEOUT_SLACK)
+                        started + timeout + WORKER_TIMEOUT_SLACK, started)
 
 
 def drain_worker_pipe(worker, max_extra):
@@ -977,7 +1061,7 @@ def check_active_worker(worker, now, max_extra):
     )
 
 
-def poll_active_workers(active, completed, total_bytes):
+def poll_active_workers(active, completed, total_bytes, timings=None):
     now = time.monotonic()
     failure = None
     for idx in sorted(active):
@@ -989,6 +1073,8 @@ def poll_active_workers(active, completed, total_bytes):
             active.pop(idx)
             if code == 0 and worker_failure is None:
                 completed[idx] = worker.output
+                if timings is not None:
+                    timings.append((worker.suite.name, worker.suite.path, max(0.0, now - worker.started)))
         if worker_failure is not None and failure is None:
             failure = worker_failure
     return failure, total_bytes
@@ -1066,7 +1152,7 @@ def _cleanup_parallel_failure(active, completed, parallel_indices, next_pos, fai
             flush_pending_on_failure(completed, parallel_indices, next_pos, failure, exc)
 
 
-def run_parallel_tests(supervisor, jobs):
+def run_parallel_tests(supervisor, jobs, *, timings=None):
     for entry in SUITES:
         file_required(entry.path)
     python = tool_required('python3', SYSTEM_PATH)
@@ -1087,7 +1173,7 @@ def run_parallel_tests(supervisor, jobs):
             while pending and len(active) < jobs:
                 idx = pending.popleft()
                 active[idx] = spawn_worker(python, script_path, idx, env, supervisor)
-            failure, total_bytes = poll_active_workers(active, completed, total_bytes)
+            failure, total_bytes = poll_active_workers(active, completed, total_bytes, timings=timings)
             if failure is not None:
                 raise CheckError(failure.message, status=failure.status)
             next_pos, freed = flush_ready_logs(completed, parallel_indices, next_pos)
@@ -1098,7 +1184,7 @@ def run_parallel_tests(supervisor, jobs):
         _cleanup_parallel_failure(active, completed, parallel_indices, next_pos, failure, supervisor, exc)
         raise
 
-    run_suites(serial_suites, supervisor)
+    run_suites(serial_suites, supervisor, timings)
 
 
 def validate_scope():
@@ -1106,7 +1192,8 @@ def validate_scope():
     declared = set(SHELL_FILES + PYTHON_FILES)
     scopes = ((ROOT, ''), (ROOT / 'tests', '**/'), (ROOT / 'tools', ''), (ROOT / 'tools/ci', '**/'),
               (ROOT / 'oc_claude', '**/'), (ROOT / 'oc_egress', '**/'), (ROOT / 'oc_google', '**/'),
-              (ROOT / 'oc_openai', '**/'), (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_workflow', '**/'))
+              (ROOT / 'oc_openai', '**/'), (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_remote', '**/'),
+              (ROOT / 'oc_workflow', '**/'))
     for directory, prefix in scopes:
         for pattern in ('*.sh', '*.py'):
             for path in sorted(directory.glob(prefix + pattern)):
@@ -1565,7 +1652,7 @@ def parse_args(argv=None):
             plan.add_argument('--' + flag, type=_plan_sha, action=_OncePlanOption, required=True)
         return plan.parse_args(argv[1:], namespace=argparse.Namespace(phase=PLAN_PHASE))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=('tests', 'quality'))
+    parser.add_argument('phase', choices=('tests', 'quality', 'invariants'))
     parser.add_argument('--jobs', type=positive_jobs, default=None,
                         help=f'parallel worker processes for tests (1..{MAX_WORKERS} or auto)')
     parser.add_argument('--suite', type=suite_index, default=None,
@@ -1586,6 +1673,8 @@ def main():
         return _run_plan(args)
     if args.phase == 'quality':
         return run_supervised(quality)
+    if args.phase == 'invariants':
+        return run_supervised(invariants)
     if args.suite is not None:
         return run_supervised(lambda supervisor: single_suite(supervisor, args.suite))
     return run_supervised(lambda supervisor: tests(supervisor, jobs=args.jobs))

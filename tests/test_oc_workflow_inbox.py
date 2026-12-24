@@ -1642,8 +1642,19 @@ class TestHumanInboxService(unittest.TestCase):
         projected = self.h.inbox.get_item(
             self.h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
         )
-        self.assertTrue(projected["pin_verified"])
-        self.assertEqual(projected["content_digest"], new_content_digest)
+        # Open pre-upgrade rows with forbidden control/BiDi/invisible chars classify as anomaly
+        # (reject-only, approve stripped) while preserving stored SQLite content_digest and scrubbing display fields.
+        self.assertFalse(projected["pin_verified"])
+        self.assertEqual(projected["pin_state"], "anomaly")
+        self.assertEqual(projected["anomaly_reason"], "malformed_pin_input")
+        self.assertFalse(projected["review_ready"])
+        self.assertEqual([a["action_id"] for a in projected["actions"]], ["reject"])
+        with self.h.store.read_conn() as conn:
+            stored_row = conn.execute(
+                "SELECT content_digest FROM human_inbox_items WHERE item_id = ?",
+                (posted.item_id,),
+            ).fetchone()
+        self.assertEqual(stored_row["content_digest"], new_content_digest)
         for forbidden in (
             "\x9b",
             "\x1b",
@@ -1662,12 +1673,69 @@ class TestHumanInboxService(unittest.TestCase):
             self.assertNotIn(forbidden, projected["summary_md"])
         self.assertIn(REDACTED_MARKER, projected["title"])
         self.assertIn(REDACTED_MARKER, projected["summary_md"])
+
+        # Evidence sanitization and Stage-2 redaction on a valid (clean Unicode) open row:
+        clean_title = "PR Bearer tok_abcdef123456 sk-test1234567890"
+        clean_summary = (
+            "Check green ghu_abcdef12345678 ghs_12345678abcdef "
+            "AKIA1234567890AB ASIA1234567890CD AIzaSyFakeKey12345678 "
+            "api_key=fixture_secret_999"
+        )
+        ev["nested"]["note"] = "ok token=inline_secret_value"
+        clean_ev_json = json.dumps(ev, sort_keys=True, separators=(",", ":"))
+        clean_content_digest = compute_content_digest(
+            clean_title, clean_summary, clean_ev_json, str(row["actions_json"])
+        )
+        clean_pin_v2 = compute_review_pin_v2_sha256(
+            {
+                "actions": action_ids,
+                "content_digest": clean_content_digest,
+                "diff_digest": row["diff_digest"],
+                "expected_artifact_digest": row["expected_artifact_digest"],
+                "expected_base_commit_sha": row["expected_base_commit_sha"],
+                "expected_commit_sha": row["expected_commit_sha"],
+                "expected_lane_seq": row["expected_lane_seq"],
+                "expected_repo_id": row["expected_repo_id"],
+                "expected_tree_oid": row["expected_tree_oid"],
+                "item_id": row["item_id"],
+                "item_revision": row["item_revision"],
+                "lane_key": row["lane_key"],
+                "run_id": row["workflow_run_id"],
+                "spec_digest": row["spec_digest"],
+                "step_id": row["step_id"],
+                "target_addr": row["target_addr"],
+                "target_incarnation_id": row["target_incarnation_id"],
+                "total_pages": ev["total_pages"],
+                "workflow_plan_digest": row["workflow_plan_digest"],
+            }
+        )
+        with self.h.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE human_inbox_items
+                   SET title = ?, summary_md = ?, evidence_json = ?,
+                       content_digest = ?, review_pin_v2_sha256 = ?
+                 WHERE item_id = ?
+                """,
+                (clean_title, clean_summary, clean_ev_json, clean_content_digest, clean_pin_v2, posted.item_id),
+            )
+        projected = self.h.inbox.get_item(
+            self.h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
+        )
+        self.assertTrue(projected["pin_verified"])
+        self.assertEqual(projected["content_digest"], clean_content_digest)
         self.assertEqual(projected["evidence"]["authorization"], REDACTED_MARKER)
         self.assertEqual(projected["evidence"]["nested"]["client_secret"], REDACTED_MARKER)
         self.assertNotIn("inline_secret_value", projected["evidence"]["nested"]["note"])
-        self.assertNotIn("\u202e", projected["evidence"]["nested"]["note"])
         self.assertEqual(projected["evidence"]["nested"]["safe_count"], 3)
         ev_serialized = json.dumps(projected["evidence"])
+        # Direct Stage-1 + Stage-2 check on evidence sanitization with BiDi/invisible chars.
+        scrubbed_ev = inbox_mod._sanitize_evidence_value(
+            {"note": "ok \u202e\U000e0100 token=inline_secret_value"}
+        )
+        self.assertNotIn("\u202e", scrubbed_ev["note"])
+        self.assertNotIn("\U000e0100", scrubbed_ev["note"])
+        self.assertNotIn("inline_secret_value", scrubbed_ev["note"])
         for leaked_key_secret in (
             "ghp_0123456789abcdef",
             "key_secret_12345",
@@ -2217,6 +2285,135 @@ class TestInboxServiceEdges(unittest.TestCase):
                 self.assertRaises(inbox_mod._ResolveReject):
             service._resolve_item_in_tx(tx, actor=actor, session=session, cmd=cmd, note_clean=None, note_digest=None,
                                         precheck=None, decision_now_us=1)
+
+    def test_stored_open_code_review_with_forbidden_unicode_becomes_reject_only_anomaly(self) -> None:
+        # Pre-upgrade open code_review rows containing newly forbidden Unicode (e.g. U+E0100, U+2800,
+        # misplaced joiners) in title, summary_md, evidence_json keys/values, or actions_json keys/values
+        # must downgrade to anomaly (reject-only) without mutating stored content_digest/item_revision,
+        # while closed rows remain readable with intact content_digest.
+        cases = (
+            ("title", "PR \U000e0100 review", None, None, None),
+            ("summary_md", None, "Check \u2800 diff", None, None),
+            ("evidence_key", None, None, ("bad\U000e0100key", "ok"), None),
+            ("evidence_val", None, None, ("note", "bad \U0001f3f3\ufe0f\u200da tail"), None),
+            ("actions_key", None, None, None, ("bad\ufdd0meta", "x")),
+            ("actions_val", None, None, None, ("label", "Approve\U000e0100")),
+        )
+        for label, bad_title, bad_summary, bad_ev, bad_act in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                h = _InboxHarness(Path(td))
+                try:
+                    run_id, _, _, posted = h.start_run_at_human_gate()
+                    with h.store.write_tx() as conn:
+                        row = conn.execute(
+                            """
+                            SELECT i.*, r.workflow_plan_digest, s.spec_digest
+                              FROM human_inbox_items i
+                              JOIN workflow_runs r ON r.run_id = i.workflow_run_id
+                              JOIN workflow_spec_snapshots s
+                                ON s.workflow_plan_digest = r.workflow_plan_digest
+                             WHERE i.item_id = ?
+                            """,
+                            (posted.item_id,),
+                        ).fetchone()
+                        title = bad_title if bad_title is not None else str(row["title"])
+                        summary = bad_summary if bad_summary is not None else str(row["summary_md"])
+                        ev = json.loads(str(row["evidence_json"]))
+                        if bad_ev is not None:
+                            ev[bad_ev[0]] = bad_ev[1]
+                        ev_json = json.dumps(ev, sort_keys=True, separators=(",", ":"))
+                        actions = json.loads(str(row["actions_json"]))
+                        if bad_act is not None:
+                            actions[0][bad_act[0]] = bad_act[1]
+                        act_json = json.dumps(actions, sort_keys=True, separators=(",", ":"))
+                        new_content = compute_content_digest(title, summary, ev_json, act_json)
+                        action_ids = [a["action_id"] for a in actions]
+                        new_pin_v2 = compute_review_pin_v2_sha256(
+                            {
+                                "actions": action_ids,
+                                "content_digest": new_content,
+                                "diff_digest": row["diff_digest"],
+                                "expected_artifact_digest": row["expected_artifact_digest"],
+                                "expected_base_commit_sha": row["expected_base_commit_sha"],
+                                "expected_commit_sha": row["expected_commit_sha"],
+                                "expected_lane_seq": row["expected_lane_seq"],
+                                "expected_repo_id": row["expected_repo_id"],
+                                "expected_tree_oid": row["expected_tree_oid"],
+                                "item_id": row["item_id"],
+                                "item_revision": row["item_revision"],
+                                "lane_key": row["lane_key"],
+                                "run_id": row["workflow_run_id"],
+                                "spec_digest": row["spec_digest"],
+                                "step_id": row["step_id"],
+                                "target_addr": row["target_addr"],
+                                "target_incarnation_id": row["target_incarnation_id"],
+                                "total_pages": ev["total_pages"],
+                                "workflow_plan_digest": row["workflow_plan_digest"],
+                            }
+                        )
+                        conn.execute(
+                            """
+                            UPDATE human_inbox_items
+                               SET title = ?, summary_md = ?, evidence_json = ?, actions_json = ?,
+                                   content_digest = ?, review_pin_v2_sha256 = ?
+                             WHERE item_id = ?
+                            """,
+                            (title, summary, ev_json, act_json, new_content, new_pin_v2, posted.item_id),
+                        )
+
+                    projected = h.inbox.get_item(
+                        h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
+                    )
+                    self.assertEqual(projected["pin_state"], "anomaly")
+                    self.assertEqual(projected["anomaly_reason"], "malformed_pin_input")
+                    self.assertFalse(projected["review_ready"])
+                    self.assertFalse(projected["pin_verified"])
+                    self.assertEqual([a["action_id"] for a in projected["actions"]], ["reject"])
+                    self.assertEqual(projected["item_revision"], 1)
+                    with h.store.read_conn() as conn:
+                        stored = conn.execute(
+                            "SELECT content_digest, item_revision FROM human_inbox_items WHERE item_id = ?",
+                            (posted.item_id,),
+                        ).fetchone()
+                    self.assertEqual(stored["content_digest"], new_content)
+                    self.assertEqual(stored["item_revision"], 1)
+
+                    # Approve is refused; reject via AnomalyPinAssertion succeeds and keeps stored content_digest intact.
+                    anomaly_pins = AnomalyPinAssertion(
+                        displayed_item_revision=1,
+                        displayed_content_digest=projected["content_digest"],
+                        pin_state="anomaly",
+                    )
+                    with self.assertRaises(InboxResolveError) as exc_app:
+                        h.inbox.resolve_item(
+                            h.operator_dash,
+                            h.session,
+                            InboxResolveCommand(
+                                item_id=posted.item_id,
+                                owner_scope=f"run:{run_id}",
+                                action_id="approve",
+                                pins=anomaly_pins,
+                            ),
+                        )
+                    self.assertEqual(exc_app.exception.code, ERR_INVALID_ACTION_FOR_REVISION)
+
+                    h.inbox.resolve_item(
+                        h.operator_dash,
+                        h.session,
+                        InboxResolveCommand(
+                            item_id=posted.item_id,
+                            owner_scope=f"run:{run_id}",
+                            action_id="reject",
+                            pins=anomaly_pins,
+                        ),
+                    )
+                    closed = h.inbox.get_item(
+                        h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted.item_id
+                    )
+                    self.assertEqual(closed["db_status"], "resolved")
+                    self.assertEqual(closed["content_digest"], new_content)
+                finally:
+                    h.close()
 
     def test_rejected_audits_and_spool_hashing_fail_quiet(self) -> None:
         service = self.h.inbox

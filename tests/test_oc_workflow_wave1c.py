@@ -2188,16 +2188,34 @@ class TestWave1CReviewRegressions(unittest.TestCase):
                 self.assertEqual(ctx.exception.field, fld)
                 self.assertEqual(ctx.exception.reason, "forbidden_char")
 
-        # 2. The 4 joiners + LF/TAB in brief MUST PASS
-        joiners = "\u200c\u200d\ufe0e\ufe0f"
+        # 2. Contextual joiners + closed 8-base FE0F+200D + LF/TAB in brief MUST PASS,
+        #    while misplaced / chained joiners MUST FAIL with forbidden_char.
+        valid_title = "می\u200cخواهم \U0001f468\u200d\U0001f469\u200d\U0001f467 \u26a0\ufe0f \U0001f3f3\ufe0f\u200d\U0001f308"
+        valid_brief = "line1\t\u2764\ufe0f\n\U0001f469\u200d\u2764\ufe0f\u200d\U0001f468 line2"
         ok = validate_start_inputs_wire(
             {
                 **_make_params(),
-                "task_title": f"ok{joiners}title",
-                "task_brief_md": f"line1\t{joiners}\nline2",
+                "task_title": valid_title,
+                "task_brief_md": valid_brief,
             }
         )
-        self.assertEqual(ok["task_title"], f"ok{joiners}title")
+        self.assertEqual(ok["task_title"], valid_title)
+        self.assertEqual(ok["task_brief_md"], valid_brief)
+        for bad_joiner in (
+            "ok\u200c\u200d\ufe0e\ufe0ftitle",
+            "a\u200db",
+            "a\ufe0fb",
+            "\u26a0\ufe0f\u200d\U0001f308",
+            "\U0001f3f3\ufe0f\u200da",
+            "ship\U000e0100it",
+            "ship\u2800it",
+        ):
+            for fld in ("task_title", "task_brief_md"):
+                with self.assertRaises(DashboardWireError) as ctx_j:
+                    validate_start_inputs_wire({**_make_params(), fld: bad_joiner})
+                self.assertEqual(ctx_j.exception.code, ERR_START_INPUTS_INVALID)
+                self.assertEqual(ctx_j.exception.field, fld)
+                self.assertEqual(ctx_j.exception.reason, "forbidden_char")
 
         # 3. Closed blank list (NBSP, ideographic space) -> START_INPUTS_INVALID reason=blank
         for blank_val in ("\u00a0" * 5, "\u3000" * 3, "   "):

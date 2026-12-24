@@ -1313,12 +1313,20 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
         }
 
     def test_wave2b_allowlists_and_forbidden_ranges_match_oc_workflow(self):
+        from pathlib import Path
+        import sys
+
         from oc_workflow import canonical as wf_canonical
         from oc_workflow.ports import (
             OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS,
             SUPERVISION_METERED_EFFECTS,
             WAVE1_ALLOWED_EFFECTS,
         )
+
+        spike_dir = str(Path(__file__).resolve().parent.parent / "docs/prds/spikes/m")
+        if spike_dir not in sys.path:
+            sys.path.insert(0, spike_dir)
+        import oc_address
 
         self.assertEqual(oc_controller._WAVE1_ALLOWED_EFFECTS, WAVE1_ALLOWED_EFFECTS)
         self.assertEqual(
@@ -1329,6 +1337,138 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             oc_controller._DISPLAY_FORBIDDEN_CODEPOINT_RANGES,
             wf_canonical._FORBIDDEN_CODEPOINT_RANGES,
         )
+        self.assertEqual(
+            oc_controller._DISPLAY_FORBIDDEN_CODEPOINT_RANGES,
+            oc_address._FREE_TEXT_FORBIDDEN_CODEPOINT_RANGES,
+        )
+        self.assertEqual(
+            oc_controller._DISPLAY_BLANK_CODEPOINTS,
+            wf_canonical.CONTRACT_BLANK_CODEPOINTS,
+        )
+        self.assertEqual(
+            oc_controller._DISPLAY_BLANK_CODEPOINTS,
+            oc_address._FREE_TEXT_BLANK_CODEPOINTS,
+        )
+        self.assertEqual(
+            oc_controller._DISPLAY_EMOJI_ZWJ_VS16_BASES,
+            wf_canonical._EMOJI_ZWJ_VS16_BASES,
+        )
+        self.assertEqual(
+            oc_controller._DISPLAY_EMOJI_ZWJ_VS16_BASES,
+            oc_address._FREE_TEXT_EMOJI_ZWJ_VS16_BASES,
+        )
+        self.assertEqual(
+            wf_canonical._EMOJI_ZWJ_VS16_BASES,
+            frozenset({0x26D3, 0x26F9, 0x2764, 0x1F3CB, 0x1F3CC, 0x1F3F3, 0x1F441, 0x1F575}),
+        )
+
+        # Total sanitise set = 32 C0 controls + 6,339 non-C0 code points = 6,371.
+        non_c0_count = sum(hi - lo + 1 for lo, hi in wf_canonical._FORBIDDEN_CODEPOINT_RANGES)
+        self.assertEqual(non_c0_count, 6339)
+        self.assertEqual(non_c0_count + 32, 6371)
+
+        # Direct parity against unchanged unicode-policy.json blank, joiners, and reject lists.
+        policy_path = (
+            Path(__file__).resolve().parent.parent
+            / "apps/dashboard/src/lib/contract/schema/unicode-policy.json"
+        )
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+
+        def _expand(entries: list[dict[str, str]]) -> frozenset[int]:
+            cps: set[int] = set()
+            for entry in entries:
+                lo = int(entry["from"][2:], 16)
+                hi = int(entry["to"][2:], 16)
+                cps.update(range(lo, hi + 1))
+            return frozenset(cps)
+
+        self.assertEqual(_expand(policy["blank"]), wf_canonical.CONTRACT_BLANK_CODEPOINTS)
+        self.assertEqual(_expand(policy["joiners"]), wf_canonical._CONTEXTUAL_JOINERS)
+        json_reject = _expand(policy["reject"])
+        for cp in json_reject:
+            self.assertTrue(oc_address.has_forbidden_control_or_bidi(chr(cp)), hex(cp))
+        # Narrow reject list excludes newly added free-text-only invisibles like U+E0100 and U+2800.
+        self.assertFalse(oc_address.has_forbidden_control_or_bidi("\U000e0100"))
+        self.assertFalse(oc_address.has_forbidden_control_or_bidi("\u2800"))
+
+        # Newly added invisible/format/noncharacter ranges are forbidden across all Python modules.
+        newly_forbidden = (
+            0x034F, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180F,
+            0x2065, 0x206A, 0x206F, 0x2800, 0xFDD0, 0xFDEF,
+            0xFFF0, 0xFFFB, 0xFFFE, 0xFFFF, 0x13430, 0x1343F,
+            0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A,
+            0x1FFFE, 0x1FFFF, 0x2FFFE, 0xE0000, 0xE0100, 0xE01EF, 0xE0FFF,
+            0xEFFFE, 0xFFFFE, 0x10FFFE, 0x10FFFF,
+        )
+        for cp in newly_forbidden:
+            sample = f"ok{chr(cp)}ok"
+            self.assertTrue(oc_controller._has_forbidden_display_char(sample), hex(cp))
+            self.assertTrue(wf_canonical.has_forbidden_text(sample), hex(cp))
+            self.assertTrue(oc_address.has_forbidden_free_text(sample), hex(cp))
+
+        # Visible script signs remain allowed across all Python modules.
+        visible_script_signs = (
+            0x0600, 0x0605, 0x06DD, 0x070F, 0x0890, 0x0891, 0x08E2, 0x110BD, 0x110CD,
+        )
+        for cp in visible_script_signs:
+            sample = f"ok{chr(cp)}ok"
+            self.assertFalse(oc_controller._has_forbidden_display_char(sample), hex(cp))
+            self.assertFalse(wf_canonical.has_forbidden_text(sample), hex(cp))
+            self.assertFalse(oc_address.has_forbidden_free_text(sample), hex(cp))
+
+    def test_display_unicode_contextual_joiner_and_emoji_rules(self):
+        check = oc_controller._has_forbidden_display_char
+        # C0 controls: only LF allowed in display text; NUL, TAB, CR rejected.
+        self.assertFalse(check("line1\nline2"))
+        for bad_c0 in ("\x00", "\t", "\r", "\x1b"):
+            self.assertTrue(check(f"a{bad_c0}b"), repr(bad_c0))
+
+        # Valid contextual joiners, variation selectors, and all 8 closed FE0F+200D bases.
+        valid_samples = [
+            "می\u200cخواهم",
+            "\U0001f468\u200d\U0001f469\u200d\U0001f467",
+            "\u26a0\ufe0f check",
+            "\u2764\ufe0f",
+            "\u26a0\ufe0e",
+            *(
+                f"{chr(base)}\ufe0f\u200d\U0001f308"
+                for base in sorted(oc_controller._DISPLAY_EMOJI_ZWJ_VS16_BASES)
+            ),
+            "\U0001f469\u200d\u2764\ufe0f\u200d\U0001f468",
+        ]
+        for text in valid_samples:
+            self.assertFalse(check(text), repr(text))
+
+        # Rejected misplaced, chained, or disallowed-neighbor joiners and selectors.
+        invalid_samples = [
+            "\u200c",
+            "\u200d",
+            "\ufe0e",
+            "\ufe0f",
+            "a\u200cb",
+            "a\u200db",
+            "a\ufe0eb",
+            "a\ufe0fb",
+            "\u0645\u200c ",
+            " \u200c\u0645",
+            "\ufffd\u200d\U0001f469",
+            "\U0001f468\u200d\ufffd",
+            "\U0001f468\u200d\u00a0",
+            "\U0001f468\u200d\u200d\U0001f469",
+            "\U0001f468\ufe0f\ufe0f",
+            "\u26a0\ufe0e\u200d\U0001f308",
+            "\U0001f3f3\ufe0e\u200d\U0001f308",
+            "\U0001f3f3\ufe0f\u200c\U0001f308",
+            "\u26a0\ufe0f\u200d\U0001f308",
+            "\U0001f3f3\ufe0f\u200d",
+            "\U0001f3f3\ufe0f\u200da",
+            "\U0001f3f3\ufe0f\u200d\ufffd",
+            "\U0001f3f3\ufe0f\u200d\u2800",
+            "\u2800\ufe0f",
+            "\ufffd\ufe0f",
+        ]
+        for text in invalid_samples:
+            self.assertTrue(check(text), repr(text))
 
     def test_wave2b_wave1_rejects_supervision_effect_smuggling(self):
         sample_box = [(1_000, 1_750_000_000_000, 1_000)]

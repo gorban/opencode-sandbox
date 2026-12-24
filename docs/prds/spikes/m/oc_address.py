@@ -36,6 +36,39 @@ _BIDI_CODEPOINTS: frozenset[int] = frozenset(
     list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A)) + [0x200E, 0x200F, 0x061C]
 )
 
+_FREE_TEXT_FORBIDDEN_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = tuple(
+    sorted(
+        (
+            (0x007F, 0x009F), (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C),
+            (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200B),
+            (0x200E, 0x200F), (0x2028, 0x202E), (0x2060, 0x206F), (0x2800, 0x2800),
+            (0x3164, 0x3164), (0xD800, 0xDFFF), (0xFDD0, 0xFDEF), (0xFE00, 0xFE0D),
+            (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFFB),
+            (0x13430, 0x1343F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+            *(((plane << 16) | 0xFFFE, (plane << 16) | 0xFFFF) for plane in range(17)),
+        )
+    )
+)
+_FREE_TEXT_BLANK_CODEPOINTS: frozenset[int] = frozenset(
+    {
+        0x0009,
+        0x000A,
+        0x0020,
+        0x00A0,
+        0x1680,
+        *range(0x2000, 0x200B),
+        0x202F,
+        0x205F,
+        0x3000,
+    }
+)
+_FREE_TEXT_ZWJ_JOINERS: frozenset[int] = frozenset({0x200C, 0x200D})
+_FREE_TEXT_VS_SELECTORS: frozenset[int] = frozenset({0xFE0E, 0xFE0F})
+_FREE_TEXT_CONTEXTUAL_JOINERS: frozenset[int] = _FREE_TEXT_ZWJ_JOINERS | _FREE_TEXT_VS_SELECTORS
+_FREE_TEXT_EMOJI_ZWJ_VS16_BASES: frozenset[int] = frozenset(
+    {0x26D3, 0x26F9, 0x2764, 0x1F3CB, 0x1F3CC, 0x1F3F3, 0x1F441, 0x1F575}
+)
+
 
 class AddressError(ValueError):
     """Raised when a sandbox, worker, peer, thread, or message-kind token is invalid."""
@@ -53,6 +86,99 @@ def has_forbidden_control_or_bidi(text: str) -> bool:
         ):
             return True
     return False
+
+
+def _is_forbidden_free_text_codepoint(code: int, *, allow_newlines: bool) -> bool:
+    if code < 0x20:
+        return not (allow_newlines and code in (0x09, 0x0A))
+    return any(lo <= code <= hi for lo, hi in _FREE_TEXT_FORBIDDEN_CODEPOINT_RANGES)
+
+
+def _is_disallowed_free_text_neighbor(code: int, *, allow_newlines: bool) -> bool:
+    return (
+        code <= 0x7F
+        or code == 0xFFFD
+        or code in _FREE_TEXT_BLANK_CODEPOINTS
+        or code in _FREE_TEXT_CONTEXTUAL_JOINERS
+        or _is_forbidden_free_text_codepoint(code, allow_newlines=allow_newlines)
+    )
+
+
+def _is_allowed_free_text_emoji_pair(
+    codes: list[int], idx: int, *, allow_newlines: bool
+) -> bool:
+    return (
+        idx > 0
+        and idx + 2 < len(codes)
+        and codes[idx] == 0xFE0F
+        and codes[idx + 1] == 0x200D
+        and codes[idx - 1] in _FREE_TEXT_EMOJI_ZWJ_VS16_BASES
+        and not _is_disallowed_free_text_neighbor(codes[idx + 2], allow_newlines=allow_newlines)
+    )
+
+
+def _is_free_text_contextual_allowed(
+    codes: list[int], idx: int, *, allow_newlines: bool
+) -> bool:
+    if codes[idx] in _FREE_TEXT_ZWJ_JOINERS:
+        if idx > 0 and _is_allowed_free_text_emoji_pair(
+            codes, idx - 1, allow_newlines=allow_newlines
+        ):
+            return True
+        return (
+            idx > 0
+            and idx + 1 < len(codes)
+            and not _is_disallowed_free_text_neighbor(codes[idx - 1], allow_newlines=allow_newlines)
+            and not _is_disallowed_free_text_neighbor(codes[idx + 1], allow_newlines=allow_newlines)
+        )
+    if _is_allowed_free_text_emoji_pair(codes, idx, allow_newlines=allow_newlines):
+        return True
+    if idx == 0 or _is_disallowed_free_text_neighbor(
+        codes[idx - 1], allow_newlines=allow_newlines
+    ):
+        return False
+    return idx + 1 >= len(codes) or codes[idx + 1] not in _FREE_TEXT_CONTEXTUAL_JOINERS
+
+
+def _is_free_text_forbidden_at(codes: list[int], idx: int, *, allow_newlines: bool) -> bool:
+    code = codes[idx]
+    if _is_forbidden_free_text_codepoint(code, allow_newlines=allow_newlines):
+        return True
+    if code in _FREE_TEXT_CONTEXTUAL_JOINERS:
+        return not _is_free_text_contextual_allowed(codes, idx, allow_newlines=allow_newlines)
+    return False
+
+
+def has_forbidden_free_text(text: str, *, allow_newlines: bool = False) -> bool:
+    """Return True if free text violates the expanded invisible/control/joiner policy."""
+    codes = [ord(ch) for ch in text]
+    return any(
+        _is_free_text_forbidden_at(codes, idx, allow_newlines=allow_newlines)
+        for idx in range(len(codes))
+    )
+
+
+def check_no_forbidden_free_text(
+    value: object, label: str, *, allow_newlines: bool = False
+) -> str:
+    """Ensure free text is a str conforming to the expanded invisible/control/joiner policy."""
+    if not isinstance(value, str):
+        raise AddressError(f"{label} must be a string")
+    if has_forbidden_free_text(value, allow_newlines=allow_newlines):
+        raise AddressError(f"{label} contains forbidden invisible, control, or joiner characters")
+    return value
+
+
+def sanitise_free_text(
+    text: str, *, allow_newlines: bool = False, replacement: str = ""
+) -> str:
+    """Idempotently strip or replace forbidden invisible/control/joiner characters in free text."""
+    source = text.replace("\r\n", "\n") if allow_newlines else text
+    codes = [ord(ch) for ch in source]
+    return "".join(
+        replacement if _is_free_text_forbidden_at(codes, idx, allow_newlines=allow_newlines) else ch
+        for idx, ch in enumerate(source)
+    )
 
 
 def check_no_control_or_bidi(value: object, label: str) -> str:
