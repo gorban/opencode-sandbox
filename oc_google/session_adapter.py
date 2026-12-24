@@ -1,19 +1,20 @@
-"""Production Google ACP text-only session adapter for the multi-provider sandbox launcher."""
+"""Production Google ACP session adapter with sandbox tool support for the multi-provider launcher."""
 
+from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import select
 import socket
 import ssl
-import stat
 import threading
 import time
 
@@ -22,7 +23,6 @@ from oc_openai.connection_state import decode_json
 from oc_openai.session_adapter import OpenAISessionAdapter, _SlotReleaseGate
 from oc_openai.session_broker import SessionBroker, SessionPolicy, _SessionJob, _build_relay_args
 from oc_openai.session_protocol import (
-    MAX_INPUT_ITEMS,
     MAX_INTERACTIVE_BODY,
     MAX_INTERACTIVE_HEADER,
     RequestRefused,
@@ -63,15 +63,33 @@ from oc_providers.ordinary_holds import (
 from .live_acp_client import (
     AcpAuthExpiredError,
     AcpToolFaultError,
+    AcpTurnDriver,
+    AcpUpstreamError,
     LiveAcpClient,
     LiveAcpError,
     LiveAcpTurnResult,
 )
-from .metadata_destination import MetadataDestinationError, MetadataRoute, exchange, exchange_inference_sse
+from .mcp_bridge import (
+    McpBridgeFault,
+    McpToolSpec,
+    PendingMcpCall,
+    VirtualMcpBridgeServer,
+    canonicalize_mcp_args,
+    strip_agy_injected_args,
+)
+from .metadata_destination import (
+    InferenceForwardReceipt,
+    MetadataDestinationError,
+    MetadataRoute,
+    exchange,
+    exchange_inference_sse,
+    extract_sse_decoded_strings,
+)
 from .metadata_ingress import (
     InferenceGateState,
     MetadataIngressError,
     TurnPermit,
+    contains_secret_canary,
     read_inference_request,
     validate_inference_request_body,
 )
@@ -82,8 +100,25 @@ from .native_service import _run_service, read_host_cgroup
 from .registration import Phase, RegistrationBusy, RegistrationJournal, RegistrationUnavailable
 
 
-_MAX_NEWEST_MESSAGE_BYTES = 65_536
+_MAX_NEWEST_MESSAGE_BYTES = 262_144
 _MAX_COMBINED_PROMPT_BYTES = 393_216
+_MAX_INSTRUCTIONS_BYTES = 65_536
+_MAX_TOOL_OUTPUT_BYTES = 262_144
+_MAX_INPUT_ITEMS_TOOLS = 4_096
+_MAX_SCAN_DEPTH = 32
+_MAX_SCAN_NODES = 65_536
+_MAX_TOOLS = 128
+_MAX_TOOL_DESC_BYTES = 8_192
+_MAX_SCHEMA_DEPTH = 16
+_MAX_SCHEMA_NODES = 2_048
+_MAX_SCHEMA_BYTES_PER_TOOL = 32_768
+_MAX_SCHEMA_BYTES_TOTAL = 196_608
+_MAX_TOOL_ROUNDS_PER_TURN = 200
+_MAX_INTERNAL_ERROR_RETRIES_PER_STEP = 4
+_SUSPENDED_TOOL_TIMEOUT_S = 600.0
+_CANCEL_DRAIN_TIMEOUT_S = 2.0
+_MCP_PORT_WAIT_S = 5.0
+_MAX_CALLS_PER_BATCH = 16
 _MAX_WAIT_QUEUE = 3
 _TURN_QUEUE_WAIT_S = 60.0
 _TURN_DEADLINE_S = 180.0
@@ -91,7 +126,12 @@ _DEFAULT_IDLE_REAP_S = 900.0
 _MAX_CONSECUTIVE_TOOL_FAULTS = 3
 _MAX_OUTPUT_TOKENS = 65_535
 _SERVER_OVERHEAD_TOKENS = 16_384
+_MCP_MAX_OUTPUT_BYTES = 262_144
 _FIXED_INSTRUCTIONS = "You are answering a text-only turn in OpenCode; tools are disabled for this model."
+_TOOLS_ENABLED_INSTRUCTIONS = (
+    "You are answering a turn in OpenCode. "
+    "Use only the provided OpenCode tools when you need to inspect or change the workspace."
+)
 _CURRENT_USER_PREFIX = "[OC_CURRENT_USER_MESSAGE]\n"
 _SHORTENED_HEADER = "[Note: Some older prior tool outputs were shortened to fit the prompt size limit.]\n"
 _HEADER_DELIM = b"\r\n\r\n"
@@ -103,17 +143,47 @@ _REQUEST_ALLOWED_KEYS = frozenset({
     "max_output_tokens", "reasoning", "text", "temperature", "top_p", "truncation",
     "include", "store", "stream", "prompt_cache_key",
 })
+_TOOL_DEF_ALLOWED_KEYS = frozenset({"type", "name", "description", "parameters", "strict"})
+_RESERVED_TOOL_PREFIXES = ("antigravity_", "google_", "fs_", "terminal_", "oc_internal_", "mcp_oc_")
+_RESERVED_TOOL_NAMES = frozenset({"list_resources", "read_resource", "call_mcp_tool"})
+_RESOURCE_TOOL_NAMES = frozenset({"list_resources", "read_resource"})
+_FORBIDDEN_SCHEMA_KEYS = frozenset({"$id", "$dynamicRef", "$recursiveRef", "$vocabulary"})
+_FORBIDDEN_PROP_KEYS = frozenset({"toolAction", "toolSummary"})
+_SESSION_BINDING_HEADERS = (
+    b"x-opencode-session",
+    b"x-opencode-session-id",
+    b"x-session-id",
+    b"x-session-affinity",
+)
 _CONNECT_RE = re.compile(rb"CONNECT ([a-z0-9.-]+):443 HTTP/1\.1\r\nHost: \1:443\r\n\r\n\Z")
+_HTTP_HEADER_NAME_RE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+_HTTP_HEADER_VALUE_RE = re.compile(rb"[\t \x21-\x7e]*\Z")
+_SESSION_HEADER_VALUE_RE = re.compile(r"[\x20-\x7e]{0,256}\Z", re.ASCII)
+_TOOL_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\Z", re.ASCII)
+_CALL_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z", re.ASCII)
+_LIFELINE_PORT_RE = re.compile(rb"([1-9]\d{3,4})\n\Z")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_SCRUB_PATH_RE = re.compile(r"/run/oc-(?:proof|native|transport)(?:/[^\s\"'`<>)}\]]*)?")
+_ERR_INVALID_REQUEST = "invalid_request"
+_ERR_INVALID_TOOLS = "invalid_tools"
+_ERR_INVALID_TOOL_CHOICE = "invalid_tool_choice"
+_ERR_INVALID_INPUT = "invalid_input"
+_ERR_SLOT_CLOSED = "slot_closed"
+_KEY_FUNCTION_CALL = "function_call"
+_KEY_FUNCTION_CALL_OUTPUT = "function_call_output"
+_KEY_MESSAGE = "message"
+_KEY_COMPLETED = "completed"
+_KEY_MCP_PREFIX = "mcp_oc_"
 
 
 def _is_valid_account_hold_key(value: object) -> bool:
-    return type(value) is str and _HEX64_RE.fullmatch(value) is not None
+    return isinstance(value, str) and type(value) is str and _HEX64_RE.fullmatch(value) is not None
 
 
 @dataclass(frozen=True, slots=True)
 class GoogleProfileSnapshot:
-    """Verified local registration metadata needed to launch one Google text slot."""
+    """Verified local registration metadata needed to launch one Google slot."""
 
     label: str
     generation: str
@@ -121,6 +191,15 @@ class GoogleProfileSnapshot:
     models: tuple[str, ...]
     profile_dir: Path
     account_hold_key: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _TrailingToolOutput:
+    """Validated trailing function_call_output submitted by OpenCode."""
+
+    call_id: str
+    output: str
+    is_error: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +211,45 @@ class _ParsedGoogleRequest:
     history_fingerprint: str = ""
     is_auxiliary: bool = False
     auxiliary_instructions: str = ""
+    instructions_sha256: str = ""
+    bounded_instructions: str = ""
+    session_binding: tuple[str, ...] = ("", "", "", "", "")
+    active_tools: tuple[McpToolSpec, ...] = ()
+    tools_fingerprint: str = ""
+    trailing_tool_output: _TrailingToolOutput | None = None
+
+    @property
+    def tools_active(self) -> bool:
+        return bool(self.active_tools)
+
+
+@dataclass
+class _OpenTurn:
+    """Live suspended Google ACP tool-calling turn bound to one OpenCode conversation."""
+
+    runner: object
+    session_id: str
+    model: str
+    session_binding: tuple[str, ...]
+    instructions_sha256: str
+    tools_fingerprint: str
+    active_tools: tuple[McpToolSpec, ...]
+    prior_items: tuple[dict, ...]
+    turn_items_log: list[dict]
+    driver: object
+    pending_call: PendingMcpCall | None
+    event_queue: queue.Queue
+    rounds_used: int = 0
+    internal_retries_used: int = 0
+    observed_thought_signatures: set[str] = field(default_factory=set)
+    observed_denied_or_unknown_calls: set[tuple[str, str | None]] = field(default_factory=set)
+    step_permit: TurnPermit | None = None
+    sse_receipt: InferenceForwardReceipt | None = None
+    last_activity: float = 0.0
+    history_shortened: bool = False
+    item_seq: int = 0
+    pending_fault: tuple[BaseException, bool] | None = None
+    renew_fn: Callable[[], bool] | None = None
 
 
 class _DefaultLaunchBudget:
@@ -242,6 +360,9 @@ class _LocalClaim:
     claim_id: str = ""
 
 
+_SLASH_COMMAND_TOKEN_RE = re.compile(r"^/[A-Za-z][A-Za-z0-9_:-]*\Z", re.ASCII)
+
+
 def _strip_slash_prefixes(text: str) -> str:
     cur = text
     while True:
@@ -249,6 +370,14 @@ def _strip_slash_prefixes(text: str) -> str:
         if nxt == cur:
             return cur
         cur = nxt
+
+
+def _is_blocked_slash_command(text: str) -> bool:
+    stripped = _strip_slash_prefixes(text)
+    if not stripped.startswith("/"):
+        return False
+    first_token = stripped.split(None, 1)[0]
+    return _SLASH_COMMAND_TOKEN_RE.fullmatch(first_token) is not None
 
 
 def _sanitize_control_chars(text: str) -> str:
@@ -300,65 +429,330 @@ def _parse_header_map(lines: list[bytes]) -> dict[bytes, bytes]:
     headers: dict[bytes, bytes] = {}
     for line in lines:
         name, colon, value = line.partition(b":")
-        key = name.strip().lower()
-        if not colon or key in headers:
-            raise RequestRefused(400, "invalid_request", "Invalid HTTP header.")
-        headers[key] = value.strip()
+        if not colon or not _HTTP_HEADER_NAME_RE.fullmatch(name) or not _HTTP_HEADER_VALUE_RE.fullmatch(value):
+            raise RequestRefused(400, _ERR_INVALID_REQUEST, "Invalid HTTP header.")
+        key = name.lower()
+        if key in headers:
+            raise RequestRefused(400, _ERR_INVALID_REQUEST, "Invalid HTTP header.")
+        headers[key] = value.strip(b" \t")
     return headers
 
 
-def _parse_http_head(raw: bytes, expected_token: str, expected_port: int) -> tuple[str, bytes]:
+def _extract_session_headers(headers: dict[bytes, bytes]) -> tuple[str, ...]:
+    vals: list[str] = []
+    for key in _SESSION_BINDING_HEADERS:
+        raw = headers.get(key)
+        if raw is None:
+            vals.append("")
+            continue
+        text = raw.decode("ascii")
+        if _SESSION_HEADER_VALUE_RE.fullmatch(text) is None:
+            raise RequestRefused(400, _ERR_INVALID_REQUEST, "Invalid session binding header.")
+        vals.append(text)
+    return tuple(vals)
+
+
+def _parse_http_head_with_headers(
+    raw: bytes, expected_token: str, expected_port: int,
+) -> tuple[str, bytes, tuple[str, ...]]:
     head, sep, body = raw.partition(_HEADER_DELIM)
     if not sep or len(head) > MAX_INTERACTIVE_HEADER:
-        raise RequestRefused(400, "invalid_request", "Malformed HTTP request.")
+        raise RequestRefused(400, _ERR_INVALID_REQUEST, "Malformed HTTP request.")
     req_line, *lines = head.split(b"\r\n")
     parts = req_line.split(b" ")
     if len(parts) != 3 or parts[2] != b"HTTP/1.1":
-        raise RequestRefused(400, "invalid_request", "Unsupported HTTP version.")
+        raise RequestRefused(400, _ERR_INVALID_REQUEST, "Unsupported HTTP version.")
     method, target = parts[0], parts[1]
     headers = _parse_header_map(lines)
     expected_host = f"127.0.0.1:{expected_port}".encode("ascii")
     if headers.get(b"host") != expected_host:
         raise RequestRefused(400, "invalid_host", "Unexpected Host header.")
     auth = headers.get(b"authorization", b"")
-    if not auth.startswith(b"Bearer ") or not hmac.compare_digest(auth[7:].decode("ascii", "ignore"), expected_token):
+    if (
+        not expected_token
+        or not expected_token.isascii()
+        or not auth.startswith(b"Bearer ")
+        or not hmac.compare_digest(auth[7:], expected_token.encode("ascii"))
+    ):
         raise RequestRefused(401, "unauthorized", "Invalid worker token.")
     if method == b"GET" and target == b"/v1/models":
-        return "models", b""
+        return "models", b"", ("", "", "", "")
     if method != b"POST" or target != b"/v1/responses":
         raise RequestRefused(404, "not_found", "Unsupported route.")
     if len(body) > MAX_INTERACTIVE_BODY:
         raise RequestRefused(400, "message_too_large", "Request body exceeds 4 MiB limit.")
-    return "responses", body
+    return "responses", body, _extract_session_headers(headers)
+
+
+def _parse_http_head(raw: bytes, expected_token: str, expected_port: int) -> tuple[str, bytes]:
+    route, body, _hdrs = _parse_http_head_with_headers(raw, expected_token, expected_port)
+    return route, body
+
+
+def _sanitize_json_dict(
+    cur: dict, depth: int, stack: list[tuple[object, int, object, object]],
+) -> dict:
+    clean: dict[str, object] = {}
+    for k, v in cur.items():
+        if not isinstance(k, str) or type(k) is not str or _SURROGATE_RE.search(k) is not None:
+            raise RequestRefused(400, "invalid_json", "Invalid JSON object key.")
+        clean[k] = v
+        stack.append((v, depth + 1, clean, k))
+    return clean
+
+
+def _sanitize_json_value(
+    cur: object, depth: int, stack: list[tuple[object, int, object, object]],
+) -> object:
+    if isinstance(cur, str) and type(cur) is str:
+        return _SURROGATE_RE.sub("\ufffd", cur)
+    if isinstance(cur, dict) and type(cur) is dict:
+        return _sanitize_json_dict(cur, depth, stack)
+    if isinstance(cur, list) and type(cur) is list:
+        clean_list = list(cur)
+        for idx, elem in enumerate(clean_list):
+            stack.append((elem, depth + 1, clean_list, idx))
+        return clean_list
+    return cur
+
+
+def _sanitize_responses_json(value: object) -> object:
+    """Iteratively enforce depth/node DoS caps, refuse lone-surrogate keys, replace value surrogates."""
+    box: list[object] = [value]
+    stack: list[tuple[object, int, object, object]] = [(value, 0, box, 0)]
+    nodes = 0
+    while stack:
+        cur, depth, parent, slot = stack.pop()
+        nodes += 1
+        if depth > _MAX_SCAN_DEPTH or nodes > _MAX_SCAN_NODES:
+            raise RequestRefused(400, _ERR_INVALID_REQUEST, "Request JSON exceeded depth or node limit.")
+        parent[slot] = _sanitize_json_value(cur, depth, stack)  # type: ignore[index]
+    return box[0]
+
+
+def _validate_schema_dict(cur: dict, depth: int, stack: list[tuple[object, int]]) -> None:
+    if _FORBIDDEN_SCHEMA_KEYS & cur.keys():
+        raise RequestRefused(400, _ERR_INVALID_TOOLS, "Tool schema contains a forbidden JSON Schema directive.")
+    props = cur.get("properties")
+    if isinstance(props, dict) and type(props) is dict and (_FORBIDDEN_PROP_KEYS & props.keys()):
+        raise RequestRefused(400, _ERR_INVALID_TOOLS, "Tool schema uses a reserved property name.")
+    if "$ref" in cur:
+        ref_val = cur["$ref"]
+        if not isinstance(ref_val, str) or type(ref_val) is not str or not ref_val.startswith("#/"):
+            raise RequestRefused(400, _ERR_INVALID_TOOLS, "External $ref is not allowed in tool schemas.")
+    for val in cur.values():
+        stack.append((val, depth + 1))
+
+
+def _validate_tool_schema(schema: object) -> tuple[dict[str, object], int]:
+    if not isinstance(schema, dict) or type(schema) is not dict:
+        raise RequestRefused(400, _ERR_INVALID_TOOLS, "Tool parameters schema must be a JSON object.")
+    stack: list[tuple[object, int]] = [(schema, 0)]
+    nodes = 0
+    while stack:
+        cur, depth = stack.pop()
+        nodes += 1
+        if depth > _MAX_SCHEMA_DEPTH or nodes > _MAX_SCHEMA_NODES:
+            raise RequestRefused(400, _ERR_INVALID_TOOLS, "Tool schema exceeded depth or node limit.")
+        if isinstance(cur, dict) and type(cur) is dict:
+            _validate_schema_dict(cur, depth, stack)
+        elif isinstance(cur, list) and type(cur) is list:
+            stack.extend((item, depth + 1) for item in cur)
+    encoded_len = len(json.dumps(schema, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    if encoded_len > _MAX_SCHEMA_BYTES_PER_TOOL:
+        raise RequestRefused(400, _ERR_INVALID_TOOLS, "Tool schema exceeds 32 KiB limit.")
+    return schema, encoded_len
+
+
+def _validate_tool_name(name: object, seen: set[str]) -> str:
+    if not isinstance(name, str) or type(name) is not str or _TOOL_NAME_RE.fullmatch(name) is None:
+        raise RequestRefused(400, "invalid_tool_name", "Invalid tool name.")
+    low = name.lower()
+    if low in _RESERVED_TOOL_NAMES or low.startswith(_RESERVED_TOOL_PREFIXES) or name in seen:
+        raise RequestRefused(400, "invalid_tool_name", "Reserved or duplicate tool name.")
+    seen.add(name)
+    return name
+
+
+def _validate_one_tool_spec(raw: object, seen: set[str]) -> tuple[McpToolSpec, int]:
+    if (
+        not isinstance(raw, dict)
+        or type(raw) is not dict
+        or not {"type", "name"} <= raw.keys() <= _TOOL_DEF_ALLOWED_KEYS
+        or raw.get("type") != "function"
+    ):
+        raise RequestRefused(400, _ERR_INVALID_TOOLS, "Invalid tool definition.")
+    name = _validate_tool_name(raw["name"], seen)
+    desc = raw.get("description", "")
+    if not isinstance(desc, str) or type(desc) is not str or len(desc.encode("utf-8")) > _MAX_TOOL_DESC_BYTES:
+        raise RequestRefused(400, _ERR_INVALID_TOOLS, "Invalid tool description.")
+    if "strict" in raw and type(raw["strict"]) is not bool:
+        raise RequestRefused(400, _ERR_INVALID_TOOLS, "Invalid tool strict flag.")
+    params = raw.get("parameters")
+    schema, schema_len = (
+        ({"type": "object", "properties": {}}, 32) if params is None else _validate_tool_schema(params)
+    )
+    return McpToolSpec(name=name, description=_sanitize_control_chars(desc), input_schema=schema), schema_len
+
+
+def _select_active_tools(
+    declared: tuple[McpToolSpec, ...], choice: object,
+) -> tuple[tuple[McpToolSpec, ...], object]:
+    if choice is None or choice == "auto":
+        return declared, "auto"
+    if choice == "none":
+        return (), "none"
+    if choice == "required":
+        if not declared:
+            raise RequestRefused(400, _ERR_INVALID_TOOL_CHOICE, "tool_choice='required' requires declared tools.")
+        return declared, "required"
+    if (
+        isinstance(choice, dict)
+        and type(choice) is dict
+        and choice.keys() == {"type", "name"}
+        and choice.get("type") == "function"
+        and isinstance(choice.get("name"), str)
+        and type(choice.get("name")) is str
+    ):
+        picked = tuple(t for t in declared if t.name == choice["name"])
+        if picked:
+            return picked, {"type": "function", "name": choice["name"]}
+    raise RequestRefused(400, _ERR_INVALID_TOOL_CHOICE, "Unsupported tool_choice.")
+
+
+def _validate_tools_and_choice(
+    obj: dict, *, allow_tools: bool,
+) -> tuple[tuple[McpToolSpec, ...], str]:
+    raw_tools = obj.get("tools")
+    if raw_tools is None:
+        declared: tuple[McpToolSpec, ...] = ()
+    else:
+        if not isinstance(raw_tools, list) or type(raw_tools) is not list or len(raw_tools) > _MAX_TOOLS:
+            raise RequestRefused(400, _ERR_INVALID_TOOLS, "Invalid tools list.")
+        if raw_tools and not allow_tools:
+            raise RequestRefused(400, "tools_disabled_on_slot", "Tools are disabled on this Google slot.")
+        seen: set[str] = set()
+        specs: list[McpToolSpec] = []
+        total_schema_bytes = 0
+        for item in raw_tools:
+            spec, slen = _validate_one_tool_spec(item, seen)
+            total_schema_bytes += slen
+            if total_schema_bytes > _MAX_SCHEMA_BYTES_TOTAL:
+                raise RequestRefused(400, _ERR_INVALID_TOOLS, "Total tool schema size exceeds 192 KiB limit.")
+            specs.append(spec)
+        declared = tuple(specs)
+    active, norm_choice = _select_active_tools(declared, obj.get("tool_choice"))
+    fp_payload = {
+        "choice": norm_choice,
+        "tools": [
+            {"name": t.name, "description": t.description, "parameters": t.input_schema}
+            for t in active
+        ],
+    }
+    tools_fp = hashlib.sha256(
+        json.dumps(fp_payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return active, tools_fp
+
+
+def _items_fingerprint(items: list[dict] | tuple[dict, ...]) -> str:
+    return hashlib.sha256(
+        json.dumps(list(items), separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _bound_opencode_instructions(raw_instructions: str) -> str:
+    if not raw_instructions:
+        return ""
+    sanitized = _sanitize_control_chars(raw_instructions)
+    encoded = sanitized.encode("utf-8")
+    if len(encoded) <= _MAX_INSTRUCTIONS_BYTES:
+        return sanitized
+    suffix = f"\n[OC_INSTRUCTIONS_SHORTENED original_bytes={len(encoded)}]"
+    budget = max(0, _MAX_INSTRUCTIONS_BYTES - len(suffix.encode("utf-8")))
+    return encoded[:budget].decode("utf-8", errors="ignore") + suffix
+
+
+def _parse_trailing_tool_output(newest_raw: dict, prior: list[dict]) -> _TrailingToolOutput:
+    call_id = newest_raw.get("call_id")
+    if not isinstance(call_id, str) or type(call_id) is not str or _CALL_ID_RE.fullmatch(call_id) is None:
+        raise RequestRefused(400, _ERR_INVALID_INPUT, "Invalid function_call_output call_id.")
+    out_raw = newest_raw.get("output", "")
+    text = out_raw if isinstance(out_raw, str) and type(out_raw) is str else _extract_content_text(out_raw)
+    if len(text.encode("utf-8")) > _MAX_TOOL_OUTPUT_BYTES:
+        raise RequestRefused(400, "tool_output_too_large", "Tool output exceeds the 256 KiB limit.")
+    if not any(item["kind"] == _KEY_FUNCTION_CALL and item["call_id"] == call_id for item in prior):
+        raise RequestRefused(400, _ERR_INVALID_INPUT, "Trailing function_call_output has no matching prior function_call.")
+    status = newest_raw.get("status")
+    is_err = (status not in (None, _KEY_COMPLETED)) or (newest_raw.get("is_error") is True)
+    return _TrailingToolOutput(call_id=call_id, output=text, is_error=is_err)
 
 
 def _normalize_prior_item(raw: object) -> dict | None:
     if not isinstance(raw, dict) or type(raw) is not dict:
-        raise RequestRefused(400, "invalid_request", "Invalid input item.")
-    kind = raw.get("type", "message")
+        raise RequestRefused(400, _ERR_INVALID_REQUEST, "Invalid input item.")
+    kind = raw.get("type", _KEY_MESSAGE)
     if kind == "reasoning":
         return None
-    if kind == "message":
+    if kind == _KEY_MESSAGE:
         role = raw.get("role")
         if role not in ("user", "assistant", "developer", "system"):
-            raise RequestRefused(400, "invalid_request", "Invalid message role.")
-        return {"kind": "message", "role": role, "text": _extract_content_text(raw.get("content"))}
-    if kind == "function_call":
+            raise RequestRefused(400, _ERR_INVALID_REQUEST, "Invalid message role.")
+        return {"kind": _KEY_MESSAGE, "role": role, "text": _extract_content_text(raw.get("content"))}
+    if kind == _KEY_FUNCTION_CALL:
         return {
-            "kind": "function_call",
+            "kind": _KEY_FUNCTION_CALL,
             "call_id": str(raw.get("call_id", "")),
             "name": str(raw.get("name", "")),
             "arguments": _sanitize_control_chars(str(raw.get("arguments", ""))),
         }
-    if kind == "function_call_output":
+    if kind == _KEY_FUNCTION_CALL_OUTPUT:
         out = raw.get("output", "")
-        text = out if type(out) is str else _extract_content_text(out)
+        text = out if isinstance(out, str) and type(out) is str else _extract_content_text(out)
         return {
-            "kind": "function_call_output",
+            "kind": _KEY_FUNCTION_CALL_OUTPUT,
             "call_id": str(raw.get("call_id", "")),
             "output": _sanitize_control_chars(text),
         }
     raise RequestRefused(400, "unsupported_input_item", "Unsupported input item type.")
+
+
+def _validate_instructions_and_cache_key(obj: dict) -> tuple[str, str]:
+    raw_ins = obj.get("instructions")
+    if raw_ins is None:
+        instructions = ""
+    elif isinstance(raw_ins, str) and type(raw_ins) is str:
+        instructions = raw_ins
+    else:
+        raise RequestRefused(400, _ERR_INVALID_REQUEST, "Invalid instructions field.")
+    raw_pck = obj.get("prompt_cache_key")
+    if raw_pck is None:
+        pck = ""
+    elif isinstance(raw_pck, str) and type(raw_pck) is str and _SESSION_HEADER_VALUE_RE.fullmatch(raw_pck) is not None:
+        pck = raw_pck
+    else:
+        raise RequestRefused(400, _ERR_INVALID_REQUEST, "Invalid prompt_cache_key.")
+    return instructions, pck
+
+
+def _parse_newest_input_item(newest_raw: object, prior: list[dict]) -> tuple[str, _TrailingToolOutput | None]:
+    if not isinstance(newest_raw, dict) or type(newest_raw) is not dict:
+        raise RequestRefused(400, _ERR_INVALID_INPUT, "Latest input item must be a message or tool output.")
+    newest_kind = newest_raw.get("type", _KEY_MESSAGE)
+    if newest_kind == _KEY_MESSAGE:
+        newest_text = _extract_content_text(newest_raw.get("content"))
+        if _is_blocked_slash_command(newest_text):
+            raise RequestRefused(
+                400,
+                "slash_command_blocked",
+                "Slash commands are blocked on Google turns so native ACP commands cannot run.",
+            )
+        if len(newest_text.encode("utf-8")) > _MAX_NEWEST_MESSAGE_BYTES:
+            raise RequestRefused(400, "message_too_large", "Latest message exceeds the 256 KiB Google limit.")
+        return newest_text, None
+    if newest_kind == _KEY_FUNCTION_CALL_OUTPUT:
+        return "", _parse_trailing_tool_output(newest_raw, prior)
+    raise RequestRefused(400, _ERR_INVALID_INPUT, "Latest input item must be a message or tool output.")
 
 
 def parse_google_responses_request(
@@ -367,64 +761,75 @@ def parse_google_responses_request(
     expected_token: str,
     allowed_models: frozenset[str],
     expected_port: int,
+    allow_tools: bool = True,
 ) -> _ParsedGoogleRequest:
-    """Validate an OpenCode v2.3.0 Responses request for Google text-only turns."""
-    route, body = _parse_http_head(raw, expected_token, expected_port)
+    """Validate an OpenCode Responses request for Google text or sandbox-tool turns."""
+    route, body, header_binding = _parse_http_head_with_headers(raw, expected_token, expected_port)
     if route == "models":
         return _ParsedGoogleRequest(route="models")
     try:
-        obj = decode_json(body.decode("utf-8"))
+        decoded = decode_json(body.decode("utf-8"))
     except (ValueError, RecursionError):
         raise RequestRefused(400, "invalid_json", "Invalid JSON request body.") from None
-    if type(obj) is not dict or not obj.keys() <= _REQUEST_ALLOWED_KEYS:
-        raise RequestRefused(400, "invalid_request", "Unexpected request fields.")
+    obj = _sanitize_responses_json(decoded)
+    if not isinstance(obj, dict) or type(obj) is not dict or not _REQUEST_ALLOWED_KEYS.issuperset(obj):
+        raise RequestRefused(400, _ERR_INVALID_REQUEST, "Unexpected request fields.")
     model = obj.get("model")
-    if type(model) is not str or model not in allowed_models:
+    if not isinstance(model, str) or type(model) is not str or model not in allowed_models:
         raise RequestRefused(400, "unknown_model", "Requested model is not available on this Google slot.")
+    raw_instructions, cache_key = _validate_instructions_and_cache_key(obj)
+    active_tools, tools_fp = _validate_tools_and_choice(obj, allow_tools=allow_tools)
     items = obj.get("input")
-    if type(items) is not list or not 1 <= len(items) <= MAX_INPUT_ITEMS:
-        raise RequestRefused(400, "invalid_input", "Request input must contain 1..512 items.")
-    newest_raw = items[-1]
-    if type(newest_raw) is not dict or newest_raw.get("type", "message") != "message":
-        raise RequestRefused(400, "invalid_input", "Latest input item must be a message.")
-    newest_text = _extract_content_text(newest_raw.get("content"))
-    if _strip_slash_prefixes(newest_text).startswith("/"):
-        raise RequestRefused(
-            400,
-            "slash_command_blocked",
-            "Slash commands are blocked on Google text turns so native ACP commands cannot run.",
-        )
-    if len(newest_text.encode("utf-8")) > _MAX_NEWEST_MESSAGE_BYTES:
-        raise RequestRefused(400, "message_too_large", "Latest message exceeds the 64 KiB Google text limit.")
+    if not isinstance(items, list) or type(items) is not list or not 1 <= len(items) <= _MAX_INPUT_ITEMS_TOOLS:
+        raise RequestRefused(400, _ERR_INVALID_INPUT, "Request input must contain 1..4096 items.")
     prior = [norm for item in items[:-1] if (norm := _normalize_prior_item(item)) is not None]
-    fingerprint = hashlib.sha256(
-        json.dumps(prior, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
-    raw_instructions = obj.get("instructions") if type(obj.get("instructions")) is str else ""
-    is_aux = _is_auxiliary_turn(obj, raw_instructions, items)
+    newest_text, trailing_out = _parse_newest_input_item(items[-1], prior)
+    is_aux = _is_auxiliary_turn(obj, raw_instructions, items) and trailing_out is None
+    ins_sha = hashlib.sha256(raw_instructions.encode("utf-8")).hexdigest()
+    bounded_ins = _bound_opencode_instructions(raw_instructions) if (active_tools and not is_aux) else ""
     return _ParsedGoogleRequest(
         route="responses",
         model=model,
         newest_text=newest_text,
         prior_items=tuple(prior),
-        history_fingerprint=fingerprint,
+        history_fingerprint=_items_fingerprint(prior),
         is_auxiliary=is_aux,
         auxiliary_instructions=raw_instructions[:2048] if is_aux else "",
+        instructions_sha256=ins_sha,
+        bounded_instructions=bounded_ins,
+        session_binding=(*header_binding, cache_key),
+        active_tools=active_tools,
+        tools_fingerprint=tools_fp,
+        trailing_tool_output=trailing_out,
     )
 
 
 def _format_prior_entry(entry: dict) -> str:
     kind = entry["kind"]
-    if kind == "message":
+    if kind == _KEY_MESSAGE:
         role_map = {"user": "User", "assistant": "Assistant", "developer": "Context", "system": "Context"}
         return f"[{role_map[entry['role']]}]: {entry['text']}"
-    if kind == "function_call":
+    if kind == _KEY_FUNCTION_CALL:
         return f"[Prior tool call ({entry['name']}, id={entry['call_id']})]: {entry['arguments']}"
     return f"[Prior tool result (id={entry['call_id']})]: {entry['output']}"
 
 
-def _render_full_prompt(prior: list[dict], newest_text: str, *, header_note: str, instructions: str) -> str:
+def _render_full_prompt(
+    prior: list[dict],
+    newest_text: str,
+    *,
+    header_note: str,
+    instructions: str,
+    sandbox_instructions: str = "",
+    current_label: str = "[Current message]\n",
+) -> str:
     parts: list[str] = [_CURRENT_USER_PREFIX, instructions, "\n"]
+    if sandbox_instructions:
+        parts.extend((
+            "[Sandbox instructions from OpenCode]\n",
+            sandbox_instructions,
+            "\n[/Sandbox instructions from OpenCode]\n",
+        ))
     if header_note:
         parts.append(header_note)
     if prior:
@@ -432,19 +837,19 @@ def _render_full_prompt(prior: list[dict], newest_text: str, *, header_note: str
         for entry in prior:
             parts.append(_format_prior_entry(entry))
             parts.append("\n")
-    parts.append("[Current message]\n")
+    parts.append(current_label)
     parts.append(newest_text)
     return "".join(parts)
 
 
-def _shorten_field(items: list[dict], kind: str, field_name: str, overflow: int) -> tuple[int, bool]:
+def _shorten_field(items: list[dict], kind: str, field_name: str, overflow: int) -> tuple[int, int]:
     candidates = [
         (len(item[field_name].encode("utf-8")), idx)
         for idx, item in enumerate(items)
         if item["kind"] == kind
     ]
     candidates.sort(key=lambda pair: (-pair[0], pair[1]))
-    shortened = False
+    count = 0
     for size, idx in candidates:
         if overflow <= 0:
             break
@@ -453,29 +858,83 @@ def _shorten_field(items: list[dict], kind: str, field_name: str, overflow: int)
             continue
         items[idx] = {**items[idx], field_name: marker}
         overflow -= size - len(marker)
-        shortened = True
-    return overflow, shortened
+        count += 1
+    return overflow, count
+
+
+def _drop_oldest_prior_items(
+    prior: list[dict], overflow: int, *, preserve_tail: int,
+) -> tuple[list[dict], int]:
+    dropped = 0
+    while overflow > 0 and len(prior) > preserve_tail:
+        removed = prior.pop(0)
+        dropped += 1
+        overflow -= len(_format_prior_entry(removed).encode("utf-8")) + 1
+    return prior, dropped
+
+
+def _build_prompt_with_meta(parsed: _ParsedGoogleRequest, *, reuse_session: bool) -> tuple[str, bool]:
+    """Build either a fast-path prompt or a deterministically shortened 384 KiB prompt."""
+    if reuse_session and not parsed.is_auxiliary and parsed.trailing_tool_output is None:
+        return _CURRENT_USER_PREFIX + parsed.newest_text, False
+    if parsed.is_auxiliary:
+        instructions = parsed.auxiliary_instructions
+        sandbox_ins = ""
+    elif parsed.tools_active:
+        instructions = _TOOLS_ENABLED_INSTRUCTIONS
+        sandbox_ins = parsed.bounded_instructions
+    else:
+        instructions = _FIXED_INSTRUCTIONS
+        sandbox_ins = ""
+    prior = [dict(item) for item in parsed.prior_items]
+    preserve_tail = 0
+    current_label = "[Current message]\n"
+    newest_text = parsed.newest_text
+    if parsed.trailing_tool_output is not None:
+        prior.append({
+            "kind": _KEY_FUNCTION_CALL_OUTPUT,
+            "call_id": parsed.trailing_tool_output.call_id,
+            "output": _sanitize_control_chars(parsed.trailing_tool_output.output),
+        })
+        preserve_tail = 1
+        current_label = "[Current step]\n"
+        newest_text = "Continue using the tool result above."
+    prompt = _render_full_prompt(
+        prior, newest_text, header_note="", instructions=instructions,
+        sandbox_instructions=sandbox_ins, current_label=current_label,
+    )
+    overflow = len(prompt.encode("utf-8")) - _MAX_COMBINED_PROMPT_BYTES
+    if overflow <= 0:
+        return prompt, False
+    head_reserve = 140
+    overflow += head_reserve
+    protected = prior[-preserve_tail:] if preserve_tail else []
+    mutable = prior[:-preserve_tail] if preserve_tail else prior
+    overflow, short_out = _shorten_field(mutable, _KEY_FUNCTION_CALL_OUTPUT, "output", overflow)
+    short_call = 0
+    if overflow > 0:
+        overflow, short_call = _shorten_field(mutable, _KEY_FUNCTION_CALL, "arguments", overflow)
+    dropped = 0
+    if overflow > 0:
+        mutable, dropped = _drop_oldest_prior_items(mutable, overflow, preserve_tail=0)
+    combined = mutable + protected
+    short_tools = short_out + short_call
+    note = (
+        f"[Note: Earlier conversation history ({dropped} items / {short_tools} tool outputs) "
+        "was shortened to fit the 384 KiB prompt limit.]\n"
+    ) if (dropped or short_tools) else ""
+    prompt = _render_full_prompt(
+        combined, newest_text, header_note=note, instructions=instructions,
+        sandbox_instructions=sandbox_ins, current_label=current_label,
+    )
+    if len(prompt.encode("utf-8")) > _MAX_COMBINED_PROMPT_BYTES:
+        raise RequestRefused(400, "message_too_large", "Conversation history exceeds the 384 KiB Google prompt limit.")
+    return prompt, bool(note)
 
 
 def build_prompt_for_turn(parsed: _ParsedGoogleRequest, *, reuse_session: bool) -> str:
     """Build either a fast-path prompt or a bounded 384 KiB full-history prompt."""
-    if reuse_session and not parsed.is_auxiliary:
-        return _CURRENT_USER_PREFIX + parsed.newest_text
-    instructions = parsed.auxiliary_instructions if parsed.is_auxiliary else _FIXED_INSTRUCTIONS
-    prior = [dict(item) for item in parsed.prior_items]
-    prompt = _render_full_prompt(prior, parsed.newest_text, header_note="", instructions=instructions)
-    overflow = len(prompt.encode("utf-8")) - _MAX_COMBINED_PROMPT_BYTES
-    if overflow <= 0:
-        return prompt
-    overflow += len(_SHORTENED_HEADER.encode("utf-8"))
-    overflow, shortened_out = _shorten_field(prior, "function_call_output", "output", overflow)
-    shortened_call = False
-    if overflow > 0:
-        overflow, shortened_call = _shorten_field(prior, "function_call", "arguments", overflow)
-    note = _SHORTENED_HEADER if (shortened_out or shortened_call) else ""
-    prompt = _render_full_prompt(prior, parsed.newest_text, header_note=note, instructions=instructions)
-    if len(prompt.encode("utf-8")) > _MAX_COMBINED_PROMPT_BYTES:
-        raise RequestRefused(400, "message_too_large", "Conversation history exceeds the 384 KiB Google prompt limit.")
+    prompt, _shortened = _build_prompt_with_meta(parsed, reuse_session=reuse_session)
     return prompt
 
 
@@ -497,28 +956,99 @@ def _peer_is_alive(peer: socket.socket) -> bool:
     return not bool(events[0][1] & _PEER_CLOSED_MASK)
 
 
-def _format_sse_reply(model: str, text: str, response_id: str, receipt) -> list[bytes]:
-    usage_dict = {
-        "input_tokens": receipt.prompt_tokens or 0,
-        "output_tokens": receipt.output_tokens or 0,
-        "total_tokens": (receipt.prompt_tokens or 0) + (receipt.output_tokens or 0),
-    }
-    resp = {"id": response_id, "status": "in_progress", "model": model}
-    item_id = f"msg_{response_id}"
-    item = {"id": item_id, "type": "message", "role": "assistant", "status": "in_progress", "content": []}
+def _scrub_sandbox_text(text: str, *, mcp_port: int | None = None) -> str:
+    """Scrub internal runtime paths and loopback MCP port from assistant text."""
+    cleaned = _SCRUB_PATH_RE.sub("[redacted-runtime-path]", text)
+    if mcp_port is not None:
+        cleaned = cleaned.replace(f"127.0.0.1:{mcp_port}", "[redacted-loopback]")
+    return cleaned.replace(str(_account_home()), "~")
+
+
+def _usage_dict_from_receipt(receipt) -> dict[str, int]:
+    in_tok = (receipt.prompt_tokens or 0) if receipt is not None else 0
+    out_tok = (receipt.output_tokens or 0) if receipt is not None else 0
+    return {"input_tokens": in_tok, "output_tokens": out_tok, "total_tokens": in_tok + out_tok}
+
+
+_SSE_CREATED = "response.created"
+_SSE_ITEM_ADDED = "response.output_item.added"
+_SSE_PART_ADDED = "response.content_part.added"
+_SSE_TEXT_DELTA = "response.output_text.delta"
+_SSE_TEXT_DONE = "response.output_text.done"
+_SSE_PART_DONE = "response.content_part.done"
+_SSE_ITEM_DONE = "response.output_item.done"
+_SSE_COMPLETED = "response.completed"
+
+
+def _message_sse_events(item_id: str, text: str, output_index: int) -> tuple[list[tuple[str, dict]], dict]:
+    item = {"id": item_id, "type": _KEY_MESSAGE, "role": "assistant", "status": "in_progress", "content": []}
     part = {"type": "output_text", "text": text}
-    pos = {"item_id": item_id, "output_index": 0, "content_index": 0}
-    done = {**item, "status": "completed", "content": [part]}
-    events = (
-        ("response.created", {"type": "response.created", "response": resp}),
-        ("response.output_item.added", {"type": "response.output_item.added", "output_index": 0, "item": item}),
-        ("response.content_part.added", {"type": "response.content_part.added", **pos, "part": {**part, "text": ""}}),
-        ("response.output_text.delta", {"type": "response.output_text.delta", **pos, "delta": text}),
-        ("response.output_text.done", {"type": "response.output_text.done", **pos, "text": text}),
-        ("response.content_part.done", {"type": "response.content_part.done", **pos, "part": part}),
-        ("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": done}),
-        ("response.completed", {"type": "response.completed", "response": {**resp, "status": "completed", "output": [done], "usage": usage_dict}}),
-    )
+    pos = {"item_id": item_id, "output_index": output_index, "content_index": 0}
+    done = {**item, "status": _KEY_COMPLETED, "content": [part]}
+    events = [
+        (_SSE_ITEM_ADDED, {"type": _SSE_ITEM_ADDED, "output_index": output_index, "item": item}),
+        (_SSE_PART_ADDED, {"type": _SSE_PART_ADDED, **pos, "part": {**part, "text": ""}}),
+        (_SSE_TEXT_DELTA, {"type": _SSE_TEXT_DELTA, **pos, "delta": text}),
+        (_SSE_TEXT_DONE, {"type": _SSE_TEXT_DONE, **pos, "text": text}),
+        (_SSE_PART_DONE, {"type": _SSE_PART_DONE, **pos, "part": part}),
+        (_SSE_ITEM_DONE, {"type": _SSE_ITEM_DONE, "output_index": output_index, "item": done}),
+    ]
+    return events, done
+
+
+def _format_sse_reply(model: str, text: str, response_id: str, receipt) -> list[bytes]:
+    usage_dict = _usage_dict_from_receipt(receipt)
+    resp = {"id": response_id, "status": "in_progress", "model": model}
+    msg_events, done = _message_sse_events(f"msg_{response_id}", text, 0)
+    events = [
+        (_SSE_CREATED, {"type": _SSE_CREATED, "response": resp}),
+        *msg_events,
+        (_SSE_COMPLETED, {"type": _SSE_COMPLETED, "response": {**resp, "status": _KEY_COMPLETED, "output": [done], "usage": usage_dict}}),
+    ]
+    return [sse_frame(kind, payload, ensure_ascii=False) for kind, payload in events]
+
+
+def _format_function_call_sse(
+    model: str,
+    pending: PendingMcpCall,
+    response_id: str,
+    receipt,
+    *,
+    commentary: str = "",
+    item_seq: int = 1,
+) -> list[bytes]:
+    """Emit standard OpenAI Responses SSE carrying optional commentary and one function_call."""
+    usage_dict = _usage_dict_from_receipt(receipt)
+    resp = {"id": response_id, "status": "in_progress", "model": model}
+    events: list[tuple[str, dict]] = [(_SSE_CREATED, {"type": _SSE_CREATED, "response": resp})]
+    outputs: list[dict] = []
+    out_idx = 0
+    if commentary:
+        msg_events, msg_done = _message_sse_events(f"msg_{response_id}", commentary, out_idx)
+        events.extend(msg_events)
+        outputs.append(msg_done)
+        out_idx += 1
+    fc_id = f"fc_local_{item_seq}"
+    fc_start = {
+        "id": fc_id,
+        "type": _KEY_FUNCTION_CALL,
+        "call_id": pending.call_id,
+        "name": pending.opencode_name,
+        "arguments": "",
+        "status": "in_progress",
+    }
+    fc_done = {**fc_start, "arguments": pending.arguments_json, "status": _KEY_COMPLETED}
+    events.extend((
+        (_SSE_ITEM_ADDED, {"type": _SSE_ITEM_ADDED, "output_index": out_idx, "item": fc_start}),
+        ("response.function_call_arguments.delta", {"type": "response.function_call_arguments.delta", "item_id": fc_id, "output_index": out_idx, "delta": pending.arguments_json}),
+        ("response.function_call_arguments.done", {"type": "response.function_call_arguments.done", "item_id": fc_id, "output_index": out_idx, "arguments": pending.arguments_json}),
+        (_SSE_ITEM_DONE, {"type": _SSE_ITEM_DONE, "output_index": out_idx, "item": fc_done}),
+    ))
+    outputs.append(fc_done)
+    events.append((
+        _SSE_COMPLETED,
+        {"type": _SSE_COMPLETED, "response": {**resp, "status": _KEY_COMPLETED, "output": outputs, "usage": usage_dict}},
+    ))
     return [sse_frame(kind, payload, ensure_ascii=False) for kind, payload in events]
 
 
@@ -571,15 +1101,34 @@ def _route_for_host_and_target(host_name: str, target: bytes) -> MetadataRoute |
 class _InferenceForwardServer:
     """Host-side metadata + inference forwarder enforcing 1 call/turn, 403 gate, and lifeline."""
 
-    def __init__(self, *, sock_dir: Path, cert: Path, key: Path, gate: InferenceGateState):
+    def __init__(
+        self,
+        *,
+        sock_dir: Path,
+        cert: Path,
+        key: Path,
+        gate: InferenceGateState,
+        on_lifeline_violation: Callable[[], None] | None = None,
+        on_fault: Callable[[Exception, bool], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        poll_factory=select.poll,
+    ):
         self._sock_dir = sock_dir
         self._gate = gate
+        self._on_lifeline_violation = on_lifeline_violation
+        self._on_fault = on_fault
+        self._clock = clock
+        self._poll_factory = poll_factory
         self._stop = threading.Event()
         self._permit_lock = threading.Lock()
         self._active_permit: TurnPermit | None = None
-        self._active_claim_fn: Callable[[int], None] | None = None
+        self._active_claim_fn: Callable | None = None
+        self._active_settle_fn: Callable[[InferenceForwardReceipt], bool] | None = None
+        self._active_arm_fn: Callable[[InferenceForwardReceipt], bool] | None = None
         self._expected_group: bytes | None = None
         self._cgroup_ready = threading.Event()
+        self._mcp_port_ready = threading.Event()
+        self._mcp_port: int | None = None
         self._tunnel_slots = threading.Semaphore(8)
         self._contexts = {
             host_name: self._make_tls_context(host_name, cert, key)
@@ -621,10 +1170,59 @@ class _InferenceForwardServer:
         self._expected_group = group
         self._cgroup_ready.set()
 
-    def set_turn(self, permit: TurnPermit | None, claim_fn: Callable[[int], None] | None) -> None:
+    def wait_mcp_port(self, *, timeout: float = _MCP_PORT_WAIT_S) -> int:
+        if not self._mcp_port_ready.wait(timeout=timeout) or self._mcp_port is None:
+            raise LiveAcpError("Native proxy did not report loopback MCP port")
+        return self._mcp_port
+
+    def set_turn(
+        self,
+        permit: TurnPermit | None,
+        claim_fn: Callable | None,
+        *,
+        settle_fn: Callable[[InferenceForwardReceipt], bool] | None = None,
+        arm_fn: Callable[[InferenceForwardReceipt], bool] | None = None,
+    ) -> None:
         with self._permit_lock:
             self._active_permit = permit
             self._active_claim_fn = claim_fn
+            self._active_settle_fn = settle_fn
+            self._active_arm_fn = arm_fn
+
+    def _fire_lifeline_violation(self) -> None:
+        if not self._stop.is_set() and self._on_lifeline_violation is not None:
+            self._on_lifeline_violation()
+
+    def _read_lifeline_port(self, peer: socket.socket) -> int | None:
+        deadline = self._clock() + 2.0
+        buf = bytearray()
+        while b"\n" not in buf and len(buf) < 8:
+            rem = deadline - self._clock()
+            if rem <= 0 or self._stop.is_set():
+                return None
+            peer.settimeout(min(0.2, rem))
+            try:
+                chunk = peer.recv(8 - len(buf))
+            except TimeoutError:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        match = _LIFELINE_PORT_RE.fullmatch(bytes(buf))
+        if match is None:
+            return None
+        port = int(match[1])
+        return port if 1024 <= port <= 65535 else None
+
+    def _monitor_lifeline_peer(self, peer: socket.socket) -> None:
+        poll = self._poll_factory()
+        poll.register(peer.fileno(), select.POLLIN | _PEER_CLOSED_MASK)
+        while not self._stop.is_set():
+            if poll.poll(50):
+                self._fire_lifeline_violation()
+                return
 
     def _serve_lifeline(self) -> None:
         while not self._stop.is_set():
@@ -650,6 +1248,13 @@ class _InferenceForwardServer:
             self._life_peers.append(peer)
             with suppress(OSError):
                 self._life_listener.close()
+            port = self._read_lifeline_port(peer)
+            if port is None:
+                self._fire_lifeline_violation()
+                return
+            self._mcp_port = port
+            self._mcp_port_ready.set()
+            self._monitor_lifeline_peer(peer)
             return
 
     def _serve_metadata(self) -> None:
@@ -720,15 +1325,19 @@ class _InferenceForwardServer:
         if route is None:
             stream.sendall(self._gate.forbidden_response())
             return
+        with self._permit_lock:
+            allow_tools = self._active_permit.allow_tools if self._active_permit is not None else False
         buffered = _PrefixedStream(stream, prefix)
-        req = read_inference_request(buffered, route=route, deadline=time.monotonic() + 25.0)
+        req = read_inference_request(
+            buffered, route=route, deadline=self._clock() + 25.0, allow_tools=allow_tools,
+        )
         if route is MetadataRoute.STREAM_GENERATE_CONTENT:
             self._handle_inference_call(stream, req)
             return
         if not self._gate.admit_metadata(route):
             stream.sendall(self._gate.forbidden_response())
             return
-        reply = exchange(route, authorization=req.authorization, body=req.body, deadline=time.monotonic() + 25.0, deliver=lambda send: send())
+        reply = exchange(route, authorization=req.authorization, body=req.body, deadline=self._clock() + 25.0, deliver=lambda send: send())
         if route is MetadataRoute.TOKEN:
             self._observe_token_reply(reply)
         stream.sendall(
@@ -748,21 +1357,60 @@ class _InferenceForwardServer:
         except ValueError:
             pass
 
-    def _handle_inference_call(self, stream, req) -> None:
-        with self._permit_lock:
-            permit = self._active_permit
-            claim_fn = self._active_claim_fn
-        if permit is None or not permit.claim_call():
+    def _check_response_canaries(
+        self, stream, permit: TurnPermit, receipt: InferenceForwardReceipt,
+    ) -> bool:
+        canaries = self._gate.canaries()
+        if canaries and contains_secret_canary(
+            receipt.raw_sse, canaries, decoded_strings=extract_sse_decoded_strings(receipt.raw_sse),
+        ):
+            permit.close()
             stream.sendall(self._gate.forbidden_response())
-            return
+            if self._on_fault is not None:
+                self._on_fault(AcpToolFaultError("Upstream response contained a secret canary"), True)
+            return False
+        return True
+
+    def _check_200_receipt_gates(
+        self, stream, permit: TurnPermit, receipt: InferenceForwardReceipt, arm_fn: Callable | None,
+    ) -> bool:
+        if (
+            not receipt.complete_200_sse
+            or receipt.saw_malformed_frame
+            or receipt.malformed_function_call
+            or receipt.prompt_blocked
+            or (not permit.allow_tools and receipt.saw_function_call)
+        ):
+            if not receipt.complete_200_sse:
+                permit.incomplete_200_sse = True
+            stream.sendall(self._gate.forbidden_response())
+            return False
+        if len(receipt.function_calls) > _MAX_CALLS_PER_BATCH:
+            permit.refused_validation = True
+            stream.sendall(self._gate.forbidden_response())
+            return False
+        if permit.allow_tools and arm_fn is not None and not arm_fn(receipt):
+            stream.sendall(self._gate.forbidden_response())
+            return False
+        return True
+
+    def _exchange_for_permit(
+        self, stream, permit: TurnPermit, claim_fn: Callable | None, req,
+    ) -> InferenceForwardReceipt | None:
         try:
             reencoded, wc_in = validate_inference_request_body(
-                req.body, expected_model=permit.expected_model, secret_canaries=self._gate.canaries(),
+                req.body,
+                expected_model=permit.expected_model,
+                secret_canaries=self._gate.canaries(),
+                allowed_declared_tools=permit.allowed_declared_tools,
+                allowed_callable_tools=permit.allowed_callable_tools,
+                allowed_thought_signatures=permit.allowed_thought_signatures,
+                observed_denied_or_unknown_calls=permit.observed_denied_or_unknown_calls,
             )
         except MetadataIngressError:
             permit.refused_validation = True
             stream.sendall(self._gate.forbidden_response())
-            return
+            return None
 
         def deliver(send):
             if claim_fn is not None:
@@ -771,17 +1419,21 @@ class _InferenceForwardServer:
                 send()
 
         try:
-            receipt = exchange_inference_sse(
-                authorization=req.authorization, body=reencoded, deadline=time.monotonic() + 170.0, deliver=deliver,
+            return exchange_inference_sse(
+                authorization=req.authorization,
+                body=reencoded,
+                deadline=self._clock() + 170.0,
+                deliver=deliver,
+                allow_function_calls=permit.allow_tools,
+                max_request_bytes=permit.max_request_bytes,
             )
         except Exception as err:
             permit.claim_error = err
             stream.sendall(self._gate.forbidden_response())
-            return
-        permit.receipt = receipt
-        if receipt.saw_function_call or receipt.saw_malformed_frame or (receipt.status == 200 and not receipt.complete_200_sse):
-            stream.sendall(self._gate.forbidden_response())
-            return
+            return None
+
+    @staticmethod
+    def _send_inference_http_response(stream, receipt: InferenceForwardReceipt) -> None:
         ctype = b"text/event-stream" if receipt.status == 200 else b"application/json"
         reason = b"OK" if receipt.status == 200 else b"Error"
         body = receipt.canonical_sse if receipt.status == 200 else receipt.raw_sse
@@ -791,6 +1443,36 @@ class _InferenceForwardServer:
             + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
             + body
         )
+
+    def _handle_inference_call(self, stream, req) -> None:
+        with self._permit_lock:
+            permit = self._active_permit
+            claim_fn = self._active_claim_fn
+            settle_fn = getattr(self, "_active_settle_fn", None)
+            arm_fn = getattr(self, "_active_arm_fn", None)
+        if permit is None or not permit.claim_call():
+            stream.sendall(self._gate.forbidden_response())
+            return
+        receipt = self._exchange_for_permit(stream, permit, claim_fn, req)
+        if receipt is None:
+            return
+        permit.receipt = receipt
+        latched_reason = settle_fn(receipt) if settle_fn is not None else None
+        if not self._check_response_canaries(stream, permit, receipt):
+            return
+        if latched_reason:
+            permit.close()
+            stream.sendall(self._gate.forbidden_response())
+            if self._on_fault is not None:
+                reason_code = latched_reason if isinstance(latched_reason, str) else "overage_hold"
+                self._on_fault(
+                    OrdinaryHoldActiveError(reason_code, f"Google account hold latched ({reason_code})."),
+                    False,
+                )
+            return
+        if receipt.status == 200 and not self._check_200_receipt_gates(stream, permit, receipt, arm_fn):
+            return
+        self._send_inference_http_response(stream, receipt)
 
     def close(self) -> None:
         self._stop.set()
@@ -836,13 +1518,24 @@ def _safe_remove_runtime_root(root: Path) -> None:
 
 
 class _LiveAgyProcessRunner:
-    """Own one live isolated agy_acp_server.par process, lifeline, and host forwarder."""
+    """Own one live isolated agy_acp_server.par process, lifeline, MCP bridge, and forwarder."""
 
-    def __init__(self, snapshot: GoogleProfileSnapshot):
+    def __init__(
+        self,
+        snapshot: GoogleProfileSnapshot,
+        *,
+        on_async_fault: Callable[[Exception, bool], None] | None = None,
+    ):
         self._snapshot = snapshot
+        self._on_async_fault = on_async_fault
         self._closed = False
         self._root: Path | None = None
+        self._gate: InferenceGateState | None = None
         self._forwarder: _InferenceForwardServer | None = None
+        self._mcp_bridge: VirtualMcpBridgeServer | None = None
+        self._mcp_port: int | None = None
+        self._tool_call_lock = threading.Lock()
+        self._on_tool_call_cb: Callable[[PendingMcpCall], None] | None = None
         self._service_cm = None
         self._service = None
         self._client: LiveAcpClient | None = None
@@ -851,6 +1544,22 @@ class _LiveAgyProcessRunner:
         except BaseException:
             self.close()
             raise
+
+    def _emit_async_fault(self, exc: Exception, canary_hit: bool) -> None:
+        if self._on_async_fault is not None:
+            self._on_async_fault(exc, canary_hit)
+
+    def _handle_mcp_call(self, pending: PendingMcpCall) -> None:
+        with self._tool_call_lock:
+            cb = self._on_tool_call_cb
+        if cb is not None:
+            cb(pending)
+
+    def _handle_mcp_fault(self, fault: McpBridgeFault) -> None:
+        self._emit_async_fault(AcpToolFaultError(str(fault)), fault.canary_hit)
+
+    def _handle_lifeline_violation(self) -> None:
+        self._emit_async_fault(LiveAcpError("Native proxy lifeline violated"), False)
 
     def _start_isolated(self, snapshot: GoogleProfileSnapshot) -> None:
         home = _account_home()
@@ -874,21 +1583,120 @@ class _LiveAgyProcessRunner:
         token.write_bytes(token_bytes)
         token.chmod(0o400)
         gate = InferenceGateState(secret_canaries=(_extract_token_secret(token_bytes, "refresh_token"),))
+        self._gate = gate
         cert, key = _mint_inference_cert(self._root)
-        self._forwarder = _InferenceForwardServer(sock_dir=sock_dir, cert=cert, key=key, gate=gate)
+        self._mcp_bridge = VirtualMcpBridgeServer(
+            sock_path=sock_dir / "mcp.sock",
+            on_tool_call=self._handle_mcp_call,
+            on_fault=self._handle_mcp_fault,
+            canary_fn=gate.canaries,
+        )
+        self._forwarder = _InferenceForwardServer(
+            sock_dir=sock_dir,
+            cert=cert,
+            key=key,
+            gate=gate,
+            on_lifeline_violation=self._handle_lifeline_violation,
+            on_fault=self._emit_async_fault,
+        )
         ns = prepare_inference_namespace(
             self._root, build, acp_state_dir=acp_state, settings_file=settings, token_file=token,
             connector=self._forwarder.connector, lifeline=self._forwarder.lifeline, ca=cert,
+            mcp_connector=self._mcp_bridge.connector,
         )
         self._service_cm = _run_service(ns)
         self._service = self._service_cm.__enter__()
-        self._forwarder.bind_cgroup(self._service.control_group())
+        cgroup = self._service.control_group()
+        self._forwarder.bind_cgroup(cgroup)
+        self._mcp_bridge.bind_cgroup(cgroup)
+        self._mcp_port = self._forwarder.wait_mcp_port(timeout=_MCP_PORT_WAIT_S)
         self._client = LiveAcpClient(self._service.process)
         self._client.initialize(deadline=time.monotonic() + 15.0)
         gate.enter_session_phase()
 
-    def new_session(self, *, deadline: float) -> str:
+    def canaries(self) -> tuple[bytes, ...]:
+        return self._gate.canaries() if self._gate is not None else ()
+
+    def mcp_port(self) -> int | None:
+        return self._mcp_port
+
+    def revoke_mcp_session(self) -> None:
+        self._mcp_bridge.revoke_session()
+
+    def set_step_turn(
+        self,
+        permit: TurnPermit | None,
+        claim_budget,
+        *,
+        settle_fn=None,
+        arm_fn=None,
+    ) -> None:
+        self._forwarder.set_turn(permit, claim_budget, settle_fn=settle_fn, arm_fn=arm_fn)
+
+    def arm_mcp_step_calls(self, expected_calls: Counter[tuple[str, str]]) -> None:
+        self._mcp_bridge.arm_step_calls(expected_calls)
+
+    def arm_next_mcp_call(self) -> None:
+        self._mcp_bridge.arm_next_sequential_call()
+
+    def remaining_mcp_calls(self) -> int:
+        return self._mcp_bridge.remaining_calls()
+
+    def clear_mcp_step_calls(self) -> None:
+        self._mcp_bridge.clear_step_calls()
+
+    def new_session(self, *, deadline: float, tools: tuple[McpToolSpec, ...] = ()) -> str:
+        if tools:
+            session_token = secrets.token_hex(32)
+            self._gate.add_canary(session_token.encode("ascii"))
+            self._mcp_bridge.configure_session(tools, session_token=session_token, mcp_port=int(self._mcp_port))
+            return self._client.new_session(
+                deadline=deadline,
+                mcp_url=f"http://127.0.0.1:{self._mcp_port}/mcp",
+                mcp_token=session_token,
+                mcp_max_output_bytes=_MCP_MAX_OUTPUT_BYTES,
+            )
+        self.revoke_mcp_session()
         return self._client.new_session(deadline=deadline)
+
+    def start_tool_turn(
+        self,
+        *,
+        session_id: str,
+        model: str,
+        prompt_text: str,
+        deadline: float,
+        permit: TurnPermit,
+        claim_budget,
+        settle_fn,
+        arm_fn,
+        on_driver_ready: Callable[[AcpTurnDriver], None],
+        on_tool_call: Callable[[PendingMcpCall], None],
+        on_complete: Callable[[str], None],
+        on_fault: Callable[[BaseException], None],
+        on_before_resource_deny: Callable[[], None],
+    ) -> AcpTurnDriver:
+        with self._tool_call_lock:
+            self._on_tool_call_cb = on_tool_call
+        self._client.set_model(session_id, model, deadline=deadline)
+        req_id = self._client.allocate_request_id()
+        driver = AcpTurnDriver(
+            self._client,
+            session_id=session_id,
+            prompt_req_id=req_id,
+            on_complete=on_complete,
+            on_fault=on_fault,
+            on_before_resource_deny=on_before_resource_deny,
+        )
+        on_driver_ready(driver)
+        self._forwarder.set_turn(permit, claim_budget, settle_fn=settle_fn, arm_fn=arm_fn)
+        try:
+            self._client.start_prompt(session_id, prompt_text, deadline=deadline, req_id=req_id)
+        except BaseException:
+            driver.stop()
+            driver.join(timeout=1.0)
+            raise
+        return driver
 
     def run_turn(
         self,
@@ -915,6 +1723,14 @@ class _LiveAgyProcessRunner:
         if self._closed:
             return
         self._closed = True
+        lock = getattr(self, "_tool_call_lock", None)
+        if lock is not None:
+            with lock:
+                self._on_tool_call_cb = None
+        bridge = getattr(self, "_mcp_bridge", None)
+        if bridge is not None:
+            with suppress(Exception):
+                bridge.close()
         if self._forwarder is not None:
             with suppress(Exception):
                 self._forwarder.close()
@@ -996,8 +1812,121 @@ class _GoogleTurnLifecycle:
         self.done = threading.Event()
 
 
+class _GoogleStepAccountant:
+    """Manage one active budget.attempt(1) + _GoogleTurnLifecycle bound to one TurnPermit."""
+
+    def __init__(self, broker: "GoogleTextSessionBroker", peer: socket.socket, model: str):
+        self._broker = broker
+        self._peer = peer
+        self._model = model
+        self._lock = threading.Lock()
+        self._cm = None
+        self._state = None
+        self._turn: _GoogleTurnLifecycle | None = None
+        self._permit: TurnPermit | None = None
+
+    def open_call(
+        self, est_wc: int, *, permit: TurnPermit,
+    ) -> tuple[Callable, Callable[[InferenceForwardReceipt], str | None]]:
+        self.close_call(completed=False, retire_sync=False)
+        cm = self._broker._budget.attempt(worst_case_units=est_wc, attempts=1)
+        state = cm.__enter__()
+        turn = _GoogleTurnLifecycle()
+        with self._broker._lock:
+            self._broker._google_active_turns.add(turn)
+        with self._lock:
+            self._cm = cm
+            self._state = state
+            self._turn = turn
+            self._permit = permit
+
+        def claim_budget(wc_in: int, send=None) -> None:
+            self._broker._claim_and_deliver_turn(self._peer, self._model, state, turn, wc_in, send)
+
+        def settle_from_forwarder(receipt: InferenceForwardReceipt) -> str | None:
+            return self._broker._settle_claimed_turn(
+                self._model, turn, None, [receipt], False, retire_sync=False,
+            )
+
+        return claim_budget, settle_from_forwarder
+
+    def close_call(
+        self,
+        *,
+        completed: bool,
+        retire_sync: bool = True,
+        exc_info: tuple[object, object, object] = (None, None, None),
+    ) -> None:
+        with self._lock:
+            cm, state, turn, permit = self._cm, self._state, self._turn, self._permit
+            self._cm = None
+            self._state = None
+            self._turn = None
+            self._permit = None
+        if turn is not None:
+            call_receipt = permit.receipt if permit is not None else None
+            observed = [call_receipt] if call_receipt is not None else []
+            try:
+                self._broker._settle_claimed_turn(
+                    self._model, turn, None, observed, completed, retire_sync=retire_sync,
+                )
+            finally:
+                with self._broker._lock:
+                    self._broker._google_active_turns.discard(turn)
+        if cm is not None:
+            if isinstance(exc_info[1], OrdinaryHoldLockBusyError) and isinstance(state, dict):
+                state["skip_backoff"] = True
+            with suppress(Exception):
+                cm.__exit__(*exc_info)
+
+
+def _canonicalize_observed_fc_args(args_json: str) -> str | None:
+    try:
+        raw_args = decode_json(args_json)
+        if type(raw_args) is not dict:
+            return None
+        return canonicalize_mcp_args(strip_agy_injected_args(raw_args))
+    except (ValueError, McpBridgeFault):
+        return None
+
+
+def _partition_step_function_calls(
+    ot: _OpenTurn,
+    receipt: InferenceForwardReceipt,
+    *,
+    renew_fn: Callable[[], bool],
+) -> bool:
+    for sig in receipt.thought_signatures:
+        ot.observed_thought_signatures.add(sig)
+    active_names = {t.name for t in ot.active_tools}
+    pending_perms: Counter[tuple[str, str]] = Counter()
+    pending_mcp: Counter[tuple[str, str]] = Counter()
+    pending_res: Counter[str] = Counter()
+    unknown_calls: list[tuple[str, str | None]] = []
+    for fc in receipt.function_calls:
+        if fc.name.startswith(_KEY_MCP_PREFIX) and fc.name[len(_KEY_MCP_PREFIX):] in active_names:
+            canon = _canonicalize_observed_fc_args(fc.args_json)
+            if canon is None:
+                return False
+            oc_name = fc.name[len(_KEY_MCP_PREFIX):]
+            pending_perms[(oc_name, canon)] += 1
+            pending_mcp[(oc_name, canon)] += 1
+        elif fc.name in _RESOURCE_TOOL_NAMES:
+            pending_res[fc.name] += 1
+            ot.observed_denied_or_unknown_calls.add((fc.name, fc.call_id))
+        else:
+            unknown_calls.append((fc.name, fc.call_id))
+            ot.observed_denied_or_unknown_calls.add((fc.name, fc.call_id))
+    ot.sse_receipt = receipt
+    ot.runner.arm_mcp_step_calls(pending_mcp)
+    ot.driver.arm_step_permissions(pending_perms, pending_res)
+    if not pending_mcp and not pending_res and unknown_calls:
+        return renew_fn()
+    return True
+
+
 class GoogleTextSessionBroker(SessionBroker):
-    """Per-slot Google text broker with lazy agy start, bounded queue, and L1 budget hooks."""
+    """Per-slot Google broker with lazy agy start, sandbox tool stepping, and L1/L2 budget hooks."""
 
     def __init__(
         self,
@@ -1006,6 +1935,10 @@ class GoogleTextSessionBroker(SessionBroker):
         runner_factory: Callable[[GoogleProfileSnapshot], object],
         request_budget=None,
         idle_reap_s: float = _DEFAULT_IDLE_REAP_S,
+        allow_tools: bool = True,
+        suspended_tool_timeout_s: float = _SUSPENDED_TOOL_TIMEOUT_S,
+        cancel_drain_timeout_s: float = _CANCEL_DRAIN_TIMEOUT_S,
+        clock: Callable[[], float] = time.monotonic,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -1015,7 +1948,12 @@ class GoogleTextSessionBroker(SessionBroker):
         self._budget = resolved_budget if resolved_budget is not None else _DefaultLaunchBudget()
         self._request_budget = self._budget
         self._idle_reap_s = idle_reap_s
+        self._allow_tools = allow_tools
+        self._suspended_tool_timeout_s = suspended_tool_timeout_s
+        self._cancel_drain_timeout_s = cancel_drain_timeout_s
+        self._clock = clock
         self._turn_lock = threading.Lock()
+        self._open_turn_lock = threading.Lock()
         self._queue_lock = threading.Lock()
         self._runner_lock = threading.Lock()
         self._waiters = 0
@@ -1024,7 +1962,12 @@ class GoogleTextSessionBroker(SessionBroker):
         self._runner = None
         self._main_session_id: str | None = None
         self._committed_fingerprint: str | None = None
-        self._last_activity = time.monotonic()
+        self._committed_instructions_sha256: str | None = None
+        self._committed_tools_fingerprint: str | None = None
+        self._committed_prompt_bytes: int = 0
+        self._open_turn: _OpenTurn | None = None
+        self._async_fault: tuple[Exception, bool] | None = None
+        self._last_activity = self._clock()
         self._active_turn_peer: tuple[socket.socket, threading.Event] | None = None
         self._google_active_turns: set[_GoogleTurnLifecycle] = set()
 
@@ -1032,27 +1975,81 @@ class GoogleTextSessionBroker(SessionBroker):
         with self._queue_lock:
             return self._waiters
 
+    def _reset_session_binding_locked(self) -> None:
+        self._main_session_id = None
+        self._committed_fingerprint = None
+        self._committed_instructions_sha256 = None
+        self._committed_tools_fingerprint = None
+        self._committed_prompt_bytes = 0
+
+    def _has_open_turn(self) -> bool:
+        with self._open_turn_lock:
+            return self._open_turn is not None
+
+    def _clear_open_turn(self) -> _OpenTurn | None:
+        with self._open_turn_lock:
+            ot = self._open_turn
+            self._open_turn = None
+            return ot
+
+    def _on_runner_async_fault(self, exc: Exception, canary_hit: bool) -> None:
+        with self._open_turn_lock:
+            prev = self._async_fault
+            if prev is None or (canary_hit and not prev[1]):
+                self._async_fault = (exc, canary_hit)
+            ot = self._open_turn
+            if ot is not None:
+                if ot.pending_fault is None or (canary_hit and not ot.pending_fault[1]):
+                    ot.pending_fault = (exc, canary_hit)
+                ot.event_queue.put(("fault", exc, canary_hit))
+
+    def _account_async_fault(self, async_fault: tuple[Exception, bool] | None) -> None:
+        if async_fault is None:
+            return
+        exc, canary_hit = async_fault
+        if canary_hit:
+            self._trigger_revocation()
+        elif isinstance(exc, AcpToolFaultError):
+            self._consecutive_tool_faults += 1
+            if self._consecutive_tool_faults >= _MAX_CONSECUTIVE_TOOL_FAULTS:
+                self._trigger_revocation()
+
     def _retire_runner(self) -> None:
+        with self._open_turn_lock:
+            ot = self._open_turn
+            self._open_turn = None
+            pending_async = self._async_fault
+            self._async_fault = None
+        if ot is not None:
+            if ot.step_permit is not None:
+                ot.step_permit.close()
+            with suppress(Exception):
+                ot.runner.clear_mcp_step_calls()
+            with suppress(Exception):
+                ot.driver.stop()
         with self._runner_lock:
             runner = self._runner
             self._runner = None
-            self._main_session_id = None
-            self._committed_fingerprint = None
+            self._reset_session_binding_locked()
         if runner is not None:
             with suppress(Exception):
                 runner.close()
+        self._account_async_fault(pending_async)
 
     def _ensure_runner(self):
         with self._runner_lock:
             if self._runner is not None:
                 return self._runner
-        created = self._runner_factory(self._snapshot)
+        if self._runner_factory is _LiveAgyProcessRunner:
+            created = _LiveAgyProcessRunner(self._snapshot, on_async_fault=self._on_runner_async_fault)
+        else:
+            created = self._runner_factory(self._snapshot)
         with self._runner_lock:
             self._runner = created
             if not (self._slot_closed or self._stopped.is_set() or self._revoked.is_set()):
                 return self._runner
         self._retire_runner()
-        raise RequestRefused(400, "slot_closed", f"Google slot '{self._snapshot.label}' is closed.")
+        raise RequestRefused(400, _ERR_SLOT_CLOSED, f"Google slot '{self._snapshot.label}' is closed.")
 
     def _trigger_revocation(self, *, exposure=False, exclude_peer=None) -> None:
         with self._runner_lock:
@@ -1062,8 +2059,48 @@ class GoogleTextSessionBroker(SessionBroker):
         self._retire_runner()
         super()._trigger_revocation(exposure=exposure, exclude_peer=exclude_peer)
 
+    def _abort_open_turn(self, *, force_retire: bool = False) -> None:
+        ot = self._clear_open_turn()
+        if ot is None:
+            return
+        if ot.step_permit is not None:
+            ot.step_permit.close()
+            ot.step_permit = None
+        with suppress(Exception):
+            ot.runner.set_step_turn(None, None)
+        cancelled = False
+        if not force_retire:
+            with suppress(Exception):
+                cancelled = bool(ot.driver.request_cancel(timeout_s=self._cancel_drain_timeout_s))
+        with suppress(Exception):
+            ot.runner.clear_mcp_step_calls()
+        with suppress(Exception):
+            ot.driver.stop()
+        with suppress(Exception):
+            ot.driver.join(timeout=1.0)
+        with suppress(Exception):
+            ot.runner.revoke_mcp_session()
+        with self._runner_lock:
+            self._reset_session_binding_locked()
+        if force_retire or not cancelled:
+            self._retire_runner()
+
     def _reap_if_idle(self) -> None:
-        if self._runner is not None and (time.monotonic() - self._last_activity) >= self._idle_reap_s:
+        with self._open_turn_lock:
+            ot = self._open_turn
+            async_fault = self._async_fault
+            if async_fault is not None:
+                self._async_fault = None
+        if async_fault is not None:
+            self._abort_open_turn(force_retire=True)
+            self._retire_runner()
+            self._account_async_fault(async_fault)
+            return
+        if ot is not None:
+            if (self._clock() - ot.last_activity) >= self._suspended_tool_timeout_s:
+                self._abort_open_turn(force_retire=True)
+            return
+        if self._runner is not None and (self._clock() - self._last_activity) >= self._idle_reap_s:
             self._retire_runner()
 
     def _reap_if_idle_background(self) -> None:
@@ -1090,7 +2127,7 @@ class GoogleTextSessionBroker(SessionBroker):
             with self._lock:
                 if self._generic_revoked:
                     return
-            now = time.monotonic()
+            now = self._clock()
             if now >= next_reg_check:
                 if self._binding_or_profile_is_retired() or self._lease.status() == "terminal":
                     self._trigger_revocation()
@@ -1120,7 +2157,7 @@ class GoogleTextSessionBroker(SessionBroker):
     def _acquire_turn_slot(self):
         with self._queue_lock:
             if self._slot_closed or self._revoked.is_set():
-                raise RequestRefused(400, "slot_closed", f"Google slot '{self._snapshot.label}' is closed.")
+                raise RequestRefused(400, _ERR_SLOT_CLOSED, f"Google slot '{self._snapshot.label}' is closed.")
             if self._waiters >= _MAX_WAIT_QUEUE:
                 raise _LocalBudgetError("slot_wait_queue_full", "Too many concurrent requests queued on this Google slot.", retry_after=2)
             self._waiters += 1
@@ -1143,14 +2180,32 @@ class GoogleTextSessionBroker(SessionBroker):
 
     def _recheck_after_acquire(self, peer: socket.socket) -> None:
         if self._slot_closed or self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
-            raise RequestRefused(400, "slot_closed", f"Google slot '{self._snapshot.label}' is no longer active.")
+            raise RequestRefused(400, _ERR_SLOT_CLOSED, f"Google slot '{self._snapshot.label}' is no longer active.")
         try:
             self._connection.require_active(self._binding)
         except OpenAIConnectionError:
             self._trigger_revocation(exclude_peer=peer)
-            raise RequestRefused(400, "slot_closed", f"Google slot '{self._snapshot.label}' was disconnected.") from None
+            raise RequestRefused(400, _ERR_SLOT_CLOSED, f"Google slot '{self._snapshot.label}' was disconnected.") from None
         if not _peer_is_alive(peer):
             raise EOFError("Client disconnected while waiting in turn queue.")
+
+    def _require_account_not_held(self) -> None:
+        if self._ordinary_hold_store is None or not self._account_key:
+            return
+        try:
+            insp = self._ordinary_hold_store.inspect_account(self._account_key)
+        except OrdinaryHoldLockBusyError:
+            raise
+        except (OrdinaryHoldError, OSError) as exc:
+            self._latch_in_memory_hold(getattr(exc, "code", "hold_store_untrusted"))
+            self._abort_open_turn(force_retire=True)
+            self._retire_runner()
+            raise OrdinaryHoldActiveError(getattr(exc, "code", "hold_store_untrusted"), str(exc)) from None
+        if insp.held:
+            self._latch_in_memory_hold(insp.reason)
+            self._abort_open_turn(force_retire=True)
+            self._retire_runner()
+            raise OrdinaryHoldActiveError(insp.reason, f"Google account is held ({insp.reason}).")
 
     def _build_google_hold_record(
         self, model: str, claim, reason: str, usage_pair: tuple[int, int] | None,
@@ -1174,14 +2229,20 @@ class GoogleTextSessionBroker(SessionBroker):
         )
 
     def _settle_google_durable_hold(
-        self, model: str, claim, outcome: str, usage_pair: tuple[int, int] | None,
-    ) -> None:
+        self,
+        model: str,
+        claim,
+        outcome: str,
+        usage_pair: tuple[int, int] | None,
+        *,
+        retire_sync: bool = True,
+    ) -> str | None:
+        hold_reason = self._durable_hold_reason(outcome)
         if self._ordinary_hold_store is None or not self._account_key:
-            return
+            return hold_reason
         op_id = str(getattr(claim, "claim_id", ""))
         if not op_id:
-            return
-        hold_reason = self._durable_hold_reason(outcome)
+            return hold_reason
         hold_record = (
             self._build_google_hold_record(model, claim, hold_reason, usage_pair)
             if hold_reason is not None else None
@@ -1197,26 +2258,38 @@ class GoogleTextSessionBroker(SessionBroker):
             )
             if hold_reason is not None:
                 self._latch_in_memory_hold(hold_reason)
-                self._retire_runner()
+                if retire_sync:
+                    self._retire_runner()
             self._drain_pending_removals(wait=0.2)
+            return hold_reason
         except OrdinaryHoldLockBusyError:
             if hold_reason is not None:
                 self._fail_closed_durable_settlement(hold_reason)
-            else:
-                with self._lock:
-                    self._pending_removals.add(op_id)
+                return hold_reason
+            with self._lock:
+                self._pending_removals.add(op_id)
+            return None
         except (OrdinaryHoldError, OSError):
-            self._fail_closed_durable_settlement(hold_reason or "hold_store_untrusted")
+            reason = hold_reason or "hold_store_untrusted"
+            self._fail_closed_durable_settlement(reason)
+            return reason
 
     def _settle_claimed_turn(
-        self, model: str, turn: _GoogleTurnLifecycle, result, observed_receipt: list, upstream_completed: bool,
-    ) -> None:
+        self,
+        model: str,
+        turn: _GoogleTurnLifecycle,
+        result,
+        observed_receipt: list,
+        upstream_completed: bool,
+        *,
+        retire_sync: bool = True,
+    ) -> str | None:
         with turn._lock:
             turn.ended = True
             if turn.settled or turn.claim is None:
                 turn.settled = True
                 turn.done.set()
-                return
+                return None
             turn.settled = True
             claim = turn.claim
         try:
@@ -1237,7 +2310,7 @@ class GoogleTextSessionBroker(SessionBroker):
             outcome = self._budget.record_completed_usage(
                 claim, actual_usage=actual, upstream_completed=completed,
             )
-            self._settle_google_durable_hold(model, claim, outcome, actual)
+            return self._settle_google_durable_hold(model, claim, outcome, actual, retire_sync=retire_sync)
         finally:
             turn.done.set()
 
@@ -1246,8 +2319,14 @@ class GoogleTextSessionBroker(SessionBroker):
             return runner.new_session(deadline=deadline)
         if reuse and self._main_session_id is not None:
             return self._main_session_id
-        sid = runner.new_session(deadline=deadline)
+        if parsed.tools_active:
+            sid = runner.new_session(deadline=deadline, tools=parsed.active_tools)
+        else:
+            sid = runner.new_session(deadline=deadline)
         self._main_session_id = sid
+        self._committed_instructions_sha256 = parsed.instructions_sha256
+        self._committed_tools_fingerprint = parsed.tools_fingerprint
+        self._committed_prompt_bytes = 0
         return sid
 
     def _run_turn_on_runner(self, runner, session_id: str, parsed: _ParsedGoogleRequest, prompt_text: str,
@@ -1310,9 +2389,7 @@ class GoogleTextSessionBroker(SessionBroker):
                     yield
                 finally:
                     write_ctx["acct"] = None
-        except OrdinaryHoldLockBusyError:
-            raise
-        except OrdinaryHoldActiveError:
+        except (OrdinaryHoldLockBusyError, OrdinaryHoldActiveError):
             raise
         except OrdinaryHoldError as exc:
             self._latch_in_memory_hold(exc.code)
@@ -1339,21 +2416,21 @@ class GoogleTextSessionBroker(SessionBroker):
                 turn.claim = claim
                 return
         self._abort_ended_turn_claim(state, claim, acct)
-        raise RequestRefused(400, "slot_closed", f"Google slot '{self._snapshot.label}' turn ended before send.")
+        raise RequestRefused(400, _ERR_SLOT_CLOSED, f"Google slot '{self._snapshot.label}' turn ended before send.")
 
     def _claim_and_deliver_turn(
         self, peer: socket.socket, model: str, state, turn: _GoogleTurnLifecycle, wc_in: int, send=None,
     ) -> None:
         with turn._lock:
             if self._turn_or_slot_stopped(turn):
-                raise RequestRefused(400, "slot_closed", f"Google slot '{self._snapshot.label}' turn ended before send.")
+                raise RequestRefused(400, _ERR_SLOT_CLOSED, f"Google slot '{self._snapshot.label}' turn ended before send.")
         self._recheck_after_acquire(peer)
         self._budget.check_claimable(worst_case_units=wc_in + _MAX_OUTPUT_TOKENS, attempts=1)
         write_ctx: dict[str, object] = {"acct": None}
         with self._google_write_fence(write_ctx):
             with turn._lock:
                 if self._turn_or_slot_stopped(turn):
-                    raise RequestRefused(400, "slot_closed", f"Google slot '{self._snapshot.label}' turn ended before send.")
+                    raise RequestRefused(400, _ERR_SLOT_CLOSED, f"Google slot '{self._snapshot.label}' turn ended before send.")
             self._check_ordinary_hold_before_write(write_ctx)
             op_id = secrets.token_hex(16)
             claim = self._claim_google_budget(state, wc_in=wc_in, op_id=op_id)
@@ -1363,16 +2440,435 @@ class GoogleTextSessionBroker(SessionBroker):
             if send is not None:
                 send()
 
-    def _execute_turn(self, peer: socket.socket, parsed: _ParsedGoogleRequest, cancel: threading.Event) -> None:
-        self._recheck_after_acquire(peer)
-        self._reap_if_idle()
-        reuse = (
-            not parsed.is_auxiliary
-            and self._runner is not None
-            and self._main_session_id is not None
-            and parsed.history_fingerprint == self._committed_fingerprint
+    def _can_reuse_session(self, parsed: _ParsedGoogleRequest) -> bool:
+        if (
+            parsed.is_auxiliary
+            or parsed.trailing_tool_output is not None
+            or self._runner is None
+            or self._main_session_id is None
+        ):
+            return False
+        if (
+            parsed.history_fingerprint != self._committed_fingerprint
+            or parsed.instructions_sha256 != self._committed_instructions_sha256
+            or parsed.tools_fingerprint != self._committed_tools_fingerprint
+        ):
+            return False
+        wire_budget = 700_000 if parsed.tools_active else 460_000
+        return (self._committed_prompt_bytes + len(parsed.newest_text.encode("utf-8")) + 4096) <= wire_budget
+
+    def _matches_open_turn(self, parsed: _ParsedGoogleRequest, ot: _OpenTurn | None) -> bool:
+        if ot is None or ot.pending_call is None or parsed.trailing_tool_output is None:
+            return False
+        expected_fp = _items_fingerprint(list(ot.prior_items) + ot.turn_items_log)
+        return (
+            parsed.model == ot.model
+            and parsed.session_binding == ot.session_binding
+            and parsed.instructions_sha256 == ot.instructions_sha256
+            and parsed.tools_fingerprint == ot.tools_fingerprint
+            and parsed.history_fingerprint == expected_fp
+            and parsed.trailing_tool_output.call_id == ot.pending_call.call_id
         )
-        prompt_text = build_prompt_for_turn(parsed, reuse_session=reuse)
+
+    def _make_tools_permit(self, ot: _OpenTurn) -> TurnPermit:
+        callable_tools = frozenset(_KEY_MCP_PREFIX + t.name for t in ot.active_tools)
+        declared_tools = callable_tools | _RESOURCE_TOOL_NAMES
+        return TurnPermit(
+            expected_model=ot.model,
+            allowed_declared_tools=declared_tools,
+            allowed_callable_tools=callable_tools,
+            allowed_thought_signatures=frozenset(ot.observed_thought_signatures),
+            observed_denied_or_unknown_calls=frozenset(ot.observed_denied_or_unknown_calls),
+        )
+
+    def _check_outbound_text_security(self, peer: socket.socket, runner, raw_text: str) -> str:
+        normalized = _SURROGATE_RE.sub("\ufffd", raw_text)
+        canaries = runner.canaries() if hasattr(runner, "canaries") else ()
+        if canaries and contains_secret_canary(normalized.encode("utf-8"), canaries):
+            self._handle_canary_fault(peer)
+        port = runner.mcp_port() if hasattr(runner, "mcp_port") else None
+        return _scrub_sandbox_text(normalized, mcp_port=port)
+
+    def _wait_open_turn_event(
+        self, ot: _OpenTurn, cancel: threading.Event, deadline: float,
+    ) -> tuple:
+        while True:
+            if cancel.is_set() or self._slot_closed or self._stopped.is_set() or self._revoked.is_set():
+                raise AcpUpstreamError("Turn cancelled")
+            if self._clock() >= deadline:
+                raise AcpUpstreamError("Standalone Google ACP tool step timed out")
+            try:
+                return ot.event_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+    def _safe_turn_error_message(self, peer: socket.socket, runner, err: BaseException) -> str:
+        safe = self._check_outbound_text_security(peer, runner, str(err))
+        return f"Google turn failed: {safe}"
+
+    def _raise_step_exception(self, peer: socket.socket, runner, exc: BaseException, *, canary_hit: bool) -> None:
+        if canary_hit:
+            self._handle_canary_fault(peer)
+        if isinstance(exc, OrdinaryHoldActiveError):
+            self._retire_runner()
+            raise exc
+        if isinstance(exc, AcpToolFaultError):
+            self._handle_tool_fault(peer)
+        if isinstance(exc, AcpAuthExpiredError):
+            self._retire_runner()
+            raise RequestRefused(
+                400,
+                "upstream_auth_failed",
+                f"Google login expired or revoked for {self._snapshot.label}; run "
+                f"`oc-sandbox google disconnect {self._snapshot.label}` and "
+                f"`oc-sandbox google connect {self._snapshot.label}`.",
+            ) from None
+        if isinstance(exc, (AcpUpstreamError, LiveAcpError, MetadataDestinationError, NativeArtifactError)):
+            msg = self._safe_turn_error_message(peer, runner, exc)
+            self._retire_runner()
+            raise RequestRefused(400, "google_turn_failed", msg) from None
+        raise exc
+
+    def _handle_open_turn_event(
+        self, peer: socket.socket, ot: _OpenTurn, event: tuple,
+    ) -> None:
+        kind = event[0]
+        if kind == "fault":
+            with self._open_turn_lock:
+                prev_async = self._async_fault
+                self._async_fault = None
+            canary_hit = bool(event[2]) or bool(prev_async and prev_async[1])
+            runner = ot.runner
+            self._abort_open_turn(force_retire=True)
+            self._raise_step_exception(peer, runner, event[1], canary_hit=canary_hit)
+        if kind == "tool_call":
+            pending: PendingMcpCall = event[1]
+            if ot.rounds_used >= _MAX_TOOL_ROUNDS_PER_TURN:
+                self._abort_open_turn(force_retire=False)
+                raise RequestRefused(
+                    400,
+                    "tool_round_limit_reached",
+                    "Tool loop reached the 200-round safety limit for this turn. Send a follow-up message to continue.",
+                )
+            commentary = self._check_outbound_text_security(peer, ot.runner, ot.driver.drain_text())
+            if commentary:
+                ot.turn_items_log.append({"kind": _KEY_MESSAGE, "role": "assistant", "text": commentary})
+            ot.turn_items_log.append({
+                "kind": _KEY_FUNCTION_CALL,
+                "call_id": pending.call_id,
+                "name": pending.opencode_name,
+                "arguments": pending.arguments_json,
+            })
+            self._committed_prompt_bytes += len(commentary.encode("utf-8")) + len(pending.arguments_json.encode("utf-8"))
+            ot.pending_call = pending
+            ot.item_seq += 1
+            ot.last_activity = self._clock()
+            self._last_activity = ot.last_activity
+            self._consecutive_tool_faults = 0
+            frames = _format_function_call_sse(
+                ot.model, pending, self._next_response_id(), ot.sse_receipt,
+                commentary=commentary, item_seq=ot.item_seq,
+            )
+            self._deliver_sse_frames(peer, frames, history_shortened=ot.history_shortened)
+            ot.history_shortened = False
+            return
+        # kind == "complete"
+        final_text = self._check_outbound_text_security(peer, ot.runner, str(event[1]))
+        ot.driver.join(timeout=1.0)
+        self._clear_open_turn()
+        if ot.sse_receipt is None:
+            self._retire_runner()
+            raise RequestRefused(400, "google_turn_failed", "Google turn failed: Host forwarder observed no upstream inference receipt")
+        self._consecutive_tool_faults = 0
+        self._last_activity = self._clock()
+        ot.turn_items_log.append({"kind": _KEY_MESSAGE, "role": "assistant", "text": final_text})
+        self._committed_fingerprint = _items_fingerprint(list(ot.prior_items) + ot.turn_items_log)
+        self._committed_prompt_bytes += len(final_text.encode("utf-8"))
+        frames = _format_sse_reply(ot.model, final_text, self._next_response_id(), ot.sse_receipt)
+        self._deliver_sse_frames(peer, frames, history_shortened=ot.history_shortened)
+
+    def _execute_tool_step(
+        self, peer: socket.socket, parsed: _ParsedGoogleRequest, cancel: threading.Event, *, resuming: bool,
+    ) -> None:
+        self._require_account_not_held()
+        if resuming:
+            ot = self._open_turn
+            assert ot is not None and ot.pending_call is not None and parsed.trailing_tool_output is not None
+            consumed = ot.pending_call
+            ot.pending_call = None
+            ot.turn_items_log.append({
+                "kind": _KEY_FUNCTION_CALL_OUTPUT,
+                "call_id": parsed.trailing_tool_output.call_id,
+                "output": _sanitize_control_chars(parsed.trailing_tool_output.output),
+            })
+            if ot.runner.remaining_mcp_calls() > 0:
+                self._resume_local_sequential_call(peer, ot, consumed, parsed.trailing_tool_output, cancel)
+                return
+            self._resume_upstream_tool_step(peer, ot, consumed, parsed.trailing_tool_output, cancel)
+            return
+        self._start_new_tool_turn(peer, parsed, cancel)
+
+    def _resume_local_sequential_call(
+        self,
+        peer: socket.socket,
+        ot: _OpenTurn,
+        consumed: PendingMcpCall,
+        tool_out: _TrailingToolOutput,
+        cancel: threading.Event,
+    ) -> None:
+        with self._queue_lock:
+            self._active_turn_peer = (peer, cancel)
+        try:
+            ot.runner.set_step_turn(None, None)
+            ot.driver.clear_permission_in_flight()
+            ot.runner.arm_next_mcp_call()
+            consumed.result_text = tool_out.output
+            consumed.is_error = tool_out.is_error
+            self._committed_prompt_bytes += len(tool_out.output.encode("utf-8"))
+            consumed.resume_event.set()
+            event = self._wait_open_turn_event(ot, cancel, self._clock() + _TURN_DEADLINE_S)
+            self._handle_open_turn_event(peer, ot, event)
+        except AcpUpstreamError as err:
+            msg = self._safe_turn_error_message(peer, ot.runner, err)
+            self._abort_open_turn(force_retire=False)
+            raise RequestRefused(400, "google_turn_failed", msg) from None
+        finally:
+            with self._queue_lock:
+                self._active_turn_peer = None
+
+    def _make_internal_renew_fn(
+        self, ot: _OpenTurn, accountant: _GoogleStepAccountant, est_wc: int,
+    ) -> Callable[[], bool]:
+        def _renew() -> bool:
+            if ot.internal_retries_used >= _MAX_INTERNAL_ERROR_RETRIES_PER_STEP or ot.rounds_used >= _MAX_TOOL_ROUNDS_PER_TURN:
+                return False
+            try:
+                self._require_account_not_held()
+                ot.internal_retries_used += 1
+                ot.rounds_used += 1
+                ot.sse_receipt = None
+                new_permit = self._make_tools_permit(ot)
+                claim_fn, settle_fn = accountant.open_call(est_wc, permit=new_permit)
+                ot.step_permit = new_permit
+                ot.runner.set_step_turn(
+                    new_permit,
+                    claim_fn,
+                    settle_fn=settle_fn,
+                    arm_fn=lambda rec: _partition_step_function_calls(ot, rec, renew_fn=_renew),
+                )
+                return True
+            except Exception:
+                return False
+
+        return _renew
+
+    def _on_before_resource_deny_for(self, ot: _OpenTurn) -> None:
+        if ot.runner.remaining_mcp_calls() > 0:
+            return
+        if ot.step_permit is not None and not ot.step_permit.closed and ot.step_permit.receipt is None:
+            return
+        if ot.renew_fn is None or not ot.renew_fn():
+            ot.event_queue.put(("fault", AcpUpstreamError("Internal resource denial retry limit reached"), False))
+
+    def _resume_upstream_tool_step(
+        self,
+        peer: socket.socket,
+        ot: _OpenTurn,
+        consumed: PendingMcpCall,
+        tool_out: _TrailingToolOutput,
+        cancel: threading.Event,
+    ) -> None:
+        est_wc = len(tool_out.output.encode("utf-8")) + _SERVER_OVERHEAD_TOKENS + _MAX_OUTPUT_TOKENS
+        accountant = _GoogleStepAccountant(self, peer, ot.model)
+        ot.rounds_used += 1
+        ot.internal_retries_used = 0
+        ot.sse_receipt = None
+        renew_fn = self._make_internal_renew_fn(ot, accountant, est_wc)
+        ot.renew_fn = renew_fn
+        with self._queue_lock:
+            self._active_turn_peer = (peer, cancel)
+        exc_info: tuple[object, object, object] = (None, None, None)
+        completed = False
+        try:
+            permit = self._make_tools_permit(ot)
+            claim_fn, settle_fn = accountant.open_call(est_wc, permit=permit)
+            ot.step_permit = permit
+            ot.runner.set_step_turn(
+                permit,
+                claim_fn,
+                settle_fn=settle_fn,
+                arm_fn=lambda rec: _partition_step_function_calls(ot, rec, renew_fn=renew_fn),
+            )
+            ot.driver.clear_permission_in_flight()
+            consumed.result_text = tool_out.output
+            consumed.is_error = tool_out.is_error
+            self._committed_prompt_bytes += len(tool_out.output.encode("utf-8"))
+            consumed.resume_event.set()
+            event = self._wait_open_turn_event(ot, cancel, self._clock() + _TURN_DEADLINE_S)
+            completed = event[0] in ("tool_call", "complete")
+            self._handle_open_turn_event(peer, ot, event)
+        except AcpUpstreamError as err:
+            exc_info = (type(err), err, err.__traceback__)
+            msg = self._safe_turn_error_message(peer, ot.runner, err)
+            self._abort_open_turn(force_retire=False)
+            raise RequestRefused(400, "google_turn_failed", msg) from None
+        except BaseException as exc:
+            exc_info = (type(exc), exc, exc.__traceback__)
+            raise
+        finally:
+            ot.renew_fn = None
+            if ot.step_permit is not None:
+                ot.step_permit.close()
+                ot.step_permit = None
+            with suppress(Exception):
+                ot.runner.set_step_turn(None, None)
+            with self._queue_lock:
+                self._active_turn_peer = None
+            accountant.close_call(completed=completed, exc_info=exc_info)
+
+    def _start_new_tool_turn(
+        self, peer: socket.socket, parsed: _ParsedGoogleRequest, cancel: threading.Event,
+    ) -> None:
+        reuse = self._can_reuse_session(parsed)
+        prompt_text, shortened = _build_prompt_with_meta(parsed, reuse_session=reuse)
+        est_wc = len(prompt_text.encode("utf-8")) + _SERVER_OVERHEAD_TOKENS + _MAX_OUTPUT_TOKENS
+        accountant = _GoogleStepAccountant(self, peer, str(parsed.model))
+        ev_q: queue.Queue = queue.Queue()
+        ot: _OpenTurn | None = None
+        exc_info: tuple[object, object, object] = (None, None, None)
+        completed = False
+        with self._queue_lock:
+            self._active_turn_peer = (peer, cancel)
+        try:
+            self._recheck_after_acquire(peer)
+            runner = self._ensure_runner()
+            deadline = self._clock() + _TURN_DEADLINE_S
+            session_id = self._open_turn_session(runner, parsed, reuse, deadline)
+            initial_log: list[dict] = []
+            if parsed.trailing_tool_output is not None:
+                initial_log.append({
+                    "kind": _KEY_FUNCTION_CALL_OUTPUT,
+                    "call_id": parsed.trailing_tool_output.call_id,
+                    "output": _sanitize_control_chars(parsed.trailing_tool_output.output),
+                })
+            else:
+                initial_log.append({"kind": _KEY_MESSAGE, "role": "user", "text": parsed.newest_text})
+            ot = _OpenTurn(
+                runner=runner,
+                session_id=session_id,
+                model=str(parsed.model),
+                session_binding=parsed.session_binding,
+                instructions_sha256=parsed.instructions_sha256,
+                tools_fingerprint=parsed.tools_fingerprint,
+                active_tools=parsed.active_tools,
+                prior_items=parsed.prior_items,
+                turn_items_log=initial_log,
+                driver=None,
+                pending_call=None,
+                event_queue=ev_q,
+                rounds_used=1,
+                last_activity=self._clock(),
+                history_shortened=shortened,
+            )
+            renew_fn = self._make_internal_renew_fn(ot, accountant, est_wc)
+            ot.renew_fn = renew_fn
+            permit = self._make_tools_permit(ot)
+            claim_fn, settle_fn = accountant.open_call(est_wc, permit=permit)
+            ot.step_permit = permit
+
+            def _publish_driver(drv: object) -> None:
+                ot.driver = drv
+                with self._open_turn_lock:
+                    self._open_turn = ot
+
+            runner.start_tool_turn(
+                session_id=session_id,
+                model=str(parsed.model),
+                prompt_text=prompt_text,
+                deadline=deadline,
+                permit=permit,
+                claim_budget=claim_fn,
+                settle_fn=settle_fn,
+                arm_fn=lambda rec: _partition_step_function_calls(ot, rec, renew_fn=renew_fn),
+                on_driver_ready=_publish_driver,
+                on_tool_call=lambda p: ev_q.put(("tool_call", p)),
+                on_complete=lambda txt: ev_q.put(("complete", txt)),
+                on_fault=lambda exc: ev_q.put(("fault", exc, False)),
+                on_before_resource_deny=lambda: self._on_before_resource_deny_for(ot),
+            )
+            self._committed_prompt_bytes += len(prompt_text.encode("utf-8"))
+            event = self._wait_open_turn_event(ot, cancel, deadline)
+            completed = event[0] in ("tool_call", "complete")
+            self._handle_open_turn_event(peer, ot, event)
+        except AcpUpstreamError as err:
+            exc_info = (type(err), err, err.__traceback__)
+            msg = self._safe_turn_error_message(peer, self._runner, err)
+            self._abort_open_turn(force_retire=False)
+            raise RequestRefused(400, "google_turn_failed", msg) from None
+        except (LiveAcpError, MetadataDestinationError, NativeArtifactError) as err:
+            exc_info = (type(err), err, err.__traceback__)
+            msg = self._safe_turn_error_message(peer, self._runner, err)
+            self._retire_runner()
+            raise RequestRefused(400, "google_turn_failed", msg) from None
+        except BaseException as exc:
+            exc_info = (type(exc), exc, exc.__traceback__)
+            raise
+        finally:
+            if ot is not None:
+                ot.renew_fn = None
+                if ot.step_permit is not None:
+                    ot.step_permit.close()
+                    ot.step_permit = None
+                with suppress(Exception):
+                    ot.runner.set_step_turn(None, None)
+            with self._queue_lock:
+                self._active_turn_peer = None
+            accountant.close_call(completed=completed, exc_info=exc_info)
+
+    def _execute_turn(self, peer: socket.socket, parsed: _ParsedGoogleRequest, cancel: threading.Event) -> None:
+        self._reap_if_idle()
+        self._recheck_after_acquire(peer)
+        if parsed.is_auxiliary and self._has_open_turn():
+            raise RequestRefused(
+                400,
+                "auxiliary_turn_busy",
+                "Background title/summary request skipped while an interactive tool turn is active.",
+            )
+        resuming = False
+        if not parsed.is_auxiliary:
+            with self._open_turn_lock:
+                ot = self._open_turn
+            if self._matches_open_turn(parsed, ot):
+                resuming = True
+            elif ot is not None:
+                self._abort_open_turn(force_retire=False)
+        if resuming or (parsed.tools_active and not parsed.is_auxiliary):
+            self._execute_tool_step(peer, parsed, cancel, resuming=resuming)
+            return
+        self._execute_text_only_turn(peer, parsed, cancel)
+
+    def _commit_text_turn_history(
+        self, parsed: _ParsedGoogleRequest, prompt_text: str, clean_text: str,
+    ) -> None:
+        if parsed.is_auxiliary:
+            return
+        next_prior = list(parsed.prior_items)
+        if parsed.trailing_tool_output is not None:
+            next_prior.append({
+                "kind": _KEY_FUNCTION_CALL_OUTPUT,
+                "call_id": parsed.trailing_tool_output.call_id,
+                "output": _sanitize_control_chars(parsed.trailing_tool_output.output),
+            })
+        else:
+            next_prior.append({"kind": _KEY_MESSAGE, "role": "user", "text": parsed.newest_text})
+        next_prior.append({"kind": _KEY_MESSAGE, "role": "assistant", "text": clean_text})
+        self._committed_fingerprint = _items_fingerprint(next_prior)
+        self._committed_prompt_bytes += len(prompt_text.encode("utf-8")) + len(clean_text.encode("utf-8"))
+
+    def _execute_text_only_turn(self, peer: socket.socket, parsed: _ParsedGoogleRequest, cancel: threading.Event) -> None:
+        self._require_account_not_held()
+        reuse = self._can_reuse_session(parsed)
+        prompt_text, shortened = _build_prompt_with_meta(parsed, reuse_session=reuse)
         est_wc = len(prompt_text.encode("utf-8")) + _SERVER_OVERHEAD_TOKENS + _MAX_OUTPUT_TOKENS
 
         with self._budget.attempt(worst_case_units=est_wc, attempts=1) as state:
@@ -1391,23 +2887,18 @@ class GoogleTextSessionBroker(SessionBroker):
 
             try:
                 runner = self._ensure_runner()
-                deadline = time.monotonic() + _TURN_DEADLINE_S
+                deadline = self._clock() + _TURN_DEADLINE_S
                 session_id = self._open_turn_session(runner, parsed, reuse, deadline)
                 result = self._run_turn_on_runner(
                     runner, session_id, parsed, prompt_text, deadline, cancel, claim_budget, observed_receipt,
                 )
                 upstream_completed = True
+                clean_text = self._check_outbound_text_security(peer, runner, result.text)
                 self._consecutive_tool_faults = 0
-                self._last_activity = time.monotonic()
-                if not parsed.is_auxiliary:
-                    next_prior = list(parsed.prior_items) + [
-                        {"kind": "message", "role": "user", "text": parsed.newest_text},
-                        {"kind": "message", "role": "assistant", "text": result.text},
-                    ]
-                    self._committed_fingerprint = hashlib.sha256(
-                        json.dumps(next_prior, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
-                    ).hexdigest()
-                self._deliver_sse_reply(peer, parsed.model, result)
+                self._last_activity = self._clock()
+                self._commit_text_turn_history(parsed, prompt_text, clean_text)
+                frames = _format_sse_reply(str(parsed.model), clean_text, self._next_response_id(), result.receipt)
+                self._deliver_sse_frames(peer, frames, history_shortened=shortened)
             except OrdinaryHoldLockBusyError:
                 if isinstance(state, dict):
                     state["skip_backoff"] = True
@@ -1429,8 +2920,9 @@ class GoogleTextSessionBroker(SessionBroker):
                     f"`oc-sandbox google connect {self._snapshot.label}`.",
                 ) from None
             except (LiveAcpError, MetadataDestinationError, NativeArtifactError) as err:
+                msg = self._safe_turn_error_message(peer, self._runner, err)
                 self._retire_runner()
-                raise RequestRefused(400, "google_turn_failed", f"Google turn failed: {err}") from None
+                raise RequestRefused(400, "google_turn_failed", msg) from None
             except BaseException as exc:
                 if not hasattr(exc, "code"):
                     self._retire_runner()
@@ -1444,6 +2936,15 @@ class GoogleTextSessionBroker(SessionBroker):
                     with self._lock:
                         self._google_active_turns.discard(turn)
 
+    def _handle_canary_fault(self, peer: socket.socket) -> None:
+        self._slot_closed = True
+        self._trigger_revocation(exclude_peer=peer)
+        raise RequestRefused(
+            400,
+            _ERR_SLOT_CLOSED,
+            f"Google slot '{self._snapshot.label}' closed after a secret canary violation.",
+        )
+
     def _handle_tool_fault(self, peer: socket.socket) -> None:
         self._retire_runner()
         self._consecutive_tool_faults += 1
@@ -1452,7 +2953,7 @@ class GoogleTextSessionBroker(SessionBroker):
             self._trigger_revocation(exclude_peer=peer)
             raise RequestRefused(
                 400,
-                "slot_closed",
+                _ERR_SLOT_CLOSED,
                 f"Google slot '{self._snapshot.label}' closed after 3 consecutive unauthorized tool attempts.",
             )
         raise RequestRefused(
@@ -1461,10 +2962,14 @@ class GoogleTextSessionBroker(SessionBroker):
             "Gemini attempted a disabled tool call; the native process was retired. Send a new message to continue.",
         )
 
-    def _deliver_sse_reply(self, peer: socket.socket, model: str, result: LiveAcpTurnResult) -> None:
+    def _deliver_sse_frames(
+        self, peer: socket.socket, frames: list[bytes], *, history_shortened: bool = False,
+    ) -> None:
         peer.settimeout(5.0)
-        frames = _format_sse_reply(model, result.text, self._next_response_id(), result.receipt)
-        peer.sendall(sse_response_headers())
+        headers = sse_response_headers()
+        if history_shortened:
+            headers = headers[:-2] + b"X-OC-History-Shortened: true\r\n\r\n"
+        peer.sendall(headers)
         for frame in frames:
             peer.sendall(encode_chunk(frame))
         peer.sendall(b"0\r\n\r\n")
@@ -1491,7 +2996,7 @@ class GoogleTextSessionBroker(SessionBroker):
             st, code, msg, retry_after = _budget_error_status_and_retry(exc)
             return format_error_response(st, code, msg, retry_after=retry_after)
         if not isinstance(exc, (EOFError, OSError)):
-            return format_error_response(400, "google_broker_error", "Google text request failed.")
+            return format_error_response(400, "google_broker_error", "Google request failed.")
         return None
 
     def _handle_peer(self, peer: socket.socket) -> None:
@@ -1508,6 +3013,7 @@ class GoogleTextSessionBroker(SessionBroker):
                 expected_token=self._worker_token,
                 allowed_models=self._allowed_models,
                 expected_port=self._expected_port,
+                allow_tools=self._allow_tools,
             )
             if parsed.route == "models":
                 peer.sendall(format_models_response(self._models))
@@ -1719,7 +3225,7 @@ class GoogleSessionAdapter:
             spec=instance,
             readiness=ReadinessState.READY,
             models=snap.models,
-            route_policy="subscription text-only (all-at-once reply; no tools)",
+            route_policy="subscription (sandbox tools; no verified spending ceiling)",
             handle=snap,
         )
 
@@ -1730,6 +3236,7 @@ class GoogleSessionAdapter:
         port: int,
         worker_token: str,
         display_label: str | None = None,
+        proof_hardened: bool = False,
     ) -> dict:
         label = display_label or preflight.spec.label
         return {
@@ -1739,7 +3246,7 @@ class GoogleSessionAdapter:
             "models": {
                 model: {
                     "name": f"{model} - {label}",
-                    "capabilities": {"tools": False, "input": ["text"], "output": ["text"]},
+                    "capabilities": {"tools": not proof_hardened, "input": ["text"], "output": ["text"]},
                     "limit": {"context": 65536, "output": _MAX_OUTPUT_TOKENS},
                 }
                 for model in preflight.models
@@ -1815,6 +3322,7 @@ class GoogleSessionAdapter:
                 runner_factory=self._runner_factory,
                 request_budget=request_budget,
                 idle_reap_s=self._idle_reap_s,
+                allow_tools=not discovery_only,
                 socket_path=job.provider_socket,
                 relay_proof=job.relay_proof,
                 worker_token=worker_token,
