@@ -5,6 +5,7 @@ import errno
 import importlib.util
 import json
 import os
+import select
 import signal
 from pathlib import Path
 import tempfile
@@ -421,3 +422,2195 @@ class NativeDispatchTests(unittest.TestCase):
                 self.send(grant, holder=dead)
             self.assertFalse((self.directory / GRANT / "possibly-sent").exists())
             self.no_write()
+
+
+import socket
+import subprocess
+import sys
+
+from oc_claude import t2c_correlator
+from oc_claude import t2c_holder
+from oc_claude import t2c_launch
+from oc_claude import t2c_namespace
+from oc_claude import t2c_pin
+from oc_claude import t2c_protocol
+
+
+_C2_HOLDER_SID = "8672988d-e53f-41e8-bc86-696048ae5478"
+_C2_ALIAS_SID = "3d27398f-65fc-4af1-a0ca-bba0278db71d"
+_C2_USER_UUID = "71e1ba9f-062c-428f-8e1f-918d903296ca"
+_C2_SYS_UUID = "b2b15fe6-672a-4dd3-bb52-c668ab8d77c8"
+_C2_OPAQUE_WORK = "oc-work-sonnet"
+_C2_OPAQUE_OPUS = "oc-work-opus"
+_C2_OPAQUE_PERSONAL = "oc-personal-sonnet"
+_C2_REAL_SONNET = "claude-sonnet-4-6"
+_C2_REAL_OPUS = "claude-opus-4-6"
+
+
+def _c2_holder_config(*, tools_enabled=True, exit_after_normal_result=False, **extra):
+    return t2c_holder.HolderConfig(
+        holder_session_id=_C2_HOLDER_SID,
+        session_alias=_C2_ALIAS_SID,
+        initial_opaque_model=_C2_OPAQUE_WORK,
+        initial_real_model=_C2_REAL_SONNET,
+        allowed_opaque_models={_C2_OPAQUE_WORK: _C2_REAL_SONNET, _C2_OPAQUE_OPUS: _C2_REAL_OPUS},
+        projected_models=[{"value": _C2_OPAQUE_WORK, "displayName": "Claude Sonnet 4.6 - work"}],
+        pinned_claude_version="2.1.257",
+        derived_cwd="/sandbox/work",
+        tools_enabled=tools_enabled,
+        exit_after_normal_result=exit_after_normal_result,
+        foreign_model_labels={_C2_OPAQUE_PERSONAL: "personal"},
+        **extra,
+    )
+
+
+def _c2_init_req(req_id="init_1", *, with_mcp=True):
+    req = {
+        "subtype": "initialize",
+        "hooks": {
+            "PreToolUse": [{"hookCallbackIds": ["hook_0"]}],
+            "PostToolUse": [{"hookCallbackIds": ["hook_1"]}],
+        },
+        "appendSystemPrompt": "OpenCode rules",
+        "systemPromptSnapshot": False,
+        "skills": [],
+    }
+    if with_mcp:
+        req["sdkMcpServers"] = ["opencode"]
+        req["sdkMcpServerManifests"] = {
+            "opencode": {
+                "initializeResult": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "opencode", "version": "1.0.0"},
+                },
+                "toolsListResult": {
+                    "tools": [{
+                        "name": "read",
+                        "description": "Read a file",
+                        "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                    }],
+                },
+            }
+        }
+    return t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": req_id, "request": req})
+
+
+def _c2_init_resp(req_id="init_1"):
+    return t2c_protocol.encode_t2c_line({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": req_id,
+            "response": {
+                "commands": ["secret"],
+                "agents": [],
+                "account": {"email": "u@example.invalid", "apiProvider": "firstParty", "tokenSource": "oauth"},
+                "claude_code_version": "2.1.257",
+            },
+        },
+    })
+
+
+def _c2_user_line(text="hello", *, priority=None):
+    payload = {
+        "type": "user",
+        "uuid": _C2_USER_UUID,
+        "parent_tool_use_id": None,
+        "client_composed": True,
+        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+    }
+    if priority is not None:
+        payload["priority"] = priority
+    return t2c_protocol.encode_t2c_line(payload)
+
+
+def _c2_handshake_primary(holder, child_lines, sandbox_lines):
+    holder.process_sandbox_line(_c2_init_req(), write_child=child_lines.append, write_sandbox=sandbox_lines.append)
+    holder.process_child_line(_c2_init_resp(), write_child=child_lines.append, write_sandbox=sandbox_lines.append)
+    holder.process_child_line(
+        t2c_protocol.encode_t2c_line({
+            "type": "control_request", "request_id": "m1",
+            "request": {"subtype": "mcp_message", "server_name": "opencode",
+                        "message": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}},
+        }),
+        write_child=child_lines.append, write_sandbox=sandbox_lines.append,
+    )
+    holder.process_sandbox_line(
+        t2c_protocol.encode_t2c_line({
+            "type": "control_response", "response": {"subtype": "success", "request_id": "m1", "response": {
+                "mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {
+                    "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "opencode", "version": "1.0.0"},
+                }},
+            }},
+        }),
+        write_child=child_lines.append, write_sandbox=sandbox_lines.append,
+    )
+    holder.process_child_line(
+        t2c_protocol.encode_t2c_line({
+            "type": "control_request", "request_id": "m2",
+            "request": {"subtype": "mcp_message", "server_name": "opencode",
+                        "message": {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}},
+        }),
+        write_child=child_lines.append, write_sandbox=sandbox_lines.append,
+    )
+    holder.process_sandbox_line(
+        t2c_protocol.encode_t2c_line({
+            "type": "control_response", "response": {"subtype": "success", "request_id": "m2", "response": {
+                "mcp_response": {"jsonrpc": "2.0", "id": 2, "result": {
+                    "tools": [{"name": "read", "description": "Read a file", "inputSchema": {"type": "object"}}],
+                }},
+            }},
+        }),
+        write_child=child_lines.append, write_sandbox=sandbox_lines.append,
+    )
+    holder.process_child_line(
+        t2c_protocol.encode_t2c_line({
+            "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
+            "cwd": "/host/real", "tools": ["mcp__opencode__read"],
+            "mcp_servers": [{"name": "opencode", "status": "connected"}],
+            "model": _C2_REAL_SONNET, "permissionMode": "dontAsk",
+            "slash_commands": [], "plugins": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
+        }),
+        write_child=child_lines.append, write_sandbox=sandbox_lines.append,
+    )
+
+
+class TestClaudeT2cPin(unittest.TestCase):
+    def test_compute_tree_digest_and_verify_pin_success_and_all_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tree"
+            root.mkdir(mode=0o755)
+            bin_dir = root / "bin"
+            bin_dir.mkdir(mode=0o755)
+            exe = bin_dir / "claude"
+            exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            exe.chmod(0o755)
+            (root / "data.txt").write_text("abc", encoding="ascii")
+            (root / "data.txt").chmod(0o644)
+            os.symlink("data.txt", root / "link.txt")
+
+            digest = t2c_pin.compute_tree_digest(root)
+            pin = t2c_pin.ClaudeBinaryPin(
+                sdk_version="0.3.301", claude_version="2.1.257",
+                tree_sha256=digest, entrypoint_relpath="bin/claude",
+                feature_flag_state={"verbatim": True},
+            )
+            verified = t2c_pin.verify_pinned_installation(
+                root, pin, observed_sdk_version="0.3.301", observed_claude_version="2.1.257",
+                observed_feature_flags={"verbatim": True},
+            )
+            self.assertEqual(verified, exe.resolve())
+
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.verify_pinned_installation(root, pin, observed_sdk_version="0.3.999")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.verify_pinned_installation(root, pin, observed_claude_version="9.9.9")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.verify_pinned_installation(root, pin, observed_feature_flags={"verbatim": False})
+            # Security P2-3: feature_flag_state=None expects empty/absent flags and refuses non-empty observed flags
+            empty_flags_pin = t2c_pin.ClaudeBinaryPin("0.3.301", "2.1.257", digest, "bin/claude")
+            self.assertEqual(t2c_pin.verify_pinned_installation(root, empty_flags_pin), exe.resolve())
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.verify_pinned_installation(root, empty_flags_pin, observed_feature_flags={"unexpected": True})
+
+            exe.write_text("#!/bin/sh\necho tampered\n", encoding="ascii")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.verify_pinned_installation(root, pin)
+            exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+
+            no_exec_pin = t2c_pin.ClaudeBinaryPin("0.3.301", "2.1.257", digest, "data.txt")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.verify_pinned_installation(root, no_exec_pin)
+            missing_pin = t2c_pin.ClaudeBinaryPin("0.3.301", "2.1.257", digest, "bin/missing")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.verify_pinned_installation(root, missing_pin)
+
+            for bad_pin_args in (
+                ("bad", "2.1.257", digest, "bin/claude"),
+                ("0.3.301", "bad", digest, "bin/claude"),
+                ("0.3.301", "2.1.257", "short", "bin/claude"),
+                ("0.3.301", "2.1.257", digest, "/abs"),
+                ("0.3.301", "2.1.257", digest, "../escape"),
+            ):
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_pin.ClaudeBinaryPin(*bad_pin_args)
+
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.compute_tree_digest(Path("relative"))
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.compute_tree_digest(Path(tmp) / "does-not-exist")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.compute_tree_digest(root, expected_uid=os.getuid() + 1)
+
+            (root / "data.txt").chmod(0o666)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.compute_tree_digest(root)
+            (root / "data.txt").chmod(0o644)
+
+            with patch.object(t2c_pin, "_MAX_FILE_BYTES", 1):
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_pin.compute_tree_digest(root)
+            with patch.object(t2c_pin, "_MAX_TREE_FILES", 1):
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_pin.compute_tree_digest(root)
+
+            os.symlink("/etc/passwd", root / "abs_link")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.compute_tree_digest(root)
+            (root / "abs_link").unlink()
+
+            os.symlink("../outside", root / "esc_link")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.compute_tree_digest(root)
+            (root / "esc_link").unlink()
+
+            # Security P2-3: host-basename symlink escape-and-reenter (../../<root.name>/bin/claude) MUST be refused!
+            os.symlink(f"../../{root.name}/bin/claude", bin_dir / "reenter_link")
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_re:
+                t2c_pin.compute_tree_digest(root)
+            self.assertEqual(ctx_re.exception.code, "escaping_pin_symlink")
+            (bin_dir / "reenter_link").unlink()
+            # Valid relative symlink with ./ segment inside tree passes
+            os.symlink("./../data.txt", bin_dir / "ok_rel_link")
+            self.assertEqual(len(t2c_pin.compute_tree_digest(root)), 64)
+            (bin_dir / "ok_rel_link").unlink()
+            # Resolve-escape branch (when lexical passes but mocked resolve escapes)
+            os.symlink("data.txt", root / "mock_esc")
+            fd_mock = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with patch.object(Path, "resolve", return_value=Path("/etc/passwd")):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_pin._validate_symlink_target(fd_mock, "mock_esc", root=root, rel_parent="")
+            finally:
+                os.close(fd_mock)
+            (root / "mock_esc").unlink()
+
+            # Security P2-3: non-UTF-8 & newline filenames refused with T2cRefusal, plus read-loop size cap & OSError wrapping
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin._check_safe_name("bad\nname")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin._check_safe_name("bad\udc80name")
+            with patch.object(t2c_pin.os, "open", side_effect=OSError("race")):
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_pin._hash_regular_file(0, "x", expected_uid=os.getuid())
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_pin._walk_subdir(0, "d", "d", root=root, expected_uid=os.getuid(), records=[])
+            with patch.object(t2c_pin.os, "read", return_value=b"x" * 10), patch.object(t2c_pin, "_MAX_FILE_BYTES", 5):
+                fd_big = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with self.assertRaises(t2c_launch.T2cRefusal) as ctx_big:
+                        t2c_pin._hash_regular_file(fd_big, "data.txt", expected_uid=os.getuid())
+                    self.assertEqual(ctx_big.exception.code, "pin_file_too_large")
+                finally:
+                    os.close(fd_big)
+
+            os.mkfifo(root / "pipe_entry")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.compute_tree_digest(root)
+            (root / "pipe_entry").unlink()
+
+            with patch.object(t2c_pin.stat, "S_ISREG", side_effect=[False, True]):
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        t2c_pin._hash_regular_file(fd, "data.txt", expected_uid=os.getuid())
+                    finally:
+                        os.close(fd)
+
+
+class TestClaudeT2cNamespace(unittest.TestCase):
+    def test_prepare_namespace_refresh_lock_and_post_run_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rt = base / "rt"
+            cfg = base / "cfg"
+            tree = base / "tree"
+            rt.mkdir(mode=0o700)
+            cfg.mkdir(mode=0o700)
+            tree.mkdir(mode=0o755)
+            exe = tree / "claude"
+            exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            exe.chmod(0o755)
+            tree_sha = t2c_pin.compute_tree_digest(tree)
+            plan = t2c_namespace.prepare_t2c_namespace(
+                rt,
+                pinned_tree_root=tree,
+                pinned_tree_sha256=tree_sha,
+                entrypoint_relpath="claude",
+                claude_config_dir=cfg,
+                derived_workspace_path="/sandbox/work",
+                holder_argv=("/run/oc-claude-bin/claude", "--no-session-persistence"),
+                holder_env={"LANG": "C.UTF-8", "ENABLE_TOOL_SEARCH": "false"},
+                passwd_home="/home/holder-fake",
+                seccomp_fd=7,
+            )
+            self.assertIn("--property=KillMode=control-group", plan.argv)
+            self.assertIn("--unshare-all", plan.argv)
+            self.assertIn("/etc/claude-code", plan.argv)
+            self.assertIn("--seccomp", plan.argv)
+            self.assertIn(str(plan.scratch_dir / "tmp"), plan.argv)
+            self.assertIn(tree_sha, plan.argv)
+            self.assertIn("rootless_same_uid", plan.post_execve_dumpable_note)
+            ms = json.loads((plan.managed_settings_dir / "managed-settings.json").read_text(encoding="ascii"))
+            self.assertEqual(ms["crossSessionInbound"], "refuse")
+            self.assertEqual(ms["forceLoginMethod"], "claudeai")
+
+            # Verify pre-exec trampoline matches compute_tree_digest and refuses tampered tree or unpinned target (I2 TOCTOU)
+            tramp_ok = subprocess.run(
+                [sys.executable, "-IBS", "-c", t2c_namespace._PRE_EXEC_TRAMPOLINE, str(tree), tree_sha, "claude", str(exe)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(tramp_ok.returncode, 0)
+            self.assertEqual(tramp_ok.stdout.strip(), "ok")
+            tramp_bad = subprocess.run(
+                [sys.executable, "-IBS", "-c", t2c_namespace._PRE_EXEC_TRAMPOLINE, str(tree), "0" * 64, "claude", str(exe)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(tramp_bad.returncode, 126)
+            # General P2-3 / Security P1-4: trampoline refuses executable outside pinned tree even with matching digest
+            tramp_esc = subprocess.run(
+                [sys.executable, "-IBS", "-c", t2c_namespace._PRE_EXEC_TRAMPOLINE, str(tree), tree_sha, "claude", "/bin/sh"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(tramp_esc.returncode, 126)
+
+            # Item 6: stop_t2c_unit & make_unit_stopper (clean stop, SIGKILL fallback, unconfirmed, timeout, invalid unit)
+            unit_ok = t2c_namespace.reserve_t2c_unit()
+            rt_user_base = Path(tmp) / "rt-user"
+            rt_user_base.mkdir(mode=0o700)
+            (rt_user_base / str(os.getuid())).mkdir(mode=0o700)
+            calls: list[list[str]] = []
+
+            def _fake_systemctl_clean(argv, **_kw):
+                calls.append(list(argv))
+                if "show" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout=b"inactive\n", stderr=b"")
+                return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+            t2c_namespace.make_unit_stopper(unit_ok, run_fn=_fake_systemctl_clean, runtime_base=rt_user_base)()
+            self.assertEqual(len(calls), 2)
+
+            show_states = iter([b"active\n", b"failed\n"])
+
+            def _fake_systemctl_sigkill(argv, **_kw):
+                if "show" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout=next(show_states), stderr=b"")
+                return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+            t2c_namespace.stop_t2c_unit(unit_ok, run_fn=_fake_systemctl_sigkill, runtime_base=rt_user_base)
+
+            def _fake_systemctl_stuck(argv, **_kw):
+                if "show" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout=b"active\n", stderr=b"")
+                return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                t2c_namespace.stop_t2c_unit(unit_ok, run_fn=_fake_systemctl_stuck, runtime_base=rt_user_base)
+            self.assertEqual(ctx.exception.code, "unit_stop_unconfirmed")
+
+            # Security P1-2 / General P2-1: rc != 0 with empty stdout MUST fail closed as unit_stop_unconfirmed!
+            def _fake_systemctl_bus_err(argv, **_kw):
+                if "show" in argv:
+                    return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"Failed to connect to bus\n")
+                return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"Failed to connect to bus\n")
+
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_bus:
+                t2c_namespace.stop_t2c_unit(unit_ok, run_fn=_fake_systemctl_bus_err, runtime_base=rt_user_base)
+            self.assertEqual(ctx_bus.exception.code, "unit_stop_unconfirmed")
+
+            # Poll while state == "deactivating" after SIGKILL: succeeds when transitioning to inactive, refuses if stuck
+            deact_ok = iter([b"active\n", b"deactivating\n", b"inactive\n"])
+            sleeps: list[float] = []
+            t2c_namespace.stop_t2c_unit(
+                unit_ok,
+                run_fn=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout=(next(deact_ok) if "show" in argv else b""), stderr=b""),
+                poll_attempts=3, poll_interval_s=0.05, sleep_fn=sleeps.append, runtime_base=rt_user_base,
+            )
+            self.assertEqual(sleeps, [0.05])
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_deact:
+                t2c_namespace.stop_t2c_unit(
+                    unit_ok,
+                    run_fn=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout=(b"deactivating\n" if "show" in argv else b""), stderr=b""),
+                    poll_attempts=2, poll_interval_s=0.01, sleep_fn=lambda _s: None, runtime_base=rt_user_base,
+                )
+            self.assertEqual(ctx_deact.exception.code, "unit_stop_unconfirmed")
+
+            # Security P2-2: prepare_t2c_namespace refuses derived_workspace_path overlapping system/scratch mounts or invalid segments
+            for bad_ws in ("/usr", "/tmp", "/proc", "/dev", "/bin", "/lib", "/lib64", "/sandbox/../etc", "relative", "/sandbox//a"):
+                with self.subTest(bad_ws=bad_ws), self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace.prepare_t2c_namespace(
+                        rt,
+                        pinned_tree_root=tree, pinned_tree_sha256=tree_sha, entrypoint_relpath="claude",
+                        claude_config_dir=cfg, derived_workspace_path=bad_ws,
+                        holder_argv=("/run/oc-claude-bin/claude",), holder_env={}, passwd_home="/home/holder",
+                    )
+
+            def _fake_systemctl_timeout(argv, **_kw):
+                raise subprocess.TimeoutExpired(argv, 5.0)
+
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                t2c_namespace.stop_t2c_unit(unit_ok, run_fn=_fake_systemctl_timeout, runtime_base=rt_user_base)
+            self.assertEqual(ctx.exception.code, "unit_stop_unconfirmed")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.stop_t2c_unit("bad.service", run_fn=_fake_systemctl_clean)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.make_unit_stopper("bad.service")
+
+            with t2c_namespace.shared_config_refresh_lock(cfg) as lock_path:
+                self.assertEqual(lock_path, cfg / "refresh.lock")
+            with patch.object(t2c_namespace.stat, "S_ISREG", return_value=False):
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    with t2c_namespace.shared_config_refresh_lock(cfg):
+                        pass
+            # Security P2-2: symlinked refresh.lock raises T2cRefusal, not raw OSError
+            (cfg / "refresh.lock").unlink()
+            os.symlink("/etc/passwd", cfg / "refresh.lock")
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_rl:
+                with t2c_namespace.shared_config_refresh_lock(cfg):
+                    pass
+            self.assertEqual(ctx_rl.exception.code, "untrusted_refresh_lock")
+            (cfg / "refresh.lock").unlink()
+            clean_scan = t2c_namespace.scan_post_run_state(
+                workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
+            )
+            self.assertEqual(clean_scan, t2c_namespace.PostRunScan(anomalies=(), config_notes=()))
+            (plan.workspace_dir / "leaked").write_text("x", encoding="ascii")
+            (plan.scratch_dir / "tmp" / "scratch.txt").write_text("ok", encoding="ascii")
+            nested_sub = plan.scratch_dir / "tmp" / "cc-socks-1000"
+            nested_sub.mkdir(mode=0o700)
+            os.symlink("/etc/passwd", nested_sub / "bad.lnk")
+            os.mkfifo(nested_sub / "bad.fifo")
+            (cfg / "refresh.lock").write_text("", encoding="ascii")
+            (cfg / "unexpected.json").write_text("{}", encoding="ascii")
+            sock_path = plan.scratch_dir / "runtime" / "peer.sock"
+            nested_sock_path = nested_sub / "inbox.sock"
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(str(sock_path))
+                sock2.bind(str(nested_sock_path))
+                scan_res = t2c_namespace.scan_post_run_state(
+                    workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
+                )
+            finally:
+                sock.close()
+                sock2.close()
+                sock_path.unlink()
+                nested_sock_path.unlink()
+                (nested_sub / "bad.lnk").unlink()
+                (nested_sub / "bad.fifo").unlink()
+            self.assertEqual(
+                scan_res.anomalies,
+                (
+                    "unexpected_socket:runtime/peer.sock",
+                    "unexpected_socket:tmp/cc-socks-1000/inbox.sock",
+                    "unexpected_special:tmp/cc-socks-1000/bad.fifo",
+                    "unexpected_symlink:tmp/cc-socks-1000/bad.lnk",
+                    "workspace_dir_non_empty",
+                ),
+            )
+            self.assertEqual(scan_res.config_notes, ("config_entry:unexpected.json",))
+            with patch.object(t2c_namespace, "_MAX_SCAN_DEPTH", 0):
+                self.assertIn(
+                    "scan_depth_exceeded:tmp/cc-socks-1000",
+                    t2c_namespace.scan_post_run_state(
+                        workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
+                    ).anomalies,
+                )
+            with patch.object(t2c_namespace, "_MAX_SCAN_ENTRIES", 0):
+                self.assertIn(
+                    "scan_entry_cap_exceeded:tmp",
+                    t2c_namespace.scan_post_run_state(
+                        workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
+                    ).anomalies,
+                )
+            (plan.scratch_dir / "home").rmdir()
+            self.assertIn(
+                "missing_scratch_leaf:home",
+                t2c_namespace.scan_post_run_state(
+                    workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
+                ).anomalies,
+            )
+
+            bad_mode = base / "bad_mode"
+            bad_mode.mkdir(mode=0o755)
+            tree_link = base / "tree_link"
+            os.symlink(tree, tree_link)
+            tree_ww = base / "tree_ww"
+            tree_ww.mkdir(mode=0o777)
+            tree_ww.chmod(0o777)
+            for kwargs in (
+                {"runtime_root": Path("rel"), "pinned_tree_root": tree, "claude_config_dir": cfg},
+                {"runtime_root": base / "missing", "pinned_tree_root": tree, "claude_config_dir": cfg},
+                {"runtime_root": bad_mode, "pinned_tree_root": tree, "claude_config_dir": cfg},
+                {"runtime_root": rt, "pinned_tree_root": Path("rel_tree"), "claude_config_dir": cfg},
+                {"runtime_root": rt, "pinned_tree_root": base / "no_tree", "claude_config_dir": cfg},
+                {"runtime_root": rt, "pinned_tree_root": tree_link, "claude_config_dir": cfg},
+                {"runtime_root": rt, "pinned_tree_root": tree_ww, "claude_config_dir": cfg},
+                {"runtime_root": rt, "pinned_tree_root": tree, "pinned_tree_sha256": "bad", "claude_config_dir": cfg},
+                {"runtime_root": rt, "pinned_tree_root": tree, "entrypoint_relpath": "../bad", "claude_config_dir": cfg},
+                {"runtime_root": rt, "pinned_tree_root": tree, "entrypoint_relpath": "/abs", "claude_config_dir": cfg},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "runtime_max_sec": 0},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_argv": ()},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_argv": ("/usr/bin/sh", "-c", "id")},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_argv": ("/run/oc-claude-bin/../sh",)},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_argv": ("/run/oc-claude-bin/claude", "a\x00b")},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "passwd_home": "relative"},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "passwd_home": "/home/x:0:0:root"},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "passwd_home": "/etc"},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "passwd_home": "/run/oc-claude-cfg"},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "passwd_home": "/run/oc-claude-bin"},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "seccomp_fd": 1},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_env": {"BAD\x00": "1"}},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_env": {"A=B": "1"}},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_env": {"ANTHROPIC_API_KEY": "x"}},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_env": {"https_proxy": "http://127.0.0.1:8080"}},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_env": {"CLAUDE_CODE_USE_BEDROCK": "1"}},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_env": {"NODE_EXTRA_CA_CERTS": "/tmp/ca.pem"}},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_env": {"SSL_CERT_FILE": "/tmp/ca.pem"}},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_env": {"CLAUDE_CODE_SIMPLE": "1"}},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "holder_env": {"LD_PRELOAD": "/a.so"}},
+                {"runtime_root": rt, "pinned_tree_root": tree, "claude_config_dir": cfg, "unit": "bad.service"},
+            ):
+                merged = {
+                    "pinned_tree_sha256": tree_sha,
+                    "entrypoint_relpath": "claude",
+                    "derived_workspace_path": "/sandbox/work",
+                    "holder_argv": ("/run/oc-claude-bin/claude",),
+                    "holder_env": {"LANG": "C.UTF-8"},
+                    "passwd_home": "/home/holder-fake",
+                    **kwargs,
+                }
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace.prepare_t2c_namespace(**merged)
+
+
+class TestClaudeT2cHolder(unittest.TestCase):
+    def test_stderr_ring_and_messages(self):
+        ring = t2c_holder.BoundedStderrRing(max_bytes=6)
+        ring.append(b"")
+        ring.append(b"abcd")
+        ring.append(b"efgh")
+        self.assertEqual(ring.snapshot(), b"cdefgh")
+        self.assertEqual(ring.total_bytes, 8)
+        self.assertIn("personal", t2c_holder._foreign_switch_message(_C2_OPAQUE_PERSONAL, {_C2_OPAQUE_PERSONAL: "personal"}))
+        self.assertIn("Switched Claude account", t2c_holder._foreign_switch_message("unknown", {}))
+        self.assertIn("2 MiB", t2c_holder._format_refusal_user_message(t2c_launch.T2cRefusal("x", refusal_class="compaction"), route_retired=False))
+        self.assertIn("retired", t2c_holder._format_refusal_user_message(t2c_launch.T2cRefusal("x"), route_retired=True))
+
+    def test_m1d_e0_normal_same_foreign_and_shell_esc_foreign(self):
+        # 1. M1d e0_normal_same: Esc -> result(interrupted) stays alive -> next user + late reply dropped -> normal result -> e0 exits!
+        now = [100.0]
+        claims, rechecks, settles = [], [], []
+        h = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(exit_after_normal_result=True),
+            clock=lambda: now[0],
+            on_turn_claim=claims.append,
+            on_mid_dispatch_recheck=rechecks.append,
+            on_turn_settle=lambda res, ok: settles.append((res.get("stop_reason"), ok)),
+        )
+        child_out, sbox_out = [], []
+        _c2_handshake_primary(h, child_out, sbox_out)
+        self.assertTrue(h.process_sandbox_line(_c2_user_line("turn1"), write_child=child_out.append, write_sandbox=sbox_out.append))
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tc1",
+                "request": {"subtype": "mcp_message", "server_name": "opencode",
+                            "message": {"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": {"name": "read"}}},
+            }),
+            write_child=child_out.append, write_sandbox=sbox_out.append,
+        ))
+        self.assertTrue(h.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "int1", "request": {"subtype": "interrupt"}}),
+            write_child=child_out.append, write_sandbox=sbox_out.append,
+        ))
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "control_response", "response": {"subtype": "success", "request_id": "int1", "response": {}}}),
+            write_child=child_out.append, write_sandbox=sbox_out.append,
+        ))
+        # Interrupted result MUST keep process alive under (e0) (M1d rule)!
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "result", "subtype": "error_during_execution", "is_error": True, "stop_reason": "interrupted", "session_id": _C2_HOLDER_SID}),
+            write_child=child_out.append, write_sandbox=sbox_out.append,
+        ))
+        self.assertFalse(h.check_post_interrupt_timeout())
+        now[0] = 100.5
+        self.assertTrue(h.process_sandbox_line(_c2_user_line("turn2"), write_child=child_out.append, write_sandbox=sbox_out.append))
+        # Late "Cancelled by user." arrives 0.08ms later -> dropped with zero strike, never written to child!
+        before_late = len(child_out)
+        self.assertTrue(h.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response", "response": {"subtype": "success", "request_id": "tc1", "response": {
+                    "mcp_response": {"jsonrpc": "2.0", "id": 101, "result": {"content": [{"type": "text", "text": "Cancelled by user."}], "isError": True}},
+                }},
+            }),
+            write_child=child_out.append, write_sandbox=sbox_out.append,
+        ))
+        self.assertEqual(len(child_out), before_late)
+        # Normal result now triggers (e0) clean exit!
+        self.assertFalse(h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": _C2_HOLDER_SID}),
+            write_child=child_out.append, write_sandbox=sbox_out.append,
+        ))
+        self.assertEqual(claims, ["user", "user"])
+        self.assertEqual(settles, [("interrupted", True), ("end_turn", True)])
+
+        # 2. M1d e0_normal_foreign & pt4 (shell Esc -> foreign account): ZERO user frames reach old account!
+        for mode in ("after_interrupt", "after_parked_shell"):
+            h2 = t2c_holder.ClaudeT2cHolder(_c2_holder_config(exit_after_normal_result=True), clock=lambda: now[0])
+            c2, s2 = [], []
+            _c2_handshake_primary(h2, c2, s2)
+            h2.process_sandbox_line(_c2_user_line("t1"), write_child=c2.append, write_sandbox=s2.append)
+            h2.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "control_request", "request_id": "tc_s",
+                    "request": {"subtype": "mcp_message", "server_name": "opencode",
+                                "message": {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "read"}}},
+                }),
+                write_child=c2.append, write_sandbox=s2.append,
+            )
+            if mode == "after_interrupt":
+                h2.process_sandbox_line(
+                    t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "i2", "request": {"subtype": "interrupt"}}),
+                    write_child=c2.append, write_sandbox=s2.append,
+                )
+                h2.process_child_line(
+                    t2c_protocol.encode_t2c_line({"type": "result", "subtype": "error_during_execution", "is_error": True, "stop_reason": "interrupted", "session_id": _C2_HOLDER_SID}),
+                    write_child=c2.append, write_sandbox=s2.append,
+                )
+            before_sw = len(c2)
+            keep_going = h2.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "sm1", "request": {"subtype": "set_model", "model": _C2_OPAQUE_PERSONAL}}),
+                write_child=c2.append, write_sandbox=s2.append,
+            )
+            self.assertFalse(keep_going)
+            self.assertEqual(len(c2), before_sw)
+            err_reply = json.loads(s2[-1])
+            self.assertEqual(err_reply["response"]["error"], "Switched to Claude (personal). Please send your message again.")
+
+    def test_holder_controls_hooks_parked_priority_next_can_use_tool_and_refusals(self):
+        now = [50.0]
+        claims, rechecks = [], []
+        h = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(exit_after_normal_result=False),
+            clock=lambda: now[0],
+            on_turn_claim=claims.append,
+            on_mid_dispatch_recheck=rechecks.append,
+        )
+        c, s = [], []
+        _c2_handshake_primary(h, c, s)
+        # Drop-listed system subtype returns True without writing sandbox
+        before_s = len(s)
+        self.assertTrue(h.process_child_line(t2c_protocol.encode_t2c_line({"type": "system", "subtype": "status"}), write_child=c.append, write_sandbox=s.append))
+        self.assertEqual(len(s), before_s)
+        # General P2-2: set_model commits ONLY on control_response(success), NOT on error!
+        self.assertTrue(h.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "sm_err", "request": {"subtype": "set_model", "model": _C2_OPAQUE_OPUS}}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertEqual(h._active_real_model, _C2_REAL_SONNET)
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "control_response", "response": {"subtype": "error", "request_id": "sm_err", "error": "model busy"}}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertEqual(h._active_real_model, _C2_REAL_SONNET)
+        self.assertTrue(h.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "sm_ok", "request": {"subtype": "set_model", "model": _C2_OPAQUE_OPUS}}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "control_response", "response": {"subtype": "success", "request_id": "sm_ok", "response": {}}}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertEqual(h._active_real_model, _C2_REAL_OPUS)
+        # Item 7: interrupt with NO open turn does NOT latch _interrupt_in_flight
+        h_idle_int = t2c_holder.ClaudeT2cHolder(_c2_holder_config(exit_after_normal_result=True), clock=lambda: now[0])
+        ci, si = [], []
+        _c2_handshake_primary(h_idle_int, ci, si)
+        h_idle_int.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "i_idle", "request": {"subtype": "interrupt"}}),
+            write_child=ci.append, write_sandbox=si.append,
+        )
+        self.assertFalse(h_idle_int._interrupt_in_flight)
+        self.assertFalse(h_idle_int.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": _C2_HOLDER_SID}),
+            write_child=ci.append, write_sandbox=si.append,
+        ))
+        self.assertTrue(h.process_sandbox_line(t2c_protocol.encode_t2c_line({"type": "keep_alive"}), write_child=c.append, write_sandbox=s.append))
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "hk_pre",
+                "request": {
+                    "subtype": "hook_callback", "callback_id": "hook_0", "tool_use_id": "tu1",
+                    "input": {
+                        "session_id": _C2_HOLDER_SID, "cwd": "/host/work", "hook_event_name": "PreToolUse",
+                        "tool_name": "mcp__opencode__read", "tool_input": {"path": "/home/app/a"}, "tool_use_id": "tu1",
+                    },
+                },
+            }),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertTrue(h.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_cancel_request", "request_id": "hk_pre"}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        # M1c Path B: active tools/call + user(priority="next") claims ZERO extra turns; tool reply triggers 1 recheck
+        h._turn_claim_open = True
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tc_b",
+                "request": {"subtype": "mcp_message", "server_name": "opencode",
+                            "message": {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "read"}}},
+            }),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        # Also test notifications/cancelled path through holder
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tc_c",
+                "request": {"subtype": "mcp_message", "server_name": "opencode",
+                            "message": {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "read"}}},
+            }),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "nc_c",
+                "request": {"subtype": "mcp_message", "server_name": "opencode",
+                            "message": {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 8}}},
+            }),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertTrue(h.process_sandbox_line(_c2_user_line("queued", priority="next"), write_child=c.append, write_sandbox=s.append))
+        self.assertEqual(claims, [])
+        self.assertTrue(h.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response", "response": {"subtype": "success", "request_id": "tc_b", "response": {
+                    "mcp_response": {"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": "err"}], "isError": True}},
+                }},
+            }),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertEqual(rechecks, ["mid_dispatch_reply"])
+        # Also cover tools/call reply when on_mid_dispatch_recheck is None
+        h_no_cb = t2c_holder.ClaudeT2cHolder(_c2_holder_config(exit_after_normal_result=False), clock=lambda: now[0])
+        c_nc, s_nc = [], []
+        _c2_handshake_primary(h_no_cb, c_nc, s_nc)
+        h_no_cb.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tc_nc",
+                "request": {"subtype": "mcp_message", "server_name": "opencode",
+                            "message": {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "read"}}},
+            }),
+            write_child=c_nc.append, write_sandbox=s_nc.append,
+        )
+        self.assertTrue(h_no_cb.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response", "response": {"subtype": "success", "request_id": "tc_nc", "response": {
+                    "mcp_response": {"jsonrpc": "2.0", "id": 11, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}},
+                }},
+            }),
+            write_child=c_nc.append, write_sandbox=s_nc.append,
+        ))
+        # Warm 1-instance normal result returns True (stays alive!)
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "ping"}}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": _C2_HOLDER_SID}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+
+        # Refusal branches: duplicate init, invalid cancel, disallowed frame, bad child ctrl resp, disallowed child frame, can_use_tool local deny
+        for bad_sbox in (
+            _c2_init_req("init_dup"),
+            t2c_protocol.encode_t2c_line({"type": "control_cancel_request", "request_id": 123}),
+            t2c_protocol.encode_t2c_line({"type": "update_environment_variables"}),
+        ):
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                h.process_sandbox_line(bad_sbox, write_child=c.append, write_sandbox=s.append)
+        for bad_child in (
+            t2c_protocol.encode_t2c_line({"type": "control_response", "response": {"subtype": "success", "request_id": 1}}),
+            t2c_protocol.encode_t2c_line({"type": "control_cancel_request", "request_id": "x", "extra": 1}),
+        ):
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                h.process_child_line(bad_child, write_child=c.append, write_sandbox=s.append)
+        # Unknown informational SDKMessage top-level type (e.g. rate_limit_event) is dropped, counted in budget & drop log, never forwarded
+        before_s_info = len(s)
+        self.assertTrue(h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "rate_limit_event", "session_id": _C2_HOLDER_SID, "status": "ok"}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertEqual(len(s), before_s_info)
+        self.assertIn("rate_limit_event", h._outcome.dropped_info_types)
+        before_c = len(c)
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+            h.process_child_line(
+                t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "cu1", "request": {"subtype": "can_use_tool"}}),
+                write_child=c.append, write_sandbox=s.append,
+            )
+        self.assertEqual(ctx.exception.code, "can_use_tool_refused")
+        self.assertEqual(json.loads(c[-1])["response"]["response"]["behavior"], "deny")
+        self.assertEqual(len(c), before_c + 1)
+        # General P2-1: OSError while sending local can_use_tool deny still raises can_use_tool_refused
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_bp:
+            h.process_child_line(
+                t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "cu2", "request": {"subtype": "can_use_tool"}}),
+                write_child=lambda _b: (_ for _ in ()).throw(BrokenPipeError("gone")), write_sandbox=s.append,
+            )
+        self.assertEqual(ctx_bp.exception.code, "can_use_tool_refused")
+
+        # Side-call probe init + pre-init error result + post-interrupt wait timeout
+        h_probe = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False), clock=lambda: now[0])
+        # Security P1-2: pre-initialize sandbox frames (user, set_model) & pre-init child frames refused!
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_pi1:
+            h_probe.process_sandbox_line(_c2_user_line("too early"), write_child=c.append, write_sandbox=s.append)
+        self.assertEqual(ctx_pi1.exception.code, "sandbox_frame_before_initialize")
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_pi2:
+            h_probe.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "sm_early", "request": {"subtype": "set_model", "model": _C2_OPAQUE_OPUS}}),
+                write_child=c.append, write_sandbox=s.append,
+            )
+        self.assertEqual(ctx_pi2.exception.code, "sandbox_control_before_initialize")
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_si:
+            h_probe.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
+                    "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
+                    "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                    "apiKeySource": "none", "claude_code_version": "2.1.257",
+                }),
+                write_child=c.append, write_sandbox=s.append,
+            )
+        self.assertEqual(ctx_si.exception.code, "system_init_before_initialize")
+        h_probe.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "p1", "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []}}),
+            write_child=c.append, write_sandbox=s.append,
+        )
+        h_probe.process_child_line(_c2_init_resp("p1"), write_child=c.append, write_sandbox=s.append)
+        # Before system/init passes: tools/call, hook_callback, stream_event, assistant, non-error result ALL refused!
+        for bad_pre_child, exp_code in (
+            ({"type": "control_request", "request_id": "tc_early", "request": {"subtype": "mcp_message", "server_name": "opencode", "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read"}}}}, "mcp_call_before_init_predicate"),
+            ({"type": "control_request", "request_id": "hk_early", "request": {"subtype": "hook_callback", "callback_id": "hook_0", "tool_use_id": "tu1", "input": {"session_id": _C2_HOLDER_SID, "cwd": "/host", "hook_event_name": "PreToolUse", "tool_name": "mcp__opencode__read", "tool_input": {}, "tool_use_id": "tu1"}}}, "hook_callback_before_init_predicate"),
+            ({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "ping"}}, "output_before_init_predicate"),
+            ({"type": "assistant", "session_id": _C2_HOLDER_SID, "message": {"role": "assistant", "model": _C2_REAL_SONNET, "content": [{"type": "text", "text": "hi"}]}}, "output_before_init_predicate"),
+            ({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": _C2_HOLDER_SID}, "output_before_init_predicate"),
+        ):
+            with self.subTest(exp_code=exp_code), self.assertRaises(t2c_launch.T2cRefusal) as ctx_pre:
+                h_probe.process_child_line(t2c_protocol.encode_t2c_line(bad_pre_child), write_child=c.append, write_sandbox=s.append)
+            self.assertEqual(ctx_pre.exception.code, exp_code)
+        # Pre-init is_error=True result (startup failure) returns False cleanly with conservative settlement & zero strike!
+        pre_err_settles: list[bool] = []
+        h_pre_err = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False), clock=lambda: now[0], on_turn_settle=lambda _r, ok: pre_err_settles.append(ok))
+        h_pre_err.process_sandbox_line(_c2_init_req("pe1", with_mcp=False), write_child=c.append, write_sandbox=s.append)
+        h_pre_err.process_child_line(_c2_init_resp("pe1"), write_child=c.append, write_sandbox=s.append)
+        h_pre_err.process_sandbox_line(_c2_user_line("start"), write_child=c.append, write_sandbox=s.append)
+        self.assertFalse(h_pre_err.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["authentication_error"], "session_id": _C2_HOLDER_SID}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        self.assertEqual(h_pre_err._outcome.exit_reason, "pre_init_error_result")
+        self.assertEqual(pre_err_settles, [False])
+        h_pre_err_nocb = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False), clock=lambda: now[0])
+        h_pre_err_nocb.process_sandbox_line(_c2_init_req("pe2", with_mcp=False), write_child=c.append, write_sandbox=s.append)
+        h_pre_err_nocb.process_child_line(_c2_init_resp("pe2"), write_child=c.append, write_sandbox=s.append)
+        h_pre_err_nocb.process_sandbox_line(_c2_user_line("start2"), write_child=c.append, write_sandbox=s.append)
+        self.assertFalse(h_pre_err_nocb.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["api_error"], "session_id": _C2_HOLDER_SID}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        h_pre_err_idle = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False), clock=lambda: now[0])
+        h_pre_err_idle.process_sandbox_line(_c2_init_req("pe3", with_mcp=False), write_child=c.append, write_sandbox=s.append)
+        h_pre_err_idle.process_child_line(_c2_init_resp("pe3"), write_child=c.append, write_sandbox=s.append)
+        self.assertFalse(h_pre_err_idle.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["api_error"], "session_id": _C2_HOLDER_SID}),
+            write_child=c.append, write_sandbox=s.append,
+        ))
+        # Probe with system/init passed -> interrupted result arms post_interrupt_deadline
+        h_probe.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
+                "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
+                "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                "apiKeySource": "none", "claude_code_version": "2.1.257",
+            }),
+            write_child=c.append, write_sandbox=s.append,
+        )
+        # Second system/init on next turn re-checks frozen tools cleanly
+        h_probe.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
+                "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
+                "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                "apiKeySource": "none", "claude_code_version": "2.1.257",
+            }),
+            write_child=c.append, write_sandbox=s.append,
+        )
+        h_probe.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "result", "subtype": "error_during_execution", "is_error": True, "stop_reason": "interrupted", "session_id": _C2_HOLDER_SID}),
+            write_child=c.append, write_sandbox=s.append,
+        )
+        now[0] += 500.0
+        self.assertTrue(h_probe.check_post_interrupt_timeout())
+
+        # Security P1-3: refusal during an active parked tools/call MUST settle the open turn claim ONCE!
+        parked_settles: list[bool] = []
+        h_park = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True), clock=lambda: now[0], on_turn_settle=lambda _r, ok: parked_settles.append(ok))
+        cp, sp = [], []
+        _c2_handshake_primary(h_park, cp, sp)
+        h_park.process_sandbox_line(_c2_user_line("run tool"), write_child=cp.append, write_sandbox=sp.append)
+        h_park.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tc_park",
+                "request": {"subtype": "mcp_message", "server_name": "opencode",
+                            "message": {"jsonrpc": "2.0", "id": 50, "method": "tools/call", "params": {"name": "read"}}},
+            }),
+            write_child=cp.append, write_sandbox=sp.append,
+        )
+        self.assertTrue(h_park._turn_claim_open)
+        h_park.handle_refusal(t2c_launch.T2cRefusal("boom"), kill_child=lambda: None, write_sandbox=sp.append)
+        self.assertEqual(parked_settles, [False])
+        self.assertFalse(h_park._turn_claim_open)
+
+    def test_real_subprocess_fake_claude_replay_and_refusal_and_timeout(self):
+        fake_script = f"""
+import json, sys
+sys.stderr.write("HOST_STDERR_SECRET_MARKER\\n")
+sys.stderr.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "control_request" and msg["request"]["subtype"] == "initialize":
+        sys.stdout.write(json.dumps({{
+            "type": "control_response",
+            "response": {{"subtype": "success", "request_id": msg["request_id"], "response": {{
+                "commands": [], "agents": [],
+                "account": {{"apiProvider": "firstParty", "tokenSource": "oauth"}},
+                "claude_code_version": "2.1.257",
+            }}}},
+        }}) + "\\n")
+        sys.stdout.flush()
+    elif t == "user":
+        mode = msg["message"]["content"][0]["text"]
+        if mode == "CRASH":
+            sys.exit(2)
+        if mode == "INTERRUPT_ONLY":
+            sys.stdout.write(json.dumps({{
+                "type": "result", "subtype": "error_during_execution", "is_error": True,
+                "stop_reason": "interrupted", "session_id": "{_C2_HOLDER_SID}",
+            }}) + "\\n")
+            sys.stdout.flush()
+            continue
+        sys.stdout.write(json.dumps({{
+            "type": "system", "subtype": "init", "uuid": "{_C2_SYS_UUID}", "session_id": "{_C2_HOLDER_SID}",
+            "cwd": "/host", "tools": [], "mcp_servers": [], "model": "{_C2_REAL_SONNET}",
+            "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+            "apiKeySource": "none", "claude_code_version": "2.1.257",
+        }}) + "\\n")
+        sys.stdout.write(json.dumps({{
+            "type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn",
+            "result": "ok", "session_id": "{_C2_HOLDER_SID}",
+        }}) + "\\n")
+        sys.stdout.flush()
+"""
+        # 1. Clean end-to-end replay under (e0) in REAL CLI order (initialize -> reply -> user -> system/init -> result) + stderr isolated
+        s_in_r, s_in_w = os.pipe()
+        s_out_r, s_out_w = os.pipe()
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", fake_script],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            def _send_turn_after_init():
+                os.write(s_in_w, _c2_init_req(with_mcp=False))
+                buf = b""
+                while b"\n" not in buf:
+                    buf += os.read(s_out_r, 4096)
+                os.write(s_in_w, _c2_user_line("hello"))
+                return buf
+
+            init_buf_holder: list[bytes] = []
+            import threading
+            driver = threading.Thread(target=lambda: init_buf_holder.append(_send_turn_after_init()), daemon=True)
+            driver.start()
+            h = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False, exit_after_normal_result=True))
+            outcome = h.run_subprocess_session(proc, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w)
+            driver.join(timeout=2.0)
+            os.close(s_in_w)
+            os.close(s_out_w)
+            sandbox_received = (init_buf_holder[0] if init_buf_holder else b"") + os.read(s_out_r, 65_536)
+        finally:
+            os.close(s_in_r)
+            os.close(s_out_r)
+        self.assertEqual(outcome.exit_reason, "e0_normal_result_exit")
+        self.assertEqual(outcome.turns_settled, 1)
+        self.assertIn(b"HOST_STDERR_SECRET_MARKER", h.stderr_snapshot)
+        self.assertNotIn(b"HOST_STDERR_SECRET_MARKER", sandbox_received)
+
+        # 2. Refusal on sandbox violation while call in flight -> kills child, settles ambiguous, emits typed error
+        s_in_r, s_in_w = os.pipe()
+        s_out_r, s_out_w = os.pipe()
+        proc2 = subprocess.Popen(
+            [sys.executable, "-u", "-c", fake_script],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        killed, settled = [], []
+        try:
+            os.write(s_in_w, _c2_init_req(with_mcp=True))
+            h2 = t2c_holder.ClaudeT2cHolder(
+                _c2_holder_config(tools_enabled=False),
+                on_turn_settle=lambda res, ok: settled.append(ok),
+            )
+            h2._turn_claim_open = True
+            out2 = h2.run_subprocess_session(
+                proc2, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w,
+                kill_fn=lambda: (killed.append(True), proc2.kill()),
+            )
+            os.close(s_in_w)
+            os.close(s_out_w)
+            err_bytes = os.read(s_out_r, 65_536)
+        finally:
+            os.close(s_in_r)
+            os.close(s_out_r)
+        self.assertEqual(out2.exit_reason, "refused")
+        self.assertEqual(killed, [True])
+        self.assertEqual(settled, [False])
+        self.assertIn(b"mcp_disallowed_under_tools_off", err_bytes)
+
+        # 3. Child crash while call in flight -> child_exited settles ambiguous cleanly
+        s_in_r, s_in_w = os.pipe()
+        s_out_r, s_out_w = os.pipe()
+        proc3 = subprocess.Popen(
+            [sys.executable, "-u", "-c", fake_script],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        settled3 = []
+        try:
+            h3 = t2c_holder.ClaudeT2cHolder(
+                _c2_holder_config(tools_enabled=False),
+                on_turn_settle=lambda res, ok: settled3.append(ok),
+            )
+            h3._init_done = True
+            os.write(s_in_w, _c2_user_line("CRASH"))
+            out3 = h3.run_subprocess_session(proc3, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w)
+            os.close(s_in_w)
+            os.close(s_out_w)
+            os.read(s_out_r, 65_536)
+        finally:
+            os.close(s_in_r)
+            os.close(s_out_r)
+        self.assertEqual(out3.exit_reason, "child_exited")
+        self.assertEqual(settled3, [False])
+
+        # 4. Deterministic fake-clock + fake-select post-interrupt wait timeout (zero real sleep, zero hold!)
+        now = [10.0]
+        s_in_r, s_in_w = os.pipe()
+        s_out_r, s_out_w = os.pipe()
+        proc4 = subprocess.Popen(
+            [sys.executable, "-u", "-c", fake_script],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        settled4 = []
+        ticks = [0]
+
+        def _fake_select(rlist, wlist, xlist, timeout):
+            ticks[0] += 1
+            if ticks[0] > 6:
+                now[0] += 400.0
+                return [], [], []
+            return select.select(rlist, wlist, xlist, timeout)
+
+        try:
+            os.write(s_in_w, _c2_user_line("INTERRUPT_ONLY"))
+            h4 = t2c_holder.ClaudeT2cHolder(
+                _c2_holder_config(tools_enabled=False, exit_after_normal_result=True),
+                clock=lambda: now[0],
+                on_turn_settle=lambda res, ok: settled4.append(ok),
+            )
+            h4._init_done = True
+            h4._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+            out4 = h4.run_subprocess_session(proc4, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w, select_fn=_fake_select)
+            os.close(s_in_w)
+            os.close(s_out_w)
+            os.read(s_out_r, 65_536)
+        finally:
+            os.close(s_in_r)
+            os.close(s_out_r)
+        self.assertEqual(out4.exit_reason, "post_interrupt_wait_timeout")
+        self.assertEqual(settled4, [True])
+
+        # 5. Sandbox foreign set_model causes clean break from sandbox_rfd path
+        s_in_r, s_in_w = os.pipe()
+        s_out_r, s_out_w = os.pipe()
+        proc5 = subprocess.Popen(
+            [sys.executable, "-u", "-c", fake_script],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            os.write(s_in_w, t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "sm_f", "request": {"subtype": "set_model", "model": _C2_OPAQUE_PERSONAL}}))
+            h5 = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False))
+            h5._init_done = True
+            out5 = h5.run_subprocess_session(proc5, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w)
+            os.close(s_in_w)
+            os.close(s_out_w)
+            os.read(s_out_r, 65_536)
+        finally:
+            os.close(s_in_r)
+            os.close(s_out_r)
+        self.assertEqual(out5.exit_reason, "foreign_set_model_exit")
+
+        # 6. _drain_buffer_lines overflow, non-blocking helpers, mandatory unit stop_fn, and BrokenPipe in handle_refusal
+        h6 = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False))
+        with patch.object(t2c_holder, "MAX_LINE_BYTES", 8):
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                t2c_holder._drain_buffer_lines(bytearray(b"x" * 16), direction="sandbox_to_holder", handler=lambda _ln: True)
+        self.assertEqual(ctx.exception.code, "line_size_invalid")
+        seen = []
+        self.assertTrue(t2c_holder._drain_buffer_lines(bytearray(b'{"type":"keep_alive"}\n'), direction="sandbox_to_holder", handler=lambda ln: (seen.append(ln), True)[1]))
+        self.assertEqual(seen, [b'{"type":"keep_alive"}\n'])
+
+        # _read_nonblocking & _flush_nonblocking error/EAGAIN branches
+        r_nb, w_nb = os.pipe()
+        os.set_blocking(r_nb, False)
+        os.set_blocking(w_nb, False)
+        try:
+            self.assertEqual(t2c_holder._read_nonblocking(r_nb, 16), (b"", False))
+            os.close(r_nb)
+            self.assertEqual(t2c_holder._read_nonblocking(r_nb, 16), (b"", True))
+            self.assertEqual(t2c_holder._flush_nonblocking(w_nb, bytearray(b"abc")), (False, False))
+        finally:
+            os.close(w_nb)
+        with patch.object(t2c_holder.os, "write", side_effect=BlockingIOError):
+            self.assertEqual(t2c_holder._flush_nonblocking(1, bytearray(b"a")), (True, False))
+
+        # Mandatory kill_fn when namespace_plan is bound (Item 6)
+        dummy_plan = t2c_namespace.T2cNamespacePlan(
+            unit=t2c_namespace.reserve_t2c_unit(), description="d", argv=(),
+            workspace_dir=Path("/tmp"), managed_settings_dir=Path("/tmp"),
+            etc_dir=Path("/tmp"), scratch_dir=Path("/tmp"),
+            config_lock_path=Path("/tmp/l"), post_execve_dumpable_note="n",
+        )
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_ns:
+            h6.run_subprocess_session(None, sandbox_rfd=0, sandbox_wfd=1, namespace_plan=dummy_plan)  # type: ignore[arg-type]
+        self.assertEqual(ctx_ns.exception.code, "missing_unit_stop_fn")
+
+        def _broken_write(_data: bytes) -> None:
+            raise BrokenPipeError("closed")
+
+        out_bp = h6.handle_refusal(t2c_launch.T2cRefusal("boom"), kill_child=lambda: None, write_sandbox=_broken_write)
+        self.assertEqual(out_bp.exit_reason, "refused")
+
+        # 7. Per-model-call budget resets cleanly on message_start (and handles non-dict stream event)
+        budget7 = t2c_protocol.StreamByteBudget()
+        h7 = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False), byte_budget=budget7)
+        h7._init_done = True
+        h7._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+        c7, s7 = [], []
+        ms_frame = t2c_protocol.encode_t2c_line({
+            "type": "stream_event", "session_id": _C2_HOLDER_SID,
+            "event": {"type": "message_start", "message": {"role": "assistant", "model": _C2_REAL_SONNET, "content": []}},
+        })
+        delta_frame = t2c_protocol.encode_t2c_line({
+            "type": "stream_event", "session_id": _C2_HOLDER_SID,
+            "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hello"}},
+        })
+        self.assertTrue(h7.process_child_line(ms_frame, write_child=c7.append, write_sandbox=s7.append))
+        self.assertTrue(h7.process_child_line(delta_frame, write_child=c7.append, write_sandbox=s7.append))
+        self.assertEqual(budget7.turn_frames_to_sandbox, 2)
+        self.assertTrue(h7.process_child_line(ms_frame, write_child=c7.append, write_sandbox=s7.append))
+        self.assertEqual(budget7.turn_frames_to_sandbox, 1)
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            h7.process_child_line(
+                t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": "bad"}),
+                write_child=c7.append, write_sandbox=s7.append,
+            )
+
+    def test_nonblocking_session_loop_seven_cases_and_clocks(self):
+        # All 7 real-subprocess non-blocking regression cases + turn_wall_timeout (paused on tools/call) & idle_timeout
+        def _run_case(child_code: str, *, cfg_kwargs: dict, driver, clock=None):
+            s_in_r, s_in_w = os.pipe()
+            s_out_r, s_out_w = os.pipe()
+            closed_fds: set[int] = set()
+
+            def _close_once(fd: int) -> None:
+                if fd not in closed_fds:
+                    closed_fds.add(fd)
+                    os.close(fd)
+
+            proc = subprocess.Popen(
+                [sys.executable, "-u", "-c", child_code],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            settled: list[bool] = []
+            cfg = _c2_holder_config(tools_enabled=False, **cfg_kwargs)
+            holder = t2c_holder.ClaudeT2cHolder(
+                cfg,
+                clock=clock if clock is not None else time.monotonic,
+                on_turn_settle=lambda _res, ok: settled.append(ok),
+            )
+            holder._init_done = True
+            holder._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+            try:
+                driver(s_in_w, s_out_r, _close_once)
+                out = holder.run_subprocess_session(proc, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w, poll_timeout_s=0.01)
+                with patch.object(os, "set_blocking", os.set_blocking):
+                    _close_once(s_in_w)
+                    _close_once(s_out_w)
+                    if s_out_r not in closed_fds:
+                        sbox_bytes = os.read(s_out_r, 65_536)
+                    else:
+                        sbox_bytes = b""
+            finally:
+                for fd in (s_in_w, s_out_w, s_in_r, s_out_r):
+                    _close_once(fd)
+            return out, settled, sbox_bytes
+
+        # Case 1 & 2: sandbox closes its side (child idle, and child reading stdin to EOF) -> sandbox_closed + settled once
+        for child_code in ("import time; time.sleep(10)", "import sys; sys.stdin.read()"):
+            out, settled, _ = _run_case(
+                child_code,
+                cfg_kwargs={"exit_after_normal_result": False},
+                driver=lambda sw, _sr, close_fd: (os.write(sw, _c2_user_line("hi")), close_fd(sw)),
+            )
+            self.assertEqual(out.exit_reason, "sandbox_closed")
+            self.assertEqual(settled, [False])
+
+        # Case 3: claude exits 1 while sandbox waits -> child_exited + readable error + settled once
+        out3, settled3, sbox3 = _run_case(
+            "import sys; sys.stdin.readline(); sys.stderr.write('err'); sys.exit(1)",
+            cfg_kwargs={"exit_after_normal_result": False},
+            driver=lambda sw, _sr, _close_fd: os.write(sw, _c2_user_line("crash")),
+        )
+        self.assertEqual(out3.exit_reason, "child_exited")
+        self.assertEqual(settled3, [False])
+        self.assertIn(t2c_holder.CHILD_EXITED_MESSAGE.encode("ascii"), sbox3)
+
+        # Case 4: claude exits immediately, sandbox sends multiple lines -> no BrokenPipeError, child_exited, settled once
+        out4, settled4, _ = _run_case(
+            "import sys; sys.exit(1)",
+            cfg_kwargs={"exit_after_normal_result": False},
+            driver=lambda sw, _sr, _close_fd: os.write(sw, _c2_user_line("a") + b'{"type":"keep_alive"}\n'),
+        )
+        self.assertEqual(out4.exit_reason, "child_exited")
+        self.assertLessEqual(len(settled4), 1)
+
+        # Case 5: sandbox does not read the answer (pipe fills) -> sandbox_write_stall + bounded final flush returns
+        big_child = (
+            f"import json, sys\n"
+            f"sys.stdin.readline()\n"
+            f"chunk = json.dumps({{'type': 'stream_event', 'session_id': '{_C2_HOLDER_SID}', 'event': {{'type': 'content_block_delta', 'index': 0, 'delta': {{'type': 'text_delta', 'text': 'A' * 16384}}}}}}) + '\\n'\n"
+            f"for _ in range(30):\n"
+            f"    sys.stdout.write(chunk)\n"
+            f"sys.stdout.flush()\n"
+            f"import time; time.sleep(5)\n"
+        )
+        out5, settled5, _ = _run_case(
+            big_child,
+            cfg_kwargs={"exit_after_normal_result": False, "write_stall_s": 0.08, "final_flush_stall_s": 0.05, "final_flush_max_s": 0.2, "out_buf_high_water": 16_384},
+            driver=lambda sw, _sr, _close_fd: os.write(sw, _c2_user_line("flood")),
+        )
+        self.assertEqual(out5.exit_reason, "sandbox_write_stall")
+        self.assertEqual(settled5, [False])
+
+        # Case 6: claude does not read stdin, sandbox sends large payload -> child_write_stall + readable error
+        s_in_r6, s_in_w6 = os.pipe()
+        s_out_r6, s_out_w6 = os.pipe()
+        proc6 = subprocess.Popen(
+            [sys.executable, "-u", "-c", "import time; time.sleep(10)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        settled6: list[bool] = []
+        os.set_blocking(s_in_w6, False)
+        payload6 = _c2_user_line("X" * 200_000)
+
+        def _feed_payload():
+            view = memoryview(payload6)
+            while view:
+                try:
+                    n = os.write(s_in_w6, view)
+                    view = view[n:]
+                except BlockingIOError:
+                    time.sleep(0.005)
+                except OSError:
+                    break
+
+        import threading
+        feeder = threading.Thread(target=_feed_payload, daemon=True)
+        feeder.start()
+        try:
+            h6_stall = t2c_holder.ClaudeT2cHolder(
+                _c2_holder_config(tools_enabled=False, exit_after_normal_result=False, write_stall_s=0.08, out_buf_high_water=16_384),
+                on_turn_settle=lambda _r, ok: settled6.append(ok),
+            )
+            h6_stall._init_done = True
+            h6_stall._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+            out6 = h6_stall.run_subprocess_session(proc6, sandbox_rfd=s_in_r6, sandbox_wfd=s_out_w6, poll_timeout_s=0.01)
+            os.close(s_out_w6)
+            s_out_w6 = -1
+            sbox6 = os.read(s_out_r6, 65_536)
+        finally:
+            os.close(s_in_r6)
+            feeder.join(timeout=2.0)
+            os.close(s_in_w6)
+            os.close(s_out_r6)
+            if s_out_w6 >= 0:
+                os.close(s_out_w6)
+        self.assertEqual(out6.exit_reason, "child_write_stall")
+        self.assertEqual(settled6, [False])
+        self.assertIn(t2c_holder.WRITE_STALL_MESSAGE.encode("ascii"), sbox6)
+
+        # Case 7: sandbox opens and says nothing -> first_message_timeout
+        out7, settled7, _ = _run_case(
+            "import time; time.sleep(10)",
+            cfg_kwargs={"exit_after_normal_result": False, "first_message_wait_s": 0.05},
+            driver=lambda _sw, _sr, _close_fd: None,
+        )
+        self.assertEqual(out7.exit_reason, "first_message_timeout")
+        self.assertEqual(settled7, [])
+
+        # Case 8: sandbox_wfd closed while writing -> sandbox_closed cleanly
+        out8, _, _ = _run_case(
+            f"import json, sys\nsys.stdin.readline()\nsys.stdout.write(json.dumps({{'type':'result','subtype':'success','is_error':False,'stop_reason':'end_turn','session_id':'{_C2_HOLDER_SID}'}}) + '\\n'); sys.stdout.flush()\nimport time; time.sleep(5)\n",
+            cfg_kwargs={"exit_after_normal_result": False},
+            driver=lambda sw, sr, close_fd: (close_fd(sr), os.write(sw, _c2_user_line("gone"))),
+        )
+        self.assertEqual(out8.exit_reason, "sandbox_closed")
+
+        # Case 9: deterministic clocks — turn_wall_timeout (PAUSED during active tools/call!) & idle_timeout & trailing partial EOF line
+        now = [100.0]
+        h_clk = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(tools_enabled=True, exit_after_normal_result=False, dispatch_wall_s=10.0, idle_between_turns_s=20.0),
+            clock=lambda: now[0],
+        )
+        io_clk = t2c_holder._LoopIO(sandbox_rfd=0, sandbox_wfd=1, c_in_fd=2, c_out_fd=3, c_err_fd=4, started_at=100.0, last_tick_at=100.0, seen_first_turn=True, idle_since=None)
+        h_clk._turn_claim_open = True
+        now[0] = 105.0
+        self.assertIsNone(h_clk._check_loop_clocks(io_clk, now[0]))
+        self.assertEqual(io_clk.turn_wall_elapsed, 5.0)
+        # Park a tools/call -> turn wall clock MUST PAUSE for 400s (> 120s handshake & > 10s dispatch_wall_s)!
+        h_clk._correlator.register_holder_mcp_request(request_id="tc_pause", method="tools/call", jsonrpc_id=1, now=now[0])
+        now[0] = 505.0
+        self.assertIsNone(h_clk._check_loop_clocks(io_clk, now[0]))
+        self.assertEqual(io_clk.turn_wall_elapsed, 5.0)
+        # Cancel/finish tools/call -> wall clock resumes and hits 10s limit
+        h_clk._correlator.cancel_request("tc_pause", now=now[0])
+        now[0] = 511.0
+        self.assertEqual(h_clk._check_loop_clocks(io_clk, now[0]), "turn_wall_timeout")
+        h_clk._apply_clock_stop(io_clk, "turn_wall_timeout", now[0])
+        self.assertIn(b"turn_wall_timeout", bytes(io_clk.to_sandbox))
+        # Idle between turns timeout after settlement
+        io_clk.to_sandbox.clear()
+        io_clk.sandbox_stall_since = None
+        h_clk._turn_claim_open = False
+        io_clk.idle_since = 600.0
+        now[0] = 610.0
+        self.assertIsNone(h_clk._check_loop_clocks(io_clk, now[0]))
+        now[0] = 625.0
+        self.assertEqual(h_clk._check_loop_clocks(io_clk, now[0]), "idle_timeout")
+
+        # Cover trailing non-newline frame on sandbox EOF & child EOF + bounded flush write failure
+        r_eof, w_eof = os.pipe()
+        os.write(w_eof, b'{"type":"keep_alive"}')
+        os.close(w_eof)
+        os.set_blocking(r_eof, False)
+        try:
+            io_eof = t2c_holder._LoopIO(sandbox_rfd=r_eof, sandbox_wfd=1, c_in_fd=2, c_out_fd=3, c_err_fd=4, started_at=0.0, last_tick_at=0.0)
+            self.assertTrue(h_clk._read_sandbox_stdin(io_eof))
+            self.assertFalse(h_clk._read_sandbox_stdin(io_eof))
+            self.assertEqual(io_eof.stop_reason, "sandbox_closed")
+        finally:
+            os.close(r_eof)
+
+        r_ceof, w_ceof = os.pipe()
+        os.write(w_ceof, t2c_protocol.encode_t2c_line({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": _C2_HOLDER_SID}).rstrip(b"\n"))
+        os.close(w_ceof)
+        os.set_blocking(r_ceof, False)
+        try:
+            h_e0 = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False, exit_after_normal_result=True))
+            h_e0._init_done = True
+            h_e0._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+            io_ceof = t2c_holder._LoopIO(sandbox_rfd=0, sandbox_wfd=1, c_in_fd=2, c_out_fd=r_ceof, c_err_fd=4, started_at=0.0, last_tick_at=0.0, c_err_open=False)
+            self.assertTrue(h_e0._read_child_stdout(io_ceof))
+            self.assertFalse(h_e0._read_child_stdout(io_ceof))
+            self.assertEqual(h_e0._outcome.exit_reason, "e0_normal_result_exit")
+        finally:
+            os.close(r_ceof)
+
+        # Cover _bounded_flush_sandbox when sandbox_wfd fails on write + remaining helper branches
+        r_bf, w_bf = os.pipe()
+        os.close(r_bf)
+        os.set_blocking(w_bf, False)
+        try:
+            io_bf = t2c_holder._LoopIO(sandbox_rfd=0, sandbox_wfd=w_bf, c_in_fd=w_bf, c_out_fd=3, c_err_fd=4, started_at=0.0, last_tick_at=0.0, to_sandbox=bytearray(b"hello"), to_child=bytearray(b"hi"), c_err_open=False)
+            io_bf.enqueue_child(b"", 0.0)
+            io_bf.enqueue_sandbox(b"", 0.0)
+            h_clk._build_select_sets(io_bf)
+            h_clk._service_writes(io_bf, [w_bf])
+            self.assertEqual(io_bf.stop_reason, "child_exited")
+            io_bf2 = t2c_holder._LoopIO(sandbox_rfd=0, sandbox_wfd=w_bf, c_in_fd=2, c_out_fd=3, c_err_fd=4, started_at=0.0, last_tick_at=0.0, to_sandbox=bytearray(b"hello"))
+            h_clk._bounded_flush_sandbox(io_bf2, select_fn=lambda _r, w, _x, _t: ([], list(w), []), poll_timeout_s=0.01)
+            self.assertFalse(io_bf2.s_w_open)
+            with patch.object(t2c_holder.os, "write", side_effect=BlockingIOError):
+                io_blk = t2c_holder._LoopIO(sandbox_rfd=0, sandbox_wfd=1, c_in_fd=2, c_out_fd=3, c_err_fd=4, started_at=0.0, last_tick_at=0.0, to_child=bytearray(b"a"), to_sandbox=bytearray(b"b"))
+                h_clk._service_writes(io_blk, [2, 1])
+        finally:
+            os.close(w_bf)
+        h_nocb_settle = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False))
+        h_nocb_settle._turn_claim_open = True
+        h_nocb_settle._settle_open_claim_unknown()
+
+        # Trailing sandbox EOF line that returns False (foreign set_model) + child EOF trailing line that returns True + stderr drain
+        r_sf, w_sf = os.pipe()
+        os.write(w_sf, t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "sm_eof", "request": {"subtype": "set_model", "model": _C2_OPAQUE_PERSONAL}}).rstrip(b"\n"))
+        os.close(w_sf)
+        os.set_blocking(r_sf, False)
+        try:
+            h_sf = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False))
+            h_sf._init_done = True
+            io_sf = t2c_holder._LoopIO(sandbox_rfd=r_sf, sandbox_wfd=1, c_in_fd=2, c_out_fd=3, c_err_fd=4, started_at=0.0, last_tick_at=0.0)
+            self.assertTrue(h_sf._read_sandbox_stdin(io_sf))
+            self.assertFalse(h_sf._read_sandbox_stdin(io_sf))
+            self.assertEqual(h_sf._outcome.exit_reason, "foreign_set_model_exit")
+        finally:
+            os.close(r_sf)
+
+        r_cp, w_cp = os.pipe()
+        r_ce, w_ce = os.pipe()
+        os.write(w_cp, t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "ping"}}).rstrip(b"\n"))
+        os.close(w_cp)
+        os.write(w_ce, b"final_stderr")
+        os.close(w_ce)
+        os.set_blocking(r_cp, False)
+        os.set_blocking(r_ce, False)
+        try:
+            h_cp = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False))
+            h_cp._init_done = True
+            h_cp._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+            io_cp = t2c_holder._LoopIO(sandbox_rfd=0, sandbox_wfd=1, c_in_fd=2, c_out_fd=r_cp, c_err_fd=r_ce, started_at=0.0, last_tick_at=0.0)
+            self.assertTrue(h_cp._read_child_stdout(io_cp))
+            self.assertFalse(h_cp._read_child_stdout(io_cp))
+            self.assertIn(b"final_stderr", h_cp.stderr_snapshot)
+            self.assertEqual(h_cp._outcome.exit_reason, "child_exited")
+        finally:
+            os.close(r_cp)
+            os.close(r_ce)
+        r_e2, w_e2 = os.pipe()
+        os.set_blocking(r_e2, False)
+        try:
+            io_e2 = t2c_holder._LoopIO(sandbox_rfd=0, sandbox_wfd=1, c_in_fd=2, c_out_fd=3, c_err_fd=r_e2, started_at=0.0, last_tick_at=0.0)
+            h_clk._drain_remaining_stderr(io_e2)
+            self.assertTrue(io_e2.c_err_open)
+        finally:
+            os.close(r_e2)
+            os.close(w_e2)
+
+    def test_c2_r3_regressions_clocks_teardown_meta_long_tools_flush_and_errors(self):
+        # 1. Security P1-1 / claude-acp P2-C: 1 partial byte, keep_alive-only, initialize-only, and hung initialize ALL hit first_message_timeout!
+        def _run_clock_case(child_code: str, driver):
+            s_in_r, s_in_w = os.pipe()
+            s_out_r, s_out_w = os.pipe()
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                driver(s_in_w)
+                holder = t2c_holder.ClaudeT2cHolder(
+                    _c2_holder_config(tools_enabled=False, exit_after_normal_result=False, first_message_wait_s=0.08),
+                )
+                return holder.run_subprocess_session(proc, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w, poll_timeout_s=0.01)
+            finally:
+                for fd in (s_in_r, s_in_w, s_out_r, s_out_w):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        # 1a: single partial byte b"{"
+        self.assertEqual(_run_clock_case("import time; time.sleep(10)", lambda sw: os.write(sw, b"{")).exit_reason, "first_message_timeout")
+        # 1b: keep_alive only
+        self.assertEqual(_run_clock_case("import time; time.sleep(10)", lambda sw: os.write(sw, b'{"type":"keep_alive"}\n')).exit_reason, "first_message_timeout")
+        # 1c: initialize answered by child, no user message
+        init_responder = (
+            "import json, sys, time\n"
+            "msg = json.loads(sys.stdin.readline())\n"
+            "sys.stdout.write(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':msg['request_id'],"
+            "'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','tokenSource':'oauth'},'claude_code_version':'2.1.257'}}})+'\\n')\n"
+            "sys.stdout.flush(); time.sleep(10)\n"
+        )
+        self.assertEqual(_run_clock_case(init_responder, lambda sw: os.write(sw, _c2_init_req("ir1", with_mcp=False))).exit_reason, "first_message_timeout")
+        # 1d: claude never answers initialize
+        self.assertEqual(_run_clock_case("import time; time.sleep(10)", lambda sw: os.write(sw, _c2_init_req("ir2", with_mcp=False))).exit_reason, "first_message_timeout")
+
+        # 2. Security P2-1 / General P2-2: kill_fn raising unit_stop_unconfirmed STILL settles open claim once, closes pipes, stops before flush, and propagates!
+        events: list[str] = []
+        s_in_r2, s_in_w2 = os.pipe()
+        s_out_r2, s_out_w2 = os.pipe()
+        proc2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        settled2: list[bool] = []
+        os.write(s_in_w2, _c2_user_line("boom"))
+        os.close(s_in_w2)
+        h2 = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(tools_enabled=False, exit_after_normal_result=False, child_wait_timeout_s=0.05),
+            on_turn_settle=lambda _r, ok: (events.append("settle"), settled2.append(ok)),
+        )
+        h2._init_done = True
+        h2._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+
+        def _failing_kill() -> None:
+            events.append("kill")
+            proc2.kill()
+            raise t2c_launch.T2cRefusal("unit_stop_unconfirmed", direction="host", message_type="namespace", refusal_class="upstream")
+
+        orig_flush = h2._bounded_flush_sandbox
+
+        def _tracked_flush(*a, **kw):
+            events.append("flush")
+            return orig_flush(*a, **kw)
+
+        try:
+            with patch.object(h2, "_bounded_flush_sandbox", side_effect=_tracked_flush):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_k:
+                    h2.run_subprocess_session(proc2, sandbox_rfd=s_in_r2, sandbox_wfd=s_out_w2, kill_fn=_failing_kill, poll_timeout_s=0.01)
+            self.assertEqual(ctx_k.exception.code, "unit_stop_unconfirmed")
+            self.assertEqual(settled2, [False])
+            self.assertTrue(proc2.stdin.closed and proc2.stdout.closed and proc2.stderr.closed)
+            self.assertLess(events.index("kill"), events.index("flush"))
+            self.assertLess(events.index("kill"), events.index("settle"))
+        finally:
+            for fd in (s_in_r2, s_out_r2, s_out_w2):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        # Cover _wait_child_bounded TimeoutExpired fallback (both first and second wait timing out)
+        class _StubProc:
+            def __init__(self, fail_second: bool) -> None:
+                self.killed = False
+                self.waits = 0
+                self.fail_second = fail_second
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                if self.waits == 1 or self.fail_second:
+                    raise subprocess.TimeoutExpired(["stub"], timeout or 0.01)
+                return 0
+
+            def kill(self):
+                self.killed = True
+
+        sp1 = _StubProc(fail_second=False)
+        t2c_holder._wait_child_bounded(sp1, timeout_s=0.01)  # type: ignore[arg-type]
+        self.assertTrue(sp1.killed)
+        sp2 = _StubProc(fail_second=True)
+        t2c_holder._wait_child_bounded(sp2, timeout_s=0.01)  # type: ignore[arg-type]
+        self.assertTrue(sp2.killed)
+
+        # 3. Security P2-2: mid-turn user(priority="next") does NOT reset StreamByteBudget; second non-parked user refused!
+        now_b = [100.0]
+        bud = t2c_protocol.StreamByteBudget()
+        hb = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True), byte_budget=bud, clock=lambda: now_b[0])
+        cb, sb = [], []
+        _c2_handshake_primary(hb, cb, sb)
+        hb.process_sandbox_line(_c2_user_line("turn1"), write_child=cb.append, write_sandbox=sb.append)
+        bud.record_to_sandbox(1_000_000)
+        hb.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tc_meta",
+                "request": {
+                    "subtype": "mcp_message", "server_name": "opencode",
+                    "message": {
+                        "jsonrpc": "2.0", "id": 77, "method": "tools/call",
+                        "params": {
+                            "name": "read", "arguments": {"path": "/sandbox/a.txt"},
+                            "_meta": {"claudecode/toolUseId": "toolu_01", "progressToken": 9, "vendorFlag": True},
+                        },
+                    },
+                },
+            }),
+            write_child=cb.append, write_sandbox=sb.append,
+        )
+        # claude-acp P1-A: _meta was ACCEPTED and DROPPED before forwarding to sandbox!
+        forwarded_tc = json.loads(sb[-1])
+        self.assertNotIn("_meta", forwarded_tc["request"]["message"]["params"])
+        self.assertEqual(forwarded_tc["request"]["message"]["params"], {"name": "read", "arguments": {"path": "/sandbox/a.txt"}})
+        # Mid-turn priority="next" MUST NOT reset turn_bytes_to_sandbox or turn_frames_to_sandbox!
+        before_bytes, before_frames = bud.turn_bytes_to_sandbox, bud.turn_frames_to_sandbox
+        self.assertGreaterEqual(before_bytes, 1_000_000)
+        hb.process_sandbox_line(_c2_user_line("queued", priority="next"), write_child=cb.append, write_sandbox=sb.append)
+        self.assertEqual(bud.turn_bytes_to_sandbox, before_bytes)
+        self.assertEqual(bud.turn_frames_to_sandbox, before_frames)
+        # Second non-parked user while turn is active MUST be refused
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_u2:
+            hb.process_sandbox_line(_c2_user_line("overlap"), write_child=cb.append, write_sandbox=sb.append)
+        self.assertEqual(ctx_u2.exception.code, "user_while_turn_active")
+
+        # 4. claude-acp P1-A: _meta on initialize, tools/list, ping accepted & stripped; invalid _meta refused!
+        for method, extra_params in (
+            ("initialize", {"protocolVersion": "2024-11-05", "_meta": {"progressToken": 1}}),
+            ("tools/list", None),
+            ("tools/list", {}),
+            ("tools/list", {"_meta": {"progressToken": 2}}),
+            ("ping", {"_meta": {"progressToken": 3}}),
+        ):
+            _, _, clean_m = t2c_protocol.validate_holder_control_request(
+                {"type": "control_request", "request_id": f"m_{method}",
+                 "request": {"subtype": "mcp_message", "server_name": "opencode",
+                             "message": {"jsonrpc": "2.0", "id": 1, "method": method, "params": extra_params}}},
+                allowed_tools=frozenset({"read"}), registered_hook_ids={},
+            )
+            self.assertNotIn("_meta", clean_m["request"]["message"]["params"])
+        for bad_meta in ("not-a-dict", {f"k{i}": i for i in range(17)}, {"big": "x" * 5000}):
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_bm:
+                t2c_protocol.validate_holder_control_request(
+                    {"type": "control_request", "request_id": "m_bad",
+                     "request": {"subtype": "mcp_message", "server_name": "opencode",
+                                 "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                             "params": {"name": "read", "arguments": {}, "_meta": bad_meta}}}},
+                    allowed_tools=frozenset({"read"}), registered_hook_ids={},
+                )
+            self.assertEqual(ctx_bm.exception.code, "invalid_mcp_meta")
+
+        # 5. claude-acp P1-B & agy-host audit: tools/call lives >120s (400s forwarded!); hooks & handshake stay at 120s;
+        # notifications/cancelled ack correlates cleanly; child->sandbox control_cancel_request tombstones & forwards!
+        now_b[0] = 500.0  # 400s later!
+        self.assertTrue(hb.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "tc_meta",
+                             "response": {"mcp_response": {"jsonrpc": "2.0", "id": 77, "result": {"content": [{"type": "text", "text": "done after 400s"}], "isError": False}}}},
+            }),
+            write_child=cb.append, write_sandbox=sb.append,
+        ))
+        # Hook callback succeeds within 120s and stays short (expires after 120s since OpenCode hooks are synchronous)
+        hb._correlator.register_holder_hook_callback(request_id="hk_fast", callback_id="hook_0", hook_event="PreToolUse", tool_use_id="tu1", now=500.0)
+        res_hk = hb._correlator.correlate_sandbox_response(
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "hk_fast", "response": {}}},
+            now=510.0,
+        )
+        self.assertEqual(res_hk.action, "forward")
+        # agy-host #1: notifications/cancelled registers a PendingRequest so OpenCode's mandatory {id: 0, result: {}} ack succeeds!
+        hb._correlator.register_holder_mcp_request(request_id="tc_canc", method="tools/call", jsonrpc_id=88, now=520.0)
+        hb._correlator.register_holder_mcp_request(request_id="nc_ack", method="notifications/cancelled", jsonrpc_id=88, now=521.0)
+        res_nc_ack = hb._correlator.correlate_sandbox_response(
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "nc_ack", "response": {"mcp_response": {"jsonrpc": "2.0", "result": {}, "id": 0}}}},
+            now=522.0,
+        )
+        self.assertEqual(res_nc_ack.action, "forward")
+        self.assertFalse(res_nc_ack.triggers_upstream)
+        # agy-host #2: child->sandbox control_cancel_request tombstones active holder request & forwards cleanly!
+        now_b[0] = 525.0
+        hb._correlator.register_holder_hook_callback(request_id="hk_abort", callback_id="hook_0", hook_event="PreToolUse", tool_use_id="tu2", now=525.0)
+        self.assertTrue(hb.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "control_cancel_request", "request_id": "hk_abort"}),
+            write_child=cb.append, write_sandbox=sb.append,
+        ))
+        self.assertEqual(json.loads(sb[-1]), {"type": "control_cancel_request", "request_id": "hk_abort"})
+        # Late reply to aborted hook within grace drops cleanly (zero strike!)
+        res_late_hk = hb._correlator.correlate_sandbox_response(
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "hk_abort", "response": {}}},
+            now=526.0,
+        )
+        self.assertEqual(res_late_hk.action, "drop_late_cancelled")
+        # Unknown/already-finished child control_cancel_request is dropped with note (benign race, zero refusal, never touches sandbox IDs!)
+        hb._correlator.register_sandbox_request("sbox_req_1", "set_model")
+        before_sb = len(sb)
+        self.assertTrue(hb.process_child_line(t2c_protocol.encode_t2c_line({"type": "control_cancel_request", "request_id": "sbox_req_1"}), write_child=cb.append, write_sandbox=sb.append))
+        self.assertEqual(len(sb), before_sb)
+        self.assertIn("child_cancel_unmatched", hb._outcome.dropped_info_types)
+        self.assertEqual(hb._correlator.consume_sandbox_request("sbox_req_1"), "set_model")
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_hc2:
+            hb.process_child_line(t2c_protocol.encode_t2c_line({"type": "control_cancel_request", "request_id": 123}), write_child=cb.append, write_sandbox=sb.append)
+        self.assertEqual(ctx_hc2.exception.code, "invalid_holder_cancel_request")
+
+        # claude-acp #3 & #5: Real audited shapes (JSON-RPC ids from 0, 5-key clientInfo, protocolVersion 2025-11-25,
+        # tools/list without params, hook transcript_path/permission_mode/duration_ms, PostToolUse tool_response list & str >1 MiB dropped!)
+        real_init_mcp = {
+            "type": "control_request", "request_id": "real_mc0",
+            "request": {"subtype": "mcp_message", "server_name": "opencode", "message": {
+                "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": {
+                        "name": "claude-code", "title": "Claude Code", "version": "2.1.263",
+                        "description": "Anthropic's agentic coding tool", "websiteUrl": "https://claude.com/claude-code",
+                    },
+                },
+            }},
+        }
+        _, _, out_rinit = t2c_protocol.validate_holder_control_request(real_init_mcp, allowed_tools=frozenset({"read"}), registered_hook_ids={})
+        self.assertEqual(out_rinit["request"]["message"]["id"], 0)
+        real_tl_mcp = {
+            "type": "control_request", "request_id": "real_mc1",
+            "request": {"subtype": "mcp_message", "server_name": "opencode", "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}},
+        }
+        _, _, out_rtl = t2c_protocol.validate_holder_control_request(real_tl_mcp, allowed_tools=frozenset({"read"}), registered_hook_ids={})
+        self.assertNotIn("params", out_rtl["request"]["message"])
+        for resp_shape in ([{"type": "text", "text": "big" * 500_000}], "plain string response"):
+            real_post = {
+                "type": "control_request", "request_id": "real_hk1",
+                "request": {
+                    "subtype": "hook_callback", "callback_id": "hook_1", "tool_use_id": "toolu_real_1",
+                    "input": {
+                        "session_id": _C2_HOLDER_SID, "cwd": "/host/priv",
+                        "transcript_path": "/run/oc-holder-priv/transcript.jsonl",
+                        "permission_mode": "dontAsk", "duration_ms": 42,
+                        "hook_event_name": "PostToolUse", "tool_name": "mcp__opencode__read",
+                        "tool_input": {"path": "/sandbox/a"}, "tool_response": resp_shape,
+                        "tool_use_id": "toolu_real_1",
+                    },
+                },
+            }
+            _, _, out_rp = t2c_protocol.validate_holder_control_request(
+                real_post, allowed_tools=frozenset({"read"}), registered_hook_ids={"hook_1": "PostToolUse"},
+                expected_holder_session=_C2_HOLDER_SID, session_alias=_C2_ALIAS_SID, derived_cwd="/sandbox/work",
+            )
+            inp_out = out_rp["request"]["input"]
+            self.assertEqual(set(inp_out), {"session_id", "cwd", "hook_event_name", "tool_name", "tool_input", "tool_use_id"})
+            self.assertNotIn("tool_response", inp_out)
+            self.assertNotIn("transcript_path", inp_out)
+        # Handshake tools/list still expires at 120s!
+        corr_short = t2c_correlator.ReplyCorrelator(entry_timeout_s=120.0, tool_entry_timeout_s=500.0)
+        corr_short.register_holder_mcp_request(request_id="tl_1", method="tools/list", jsonrpc_id=1, now=0.0)
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_tl:
+            corr_short.correlate_sandbox_response(
+                {"type": "control_response", "response": {"subtype": "success", "request_id": "tl_1", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}}}},
+                now=130.0,
+            )
+        self.assertEqual(ctx_tl.exception.code, "unsolicited_or_expired_response")
+        # Tool call reply past tool_entry_timeout_s -> clean zero-strike exit with readable message!
+        strikes_exp = t2c_correlator.JobStrikeTracker()
+        now_e = [0.0]
+        he = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True, tool_entry_timeout_s=10.0), strike_tracker=strikes_exp, clock=lambda: now_e[0])
+        ce, se = [], []
+        _c2_handshake_primary(he, ce, se)
+        he._correlator.register_holder_mcp_request(request_id="tc_exp", method="tools/call", jsonrpc_id=9, now=0.0)
+        now_e[0] = 20.0
+        keep_exp = he.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "tc_exp",
+                             "response": {"mcp_response": {"jsonrpc": "2.0", "id": 9, "result": {"content": [{"type": "text", "text": "too late"}], "isError": False}}}},
+            }),
+            write_child=ce.append, write_sandbox=se.append,
+        )
+        self.assertFalse(keep_exp)
+        self.assertEqual(he._outcome.exit_reason, "tool_call_expired")
+        self.assertEqual(strikes_exp.strikes, 0)
+        self.assertIn(t2c_holder.TOOL_CALL_EXPIRED_MESSAGE.encode("ascii"), se[-1])
+        # Cover MAX_EXPIRED_LONG_IDS eviction and duplicate id in _expired_long
+        corr_ev = t2c_correlator.ReplyCorrelator(tool_entry_timeout_s=1.0)
+        for idx in range(t2c_correlator.MAX_EXPIRED_LONG_IDS + 2):
+            corr_ev.register_holder_mcp_request(request_id=f"ex_{idx}", method="tools/call", jsonrpc_id=idx + 1, now=float(idx))
+        corr_ev._evict_expired(1000.0)
+        self.assertEqual(len(corr_ev._expired_long), t2c_correlator.MAX_EXPIRED_LONG_IDS)
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_dup_exp:
+            corr_ev.register_holder_mcp_request(request_id=f"ex_{t2c_correlator.MAX_EXPIRED_LONG_IDS + 1}", method="tools/call", jsonrpc_id=999, now=1001.0)
+        self.assertEqual(ctx_dup_exp.exception.code, "duplicate_holder_request_id")
+
+        # 6. claude-acp P2-D: progress-based final flush delivers full 1.9 MiB to slow reader (64 KB / tick) without truncating!
+        payload_19 = b"X" * (1900 * 1024)
+        r_fl, w_fl = os.pipe()
+        os.set_blocking(w_fl, False)
+        os.set_blocking(r_fl, False)
+        t_fl = [0.0]
+        received = bytearray()
+
+        def _slow_select(_r, w, _x, _t):
+            # Drain 64 KB every 50 ms (~1.5s total > old 1.0s cap, well under 5s stall / 30s max!)
+            try:
+                chunk = os.read(r_fl, 65_536)
+                if chunk:
+                    received.extend(chunk)
+            except BlockingIOError:
+                pass
+            t_fl[0] += 0.05
+            return ([], list(w), [])
+
+        try:
+            h_fl = t2c_holder.ClaudeT2cHolder(
+                _c2_holder_config(tools_enabled=False, final_flush_stall_s=5.0, final_flush_max_s=30.0),
+                clock=lambda: t_fl[0],
+            )
+            io_fl = t2c_holder._LoopIO(sandbox_rfd=0, sandbox_wfd=w_fl, c_in_fd=2, c_out_fd=3, c_err_fd=4, started_at=0.0, last_tick_at=0.0, to_sandbox=bytearray(payload_19))
+            h_fl._bounded_flush_sandbox(io_fl, select_fn=_slow_select, poll_timeout_s=0.05)
+            # Drain remaining kernel pipe bytes
+            while True:
+                try:
+                    c_rem = os.read(r_fl, 65_536)
+                    if not c_rem:
+                        break
+                    received.extend(c_rem)
+                except BlockingIOError:
+                    break
+            self.assertEqual(len(received), len(payload_19))
+            self.assertEqual(len(io_fl.to_sandbox), 0)
+            # Cover stall timeout when select returns no writable fd (progressed=False)
+            t_st = [0.0]
+            h_st = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False, final_flush_stall_s=0.2, final_flush_max_s=5.0), clock=lambda: t_st[0])
+            io_st = t2c_holder._LoopIO(sandbox_rfd=0, sandbox_wfd=w_fl, c_in_fd=2, c_out_fd=3, c_err_fd=4, started_at=0.0, last_tick_at=0.0, to_sandbox=bytearray(b"stuck"))
+            with patch.object(t2c_holder.os, "write", side_effect=BlockingIOError):
+                def _stall_sel(_r, w, _x, _t):
+                    t_st[0] += 0.1
+                    return ([], [], []) if t_st[0] < 0.15 else ([], list(w), [])
+                h_st._bounded_flush_sandbox(io_st, select_fn=_stall_sel, poll_timeout_s=0.05)
+            self.assertEqual(bytes(io_st.to_sandbox), b"stuck")
+        finally:
+            os.close(r_fl)
+            os.close(w_fl)
+
+        # 7. claude-acp P3-E: fixed host-chosen error summary for result(is_error=True) with zero raw upstream text leak!
+        for raw_msg, raw_errs, expected_sub in (
+            ("Not logged in - Please run /login (secret-acct-99)", None, "sign in"),
+            ("Credit balance is too low ($0.00)", None, "usage or billing limit"),
+            ("", ["overloaded_error"], "overloaded"),
+            ("", ["model_not_found"], "not currently available"),
+            ("internal opaque stack trace XYZ", ["api_error"], "could not complete"),
+        ):
+            out_msg = t2c_holder.classify_claude_error_message({"type": "result", "is_error": True, "result": raw_msg, "errors": raw_errs})
+            self.assertIn(expected_sub, out_msg.lower())
+            self.assertNotIn("secret-acct-99", out_msg)
+            self.assertNotIn("XYZ", out_msg)
+
+    def test_c2_r4_priority_next_tool_step_window_and_pure_text_refusal(self):
+        # Verify all 3 tool-step orderings, 2-tool mid-step, 9-frame cap, message_start reset, and pure-text zero-strike refusal
+        now = [100.0]
+        strikes = t2c_correlator.JobStrikeTracker()
+        claims: list[str] = []
+        settles: list[bool] = []
+        bud = t2c_protocol.StreamByteBudget()
+        h = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(tools_enabled=True, exit_after_normal_result=False),
+            strike_tracker=strikes, byte_budget=bud, clock=lambda: now[0],
+            on_turn_claim=claims.append, on_turn_settle=lambda _r, ok: settles.append(ok),
+        )
+        c_out, s_out = [], []
+        _c2_handshake_primary(h, c_out, s_out)
+        h.process_sandbox_line(_c2_user_line("start tool turn"), write_child=c_out.append, write_sandbox=s_out.append)
+        self.assertEqual(claims, ["user"])
+
+        # Order 1: right after content_block_start(tool_use) + message_stop (BEFORE PreToolUse or tools/call!)
+        h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "mcp__opencode__read", "input": {}}}}),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "message_stop"}}),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        bytes_before = bud.turn_bytes_to_sandbox
+        self.assertTrue(h.process_sandbox_line(_c2_user_line("msg after message_stop", priority="next"), write_child=c_out.append, write_sandbox=s_out.append))
+        self.assertEqual(claims, ["user"])
+        self.assertEqual(bud.turn_bytes_to_sandbox, bytes_before)
+
+        # Order 2: after PreToolUse hook but BEFORE tools/call
+        h.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "hk_pre1",
+                "request": {"subtype": "hook_callback", "callback_id": "hook_0", "tool_use_id": "tu_1",
+                            "input": {"session_id": _C2_HOLDER_SID, "cwd": "/host", "hook_event_name": "PreToolUse",
+                                      "tool_name": "mcp__opencode__read", "tool_input": {"path": "/sandbox/a"}, "tool_use_id": "tu_1"}},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertTrue(h.process_sandbox_line(_c2_user_line("msg after hook", priority="next"), write_child=c_out.append, write_sandbox=s_out.append))
+
+        # Order 3 + two tools in one message with priority="next" between their calls
+        h.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tc_one",
+                "request": {"subtype": "mcp_message", "server_name": "opencode",
+                            "message": {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "read", "arguments": {"path": "/sandbox/1"}}}},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertTrue(h.process_sandbox_line(_c2_user_line("msg during tool 1", priority="next"), write_child=c_out.append, write_sandbox=s_out.append))
+        h.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_response", "response": {"subtype": "success", "request_id": "tc_one", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 10, "result": {"content": [{"type": "text", "text": "r1"}], "isError": False}}}}}),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        # Between tool 1 reply and tool 2 call, window stays open until message_start!
+        self.assertTrue(h.process_sandbox_line(_c2_user_line("msg between tools", priority="next"), write_child=c_out.append, write_sandbox=s_out.append))
+        h.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tc_two",
+                "request": {"subtype": "mcp_message", "server_name": "opencode",
+                            "message": {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "read", "arguments": {"path": "/sandbox/2"}}}},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        # Send 4 more (total 8 in this tool step) -> all accepted; 9th MUST be refused!
+        for idx in range(4):
+            self.assertTrue(h.process_sandbox_line(_c2_user_line(f"extra_{idx}", priority="next"), write_child=c_out.append, write_sandbox=s_out.append))
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_9:
+            h.process_sandbox_line(_c2_user_line("ninth", priority="next"), write_child=c_out.append, write_sandbox=s_out.append)
+        self.assertEqual(ctx_9.exception.code, "too_many_priority_next_frames")
+
+        # Next message_start resets tool_step_window & counter; assistant(tool_use) also opens window; pure text assistant does NOT!
+        h.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_response", "response": {"subtype": "success", "request_id": "tc_two", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 11, "result": {"content": [{"type": "text", "text": "r2"}], "isError": False}}}}}),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "message_start", "message": {"role": "assistant", "model": _C2_REAL_SONNET}}}),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertFalse(h._tool_step_window)
+        self.assertEqual(h._tool_step_next_count, 0)
+        # Assistant frame with tool_use opens window cleanly
+        h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "assistant", "session_id": _C2_HOLDER_SID, "message": {"role": "assistant", "model": _C2_REAL_SONNET, "content": [{"type": "tool_use", "id": "tu_3", "name": "mcp__opencode__read", "input": {}}]}}),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertTrue(h._tool_step_window)
+        # Pure text answer (after message_start, no tool_use): priority="next" exits cleanly with ZERO strikes, NOT forwarded, exact STILL_ANSWERING_MESSAGE!
+        h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "message_start", "message": {"role": "assistant", "model": _C2_REAL_SONNET}}}),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        h.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "assistant", "session_id": _C2_HOLDER_SID, "message": {"role": "assistant", "model": _C2_REAL_SONNET}}),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        c_before_pt = len(c_out)
+        self.assertFalse(h.process_sandbox_line(_c2_user_line("typed during text", priority="next"), write_child=c_out.append, write_sandbox=s_out.append))
+        self.assertEqual(len(c_out), c_before_pt)
+        self.assertEqual(h._outcome.exit_reason, "priority_next_while_answering")
+        self.assertEqual(strikes.strikes, 0)
+        self.assertIn(t2c_holder.STILL_ANSWERING_MESSAGE.encode("ascii"), s_out[-1])
+        h._settle_open_claim_unknown()
+        self.assertEqual(settles, [False])
+
+        # Guardrail 1 & 4: interrupt clears tool_step_window; idle priority="next" opens a fresh turn claim!
+        h._turn_claim_open = True
+        h._tool_step_window = True
+        h._tool_step_next_count = 3
+        h.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "int_clr", "request": {"subtype": "interrupt"}}),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertFalse(h._tool_step_window)
+        self.assertEqual(h._tool_step_next_count, 0)
+        h._turn_claim_open = False
+        self.assertTrue(h.process_sandbox_line(_c2_user_line("idle next", priority="next"), write_child=c_out.append, write_sandbox=s_out.append))
+        self.assertEqual(claims, ["user", "user"])
+
+        # Security P2-1: handle_refusal records sandbox strike, receipt, exit_reason, and settles open claim even when kill_child raises unit_stop_unconfirmed!
+        st_p21 = t2c_correlator.JobStrikeTracker()
+        set_p21: list[bool] = []
+        s_p21: list[bytes] = []
+        h_p21 = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=False), strike_tracker=st_p21, on_turn_settle=lambda _r, ok: set_p21.append(ok))
+        h_p21._turn_claim_open = True
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_u:
+            h_p21.handle_refusal(
+                t2c_launch.T2cRefusal("disallowed_sandbox_frame", direction="sandbox_to_holder", message_type="evil", refusal_class="sandbox"),
+                kill_child=lambda: (_ for _ in ()).throw(t2c_launch.T2cRefusal("unit_stop_unconfirmed", direction="host", message_type="namespace", refusal_class="upstream")),
+                write_sandbox=s_p21.append,
+            )
+        self.assertEqual(ctx_u.exception.code, "unit_stop_unconfirmed")
+        self.assertEqual(st_p21.strikes, 1)
+        self.assertEqual(set_p21, [False])
+        self.assertEqual(h_p21._outcome.exit_reason, "refused")
+        self.assertIsNotNone(h_p21._outcome.refusal_receipt)
+        self.assertTrue(s_p21)
+
+    def test_systemd_user_bus_env_and_stop_calls_fixed_env(self) -> None:
+        """All systemctl --user calls get fixed uid/passwd bus env, ignoring os.environ and surviving oc-sandbox env -i."""
+        import json as _json
+        import pwd as _pwd
+        import re as _re
+        import stat as _stat
+        from types import SimpleNamespace
+
+        uid = os.getuid()
+        pw_home = _pwd.getpwuid(uid).pw_dir
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-bus-") as td:
+            rt_base = Path(td)
+            rt_base.chmod(0o700)
+            uid_dir = rt_base / str(uid)
+            uid_dir.mkdir(mode=0o700)
+            expected = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": pw_home,
+                "LANG": "C.UTF-8",
+                "XDG_RUNTIME_DIR": str(uid_dir),
+                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={uid_dir}/bus",
+            }
+            unit = t2c_namespace.reserve_t2c_unit()
+
+            # (a) Empty os.environ: stop, show, kill, post-kill show all get exact fixed bus env
+            seen_empty: list[tuple[list[str], object]] = []
+            states_empty = iter([b"active\n", b"inactive\n"])
+
+            def _rec_empty(argv, **kw):
+                seen_empty.append((list(argv), kw.get("env")))
+                out = next(states_empty) if "show" in argv else b""
+                return subprocess.CompletedProcess(argv, 0, stdout=out, stderr=b"")
+
+            with patch.dict(os.environ, {}, clear=True):
+                t2c_namespace.stop_t2c_unit(unit, run_fn=_rec_empty, runtime_base=rt_base)
+            self.assertEqual([a[2] for a, _ in seen_empty], ["stop", "show", "kill", "show"])
+            for _argv, env_arg in seen_empty:
+                self.assertEqual(env_arg, expected)
+
+            # (b) Hostile os.environ has zero effect on systemd_user_bus_env or stop/kill/show
+            seen_hostile: list[object] = []
+            states_hostile = iter([b"active\n", b"failed\n"])
+
+            def _rec_hostile(argv, **kw):
+                seen_hostile.append(kw.get("env"))
+                out = next(states_hostile) if "show" in argv else b""
+                return subprocess.CompletedProcess(argv, 0, stdout=out, stderr=b"")
+
+            hostile = {
+                "XDG_RUNTIME_DIR": "/tmp/evil-xdg",
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/evil/bus",
+                "HOME": "/tmp/evil-home",
+                "PATH": "/tmp/evil-bin",
+                "LD_PRELOAD": "/tmp/evil.so",
+            }
+            with patch.dict(os.environ, hostile, clear=True):
+                self.assertEqual(t2c_namespace.systemd_user_bus_env(runtime_base=rt_base), expected)
+                t2c_namespace.make_unit_stopper(unit, run_fn=_rec_hostile, runtime_base=rt_base)()
+            self.assertEqual(len(seen_hostile), 4)
+            for env_arg in seen_hostile:
+                self.assertEqual(env_arg, expected)
+
+            # Custody refusals: relative base, dotdot/delim base, bad uid, missing dir, symlink, loose mode, wrong owner, bad passwd
+            with self.assertRaises(t2c_launch.T2cRefusal) as c_rel:
+                t2c_namespace.systemd_user_bus_env(runtime_base=Path("relative/user"))
+            self.assertEqual(c_rel.exception.code, "untrusted_user_runtime_dir")
+            for bad_base in (Path("/tmp/../etc"), Path("/tmp/bad,base"), Path("/tmp/bad;base")):
+                with self.assertRaises(t2c_launch.T2cRefusal) as c_badb:
+                    t2c_namespace.systemd_user_bus_env(runtime_base=bad_base)
+                self.assertEqual(c_badb.exception.code, "untrusted_user_runtime_dir")
+            with self.assertRaises(t2c_launch.T2cRefusal) as c_neg:
+                t2c_namespace.systemd_user_bus_env(uid=-1, runtime_base=rt_base)
+            self.assertEqual(c_neg.exception.code, "untrusted_user_runtime_dir")
+            with self.assertRaises(t2c_launch.T2cRefusal) as c_miss:
+                t2c_namespace.systemd_user_bus_env(runtime_base=rt_base / "missing")
+            self.assertEqual(c_miss.exception.code, "untrusted_user_runtime_dir")
+            uid_dir.chmod(0o755)
+            with self.assertRaises(t2c_launch.T2cRefusal) as c_mode:
+                t2c_namespace.systemd_user_bus_env(runtime_base=rt_base)
+            self.assertEqual(c_mode.exception.code, "untrusted_user_runtime_dir")
+            uid_dir.chmod(0o700)
+            other_st = SimpleNamespace(st_uid=uid + 1, st_mode=_stat.S_IFDIR | 0o700)
+            with patch.object(t2c_namespace.os, "fstat", return_value=other_st):
+                with self.assertRaises(t2c_launch.T2cRefusal) as c_uid:
+                    t2c_namespace.systemd_user_bus_env(runtime_base=rt_base)
+            self.assertEqual(c_uid.exception.code, "untrusted_user_runtime_dir")
+
+            # Hermetic default Path("/run/user") root-owned ancestor verification (works even when /run/user is empty)
+            self.assertEqual(t2c_namespace._USER_RUNTIME_BASE, Path("/run/user"))
+            fd_stats: dict[int, SimpleNamespace] = {}
+            opened_fds: list[int] = []
+            closed_fds: list[int] = []
+            next_fd = [100]
+
+            def _sim_open(path_seg, flags, dir_fd=None):
+                fd = next_fd[0]
+                next_fd[0] += 1
+                opened_fds.append(fd)
+                if path_seg == "/":
+                    fd_stats[fd] = SimpleNamespace(st_uid=0, st_mode=_stat.S_IFDIR | 0o755)
+                elif path_seg in ("run", "user"):
+                    fd_stats[fd] = SimpleNamespace(st_uid=0, st_mode=_stat.S_IFDIR | 0o755)
+                elif path_seg == str(uid):
+                    fd_stats[fd] = SimpleNamespace(st_uid=uid, st_mode=_stat.S_IFDIR | 0o700)
+                else:
+                    raise FileNotFoundError(path_seg)
+                return fd
+
+            def _sim_close(fd):
+                closed_fds.append(fd)
+
+            with patch.object(t2c_namespace.os, "open", side_effect=_sim_open), \
+                 patch.object(t2c_namespace.os, "fstat", side_effect=lambda fd: fd_stats[fd]), \
+                 patch.object(t2c_namespace.os, "close", side_effect=_sim_close):
+                default_env = t2c_namespace.systemd_user_bus_env()
+            self.assertEqual(
+                default_env,
+                {
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": pw_home,
+                    "LANG": "C.UTF-8",
+                    "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+                    "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus",
+                },
+            )
+            self.assertEqual(sorted(opened_fds), sorted(closed_fds))
+
+            for bad_anc in (
+                SimpleNamespace(st_uid=uid, st_mode=_stat.S_IFDIR | 0o755),
+                SimpleNamespace(st_uid=0, st_mode=_stat.S_IFDIR | 0o777),
+            ):
+                anc_opened: list[int] = []
+                anc_closed: list[int] = []
+                anc_fd = [200]
+
+                def _bad_open(path_seg, flags, dir_fd=None):
+                    fd = anc_fd[0]
+                    anc_fd[0] += 1
+                    anc_opened.append(fd)
+                    return fd
+
+                with patch.object(t2c_namespace.os, "open", side_effect=_bad_open), \
+                     patch.object(t2c_namespace.os, "fstat", return_value=bad_anc), \
+                     patch.object(t2c_namespace.os, "close", side_effect=anc_closed.append):
+                    with self.assertRaises(t2c_launch.T2cRefusal) as c_anc:
+                        t2c_namespace.systemd_user_bus_env()
+                self.assertEqual(c_anc.exception.code, "untrusted_user_runtime_dir")
+                self.assertEqual(sorted(anc_opened), sorted(anc_closed))
+
+            sym_base = rt_base / "symbase"
+            sym_base.mkdir(mode=0o700)
+            (sym_base / str(uid)).symlink_to(uid_dir)
+            with self.assertRaises(t2c_launch.T2cRefusal) as c_sym:
+                t2c_namespace.systemd_user_bus_env(runtime_base=sym_base)
+            self.assertEqual(c_sym.exception.code, "untrusted_user_runtime_dir")
+            with patch.object(t2c_namespace.pwd, "getpwuid", side_effect=KeyError("nope")):
+                with self.assertRaises(t2c_launch.T2cRefusal) as c_pw:
+                    t2c_namespace.systemd_user_bus_env(runtime_base=rt_base)
+            self.assertEqual(c_pw.exception.code, "untrusted_user_runtime_dir")
+            for bad_home in ("relative", "/home/bad,dir", "/home/bad;dir", "/home/bad\ndir"):
+                with patch.object(t2c_namespace.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=bad_home)):
+                    with self.assertRaises(t2c_launch.T2cRefusal) as c_pdir:
+                        t2c_namespace.systemd_user_bus_env(runtime_base=rt_base)
+                self.assertEqual(c_pdir.exception.code, "untrusted_user_runtime_dir")
+
+            # (c) Real oc-sandbox `env -i` line: child Python gets usable bus address on stop/show/kill (hermetic rt_base)
+            repo_root = Path(__file__).resolve().parent.parent
+            launcher_text = (repo_root / "oc-sandbox").read_text(encoding="utf-8")
+            m = _re.search(r"exec (/usr/bin/env -i HOME=\"\$HOME\" TERM=\"\$\{TERM:-xterm-256color\}\" PATH=/usr/bin:/bin)", launcher_text)
+            self.assertIsNotNone(m)
+            env_i_cmd = [
+                "/usr/bin/env", "-i",
+                f"HOME={pw_home}", "TERM=xterm-256color", "PATH=/usr/bin:/bin",
+                sys.executable, "-IB", "-c",
+                "\n".join((
+                    "import json, pathlib, subprocess, sys",
+                    "from unittest.mock import patch",
+                    "sys.path.insert(0, sys.argv[1])",
+                    "from oc_claude import t2c_namespace",
+                    "assert t2c_namespace._USER_RUNTIME_BASE == pathlib.Path('/run/user')",
+                    "seen = []",
+                    "st = iter([b'active\\n', b'inactive\\n'])",
+                    "fn = lambda a, **kw: (seen.append((a[2], kw.get('env'))), "
+                    "subprocess.CompletedProcess(a, 0, stdout=(next(st) if 'show' in a else b''), stderr=b''))[1]",
+                    "with patch.object(t2c_namespace, '_USER_RUNTIME_BASE', pathlib.Path(sys.argv[2])):",
+                    "    t2c_namespace.stop_t2c_unit(t2c_namespace.reserve_t2c_unit(), run_fn=fn)",
+                    "print(json.dumps(seen))",
+                )),
+                str(repo_root),
+                str(rt_base),
+            ]
+            res = subprocess.run(env_i_cmd, capture_output=True, text=True, timeout=10.0, check=True)
+            captured = _json.loads(res.stdout)
+            self.assertEqual([op for op, _ in captured], ["stop", "show", "kill", "show"])
+            for _op, env_arg in captured:
+                self.assertEqual(env_arg, expected)

@@ -1,0 +1,963 @@
+"""Full-duplex non-blocking Claude T2c holder supervisor, refusal action, (e0)/(b) policy, and stderr isolation."""
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+import os
+import select
+import subprocess
+import time
+
+from .t2c_correlator import DEFAULT_TOOL_CALL_TIMEOUT_S, JobStrikeTracker, KeepAliveTracker, ReplyCorrelator
+from .t2c_launch import T2cRefusal, VALID_EFFORT_LEVELS
+from .t2c_namespace import T2cNamespacePlan
+from .t2c_protocol import (
+    HolderPrivatePaths,
+    MAX_LINE_BYTES,
+    PrivatePathTripwire,
+    StreamByteBudget,
+    decode_t2c_line,
+    encode_t2c_line,
+    validate_holder_control_request,
+    validate_holder_control_response,
+    validate_initialize_request,
+    validate_sandbox_control_request,
+    validate_stream_or_result_frame,
+    validate_system_frame,
+    validate_user_frame,
+    verify_and_redact_initialize_response,
+)
+
+
+MAX_STDERR_RING_BYTES = 16_384
+DEFAULT_FIRST_MESSAGE_WAIT_S = 120.0
+DEFAULT_POST_INTERRUPT_WAIT_S = 300.0
+DEFAULT_IDLE_BETWEEN_TURNS_S = 300.0
+DEFAULT_DISPATCH_WALL_S = 1800.0
+DEFAULT_WRITE_STALL_S = 60.0
+DEFAULT_FINAL_FLUSH_STALL_S = 5.0
+DEFAULT_FINAL_FLUSH_MAX_S = 30.0
+DEFAULT_CHILD_WAIT_TIMEOUT_S = 2.0
+DEFAULT_OUT_BUF_HIGH_WATER = 1 * 1024 * 1024
+MAX_PRIORITY_NEXT_PER_TOOL_STEP = 8
+CHILD_EXITED_MESSAGE = "Claude stopped unexpectedly. Please send your message again."
+TURN_WALL_TIMEOUT_MESSAGE = "Claude turn timed out; please send your message again."
+WRITE_STALL_MESSAGE = "Claude stopped responding while processing your message; please retry."
+TOOL_CALL_EXPIRED_MESSAGE = "Claude tool call timed out; please send your message again."
+STILL_ANSWERING_MESSAGE = "Claude is still answering. Please send your message again when it has finished."
+_ERR_MSG_SIGN_IN = "Claude needs you to sign in again on the host before continuing."
+_ERR_MSG_LIMIT = "Claude usage or billing limit was reached; please check your account or try again later."
+_ERR_MSG_OVERLOADED = "Claude is temporarily overloaded; please try again in a moment."
+_ERR_MSG_MODEL = "The selected Claude model is not currently available; please choose another model."
+_ERR_MSG_OTHER = "Claude could not complete that request; please try again."
+_ERROR_CATEGORY_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("not logged in", "/login", "authentication_error", "invalid_api_key", "unauthorized", "oauth"), _ERR_MSG_SIGN_IN),
+    (("credit balance", "rate_limit", "rate limit", "usage limit", "quota", "billing"), _ERR_MSG_LIMIT),
+    (("overloaded", "service_unavailable", "capacity"), _ERR_MSG_OVERLOADED),
+    (("model_not_found", "model not available", "not_found_error", "unknown model"), _ERR_MSG_MODEL),
+)
+
+_DIR_S2H = "sandbox_to_holder"
+_DIR_H2S = "holder_to_sandbox"
+_TYPE_CTRL_REQ = "control_request"
+_TYPE_CTRL_RESP = "control_response"
+_TYPE_CTRL_CANCEL = "control_cancel_request"
+_TYPE_KEEP_ALIVE = "keep_alive"
+_TYPE_USER = "user"
+_TYPE_SYSTEM = "system"
+_TYPE_RESULT = "result"
+_SUB_INITIALIZE = "initialize"
+_SUB_SET_MODEL = "set_model"
+_SUB_INTERRUPT = "interrupt"
+_SUB_CAN_USE_TOOL = "can_use_tool"
+_SUB_MCP_MSG = "mcp_message"
+_KEY_TYPE = "type"
+_KEY_REQUEST = "request"
+_KEY_RESPONSE = "response"
+_KEY_REQUEST_ID = "request_id"
+_KEY_SUBTYPE = "subtype"
+
+
+class BoundedStderrRing:
+    """Host-only bounded stderr ring buffer (I11: never forwarded to sandbox)."""
+
+    def __init__(self, max_bytes: int = MAX_STDERR_RING_BYTES) -> None:
+        self._max_bytes = max_bytes
+        self._buf = bytearray()
+        self.total_bytes = 0
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self.total_bytes += len(chunk)
+        self._buf.extend(chunk)
+        if len(self._buf) > self._max_bytes:
+            del self._buf[: len(self._buf) - self._max_bytes]
+
+    def snapshot(self) -> bytes:
+        return bytes(self._buf)
+
+
+@dataclass(frozen=True, slots=True)
+class HolderConfig:
+    """Immutable per-session configuration for one ClaudeT2cHolder."""
+
+    holder_session_id: str
+    session_alias: str
+    initial_opaque_model: str
+    initial_real_model: str
+    allowed_opaque_models: Mapping[str, str]
+    projected_models: Sequence[Mapping[str, object]]
+    pinned_claude_version: str
+    derived_cwd: str
+    tools_enabled: bool
+    exit_after_normal_result: bool
+    foreign_model_labels: Mapping[str, str] = field(default_factory=dict)
+    private_paths: HolderPrivatePaths = field(default_factory=HolderPrivatePaths)
+    supported_efforts: frozenset[str] = VALID_EFFORT_LEVELS
+    first_message_wait_s: float = DEFAULT_FIRST_MESSAGE_WAIT_S
+    post_interrupt_wait_s: float = DEFAULT_POST_INTERRUPT_WAIT_S
+    idle_between_turns_s: float = DEFAULT_IDLE_BETWEEN_TURNS_S
+    dispatch_wall_s: float = DEFAULT_DISPATCH_WALL_S
+    write_stall_s: float = DEFAULT_WRITE_STALL_S
+    final_flush_stall_s: float = DEFAULT_FINAL_FLUSH_STALL_S
+    final_flush_max_s: float = DEFAULT_FINAL_FLUSH_MAX_S
+    child_wait_timeout_s: float = DEFAULT_CHILD_WAIT_TIMEOUT_S
+    out_buf_high_water: int = DEFAULT_OUT_BUF_HIGH_WATER
+    entry_timeout_s: float = 120.0
+    tool_entry_timeout_s: float = DEFAULT_TOOL_CALL_TIMEOUT_S
+
+
+@dataclass(slots=True)
+class HolderOutcome:
+    """Final redacted outcome of one ClaudeT2cHolder session."""
+
+    exit_reason: str
+    refusal_receipt: dict[str, str] | None = None
+    route_retired: bool = False
+    dropped_late_receipts: list[str] = field(default_factory=list)
+    dropped_info_types: list[str] = field(default_factory=list)
+    stderr_bytes_captured: int = 0
+    turns_settled: int = 0
+
+
+@dataclass(slots=True)
+class _LoopIO:
+    """Non-blocking descriptors, bounded outgoing buffers, and session clocks for one holder loop."""
+
+    sandbox_rfd: int
+    sandbox_wfd: int
+    c_in_fd: int
+    c_out_fd: int
+    c_err_fd: int
+    started_at: float
+    last_tick_at: float
+    s_in_buf: bytearray = field(default_factory=bytearray)
+    c_out_buf: bytearray = field(default_factory=bytearray)
+    to_child: bytearray = field(default_factory=bytearray)
+    to_sandbox: bytearray = field(default_factory=bytearray)
+    s_r_open: bool = True
+    s_w_open: bool = True
+    c_in_open: bool = True
+    c_out_open: bool = True
+    c_err_open: bool = True
+    seen_first_turn: bool = False
+    idle_since: float | None = None
+    turn_wall_elapsed: float = 0.0
+    child_stall_since: float | None = None
+    sandbox_stall_since: float | None = None
+    stop_reason: str | None = None
+
+    def enqueue_child(self, data: bytes, now: float) -> None:
+        if self.c_in_open and data:
+            if not self.to_child:
+                self.child_stall_since = now
+            self.to_child.extend(data)
+
+    def enqueue_sandbox(self, data: bytes, now: float) -> None:
+        if self.s_w_open and data:
+            if not self.to_sandbox:
+                self.sandbox_stall_since = now
+            self.to_sandbox.extend(data)
+
+
+def classify_claude_error_message(frame: Mapping[str, object]) -> str:
+    """Choose a fixed host-side error sentence by pattern without echoing raw upstream text."""
+    parts: list[str] = []
+    raw_res = frame.get(_TYPE_RESULT)
+    if type(raw_res) is str:
+        parts.append(raw_res)
+    raw_errs = frame.get("errors")
+    if type(raw_errs) is list:
+        parts.extend(item for item in raw_errs if type(item) is str)
+    haystack = " ".join(parts).lower()
+    for tokens, message in _ERROR_CATEGORY_RULES:
+        if any(tok in haystack for tok in tokens):
+            return message
+    return _ERR_MSG_OTHER
+
+
+def _wait_child_bounded(proc: subprocess.Popen[bytes], *, timeout_s: float) -> None:
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _foreign_switch_message(opaque_id: str, foreign_labels: Mapping[str, str]) -> str:
+    label = foreign_labels.get(opaque_id)
+    if label:
+        return f"Switched to Claude ({label}). Please send your message again."
+    return "Switched Claude account. Please send your message again."
+
+
+def _format_refusal_user_message(refusal: T2cRefusal, *, route_retired: bool) -> str:
+    if refusal.refusal_class == "compaction":
+        return "Prompt text exceeds the 2 MiB Claude limit; run compaction to shorten conversation history and retry."
+    if route_retired:
+        return "Claude route was retired for this launch after repeated protocol violations; start a fresh `oc-sandbox` launch to resume."
+    return f"Claude conversation stopped ({refusal.code}); start a new turn or relaunch if the problem persists."
+
+
+def _frame_starts_opencode_tool_use(clean: Mapping[str, object]) -> bool:
+    ftype = clean.get(_KEY_TYPE)
+    if ftype == "stream_event":
+        ev = clean.get("event")
+        if isinstance(ev, dict) and ev.get(_KEY_TYPE) == "content_block_start":
+            cb = ev.get("content_block")
+            return isinstance(cb, dict) and cb.get(_KEY_TYPE) == "tool_use" and isinstance(cb.get("name"), str) and cb["name"].startswith("mcp__opencode__")
+        return False
+    if ftype == "assistant":
+        msg = clean.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            return any(
+                isinstance(b, dict) and b.get(_KEY_TYPE) == "tool_use" and isinstance(b.get("name"), str) and b["name"].startswith("mcp__opencode__")
+                for b in content
+            )
+    return False
+
+
+def _local_can_use_tool_deny(request_id: str) -> bytes:
+    return encode_t2c_line({
+        _KEY_TYPE: _TYPE_CTRL_RESP,
+        _KEY_RESPONSE: {
+            _KEY_SUBTYPE: "success",
+            _KEY_REQUEST_ID: request_id,
+            _KEY_RESPONSE: {"behavior": "deny", "message": "Permission prompts are handled in OpenCode."},
+        },
+    })
+
+
+def _error_control_response(request_id: str, message: str) -> bytes:
+    return encode_t2c_line({
+        _KEY_TYPE: _TYPE_CTRL_RESP,
+        _KEY_RESPONSE: {_KEY_SUBTYPE: "error", _KEY_REQUEST_ID: request_id, "error": message},
+    })
+
+
+def _typed_error_frame(code: str, message: str) -> bytes:
+    return encode_t2c_line({_KEY_TYPE: "holder_error", "code": code, "message": message})
+
+
+def _read_nonblocking(fd: int, size: int) -> tuple[bytes, bool]:
+    try:
+        chunk = os.read(fd, size)
+    except BlockingIOError:
+        return b"", False
+    except OSError:
+        return b"", True
+    return chunk, not chunk
+
+
+def _flush_nonblocking(fd: int, buf: bytearray) -> tuple[bool, bool]:
+    """Attempt one non-blocking write from buf. Returns (fd_alive, made_progress)."""
+    try:
+        written = os.write(fd, buf)
+    except BlockingIOError:
+        return True, False
+    except OSError:
+        buf.clear()
+        return False, False
+    del buf[:written]
+    return True, written > 0
+
+
+def _drain_buffer_lines(buf: bytearray, *, direction: str, handler: Callable[[bytes], bool]) -> bool:
+    if len(buf) > MAX_LINE_BYTES and b"\n" not in buf:
+        rclass = "upstream" if direction == _DIR_H2S else "sandbox"
+        raise T2cRefusal("line_size_invalid", direction=direction, refusal_class=rclass)
+    while b"\n" in buf:
+        idx = buf.index(b"\n") + 1
+        raw = bytes(buf[:idx])
+        del buf[:idx]
+        if not handler(raw):
+            return False
+    return True
+
+
+class ClaudeT2cHolder:
+    """Supervises one pinned `claude` child over non-blocking stdio NDJSON enforcing I1-I11, (e0)/(b), and M1c/M1d."""
+
+    def __init__(
+        self,
+        config: HolderConfig,
+        *,
+        strike_tracker: JobStrikeTracker | None = None,
+        byte_budget: StreamByteBudget | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        on_turn_claim: Callable[[str], None] | None = None,
+        on_mid_dispatch_recheck: Callable[[str], None] | None = None,
+        on_turn_settle: Callable[[Mapping[str, object], bool], None] | None = None,
+    ) -> None:
+        self._cfg = config
+        self._strikes = JobStrikeTracker() if strike_tracker is None else strike_tracker
+        self._budget = StreamByteBudget() if byte_budget is None else byte_budget
+        self._clock = clock
+        self._correlator = ReplyCorrelator(
+            entry_timeout_s=config.entry_timeout_s,
+            tool_entry_timeout_s=config.tool_entry_timeout_s,
+        )
+        self._keepalive = KeepAliveTracker()
+        self._tripwire = PrivatePathTripwire(config.private_paths)
+        self._on_turn_claim = on_turn_claim
+        self._on_mid_dispatch_recheck = on_mid_dispatch_recheck
+        self._on_turn_settle = on_turn_settle
+
+        self._active_opaque_model = config.initial_opaque_model
+        self._active_real_model = config.initial_real_model
+        self._pending_set_model: dict[str, tuple[str, str]] = {}
+        self._init_req_id: str | None = None
+        self._init_done = False
+        self._init_mode: str = ""
+        self._expect_opencode_mcp = False
+        self._manifest_tools: frozenset[str] | None = None
+        self._registered_hooks: dict[str, str] = {}
+        self._discovered_tools: frozenset[str] = frozenset()
+        self._interrupt_in_flight = False
+        self._post_interrupt_deadline: float | None = None
+        self._turn_claim_open = False
+        self._tool_step_window = False
+        self._tool_step_next_count = 0
+        self._stderr = BoundedStderrRing()
+        self._outcome = HolderOutcome(exit_reason="eof")
+
+    @property
+    def stderr_snapshot(self) -> bytes:
+        return self._stderr.snapshot()
+
+    def process_sandbox_line(self, raw_line: bytes, *, write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None]) -> bool:
+        """Process one NDJSON line from sandbox. Returns False when the session must exit cleanly."""
+        now = self._clock()
+        self._budget.record_to_holder(len(raw_line))
+        frame = decode_t2c_line(raw_line, direction=_DIR_S2H, max_bytes=MAX_LINE_BYTES)
+        ftype = frame.get(_KEY_TYPE)
+        if ftype == _TYPE_CTRL_REQ:
+            return self._handle_sandbox_ctrl_req(frame, now=now, write_child=write_child, write_sandbox=write_sandbox)
+        if ftype == _TYPE_KEEP_ALIVE:
+            write_child(encode_t2c_line(self._keepalive.check(frame, now=now)))
+            return True
+        if not self._init_done:
+            raise T2cRefusal("sandbox_frame_before_initialize", direction=_DIR_S2H, message_type=str(ftype))
+        if ftype == _TYPE_CTRL_RESP:
+            return self._handle_sandbox_ctrl_resp(frame, now=now, write_child=write_child, write_sandbox=write_sandbox)
+        if ftype == _TYPE_USER:
+            return self._handle_sandbox_user(frame, now=now, write_child=write_child, write_sandbox=write_sandbox)
+        if ftype == _TYPE_CTRL_CANCEL:
+            req_id = frame.get(_KEY_REQUEST_ID)
+            if set(frame) != {_KEY_TYPE, _KEY_REQUEST_ID} or type(req_id) is not str:
+                raise T2cRefusal("invalid_cancel_request", direction=_DIR_S2H, message_type=_TYPE_CTRL_CANCEL)
+            self._correlator.cancel_request(req_id, now=now)
+            write_child(encode_t2c_line(frame))
+            return True
+        raise T2cRefusal("disallowed_sandbox_frame", direction=_DIR_S2H, message_type=str(ftype))
+
+    def _handle_sandbox_ctrl_req(
+        self, frame: Mapping[str, object], *, now: float,
+        write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None],
+    ) -> bool:
+        req = frame.get(_KEY_REQUEST)
+        if type(req) is dict and req.get(_KEY_SUBTYPE) == _SUB_INITIALIZE:
+            if self._init_req_id is not None or self._init_done:
+                raise T2cRefusal("duplicate_initialize", direction=_DIR_S2H, message_type=_TYPE_CTRL_REQ, subtype=_SUB_INITIALIZE)
+            validated = validate_initialize_request(frame, tools_enabled=self._cfg.tools_enabled)
+            self._init_req_id = validated.request_id
+            self._init_mode = validated.mode
+            self._expect_opencode_mcp = validated.has_opencode_mcp
+            self._manifest_tools = validated.manifest_tools
+            if validated.pre_hook_id and validated.post_hook_id:
+                self._registered_hooks = {validated.pre_hook_id: "PreToolUse", validated.post_hook_id: "PostToolUse"}
+            write_child(encode_t2c_line(validated.frame))
+            return True
+        if not self._init_done:
+            raise T2cRefusal("sandbox_control_before_initialize", direction=_DIR_S2H, message_type=_TYPE_CTRL_REQ)
+        req_id, sub, canonical, foreign_opaque = validate_sandbox_control_request(
+            frame, allowed_opaque_models=self._cfg.allowed_opaque_models, supported_efforts=self._cfg.supported_efforts,
+        )
+        if foreign_opaque is not None:
+            write_sandbox(_error_control_response(req_id, _foreign_switch_message(foreign_opaque, self._cfg.foreign_model_labels)))
+            self._outcome.exit_reason = "foreign_set_model_exit"
+            return False
+        if sub == _SUB_SET_MODEL:
+            new_opaque = frame[_KEY_REQUEST]["model"]
+            self._pending_set_model[req_id] = (new_opaque, self._cfg.allowed_opaque_models[new_opaque])
+        if sub == _SUB_INTERRUPT:
+            if self._turn_claim_open:
+                self._interrupt_in_flight = True
+            self._tool_step_window = False
+            self._tool_step_next_count = 0
+            self._correlator.cancel_all_in_flight(now=now)
+        self._correlator.register_sandbox_request(req_id, sub)
+        write_child(encode_t2c_line(canonical))
+        return True
+
+    def _handle_sandbox_user(
+        self, frame: Mapping[str, object], *, now: float,
+        write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None],
+    ) -> bool:
+        clean = validate_user_frame(frame)
+        self._post_interrupt_deadline = None
+        is_next = clean.get("priority") == "next"
+        if self._turn_claim_open:
+            if is_next and (self._tool_step_window or self._correlator.has_active_tools_call(now=now)):
+                if self._tool_step_next_count >= MAX_PRIORITY_NEXT_PER_TOOL_STEP:
+                    raise T2cRefusal("too_many_priority_next_frames", direction=_DIR_S2H, message_type=_TYPE_USER)
+                self._tool_step_next_count += 1
+                write_child(encode_t2c_line(clean))
+                return True
+            if is_next:
+                self._outcome.exit_reason = "priority_next_while_answering"
+                write_sandbox(_typed_error_frame("priority_next_while_answering", STILL_ANSWERING_MESSAGE))
+                return False
+            raise T2cRefusal("user_while_turn_active", direction=_DIR_S2H, message_type=_TYPE_USER)
+        self._budget.reset_turn()
+        if self._on_turn_claim is not None:
+            self._on_turn_claim("user")
+        self._turn_claim_open = True
+        write_child(encode_t2c_line(clean))
+        return True
+
+    def _handle_sandbox_ctrl_resp(
+        self, frame: Mapping[str, object], *, now: float,
+        write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None],
+    ) -> bool:
+        correlated = self._correlator.correlate_sandbox_response(frame, now=now)
+        if correlated.action == "drop_late_cancelled":
+            self._outcome.dropped_late_receipts.append(correlated.receipt_code)
+            return True
+        if correlated.action == "expired_tool_reply":
+            self._outcome.exit_reason = "tool_call_expired"
+            write_sandbox(_typed_error_frame("tool_call_expired", TOOL_CALL_EXPIRED_MESSAGE))
+            return False
+        if correlated.discovered_tools is not None:
+            self._discovered_tools = correlated.discovered_tools
+        if correlated.triggers_upstream:
+            if self._on_mid_dispatch_recheck is not None:
+                self._on_mid_dispatch_recheck("mid_dispatch_reply")
+            self._turn_claim_open = True
+        write_child(encode_t2c_line(correlated.canonical_frame))
+        return True
+
+    def process_child_line(self, raw_line: bytes, *, write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None]) -> bool:
+        """Process one NDJSON line from child `claude`. Returns False when (e0) exits cleanly."""
+        now = self._clock()
+        frame = decode_t2c_line(raw_line, direction=_DIR_H2S, max_bytes=MAX_LINE_BYTES)
+        ftype = frame.get(_KEY_TYPE)
+        if ftype == "stream_event":
+            ev = frame.get("event")
+            if isinstance(ev, dict) and ev.get(_KEY_TYPE) == "message_start":
+                self._budget.reset_model_call()
+                self._tool_step_window = False
+                self._tool_step_next_count = 0
+        self._budget.record_to_sandbox(len(raw_line))
+        if ftype == _TYPE_CTRL_RESP:
+            return self._handle_child_ctrl_resp(frame, write_sandbox=write_sandbox)
+        if ftype == _TYPE_CTRL_CANCEL:
+            req_id = frame.get(_KEY_REQUEST_ID)
+            if set(frame) != {_KEY_TYPE, _KEY_REQUEST_ID} or type(req_id) is not str:
+                raise T2cRefusal("invalid_holder_cancel_request", direction=_DIR_H2S, message_type=_TYPE_CTRL_CANCEL, refusal_class="upstream")
+            if self._correlator.cancel_holder_request(req_id, now=now):
+                write_sandbox(encode_t2c_line({_KEY_TYPE: _TYPE_CTRL_CANCEL, _KEY_REQUEST_ID: req_id}))
+            else:
+                self._outcome.dropped_info_types.append("child_cancel_unmatched")
+            return True
+        if ftype == _TYPE_SYSTEM:
+            return self._handle_child_system(frame, write_sandbox=write_sandbox)
+        if ftype == _TYPE_CTRL_REQ:
+            return self._handle_child_ctrl_req(frame, now=now, write_child=write_child, write_sandbox=write_sandbox)
+        return self._handle_child_stream_or_result(frame, now=now, write_sandbox=write_sandbox)
+
+    def _handle_child_ctrl_resp(self, frame: Mapping[str, object], *, write_sandbox: Callable[[bytes], None]) -> bool:
+        resp = frame.get(_KEY_RESPONSE)
+        req_id = resp.get(_KEY_REQUEST_ID) if type(resp) is dict else None
+        if self._init_req_id is not None and not self._init_done and req_id == self._init_req_id:
+            redacted = verify_and_redact_initialize_response(
+                frame, expected_request_id=self._init_req_id,
+                pinned_claude_version=self._cfg.pinned_claude_version,
+                projected_models=self._cfg.projected_models,
+            )
+            self._init_done = True
+            write_sandbox(encode_t2c_line(redacted))
+            return True
+        if type(req_id) is not str:
+            raise T2cRefusal("invalid_holder_response_id", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, refusal_class="upstream")
+        expected_sub = self._correlator.consume_sandbox_request(req_id)
+        pending_model = self._pending_set_model.pop(req_id, None)
+        clean = validate_holder_control_response(
+            frame, expected_subtype=expected_sub, private_paths=self._cfg.private_paths,
+            opaque_model_id=self._active_opaque_model,
+        )
+        if pending_model is not None and clean[_KEY_RESPONSE][_KEY_SUBTYPE] == "success":
+            self._active_opaque_model, self._active_real_model = pending_model
+        write_sandbox(encode_t2c_line(clean))
+        return True
+
+    def _handle_child_system(self, frame: Mapping[str, object], *, write_sandbox: Callable[[bytes], None]) -> bool:
+        if self._correlator.init_predicate_passed:
+            expected_tools = self._correlator.frozen_tools or frozenset()
+        else:
+            expected_tools = self._discovered_tools if self._expect_opencode_mcp else frozenset()
+        clean = validate_system_frame(
+            frame,
+            expected_holder_session=self._cfg.holder_session_id,
+            session_alias=self._cfg.session_alias,
+            expected_real_model=self._active_real_model,
+            opaque_model_id=self._active_opaque_model,
+            pinned_claude_version=self._cfg.pinned_claude_version,
+            expected_tools=expected_tools,
+            expect_opencode_mcp=self._expect_opencode_mcp,
+            derived_cwd=self._cfg.derived_cwd,
+            drop_log=self._outcome.dropped_info_types,
+        )
+        if clean is None:
+            return True
+        if not self._init_done:
+            raise T2cRefusal("system_init_before_initialize", direction=_DIR_H2S, message_type=_TYPE_SYSTEM, subtype="init", refusal_class="upstream")
+        self._correlator.mark_init_predicate_passed(tools=expected_tools, manifest_tools=self._manifest_tools)
+        write_sandbox(encode_t2c_line(clean))
+        return True
+
+    def _check_child_ctrl_pre_init(self, req: object, *, init_ready: bool) -> None:
+        if init_ready or not isinstance(req, dict):
+            return
+        sub_raw = req.get(_KEY_SUBTYPE)
+        if sub_raw == "hook_callback":
+            raise T2cRefusal("hook_callback_before_init_predicate", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=sub_raw, refusal_class="upstream")
+        msg_raw = req.get("message")
+        if sub_raw == _SUB_MCP_MSG and isinstance(msg_raw, dict) and msg_raw.get("method") in ("tools/call", "notifications/cancelled"):
+            raise T2cRefusal("mcp_call_before_init_predicate", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=str(msg_raw.get("method")), refusal_class="upstream")
+
+    def _handle_child_ctrl_req(
+        self, frame: Mapping[str, object], *, now: float,
+        write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None],
+    ) -> bool:
+        req = frame.get(_KEY_REQUEST)
+        req_id_raw = frame.get(_KEY_REQUEST_ID)
+        if type(req) is dict and req.get(_KEY_SUBTYPE) == _SUB_CAN_USE_TOOL and type(req_id_raw) is str:
+            try:
+                write_child(_local_can_use_tool_deny(req_id_raw))
+            except OSError:
+                pass
+            raise T2cRefusal("can_use_tool_refused", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_SUB_CAN_USE_TOOL, refusal_class="upstream")
+        init_ready = self._init_done and self._correlator.init_predicate_passed
+        self._check_child_ctrl_pre_init(req, init_ready=init_ready)
+        allowed = (self._correlator.frozen_tools or frozenset()) if init_ready else frozenset()
+        req_id, sub, clean = validate_holder_control_request(
+            frame,
+            allowed_tools=allowed,
+            registered_hook_ids=self._registered_hooks,
+            expected_holder_session=self._cfg.holder_session_id,
+            session_alias=self._cfg.session_alias,
+            derived_cwd=self._cfg.derived_cwd,
+            tripwire=self._tripwire,
+        )
+        inner = clean[_KEY_REQUEST]
+        if sub == _SUB_MCP_MSG:
+            msg = inner["message"]
+            meth = msg["method"]
+            jrpc_id = msg["params"]["requestId"] if meth == "notifications/cancelled" else msg.get("id")
+            self._correlator.register_holder_mcp_request(
+                request_id=req_id, method=meth, jsonrpc_id=jrpc_id, now=now,
+            )
+        else:
+            hook_inp = inner["input"]
+            self._correlator.register_holder_hook_callback(
+                request_id=req_id, callback_id=inner["callback_id"],
+                hook_event=hook_inp["hook_event_name"], tool_use_id=inner["tool_use_id"], now=now,
+            )
+        write_sandbox(encode_t2c_line(clean))
+        return True
+
+    def _handle_child_stream_or_result(
+        self, frame: Mapping[str, object], *, now: float, write_sandbox: Callable[[bytes], None],
+    ) -> bool:
+        init_ready = self._init_done and self._correlator.init_predicate_passed
+        allowed = self._correlator.frozen_tools if init_ready else frozenset()
+        clean = validate_stream_or_result_frame(
+            frame,
+            expected_holder_session=self._cfg.holder_session_id,
+            session_alias=self._cfg.session_alias,
+            opaque_model_id=self._active_opaque_model,
+            real_model_slug=self._active_real_model,
+            allowed_tools=allowed,
+            tripwire=self._tripwire,
+            private_paths=self._cfg.private_paths,
+            drop_log=self._outcome.dropped_info_types,
+        )
+        if clean is None:
+            return True
+        if clean[_KEY_TYPE] == _TYPE_RESULT and clean.get("is_error") is True:
+            clean[_TYPE_RESULT] = classify_claude_error_message(frame)
+        if not init_ready:
+            return self._handle_pre_init_output(clean, now=now, write_sandbox=write_sandbox)
+        if self._turn_claim_open and _frame_starts_opencode_tool_use(clean):
+            self._tool_step_window = True
+        write_sandbox(encode_t2c_line(clean))
+        if clean[_KEY_TYPE] != _TYPE_RESULT:
+            return True
+        return self._settle_result_frame(clean, now=now)
+
+    def _handle_pre_init_output(
+        self, clean: Mapping[str, object], *, now: float, write_sandbox: Callable[[bytes], None],
+    ) -> bool:
+        if clean[_KEY_TYPE] == _TYPE_RESULT and clean.get("is_error") is True:
+            write_sandbox(encode_t2c_line(clean))
+            self._interrupt_in_flight = False
+            self._tool_step_window = False
+            self._tool_step_next_count = 0
+            self._correlator.cancel_all_in_flight(now=now)
+            usage = clean.get("usage")
+            has_usage = isinstance(usage, dict) and "input_tokens" in usage and "output_tokens" in usage
+            if self._turn_claim_open:
+                self._turn_claim_open = False
+                if self._on_turn_settle is not None:
+                    self._on_turn_settle(clean, has_usage)
+            self._outcome.turns_settled += 1
+            self._outcome.exit_reason = "pre_init_error_result"
+            return False
+        raise T2cRefusal("output_before_init_predicate", direction=_DIR_H2S, message_type=str(clean[_KEY_TYPE]), refusal_class="upstream")
+
+    def _settle_result_frame(self, clean: Mapping[str, object], *, now: float) -> bool:
+        is_interrupt_result = self._interrupt_in_flight or clean.get("stop_reason") == "interrupted"
+        self._interrupt_in_flight = False
+        self._turn_claim_open = False
+        self._tool_step_window = False
+        self._tool_step_next_count = 0
+        self._correlator.cancel_all_in_flight(now=now)
+        self._outcome.turns_settled += 1
+        if self._on_turn_settle is not None:
+            self._on_turn_settle(clean, True)
+        if is_interrupt_result:
+            self._post_interrupt_deadline = now + self._cfg.post_interrupt_wait_s
+            return True
+        if self._cfg.exit_after_normal_result:
+            self._outcome.exit_reason = "e0_normal_result_exit"
+            return False
+        return True
+
+    def check_post_interrupt_timeout(self) -> bool:
+        """Return True iff the bounded post-interrupt wait has expired (clean exit, zero hold)."""
+        if self._post_interrupt_deadline is not None and self._clock() > self._post_interrupt_deadline:
+            self._outcome.exit_reason = "post_interrupt_wait_timeout"
+            return True
+        return False
+
+    def _settle_open_claim_unknown(self) -> None:
+        if self._turn_claim_open:
+            self._turn_claim_open = False
+            if self._on_turn_settle is not None:
+                self._on_turn_settle({}, False)
+
+    def handle_refusal(
+        self, refusal: T2cRefusal, *, kill_child: Callable[[], None], write_sandbox: Callable[[bytes], None],
+    ) -> HolderOutcome:
+        """Execute normative Refusal Action: kill child, settle ambiguity once, record strike, enqueue 1-sentence error."""
+        try:
+            kill_child()
+        finally:
+            self._settle_open_claim_unknown()
+            retired = self._strikes.record_refusal(refusal)
+            self._outcome.exit_reason = "refused"
+            self._outcome.refusal_receipt = refusal.receipt()
+            self._outcome.route_retired = retired
+            self._outcome.stderr_bytes_captured = self._stderr.total_bytes
+            try:
+                write_sandbox(_typed_error_frame(refusal.code, _format_refusal_user_message(refusal, route_retired=retired)))
+            except OSError:
+                pass
+        return self._outcome
+
+    def run_subprocess_session(
+        self,
+        proc: subprocess.Popen[bytes],
+        *,
+        sandbox_rfd: int,
+        sandbox_wfd: int,
+        namespace_plan: T2cNamespacePlan | None = None,
+        kill_fn: Callable[[], None] | None = None,
+        select_fn: Callable[..., tuple[list[int], list[int], list[int]]] = select.select,
+        poll_timeout_s: float = 0.05,
+    ) -> HolderOutcome:
+        """Full-duplex non-blocking select loop bridging sandbox <-> child proc pipes with bounded buffers & clocks."""
+        if namespace_plan is not None and kill_fn is None:
+            raise T2cRefusal("missing_unit_stop_fn", direction="host", message_type="holder", refusal_class="upstream")
+        c_in_fd = proc.stdin.fileno()
+        c_out_fd = proc.stdout.fileno()
+        c_err_fd = proc.stderr.fileno()
+        for fd in (sandbox_rfd, sandbox_wfd, c_in_fd, c_out_fd, c_err_fd):
+            os.set_blocking(fd, False)
+        now0 = self._clock()
+        io = _LoopIO(
+            sandbox_rfd=sandbox_rfd, sandbox_wfd=sandbox_wfd,
+            c_in_fd=c_in_fd, c_out_fd=c_out_fd, c_err_fd=c_err_fd,
+            started_at=now0, last_tick_at=now0, idle_since=now0,
+        )
+        stopped = [False]
+
+        def _stop_child() -> None:
+            if stopped[0]:
+                return
+            stopped[0] = True
+            try:
+                if kill_fn is not None:
+                    kill_fn()
+                elif proc.poll() is None:
+                    proc.kill()
+            finally:
+                _wait_child_bounded(proc, timeout_s=self._cfg.child_wait_timeout_s)
+
+        try:
+            self._run_io_loop(io, select_fn=select_fn, poll_timeout_s=poll_timeout_s)
+        except T2cRefusal as ref:
+            self.handle_refusal(ref, kill_child=_stop_child, write_sandbox=lambda b: io.enqueue_sandbox(b, self._clock()))
+        finally:
+            try:
+                _stop_child()
+            finally:
+                try:
+                    if self._outcome.exit_reason != "sandbox_write_stall":
+                        self._bounded_flush_sandbox(io, select_fn=select_fn, poll_timeout_s=poll_timeout_s)
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        stream.close()
+                finally:
+                    self._settle_open_claim_unknown()
+        self._outcome.stderr_bytes_captured = self._stderr.total_bytes
+        return self._outcome
+
+    def _build_select_sets(self, io: _LoopIO) -> tuple[list[int], list[int]]:
+        rlist: list[int] = []
+        wlist: list[int] = []
+        hw = self._cfg.out_buf_high_water
+        if io.c_err_open:
+            rlist.append(io.c_err_fd)
+        if io.c_out_open and len(io.to_sandbox) < hw:
+            rlist.append(io.c_out_fd)
+        if io.s_r_open and len(io.to_child) < hw:
+            rlist.append(io.sandbox_rfd)
+        if io.c_in_open and io.to_child:
+            wlist.append(io.c_in_fd)
+        if io.s_w_open and io.to_sandbox:
+            wlist.append(io.sandbox_wfd)
+        return rlist, wlist
+
+    def _check_idle_clock(self, io: _LoopIO, now: float) -> str | None:
+        if (
+            io.idle_since is None
+            or self._turn_claim_open
+            or self._post_interrupt_deadline is not None
+            or self._correlator.has_active_tools_call(now=now)
+        ):
+            return None
+        elapsed = now - io.idle_since
+        if not io.seen_first_turn:
+            return "first_message_timeout" if elapsed > self._cfg.first_message_wait_s else None
+        return "idle_timeout" if elapsed > self._cfg.idle_between_turns_s else None
+
+    def _check_loop_clocks(self, io: _LoopIO, now: float) -> str | None:
+        dt = max(0.0, now - io.last_tick_at)
+        io.last_tick_at = now
+        if self._turn_claim_open and not self._correlator.has_active_tools_call(now=now):
+            io.turn_wall_elapsed += dt
+            if io.turn_wall_elapsed > self._cfg.dispatch_wall_s:
+                return "turn_wall_timeout"
+        if self.check_post_interrupt_timeout():
+            return "post_interrupt_wait_timeout"
+        idle_reason = self._check_idle_clock(io, now)
+        if idle_reason is not None:
+            return idle_reason
+        return self._check_write_stalls(io, now)
+
+    def _check_write_stalls(self, io: _LoopIO, now: float) -> str | None:
+        if io.to_child and io.child_stall_since is not None and (now - io.child_stall_since) > self._cfg.write_stall_s:
+            return "child_write_stall"
+        if io.to_sandbox and io.sandbox_stall_since is not None and (now - io.sandbox_stall_since) > self._cfg.write_stall_s:
+            return "sandbox_write_stall"
+        return None
+
+    def _apply_clock_stop(self, io: _LoopIO, reason: str, now: float) -> None:
+        self._outcome.exit_reason = reason
+        if reason == "turn_wall_timeout":
+            io.enqueue_sandbox(_typed_error_frame(reason, TURN_WALL_TIMEOUT_MESSAGE), now)
+        elif reason == "child_write_stall":
+            io.enqueue_sandbox(_typed_error_frame(reason, WRITE_STALL_MESSAGE), now)
+
+    def _run_io_loop(
+        self, io: _LoopIO, *, select_fn: Callable[..., tuple[list[int], list[int], list[int]]], poll_timeout_s: float,
+    ) -> None:
+        while True:
+            now = self._clock()
+            clock_reason = self._check_loop_clocks(io, now)
+            if clock_reason is not None:
+                self._apply_clock_stop(io, clock_reason, now)
+                return
+            rlist, wlist = self._build_select_sets(io)
+            r_ready, w_ready, _ = select_fn(rlist, wlist, [], poll_timeout_s)
+            self._service_writes(io, w_ready)
+            if io.stop_reason is not None:
+                return
+            if not self._service_reads(io, r_ready):
+                return
+
+    def _flush_child_pipe(self, io: _LoopIO, now: float) -> bool:
+        alive, progressed = _flush_nonblocking(io.c_in_fd, io.to_child)
+        if not alive:
+            io.c_in_open = False
+            io.child_stall_since = None
+            self._mark_child_exited(io, now)
+            return False
+        if progressed:
+            io.child_stall_since = now if io.to_child else None
+        return True
+
+    def _flush_sandbox_pipe(self, io: _LoopIO, now: float) -> None:
+        alive, progressed = _flush_nonblocking(io.sandbox_wfd, io.to_sandbox)
+        if not alive:
+            io.s_w_open = False
+            io.sandbox_stall_since = None
+            io.stop_reason = "sandbox_closed"
+            self._outcome.exit_reason = "sandbox_closed"
+            return
+        if progressed:
+            io.sandbox_stall_since = now if io.to_sandbox else None
+
+    def _service_writes(self, io: _LoopIO, w_ready: Sequence[int]) -> None:
+        now = self._clock()
+        if io.c_in_fd in w_ready and io.to_child and not self._flush_child_pipe(io, now):
+            return
+        if io.sandbox_wfd in w_ready and io.to_sandbox:
+            self._flush_sandbox_pipe(io, now)
+
+    def _service_reads(self, io: _LoopIO, r_ready: Sequence[int]) -> bool:
+        if io.c_err_fd in r_ready:
+            chunk, eof = _read_nonblocking(io.c_err_fd, 4096)
+            if chunk:
+                self._stderr.append(chunk)
+            if eof:
+                io.c_err_open = False
+        if io.c_out_fd in r_ready and not self._read_child_stdout(io):
+            return False
+        if io.sandbox_rfd in r_ready and not self._read_sandbox_stdin(io):
+            return False
+        return True
+
+    def _read_child_stdout(self, io: _LoopIO) -> bool:
+        chunk, eof = _read_nonblocking(io.c_out_fd, 65_536)
+        if chunk:
+            io.c_out_buf.extend(chunk)
+            if not _drain_buffer_lines(io.c_out_buf, direction=_DIR_H2S, handler=lambda ln: self._dispatch_child_line(io, ln)):
+                return False
+        if eof:
+            io.c_out_open = False
+            if io.c_out_buf:
+                raw = bytes(io.c_out_buf)
+                io.c_out_buf.clear()
+                if not self._dispatch_child_line(io, raw):
+                    return False
+            self._drain_remaining_stderr(io)
+            self._mark_child_exited(io, self._clock())
+            return False
+        return True
+
+    def _read_sandbox_stdin(self, io: _LoopIO) -> bool:
+        chunk, eof = _read_nonblocking(io.sandbox_rfd, 65_536)
+        if chunk:
+            io.s_in_buf.extend(chunk)
+            if not _drain_buffer_lines(io.s_in_buf, direction=_DIR_S2H, handler=lambda ln: self._dispatch_sandbox_line(io, ln)):
+                return False
+        if eof:
+            io.s_r_open = False
+            if io.s_in_buf:
+                raw = bytes(io.s_in_buf)
+                io.s_in_buf.clear()
+                if not self._dispatch_sandbox_line(io, raw):
+                    return False
+            io.stop_reason = "sandbox_closed"
+            self._outcome.exit_reason = "sandbox_closed"
+            return False
+        return True
+
+    def _dispatch_child_line(self, io: _LoopIO, raw_line: bytes) -> bool:
+        prev_turns = self._outcome.turns_settled
+        now = self._clock()
+        keep = self.process_child_line(
+            raw_line,
+            write_child=lambda b: io.enqueue_child(b, now),
+            write_sandbox=lambda b: io.enqueue_sandbox(b, now),
+        )
+        if self._outcome.turns_settled > prev_turns:
+            io.turn_wall_elapsed = 0.0
+            io.idle_since = now
+        return keep
+
+    def _dispatch_sandbox_line(self, io: _LoopIO, raw_line: bytes) -> bool:
+        was_open = self._turn_claim_open
+        now = self._clock()
+        keep = self.process_sandbox_line(
+            raw_line,
+            write_child=lambda b: io.enqueue_child(b, now),
+            write_sandbox=lambda b: io.enqueue_sandbox(b, now),
+        )
+        if not was_open and self._turn_claim_open:
+            io.seen_first_turn = True
+            io.idle_since = None
+            io.turn_wall_elapsed = 0.0
+        return keep
+
+    def _drain_remaining_stderr(self, io: _LoopIO) -> None:
+        while io.c_err_open:
+            chunk, eof = _read_nonblocking(io.c_err_fd, 4096)
+            if chunk:
+                self._stderr.append(chunk)
+            if eof or not chunk:
+                io.c_err_open = not eof
+                break
+
+    def _mark_child_exited(self, io: _LoopIO, now: float) -> None:
+        io.stop_reason = "child_exited"
+        self._outcome.exit_reason = "child_exited"
+        io.enqueue_sandbox(_typed_error_frame("child_exited", CHILD_EXITED_MESSAGE), now)
+
+    def _bounded_flush_sandbox(
+        self, io: _LoopIO, *, select_fn: Callable[..., tuple[list[int], list[int], list[int]]], poll_timeout_s: float,
+    ) -> None:
+        if not io.s_w_open or not io.to_sandbox:
+            return
+        start = self._clock()
+        hard_deadline = start + self._cfg.final_flush_max_s
+        last_progress = start
+        while io.s_w_open and io.to_sandbox:
+            now = self._clock()
+            remaining = min(hard_deadline - now, (last_progress + self._cfg.final_flush_stall_s) - now)
+            if remaining <= 0:
+                return
+            _, w_ready, _ = select_fn([], [io.sandbox_wfd], [], min(poll_timeout_s, remaining))
+            if io.sandbox_wfd in w_ready:
+                alive, progressed = _flush_nonblocking(io.sandbox_wfd, io.to_sandbox)
+                if not alive:
+                    io.s_w_open = False
+                    return
+                if progressed:
+                    last_progress = self._clock()
