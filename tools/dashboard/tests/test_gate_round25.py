@@ -69,7 +69,8 @@ class RelativeRepository(unittest.TestCase):
     def test_every_path_argument_is_made_absolute(self):
         args = gate.build_parser().parse_args(['plan', '--repo', 'a', '--dir', 'b', '--base-dir', 'c', '--root', 'd', '--lock', 'e', '--manifest-out', 'f',
                                                '--summary', 'g', '--output', 'h', '--source', 'i', '--out', 'j', '--template', 'k', '--template-next', 'l',
-                                               '--trusted-template', 'm', '--trusted-template-next', 'n'])
+                                               '--trusted-template', 'm', '--trusted-template-next', 'n',
+                                               '--head-repo', 'o', '--base-repo', 'p'])
         gate.absolute_arguments(args)
         for name in gate.PATH_ARGUMENTS:
             value = vars(args)[name]
