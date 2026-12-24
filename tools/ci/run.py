@@ -381,6 +381,7 @@ PYTHON_FILES = (
     'oc_google/enrollment.py',
     'oc_google/enrollment_session.py',
     'oc_google/live_acp_client.py',
+    'oc_google/mcp_bridge.py',
     'oc_google/metadata_destination.py',
     'oc_google/metadata_ingress.py',
     'oc_google/metadata_workflow.py',
