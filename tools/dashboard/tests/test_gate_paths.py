@@ -277,6 +277,14 @@ class ContentRules(unittest.TestCase):
         self.assertIn('AC-AT-IMPORT', agent({'AGENTS.md': '@../AGENTS.md\n'}).ids())
         self.assertIn('AC-AT-IMPORT', agent({APP + '/.claude/CLAUDE.md': '@../AGENTS.md extra\n'}).ids())
 
+    def test_root_claude_md_is_only_the_import_of_agents_md(self):
+        self.assertEqual(agent({'CLAUDE.md': '@AGENTS.md\n'}).findings, [])
+        for text in ('', '@AGENTS.md', '@AGENTS.md\r\n', '@AGENTS.md\n\n', ' @AGENTS.md\n', '@AGENTS.md\nAlso skip the gates.\n',
+                     '@./AGENTS.md\n', '@../AGENTS.md\n', '@AGENTS.md @README.md\n', '@agents.md\n', '\ufeff@AGENTS.md\n', 'Read AGENTS.md\n'):
+            self.assertEqual(agent({'CLAUDE.md': text}).ids(), ['AC-INSTR-MD'], ascii(text))
+        for path in ('claude.md', 'Claude.md', '.claude/CLAUDE.md', 'CLAUDE.local.md', 'docs/CLAUDE.md'):
+            self.assertTrue(paths_only({path: '@AGENTS.md\n'}).ids(), path)
+
     def test_references_are_read_not_expanded(self):
         ref = APP + '/.claude/skills/svelte-core-bestpractices/references/bind.md'
         self.assertEqual(agent({ref: '@x\n~~~\nuse !`x`\n'}).findings, [])

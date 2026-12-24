@@ -62,6 +62,7 @@ APP = 'apps/dashboard'
 # Names that several checks use, written once. File and directory names of the repository, the wording of a message that more than one check
 # gives, and the few command and option strings that the workflow rules compare.
 FILE_AGENTS_MD = 'AGENTS.md'
+FILE_CLAUDE_MD = 'CLAUDE.md'
 FILE_DEVIATIONS_MD = 'DEVIATIONS.md'
 FILE_GENERATOR_MANIFEST = 'GENERATOR.manifest'
 FILE_GENERATOR_MD = 'GENERATOR.md'
@@ -753,7 +754,7 @@ def bad_path_chars(path):
 
 def positive_files():
     """Exact-spelling paths of agent configuration that are allowed."""
-    out = [FILE_AGENTS_MD, APP + '/AGENTS.md', APP + '/.mcp.json', APP + '/.claude/CLAUDE.md',
+    out = [FILE_AGENTS_MD, FILE_CLAUDE_MD, APP + '/AGENTS.md', APP + '/.mcp.json', APP + '/.claude/CLAUDE.md',
            APP + '/.claude/agents/%s.md' % AGENT_FILE]
     for skill in SKILLS:
         out.append(APP + '/.claude/skills/%s/SKILL.md' % skill)
@@ -1153,6 +1154,8 @@ def agent_kind(path):
     """Kind of agent-readable file at an exact allowed path, else None."""
     if path == FILE_AGENTS_MD:
         return 'root-agents'
+    if path == FILE_CLAUDE_MD:
+        return 'root-claude'
     if path == APP + '/AGENTS.md':
         return 'app-agents'
     if path == APP + '/.claude/CLAUDE.md':
@@ -1173,7 +1176,14 @@ ALLOWED_AT_LINES = {
 }
 
 
+ROOT_CLAUDE_BYTES = b'@AGENTS.md\n'   # the whole file: one import, so AGENTS.md stays the only text with rules
+
+
 def check_agent_file(path, kind, data, rep):
+    if kind == 'root-claude':
+        if data != ROOT_CLAUDE_BYTES:
+            rep.fail(R_INSTR, path, 'the root CLAUDE.md must be exactly the one line @AGENTS.md')
+        return
     text = check_hidden(data, path, rep)
     if text is None:
         return
