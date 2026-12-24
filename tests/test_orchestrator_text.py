@@ -1,5 +1,6 @@
 """Portable checks for the isolated orchestrator entry and its recording fake."""
 
+from array import array
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -12,6 +13,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Thread
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -659,6 +661,21 @@ class OrchestratorTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((root / "untrusted-binary-ran").exists())
 
+    def _assert_wrong_proof_is_refused(self, address, listener, pause):
+        def paused_rights(*args):
+            time.sleep(pause)
+            return array(*args)
+
+        # The broker hangs up as soon as it has read the wrong proof. That can happen before or
+        # after the relay sends the descriptor, so a broken pipe is a refusal too.
+        with patch("oc_orchestrator.relay.array", side_effect=paused_rights):
+            try:
+                client = connect(address, listener, payload(), b"q" * 32)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+        with client:
+            self.assertEqual(response(client), b"")
+
     def test_exact_transcript_once_and_no_tools(self):
         with TemporaryDirectory() as root:
             address = Path(root) / "proof.sock"
@@ -668,8 +685,9 @@ class OrchestratorTest(unittest.TestCase):
                                     (payload(model="foreign"), PROOF)):
                     with connect(address, listener, body, proof) as client:
                         self.assertIn(b"403 Forbidden", response(client))
-                with connect(address, listener, payload(), b"q" * 32) as client:
-                    self.assertEqual(response(client), b"")
+                for pause in (0, .1):
+                    with self.subTest(pause=pause):
+                        self._assert_wrong_proof_is_refused(address, listener, pause)
                 self.assertEqual(broker.admissions, 0)
                 with connect(address, listener, payload()) as client:
                     self.assertIn(b'"content": "ok"', response(client))
@@ -804,6 +822,39 @@ class OrchestratorTest(unittest.TestCase):
               patch.object(placement, "identity"), self.assertRaisesRegex(Failure, "cleanup left a container")):
             placement.close()
         self.assertEqual(removals, [placement.ids["relay"], placement.ids["open-code"]])
+
+
+from oc_orchestrator import runtime as _orch_rt
+
+
+class RuntimeLocalHostModeTests(unittest.TestCase):
+    def tearDown(self):
+        _orch_rt.configure_host_mode("distrobox")
+
+    def test_configure_host_mode_distrobox_vs_local_and_private_directory(self):
+        _orch_rt.configure_host_mode("distrobox")
+        self.assertEqual(_orch_rt.get_host_mode(), "distrobox")
+        with patch.object(_orch_rt, "capture", return_value=subprocess.CompletedProcess([], 0, b"ok", b"")) as cap:
+            _orch_rt.host("id", "-ru")
+            self.assertEqual(cap.call_args.args[0][0], "/usr/bin/host-spawn")
+
+        _orch_rt.configure_host_mode("local")
+        self.assertEqual(_orch_rt.get_host_mode(), "local")
+        with patch.object(_orch_rt, "capture", return_value=subprocess.CompletedProcess([], 0, b"ok", b"")) as cap:
+            _orch_rt.host("id", "-ru")
+            cmd = cap.call_args.args[0]
+            self.assertEqual(cmd[0], "/usr/bin/env")
+            self.assertNotIn("/usr/bin/host-spawn", cmd)
+            self.assertNotIn("/run/host", cap.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"])
+
+        scratch = Path(self.enterContext(TemporaryDirectory()))
+        scratch.chmod(0o700)
+        with patch.object(_orch_rt, "host") as host_mock:
+            _orch_rt.check_private_directory(scratch)
+            host_mock.assert_not_called()
+
+        with self.assertRaises(Failure):
+            _orch_rt.configure_host_mode("bogus")
 
 
 if __name__ == "__main__":

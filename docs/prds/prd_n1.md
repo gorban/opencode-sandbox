@@ -187,8 +187,11 @@ keep the two apart. They are bound into the `WorkflowRunLease` (`target_scope`),
 5. Computes immutable **`workflow_plan_digest = sha256_canonical_json(plan)`**.
 
 #### Approved materialization (`materialize_workflow_plan()`)
-Only after admission succeeds (auto-admitted effect-allowlisted `observe_only` or approved Tier-A
-`WorkflowRunLease`) does `materialize_workflow_plan()` perform side effects:
+Only after admission succeeds may `materialize_workflow_plan()` perform side effects.
+For orchestrator starts, admission requires an effect-allowlisted zero-spend observer, a
+valid per-run lease under [scoped planning permission](#scoped-planning-permission), or an
+explicitly approved lease. Direct operator starts retain their existing lease rules.
+
 1. Re-verifies the pinned skill content bytes against their SHA-256 digest in `plan`, then stages
    those exact verified bytes read-only under `prd_l`'s `orchestrator_skills` discovery tree at
    `/run/oc-config/skills/wf-<slug>/SKILL.md` (`:ro` bind mount, `O_NOFOLLOW`).
@@ -310,8 +313,9 @@ single-writer ACID transactions as `oc_hub` outbox & revocation tombstones):
   - Operator-launched runs mint the lease directly. `target_selector = "all_running_sandboxes"`
     requires `Role.OPERATOR` (any `-o`-launched run is dynamically clamped strictly to `-o`'s
     `SubtreeBudget`, never observing or nudging operator-only sandboxes).
-  - **`observe_only` auto-admission compiled effect allowlist (hard gate):** `-o`-launched runs
-    auto-admit **only** if ALL of the following hold:
+  - **`observe_only` auto-admission compiled effect allowlist (hard gate).** An orchestrator
+    can start an observer automatically only when ALL of the following hold. The separate
+    [planning permission](#scoped-planning-permission) never relaxes this observer rule.
     1. Declared `autonomy == "observe_only"`, spend caps (`max_decisions_spend_usd`,
        `max_blind_check_spend_usd`) are `0`, `excerpt_disclosure == "none"`, `target_scope` is
        within `-o`'s `SubtreeBudget`, and host/per-`-o` concurrency + rate ceilings
@@ -371,6 +375,39 @@ single-writer ACID transactions as `oc_hub` outbox & revocation tombstones):
   `workflow_observer_subscriptions`, and marks the run `revoked`.
 
 ---
+
+#### Scoped planning permission
+
+**Operator decision, 15 December 2026.** Preserve the existing zero-spend observer path.
+Add one separate way to admit [planning workflows](prd_n4.md) without asking on every start.
+Until this permission is implemented, planners outside the zero-spend observer path still
+require explicit approval.
+
+- [ ] In the Approval Inbox let the operator preauthorize a specific project and planning
+      workflow. Show the authorized caller, effective definition revision and compiled digest,
+      allowed operations, tools, resources, model and spending bounds, expiry and revocation.
+      Record who authorized the scope. A built-in, project default, workflow name or matching
+      prompt alone grants nothing. A global planning default needs separate project authority.
+- [ ] At each start, including dequeue, check the current permission against the actual project,
+      caller, pinned workflow and complete reachable effects. Restrict it to planning. Intersect
+      existing resource permissions, policy, subtree limits and remaining delegated budget.
+      Reserve spend under existing accounting, including concurrent starts, and issue an
+      ordinary run-specific lease with the admitted scope. Preserve rate and capacity limits.
+      Recheck continuing authority before each effect. Apply existing lease expiry, revocation,
+      restart and reconciliation rules. A planning grant cannot clear a restart hold. Record the
+      permission and resulting lease together.
+- [ ] Without a matching grant, request explicit approval for the exact eligible plan before
+      starting. A missing resource grant requires its own approval. A deny or exhausted hard
+      limit still blocks the affected operation. A revised definition, broader effect set or
+      different project cannot reuse the old permission. Never silently upgrade to paid usage.
+- [ ] Planning may include metered model calls, authorized research and human clarification
+      within that permission. Keep those workflows outside `observe_only`. Require independent
+      admission for each invoked workflow. The planner may propose delivery but cannot approve
+      it, mint new resource grants, self-authorize a revision or bypass a held lease. Every
+      live migration still requires explicit approval.
+- [ ] Verify matching and mismatched project, workflow, caller and revision, concurrent budget
+      exhaustion, queued permission expiry, revocation during research, and an attempt to
+      start delivery using planning authority. Rerun the original zero-spend observer cases.
 
 ## Authoring surface and authored deterministic steps
 
@@ -620,8 +657,8 @@ step.
       mandatory `QuotaLedger` reservation/settlement. Worker-direct subagent route selection
       remains forbidden in Wave 2C (engine dispatch-loop wiring follows separately).
 - [x] **Decided by the operator on 2026-12-02: Option B (`orchestrator_pick_from_pool`).** Operator's words: *"The orchestrator can help change including on-the-fly (necessary to unstuck switching between model families if over quota), the workflow can define the list and the default (human approval required to accept any changes even if orchestrator(s) help write workflow changes); that's the host clamp."*
-  - **Plan:** Follow-up wave; Gate 1 review required before enabling. Wave 2C's host-only `host_auto_fallback` behavior remains active until then.
-  - [ ] Implementation requirement: implement `orchestrator_pick_from_pool` host-clamped to the workflow-approved pool list and default (with human approval required for any change to the list or default), plus host enforcement against `ModelCatalog` and `QuotaLedger` and `workflow.route_selected` audit recording/binding.
+  - **Plan:** Wave 2D Gate 1 design walkthrough staged in [WAVE2D_GATE1_WALKTHROUGH.md](spikes/n/WAVE2D_GATE1_WALKTHROUGH.md) (`semantics_version = "wave2-statechart-v2"`). Wave 2C's host-only `host_auto_fallback` behavior remains active until Wave 2D Gate 2 merges.
+  - [ ] Implementation requirement: implement `orchestrator_pick_from_pool` host-clamped to the workflow-approved pool list and default (with human approval required for any change to the list or default), plus host enforcement against `ModelCatalog` and `QuotaLedger` and `workflow.route_selected` audit recording/binding (Gate 2 implementation tracked against [WAVE2D_GATE1_WALKTHROUGH.md](spikes/n/WAVE2D_GATE1_WALKTHROUGH.md)).
   - **Option A (Initial Wave 2C baseline):** Host-only quota-aware selection (`host_auto_fallback`).
   - **Option B (Chosen):** `orchestrator_pick_from_pool` clamped by the host to the workflow-defined list and default, with human approval required to accept any changes even if orchestrator(s) help write workflow changes.
 - [x] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/statechart_v2.py` —
@@ -668,10 +705,7 @@ step.
       `make_wave2_statechart_admit_fn`, and reconciliation, and 100% statement + branch coverage
       across all `oc_workflow/` files and all new/modified lines in `oc_controller.py` (branch
       `prd-n-wave2c`).
-- [ ] **Live `WorkflowEngine` statechart-v2 dispatch-loop integration:** wire `StageRouteSelector`,
-      `resolve_stage_bindings`, `record_stage_output_in_tx`, `merge_parallel_branches_deterministic`,
-      `render_workflow_view`, and `WorkflowQueueService` promotion directly into `WorkflowEngine`
-      tick/dispatch execution (deferred from library/controller PR #269).
+- [ ] **Live `WorkflowEngine` statechart-v2 dispatch-loop integration & PRD L3 workflow-layer integration:** wire `StageRouteSelector` (including Option B `orchestrator_pick_from_pool`), `resolve_stage_bindings`, `record_stage_output_in_tx`, `merge_parallel_branches_deterministic`, `render_workflow_view`, and `WorkflowQueueService` promotion directly into `WorkflowEngine` tick/dispatch execution, and consume the workflow configuration layer and named skill-set references from [prd_l3.md#workflow-integration-and-review](prd_l3.md#workflow-integration-and-review) (merged at `cd97d7d3`) under `semantics_version = "wave2-statechart-v2"` (Gate 1 design in [WAVE2D_GATE1_WALKTHROUGH.md](spikes/n/WAVE2D_GATE1_WALKTHROUGH.md); implementation remains open until Gate 2).
   - [x] Resolve the open Wave 2C Gate 2 parallel-merge hardening follow-ups before any live caller
         invokes `merge_parallel_branches_deterministic` (branch `prd-n-wave2c-hardening`: host-owned
         `dir_fd + O_NOFOLLOW` repo snapshotting, host `git merge-tree --write-tree` tree verification,

@@ -3,7 +3,8 @@
 [Index](README.md) · children:
 [workflow@1 schema, durable statechart kernel & WorkflowRunLease](prd_n1.md),
 [host metrics, zero-authority System-1 Decisions API, coalesced throttler & blind verification](prd_n2.md),
-[three-tier Human Inbox, declarative oc-ui@1 dashboard surfaces & orchestrator MCP/skills](prd_n3.md) ·
+[three-tier Human Inbox, declarative oc-ui@1 dashboard surfaces & orchestrator MCP/skills](prd_n3.md),
+[planning a workflow run](prd_n4.md) ·
 related:
 [orchestrator & dashboard](prd_i1.md),
 [worker fleet & SSH](prd_i2.md),
@@ -57,9 +58,9 @@ transports, and the desktop UI remain open prerequisites in [prd_i](prd_i.md),
    with zero container exec at click time, partitioned deduplication, and
    corroborated-progress auto-resolve for non-`lane_paused` advisories), plus an auto-clearing **Ephemeral Health Ribbon (Tier C)**.
 4. **Declarative dashboard surfaces (`oc-ui@1`) and workflow skills** ([prd_n3](prd_n3.md)):
-   workflows ship baked-in `[Deterministic Workflow]` health cards (zero LLM tokens, immutable by
+   workflows ship baked-in `[Host-generated]` health cards (zero LLM tokens, immutable by
    `-o`) plus a compiled `:ro` `orchestrator_skill` (`SKILL.md`) teaching `-o` how to maintain
-   bounded `[Orchestrator Overlay]` panels over a fixed host Svelte component catalog—zero untrusted
+   bounded `[Orchestrator-authored]` panels over a fixed host Svelte component catalog—zero untrusted
    JS/HTML inside Trusted Host Chrome.
 
 ```mermaid
@@ -67,7 +68,7 @@ flowchart TB
     subgraph CHROME["Trusted Host Chrome (Tauri v2 / Loopback Web UI)"]
         TIERA["Tier A: Approval Inbox\n(Blocking · oc_controller Grants Only)"]
         TIERB["Tier B: Human Inbox\n(Non-Blocking · PRD Gates, Holds, Escalations)"]
-        TIERC["Tier C: Health Ribbon + oc-ui@1 Surfaces\n(Deterministic Workflow Cards + Inert -o Overlays)"]
+        TIERC["Tier C: Health Ribbon + oc-ui@1 Surfaces\n(Host-generated Cards + Orchestrator-authored Overlays)"]
     end
 
     subgraph DAEMON["Trusted Workstation Daemon (oc_daemon · $STATE/registry.sqlite)"]
@@ -205,6 +206,15 @@ or is a **non-negotiable baseline invariant**:
 
 ---
 
+## Planning before delivery
+
+- [ ] Support [N4’s planning wizard, clarification loop and PRD review](prd_n4.md).
+      The optional planner and the requested delivery run have independent authority.
+      [N1](prd_n1.md#scoped-planning-permission) retains automatic zero-spend observation
+      and adds project-specific preauthorization for a named planning workflow. Other
+      eligible planner starts need explicit approval. Delivery always requires the operator’s
+      separate decision. Existing milestone and review gates remain in force.
+
 ## Phased milestones and ownership
 
 Initial planning and core slices **N0–N2** are reserved `[*]` under **PRD N workflows &
@@ -244,7 +254,12 @@ Wave 1 kernel, inbox and restart items. The pre-implementation Wave 1 Gate 1 wal
 (minimal statechart schema delta, crew pipeline and skill, Human Inbox resolve path, Option A
 restart path, and settled `oc_workflow/` module home + `oc_controller.py` follow-up exception) is
 in [WAVE1_GATE1_WALKTHROUGH.md](spikes/n/WAVE1_GATE1_WALKTHROUGH.md) (external security & PR-style
-review cleared at `beaae65`).
+review cleared at `beaae65`). Subsequent Wave 1D–3A Gate 1 walkthroughs are recorded under
+`docs/prds/spikes/n/`, and the Wave 2D Gate 1 walkthrough (live `WorkflowEngine` statechart-v2
+dispatch-loop integration, Option B `orchestrator_pick_from_pool`, and
+[prd_l3.md#workflow-integration-and-review](prd_l3.md#workflow-integration-and-review) workflow-layer
+overrides & named skill sets under `semantics_version = "wave2-statechart-v2"`) is staged in
+[WAVE2D_GATE1_WALKTHROUGH.md](spikes/n/WAVE2D_GATE1_WALKTHROUGH.md).
 
 Wave 1 of the [delivery order](#delivery-order) is a local, synthetic slice. From the list above
 it needs the production ports of the daemon core and local worker transport, and Trusted Host
@@ -272,7 +287,7 @@ qualification of the same pipeline still depends on every item above.
 - [ ] **N3 — Three-tier Human Inbox, declarative `oc-ui@1` Trusted Chrome surfaces & `-o` MCP
       tools** ([prd_n3](prd_n3.md)): `human_inbox_items` (`note`/`reply`/`receipts`/`ready`/
       `status`/`ask`/`hold`/`snooze`/auto-resolve + TOCTOU pinning), `dashboard_surfaces` closed
-      Svelte component catalog (`[Deterministic Workflow]` vs. `[Orchestrator Overlay]`), `-o` MCP
+      Svelte component catalog (`[Host-generated]` vs. `[Orchestrator-authored]`), `-o` MCP
       surface (`workflow_*`, `metrics_*`, `fleet_bearings_snapshot`, `inbox_*`, `dashboard_*`,
       `calibration_*`), `builtin/prd-delivery-pipeline`, and end-to-end adversarial suite.
       *(Est. 5–7 days.)*
@@ -426,9 +441,11 @@ Decisions:
   reviewed it ([prd_m3a3](prd_m3a3.md#open-decisions)). It does not block seeding.
 - Whether the managed-tier workspace lockout should cover only the product floor: open, for
   the [prd_l](prd_l.md#open-follow-up--production-port-items) owners.
-- Network egress: the relay and credential broker decisions are open in
-  [prd_l1a](prd_l1a.md#decisions-and-open-items), and the interim path for the Wave 0 lockfile
-  review is open in [prd_m Wave 0](prd_m.md#wave-0-egress-relay). Both are for the operator.
+- Network egress: Part 1 relay decisions are recorded in
+  [prd_l1a](prd_l1a.md#decisions-and-open-items) (Part 2 credential broker decisions remain open),
+  and the Wave 0 lockfile interim path is decided (`2026-12-03`: wait for `PRD L1a` Slice 1
+  `registries-only` proxy, no trusted-fetcher exception;
+  [prd_m Wave 0](prd_m.md#wave-0-egress-relay)).
 - Model route for the first slice, decided: synthetic in Wave 1, then one live run in Wave 2.
 - Engine under the first slice, decided: `workflow@1` from the start, pipeline first
   ([prd_n](prd_n.md#open-top-level-decisions)).

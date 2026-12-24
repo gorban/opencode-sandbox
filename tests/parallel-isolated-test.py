@@ -71,6 +71,12 @@ def environment(distro, desktop=False):
         assert got['TMPDIR'] == str(runtime_base/'tmp')
         assert 'runroot="'+str(runtime_base/'runroot')+'"' in (base/'storage.conf').read_text()
         assert 'DISPLAY' not in env and 'DBUS_SESSION_BUS_ADDRESS' not in env
+        assert env['OC_DNS_MODE'] == 'isolated'
+        for rel in ('tools/oc_net.py', 'tools/oc_dns.py', 'tools/oc_dns_route.py'):
+            assert (base/'source'/rel).is_file(), 'missing copied helper: ' + rel
+        sc_probe = subprocess.run([str(base/'bin/systemctl'), 'is-active', '-q', 'oc-sandbox-dns-route.service'],
+                                  env=env, capture_output=True, timeout=5)
+        assert sc_probe.returncode == 3, f'fixture false-passed is-active: rc={sc_probe.returncode}'
         if desktop:
             assert env['OC_CHROMIUM_MODE'] == 'wayland' and env['WAYLAND_DISPLAY'] == wayland.name
             assert (runtime_base/'xdg'/wayland.name).readlink() == wayland

@@ -8,6 +8,7 @@ pinned image IDs against tag drift, and lifecycle-locked SIGKILL-surviving clean
 
 from contextlib import ExitStack, contextmanager, suppress
 from hashlib import sha256
+import ipaddress
 import json
 import os
 import shlex
@@ -65,6 +66,10 @@ from tests.e2e.live import conftest as live_conftest
 from tests.e2e.live import openai_shell_driver as shell_driver
 from tests.e2e.live import run_openai_shell_live as snap_runner
 from tests.e2e.live import test_openai_shell_e2e as live_test_mod
+
+from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
+    return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -249,6 +254,9 @@ class _FakeConnection:
 
     def require_active(self, _binding) -> None:
         return None
+
+    def account_subject(self, _binding) -> str:
+        return "harness-sub"
 
     @contextmanager
     def interactive_responses(self, _binding, body, before_write, **kwargs):
@@ -457,29 +465,57 @@ class TestLiveConftestDirectCliParsing(unittest.TestCase):
 class TestDriverSeccompProfile(unittest.TestCase):
     """The live driver derives the profile from the host file with the host's Python, as the launcher does."""
 
-    def derive(self, devbox):
+    def derive(self, devbox, *, linked=False):
         import hashlib
         from unittest.mock import patch
         body = b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}'
         info = subprocess.CompletedProcess([], 0, b"/usr/share/containers/seccomp.json\n", b"")
         derived = subprocess.CompletedProcess([], 0, body, b"")
-        with tempfile.TemporaryDirectory() as scratch, \
-                patch.object(shell_driver, "_run_podman", return_value=info), \
-                patch.object(shell_driver, "_is_devbox", return_value=devbox), \
-                patch.object(shell_driver, "host_command", return_value=derived) as host, \
-                patch.object(shell_driver.subprocess, "run", return_value=derived) as local:
-            result = shell_driver.derive_driver_hardening(REPO_ROOT, Path(scratch))
-            stored = Path(result["seccomp"]).read_bytes()
-            mode = Path(result["seccomp"]).stat().st_mode & 0o777
+        fsynced_fds: list[int] = []
+        real_fsync = os.fsync
+
+        def _spy_fsync(fd):
+            fsynced_fds.append(fd)
+            return real_fsync(fd)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            real_state = root / "real-state"
+            real_state.mkdir(mode=0o700)
+            if linked:
+                state_dir = root / "linked-state"
+                state_dir.symlink_to(real_state)
+            else:
+                state_dir = real_state
+            expected_dir = Path(os.path.realpath(real_state))
+
+            def _fake_host(*args, **kwargs):
+                del kwargs
+                if args[:3] == ("python3", "-I", "-c") and "os.path.realpath" in args[3]:
+                    return subprocess.CompletedProcess(args, 0, f"{expected_dir}\n".encode("utf-8"), b"")
+                return derived
+
+            with patch.object(shell_driver, "_run_podman", return_value=info), \
+                    patch.object(shell_driver, "_is_devbox", return_value=devbox), \
+                    patch.object(shell_driver, "host_command", side_effect=_fake_host) as host, \
+                    patch.object(shell_driver.subprocess, "run", return_value=derived) as local, \
+                    patch.object(shell_driver.os, "fsync", side_effect=_spy_fsync):
+                result = shell_driver.derive_driver_hardening(REPO_ROOT, state_dir)
+                stored = Path(result["seccomp"]).read_bytes()
+                mode = Path(result["seccomp"]).stat().st_mode & 0o777
         digest = hashlib.sha256(body).hexdigest()
-        self.assertEqual(result, {"seccomp": str(Path(scratch) / f"seccomp-{digest[:32]}.json"),
+        self.assertEqual(result, {"seccomp": str(expected_dir / f"seccomp-{digest[:32]}.json"),
                                   "seccomp_digest": digest, "hardening": f"seccomp-{digest[:32]}-core0"})
         self.assertEqual((stored, mode), (body, 0o644))
+        self.assertGreaterEqual(len(fsynced_fds), 2, "expected fsync on both temp file and state directory")
         return host, local
 
     def test_the_devbox_reads_the_host_profile_with_host_python(self):
         host, local = self.derive(devbox=True)
-        args = host.call_args.args
+        self.assertEqual(host.call_count, 2)
+        self.assertEqual(host.call_args_list[0].args[:3], ("python3", "-I", "-c"))
+        self.assertIn("os.path.realpath", host.call_args_list[0].args[3])
+        args = host.call_args_list[1].args
         self.assertEqual(args[:3], ("python3", "-I", "-c"))
         self.assertEqual(args[4:], ("/usr/share/containers/seccomp.json",))
         local.assert_not_called()
@@ -488,6 +524,17 @@ class TestDriverSeccompProfile(unittest.TestCase):
         host, local = self.derive(devbox=False)
         host.assert_not_called()
         self.assertEqual(local.call_args.args[0][:3], ["/usr/bin/python3", "-I", "-c"])
+
+    def test_linked_state_directory_is_canonicalized_in_devbox_and_on_host(self):
+        for devbox in (True, False):
+            with self.subTest(devbox=devbox):
+                host, local = self.derive(devbox=devbox, linked=True)
+                if devbox:
+                    self.assertEqual(host.call_count, 2)
+                    local.assert_not_called()
+                else:
+                    host.assert_not_called()
+                    local.assert_called_once()
 
 class TestReadOnlySnapshotProvenance(unittest.TestCase):
     def test_mutable_checkout_refused_and_readonly_snapshot_verified(self) -> None:
@@ -616,6 +663,26 @@ class TestAmbientFdImmunity(unittest.TestCase):
                 dst = launcher_dir / fname
                 dst.write_bytes((REPO_ROOT / fname).read_bytes())
                 os.chmod(dst, 0o755 if fname == FILE_OC_SANDBOX else 0o644)
+            (launcher_dir / "tools").mkdir(mode=0o700)
+            (launcher_dir / "tools" / "oc_net.py").write_text(
+                "import os, pathlib, sys\n"
+                "cmd = sys.argv[1]\n"
+                "if cmd == 'excluded-ports': print('5432,9222')\n"
+                "elif cmd == 'hostname': print('oc-sandbox.internal' if sys.argv[2] == 'default' else f'{sys.argv[2]}.oc-sandbox.internal')\n"
+                "elif cmd == 'hold-lock':\n"
+                "    print(f'LOCKED {os.getpid()} 1', flush=True)\n"
+                "    sys.stdin.read()\n"
+                "elif cmd == 'allocate-addr': print('127.0.1.2')\n"
+                "elif cmd == 'write-pasta':\n"
+                "    p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True)\n"
+                "    c = p / f'pasta-{sys.argv[3]}.conf'; c.write_text('[network]\\n'); print(c)\n",
+                encoding="utf-8",
+            )
+            os.chmod(launcher_dir / "tools" / "oc_net.py", 0o644)
+            (launcher_dir / "tools" / "oc_dns.py").write_text("print('already-active')\n", encoding="utf-8")
+            os.chmod(launcher_dir / "tools" / "oc_dns.py", 0o644)
+            (launcher_dir / "tools" / "oc_dns_route.py").write_text("# stub\n", encoding="utf-8")
+            os.chmod(launcher_dir / "tools" / "oc_dns_route.py", 0o644)
 
             # Capture both framed launcher requests without using a real supervisor or provider.
             spec_out = td / "emitted_spec.json"
@@ -697,13 +764,17 @@ case "$1 $2" in
       exit 0
     fi
     if [[ "$*" == *"{{{{.Id}}}}"* ]]; then echo "{TEST_HEX_C}"; exit 0; fi
+    if [[ "$*" == *"{{{{.InfraContainerID}}}}"* ]]; then echo "{('1' * 64)}"; exit 0; fi
     if [[ "$*" == *"oc.ports"* ]]; then echo ""; exit 0; fi
     if [[ "$*" == *"PortBindings"* ]]; then echo "{{}}"; exit 0; fi
-    if [[ "$*" == *"oc.podcfg"* ]]; then echo "v1|"; exit 0; fi
+    if [[ "$*" == *"oc.podcfg"* ]]; then echo "v2|addr=127.0.1.2|excl=5432,9222|"; exit 0; fi
     exit 0 ;;
   "container exists") exit 1 ;;
   "container inspect")
     target="${{@: -1}}"
+    if [[ "$*" == *".State.Pid"* ]]; then echo "4242"; exit 0; fi
+    if [[ "$*" == *".NetworkSettings.SandboxKey"* ]]; then echo "/run/user/1000/netns/stub"; exit 0; fi
+    if [[ "$*" == *".State.Status"* && "$target" == "{('1' * 64)}" ]]; then echo "running"; exit 0; fi
     if [[ "$*" == *".State.Status"* && "$target" == *-chromium ]]; then echo "running"; exit 0; fi
     if [[ "$*" == *".Image"* && "$target" == *-chromium ]]; then echo "{TEST_HEX_A}"; exit 0; fi
     if [[ "$*" == *"{{{{.Pod}}}}"* && "$target" == *-chromium ]]; then echo "{TEST_HEX_C}"; exit 0; fi
@@ -784,11 +855,19 @@ esac
                     level=TEST_LEVEL,
                     agent_image_id=TEST_HEX_A,
                 )
+                seccomp_info = subprocess.CompletedProcess(
+                    [], 0, f"{stub_bin / 'seccomp-default.json'}\n".encode("utf-8"), b"",
+                )
+                with patch.object(shell_driver, "_is_devbox", return_value=False), \
+                        patch.object(shell_driver, "_run_podman", return_value=seccomp_info):
+                    driver_hardening = shell_driver.derive_driver_hardening(
+                        launcher_dir, home / ".local/share/oc-sandbox",
+                    )
                 expected_driver_spec = shell_driver.build_driver_session_spec(
                     jspec,
                     relay_image_id=TEST_HEX_B,
                     ui_mode=driver_mode,
-                    hardening={key: emitted[key] for key in ("seccomp", "seccomp_digest", "hardening")},
+                    hardening=driver_hardening,
                     agent_mem=emitted["agent_mem"],
                 )
                 self.assertEqual(emitted["cli_ui_mode"], want_ui)
@@ -928,7 +1007,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                     exposure_dir=exposure_dir,
                     proof_gate=gate,
                     job_incarnation=job0.incarnation,
-                ),
+                 request_budget=_l1_test_budget(),),
             )
             broker1 = SessionBroker(
                 socket_path=job1.provider_socket,
@@ -944,7 +1023,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                     exposure_dir=exposure_dir,
                     proof_gate=closed_slot_gate,
                     job_incarnation=job1.incarnation,
-                ),
+                 request_budget=_l1_test_budget(),),
             )
             broker0.start()
             broker1.start()
@@ -1084,7 +1163,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                         exposure_dir=exposure_dir,
                         proof_gate=gate,
                         job_incarnation=job.incarnation,
-                    ),
+                     request_budget=_l1_test_budget(),),
                 )
                 broker.start()
                 try:
@@ -1191,7 +1270,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                 models=(TEST_MODEL,),
                 profile_label="personal",
                 expected_port=8401,
-                policy=SessionPolicy(exposure_dir=exp, proof_gate=disc_gate, job_incarnation=disc_job.incarnation),
+                policy=SessionPolicy(exposure_dir=exp, proof_gate=disc_gate, job_incarnation=disc_job.incarnation, request_budget=_l1_test_budget()),
             )
             in_handler = threading.Event()
             release_handler = threading.Event()
@@ -1237,7 +1316,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                 models=(TEST_MODEL,),
                 profile_label="personal",
                 expected_port=8401,
-                policy=SessionPolicy(exposure_dir=exp, proof_gate=gate, job_incarnation=turn_job.incarnation),
+                policy=SessionPolicy(exposure_dir=exp, proof_gate=gate, job_incarnation=turn_job.incarnation, request_budget=_l1_test_budget()),
             )
             turn_broker.start()
             try:
@@ -1263,30 +1342,48 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                 turn_job.revoke()
 
     @staticmethod
-    def _pick_free_relay_port() -> int:
-        for candidate in range(8410, 8480):
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                try:
-                    probe.bind(("127.0.0.1", candidate))
-                except OSError:
-                    continue
-                return candidate
-        raise AssertionError("No free relay port in 8410..8479")
+    @contextmanager
+    def _reserve_loopback_host():
+        # Hold a non-listening guard socket on (127.16.x.y, 8401) without SO_REUSEADDR so no
+        # concurrent worker can claim the same loopback address while relay ports 8410..8416
+        # remain disjoint from 127.0.0.1:8401..8416 and valid for session_relay.serve().
+        span = 256 * 254
+        start = (os.getpid() * 37 + threading.get_ident()) % span
+        guard = None
+        host = None
+        for offset in range(span):
+            idx = (start + offset) % span
+            candidate = str(ipaddress.IPv4Address("127.16.0.0") + (idx // 254) * 256 + (idx % 254) + 1)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.bind((candidate, 8401))
+            except OSError:
+                sock.close()
+                continue
+            guard = sock
+            host = candidate
+            break
+        if guard is None:
+            raise AssertionError("No free loopback address in 127.16.0.1..127.16.255.254")
+        try:
+            yield host
+        finally:
+            guard.close()
 
     @staticmethod
-    def _wait_tcp_port_bound(port: int, timeout: float = 5.0) -> bool:
+    def _wait_tcp_port_bound(port: int, *, host: str = "127.0.0.1", timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                with socket.create_connection((host, port), timeout=0.5):
                     return True
             except OSError:
                 time.sleep(0.05)
         return False
 
     @staticmethod
-    def _send_tcp_http(port: int, raw_req: bytes) -> bytes:
-        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+    def _send_tcp_http(port: int, raw_req: bytes, *, host: str = "127.0.0.1") -> bytes:
+        with socket.create_connection((host, port), timeout=3.0) as sock:
             sock.settimeout(3.0)
             sock.sendall(raw_req)
             chunks = []
@@ -1326,7 +1423,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
             ord_root = td / "ord"
             ord_root.mkdir(mode=0o700)
             os.chmod(ord_root, 0o700)
-            ord_port = self._pick_free_relay_port()
+            ord_port = 8410
             ord_job = _SessionJob(ord_root, "inc_" + "f" * 32)
             ord_job.prepare(config_payload=None)
             self.assertEqual(
@@ -1368,7 +1465,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                 fake_preflight, slot_index=0, slot_root=td / "adp_ord",
                 port=ord_port, worker_token="tok-ord",
                 acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
-            ) as h_ord:
+             request_budget=_l1_test_budget(),) as h_ord:
                 self.assertNotIn("--defer-bind", h_ord.build_relay_args(spec_stub))
 
             gate_adp = self._make_gate(td, exp)
@@ -1383,24 +1480,28 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
                 fake_preflight, slot_index=0, slot_root=td / "adp_turn",
                 port=ord_port, worker_token="tok-turn",
                 acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+                request_budget=_l1_test_budget(),
             ) as h_turn:
                 self.assertEqual(h_turn.build_relay_args(spec_stub)[-2:], [str(ord_port), "--defer-bind"])
 
-            t_ord = threading.Thread(
-                target=session_relay.serve,
-                args=(ord_job.lease, ord_job.relay_proof),
-                kwargs={"port": ord_port, "defer_bind": False},
-                daemon=True,
-            )
-            t_ord.start()
-            try:
-                self.assertTrue(
-                    self._wait_tcp_port_bound(ord_port),
-                    "Ordinary relay (defer_bind=False) must bind while lease is pending",
+            self.assertEqual(session_relay.PROVIDER, ("127.0.0.1", 8401))
+            with self._reserve_loopback_host() as relay_host, \
+                    patch.object(session_relay, "PROVIDER", (relay_host, 8401)):
+                t_ord = threading.Thread(
+                    target=session_relay.serve,
+                    args=(ord_job.lease, ord_job.relay_proof),
+                    kwargs={"port": ord_port, "defer_bind": False},
+                    daemon=True,
                 )
-            finally:
-                ord_job.revoke()
-                t_ord.join(timeout=5.0)
+                t_ord.start()
+                try:
+                    self.assertTrue(
+                        self._wait_tcp_port_bound(ord_port, host=relay_host),
+                        "Ordinary relay (defer_bind=False) must bind while lease is pending",
+                    )
+                finally:
+                    ord_job.revoke()
+                    t_ord.join(timeout=5.0)
 
     def test_deferred_bind_relay_blocks_pre_verify_backlog_and_allows_fresh_control(self) -> None:
         from oc_openai import session_relay
@@ -1426,91 +1527,94 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
             revoke_root.mkdir(mode=0o700)
             os.chmod(revoke_root, 0o700)
 
-            # 2. Revoking a pending deferred-bind relay exits without ever binding the TCP port.
-            revoke_port = self._pick_free_relay_port()
-            revoke_job = _SessionJob(revoke_root, "inc_rev_12345678")
-            revoke_job.prepare(config_payload=None)
-            t_rev = threading.Thread(
-                target=session_relay.serve,
-                args=(revoke_job.lease, revoke_job.relay_proof),
-                kwargs={"port": revoke_port, "defer_bind": True},
-                daemon=True,
-            )
-            t_rev.start()
-            time.sleep(0.1)
-            with self.assertRaises(ConnectionRefusedError):
-                socket.create_connection(("127.0.0.1", revoke_port), timeout=0.5)
-            revoke_job.revoke()
-            t_rev.join(timeout=5.0)
-            self.assertFalse(t_rev.is_alive())
-
-            # 3. Active B4 -> B5 cutover on real session_relay.serve(..., defer_bind=True):
-            turn_port = self._pick_free_relay_port()
-            gate = self._make_gate(td, exp)
-            turn_job = _SessionJob(turn_root, "inc_def_12345678")
-            turn_job.prepare(config_payload=None)
-            gate.bind_incarnation(turn_job.incarnation, turn_job.generation)
-            gate.arm(observed_row=f"{TEST_SCOPED}/{TEST_MODEL}", observed_screen_digest=TEST_HEX_C)
-
-            conn = _FakeConnection()
-            tok = "tok-defer-valid"
-            good_body = json.dumps(_valid_proof_payload()).encode("utf-8")
-            raw_req = _make_fake_request(worker_token=tok, body_bytes=good_body, port=turn_port)
-
-            broker = SessionBroker(
-                socket_path=turn_job.provider_socket,
-                relay_proof=turn_job.relay_proof,
-                worker_token=tok,
-                lease=turn_job.lease,
-                connection=conn,
-                binding=SimpleNamespace(generation=1),
-                models=(TEST_MODEL,),
-                profile_label="personal",
-                expected_port=turn_port,
-                policy=SessionPolicy(exposure_dir=exp, proof_gate=gate, job_incarnation=turn_job.incarnation),
-            )
-            broker.start()
-            with patch.object(relay_mod, "PROVIDER_SOCKET", str(turn_job.provider_socket)):
-                t_relay = threading.Thread(
+            self.assertEqual(session_relay.PROVIDER, ("127.0.0.1", 8401))
+            with self._reserve_loopback_host() as relay_host, \
+                    patch.object(session_relay, "PROVIDER", (relay_host, 8401)):
+                # 2. Revoking a pending deferred-bind relay exits without ever binding the TCP port.
+                revoke_port = 8411
+                revoke_job = _SessionJob(revoke_root, "inc_rev_12345678")
+                revoke_job.prepare(config_payload=None)
+                t_rev = threading.Thread(
                     target=session_relay.serve,
-                    args=(turn_job.lease, turn_job.relay_proof),
-                    kwargs={"port": turn_port, "defer_bind": True},
+                    args=(revoke_job.lease, revoke_job.relay_proof),
+                    kwargs={"port": revoke_port, "defer_bind": True},
                     daemon=True,
                 )
-                t_relay.start()
-                try:
-                    time.sleep(0.15)
-                    # B4: pending & unverified -> TCP listener does not exist yet!
-                    with self.assertRaises(ConnectionRefusedError):
-                        socket.create_connection(("127.0.0.1", turn_port), timeout=0.5)
-                    self.assertEqual(len(conn.calls), 0)
+                t_rev.start()
+                time.sleep(0.1)
+                with self.assertRaises(ConnectionRefusedError):
+                    socket.create_connection((relay_host, revoke_port), timeout=0.5)
+                revoke_job.revoke()
+                t_rev.join(timeout=5.0)
+                self.assertFalse(t_rev.is_alive())
 
-                    # B5: mark verified -> activate -> wait bound (empty readiness probe).
-                    gate.mark_relay_verified(TEST_HEX_A)
-                    turn_job.activate()
-                    self.assertTrue(
-                        self._wait_tcp_port_bound(turn_port),
-                        "Deferred-bind relay did not bind after activation",
+                # 3. Active B4 -> B5 cutover on real session_relay.serve(..., defer_bind=True):
+                turn_port = 8412
+                gate = self._make_gate(td, exp)
+                turn_job = _SessionJob(turn_root, "inc_def_12345678")
+                turn_job.prepare(config_payload=None)
+                gate.bind_incarnation(turn_job.incarnation, turn_job.generation)
+                gate.arm(observed_row=f"{TEST_SCOPED}/{TEST_MODEL}", observed_screen_digest=TEST_HEX_C)
+
+                conn = _FakeConnection()
+                tok = "tok-defer-valid"
+                good_body = json.dumps(_valid_proof_payload()).encode("utf-8")
+                raw_req = _make_fake_request(worker_token=tok, body_bytes=good_body, port=turn_port)
+
+                broker = SessionBroker(
+                    socket_path=turn_job.provider_socket,
+                    relay_proof=turn_job.relay_proof,
+                    worker_token=tok,
+                    lease=turn_job.lease,
+                    connection=conn,
+                    binding=SimpleNamespace(generation=1),
+                    models=(TEST_MODEL,),
+                    profile_label="personal",
+                    expected_port=turn_port,
+                    policy=SessionPolicy(exposure_dir=exp, proof_gate=gate, job_incarnation=turn_job.incarnation, request_budget=_l1_test_budget()),
+                )
+                broker.start()
+                with patch.object(relay_mod, "PROVIDER_SOCKET", str(turn_job.provider_socket)):
+                    t_relay = threading.Thread(
+                        target=session_relay.serve,
+                        args=(turn_job.lease, turn_job.relay_proof),
+                        kwargs={"port": turn_port, "defer_bind": True},
+                        daemon=True,
                     )
-                    time.sleep(0.1)
-                    self.assertEqual(len(conn.calls), 0)
-                    self.assertEqual(gate.state, STATE_ARMED)
+                    t_relay.start()
+                    try:
+                        time.sleep(0.15)
+                        # B4: pending & unverified -> TCP listener does not exist yet!
+                        with self.assertRaises(ConnectionRefusedError):
+                            socket.create_connection((relay_host, turn_port), timeout=0.5)
+                        self.assertEqual(len(conn.calls), 0)
 
-                    # Step C: fresh control POST through real TCP relay -> exact 1 canonical write!
-                    resp1 = self._send_tcp_http(turn_port, raw_req)
-                    self.assertIn(b"200 OK", resp1)
-                    self.assertEqual(len(conn.calls), 1)
-                    self.assertEqual(conn.calls[0], canonical_proof_body(TEST_MODEL))
+                        # B5: mark verified -> activate -> wait bound (empty readiness probe).
+                        gate.mark_relay_verified(TEST_HEX_A)
+                        turn_job.activate()
+                        self.assertTrue(
+                            self._wait_tcp_port_bound(turn_port, host=relay_host),
+                            "Deferred-bind relay did not bind after activation",
+                        )
+                        time.sleep(0.1)
+                        self.assertEqual(len(conn.calls), 0)
+                        self.assertEqual(gate.state, STATE_ARMED)
 
-                    # Second POST on same active listener -> 403 proof_gate_spent, 0 extra writes.
-                    resp2 = self._send_tcp_http(turn_port, raw_req)
-                    self.assertIn(b"403 Forbidden", resp2)
-                    self.assertIn(b"proof_gate_spent", resp2)
-                    self.assertEqual(len(conn.calls), 1)
-                finally:
-                    turn_job.revoke()
-                    t_relay.join(timeout=5.0)
-                    broker.close()
+                        # Step C: fresh control POST through real TCP relay -> exact 1 canonical write!
+                        resp1 = self._send_tcp_http(turn_port, raw_req, host=relay_host)
+                        self.assertIn(b"200 OK", resp1)
+                        self.assertEqual(len(conn.calls), 1)
+                        self.assertEqual(conn.calls[0], canonical_proof_body(TEST_MODEL))
+
+                        # Second POST on same active listener -> 403 proof_gate_spent, 0 extra writes.
+                        resp2 = self._send_tcp_http(turn_port, raw_req, host=relay_host)
+                        self.assertIn(b"403 Forbidden", resp2)
+                        self.assertIn(b"proof_gate_spent", resp2)
+                        self.assertEqual(len(conn.calls), 1)
+                    finally:
+                        turn_job.revoke()
+                        t_relay.join(timeout=5.0)
+                        broker.close()
 
     def test_post_arming_drift_foreground_loss_and_fsync_failure_produce_zero_writes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="oc-drift-") as td_raw:
@@ -2176,7 +2280,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                 preflight, slot_index=0, slot_root=slot_root,
                 port=8401, worker_token="tok-fence-live",
                 acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
-            ) as handle:
+             request_budget=_l1_test_budget(),) as handle:
                 gate.arm(observed_row=f"{TEST_SCOPED}/{TEST_MODEL}", observed_screen_digest=TEST_HEX_C)
                 gate.mark_relay_verified(TEST_HEX_A)
                 handle.job.activate()
@@ -2605,15 +2709,32 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
             f"ChatGPT Subscription (work)  openai--personal/{TEST_MODEL}",
             f"ChatGPT Subscription (personal)  other/{TEST_MODEL}",
             f"{TEST_MODEL}",
+            # The picker row text: another label, a longer model name, or no label is not the approved route.
+            "Build · GPT-5.4 - work ChatGPT Subscription (work)",
+            "Build · GPT-5.4 - work ChatGPT Subscription (personal)",
+            "Build · GPT-5.4 Mini - personal ChatGPT Subscription (personal)",
+            "Build · GPT-5.4 - personal-2 ChatGPT Subscription (personal)",
+            "Build · GPT-5.4 ChatGPT Subscription (personal)",
+            "Build · GPT-5.4 - personal ChatGPT Subscription (personal)\nGPT-5.4 - work ChatGPT Subscription (work)",
+            "Build · GPT-5.4 - personal ChatGPT Subscription (personal)\nGPT-5.4 - work",
+            "GPT-5.4 - personal  GPT-5.4 - work  ChatGPT Subscription (personal)",
         ):
             self.assertIsNone(shell_driver.extract_observed_route_row(bad_screen, appr), bad_screen)
         for good_screen in (
             f"Status: OpenAI (personal) / {TEST_MODEL}",
             f"Model: openai--personal/{TEST_MODEL}",
             f"ChatGPT Subscription (personal)  {TEST_MODEL}",
+            "Build · GPT-5.4 - personal ChatGPT Subscription (personal)",
+            "Build · GPT-5.4 - personal · ChatGPT Subscription (personal) · ctrl+p menu",
         ):
             row = shell_driver.extract_observed_route_row(good_screen, appr)
             self.assertEqual(row, " ".join(good_screen.split()))
+        for footer, expected in (
+            ("▣ Build · GPT-5.4 - personal · 3.1s", True), ("▣ GPT-5.4 - personal", True),
+            (f"▣ Build · {TEST_MODEL} · 3.1s", True), ("▣ Build · GPT-5.4 Mini - personal · 3.1s", False),
+            ("▣ Build · GPT-5.4 · 3.1s", False),
+        ):
+            self.assertIs(shell_driver._is_model_turn_footer(footer, TEST_MODEL), expected, footer)
 
     def test_reciprocal_g2_owner_partial_create_snapshot_delete_teardown_and_settlement_fsync(self) -> None:
         from oc_openai import shell_cleanup_owner as owner_mod

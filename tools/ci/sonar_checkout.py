@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import re
 
-from sonar_exec import PublishError, capture
+from sonar_exec import PublishError, UNKNOWN, capture
 
 
 REPOSITORY = 'gorban/opencode-sandbox'
@@ -102,11 +102,11 @@ def git_env(home):
             'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0'}
 
 
-def git(cwd, env, *args, limit=1_000_000, timeout=30, monitor=None, bounded_file=False):
+def git(cwd, env, *args, limit=1_000_000, timeout=30, monitor=None, bounded_file=False, label=UNKNOWN):
     prefix = ['/usr/bin/prlimit', '--fsize=64000000:64000000', '--'] if bounded_file else []
     command = prefix + ['/usr/bin/git', '--no-pager', '-c', 'core.hooksPath=/dev/null',
                         '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', *args]
-    code, out, _ = capture(command, cwd=cwd, env=env, limit=limit, timeout=timeout, monitor=monitor)
+    code, out, _ = capture(command, cwd=cwd, env=env, limit=limit, timeout=timeout, monitor=monitor, label=label)
     if code:
         raise PublishError(f'Git {args[0]} failed (exit {code})')
     return out
@@ -124,8 +124,8 @@ def checkout(root, revision, *, base_moved_ok=False):
     repo = root / 'source'
     repo.mkdir(mode=0o700)
     env = git_env(root / 'git-home')
-    git(repo, env, 'init', '--quiet', '--template=', '--object-format=sha1')
-    git(repo, env, 'remote', 'add', 'origin', ORIGIN)
+    git(repo, env, 'init', '--quiet', '--template=', '--object-format=sha1', label='git_checkout')
+    git(repo, env, 'remote', 'add', 'origin', ORIGIN, label='git_checkout')
     main_ref = 'refs/remotes/origin/main'
     head_ref = 'refs/sonar/head' if revision.number else main_ref
     refspecs = [f'refs/heads/main:{main_ref}']
@@ -133,30 +133,33 @@ def checkout(root, revision, *, base_moved_ok=False):
         refspecs.append(f'refs/pull/{revision.number}/head:{head_ref}')
     git(repo, env, '-c', 'fetch.unpackLimit=1', '-c', 'fetch.fsckObjects=true', 'fetch', '--quiet', '--keep', '--no-tags',
         '--no-recurse-submodules', 'origin', *refspecs, timeout=150,
-        monitor=lambda: check_fetch_size(repo / '.git'), bounded_file=True)
+        monitor=lambda: check_fetch_size(repo / '.git'), bounded_file=True, label='git_fetch')
     check_objects(repo)
     if base_moved_ok:
         # Main may have moved on by merges since the run bound `revision.base`. Analyze against the
         # bound commit, which the fetched main must still contain.
-        fetched = git(repo, env, 'rev-parse', main_ref + '^{commit}').decode().strip()
+        fetched = git(repo, env, 'rev-parse', main_ref + '^{commit}', label='git_checkout').decode().strip()
         if fetched != revision.base:
-            if git(repo, env, 'merge-base', fetched, revision.base).decode().strip() != revision.base:
+            if (git(repo, env, 'merge-base', fetched, revision.base,
+                    label='git_checkout').decode().strip() != revision.base):
                 raise PublishError('Fetched main no longer contains the approved base')
-            git(repo, env, 'update-ref', '--no-deref', main_ref, revision.base, fetched)
+            git(repo, env, 'update-ref', '--no-deref', main_ref, revision.base, fetched, label='git_checkout')
     for ref, expected in ((main_ref, revision.base), (head_ref, revision.head)):
-        if git(repo, env, 'rev-parse', ref + '^{commit}').decode().strip() != expected:
+        if git(repo, env, 'rev-parse', ref + '^{commit}', label='git_checkout').decode().strip() != expected:
             raise PublishError('Fetched revisions differ from the approved GitHub revisions')
-    base = git(repo, env, 'merge-base', '--all', revision.base, revision.head).decode().splitlines()
+    base = git(repo, env, 'merge-base', '--all', revision.base, revision.head,
+               label='git_checkout').decode().splitlines()
     if len(base) != 1:
         raise PublishError('Expected a unique pull request merge base')
-    git(repo, env, 'rev-list', '--objects', '--no-object-names', f'{base[0]}..{revision.head}', limit=500_000)
-    main_commits = git(repo, env, 'rev-list', '--count', revision.base)
-    head_commits = git(repo, env, 'rev-list', '--count', f'{base[0]}..{revision.head}')
+    git(repo, env, 'rev-list', '--objects', '--no-object-names', f'{base[0]}..{revision.head}',
+        limit=500_000, label='git_checkout')
+    main_commits = git(repo, env, 'rev-list', '--count', revision.base, label='git_checkout')
+    head_commits = git(repo, env, 'rev-list', '--count', f'{base[0]}..{revision.head}', label='git_checkout')
     if int(main_commits) > 10_000 or int(head_commits) > 500:
         raise PublishError('Git history exceeds the publisher limit')
     materialize(repo, env, revision.head)
-    git(repo, env, 'read-tree', revision.head)
-    git(repo, env, 'update-ref', '--no-deref', 'HEAD', revision.head)
+    git(repo, env, 'read-tree', revision.head, label='git_checkout')
+    git(repo, env, 'update-ref', '--no-deref', 'HEAD', revision.head, label='git_checkout')
     return repo, env, base[0]
 
 
@@ -197,9 +200,9 @@ def parse_tree(data):
 
 
 def materialize(repo, env, revision):
-    entries = tuple(parse_tree(git(repo, env, 'ls-tree', '-rlz', revision, limit=LISTING_LIMIT)))
+    entries = tuple(parse_tree(git(repo, env, 'ls-tree', '-rlz', revision, limit=LISTING_LIMIT, label='git_read')))
     for path, oid, size, mode in entries:
-        blob = git(repo, env, 'cat-file', 'blob', oid, limit=size + 2048)
+        blob = git(repo, env, 'cat-file', 'blob', oid, limit=size + 2048, label='git_read')
         header = f'blob {size}\0'.encode('ascii')
         if len(blob) != size or sha1(header + blob, usedforsecurity=False).hexdigest() != oid:
             raise PublishError('Materialized Git blob differs from the tree')
@@ -214,5 +217,5 @@ def changed_cores(repo, env, base, revision, cores):
     if revision.number is None:
         return set(cores)
     changed = git(repo, env, 'diff', '--no-ext-diff', '--no-renames', '--name-only', '-z',
-                  base, revision.head, '--', *cores).decode('utf-8').split('\0')
+                  base, revision.head, '--', *cores, label='git_diff').decode('utf-8').split('\0')
     return set(cores).intersection(changed)

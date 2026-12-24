@@ -12,8 +12,14 @@ import time
 
 _BLOCK = 16 * 1024
 _WIRE_LIMIT = 512 * 1024
+_INFERENCE_WIRE_LIMIT = 4 * 1024 * 1024 + 524_288
+_MAX_INFERENCE_CONNECTIONS = 4096
 _CONNECTOR = "/run/oc-transport/metadata.sock"
+_LIFELINE = "/run/oc-transport/lifeline.sock"
 _ENTRYPOINT = "/run/oc-native/agy_acp_server.par"
+_UID_FLAG = "--uid="
+_METADATA_SHIM = "/run/oc-native/metadata-proxy.py"
+_INFERENCE_SHIM = "/run/oc-transport/metadata-proxy.py"
 
 
 class NativeProxyError(RuntimeError):
@@ -71,9 +77,10 @@ def _time_left(deadline):
     return remaining
 
 
-def _pump(local, broker, deadline):
+def _pump(local, broker, deadline, *, wire_limit=None):
+    limit = _WIRE_LIMIT if wire_limit is None else wire_limit
     peers = {local: broker, broker: local}
-    remaining = dict.fromkeys(peers, _WIRE_LIMIT)
+    remaining = dict.fromkeys(peers, limit)
     while peers:
         readable, _, _ = select.select(tuple(peers), (), (), _time_left(deadline))
         for source in readable:
@@ -91,29 +98,117 @@ def _pump(local, broker, deadline):
             target.sendall(data)
 
 
-def open_loopback_proxy():
+def open_loopback_proxy(*, backlog=1):
     """Bind only inside the native network namespace, before starting the child."""
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
     try:
         listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
+        listener.listen(backlog)
     except OSError:
         listener.close()
         raise NativeProxyError("Google native loopback proxy is unavailable") from None
     return listener
 
 
-def relay_connection(listener, connector, deadline):
+def relay_connection(listener, connector, deadline, *, wire_limit=None):
     """Relay one native stream to the fixed Unix mount, without DNS or outbound TCP."""
     try:
         listener.settimeout(_time_left(deadline))
         local, _ = listener.accept()
-        with local, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as broker:
+        with local, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as broker:
             broker.settimeout(min(2, _time_left(deadline)))
             broker.connect(str(connector))
-            _pump(local, broker, deadline)
+            _pump(local, broker, deadline, wire_limit=wire_limit)
     except OSError:
         raise NativeProxyError("Google native connector did not settle") from None
+
+
+def monitor_lifeline(lifeline_sock, on_disconnect, stop_event):
+    """Watch the host broker's Unix-socket lifeline and trigger immediate child kill on EOF/HUP."""
+    poll = select.poll()
+    poll.register(lifeline_sock.fileno(), select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL)
+    while not stop_event.is_set():
+        events = poll.poll(100)
+        if not events:
+            continue
+        mask = events[0][1]
+        if mask & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+            on_disconnect()
+            return
+        if mask & select.POLLIN:
+            try:
+                data = lifeline_sock.recv(1)
+            except OSError:
+                data = b""
+            if not data:
+                on_disconnect()
+                return
+
+
+def _serve_inference_loopback(listener, stop_event, failed):
+    count = 0
+    while not stop_event.is_set() and count < _MAX_INFERENCE_CONNECTIONS:
+        listener.settimeout(0.2)
+        try:
+            local, _ = listener.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            if not stop_event.is_set():
+                failed.set()
+            return
+        count += 1
+        try:
+            deadline = time.monotonic() + 200.0
+            with local, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as broker:
+                broker.settimeout(2.0)
+                broker.connect(_CONNECTOR)
+                _pump(local, broker, deadline, wire_limit=_INFERENCE_WIRE_LIMIT)
+        except (NativeProxyError, OSError):
+            if not stop_event.is_set():
+                failed.set()
+            return
+
+
+def _run_inference():
+    """Run inside bubblewrap with a Unix-socket lifeline and multi-connection bounded relay."""
+    verify_namespace_isolation()
+    stop_event = Event()
+    failed = Event()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as lifeline:
+        lifeline.settimeout(5.0)
+        lifeline.connect(_LIFELINE)
+        with open_loopback_proxy(backlog=8) as listener:
+            proxy = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            environment = os.environ | dict.fromkeys(("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"), proxy)
+            process = subprocess.Popen([_ENTRYPOINT, _UID_FLAG], env=environment, close_fds=True, stderr=subprocess.DEVNULL)
+
+            def on_lifeline_drop():
+                failed.set()
+                stop_event.set()
+                if process.poll() is None:
+                    process.kill()
+
+            life_thread = Thread(target=monitor_lifeline, args=(lifeline, on_lifeline_drop, stop_event), daemon=True)
+            relay_thread = Thread(target=_serve_inference_loopback, args=(listener, stop_event, failed), daemon=True)
+            life_thread.start()
+            relay_thread.start()
+            try:
+                while process.poll() is None:
+                    if failed.wait(0.1):
+                        raise NativeProxyError("Google native inference relay retired")
+                return 1 if failed.is_set() else process.returncode
+            finally:
+                stop_event.set()
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=2)
+
+
+def _valid_invocation(entrypoint: str, mode: str) -> bool:
+    if mode == "inference":
+        return entrypoint == _INFERENCE_SHIM
+    return entrypoint == _METADATA_SHIM and mode in {"enroll", "cold", "signed-out"}
 
 
 def _serve_loopback(listener, deadline, exchanges, failed):
@@ -133,7 +228,7 @@ def _run_metadata(mode):
     with open_loopback_proxy() as listener:
         proxy = f"http://127.0.0.1:{listener.getsockname()[1]}"
         environment = os.environ | dict.fromkeys(("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"), proxy)
-        process = subprocess.Popen([_ENTRYPOINT, "--uid="], env=environment, close_fds=True, stderr=subprocess.DEVNULL)
+        process = subprocess.Popen([_ENTRYPOINT, _UID_FLAG], env=environment, close_fds=True, stderr=subprocess.DEVNULL)
         worker = Thread(target=_serve_loopback, args=(listener, deadline, exchanges, failed), daemon=True)
         worker.start()
         try:
@@ -150,16 +245,18 @@ def _run_metadata(mode):
 def _run_signed_out():
     """Verify namespace isolation inside bubblewrap before executing the signed-out vendor binary."""
     verify_namespace_isolation()
-    os.execv(_ENTRYPOINT, [_ENTRYPOINT, "--uid="])
+    os.execv(_ENTRYPOINT, [_ENTRYPOINT, _UID_FLAG])
 
 
 if __name__ == "__main__":
     try:
         entrypoint, mode = sys.argv
-        if entrypoint != "/run/oc-native/metadata-proxy.py" or mode not in {"enroll", "cold", "signed-out"}:
+        if not _valid_invocation(entrypoint, mode):
             raise NativeProxyError("Invalid private Google metadata relay mode")
         if mode == "signed-out":
             _run_signed_out()
+        if mode == "inference":
+            raise SystemExit(_run_inference())
         raise SystemExit(_run_metadata(mode))
     except (NativeProxyError, OSError, ValueError, subprocess.TimeoutExpired):
         raise SystemExit(1) from None

@@ -10,7 +10,12 @@ import secrets
 import threading
 from typing import Any, Literal, Protocol
 
-from oc_workflow.canonical import canonical_json_bytes, canonical_json_str, require_strict_int
+from oc_workflow.canonical import (
+    canonical_json_bytes,
+    canonical_json_str,
+    require_strict_int,
+    sanitise_authored_text,
+)
 from oc_workflow.errors import ERR_EXCERPT_DISCLOSURE_FORBIDDEN, WorkflowPolicyError
 from oc_workflow.metrics import TrustedLaneMetrics
 from oc_workflow.store import WorkflowStore, append_audit_log_in_tx
@@ -28,9 +33,6 @@ from oc_workflow.supervision_schema import (
 
 CANARY_LABEL = "classifier_injection_suspected"
 _CLOSING_TAG_RE = re.compile(r"</?\s*oc-untrusted-data\b", re.IGNORECASE)
-_BIDI_AND_CONTROL_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0d\x0e-\x1f\x7f-\x9f\u061c\u202a-\u202e\u2066-\u2069\u200e\u200f]"
-)
 _DISPATCH_PRUNE_AGE_US = 30 * 24 * 3600 * 1_000_000
 _DISPATCH_MAX_ROWS_PER_RUN = 50_000
 _ACTOR_SUPERVISOR = "host:supervisor"
@@ -238,12 +240,16 @@ class BlindVerifierPort(Protocol):
 
 
 def sanitize_and_nonce_frame_excerpt(excerpt: str, *, max_bytes: int) -> str:
-    """Strip control/bidi chars, escape framing tags, enforce UTF-8 byte cap, and frame with 128-bit nonce."""
-    cleaned = _BIDI_AND_CONTROL_RE.sub("", excerpt)
+    """Strip forbidden chars, escape framing tags, enforce UTF-8 byte cap, and frame with 128-bit nonce."""
+    cleaned = sanitise_authored_text(excerpt, allow_newlines=True, replacement="")
     escaped = _CLOSING_TAG_RE.sub("[escaped-oc-untrusted-data", cleaned)
     encoded = escaped.encode("utf-8")
     if len(encoded) > max_bytes:
-        escaped = encoded[:max_bytes].decode("utf-8", errors="ignore")
+        escaped = sanitise_authored_text(
+            encoded[:max_bytes].decode("utf-8", errors="ignore"),
+            allow_newlines=True,
+            replacement="",
+        )
     nonce = secrets.token_hex(16)
     return f'<oc-untrusted-data nonce="{nonce}">\n{escaped}\n</oc-untrusted-data nonce="{nonce}">'
 

@@ -113,7 +113,11 @@ def _admission_parent() -> int:
 
 def _disable_core_dumps() -> None:
     """No core dump of this credential-holding process, and no memory access from its own or a
-    nested user namespace. A process owning that namespace (the host user, for a container) keeps it."""
+    nested user namespace. A process owning that namespace (the host user, for a container) keeps it.
+    Note: non-dumpable also prevents other processes from opening this process's /proc/PID/fd, which
+    oc_google/registration.py:307 (ColdReplica.mount_source) and oc_google/native_service.py:326
+    (open_enrollment_service) rely on; this supervisor only reaches Google's inference path
+    (prepare_inference_namespace + _run_service), which does not use /proc/PID/fd."""
     import ctypes
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -128,8 +132,14 @@ def main() -> int:
         return 2
     try:
         _disable_core_dumps()
+    except (OSError, ValueError):
+        print("oc-sandbox: could not disable core dumps.", file=sys.stderr)
+        return 1
+    try:
         parent = _admission_parent()
         _load_package("oc_providers")
+        _load_package("oc_orchestrator")
+        _load_package("oc_google")
         _load_package("oc_openai")
         from oc_openai.cli import StreamTerminal
         from oc_openai.session_admission import AdmissionChannel, run_admission_session

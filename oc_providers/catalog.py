@@ -9,7 +9,8 @@ import inspect
 import re
 from typing import Protocol
 
-from .config import MAX_PROFILE_SET_MODELS_PER_MEMBER, ProviderConfig
+from .config import LaunchDefaults, MAX_PROFILE_SET_MODELS_PER_MEMBER, ProviderConfig
+from .launch_limits import resolve_effective_instance_limits
 from .contracts import (
     AUTH_MODES,
     AuthMode,
@@ -18,6 +19,8 @@ from .contracts import (
     ExposureHoldSummary,
     InstancePreflight,
     MAX_PROVIDER_SLOTS,
+    MAX_ROW_NAME,
+    OrdinaryHoldSummary,
     PROVIDERS,
     PersistedSelection,
     PickerRow,
@@ -28,6 +31,7 @@ from .contracts import (
     ReadinessState,
     SelectionState,
     UiMode,
+    format_model_name,
     is_valid_instance_label,
     is_valid_model_slug,
     sanitize_display_text,
@@ -104,6 +108,34 @@ def expected_provider_display_name(item: InstancePreflight, display_label: str) 
     return sanitize_display_text(f"{prefix} ({display_label})")
 
 
+def _model_display_names(item: InstancePreflight) -> dict[str, str]:
+    """Name each model of one instance; if two names would look alike, show all of them as exact ids."""
+    for slug in item.models:
+        if not is_valid_model_slug(slug):
+            raise ProviderIntegrityError("invalid_model_slug", f"Invalid upstream model slug '{slug}'.")
+    names = {slug: format_model_name(item.spec.kind, slug) for slug in item.models}
+    if len({name.casefold() for name in names.values()}) != len(names):
+        return {slug: slug for slug in names}
+    return names
+
+
+def model_row_names(item: InstancePreflight, display_label: str) -> dict[str, str]:
+    """Build the exact picker text per model: model, version, then the label from the user's config."""
+    rows = {slug: f"{name} - {display_label}" for slug, name in _model_display_names(item).items()}
+    if any(row != sanitize_display_text(row, max_len=MAX_ROW_NAME) for row in rows.values()):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unusable model row name for '{item.spec.scoped_id}'.")
+    return rows
+
+
+def _with_row_names(entry: object, item: InstancePreflight, display_label: str) -> dict:
+    """Return a copy of an adapter's entry with the host's row names, whatever names the adapter chose."""
+    models = entry.get("models") if type(entry) is dict else None
+    if type(models) is not dict or set(models) != set(item.models) or any(type(m) is not dict for m in models.values()):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Provider model map mismatch for '{item.spec.scoped_id}'.")
+    rows = model_row_names(item, display_label)
+    return {**entry, "models": {slug: {**model, "name": rows[slug]} for slug, model in models.items()}}
+
+
 def project_picker_rows(admitted: Sequence[InstancePreflight]) -> tuple[PickerRow, ...]:
     """Project host-authoritative display rows for admitted instances (projection prerequisite)."""
     display_labels = compute_display_labels(admitted)
@@ -111,9 +143,7 @@ def project_picker_rows(admitted: Sequence[InstancePreflight]) -> tuple[PickerRo
     for item in admitted:
         dlabel = display_labels[item.spec.scoped_id]
         policy = sanitize_display_text(item.route_policy, max_len=96) if item.route_policy else item.spec.auth_mode
-        for slug in item.models:
-            if not is_valid_model_slug(slug):
-                raise ProviderIntegrityError("invalid_model_slug", f"Invalid upstream model slug '{slug}'.")
+        for slug, name in _model_display_names(item).items():
             rows.append(
                 PickerRow(
                     scoped_provider_id=item.spec.scoped_id,
@@ -121,7 +151,7 @@ def project_picker_rows(admitted: Sequence[InstancePreflight]) -> tuple[PickerRo
                     label=item.spec.label,
                     display_label=dlabel,
                     upstream_model_id=slug,
-                    display_model=sanitize_display_text(slug),
+                    display_model=name,
                     auth_mode=item.spec.auth_mode,
                     route_policy=policy,
                 )
@@ -168,6 +198,7 @@ class ResolvedLaunchPlan:
     initial_model: str
     ui_mode: UiMode
     ui_source: str
+    launch: LaunchDefaults = field(default_factory=LaunchDefaults)
 
 
 def parse_provider_filter(raw: str) -> tuple[ProviderId, str | None]:
@@ -263,6 +294,23 @@ def _valid_models_tuple(models: object) -> bool:
     )
 
 
+def _format_ordinary_hold_detail(hold: OrdinaryHoldSummary | None) -> str:
+    if hold is None:
+        return "held"
+    tag = f", hold {hold.digest[:12]}" if hold.digest and hold.digest != "corrupt" else ""
+    if hold.recovery_command:
+        return f"held ({hold.reason}{tag}; run `{hold.recovery_command}`)"
+    if hold.detail:
+        return f"held ({hold.reason}; {hold.detail})"
+    return f"held ({hold.reason}{tag})"
+
+
+def _not_ready_detail(checked: InstancePreflight) -> str:
+    if checked.readiness is ReadinessState.NEEDS_VERIFY and checked.route_policy:
+        return checked.route_policy
+    return checked.readiness.value
+
+
 def _preflight_narrowed(
     provider_filter: str,
     config: ProviderConfig | None,
@@ -278,10 +326,16 @@ def _preflight_narrowed(
             f"Provider instance '{spec.qualified_name}' ({spec.auth_mode}) is not qualified for sandbox launch.",
         )
     checked = preflight(adapter, spec)
+    if checked.readiness is ReadinessState.HELD:
+        detail = _format_ordinary_hold_detail(checked.ordinary_hold)
+        raise LaunchRefusedError(
+            "provider_held",
+            f"Provider instance '{spec.qualified_name}' is {detail}.",
+        )
     if checked.readiness is not ReadinessState.READY or not _valid_models_tuple(checked.models):
         raise LaunchRefusedError(
             f"provider_{checked.readiness.value}",
-            f"Provider instance '{spec.qualified_name}' is not ready ({checked.readiness.value}).",
+            f"Provider instance '{spec.qualified_name}' is not ready ({_not_ready_detail(checked)}).",
         )
     return [checked], []
 
@@ -325,9 +379,15 @@ def _preflight_default_catalog(
         checked = preflight(adapter, spec)
         if checked.readiness is ReadinessState.READY and _valid_models_tuple(checked.models):
             ready.append(checked)
+        elif checked.readiness is ReadinessState.HELD:
+            excluded.append(
+                ExcludedInstance(
+                    spec.kind, spec.label, "held", _format_ordinary_hold_detail(checked.ordinary_hold),
+                )
+            )
         else:
             excluded.append(
-                ExcludedInstance(spec.kind, spec.label, checked.readiness.value, checked.readiness.value)
+                ExcludedInstance(spec.kind, spec.label, checked.readiness.value, _not_ready_detail(checked))
             )
     if len(ready) > MAX_PROVIDER_SLOTS:
         raise ProviderIntegrityError(
@@ -525,6 +585,32 @@ def _report_admitted_models(
         )
 
 
+def _write_launch_limits_disclosure(
+    terminal: LaunchTerminal,
+    launch_defaults: LaunchDefaults,
+    admitted: Sequence[InstancePreflight],
+) -> None:
+    terminal.write(
+        f"Per-launch limits (in-memory): up to {launch_defaults.max_requests_per_instance} req/instance "
+        f"({launch_defaults.max_total_requests_per_launch} launch total), "
+        f"{launch_defaults.max_concurrent_requests} concurrent/instance, "
+        f"{launch_defaults.max_usage_tokens_per_instance:,} tokens/instance "
+        f"({launch_defaults.max_total_usage_tokens_per_launch:,} launch total)."
+    )
+    default_tuple = (
+        launch_defaults.max_requests_per_instance,
+        launch_defaults.max_concurrent_requests,
+        launch_defaults.max_usage_tokens_per_instance,
+    )
+    for item in admitted:
+        eff_req, eff_conc, eff_tok = resolve_effective_instance_limits(launch_defaults, item.spec)
+        if (eff_req, eff_conc, eff_tok) != default_tuple:
+            terminal.write(
+                f"Per-launch limits override for {item.spec.qualified_name}: "
+                f"up to {eff_req} req, {eff_conc} concurrent, {eff_tok:,} tokens."
+            )
+
+
 def plan_interactive_launch(
     *,
     instance_name: str,
@@ -586,6 +672,8 @@ def plan_interactive_launch(
         "No API-key fallback will be forwarded. Provider tokens stay on the workstation behind "
         f"isolated per-instance relays. {approval_scope} {disconnect_hint}"
     )
+    launch_defaults = config.launch if config is not None else LaunchDefaults()
+    _write_launch_limits_disclosure(terminal, launch_defaults, admitted)
     prompt = f"Start interactive {ui_label} session for instance '{instance_name}'?"
     if not terminal.confirm(prompt):
         raise LaunchRefusedError("cancelled", _CANCELLED)
@@ -598,6 +686,7 @@ def plan_interactive_launch(
         initial_model=initial_model,
         ui_mode=ui_mode,
         ui_source=ui_source,
+        launch=launch_defaults,
     )
 
 
@@ -613,16 +702,11 @@ def _validate_modalities(values: object) -> None:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Invalid provider model modality declaration.")
 
 
-def _validate_model_definition(slug: str, defn: object, *, proof_hardened: bool) -> None:
-    if type(defn) is not dict or set(defn) != _MODEL_DEF_KEYS:
+def _validate_model_definition(slug: str, defn: object, *, row_name: str, proof_hardened: bool) -> None:
+    if not isinstance(defn, dict) or type(defn) is not dict or set(defn) != _MODEL_DEF_KEYS:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unexpected model schema for '{slug}'.")
-    name = defn["name"]
-    try:
-        sanitized = sanitize_display_text(name)
-    except ValueError:
-        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model display name for '{slug}'.") from None
-    if name != sanitized:
-        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unsanitized model display name for '{slug}'.")
+    if type(defn["name"]) is not str or defn["name"] != row_name:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Model display name mismatch for '{slug}'.")
     caps = defn["capabilities"]
     if type(caps) is not dict or set(caps) != _CAPABILITY_KEYS or type(caps["tools"]) is not bool:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model capabilities for '{slug}'.")
@@ -683,8 +767,9 @@ def _validate_provider_entry(
     models = entry["models"]
     if not isinstance(models, dict) or type(models) is not dict or set(models) != set(item.models):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Provider model map mismatch for '{item.spec.scoped_id}'.")
+    rows = model_row_names(item, display_label)
     for slug, defn in models.items():
-        _validate_model_definition(slug, defn, proof_hardened=proof_hardened)
+        _validate_model_definition(slug, defn, row_name=rows[slug], proof_hardened=proof_hardened)
 
 
 def _expected_policies(plan: ResolvedLaunchPlan) -> list[dict[str, str]]:
@@ -838,7 +923,7 @@ def build_multi_provider_opencode_config(
                 port=slot_ports[scoped_id],
                 worker_token=slot_tokens[scoped_id],
             )
-        providers_block[scoped_id] = entry
+        providers_block[scoped_id] = _with_row_names(entry, item, dlabel)
 
     payload = {
         _KEY_SCHEMA: _OPENCODE_SCHEMA,
@@ -1251,13 +1336,19 @@ def _render_discovery_rows(
     eligible: dict[tuple[ProviderId, str], tuple[Billing, tuple[str, ...]]],
     label_counts: Counter[str],
 ) -> tuple[DiscoveryRow, ...]:
+    slug_kinds: dict[str, set[ProviderId]] = {}
+    for (kind, _label), (_billing, models) in eligible.items():
+        for model in models:
+            slug_kinds.setdefault(model, set()).add(kind)
+
     rows = []
     for (kind, label), (billing, models) in eligible.items():
-        instance_label = f"{kind}/{label}" if label_counts[label] > 1 else label
         for model in models:
+            qualify_label = label_counts[label] > 1 or len(slug_kinds[model]) > 1
+            display_scope = f"{kind}/{label}" if qualify_label else label
             rows.append(DiscoveryRow(
                 DiscoveryTarget(kind, label, model), scoped_provider_id(kind, label),
-                f"{model} - {instance_label}", _billing_display(billing.credit), _billing_display(billing.overage),
+                f"{model} - {display_scope}", _billing_display(billing.credit), _billing_display(billing.overage),
             ))
     rows.sort(key=lambda row: (row.target.model.casefold(), row.target.model, row.display_label, row.scoped_provider_id))
     return tuple(rows)

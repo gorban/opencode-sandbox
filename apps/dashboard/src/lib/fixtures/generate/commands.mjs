@@ -168,8 +168,8 @@ export function startPairs() {
 export function resumePairs() {
   const c2 = card('pl-restart-paused', 'apr-pl-02');
   const bind = (c) => ({ request_id: c.request_id, revision: c.revision, digest: c.digest });
-  const mk = (name, scenario, c, response, o = {}) => ({
-    name, scenario, pending: [...TIER_A_PENDING, 'prdn-resume-reachable-effects', 'prdn-resume-fence-walk', ...(o.pending ?? [])], ...(o.note ? { note: o.note } : {}), ...(o.faults ? { fault_transport: o.faults } : {}),
+  const mk = (name, scenario, c, response, o) => ({
+    name, scenario, pending: [...TIER_A_PENDING, 'prdn-resume-reachable-effects', 'prdn-resume-fence-walk', ...(o.pending ?? [])], note: o.note, ...(o.faults ? { fault_transport: o.faults } : {}),
     request: request('command.approval.decide', name, { params: { decision: 'approve' }, binding: bind(c) }), response
   });
   const okRes = (scenario) => okAt(scenario, { status: 'approved', receipt_id: 'rcpt-rs-01', invalidates: [{ topic: 'approvals', key: 'apr-pl-02' }, { topic: 'workflow_run', key: 'run-pl-01' }, { topic: 'workflow_run', key: 'run-pl-05' }, { topic: 'header' }] });

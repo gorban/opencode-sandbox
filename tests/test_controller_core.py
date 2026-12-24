@@ -116,7 +116,8 @@ class Adapter:
 
 
 class ControllerTest(unittest.TestCase):
-    def make_controller(self, *, incarnation="a" * 32, budget=12, jobs=None, workers=None):
+    def make_controller(self, *, incarnation="a" * 32, lifetime=5, budget=12,
+                        jobs=None, workers=None, capabilities=None, references=None):
         self.clock = Clock()
         self.adapter = Adapter()
         defaults = (
@@ -127,7 +128,7 @@ class ControllerTest(unittest.TestCase):
         controller = Controller(
             incarnation=incarnation,
             clock=self.clock,
-            lifetime=5,
+            lifetime=lifetime,
             workers=(
                 Worker(SUBJECT.worker_enrollment, OPERATOR),
                 Worker(REENROLLED.worker_enrollment, OTHER_OPERATOR),
@@ -136,8 +137,9 @@ class ControllerTest(unittest.TestCase):
             capabilities=(
                 Capability("probe-cap", Operation.PROBE, "target-one"),
                 Capability("apply-cap", Operation.APPLY, "target-one"),
-            ),
-            references=(Reference("probe-ref", "probe-cap"), Reference("apply-ref", "apply-cap")),
+            ) if capabilities is None else capabilities,
+            references=(Reference("probe-ref", "probe-cap"), Reference("apply-ref", "apply-cap"))
+            if references is None else references,
             adapter=self.adapter,
         )
         controller._set_alias("alias-one", "target-one")
@@ -147,6 +149,89 @@ class ControllerTest(unittest.TestCase):
 
     def setUp(self):
         self.core = self.make_controller()
+
+    def test_constructor_rejects_invalid_incarnation_and_approval_lifetime(self):
+        with self.assertRaisesRegex(ValueError, "^invalid fixture incarnation$"):
+            self.make_controller(incarnation="invalid")
+        for lifetime in (True, 0, -1, oc_controller._MAX_TICKS + 1):
+            with self.subTest(lifetime=lifetime), self.assertRaisesRegex(ValueError, "^invalid approval lifetime$"):
+                self.make_controller(lifetime=lifetime)
+        self.assertEqual(self.adapter.attempts, [])
+
+    def test_constructor_rejects_invalid_or_duplicate_capabilities_and_references(self):
+        capability = Capability("probe-cap", Operation.PROBE, "target-one")
+        reference = Reference("probe-ref", "probe-cap")
+        for capabilities in (
+            (None,), (replace(capability, identifier=""),),
+            (replace(capability, operation="probe"),), (replace(capability, target=""),),
+            (capability, capability),
+        ):
+            with self.subTest(capabilities=capabilities), \
+                    self.assertRaisesRegex(ValueError, "^invalid or duplicate capability$"):
+                self.make_controller(capabilities=capabilities)
+            self.assertEqual(self.adapter.attempts, [])
+        for references in (
+            (None,), (replace(reference, identifier=""),),
+            (replace(reference, capability=""),), (replace(reference, capability="unknown"),),
+            (reference, reference),
+        ):
+            with self.subTest(references=references), \
+                    self.assertRaisesRegex(ValueError, "^invalid or duplicate reference$"):
+                self.make_controller(references=references)
+            self.assertEqual(self.adapter.attempts, [])
+
+    def test_fixture_rejects_invalid_mutations_and_preserves_other_alias_generations(self):
+        self.core._set_alias("unrelated-alias", "unrelated-target")
+        aliases = self.core._aliases.copy()
+        revisions = self.adapter.revisions.copy()
+        for args in (("", "target-one"), ("alias-one", "")):
+            with self.subTest(alias=args), self.assertRaisesRegex(ValueError, "^invalid alias binding$"):
+                self.core._set_alias(*args)
+        for args in (("", "rev-two"), ("target-one", "")):
+            with self.subTest(revision=args), self.assertRaisesRegex(ValueError, "^invalid target revision$"):
+                self.core._set_target_revision(*args)
+        for identifier in ("", "unknown-cap"):
+            with self.subTest(capability=identifier), self.assertRaisesRegex(ValueError, "^invalid capability$"):
+                self.core._withdraw_capability(identifier)
+        self.core._set_target_revision("target-one", revisions["target-one"])
+        self.assertEqual(self.core._aliases, aliases)
+        self.assertEqual(self.adapter.revisions, revisions)
+        self.assertEqual(self.core._withdrawn, set())
+        self.core._set_target_revision("target-one", "rev-two")
+        target, generation = aliases["alias-one"]
+        self.assertEqual(self.core._aliases["alias-one"], (target, generation + 1))
+        self.assertEqual(self.core._aliases["unrelated-alias"], aliases["unrelated-alias"])
+
+    def test_invalid_event_subject_and_revocation_target_leave_the_existing_request_unchanged(self):
+        request_id = self.propose()
+        prior_events = self.core.events(JOB, SUBJECT)
+        prior_status = self.core.status(JOB, request_id)
+        for subject in ("wrong type", replace(SUBJECT, channel="nonexistent-channel")):
+            with self.subTest(subject=subject), self.assertRaises(Denied):
+                self.core.events(JOB, subject)
+        with self.assertRaises(Denied):
+            self.core.revoke_worker(OPERATOR, "")
+        self.assertEqual(self.core.events(JOB, SUBJECT), prior_events)
+        self.assertEqual(self.core.status(JOB, request_id), prior_status)
+        self.assertEqual(self.adapter.attempts, [])
+
+    def test_dispatch_preflight_never_invokes_an_approved_request_already_at_the_attempt_cap(self):
+        request_id = self.propose()
+        self.assertIs(self.core.status(JOB, request_id).state, State.PENDING)
+        # The normal retry transition fails the request at the cap. Model an
+        # otherwise dispatchable request to check the independent preflight.
+        request = self.core._requests[request_id]
+        request.attempts = oc_controller._PROBE_ATTEMPTS
+        fences = self.core._fences.copy()
+        approved = self.approve(request_id)
+        self.assertEqual((approved.state, approved.reason, approved.eligible),
+                         (State.APPROVED, Reason.ATTEMPTS_EXHAUSTED, False))
+        self.assertEqual(self.core.status(JOB, request_id), approved)
+        self.assertEqual(self.core.invoke(JOB, request_id), approved)
+        self.assertEqual(request.attempts, oc_controller._PROBE_ATTEMPTS)
+        self.assertEqual(self.core._fences, fences)
+        self.assertEqual(self.adapter.attempts, [])
+        self.assertEqual(self.adapter.journal, {})
 
     def propose(self, proposal=PROBE, actor=JOB):
         return self.core.propose(actor, proposal).request_id
@@ -842,6 +927,9 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
         st_run = core.propose_typed(
             JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=run_body, ttl_ms=1_000
         )
+        self.assertEqual(core.boottime_deadline_ms(OPERATOR, st_run.request_id), 2_000)
+        with self.assertRaises(Denied):
+            core.boottime_deadline_ms(OTHER_OPERATOR, st_run.request_id)
         view_run = core.view(OPERATOR, st_run.request_id)
         self.assertEqual(view_run.body, run_body)
         view_run.body["inputs"]["task_title"] = "mutated"
@@ -1225,12 +1313,20 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
         }
 
     def test_wave2b_allowlists_and_forbidden_ranges_match_oc_workflow(self):
+        from pathlib import Path
+        import sys
+
         from oc_workflow import canonical as wf_canonical
         from oc_workflow.ports import (
             OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS,
             SUPERVISION_METERED_EFFECTS,
             WAVE1_ALLOWED_EFFECTS,
         )
+
+        spike_dir = str(Path(__file__).resolve().parent.parent / "docs/prds/spikes/m")
+        if spike_dir not in sys.path:
+            sys.path.insert(0, spike_dir)
+        import oc_address
 
         self.assertEqual(oc_controller._WAVE1_ALLOWED_EFFECTS, WAVE1_ALLOWED_EFFECTS)
         self.assertEqual(
@@ -1241,6 +1337,138 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             oc_controller._DISPLAY_FORBIDDEN_CODEPOINT_RANGES,
             wf_canonical._FORBIDDEN_CODEPOINT_RANGES,
         )
+        self.assertEqual(
+            oc_controller._DISPLAY_FORBIDDEN_CODEPOINT_RANGES,
+            oc_address._FREE_TEXT_FORBIDDEN_CODEPOINT_RANGES,
+        )
+        self.assertEqual(
+            oc_controller._DISPLAY_BLANK_CODEPOINTS,
+            wf_canonical.CONTRACT_BLANK_CODEPOINTS,
+        )
+        self.assertEqual(
+            oc_controller._DISPLAY_BLANK_CODEPOINTS,
+            oc_address._FREE_TEXT_BLANK_CODEPOINTS,
+        )
+        self.assertEqual(
+            oc_controller._DISPLAY_EMOJI_ZWJ_VS16_BASES,
+            wf_canonical._EMOJI_ZWJ_VS16_BASES,
+        )
+        self.assertEqual(
+            oc_controller._DISPLAY_EMOJI_ZWJ_VS16_BASES,
+            oc_address._FREE_TEXT_EMOJI_ZWJ_VS16_BASES,
+        )
+        self.assertEqual(
+            wf_canonical._EMOJI_ZWJ_VS16_BASES,
+            frozenset({0x26D3, 0x26F9, 0x2764, 0x1F3CB, 0x1F3CC, 0x1F3F3, 0x1F441, 0x1F575}),
+        )
+
+        # Total sanitise set = 32 C0 controls + 6,339 non-C0 code points = 6,371.
+        non_c0_count = sum(hi - lo + 1 for lo, hi in wf_canonical._FORBIDDEN_CODEPOINT_RANGES)
+        self.assertEqual(non_c0_count, 6339)
+        self.assertEqual(non_c0_count + 32, 6371)
+
+        # Direct parity against unchanged unicode-policy.json blank, joiners, and reject lists.
+        policy_path = (
+            Path(__file__).resolve().parent.parent
+            / "apps/dashboard/src/lib/contract/schema/unicode-policy.json"
+        )
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+
+        def _expand(entries: list[dict[str, str]]) -> frozenset[int]:
+            cps: set[int] = set()
+            for entry in entries:
+                lo = int(entry["from"][2:], 16)
+                hi = int(entry["to"][2:], 16)
+                cps.update(range(lo, hi + 1))
+            return frozenset(cps)
+
+        self.assertEqual(_expand(policy["blank"]), wf_canonical.CONTRACT_BLANK_CODEPOINTS)
+        self.assertEqual(_expand(policy["joiners"]), wf_canonical._CONTEXTUAL_JOINERS)
+        json_reject = _expand(policy["reject"])
+        for cp in json_reject:
+            self.assertTrue(oc_address.has_forbidden_control_or_bidi(chr(cp)), hex(cp))
+        # Narrow reject list excludes newly added free-text-only invisibles like U+E0100 and U+2800.
+        self.assertFalse(oc_address.has_forbidden_control_or_bidi("\U000e0100"))
+        self.assertFalse(oc_address.has_forbidden_control_or_bidi("\u2800"))
+
+        # Newly added invisible/format/noncharacter ranges are forbidden across all Python modules.
+        newly_forbidden = (
+            0x034F, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180F,
+            0x2065, 0x206A, 0x206F, 0x2800, 0xFDD0, 0xFDEF,
+            0xFFF0, 0xFFFB, 0xFFFE, 0xFFFF, 0x13430, 0x1343F,
+            0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A,
+            0x1FFFE, 0x1FFFF, 0x2FFFE, 0xE0000, 0xE0100, 0xE01EF, 0xE0FFF,
+            0xEFFFE, 0xFFFFE, 0x10FFFE, 0x10FFFF,
+        )
+        for cp in newly_forbidden:
+            sample = f"ok{chr(cp)}ok"
+            self.assertTrue(oc_controller._has_forbidden_display_char(sample), hex(cp))
+            self.assertTrue(wf_canonical.has_forbidden_text(sample), hex(cp))
+            self.assertTrue(oc_address.has_forbidden_free_text(sample), hex(cp))
+
+        # Visible script signs remain allowed across all Python modules.
+        visible_script_signs = (
+            0x0600, 0x0605, 0x06DD, 0x070F, 0x0890, 0x0891, 0x08E2, 0x110BD, 0x110CD,
+        )
+        for cp in visible_script_signs:
+            sample = f"ok{chr(cp)}ok"
+            self.assertFalse(oc_controller._has_forbidden_display_char(sample), hex(cp))
+            self.assertFalse(wf_canonical.has_forbidden_text(sample), hex(cp))
+            self.assertFalse(oc_address.has_forbidden_free_text(sample), hex(cp))
+
+    def test_display_unicode_contextual_joiner_and_emoji_rules(self):
+        check = oc_controller._has_forbidden_display_char
+        # C0 controls: only LF allowed in display text; NUL, TAB, CR rejected.
+        self.assertFalse(check("line1\nline2"))
+        for bad_c0 in ("\x00", "\t", "\r", "\x1b"):
+            self.assertTrue(check(f"a{bad_c0}b"), repr(bad_c0))
+
+        # Valid contextual joiners, variation selectors, and all 8 closed FE0F+200D bases.
+        valid_samples = [
+            "می\u200cخواهم",
+            "\U0001f468\u200d\U0001f469\u200d\U0001f467",
+            "\u26a0\ufe0f check",
+            "\u2764\ufe0f",
+            "\u26a0\ufe0e",
+            *(
+                f"{chr(base)}\ufe0f\u200d\U0001f308"
+                for base in sorted(oc_controller._DISPLAY_EMOJI_ZWJ_VS16_BASES)
+            ),
+            "\U0001f469\u200d\u2764\ufe0f\u200d\U0001f468",
+        ]
+        for text in valid_samples:
+            self.assertFalse(check(text), repr(text))
+
+        # Rejected misplaced, chained, or disallowed-neighbor joiners and selectors.
+        invalid_samples = [
+            "\u200c",
+            "\u200d",
+            "\ufe0e",
+            "\ufe0f",
+            "a\u200cb",
+            "a\u200db",
+            "a\ufe0eb",
+            "a\ufe0fb",
+            "\u0645\u200c ",
+            " \u200c\u0645",
+            "\ufffd\u200d\U0001f469",
+            "\U0001f468\u200d\ufffd",
+            "\U0001f468\u200d\u00a0",
+            "\U0001f468\u200d\u200d\U0001f469",
+            "\U0001f468\ufe0f\ufe0f",
+            "\u26a0\ufe0e\u200d\U0001f308",
+            "\U0001f3f3\ufe0e\u200d\U0001f308",
+            "\U0001f3f3\ufe0f\u200c\U0001f308",
+            "\u26a0\ufe0f\u200d\U0001f308",
+            "\U0001f3f3\ufe0f\u200d",
+            "\U0001f3f3\ufe0f\u200da",
+            "\U0001f3f3\ufe0f\u200d\ufffd",
+            "\U0001f3f3\ufe0f\u200d\u2800",
+            "\u2800\ufe0f",
+            "\ufffd\ufe0f",
+        ]
+        for text in invalid_samples:
+            self.assertTrue(check(text), repr(text))
 
     def test_wave2b_wave1_rejects_supervision_effect_smuggling(self):
         sample_box = [(1_000, 1_750_000_000_000, 1_000)]

@@ -34,7 +34,7 @@ CONFIG_OVERLAY = (
     "                                 slot_tokens=slot_tokens, proof_hardened=True)\n"
     + CONFIG_SEAM
 )
-STOCK_MODEL_LABEL = "Opal v2"
+STOCK_MODEL_LABEL = "opal-v2"
 PICKER_TITLE = "Select model"
 CONNECT_TITLE = "Connect an integration"
 CLAUDE_ROW = f"{STOCK_MODEL_LABEL} - claude/personal"

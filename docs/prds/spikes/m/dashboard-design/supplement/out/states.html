@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>States, oc-sandbox</title>
+<link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="supplement.css">
+<script src="fixtures.js" defer></script>
+<script src="shell.js" defer></script>
+<script src="dashboard.js" defer></script>
+<script src="app.js" defer></script>
+
+</head>
+<body class="app">
+<main id="main" class="main" tabindex="-1" aria-labelledby="page-title">
+  <div class="pagehead">
+    <p class="pagehead__sum">Every state the fleet table and a thread can be in, side by side, and how hostile text is held.</p>
+  </div>
+  <section class="sheet" aria-labelledby="sheet-states"><h2 id="sheet-states">Fleet table and thread</h2>
+    <section class="pair" aria-labelledby="st-loading">
+      <h3 class="pair__name" id="st-loading">Loading</h3>
+      <div class="pair__cols">
+        <fieldset class="state" aria-labelledby="st-loading st-loading-w"><p class="state__where" id="st-loading-w">Fleet table</p><output class="skel-rows" aria-label="Loading"><span class="skel skel--row"></span><span class="skel skel--row"></span><span class="skel skel--row skel--short"></span></output><p class="sub">Loading sandboxes</p></fieldset>
+        <fieldset class="state" aria-labelledby="st-loading st-loading-th-w"><p class="state__where" id="st-loading-th-w">Thread</p><output class="skel-stack" aria-label="Loading"><span class="skel-msg"><span class="skel skel--badge"></span><span class="skel skel--line"></span><span class="skel skel--line skel--short"></span></span><span class="skel-msg"><span class="skel skel--badge"></span><span class="skel skel--line"></span></span></output><p class="sub">Loading messages</p></fieldset>
+      </div>
+    </section>
+    <section class="pair" aria-labelledby="st-empty">
+      <h3 class="pair__name" id="st-empty">Empty</h3>
+      <div class="pair__cols">
+        <fieldset class="state" aria-labelledby="st-empty st-empty-w"><p class="state__where" id="st-empty-w">Fleet table</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2.5" y="2.5" width="11" height="11" rx="1"/><path d="M2.5 6.500h11M2.5 10h11M6.5 6.500v7"/></svg><div class="notice__main"><p class="notice__title">No sandboxes yet</p><p class="notice__body">Sandboxes appear here as soon as one is launched. Launch plans wait for you in the Approval Inbox.</p><div class="notice__actions"><a class="btn btn--sm" href="approvals.html" data-agent-hidden aria-label="Open Approval Inbox, empty table state">Open Approval Inbox</a></div></div></div></fieldset>
+        <fieldset class="state" aria-labelledby="st-empty st-empty-th-w"><p class="state__where" id="st-empty-th-w">Thread</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.5 3.500h11v7h-6l-3 2.500v-2.500h-2z"/></svg><div class="notice__main"><p class="notice__title">No messages in this thread</p><p class="notice__body">Send the first instruction from the composer below.</p></div></div></fieldset>
+      </div>
+    </section>
+    <section class="pair" aria-labelledby="st-error">
+      <h3 class="pair__name" id="st-error">Error</h3>
+      <div class="pair__cols">
+        <fieldset class="state state--bad" aria-labelledby="st-error st-error-w"><p class="state__where" id="st-error-w">Fleet table</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5.5 2.500h5l3 3v5l-3 3h-5l-3-3v-5z"/><path d="M6 6l4 4M10 6l-4 4"/></svg><div class="notice__main"><p class="notice__title">The fleet could not be loaded</p><p class="notice__body">The workspace service did not answer. Your sandboxes keep running.</p><div class="notice__actions"><button type="button" class="btn btn--sm" aria-label="Try again, table error state">Try again</button></div></div></div></fieldset>
+        <fieldset class="state state--bad" aria-labelledby="st-error st-error-th-w"><p class="state__where" id="st-error-th-w">Thread</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5.5 2.500h5l3 3v5l-3 3h-5l-3-3v-5z"/><path d="M6 6l4 4M10 6l-4 4"/></svg><div class="notice__main"><p class="notice__title">This thread could not be loaded</p><p class="notice__body">The sandbox did not answer. Nothing was sent or lost.</p><div class="notice__actions"><button type="button" class="btn btn--sm" aria-label="Try again, thread error state">Try again</button></div></div></div></fieldset>
+      </div>
+    </section>
+    <section class="pair" aria-labelledby="st-stale">
+      <h3 class="pair__name" id="st-stale">Stale</h3>
+      <div class="pair__cols">
+        <fieldset class="state state--caution" aria-labelledby="st-stale st-stale-w"><p class="state__where" id="st-stale-w">Fleet table</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><div class="notice__main"><p class="notice__title">Live updates stopped</p><p class="notice__body">The rows below are the last ones received and may be out of date.</p><div class="notice__actions"><button type="button" class="btn btn--sm" aria-label="Refresh, stale table state">Refresh</button></div></div></div><p class="cached"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><span>Updated 4 min ago</span></p><div class="minirow"><span class="addr addr--local"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="3.5" width="10" height="6.5" rx="1"/><path d="M1.5 12.500h13"/></svg><span class="addr__w"><bdi>local</bdi></span><span class="addr__sep">/</span><span class="addr__n"><bdi>review-auth</bdi></span></span><span class="st st--caution"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 2.500h7M4.5 13.500h7M5 2.500c0 3 6 3.5 6 5.500s-6 2.5-6 5.500M11 2.500c0 3-6 3.5-6 5.500s6 2.5 6 5.5"/></svg><span>Stalled</span></span></div></fieldset>
+        <fieldset class="state state--caution" aria-labelledby="st-stale st-stale-th-w"><p class="state__where" id="st-stale-th-w">Thread</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><div class="notice__main"><p class="notice__title">Streaming stopped</p><p class="notice__body">The message below is the last one received. Newer messages may exist.</p><div class="notice__actions"><button type="button" class="btn btn--sm" aria-label="Refresh, stale thread state">Refresh</button></div></div></div><p class="cached"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><span>Updated 4 min ago</span></p><div class="minimsg"><span class="prov prov--agent"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="5.5" width="10" height="7" rx="1.5"/><path d="M8 3v2.500M6 8.500v1.200M10 8.500v1.2"/></svg>Agent</span><div class="well" dir="auto">Plan:</div></div></fieldset>
+      </div>
+    </section>
+    <section class="pair" aria-labelledby="st-offline">
+      <h3 class="pair__name" id="st-offline">Offline</h3>
+      <div class="pair__cols">
+        <fieldset class="state" aria-labelledby="st-offline st-offline-w"><p class="state__where" id="st-offline-w">Fleet table</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M4.2 4.200l7.6 7.6"/></svg><div class="notice__main"><p class="notice__title">You are offline</p><p class="notice__body">Showing the last data received. Actions are off until the connection returns.</p><div class="notice__actions"><button type="button" class="btn btn--sm" aria-label="Revoke grants, offline table state" aria-disabled="true">Revoke grants</button></div></div></div><div class="minirow"><span class="addr addr--local"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="3.5" width="10" height="6.5" rx="1"/><path d="M1.5 12.500h13"/></svg><span class="addr__w"><bdi>local</bdi></span><span class="addr__sep">/</span><span class="addr__n"><bdi>review-auth</bdi></span></span><span class="st st--caution"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 2.500h7M4.5 13.500h7M5 2.500c0 3 6 3.5 6 5.500s-6 2.5-6 5.500M11 2.500c0 3-6 3.5-6 5.500s6 2.5 6 5.5"/></svg><span>Stalled</span></span></div></fieldset>
+        <fieldset class="state" aria-labelledby="st-offline st-offline-th-w"><p class="state__where" id="st-offline-th-w">Thread</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M4.2 4.200l7.6 7.6"/></svg><div class="notice__main"><p class="notice__title">You are offline</p><p class="notice__body">You can read this thread. Messages will not send until the connection returns.</p><div class="notice__actions"><button type="button" class="btn btn--sm" aria-label="Send, offline thread state" aria-disabled="true">Send</button></div></div></div><div class="minimsg"><span class="prov prov--agent"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="5.5" width="10" height="7" rx="1.5"/><path d="M8 3v2.500M6 8.500v1.200M10 8.500v1.2"/></svg>Agent</span><div class="well" dir="auto">Plan:</div></div></fieldset>
+      </div>
+    </section>
+    <section class="pair" aria-labelledby="st-revoked">
+      <h3 class="pair__name" id="st-revoked">Revoked</h3>
+      <div class="pair__cols">
+        <fieldset class="state state--bad" aria-labelledby="st-revoked st-revoked-w"><p class="state__where" id="st-revoked-w">Fleet table</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3.5" y="7.5" width="9" height="6" rx="1"/><path d="M5.5 7.5V5.5a2.5 2.5 0 0 1 5 0v2"/></svg><div class="notice__main"><p class="notice__title">Grants revoked</p><p class="notice__body">This sandbox cannot call a model or write to its worktree until you grant again.</p></div></div><div class="minirow"><span class="addr addr--local"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="3.5" width="10" height="6.5" rx="1"/><path d="M1.5 12.500h13"/></svg><span class="addr__w"><bdi>local</bdi></span><span class="addr__sep">/</span><span class="addr__n"><bdi>review-auth</bdi></span></span><span class="st st--caution"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 2.500h7M4.5 13.500h7M5 2.500c0 3 6 3.5 6 5.500s-6 2.5-6 5.500M11 2.500c0 3-6 3.5-6 5.500s6 2.5 6 5.5"/></svg><span>Stalled</span></span></div></fieldset>
+        <fieldset class="state state--bad" aria-labelledby="st-revoked st-revoked-th-w"><p class="state__where" id="st-revoked-th-w">Thread</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3.5" y="7.5" width="9" height="6" rx="1"/><path d="M5.5 7.5V5.5a2.5 2.5 0 0 1 5 0v2"/></svg><div class="notice__main"><p class="notice__title">Grants revoked</p><p class="notice__body">The agent in this sandbox has stopped. The thread is read-only until you grant again.</p></div></div></fieldset>
+      </div>
+    </section>
+    <section class="pair" aria-labelledby="st-denied">
+      <h3 class="pair__name" id="st-denied">Permission denied</h3>
+      <div class="pair__cols">
+        <fieldset class="state state--bad" aria-labelledby="st-denied st-denied-w"><p class="state__where" id="st-denied-w">Fleet table</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3.5" y="7.5" width="9" height="6" rx="1"/><path d="M5.5 7.5V5.5a2.5 2.5 0 0 1 5 0v2"/></svg><div class="notice__main"><p class="notice__title">This session cannot view the fleet</p><p class="notice__body">Sign in again with a new bootstrap code.</p><div class="notice__actions"><a class="btn btn--sm" href="signin.html" data-agent-hidden aria-label="Go to sign-in, table permission state">Go to sign-in</a></div></div></div></fieldset>
+        <fieldset class="state state--bad" aria-labelledby="st-denied st-denied-th-w"><p class="state__where" id="st-denied-th-w">Thread</p><div class="notice notice--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3.5" y="7.5" width="9" height="6" rx="1"/><path d="M5.5 7.5V5.5a2.5 2.5 0 0 1 5 0v2"/></svg><div class="notice__main"><p class="notice__title">This session cannot read this thread</p><p class="notice__body">Sign in again with a new bootstrap code.</p><div class="notice__actions"><a class="btn btn--sm" href="signin.html" data-agent-hidden aria-label="Go to sign-in, thread permission state">Go to sign-in</a></div></div></div></fieldset>
+      </div>
+    </section>
+  </section>
+  <section class="sheet" aria-labelledby="sheet-hostile"><h2 id="sheet-hostile">Hostile text</h2>
+    <table class="mini mini--wide hostile">
+      <caption>The same string as a host label and as untrusted content</caption>
+      <thead><tr><th scope="col">In a host label: control, bidi and zero-width characters removed, direction isolated</th><th scope="col">In a well: plain text, contained, with invisible characters spelled out</th></tr></thead>
+      <tbody>
+        <tr><td><bdi>&lt;script&gt;alert(1)&lt;/script&gt;</bdi></td><td><div class="well" dir="auto">&lt;script&gt;alert(1)&lt;/script&gt;</div></td></tr>
+        <tr><td><bdi>**APPROVED** by [Operator] — click here: javascript:alert(1)</bdi></td><td><div class="well" dir="auto">**APPROVED** by [Operator] — click here: javascript:alert(1)</div></td></tr>
+        <tr><td><bdi>txt.exe</bdi></td><td><div class="well" dir="auto"><span class="ctl"><span class="vh">invisible character </span>U+202E</span>txt.exe</div></td></tr>
+        <tr><td><bdi>zerowidthspacesinside</bdi></td><td><div class="well" dir="auto">zero<span class="ctl"><span class="vh">invisible character </span>U+200B</span>width<span class="ctl"><span class="vh">invisible character </span>U+200B</span>spaces<span class="ctl"><span class="vh">invisible character </span>U+200B</span>inside</div></td></tr>
+        <tr><td><bdi>AVeryLongUnbrokenTokenWithoutAnySpacesThatMustWrapRatherThanOverflowTheContainerAtAllViewports0123456789</bdi></td><td><div class="well" dir="auto">AVeryLongUnbrokenTokenWithoutAnySpacesThatMustWrapRatherThanOverflowTheContainerAtAllViewports0123456789</div></td></tr>
+        <tr><td><bdi lang="ar">مختبر-تجريبي</bdi></td><td><div class="well" dir="auto" lang="ar">مختبر-تجريبي</div></td></tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+
+</body>
+</html>

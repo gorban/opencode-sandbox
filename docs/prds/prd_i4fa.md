@@ -20,20 +20,19 @@ configuration and policy. One provider can reach this milestone while the others
    instance. Start no relay for excluded instances. Abort on uncertain publication or revocation
    that affects this launch.
    Refuse explicit selection of an excluded instance without fallback. In a default launch, show
-   eligible discovery rows in the stock picker. An ordinary launch aborts if the discovery
-   catalog is empty. Discovery carries no dispatch authority.
-2. Project a discovery row for each eligible `(scoped_provider_id, upstream_model_id)` pair.
+   the rows of every eligible instance in the stock picker. An ordinary launch aborts if the
+   catalog is empty. A row's display data carries no dispatch authority.
+2. Project a row for each eligible `(scoped_provider_id, upstream_model_id)` pair.
    Present the model name first, then the configured instance label. Show version distinctions,
    use `kind/label` when labels collide, and retain the instance's billing disclosure. Take
    labels, collision disambiguation, and billing disclosures from trusted host configuration
    and policy. Bound and sanitize display names obtained from providers. Display data carries
    no routing authority. If a saved model is unavailable, report the reason and wait for a
    new eligible selection before inference.
-3. Launch admission authorizes a guarded discovery-only stock frontend with a fresh proposal
-   epoch and no provider grants, bearers or listeners. Retire it under custody after trusted
-   submission and before the first executable generation. Each executable generation in the
-   ordinary text slice has one executable row and one single-use prepared grant. Follow the first-write rules
-   below to authorize that route. Before provider dispatch and continuation, the broker
+3. Launch admission opens every eligible instance together, each with its own broker, relay,
+   grant, worker token, reasoning vault and usage record, under the launch's SELinux level. The [direct picker switch](prd_i4f.md#same-worker-provider-switching) chooses among
+   them for each message. Fixed live proofs open one executable row with one single-use prepared
+   grant and follow the first-write rules below. Before provider dispatch and continuation, the broker
    rechecks the exact instance, upstream model, placement and job incarnation, selection epoch,
    credential generation, lease, auth mode, billing policy, and applicable exposure authority. Hold native
    provider state, keyring, provider executable, and provider protocol on the trusted host.
@@ -89,37 +88,23 @@ configuration and policy. One provider can reach this milestone while the others
   on uncertain delivery. Refuse title, restore, summary, compaction, retry and other automatic
   requests before and after the approved turn.
 - For ordinary launches, the [protected standing approval](#standing-approval-for-named-subscription-profiles)
-  authorizes the qualified subscription scope at workstation setup. A stock picker event can
-  propose an eligible scoped row. It cannot authorize text, retire a generation or alter
-  exposure. The workstation owner independently displays the exact route and attests the
-  actual operator submission in a clean foreground input boundary. No per-launch CLI
-  confirmation is required. Follow the
-  [ordinary GPT and Gemini walkthrough](spikes/i4f/ordinary-dual-provider/WALKTHROUGH.md)
-  for PTY isolation, input transitions, same-target new conversations and the job-level
-  socket guarantee.
-- In Phase 1 only a valid independently attested new-conversation submission can trigger
-  replacement. Retire the old selection under the dispatch fence and stop writes and
-  continuations. Require exact teardown, quiescence and durable custody release across providers
-  before replacement. A durable exposure hold can remain after verified retirement. Require
-  independent evidence that the new target is outside the held scope before dispatch. Start a
-  fresh launch with newer epoch under the original placement and narrowing. Require durable custody,
-  release of lifecycle locks before prepared authority and verified empty frontend state.
-  Inspect the exact first body before reserving or sending. Reject prior messages, summaries,
-  session or response references, continuation markers, reasoning, tools and altered text
-  with zero provider bytes. For native lowering, independently verify the final wire envelope
-  and route for every attempt. A frontend restart or picker event alone cannot attest
-  freshness. [The #131 stock switch probe](https://github.com/gorban/opencode-sandbox/pull/131)
-  observed earlier transcript material reaching another route even after a controlled restart.
-  Keep a failed replacement closed after retirement. Same-worker changes require separate
-  review and equivalent context and epoch isolation.
+  authorizes the qualified subscription scope at workstation setup. Within it, choosing a row in
+  the stock picker and sending a message is enough, with no per-launch or per-switch
+  confirmation. The [direct picker switch](prd_i4f.md#same-worker-provider-switching) replaces
+  the earlier Phase 1 rule of workstation submission, replacement launch and empty history.
+  A switch cannot add an instance, raise a limit, change exposure, use an unqualified or held
+  instance, or bypass billing, placement or tool gates. Paid API-key routes keep their separate
+  explicit authorization. For native routes, independently verify the final wire envelope, model
+  and route for every attempt.
 - [ ] Obtain security and general design review before implementing configured first inference
-  and Phase 1 replacement. Independently measure the fake-pair stock picker, submission and
-  first request on pinned Full and Mini. Test separate discovery and prepared authority,
-  forged and queued proposals, exact short text, cancellation and competing job streams.
-  Require zero inference from selection, model discovery, startup, title, restore or other
-  automatic activity. An eligible saved row may preselect a proposal. Then prove successive
-  authorized fresh conversations under one foreground command, with exact route attribution
-  and independently checked emitted bodies.
+  and the direct picker switch. Independently measure the fake-pair stock picker and first
+  request on pinned Full and Mini. Test cancellation, competing job streams, and requests that
+  name another instance's model or use its token.
+  Require zero inference from selection, model discovery, startup and restore. OpenCode's title,
+  summary and compaction requests and its retries go only to the chosen instance and count
+  against its limits like a message. An eligible saved row may be preselected. Then prove A → B → A in one
+  conversation and fresh conversations under one foreground command, with exact route
+  attribution and independently checked emitted bodies.
   - [*] **Codex · fake-pair stock measurement** — review the
     [narrow synthetic measurement walkthrough](spikes/i4f/ordinary-dual-provider/FAKE_PAIR_MEASUREMENT_GATE1.md)
     before writing the probe. Keep public wiring, live provider qualification, and Human review open.
@@ -160,15 +145,17 @@ configuration and policy. One provider can reach this milestone while the others
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
-  serialization at each physical write. Keep synthetic feasibility on isolated fixture stores.
+  serialization at each physical write. Its discovery-only and replacement steps are superseded
+  by the direct picker switch. Keep synthetic feasibility on isolated fixture stores.
 - [ ] Keep the saved-row and second-send denials specific to fixed proofs. Test an attempt to
   select a saved row in place of the authorized fixed tuple and test a second send after the
   one-use latch. Both submit zero bytes. In either mode, require zero bytes for a different
-  model or the other instance's valid token. For Phase 1, test rerun with stored transcript,
-  reinserted reasoning or continuation, altered first request after attestation, placement or
-  provider scope widening, and old-epoch replay after A → B → A. Confirm a clean replacement
-  succeeds within the original narrowing and that a canceled change leaves the old binding
-  intact when retirement has yet to commit.
+  model or the other instance's valid token. Earlier conversation text may follow
+  a switch. Remove another instance's reasoning, encrypted content, signatures and response
+  identifiers from that history before sending. Refuse with zero bytes another instance's token,
+  model or continuation reference, and never resolve another instance's vault handle. Test this
+  between two instances of one provider as well as across providers. Test that a launch cannot
+  widen its placement or `--provider` narrowing.
 
 ### Standing approval for named subscription profiles
 
@@ -196,8 +183,7 @@ configuration and policy. One provider can reach this milestone while the others
   the bare named Full launch. Verify the real foreground owner, registry lineages, and placement
   policy under the existing fences, then test admission and cancellation through the public launcher.
 - [ ] Extend the protected workstation transaction before ordinary launch wiring. Use it
-  for all ordinary routes, including initial, bare/default, named and Phase 1 replacement
-  launches. At attended publication, disclose the proposed scope and bind the effective
+  for all ordinary routes, including initial, bare/default and named launches. At attended publication, disclose the proposed scope and bind the effective
   trusted config revision, stable instance ID, independently verified account and
   credential lineage/generation, exact model IDs, placement, billing terms and exposure
   authority. For named sets also bind the exact config and declaration digests and selected
@@ -241,17 +227,47 @@ enforced. Claim a monetary cap only when independently verified for the exact up
   Route-specific gates may impose narrower eligibility. The [Google live gate](spikes/i4f/google-live-route/WALKTHROUGH.md#live-gates)
   requires independent subscription billing and usage evidence, enforceable bounds, no overage
   and no paid fallback. For Google, even explicit unknown-risk consent cannot authorize an
-  unverified handoff or replace authoritative terminal usage. Preserve a hold on ambiguity.
+  unverified handoff or replace authoritative terminal usage. On a Google route whose host
+  forwarder independently enforces a single upstream inference call (`max_delegated_attempts = 1`
+  via HTTP 403 exit gate), a strict text-only body size cap (`<= 512 KiB`), and an explicit
+  `maxOutputTokens` cap (`<= 65,535`, comparing `candidatesTokenCount + thoughtsTokenCount` against
+  `65,535`), ordinary aborts and transport errors follow the shared permanent worst-case charge
+  rule without holding the instance, while overage, three consecutive completed responses missing
+  authoritative `usageMetadata`, billing changes, or damaged accounting records still trigger an
+  instance hold (persisting durable account-scoped `ordinary-hold.json` cleared only by attended
+  `oc-sandbox google recover-hold <label>`). Any unmetered Google route preserves a hold on
+  ambiguity.
 - [ ] Before first write or native handoff, atomically recheck policy and exposure and reserve
-  the worst-case amount in each enforced unit in protected durable state. Count attempted
-  upstream handoffs against applicable limits and persist the may-have-sent transition before
-  dispatch. Account for known request multiplication in the approved limits wherever the
+  the worst-case amount in each enforced unit (in trusted host memory for per-launch bounds, and
+  in protected durable state before first upstream byte whenever a cross-launch or windowed bound
+  is promised). If any record a limit depends on cannot be written, refuse the next send. Count
+  attempted upstream handoffs against applicable limits and persist the may-have-sent transition
+  before dispatch. Account for known request multiplication in the approved limits wherever the
   broker promises to constrain it. Refuse when a required bound is unavailable or exhausted.
-  Settle against authoritative request-bound usage. Persist the full unresolved reservation
-  and an exposure hold on ambiguous submission, usage, overage, crash or publication failure.
-  Policy edits, restart, disconnect, failover, route change and window rollover cannot clear
-  uncertainty or enable replay. Use the [shared exposure recovery rules](#shared-scope-exposure-foundation)
-  and the [first-write accounting model](prd_m1.md#time-decay-unknown-lattice-pre-dispatch-admission-and-atomic-paidfallbackgrant-accounting).
+  Settle against authoritative request-bound usage when verified and within the reserved worst-case
+  bound (never refunding the request count). On proven metered, bounded routes (currently OpenAI's
+  interactive broker and PR 1b's metered, bounded Google text-only broker; PR L1 enforces per-launch
+  limits and PR L2 + PR 1b persist durable account-scoped `ordinary-hold.json` + pre-write
+  `pending-send.json` with attended `oc-sandbox {openai|google} recover-hold <label>` recovery
+  surviving relaunch, disconnect, and reconnect), an ambiguous submission caused by live user
+  cancellation (Esc), worker disconnect, or timeout after pre-write commit is never retried or
+  refunded: record the operation as permanently charged at its full reserved worst-case request
+  (and, where enforced, usage) amounts, record the charge without corrupting the active TUI, and
+  allow subsequent messages while remaining limits suffice and no hold applies; abrupt host crash
+  (`SIGKILL`, OOM, power loss) between pre-write `fsync` and settlement promotes the unsettled
+  `pending-send.json` entry to `unsettled_crash_hold` on the next preflight or write. An upstream
+  completed answer missing readable usage (without worker disconnect) is charged at worst case,
+  recorded on the first occurrence, and holds that account after 3 consecutive occurrences. Routes
+  without proven per-write metering or worst-case bounds (including unmetered `agy`/Google routes
+  lacking proven per-write metering and persisted `account_hold_key`, and native Claude) preserve a
+  hold on ambiguity. Persist a durable ordinary/exposure hold on a billing change or unverified
+  required billing state, observed overage (`actual > reserved` or unapproved charges), 3
+  consecutive missing-usage completions, abrupt host crash with unsettled `pending-send.json`, or
+  a damaged, untrusted, or unconfirmed required accounting record. Policy edits, restart,
+  disconnect, failover, route change and window rollover cannot clear an exposure hold or enable
+  replay, and cannot refund charged worst-case debits within an active window. Use the
+  [shared exposure recovery rules](#shared-scope-exposure-foundation) and the
+  [first-write accounting model](prd_m1.md#time-decay-unknown-lattice-pre-dispatch-admission-and-atomic-paidfallbackgrant-accounting).
   Before wiring I4 subscription routes into M1, require the I4 billing gate and durable
   reservation before every upstream quota refresh, reset-elapsed canary and M1 dispatch
   in that scope. Quota eligibility or the absence of a `PaidFallbackGrant` cannot bypass
@@ -265,12 +281,17 @@ enforced. Claim a monetary cap only when independently verified for the exact up
   M1 dispatch without a `PaidFallbackGrant`, quota refresh and the first reset-elapsed canary. Require zero
   submissions under stale no-credit approval or unaccepted unknown charging and verify
   each eligible path with exact current consent and a durable reservation within bounds.
-  Test missing or exhausted local limits, concurrent reservation contention,
-  missing usage, a native retry producing multiple upstream attempts, uncertain first writes
-  and recovery after restart. Require zero new dispatch while a hold applies. Release or
-  settle held reservations only on independent, verified evidence of no submission or of
-  actual attributable usage and resolution of any overage. The worker cannot recover or
-  acknowledge the hold.
+  Test missing or exhausted local limits, concurrent reservation contention, Esc/disconnect/timeout
+  after write start, 3 consecutive completed-without-usage turns, post-`completed` overage, a
+  native retry producing multiple upstream attempts, uncertain first writes, and restart
+  persistence for windowed limits. Verify that uncertain sends on proven metered, bounded routes
+  permanently debit full worst-case request and usage amounts without retry, refund, or hold and
+  permit subsequent turns while remaining limits hold (refusing with zero bytes once exhausted).
+  Require zero new dispatch while a hold applies (durable per-account `ordinary-hold.json`
+  surviving restart, disconnect, reconnect, and window rollover in PR L2, archived on attended
+  `oc-sandbox <provider> recover-hold <label>`). Release or settle held reservations only on
+  independent, verified evidence of no submission or of actual attributable usage and resolution
+  of any overage. The worker cannot recover or acknowledge the hold.
 
 ### Provider qualification before live dispatch
 
@@ -306,9 +327,13 @@ contention, interruption, stale and partial publications, and exact settlement.
   of shared enforcement across existing and named sends.
 - [ ] Before wiring, define attended recovery under the canonical lock and writer fence for a
   proven unsent claim, a settled overage, an interrupted journal and anchor publication, and a
-  full journal. Require independent evidence before releasing an unresolved claim. Keep ambiguous
-  writes held, preserve the old anchor and evidence when reconciling or rotating, and verify that
-  prior operations cannot replay after recovery.
+  full journal. Require independent evidence before releasing an unresolved claim. Record ordinary
+  ambiguous writes on proven metered, bounded routes as permanently charged worst-case debits
+  without a hold; keep exposure holds for billing changes, overage, 3 consecutive missing-usage
+  completions, interrupted or corrupt journal/anchor publication, full journals, and unproved or
+  unmetered routes (including `agy`, Google, and native Claude). Preserve the old anchor and
+  evidence when reconciling or rotating, and verify that prior operations cannot replay after
+  recovery.
 - [ ] Set and enforce a deadline for the first write while the canonical lock is held. Test that
   a stalled writer cannot hold other scopes past that bound. Review the ledger interface used
   by the scoped journal before enabling both writers on the same scope.

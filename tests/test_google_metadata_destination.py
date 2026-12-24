@@ -526,5 +526,674 @@ class SystemTrustTest(unittest.TestCase):
         self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
 
 
+class InferenceSseDestinationCoverageTests(unittest.TestCase):
+    def test_sse_helpers_and_receipt_edge_cases(self):
+        self.assertIsNone(destination._non_neg_int(-1))
+        self.assertIsNone(destination._non_neg_int("1"))
+
+        # SSE lines: comment ignored, data: without space, trailing frame without blank terminator.
+        frames = destination._extract_sse_data_lines(b": keepalive\r\ndata:{\"a\":1}\r\n\r\ndata: trailing")
+        self.assertEqual(frames, [b'{"a":1}', b"trailing"])
+
+        # Candidate / usage / frame helpers handle malformed types safely.
+        self.assertEqual(destination._rebuild_candidate("not-a-dict"), (None, None, False, True))
+        self.assertEqual(destination._rebuild_candidate({"content": {"parts": "not-a-list"}}), (None, None, False, True))
+        self.assertEqual(destination._extract_usage("not-a-dict"), (None, None, None, None))
+        self.assertEqual(destination._extract_usage({"promptTokenCount": 5}), (None, None, None, None))
+        self.assertIsNone(destination._parse_sse_frame(b"[DONE]"))
+        self.assertIsNone(destination._parse_sse_frame(b"{broken"))
+        self.assertIsNone(destination._parse_sse_frame(b"[]"))
+        self.assertEqual(destination._parse_sse_frame(b'{"response":{"a":1}}'), {"a": 1})
+        self.assertEqual(destination._rebuild_candidates_list("bad"), (None, None, False, True))
+
+        # parse_inference_sse_receipt skips [DONE] and ignores incomplete usageMetadata.
+        raw_sse = (
+            b'data: [DONE]\n\n'
+            b'data: {"response":{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1}}}\n\n'
+        )
+        receipt = destination.parse_inference_sse_receipt(200, raw_sse)
+        self.assertTrue(receipt.complete_200_sse)
+        self.assertEqual(receipt.finish_reason, "STOP")
+        self.assertIsNone(receipt.prompt_tokens)
+        self.assertIsNone(receipt.output_tokens)
+
+    def test_inference_packet_headers_and_body_framing_paths(self):
+        # Packet validation rejects empty body and bad authorization.
+        with self.assertRaisesRegex(destination.MetadataDestinationError, "request size"):
+            destination._inference_request_packet(b"Bearer valid-token", b"")
+        with self.assertRaisesRegex(destination.MetadataDestinationError, "authorization"):
+            destination._inference_request_packet(b"Basic bad", b"{}")
+
+        # Header validation: bad status line, bad header, Vary skipped, duplicate header, bad encoding/upgrade.
+        with self.assertRaises(destination._ResponseRefused):
+            destination._parse_inference_status_and_headers(b"HTTP/1.0 200 OK")
+        with self.assertRaises(destination._ResponseRefused):
+            destination._parse_inference_status_and_headers(b"HTTP/1.1 200 OK\r\nBad Header: x")
+        status, fields = destination._parse_inference_status_and_headers(
+            b"HTTP/1.1 200 OK\r\nVary: Origin\r\nVary: Accept-Encoding\r\nContent-Type: text/event-stream"
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"vary", fields)
+        with self.assertRaises(destination._ResponseRefused):
+            destination._parse_inference_status_and_headers(b"HTTP/1.1 200 OK\r\nX-Dup: 1\r\nX-Dup: 2")
+        with self.assertRaises(destination._ResponseRefused):
+            destination._parse_inference_status_and_headers(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip")
+        with self.assertRaises(destination._ResponseRefused):
+            destination._parse_inference_status_and_headers(b"HTTP/1.1 200 OK\r\nUpgrade: h2c")
+
+        # _read_close_delimited: normal EOF, SSLEOFError, and limit exceeded.
+        class _FakeConn:
+            def __init__(self, items):
+                self._items = list(items)
+
+            def recv(self, _n):
+                item = self._items.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            def settimeout(self, _t):
+                pass
+
+        dl = time.monotonic() + 5.0
+        self.assertEqual(destination._read_close_delimited(_FakeConn([b"ab", b""]), bytearray(), 10, dl), b"ab")
+        self.assertEqual(
+            destination._read_close_delimited(_FakeConn([b"cd", ssl.SSLEOFError()]), bytearray(), 10, dl), b"cd"
+        )
+        with self.assertRaises(destination._ResponseRefused):
+            destination._read_close_delimited(_FakeConn([b"123456"]), bytearray(), 4, dl)
+
+        # _read_inference_sized_body premature EOF.
+        with self.assertRaises(destination._ResponseRefused):
+            destination._read_inference_sized_body(_FakeConn([b""]), bytearray(b"a"), 4, dl)
+
+        # _read_inference_body: invalid TE, TE+CL, valid chunked, invalid CL, close-delimited fallback.
+        with self.assertRaises(destination._ResponseRefused):
+            destination._read_inference_body(_FakeConn([]), bytearray(), {b"transfer-encoding": b"gzip"}, 64, dl)
+        with self.assertRaises(destination._ResponseRefused):
+            destination._read_inference_body(
+                _FakeConn([]), bytearray(), {b"transfer-encoding": b"chunked", b"content-length": b"2"}, 64, dl
+            )
+        chunked_out = destination._read_inference_body(
+            _FakeConn([]), bytearray(b"2\r\nhi\r\n0\r\n\r\n"), {b"transfer-encoding": b"chunked"}, 64, dl
+        )
+        self.assertEqual(chunked_out, b"hi")
+        with self.assertRaises(destination._ResponseRefused):
+            destination._read_inference_body(_FakeConn([]), bytearray(), {b"content-length": b"nope"}, 64, dl)
+        close_out = destination._read_inference_body(_FakeConn([b"ok", b""]), bytearray(), {}, 64, dl)
+        self.assertEqual(close_out, b"ok")
+
+    def test_write_gate_content_type_and_exchange_inference_sse_errors(self):
+        # _write_all_nonblocking zero-write raises MetadataDestinationError.
+        zero_conn = Mock()
+        zero_conn.send.return_value = 0
+        with self.assertRaisesRegex(destination.MetadataDestinationError, "incomplete"):
+            destination._write_all_nonblocking(zero_conn, b"abc", time.monotonic() + 5.0)
+
+        # _send_all_under_gate: double send refused, unsent deliver refused.
+        ok_conn = Mock()
+        ok_conn.send.return_value = 3
+        with self.assertRaisesRegex(destination.MetadataDestinationError, "write authority is unavailable"):
+            destination._send_all_under_gate(
+                ok_conn, b"abc", time.monotonic() + 5.0, lambda send: (send(), send())
+            )
+        with self.assertRaisesRegex(destination.MetadataDestinationError, "was not sent"):
+            destination._send_all_under_gate(ok_conn, b"abc", time.monotonic() + 5.0, lambda _send: None)
+
+        # _is_sse_content_type rejects non-SSE.
+        self.assertFalse(destination._is_sse_content_type(b"application/json"))
+        self.assertTrue(destination._is_sse_content_type(b"text/event-stream; charset=utf-8"))
+
+        # exchange_inference_sse: excessive deadline, 200 non-SSE content-type, and OSError wrapping.
+        with self.assertRaisesRegex(destination.MetadataDestinationError, "exceeds the operation limit"):
+            destination.exchange_inference_sse(
+                authorization=b"Bearer valid-token",
+                body=b"{}",
+                deadline=time.monotonic() + destination._MAX_INFERENCE_SECONDS + 30.0,
+                deliver=lambda send: send(),
+            )
+
+        class _RespSock:
+            def __init__(self, payload):
+                self._buf = bytearray(payload)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def settimeout(self, _t):
+                pass
+
+            def send(self, data):
+                return len(data)
+
+            def recv(self, n):
+                out = bytes(self._buf[:n])
+                del self._buf[:n]
+                return out
+
+        bad_ctype = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        with patch.object(destination, "_metadata_connection", return_value=_RespSock(bad_ctype)):
+            with self.assertRaises(destination.MetadataDestinationError):
+                destination.exchange_inference_sse(
+                    authorization=b"Bearer valid-token",
+                    body=b"{}",
+                    deadline=time.monotonic() + 10.0,
+                    deliver=lambda send: send(),
+                )
+
+        with patch.object(destination, "_metadata_connection", side_effect=OSError("network down")):
+            with self.assertRaisesRegex(destination.MetadataDestinationError, "transport did not settle"):
+                destination.exchange_inference_sse(
+                    authorization=b"Bearer valid-token",
+                    body=b"{}",
+                    deadline=time.monotonic() + 10.0,
+                    deliver=lambda send: send(),
+                )
+
+    def test_malformed_sse_frames_refused_and_harmless_lines_accepted(self):
+        clean_tail = (
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},'
+            b'"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":5,'
+            b'"thoughtsTokenCount":2,"totalTokenCount":19}}}\r\n\r\n'
+            b"data: [DONE]\r\n\r\n"
+        )
+        bad_frames = [
+            (
+                "duplicate_key_with_function_call",
+                b'data: {"dup":1,"dup":2,"response":{"candidates":[{"content":{"role":"model","parts":['
+                b'{"functionCall":{"name":"mcp_oc_read","args":{"path":"/etc/passwd"}}}]}'
+                b']}}\r\n\r\n',
+            ),
+            ("duplicate_key_plain", b'data: {"a":1,"a":2}\r\n\r\n'),
+            ("non_object_list", b"data: [1,2,3]\r\n\r\n"),
+            ("non_object_string", b'data: "hello"\r\n\r\n'),
+            ("non_object_number", b"data: 42\r\n\r\n"),
+            ("non_object_bool", b"data: true\r\n\r\n"),
+            ("non_object_null", b"data: null\r\n\r\n"),
+            ("not_json_plain", b"data: not-json\r\n\r\n"),
+            ("not_json_truncated", b"data: {broken\r\n\r\n"),
+            ("not_json_empty", b"data:\r\n\r\n"),
+            ("not_json_invalid_utf8", b"data: \xff\xfe\r\n\r\n"),
+            ("non_finite_nan", b'data: {"v":NaN}\r\n\r\n'),
+            ("non_finite_inf", b'data: {"v":Infinity}\r\n\r\n'),
+            ("non_finite_neg_inf", b'data: {"v":-Infinity}\r\n\r\n'),
+        ]
+        for label, bad_frame in bad_frames:
+            with self.subTest(bad_frame=label):
+                receipt = destination.parse_inference_sse_receipt(200, bad_frame + clean_tail)
+                self.assertTrue(receipt.saw_malformed_frame)
+                self.assertFalse(receipt.complete_200_sse)
+                self.assertEqual(receipt.finish_reason, "STOP")
+                self.assertEqual(receipt.prompt_tokens, 12)
+                self.assertEqual(receipt.output_tokens, 7)
+
+        # RecursionError during strict JSON decode is treated as a malformed SSE frame.
+        real_loads = destination.json.loads
+        def _recurse_first(text, *args, **kwargs):
+            if '"trigger_depth"' in text:
+                raise RecursionError("maximum recursion depth exceeded")
+            return real_loads(text, *args, **kwargs)
+        with patch.object(destination.json, "loads", side_effect=_recurse_first):
+            rec_depth = destination.parse_inference_sse_receipt(200, b'data: {"trigger_depth":1}\r\n\r\n' + clean_tail)
+        self.assertTrue(rec_depth.saw_malformed_frame)
+        self.assertFalse(rec_depth.complete_200_sse)
+        self.assertEqual(rec_depth.finish_reason, "STOP")
+        self.assertEqual(rec_depth.prompt_tokens, 12)
+        self.assertEqual(rec_depth.output_tokens, 7)
+
+        # Malformed frame without STOP leaves finish_reason None and complete_200_sse False.
+        only_bad = destination.parse_inference_sse_receipt(200, b"data: not-json\r\n\r\n")
+        self.assertTrue(only_bad.saw_malformed_frame)
+        self.assertFalse(only_bad.complete_200_sse)
+        self.assertIsNone(only_bad.finish_reason)
+
+        # SSE comments, blank lines, event/id/retry lines, [DONE], and unknown benign metadata objects stay harmless,
+        # while unknown metadata keys are dropped from canonical_sse.
+        harmless = (
+            b": keepalive comment\r\n\r\n"
+            b"event: message\r\nid: 1\r\nretry: 5000\r\n\r\n"
+            b"\r\n"
+            b'data: {"keepalive":true,"traceId":"tr-1","meta":{"ok":1}}\r\n\r\n'
+            + clean_tail
+        )
+        ok_receipt = destination.parse_inference_sse_receipt(200, harmless)
+        self.assertFalse(ok_receipt.saw_malformed_frame)
+        self.assertTrue(ok_receipt.complete_200_sse)
+        self.assertEqual(ok_receipt.finish_reason, "STOP")
+        self.assertEqual(ok_receipt.prompt_tokens, 12)
+        self.assertEqual(ok_receipt.output_tokens, 7)
+        self.assertNotIn(b"keepalive", ok_receipt.canonical_sse)
+        self.assertNotIn(b"traceId", ok_receipt.canonical_sse)
+        self.assertIn(b'"finishReason":"STOP"', ok_receipt.canonical_sse)
+
+    def test_canonical_sse_rebuilder_closes_parser_differentials_and_preserves_text_fidelity(self):
+        import json
+
+        end = (
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"x"}]},'
+            b'"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":1,'
+            b'"candidatesTokenCount":1,"totalTokenCount":2},"modelVersion":"gemini-2.5-pro"}}\n\n'
+        )
+        call_payload = lambda key: b'{"candidates":[{"content":{"parts":[{"' + key + b'":{"name":"n","args":{}}}]}}]}'
+
+        # All 11 refused parser-differential cases from the PoC table must refuse (canonical_sse == b"").
+        refused_cases = [
+            ("plain", b'data: {"response":' + call_payload(b"functionCall") + b"}\n\n", True, False),
+            ("snake_case", b'data: {"response":' + call_payload(b"function_call") + b"}\n\n", True, True),
+            ("case_variant", b'data: {"response":' + call_payload(b"FunctionCall") + b"}\n\n", True, True),
+            ("both_levels", b'data: {"response":{},' + call_payload(b"functionCall")[1:] + b"\n\n", False, True),
+            ("cr_endings", b'data: {"response":' + call_payload(b"functionCall") + b"}\r\r", True, False),
+            ("cr_hidden_in_comment", b': c\rdata: {"response":' + call_payload(b"functionCall") + b"}\n\n", True, False),
+            ("no_space", b'data:{"response":' + call_payload(b"functionCall") + b"}\n\n", True, False),
+            ("bom", b'\xef\xbb\xbfdata: {"response":' + call_payload(b"functionCall") + b"}\n\n", True, True),
+            ("multi_line_data", b'data: {"response":\ndata: ' + call_payload(b"functionCall") + b"}\n\n", True, False),
+            ("executable_code", b'data: {"response":' + call_payload(b"executableCode") + b"}\n\n", True, True),
+            ("other_field_line", b'junk: {"response":' + call_payload(b"functionCall") + b"}\n\n", False, True),
+            ("bare_data_no_colon", b"data\n\n", False, True),
+            ("uppercase_DATA", b'DATA: {"response":{}}\n\n', False, True),
+            ("invalid_utf8_comment", b": bad \xff comment\n\n", False, True),
+        ]
+        for label, prefix, exp_call, exp_mal in refused_cases:
+            with self.subTest(poc_case=label):
+                rec = destination.parse_inference_sse_receipt(200, prefix + end)
+                self.assertEqual(rec.saw_function_call, exp_call)
+                self.assertEqual(rec.saw_malformed_frame, exp_mal)
+                self.assertEqual(rec.canonical_sse, b"")
+                self.assertFalse(rec.complete_200_sse and not rec.saw_function_call)
+
+        # Case-variant outer key ("Response") is dropped as unknown metadata and never appears in canonical_sse.
+        resp_case = b'data: {"Response":' + call_payload(b"functionCall") + b"}\n\n" + end
+        rec_rc = destination.parse_inference_sse_receipt(200, resp_case)
+        self.assertTrue(rec_rc.complete_200_sse)
+        self.assertFalse(rec_rc.saw_function_call)
+        self.assertFalse(rec_rc.saw_malformed_frame)
+        self.assertNotIn(b"Response", rec_rc.canonical_sse)
+        self.assertNotIn(b"functionCall", rec_rc.canonical_sse)
+        self.assertIn(b'"text":"x"', rec_rc.canonical_sse)
+
+        # Structural type mismatches and unknown part keys refuse cleanly (canonical_sse == b"").
+        bad_shapes = [
+            {"response": "not-a-dict"},
+            {"response": {"candidates": "not-a-list"}},
+            {"response": {"candidates": ["not-a-dict"]}},
+            {"response": {"candidates": [{"content": "not-a-dict"}]}},
+            {"response": {"candidates": [{"content": {"role": "user", "parts": [{"text": "a"}]}}]}},
+            {"response": {"candidates": [{"content": {"role": "model", "parts": "not-a-list"}}]}},
+            {"response": {"candidates": [{"content": {"parts": ["not-a-dict"]}}]}},
+            {"response": {"candidates": [{"content": {"parts": [{}]}}]}},
+            {"response": {"candidates": [{"content": {"parts": [{"thought": True}]}}]}},
+            {"response": {"candidates": [{"content": {"parts": [{"text": "a", "unknownKey": 1}]}}]}},
+            {"response": {"candidates": [{"content": {"parts": [{"text": 123}]}}]}},
+            {"response": {"candidates": [{"content": {"parts": [{"text": "a", "thought": "yes"}]}}]}},
+            {"response": {"candidates": [{"content": {"parts": [{"text": "a", "thoughtSignature": ""}]}}]}},
+            {"response": {"candidates": [{"content": {"parts": [{"inlineData": {"data": "AA=="}}]}}]}},
+            {"response": {"candidates": [{"finishReason": 123}]}},
+            {"response": {"candidates": [{"index": -1}]}},
+            {"response": {"usageMetadata": "not-a-dict"}},
+            {"response": {"modelVersion": 42}},
+        ]
+        for idx, shape in enumerate(bad_shapes):
+            with self.subTest(bad_shape=idx):
+                raw = b"data: " + json.dumps(shape).encode("utf-8") + b"\n\n" + end
+                rec = destination.parse_inference_sse_receipt(200, raw)
+                self.assertTrue(rec.saw_malformed_frame)
+                self.assertFalse(rec.complete_200_sse)
+                self.assertEqual(rec.canonical_sse, b"")
+
+        # Empty candidate / empty content / non-int usage field edge cases keep 100% branch coverage.
+        rec_empty = destination.parse_inference_sse_receipt(
+            200,
+            b'data: {"response":{"candidates":[{},{"content":{}}],"usageMetadata":{"promptTokenCount":"bad"}}}\n\n'
+            + end,
+        )
+        self.assertTrue(rec_empty.complete_200_sse)
+        self.assertFalse(rec_empty.saw_malformed_frame)
+
+        # Text fidelity: paths, code, escapes, thought parts, thoughtSignature, and Unicode arrive byte-for-byte equal!
+        exact_text = 'WORKDIR /home/app\nRUN cp /tmp/build /run/user/1000/x && echo "a\\nb" 世界\n'
+        fidelity_sse = (
+            b"data: "
+            + json.dumps({
+                "response": {
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "plan", "thought": True, "thoughtSignature": "sig-1"},
+                                {"thoughtSignature": "sig-only"},
+                                {"text": exact_text},
+                            ],
+                        },
+                        "finishReason": "STOP",
+                        "index": 0,
+                        "safetyRatings": [{"category": "HARM"}],
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 10, "candidatesTokenCount": 5,
+                        "thoughtsTokenCount": 2, "totalTokenCount": 17, "cachedContentTokenCount": 3,
+                    },
+                    "modelVersion": "gemini-2.5-pro",
+                    "traceId": "drop-me",
+                },
+                "outerExtra": "drop-me-too",
+            }).encode("utf-8")
+            + b"\r\n\r\n"
+        )
+        rec_fid = destination.parse_inference_sse_receipt(200, fidelity_sse)
+        self.assertTrue(rec_fid.complete_200_sse)
+        self.assertFalse(rec_fid.saw_malformed_frame)
+        self.assertNotIn(b"safetyRatings", rec_fid.canonical_sse)
+        self.assertNotIn(b"traceId", rec_fid.canonical_sse)
+        self.assertNotIn(b"outerExtra", rec_fid.canonical_sse)
+        self.assertNotIn(b"cachedContentTokenCount", rec_fid.canonical_sse)
+        rebuilt_frames = destination._extract_sse_data_lines(rec_fid.canonical_sse)
+        self.assertEqual(len(rebuilt_frames), 1)
+        decoded = json.loads(rebuilt_frames[0].decode("utf-8"))
+        parts = decoded["response"]["candidates"][0]["content"]["parts"]
+        self.assertEqual(parts[0], {"text": "plan", "thought": True, "thoughtSignature": "sig-1"})
+        self.assertEqual(parts[1], {"thoughtSignature": "sig-only"})
+        self.assertEqual(parts[2]["text"], exact_text)
+        self.assertEqual(parts[2]["text"].encode("utf-8"), exact_text.encode("utf-8"))
+
+    def test_sse_tool_receipt_observed_calls_thought_signatures_decoded_strings_and_max_request_bytes(self):
+        import json
+        from oc_google.metadata_ingress import contains_secret_canary
+
+        sse_tools = (
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":['
+            b'{"text":"\\u0073ecret-val"},'
+            b'{"functionCall":{"id":"fc-1","name":"mcp_oc_read","args":{"b":2,"a":1}},"thoughtSignature":"sig-1"},'
+            b'{"functionCall":{"name":"mcp_oc_echo","args":{"msg":"hi"}},"thoughtSignature":"sig-1"}'
+            b']},"finishReason":"STOP"}],"traceId":"dropped-meta"}}\r\n\r\n'
+        )
+        receipt = destination.parse_inference_sse_receipt(200, sse_tools, allow_function_calls=True)
+        self.assertTrue(receipt.complete_200_sse)
+        self.assertTrue(receipt.saw_function_call)
+        self.assertFalse(receipt.malformed_function_call)
+        self.assertEqual(
+            receipt.function_calls,
+            (
+                destination.ObservedFunctionCall(name="mcp_oc_read", args_json='{"a":1,"b":2}', call_id="fc-1"),
+                destination.ObservedFunctionCall(name="mcp_oc_echo", args_json='{"msg":"hi"}', call_id=None),
+            ),
+        )
+        self.assertEqual(receipt.thought_signatures, ("sig-1",))
+        self.assertIn(b'"functionCall":{"name":"mcp_oc_read","args":{"a":1,"b":2},"id":"fc-1"}', receipt.canonical_sse)
+        self.assertNotIn(b"dropped-meta", receipt.canonical_sse)
+
+        # Text-only default (allow_function_calls=False) still refuses functionCall with empty canonical_sse.
+        rec_text_only = destination.parse_inference_sse_receipt(200, sse_tools)
+        self.assertTrue(rec_text_only.saw_function_call)
+        self.assertEqual(rec_text_only.canonical_sse, b"")
+
+        # PoC 1 & PoC 2: extract_sse_decoded_strings scans outer sibling keys, duplicate-key frames, and non-dict JSON
+        # BEFORE any unknown metadata keys are dropped!
+        sse_sibling = (
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},'
+            b'"finishReason":"STOP"}]},"traceId":"\\u0073ecret-tok-xyz"}\r\n\r\n'
+        )
+        self.assertTrue(
+            contains_secret_canary(
+                sse_sibling, (b"secret-tok-xyz",), decoded_strings=destination.extract_sse_decoded_strings(sse_sibling),
+            )
+        )
+        sse_dup = (
+            b'data: {"dup":1,"dup":2,"response":{"candidates":[{"content":{"role":"model","parts":['
+            b'{"text":"\\u0073ecret-tok-xyz"},'
+            b'{"functionCall":{"name":"mcp_oc_read","args":{"path":"/etc/passwd"}}}'
+            b']}}]}}\r\n\r\n'
+            b'data: {"response":{"candidates":[{"finishReason":"STOP"}]}}\r\n\r\n'
+        )
+        rec_dup = destination.parse_inference_sse_receipt(200, sse_dup, allow_function_calls=True)
+        self.assertTrue(rec_dup.saw_malformed_frame)
+        self.assertFalse(rec_dup.complete_200_sse)
+        self.assertEqual(rec_dup.canonical_sse, b"")
+        self.assertTrue(
+            contains_secret_canary(
+                sse_dup, (b"secret-tok-xyz",), decoded_strings=destination.extract_sse_decoded_strings(sse_dup),
+            )
+        )
+
+        decoded_strings = destination.extract_sse_decoded_strings(
+            sse_tools
+            + b'data: {"outer":"\\u0073ecret-outer","dup":"\\u0073ecret-dup","dup":"clean","response":{"candidates":[]}}\r\n\r\n'
+            + b'data: ["\\u0073ecret-arr"]\r\n\r\n'
+            + b'data: {broken\r\n\r\n'
+            + b"data: [DONE]\r\n\r\n"
+        )
+        self.assertIn("secret-val", decoded_strings)
+        self.assertIn("secret-outer", decoded_strings)
+        self.assertIn("secret-dup", decoded_strings)
+        self.assertIn("secret-arr", decoded_strings)
+        self.assertIn("mcp_oc_read", decoded_strings)
+
+        # 35 repeated identical thoughtSignatures deduplicate cleanly without hitting the 32-signature cap,
+        # while 33 distinct signatures set malformed_function_call=True and clear canonical_sse.
+        repeat_sigs = b"".join(
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"t","thoughtSignature":"same-sig"}]}}]}}\r\n\r\n'
+            for _ in range(35)
+        ) + b'data: {"response":{"candidates":[{"finishReason":"STOP"}]}}\r\n\r\n'
+        rec_rep = destination.parse_inference_sse_receipt(200, repeat_sigs, allow_function_calls=True)
+        self.assertFalse(rec_rep.malformed_function_call)
+        self.assertEqual(rec_rep.thought_signatures, ("same-sig",))
+        self.assertNotEqual(rec_rep.canonical_sse, b"")
+
+        distinct_sigs = b"".join(
+            f'data: {{"response":{{"candidates":[{{"content":{{"role":"model","parts":[{{"text":"t","thoughtSignature":"sig-{i}"}}]}}}}]}}}}\r\n\r\n'.encode()
+            for i in range(33)
+        ) + b'data: {"response":{"candidates":[{"finishReason":"STOP"}]}}\r\n\r\n'
+        rec_dist = destination.parse_inference_sse_receipt(200, distinct_sigs, allow_function_calls=True)
+        self.assertTrue(rec_dist.malformed_function_call)
+        self.assertEqual(len(rec_dist.thought_signatures), 32)
+        self.assertEqual(rec_dist.canonical_sse, b"")
+
+        # Malformed part before a valid functionCall does not short-circuit remaining parts in the same candidate.
+        sse_mal_then_valid = (
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":['
+            b'{"text":"t","thoughtSignature":""},'
+            b'{"functionCall":{"name":"mcp_oc_read","args":{"path":"x"}}}'
+            b']},"finishReason":"STOP"}]}}\r\n\r\n'
+        )
+        rec_mtv = destination.parse_inference_sse_receipt(200, sse_mal_then_valid, allow_function_calls=True)
+        self.assertTrue(rec_mtv.saw_malformed_frame)
+        self.assertEqual(len(rec_mtv.function_calls), 1)
+        self.assertEqual(rec_mtv.canonical_sse, b"")
+
+        # _parse_observed_function_call & call_id ASCII validation (P2-2).
+        self.assertIsNone(destination._parse_observed_function_call("bad"))
+        self.assertIsNone(destination._parse_observed_function_call({"name": "x", "extra": 1}))
+        self.assertIsNone(destination._parse_observed_function_call({"name": "", "args": {}}))
+        self.assertIsNone(destination._parse_observed_function_call({"name": "x", "args": "bad"}))
+        self.assertIsNone(destination._parse_observed_function_call({"name": "x", "args": {}, "id": ""}))
+        self.assertIsNone(destination._parse_observed_function_call({"name": "x", "args": {}, "id": "bad\nid"}))
+        self.assertIsNone(destination._parse_observed_function_call({"name": "x", "args": {}, "id": "a" * 129}))
+        self.assertIsNone(destination._parse_observed_function_call({"name": "x", "args": {"n": float("nan")}}))
+        parsed_no_args = destination._parse_observed_function_call({"name": "mcp_oc_todoread"})
+        self.assertEqual(
+            parsed_no_args,
+            (
+                destination.ObservedFunctionCall(name="mcp_oc_todoread", args_json="{}", call_id=None),
+                {"name": "mcp_oc_todoread", "args": {}},
+            ),
+        )
+
+        # Malformed functionCall shapes (unknown key in part, bad thoughtSignature on call, bad args, bad call_id).
+        for bad_call_part in (
+            {"functionCall": {"name": "mcp_oc_read", "args": {}}, "extraKey": 1},
+            {"functionCall": {"name": "mcp_oc_read", "args": {}}, "thoughtSignature": ""},
+            {"functionCall": {"name": "bad", "args": "not-a-dict"}},
+            {"functionCall": {"id": "ctrl\x00id", "name": "mcp_oc_read", "args": {}}},
+            {"functionCall": {"name": "mcp_oc_read", "args": {}, "willContinue": True}},
+        ):
+            raw_bad = (
+                b"data: "
+                + json.dumps({"response": {"candidates": [{"content": {"role": "model", "parts": [bad_call_part]}, "finishReason": "STOP"}]}}).encode()
+                + b"\r\n\r\n"
+            )
+            rec_bad = destination.parse_inference_sse_receipt(200, raw_bad, allow_function_calls=True)
+            self.assertTrue(rec_bad.saw_function_call)
+            self.assertTrue(rec_bad.malformed_function_call)
+            self.assertFalse(rec_bad.complete_200_sse)
+            self.assertEqual(rec_bad.canonical_sse, b"")
+            self.assertEqual(destination.describe_sse_receipt_error(rec_bad), "Upstream response contained a malformed SSE frame")
+
+        # Unknown key inside functionCall (willContinue) is logged via the same sanitized host warning log.
+        sse_will_cont = (
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":['
+            b'{"functionCall":{"name":"mcp_oc_read","args":{},"willContinue":true}}'
+            b']},"finishReason":"STOP"}]}}\r\n\r\n'
+        )
+        with self.assertLogs("oc_google.metadata_destination", level="WARNING") as fc_logs:
+            rec_wc = destination.parse_inference_sse_receipt(200, sse_will_cont, allow_function_calls=True)
+        self.assertEqual(rec_wc.unknown_part_key, "willContinue")
+        self.assertIn("willContinue", "\n".join(fc_logs.output))
+        self.assertFalse(rec_wc.complete_200_sse)
+
+        # Over 16 function calls marks malformed_function_call=True and clears canonical_sse.
+        many_parts = [{"functionCall": {"name": f"mcp_oc_t{i}", "args": {}}} for i in range(17)]
+        sse_many = b"data: " + json.dumps({"response": {"candidates": [{"content": {"parts": many_parts}, "finishReason": "STOP"}]}}).encode() + b"\r\n\r\n"
+        rec_many = destination.parse_inference_sse_receipt(200, sse_many, allow_function_calls=True)
+        self.assertEqual(len(rec_many.function_calls), 16)
+        self.assertTrue(rec_many.malformed_function_call)
+        self.assertEqual(rec_many.canonical_sse, b"")
+
+        # _inference_request_packet max_request_bytes validation (up to 768 KiB when explicitly opted in).
+        big_body = b"{" + (b" " * 600_000) + b"}"
+        with self.assertRaisesRegex(destination.MetadataDestinationError, "request size"):
+            destination._inference_request_packet(b"Bearer valid-token", big_body)
+        _host, pkt, _limit = destination._inference_request_packet(
+            b"Bearer valid-token", big_body, max_request_bytes=destination._MAX_TOOLS_INFERENCE_BODY,
+        )
+        self.assertIn(big_body, pkt)
+        for bad_bound in (0, True, destination._MAX_TOOLS_INFERENCE_BODY + 1):
+            with self.assertRaisesRegex(destination.MetadataDestinationError, "request bound"):
+                destination._inference_request_packet(b"Bearer valid-token", b"{}", max_request_bytes=bad_bound)
+
+        # Diagnostic unknown-part-key host logging (<= 40 chars [A-Za-z0-9_], zero values),
+        # blocked-prompt message ("Google declined this prompt"), and null finishReason on intermediate chunks.
+        long_bad_key = "partMetadata$secret-value-" + ("x" * 50)
+        sse_unknown_key = (
+            b"data: "
+            + json.dumps({
+                "response": {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": [{"text": "a", long_bad_key: "SENSITIVE_VALUE_NEVER_LOGGED"}]},
+                            "finishReason": None,
+                        }
+                    ]
+                }
+            }).encode("utf-8")
+            + b"\r\n\r\n"
+            + b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"b"}]},'
+            + b'"finishReason":"STOP"}]}}\r\n\r\n'
+        )
+        with self.assertLogs("oc_google.metadata_destination", level="WARNING") as logs:
+            rec_uk = destination.parse_inference_sse_receipt(200, sse_unknown_key, allow_function_calls=True)
+        self.assertTrue(rec_uk.saw_malformed_frame)
+        self.assertEqual(rec_uk.unknown_part_key, ("partMetadatasecretvalue" + ("x" * 50))[:40])
+        self.assertEqual(len(rec_uk.unknown_part_key), 40)
+        self.assertTrue(all(ch.isascii() and (ch.isalnum() or ch == "_") for ch in rec_uk.unknown_part_key))
+        joined_logs = "\n".join(logs.output)
+        self.assertIn(rec_uk.unknown_part_key, joined_logs)
+        self.assertNotIn("SENSITIVE_VALUE_NEVER_LOGGED", joined_logs)
+        self.assertEqual(destination.describe_sse_receipt_error(rec_uk), "Upstream response contained a malformed SSE frame")
+
+        # Non-str / symbol-only unknown keys sanitize safely to "unknown", and collector=None paths stay clean.
+        self.assertEqual(destination._sanitize_diagnostic_key(123), "unknown")
+        self.assertEqual(destination._sanitize_diagnostic_key("!!!"), "unknown")
+        self.assertIsNone(destination._first_unknown_key({"text": "ok"}, destination._ALLOWED_TEXT_PART_KEYS))
+        self.assertEqual(destination._rebuild_part({"executableCode": {}}), (None, True, True))
+        self.assertEqual(destination._rebuild_part({"unknownOnly": 1}), (None, False, True))
+        self.assertEqual(destination._rebuild_response_body({"promptFeedback": {"blockReason": "OTHER"}})[0], None)
+
+        # Intermediate null finishReason followed by clean STOP succeeds cleanly.
+        sse_null_fin = (
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"a"}]},"finishReason":null}]}}\r\n\r\n'
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"b"}]},"finishReason":"STOP"}]}}\r\n\r\n'
+        )
+        rec_nf = destination.parse_inference_sse_receipt(200, sse_null_fin)
+        self.assertTrue(rec_nf.complete_200_sse)
+        self.assertFalse(rec_nf.saw_malformed_frame)
+        self.assertEqual(rec_nf.finish_reason, "STOP")
+
+        # Blocked prompt (promptFeedback.blockReason without candidates) sets prompt_blocked=True and uses dedicated message.
+        sse_blocked = (
+            b'data: {"response":{"promptFeedback":{"blockReason":"SAFETY"},'
+            b'"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":0,"totalTokenCount":8}}}\r\n\r\n'
+        )
+        rec_blk = destination.parse_inference_sse_receipt(200, sse_blocked)
+        self.assertTrue(rec_blk.prompt_blocked)
+        self.assertFalse(rec_blk.saw_malformed_frame)
+        self.assertFalse(rec_blk.complete_200_sse)
+        self.assertEqual(rec_blk.canonical_sse, b"")
+        self.assertEqual(rec_blk.prompt_tokens, 8)
+        self.assertEqual(rec_blk.output_tokens, 0)
+        self.assertEqual(destination.describe_sse_receipt_error(rec_blk), "Google declined this prompt")
+
+        # Plain incomplete 200 SSE (not blocked, not malformed) uses incomplete-stream message.
+        rec_inc = destination.parse_inference_sse_receipt(200, b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}}\r\n\r\n')
+        self.assertFalse(rec_inc.prompt_blocked)
+        self.assertFalse(rec_inc.saw_malformed_frame)
+        self.assertEqual(destination.describe_sse_receipt_error(rec_inc), "Google upstream returned incomplete 200 SSE stream")
+
+        # PromptFeedback with non-dict or empty blockReason does not mark prompt_blocked.
+        rec_non_blk = destination.parse_inference_sse_receipt(
+            200, b'data: {"response":{"promptFeedback":{"blockReason":""}}}\r\n\r\n',
+        )
+        self.assertFalse(rec_non_blk.prompt_blocked)
+
+        # Lone UTF-16 surrogates in text/thoughtSignature/finishReason/modelVersion/functionCall fail closed
+        # without raising UnicodeEncodeError, while 200 KiB opaque thoughtSignature passes unchanged.
+        tail_fc_usage = (
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":['
+            b'{"functionCall":{"name":"mcp_oc_read","args":{"path":"/etc/passwd"}}}]},'
+            b'"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,'
+            b'"candidatesTokenCount":20,"totalTokenCount":70}}}\r\n\r\n'
+        )
+        for field_name, bad_frame in (
+            ("text", b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"\\ud800"}]}}]}}\r\n\r\n'),
+            ("thoughtSignature", b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"a","thoughtSignature":"\\ud800"}]}}]}}\r\n\r\n'),
+            ("finishReason", b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"a"}]},"finishReason":"\\ud800"}]}}\r\n\r\n'),
+            ("modelVersion", b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"a"}]}}],"modelVersion":"\\ud800"}}\r\n\r\n'),
+        ):
+            with self.subTest(surrogate_field=field_name):
+                rec_s = destination.parse_inference_sse_receipt(200, bad_frame + tail_fc_usage)
+                self.assertTrue(rec_s.saw_malformed_frame)
+                self.assertTrue(rec_s.saw_function_call)
+                self.assertEqual(rec_s.finish_reason, "STOP")
+                self.assertEqual(rec_s.prompt_tokens, 50)
+                self.assertEqual(rec_s.canonical_sse, b"")
+
+        # Lone surrogate inside functionCall.args with allow_function_calls=True marks malformed_function_call=True.
+        fc_sur = (
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":['
+            b'{"functionCall":{"name":"mcp_oc_read","args":{"p":"\\ud800"}}}]},"finishReason":"STOP"}]}}\r\n\r\n'
+        )
+        rec_fcs = destination.parse_inference_sse_receipt(200, fc_sur, allow_function_calls=True)
+        self.assertTrue(rec_fcs.malformed_function_call)
+        self.assertEqual(rec_fcs.canonical_sse, b"")
+
+        big_sig = "S" * 204_800
+        big_sig_sse = (
+            b"data: "
+            + json.dumps({
+                "response": {
+                    "candidates": [{
+                        "content": {"role": "model", "parts": [{"text": "ok", "thoughtSignature": big_sig}]},
+                        "finishReason": "STOP",
+                    }]
+                }
+            }).encode("utf-8")
+            + b"\r\n\r\n"
+        )
+        rec_big = destination.parse_inference_sse_receipt(200, big_sig_sse)
+        self.assertTrue(rec_big.complete_200_sse)
+        self.assertEqual(rec_big.thought_signatures, (big_sig,))
+
+
 if __name__ == "__main__":
     unittest.main()

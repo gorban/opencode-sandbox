@@ -97,6 +97,7 @@ class SubmitBarrier:
         self._submit: SubmitWrite | None = None
         self._receipt: ClockSample | None = None
         self._flows: dict[str, FlowObservation] = {}
+        self._expected_flows = EXPECTED_FLOWS
         self._finished = False
         self._failure: str | None = None
 
@@ -137,7 +138,7 @@ class SubmitBarrier:
             self._refuse("stale flow generation or clock domain")
         if type(flow.token) is not str or not flow.token or flow.token in self._flows:
             self._refuse("missing or duplicate flow token")
-        if len(self._flows) == EXPECTED_FLOWS:
+        if len(self._flows) == self._expected_flows:
             self._refuse("flow buffer overflow")
         if type(flow.connect) is not RealtimeInterval or type(flow.first_syn) is not RealtimeInterval:
             self._refuse("missing connect or first SYN interval")
@@ -199,9 +200,16 @@ class SubmitBarrier:
             self._refuse("missing or malformed export clock sample")
         if clock_continuous is not True or not self._receipt.precedes(export):
             self._refuse("uncertain export clock order or continuity")
-        if len(self._flows) != EXPECTED_FLOWS:
+        if len(self._flows) != self._expected_flows:
             self._refuse("missing expected prompt flows")
         for flow in self._flows.values():
             if max(flow.connect.latest_ns, flow.first_syn.latest_ns) >= export.realtime_before_ns:
                 self._refuse("traffic reaches or overlaps export")
         self._finished = True
+
+
+def _single_flow_submit_barrier(scope: ClockScope, terminal: str, submit_byte: bytes) -> SubmitBarrier:
+    """Apply the original submit checks to the private single-flow fixture."""
+    barrier = SubmitBarrier(scope, terminal, submit_byte)
+    barrier._expected_flows = 1
+    return barrier

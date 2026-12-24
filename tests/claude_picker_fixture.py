@@ -18,7 +18,6 @@ else:
 
 ACCOUNT = "oc-claude-picker"
 MODEL = "opal-v2"
-MODEL_NAME = "Opal v2"
 AUDIT_NAME = "requests.jsonl"
 AUDIT_LIMIT = 16
 PROMPT = "Reply with exactly: ok"
@@ -100,9 +99,7 @@ class DiscoveryAdapter(_SyntheticPodAdapter):
         entry = super().provider_config_entry(
             preflight, port=port, worker_token=worker_token, display_label=display_label,
         )
-        model = entry["models"][MODEL]
-        model["name"] = f"{MODEL_NAME} - {preflight.spec.qualified_name}"
-        model["capabilities"]["tools"] = False
+        entry["models"][MODEL]["capabilities"]["tools"] = False
         return entry
 
 

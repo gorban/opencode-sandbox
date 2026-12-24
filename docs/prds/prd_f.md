@@ -12,11 +12,13 @@ verified and kept in one place, not installed ad hoc.
 api-agent uses `mise.toml` (`[tool_config] locked = true`), `mise.lock` (checksums per platform), and
 `lazy = true` so tools are fetched only when first used.
 
-## Decision (2026-11-15)
+## Decision (2026-11-15; updated 2026-12-02)
 
-**All host tools via mise** (user's choice): `mise.toml` + `mise.lock` in this repo, with mkcert from
-aqua and certutil from conda's `nss` (a spike confirms it provides a working `certutil`; if not, choose
-again).
+**All host tools via mise** (`tools/mise.toml` + `tools/mise.lock`): pinned `conda:nss` (`certutil`)
+and `conda:openssl` (`openssl`) directly. The initial 2026-11-15 plan also included `mkcert` from
+aqua (probed in `spike-f`); on 2026-12-02 the operator selected **Option A** (direct OpenSSL +
+`certutil`, dropping `mkcert` from the pins — see Items below). Gate 1 implementation walkthrough:
+[`spikes/f/GATE1_WALKTHROUGH.md`](spikes/f/GATE1_WALKTHROUGH.md).
 
 ## Spike result (branch `spike-f`, 2026-11-15)
 
@@ -157,7 +159,8 @@ directories. Lock enforcement works (a wrong checksum or an unlocked version fai
 
 Recommended setup:
 
-- **Files**: `tools/mise.toml` and `tools/mise.lock` (use the spike's files; keep `[tool_config] locked
+- **Files**: `tools/mise.toml` and `tools/mise.lock` (start from the spike's files with `mkcert`
+  removed so only `conda:nss` and `conda:openssl` are pinned per Option A; keep `[tool_config] locked
   = true`, `min_version`, `lockfile_platforms`, and the comment that records the mise version that
   generated the lock). Put them in a subdirectory, not the repo root, so a
   user who has `mise activate` in their shell does not get these tools in every shell in the repo. No
@@ -171,9 +174,9 @@ Recommended setup:
   With `MISE_PARANOID=1`, record trust of `tools/mise.toml` explicitly (`mise trust`) in the isolated
   state dir once (tested: untrusted refused, trusted works). Never run
   `mise use -g` or touch `~/.config/mise`.
-- **Calling**: `mise --cd "$TOOLS_DIR" exec -- mkcert|certutil|openssl ARGS` with absolute paths in
-  ARGS. Not `mise which` (returns a wrapper script, fails for lazy tools). One call costs about
-  20 ms.
+- **Calling**: `mise --cd "$TOOLS_DIR" exec -- certutil|openssl ARGS` with absolute paths in
+  ARGS (Option A drops `mkcert`). Not `mise which` (returns a wrapper script, fails for lazy tools).
+  One call costs about 20 ms.
 - **Lock generator version**: the installer gives users the newest mise (2026.11.8 writes
   `lockfile_version = 4`; the committed lock is 3 from 2026.10.21), so a byte comparison of a
   regenerated lock is not reproducible. Options:
@@ -190,12 +193,12 @@ Recommended setup:
     mise upgrade needs a lock-format commit.
   Do not use a bare `diff` of lock files as a check.
 - **Install**: when a TLS feature is first used, run `mise --cd "$TOOLS_DIR" install` (no-op in 30 ms
-  when everything is present) and print `installing pinned tools (mkcert, nss, openssl) from the
+  when everything is present) and print `installing pinned tools (nss, openssl) from the
   checksummed lock; about 80 MB` before it. Do it once per command, not per call. This gives lazy
   behaviour at feature level and avoids the shim problem.
 - **Failure messages**: `mise` missing: `oc-sandbox: mise is required for local HTTPS (https://mise.jdx.dev); it is not installed automatically`
   (check with `command -v mise` before anything else; never auto-install). Install failure: print mise's
-  own last lines, plus `check network access to github.com and conda.anaconda.org`; a checksum
+  own last lines, plus `check network access to conda.anaconda.org`; a checksum
   mismatch is fatal, never retried with `locked = false`.
 - **Trust handling**: do not use `mkcert -install`/`-uninstall`. Use the pinned certutil directly on
   every existing db in the target list under "Where the browsers keep their NSS dbs" (including the
@@ -204,35 +207,94 @@ Recommended setup:
   1. *Fingerprint*: `openssl x509 -in ca.pem -noout -fingerprint -sha256` (DER SHA-256) is the identity
      of our CA. Use a nickname that includes it (`oc-sandbox-CA-<first 12 hex>`), but never rely on the
      nickname alone.
-  2. *Before `-A`*: export whatever already has that nickname (`certutil -L -d sql:DB -n NICK -a`) and
-     compare fingerprints. Same fingerprint: leave it unchanged and preserve any existing ownership record; never claim a pre-existing certificate merely because it matches. Anything else: **refuse** that
-     db with a clear message and leave it as is. Otherwise `certutil -A -d sql:DB -t "C,," -n NICK -i
-     ca.pem`, then re-read and check the stored fingerprint and the `C,,` trust.
-  3. *Record* each db this installation changed in host state (`db`, `nickname`, `fingerprint`), under
-     `~/.local/share/oc-sandbox/ca/` (trusted path), written after the verified add. Hold one exclusive lock in trusted state across validation, all NSS reads and writes, and every ownership-record update for both install and uninstall; do not unlink or replace the lock while it may be in use. The probe refuses database paths and nicknames containing control characters before touching a database, and validates the entire record file before any removal; malformed records are retained for recovery. A production implementation may instead use an unambiguous encoding that safely round-trips arbitrary POSIX paths. A crash between add and record can leave an unrecorded certificate; leave it untouched on uninstall and surface it for manual recovery.
-  4. *Before `-D`*: for each recorded db only, read the cert currently under that nickname. Fingerprint
-     equals the recorded one: `certutil -D -d sql:DB -n NICK`, then check it is gone. Different
-     fingerprint (replaced by something else): print `left untouched` and do not delete. Absent: nothing
-     to do. Never iterate over the target list for removal, and never delete by nickname alone.
+  2. *Before `-A`*: validate the CA PEM as a single strict certificate and materialize it into a
+     private, read-only, kernel-sealed `memfd` snapshot (`F_SEAL_WRITE | F_SEAL_SHRINK |
+     F_SEAL_GROW | F_SEAL_SEAL`, mode `0400`) so the exact validated and fingerprinted bytes are
+     immutable when handed to `certutil -A -i /proc/<pid>/fd/<mem_fd>`. Pin the allowlisted target
+     NSS DB directory via an open `dir_fd` (`sql:/proc/<pid>/fd/<dir_fd>`). Export whatever already
+     has that nickname (`certutil -L -d sql:DB -n NICK -a`) and compare fingerprints. Same
+     fingerprint with `C,,` trust: leave it unchanged and preserve any existing ownership record
+     (or promote a matching `"pending"` record to `"installed"` via `recovered_installed`); never
+     claim an unrecorded pre-existing certificate merely because it matches. Anything else:
+     **refuse** that db with a clear message and leave it as is.
+  3. *Two-phase write-ahead record and recovery*: store host ownership records in
+     `~/.local/share/oc-sandbox/ca/trust-record.json` (trusted private `0700` dir, file `0600`,
+     atomic temp + `fsync` + `os.replace` + dir `fsync`, entries `{db, nickname, fingerprint, state}`
+     where `state` is `"pending"` or `"installed"`). Hold one persistent exclusive `flock`
+     (`trust-record.lock`, never unlinked) across validation, all NSS reads and writes, and every
+     record update for both install and uninstall. Refuse malformed, duplicate-key, or unsafe
+     records without mutating the file.
+     - *Write-ahead*: persist `"pending"` **before** invoking `certutil -A`, then re-verify the live
+       allowlisted path still resolves to the pinned `dir_fd` inode immediately before `-A`.
+     - *Mutate and verify*: run `certutil -A -d sql:/proc/<pid>/fd/<dir_fd> -t "C,," -n NICK -i
+       /proc/<pid>/fd/<mem_fd>`, verify the stored fingerprint equals `want_fp`, verify exact `C,,`
+       trust, and re-verify the live path still matches the pinned inode. On failure, run verified
+       rollback (re-check `dir_fd` files, delete only if the fingerprint matches, re-verify absence)
+       and remove `"pending"` only when rollback is verified (`failed_rolled_back`); otherwise keep
+       `"pending"` (`failed_pending_recovery`).
+     - *Promote*: promote `"pending"` -> `"installed"` only after verification succeeds. If promotion
+       raises `HostStateError`, attempt verified rollback and propagate. Depending on when the write
+       failed, the on-disk record can be in either of two states:
+       - Failure **before** `os.replace` (temp write, file `fsync`, or `os.replace` failure): the
+         on-disk record still reads `"pending"`.
+       - Failure **after** `os.replace` (directory `fsync` failing after replacement): the on-disk
+         record already reads `"installed"` even though promotion reported an error and attempted
+         rollback.
+     - *Recovery at each interruption point*:
+       - Interrupted after `"pending"` and before `-A`: next `install_ca` sees the cert absent and
+         completes install; `uninstall_all` sees the cert absent and clears `"pending"`.
+       - Interrupted after `-A` and before promotion to `"installed"` (or promotion failed before
+         `os.replace`): if rollback removed the cert, next `install_ca` re-installs cleanly and
+         `uninstall_all` clears `"pending"` (`already_gone`); if the cert remains, next `install_ca`
+         promotes a verified `C,,` cert (`recovered_installed`) or performs verified rollback on
+         trust mismatch, and `uninstall_all` removes only a fingerprint-matching cert.
+       - Promotion failed **after** `os.replace` (post-replacement directory `fsync` error, leaving
+         on-disk `"installed"`):
+         - If rollback removed the cert: next `install_ca` sees the cert absent with a
+           matching-fingerprint record, deduplicates `(db, nickname)`, and re-installs cleanly;
+           `uninstall_all` sees the cert absent (`already_gone`) and drops the record.
+         - If rollback failed (leaving the cert or an unverified DB state): next `install_ca`
+           reports `already_present` **only** when the DB verifies with a matching fingerprint and
+           `C,,` trust, and otherwise refuses while preserving the record (`trust_mismatch` if `C,,`
+           is missing, `collision` if another cert is present, or `failed_target` if the DB or
+           query cannot be verified). `uninstall_all` removes the cert (`removed`) only when the DB
+           verifies and the fingerprint still matches, leaves a swapped foreign cert untouched
+           (`left_untouched`), and retains the record (`failed_remove`) whenever the DB, removal,
+           or post-delete check cannot be verified.
+  4. *Before `-D`*: for each recorded db only (both `"installed"` and `"pending"` entries, checked
+     against the canonical allowlist), read the cert currently under that nickname. Fingerprint
+     equals the recorded one: re-verify live path == pinned `dir_fd` inode, run `certutil -D`,
+     verify absence, and re-verify the live path (retaining the entry in `kept` on any error or
+     drift). Different fingerprint (replaced by something else): report `left_untouched` and do not
+     delete. Absent: report `already_gone` and drop the record. Never iterate over the target list
+     for removal, and never delete by nickname alone.
   5. Skip any db that is missing or not writable and say so; never use `sudo` for NSS. Do not touch
      `/etc/pki/nssdb`. Run certutil with the real `HOME`/`XDG_*` only for these explicit paths.
 - **CA and leaves**: create the CA with the pinned OpenSSL (use `openssl genpkey -algorithm EC
   -pkeyopt ec_paramgen_curve:P-256`, which writes PKCS#8 directly, so the key also works in a
   CAROOT). **IP identities are always constrained, independent of whether leaves use IP SANs**: a
   DNS-only constrained CA still signs a leaf for `192.0.2.7` (shown), so a leaked key could impersonate
-  arbitrary IP endpoints. Two forms, both tested (final choice belongs to [prd_e1](prd_e1.md); never
-  ship neither):
-  - **Variant L** (loopback only): `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;IP:127.0.0.0/255.0.0.0,permitted;IP:::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff`
-    Needed if leaves carry `127.0.0.1`/`::1` SANs. Not `IP:::1/128`: OpenSSL 3.5 rejects it.
-  - **Variant E** (no IPs at all, which spike e1 leans towards): `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::`
+  arbitrary IP endpoints. Open CA profile choices are decided in [prd_e1](prd_e1.md) (never ship a
+  DNS-only CA without IP subtrees):
+  - **Variant E** (recommended in [prd_e1](prd_e1.md); no IPs at all, includes both dotted and bare suffix):
+    `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0`
     Leaves then carry only DNS names.
-  Issue leaves either with mkcert (`CAROOT=... mkcert -ecdsa -cert-file ... -key-file ...`, names
-  validated first; fixed 2y3m lifetime) or, preferably, with OpenSSL directly (any lifetime, clean
-  subject). OpenSSL issuance requirements (tested in probe section 4b): generate keys under `umask 077`;
+  - **Variant L / `prd_e1` variant C** (loopback IPs only; includes both dotted and bare suffix per [prd_e1](prd_e1.md)):
+    `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,permitted;IP:127.0.0.0/255.0.0.0,permitted;IP:0:0:0:0:0:0:0:1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff`
+    Needed if leaves carry `127.0.0.1`/`::1` SANs. Not `IP:::1/128`: OpenSSL 3.5 rejects it.
+  - **Fallback variant D** (still open in [prd_e1](prd_e1.md); adds `permitted;DNS:localhost` to variant L/C):
+    `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,permitted;IP:127.0.0.0/255.0.0.0,permitted;IP:0:0:0:0:0:0:0:1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,permitted;DNS:localhost`
+    Selects `prd_e2`'s optional `localhost` + loopback IP SAN profile, with the loopback impersonation
+    risk documented in [prd_e1](prd_e1.md).
+  (The spike-f probe tested the dotted entry alone; production CA profiles must list both
+  `.oc-sandbox.internal` and the bare `oc-sandbox.internal` so the default instance verifies as
+  measured in [prd_e1](prd_e1.md).)
+  Issue leaves with pinned OpenSSL directly (Option A selected 2026-12-02: 30-day validity, clean
+  subject, EC P-256, full control of SANs). OpenSSL issuance requirements (tested in probe section 4b): generate keys under `umask 077`;
   sign with a **script-written** extensions file (`basicConstraints=critical,CA:FALSE`, `keyUsage`,
   `extendedKeyUsage=serverAuth`, the validated SANs only); **never** `-copy_extensions` from a CSR; use a
-  fresh serial (`-CAcreateserial` with a serial file). With OpenSSL + certutil mkcert is **unused** and
-  could be dropped from the pins; see the open decision below.
+  fresh serial (`-CAcreateserial` with a serial file). With OpenSSL + certutil, `mkcert` is **unused**
+  and dropped from `tools/mise.toml` and `tools/mise.lock`.
 - **Tests**: a probe like `probe.sh` in `tests/` with a scratch `HOME` and scratch `XDG_*_HOME`, a
   validated unique scratch directory and a guarded delete (reuse `scratch_base_ok` and `remove_run_dir`),
   `set -u -o pipefail`, explicit checks of every operation and its resulting state, and an expected
@@ -269,18 +331,22 @@ Recommended setup:
 - [x] Spike: `conda:nss` gives a working `certutil` (3.118, no missing libs) that edits NSS SQL
       databases and works with mkcert; tested on scratch dbs only (branch spike-f). Real `~/.pki/nssdb`
       and Firefox profiles were deliberately not edited.
-- [ ] `tools/mise.toml` + `tools/mise.lock` in this repo for host-side tools: mkcert 1.4.4
-      (`aqua:FiloSottile/mkcert`), certutil (`conda:nss` 3.118) and OpenSSL (`conda:openssl` 3.5.9,
-      needed: the devbox has none). Start from `docs/prds/spikes/f/`. The script calls them through
-      `mise --cd "$TOOLS_DIR" exec --`, never from `~/opencode-sandbox`.
-- [ ] mise itself is a prerequisite (documented in the README; already installed here at
+- [x] `tools/mise.toml` + `tools/mise.lock` in this repo for host-side tools: certutil (`conda:nss`
+      3.118) and OpenSSL (`conda:openssl` 3.5.9, needed: the devbox has none). `mkcert` is dropped per
+      the 2026-12-02 Option A decision below. Start from `docs/prds/spikes/f/`. The script calls them
+      through `mise --cd "$TOOLS_DIR" exec --`, never from `~/opencode-sandbox`. (`prd-f-impl`)
+- [x] mise itself is a prerequisite (documented in the README; already installed here at
       `~/.local/bin/mise`). The script fails clearly if it's missing (message above) and never
-      auto-installs mise.
-- [ ] Keep the mise data dir in a trusted path (`~/.local/share/oc-sandbox/mise`, checked like
+      auto-installs mise. (`prd-f-impl`)
+- [x] Keep the mise data dir in a trusted path (`~/.local/share/oc-sandbox/mise`, checked like
       `$STATE`), with all four `MISE_*_DIR` variables, `MISE_CEILING_PATHS`, `MISE_NO_ENV`,
-      `MISE_NO_HOOKS` set only for the script's mise calls.
+      `MISE_NO_HOOKS` set only for the script's mise calls. (`prd-f-impl`: `tools/host_tools.py`
+      isolates all 9 `MISE_*_DIR` variables, fixed private `0700` `TMPDIR`/`MISE_TMP_DIR`,
+      `MISE_CEILING_PATHS`, `MISE_NO_ENV`, `MISE_NO_HOOKS`, `MISE_PARANOID`, `MISE_LOCKED`)
 - [ ] `mise install` on first use of a TLS feature (not per call, not `lazy`), with a one-line notice
-      and the failure messages above.
+      and the failure messages above. *(Standalone once-per-command runner implemented and tested in
+      `prd-f-impl`: `tools/host_tools.py` `HostToolsRunner.ensure_installed`; wiring into an actual
+      TLS caller in `oc-sandbox` with end-to-end caller coverage remains open for PRD E.)*
 - [ ] Trust installation with the pinned certutil directly, not `mkcert -install`; no sudo; never
       `/etc/pki/nssdb`. Targets (existing dbs only): `~/.pki/nssdb`, `~/.local/share/pki/nssdb`,
       Flatpak Chromium family `~/.var/app/<allowlisted id>/data/pki/nssdb`
@@ -288,33 +354,45 @@ Recommended setup:
       io.github.ungoogled_software.ungoogled_chromium, com.microsoft.Edge), Flatpak Firefox
       `~/.var/app/org.mozilla.firefox/{config/mozilla,.mozilla}/firefox/*`, and the non-Flatpak
       `~/.mozilla/firefox/*`, `~/.config/mozilla/firefox/*`. Not a blind `~/.var/app/*` glob (Zoom has
-      an nssdb). Test with real Flatpak Firefox and Chrome that the CA is honoured.
-- [ ] **Coordinator**: correct [prd_e1](prd_e1.md): "the user NSS database (`~/.pki/nssdb`, used by
-      Chrome)" is wrong on this host (Flatpak Chrome uses `~/.var/app/com.google.Chrome/data/pki/nssdb`,
-      Flatpak Firefox its profile under `~/.var/app/org.mozilla.firefox/config/mozilla/firefox/`);
-      point it at the target list above. This spike may not edit prd_e1.
-- [ ] Trust uninstall removes only certificates this installation added and whose SHA-256 fingerprint
+      an nssdb). Test with real Flatpak Firefox and Chrome that the CA is honoured. *(Implementation
+      and scratch SQL NSS DB live tests done in `prd-f-impl`: `tools/nss_trust.py`,
+      `tests/test_nss_trust.py`, `tests/host-tools-mise.sh`; interactive verification with real
+      Flatpak Firefox and Chrome remains open for PRD E attended testing.)*
+- [x] **Coordinator** (`prd-f-reserve`): correct [prd_e1](prd_e1.md): "the user NSS database
+      (`~/.pki/nssdb`, used by Chrome)" is wrong on this host (Flatpak Chrome uses
+      `~/.var/app/com.google.Chrome/data/pki/nssdb`, Flatpak Firefox its profile under
+      `~/.var/app/org.mozilla.firefox/config/mozilla/firefox/`); point it at the target list above.
+- [x] Trust uninstall removes only certificates this installation added and whose SHA-256 fingerprint
       still matches (record kept in host state); install refuses a nickname collision (section 5b).
-- [ ] CA name constraints always include IP subtrees: variant L (loopback) or E (no IPs), decided in
-      [prd_e1](prd_e1.md); a test that a leaf for `192.0.2.7` fails verification.
-- [ ] Lock check by content (`lockcmp.py`) plus the recorded generator version; do not diff lock files.
-- [ ] Tests run tools with a scratch `HOME` and scratch `XDG_*_HOME` and fingerprint the real NSS
-      locations (listed above) before and after.
-- [ ] `mise lock` regeneration procedure in the README (`lockfile_platforms` is set; needs network and
-      possibly `GITHUB_TOKEN`); a CI or test check that `mise.lock` matches `mise.toml`.
-- [ ] (decision needed) Leaf issuance: mkcert or OpenSSL?
-      - **mkcert** (about 0.25 day on top of the common work): one command, but fixed 2y3m lifetime
-        (so no 30-day leaves as in prd_e2), RSA by default (`-ecdsa` for P-256), `user@host (Full
-        Name)` in the subject unless `-csr` is used, no name validation (issues out-of-constraint
-        certs). Keeps the pin on mkcert and matches prd_e1.
-      - **OpenSSL + certutil** (about 0.5 day: extensions file, serial handling, name validation,
-        tests; the issuance path is already probed in section 4b): 30-day leaves, clean subject, P-256,
-        full control of SANs. **mkcert is then unused and can be dropped from the pins** (smaller lock,
-        one less unsigned download). This **overrides prd_e1's decision** "mkcert installs trust and
-        issues leaves", which also needs the trust-by-certutil change above.
-      - Recommendation: OpenSSL + certutil.
-- [ ] Update [prd_e2](prd_e2.md) (coordinator): `localhost` cannot be in a leaf under this CA; leaves
-      carry IP SANs only under variant L (otherwise DNS names only); validate names before issuing.
+      (`prd-f-impl`: `tools/nss_trust.py`, `tests/test_nss_trust.py`, `tests/host-tools-mise.sh`)
+- [x] CA name constraints always include IP subtrees — open profile choice decided in
+      [prd_e1](prd_e1.md): recommended **variant E** (no IPs), **variant C** (`prd_f` variant L,
+      loopback IPs only), or still-open **fallback variant D** (loopback IPs + `localhost`); a test
+      that a leaf for `192.0.2.7` fails verification. (`prd-f-impl`: `tests/host-tools-mise.sh`
+      verifies Variant E and Variant L reject `192.0.2.7` and `example.com` in OpenSSL and NSS;
+      final profile choice stays open in `prd_e1.md`)
+- [x] Lock check by content (`lockcmp.py`) plus the recorded generator version; do not diff lock files.
+      (`prd-f-impl`: `tools/lockcmp.py`, `tests/test_lockcmp.py`, `tests/host-tools-mise.sh`)
+- [x] Tests run tools with a scratch `HOME` and scratch `XDG_*_HOME` and fingerprint the real NSS
+      locations (listed above) before and after. (`prd-f-impl`: `tests/host-tools-mise.sh`)
+- [x] `mise lock` regeneration procedure in the README (`lockfile_platforms` is set; needs network
+      access to `conda.anaconda.org`); a CI or test check that `mise.lock` matches `mise.toml`.
+      (`prd-f-impl`: `README.md`, `tests/test_lockcmp.py`, `tests/host-tools-mise.sh`)
+- [x] **Decision (2026-12-02, Option A, `prd-f-reserve`):** Leaf issuance and NSS trust use **OpenSSL +
+      `certutil` directly** (`mkcert` dropped from `tools/mise.toml` and `tools/mise.lock`).
+      - **mkcert** (not chosen; about 0.25 day on top of the common work): one command, but fixed 2y3m
+        lifetime (so no 30-day leaves as in prd_e2), RSA by default (`-ecdsa` for P-256), `user@host
+        (Full Name)` in the subject unless `-csr` is used, no name validation (issues out-of-constraint
+        certs), and keeps an unsigned download in the lock.
+      - **OpenSSL + certutil** (selected; about 0.5 day: extensions file, serial handling, name
+        validation, tests; the issuance path is already probed in section 4b): 30-day leaves, clean
+        subject, P-256, full control of SANs. **mkcert is unused and dropped from the pins** (smaller
+        lock, one less unsigned download), overriding the initial `prd_e1` `mkcert` plan alongside the
+        direct `certutil` trust change above.
+- [x] Update [prd_e2](prd_e2.md) (coordinator, `prd-f-reserve`): `localhost` is permitted only if
+      [prd_e1](prd_e1.md) selects fallback variant D; loopback IP SANs are permitted only under a
+      loopback-permitting variant (`prd_e1` C/D or `prd_f` variant L, otherwise DNS-only under
+      recommended variant E); validate names before issuing.
 - [ ] In-image tools (agent and Chromium images) stay in the Containerfiles, pinned by version.
 
 Estimated time: 0.5–1 day.

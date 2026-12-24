@@ -12,6 +12,56 @@ the keys it detects or start with `oc-sandbox -K` to withhold them. Displayed de
 printable ASCII. See the
 [browser security limits](security.md#security-model) before signing in.
 
+## Per-instance loopback address (`127.0.1.N`)
+
+Each instance automatically receives a stable IPv4 loopback address in `127.0.1.2..254` and an in-pod
+`/etc/hosts` alias (`oc-sandbox.internal` for the default instance, `<instance>.oc-sandbox.internal`
+for named instances). Run `oc-sandbox -l` to see each instance's `ADDRESS` and `NAME`.
+
+- Any TCP server listening inside the pod on `127.0.0.1` or `0.0.0.0` (ports `1024..32767`) is
+  automatically reachable from the host on `http://127.0.1.N:<port>` without `-P` mappings and
+  without LAN exposure.
+- Two parallel instances can run servers on the same internal port (for example `:3000`) and each
+  answers only on its own `127.0.1.N` address.
+- **Excluded from automatic forwarding (enforced in both `pasta` and in-pod `nftables`, verified on
+  every start and `-x` attach):**
+  - Mandatory sensitive ports `5432` (Postgres), `9222` (Chromium DevTools), and `8401..8416`
+    (pod-local provider relays). These cannot be overridden.
+  - Default host-service ports `1716`, `3389`, and `5355` (common wildcard-bound desktop daemons).
+    Override with `OC_HOST_EXCLUDED_PORTS=port1,port2` or clear with `OC_HOST_EXCLUDED_PORTS=none`
+    (mandatory ports remain excluded).
+- **Documented limits:**
+  - Ports `>= 32768` (ephemeral range) and privileged host ports `< 1024` are not auto-forwarded;
+    use `-P` for explicit mappings.
+  - `[::1]`-only listeners are not auto-forwarded (listen on `127.0.0.1` or `0.0.0.0`).
+  - Newly bound pod listeners take ~0.4–1.0 s to become reachable on `127.0.1.N`.
+  - Every forwarded port on `127.0.1.N` is reachable by all local host users, and the app inside
+    the pod sees `127.0.0.1` as the client address.
+
+### Host DNS (`oc-sandbox.internal`)
+
+On first setup (with an administrator prompt via `pkexec` or `sudo`, similar to the Chromium SELinux
+module), `oc-sandbox` installs a split-DNS route for `~oc-sandbox.internal` so your host browser and
+CLI tools can reach running instances by name (`http://oc-sandbox.internal:<port>` for the default
+instance, `http://<instance>.oc-sandbox.internal:<port>` for named instances):
+
+- **Unprivileged user responder (`oc-dns.socket` / `oc-dns.service`):** runs as your user on a
+  private `0700`/`0600` Unix stream socket (`$XDG_RUNTIME_DIR/oc-sandbox/oc-dns.sock`) and answers
+  only `oc-sandbox.internal` queries from live running Podman pods (1-second inventory cache,
+  `TTL=1`, `AA=1`, `RA=0`). There are no durable per-instance DNS records; stopped, killed, or
+  removed pods return `NXDOMAIN` once the 1-second cache expires, and out-of-zone queries return
+  `REFUSED`.
+- **Fail-closed split-DNS route (`oc-sandbox-dns-route.service`):** binds `127.0.0.1:15353` into
+  systemd PID 1's persistent fdstore (`FileDescriptorStorePreserve=yes`), authenticates every
+  upstream request with fd-pinned `O_PATH` + `SO_PEERCRED` + `SO_PASSCRED` (`SCM_CREDENTIALS`), and
+  creates a dedicated unmanaged dummy link `oc-dns0` with `DefaultRoute=no`, `DNSSEC=no`,
+  `LLMNR=no`, `MulticastDNS=no`, and `Domains=~oc-sandbox.internal` so general internet DNS is
+  never touched.
+- **Teardown:** plain `oc-sandbox -d` keeps the shared route and user socket active (removed pods
+  return `NXDOMAIN` once the 1-second inventory cache expires). Global `oc-sandbox -d -a` stops
+  `oc-sandbox-dns-route.service`, verifies `oc-dns0` and its fdstore sockets are gone, removes only
+  receipt-verified system files, and then removes the user DNS units and `~/.local/bin/oc-dns`.
+
 ## Port mapping (`-P`)
 
 ```bash

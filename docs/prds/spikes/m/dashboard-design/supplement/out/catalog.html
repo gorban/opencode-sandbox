@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Catalog, oc-sandbox</title>
+<link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="supplement.css">
+<script src="fixtures.js" defer></script>
+<script src="shell.js" defer></script>
+<script src="dashboard.js" defer></script>
+<script src="app.js" defer></script>
+
+</head>
+<body class="app">
+<main id="main" class="main" tabindex="-1" aria-labelledby="page-title">
+  <div class="pagehead">
+    <h1 id="page-title">Workflow surface catalog</h1>
+    <p class="pagehead__sum">Seven surfaces a workflow can place in the main area. Each carries the pill that says who wrote it.</p>
+  </div>
+  <div class="surfs">
+    <section class="surf surf--status_card" aria-labelledby="surf-status_card">
+      <div class="surf__head"><h2 id="surf-status_card" class="surf__kind">status_card</h2><span class="wfp wfp--det"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.800v2M8 12.200v2M1.8 8h2M12.2 8h2M3.6 3.600L5 5M11 11l1.4 1.400M3.6 12.400L5 11M11 5l1.4-1.4"/></svg>Host-generated</span></div>
+      <p class="surf__line"><span class="surf__title"><bdi>PRD delivery pipeline</bdi></span><span class="st st--ok"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 3.500l7 4.5-7 4.500z"/></svg><span>Running</span></span></p>
+      <span class="sub"><bdi>Lane 2 of 3</bdi></span><span class="sub"><bdi>implement</bdi></span>
+    </section>
+    <section class="surf surf--metric_kpi" aria-labelledby="surf-metric_kpi">
+      <div class="surf__head"><h2 id="surf-metric_kpi" class="surf__kind">metric_kpi</h2><span class="wfp wfp--det"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.800v2M8 12.200v2M1.8 8h2M12.2 8h2M3.6 3.600L5 5M11 11l1.4 1.400M3.6 12.400L5 11M11 5l1.4-1.4"/></svg>Host-generated</span></div>
+      <p class="kpi num"><bdi>214 / 220</bdi></p><p class="sub"><bdi>Tests passing</bdi></p>
+    </section>
+    <section class="surf surf--kv_table" aria-labelledby="surf-kv_table">
+      <div class="surf__head"><h2 id="surf-kv_table" class="surf__kind">kv_table</h2><span class="wfp wfp--det"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.800v2M8 12.200v2M1.8 8h2M12.2 8h2M3.6 3.600L5 5M11 11l1.4 1.400M3.6 12.400L5 11M11 5l1.4-1.4"/></svg>Host-generated</span></div>
+      <dl class="kv"><div class="kv__row"><dt><bdi>Run</bdi></dt><dd class="num"><bdi>wf-0192</bdi></dd></div><div class="kv__row"><dt><bdi>Started</bdi></dt><dd class="num"><bdi>14:05</bdi></dd></div><div class="kv__row"><dt><bdi>Spend</bdi></dt><dd class="num"><bdi>$3.42 of $20.00</bdi></dd></div></dl>
+    </section>
+    <section class="surf surf--lane_health_matrix" aria-labelledby="surf-lane_health_matrix">
+      <div class="surf__head"><h2 id="surf-lane_health_matrix" class="surf__kind">lane_health_matrix</h2><span class="wfp wfp--det"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.800v2M8 12.200v2M1.8 8h2M12.2 8h2M3.6 3.600L5 5M11 11l1.4 1.400M3.6 12.400L5 11M11 5l1.4-1.4"/></svg>Host-generated</span></div>
+      <table class="mini lanes"><caption class="vh">Lane health</caption><thead><tr><th scope="col">Lane</th><th scope="col">State</th></tr></thead><tbody><tr><th scope="row"><bdi>implement</bdi></th><td><span class="st st--ok"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M5.5 8.200l1.8 1.8 3.2-3.6"/></svg><span>OK</span></span></td></tr><tr><th scope="row"><bdi>review</bdi></th><td><span class="st st--caution"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 2.500h7M4.5 13.500h7M5 2.500c0 3 6 3.5 6 5.500s-6 2.5-6 5.500M11 2.500c0 3-6 3.5-6 5.500s6 2.5 6 5.5"/></svg><span>Stalled</span></span></td></tr><tr><th scope="row"><bdi>docs</bdi></th><td><span class="st st--quiet"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><span>Waiting</span></span></td></tr></tbody></table>
+    </section>
+    <section class="surf surf--timeline_log" aria-labelledby="surf-timeline_log">
+      <div class="surf__head"><h2 id="surf-timeline_log" class="surf__kind">timeline_log</h2><span class="wfp wfp--det"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.800v2M8 12.200v2M1.8 8h2M12.2 8h2M3.6 3.600L5 5M11 11l1.4 1.400M3.6 12.400L5 11M11 5l1.4-1.4"/></svg>Host-generated</span></div>
+      <ol class="trail"><li><time class="num">14:05</time><span><bdi>Run started</bdi></span></li><li><time class="num">14:40</time><span><bdi>Lane review nudged</bdi></span></li><li><time class="num">15:10</time><span><bdi>Human review requested</bdi></span></li></ol>
+      <p class="tz"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.200l2 1.3"/></svg><span>Times in CST</span></p>
+    </section>
+    <section class="surf surf--sparkline_series" aria-labelledby="surf-sparkline_series">
+      <div class="surf__head"><h2 id="surf-sparkline_series" class="surf__kind">sparkline_series</h2><span class="wfp wfp--det"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.800v2M8 12.200v2M1.8 8h2M12.2 8h2M3.6 3.600L5 5M11 11l1.4 1.400M3.6 12.400L5 11M11 5l1.4-1.4"/></svg>Host-generated</span></div>
+      <p class="sub"><bdi>Tokens per minute (last 30 min)</bdi></p>
+      <svg class="spark" viewBox="0 0 240 60" preserveAspectRatio="none" role="img" aria-label="Line from 120 to 190, minimum 60, maximum 220"><path class="spark__grid" d="M0 43.0H240M0 30.0H240M0 17.0H240M0 4.0H240"/><path class="spark__base" d="M0 59.5H240"/><polyline class="spark__line" points="4.0,27.6 29.8,13.5 55.6,18.2 81.3,4.0 107.1,34.7 132.9,41.8 158.7,38.3 184.4,22.9 210.2,6.4 236.0,11.1"/><circle class="spark__dot" cx="236.0" cy="11.1" r="3"/></svg>
+      <dl class="legend"><div><dt>Min</dt><dd class="num">60</dd></div><div><dt>Max</dt><dd class="num">220</dd></div><div><dt>Latest</dt><dd class="num">190</dd></div></dl>
+    </section>
+    <section class="surf surf--action_chips" aria-labelledby="surf-action_chips" data-agent-hidden>
+      <div class="surf__head"><h2 id="surf-action_chips" class="surf__kind">action_chips</h2><span class="wfp wfp--ovl"><svg class="i" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.500l6 3-6 3-6-3z"/><path d="M2 9.500l6 3 6-3"/></svg>Orchestrator-authored</span></div>
+      <ul class="chips"><li><a class="chip" href="thread.html">Open thread</a></li><li><a class="chip" href="diff.html">Open diff</a></li><li><a class="chip" href="inbox.html">Open inbox item</a></li></ul>
+      <p class="sub">The overlay proposes these, so they are dashed and monospace. A solid button is always the host’s.</p>
+    </section>
+  </div>
+</main>
+
+</body>
+</html>

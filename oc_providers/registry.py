@@ -16,6 +16,7 @@ from .contracts import (
     ProviderIntegrityError,
     ProviderSessionAdapter,
     ReadinessState,
+    RequestBudgetProtocol,
     SelectionState,
     SlotHandle,
 )
@@ -86,8 +87,9 @@ class UnqualifiedProviderAdapter:
         worker_token: str,
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
+        request_budget: RequestBudgetProtocol | None = None,
     ) -> AbstractContextManager[SlotHandle]:
-        del preflight, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke
+        del preflight, slot_index, slot_root, port, worker_token, acknowledged_exposure_digest, on_revoke, request_budget
         return _RefusedSlotContext(self.kind)
 
     def open_discovery_slot(
@@ -100,6 +102,7 @@ class UnqualifiedProviderAdapter:
         worker_token: str,
         acknowledged_exposure_digest: str | None,
         on_revoke: Callable[[int], None],
+        request_budget: RequestBudgetProtocol | None = None,
     ) -> AbstractContextManager[SlotHandle]:
         return self.open_slot(
             preflight,
@@ -109,6 +112,7 @@ class UnqualifiedProviderAdapter:
             worker_token=worker_token,
             acknowledged_exposure_digest=acknowledged_exposure_digest,
             on_revoke=on_revoke,
+            request_budget=request_budget,
         )
 
 
@@ -117,11 +121,12 @@ def default_session_adapters(
     backend_factory: Callable[[], object],
     proof_gate=None,
 ) -> dict[str, ProviderSessionAdapter]:
-    """Build the production multi-provider adapter map without importing oc_openai at module import."""
+    """Build the production multi-provider adapter map without importing provider packages at module import."""
+    from oc_google.session_adapter import GoogleSessionAdapter
     from oc_openai.session_adapter import OpenAISessionAdapter
 
     return {
         "openai": OpenAISessionAdapter(backend_factory(), proof_gate=proof_gate),
-        "google": UnqualifiedProviderAdapter("google"),
+        "google": GoogleSessionAdapter(),
         "claude": UnqualifiedProviderAdapter("claude"),
     }

@@ -1,0 +1,3 @@
+#!/usr/bin/bash -p
+set -euo pipefail
+exec -c -- /usr/bin/python3 -I -B -S /usr/libexec/oc-sandbox/desktop/ordinary_desktop_entry.py "$@"

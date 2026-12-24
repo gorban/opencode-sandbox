@@ -24,6 +24,10 @@ from oc_openai.managed import relay as relay_mod
 from oc_openai.proof_gate import ProofGateError
 from oc_openai.session_protocol import RequestRefused, StreamAborted
 
+from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
+    return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 
@@ -648,10 +652,21 @@ class _BrokerCase(unittest.TestCase):
         self.usage.mkdir(mode=0o700)
 
     def broker(self, conn=None, *, policy=None, usage=True, **kwargs):
+        from dataclasses import replace as _replace
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_openai_account_key
+        eff_policy = policy if policy is not None else sb.SessionPolicy()
+        if eff_policy.request_budget is None and eff_policy.proof_gate is None:
+            eff_policy = _replace(eff_policy, request_budget=_l1_test_budget())
+        if eff_policy.ordinary_hold_store is None and eff_policy.proof_gate is None and usage:
+            eff_policy = _replace(
+                eff_policy,
+                ordinary_hold_store=OrdinaryHoldStore(self.usage, "openai"),
+                account_key=derive_openai_account_key("edge-test-sub"),
+            )
         broker = sb.SessionBroker(
             socket_path=self.root / 'provider.sock', relay_proof=b'p' * relay_mod.PROOF_SIZE, worker_token=TOKEN,
             lease=self.lease, connection=conn or _Conn(), binding=object(), models=(MODEL,), profile_label='personal',
-            usage_dir=self.usage if usage else None, policy=policy, **kwargs)
+            usage_dir=self.usage if usage else None, policy=eff_policy, **kwargs)
         self.addCleanup(broker.close)
         return broker
 
@@ -735,7 +750,7 @@ class BrokerListenerTests(_BrokerCase):
         before = set(os.listdir('/proc/self/fd'))
         broken = sb.SessionBroker(socket_path=self.root / 'absent' / 'p.sock', relay_proof=b'p' * 32,
                                   worker_token=TOKEN, lease=self.lease, connection=_Conn(), binding=object(),
-                                  models=(MODEL,), profile_label='x')
+                                  models=(MODEL,), profile_label='x', policy=sb.SessionPolicy(request_budget=_l1_test_budget()))
         with self.assertRaises(OSError):
             broken.start()
         self.assertEqual(set(os.listdir('/proc/self/fd')), before)
@@ -1215,6 +1230,10 @@ class HardeningCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'profile changed'):
                 sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
             path.rmdir()
+            path.symlink_to(spec['seccomp'])
+            with self.assertRaisesRegex(RuntimeError, 'unreadable or unsafe'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+            path.unlink()
             path.write_bytes(b'{}')
             path.chmod(0o644)
             with self.assertRaisesRegex(RuntimeError, 'profile changed'):
@@ -1265,6 +1284,9 @@ class LockRootTests(unittest.TestCase):
             var_home = os.stat_result((0o40755, 0, 0, 0, os.getuid() or 1, 0, 0, 0, 0, 0))
             with patch.object(sb.os, 'lstat', lambda path: var_home if str(path) == '/var/home' else lstat(path)):
                 self.assertEqual(sb._normalize_lock_root(Path('/home/u/locks')), Path('/home/u/locks'))
+        real_home = os.stat_result((0o40755, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        with patch.object(sb.os, 'lstat', lambda path: real_home if str(path) == '/home' else real_lstat(path)):
+            self.assertEqual(sb._normalize_lock_root(Path('/home/u/locks')), Path('/home/u/locks'))
         with patch.object(sb.os, 'lstat', side_effect=OSError), self.assertRaisesRegex(RuntimeError, 'Untrusted'):
             sb._normalize_lock_root(Path('/home/u/locks'))
 

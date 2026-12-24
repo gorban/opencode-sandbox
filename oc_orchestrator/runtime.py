@@ -36,16 +36,34 @@ class Failure(RuntimeError):
     """Redacted verification error for the operator."""
 
 
+_HOST_MODE = "distrobox"
+
+
+def get_host_mode() -> str:
+    return _HOST_MODE
+
+
+def configure_host_mode(mode: str) -> None:
+    global _HOST_MODE
+    if mode not in ("distrobox", "local"):
+        raise Failure("invalid host execution mode")
+    _HOST_MODE = mode
+
+
 def host(program, *args, timeout=12, check=True):
     uid = os.getuid()
     home = pwd.getpwuid(uid).pw_dir
     bus = f"/run/user/{uid}/bus"
     env = {"PATH": "/usr/bin:/bin", "HOME": home, "LC_ALL": "C",
            "XDG_RUNTIME_DIR": f"/run/user/{uid}", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}"}
-    command = ["/usr/bin/host-spawn", "--no-pty", "--env=", "/usr/bin/env", "-i",
-               *(f"{key}={value}" for key, value in env.items()), "/usr/bin/timeout", "--kill-after=1s",
-               f"{timeout}s", f"/usr/bin/{program}", *args]
-    env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/host{bus}"
+    if _HOST_MODE == "local":
+        command = ["/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()),
+                   "/usr/bin/timeout", "--kill-after=1s", f"{timeout}s", f"/usr/bin/{program}", *args]
+    else:
+        command = ["/usr/bin/host-spawn", "--no-pty", "--env=", "/usr/bin/env", "-i",
+                   *(f"{key}={value}" for key, value in env.items()), "/usr/bin/timeout", "--kill-after=1s",
+                   f"{timeout}s", f"/usr/bin/{program}", *args]
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/host{bus}"
     try:
         result = capture(command, env=env, timeout=timeout + 4, limit=256 * 1024)
     except (OSError, subprocess.TimeoutExpired, CaptureError):
@@ -79,6 +97,8 @@ def check_private_directory(directory):
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
         raise Failure("unsafe private scratch directory")
+    if _HOST_MODE == "local":
+        return
     expected = f"{info.st_dev}:{info.st_ino}:{uid}:{info.st_mode:x}".encode()
     if host("stat", "-c", "%d:%i:%u:%f", "--", str(directory)).stdout.strip() != expected:
         raise Failure("host and devbox do not share the private scratch path")

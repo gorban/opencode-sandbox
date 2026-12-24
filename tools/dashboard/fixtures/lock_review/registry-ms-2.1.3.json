@@ -1,0 +1,15 @@
+{
+  "dist": {
+    "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+    "signatures": [
+      {
+        "keyid": "SHA256:jl3bwswu80PjjokCgh0o2w5c2U4LhQAE57gj9cz1kzA",
+        "sig": "MEYCIQCpp8dz4QhYMwrrNgFARRXozR4wAyDcUVNXEBw0PmSj+wIhALlCZH2KJyCo9qv/3CfMFsvx9bXKQNQBOqmLstIPXP2L"
+      }
+    ],
+    "tarball": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz"
+  },
+  "license": "MIT",
+  "name": "ms",
+  "version": "2.1.3"
+}

@@ -3,6 +3,7 @@
 import contextlib
 import fcntl
 import hashlib
+from io import BytesIO
 import json
 import os
 import shlex
@@ -16,13 +17,16 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fixtures.seccomp_profile import hardening_spec  # noqa: E402
-from unittest.mock import patch
 
-from oc_openai.connection import ConnectionError
+from oc_openai import responses, session_broker
+from oc_openai.connection import Connection, ConnectionError
+from oc_openai.exposure import ExposureError
 from oc_openai.managed import relay as relay_mod
 from oc_openai.session_broker import (
     SessionBroker,
@@ -30,7 +34,22 @@ from oc_openai.session_broker import (
     USAGE_LOG_NAME,
     generate_opencode_config,
 )
+from oc_openai.session_protocol import StreamAborted
 from oc_openai.session_relay import forward_stream
+
+from oc_providers.launch_limits import LaunchBudgetCoordinator as _L1BudgetCoordinator
+from oc_providers.ordinary_holds import OrdinaryHoldStore as _L2HoldStore, derive_openai_account_key as _l2_account_key
+
+
+def _l1_test_budget(scoped_id: str = 'openai--test', display_name: str = 'openai/test'):
+    return _L1BudgetCoordinator().budget_for(scoped_id, display_name)
+
+
+def _l2_test_hold(state_dir: Path, sub: str = "openai-test-sub") -> dict[str, object]:
+    return {
+        "ordinary_hold_store": _L2HoldStore(state_dir, "openai"),
+        "account_key": _l2_account_key(sub),
+    }
 
 SOURCE = Path(__file__).resolve().parents[1]
 
@@ -100,6 +119,519 @@ def _send_via_relay(sock_path: Path, lease: relay_mod.Lease, proof: bytes, raw_r
         t.join(3)
 
 
+class BrokerRefusalTests(unittest.TestCase):
+    """Exercise the broker with local in-memory state and application write sentinels."""
+
+    def setUp(self):
+        self.connect = self.enterContext(patch.object(responses, "_connect"))
+        self._make_broker()
+
+    def _make_broker(self):
+        self.model = "gpt-6.2-sol"
+        self.proof = b"p" * relay_mod.PROOF_SIZE
+        self.token = "t" * 43
+        self.status = Mock(return_value="active")
+        lease = SimpleNamespace(
+            status=self.status,
+            active=lambda: self.status() == "active",
+            fence=contextlib.nullcontext,
+            deadline_ns=time.monotonic_ns() + 60 * 10**9,
+        )
+        self.peer = Mock()
+        self.peer.gettimeout.return_value = 2
+        self.sock = Mock()
+        self.sock.send.side_effect = len
+        self.connection = Connection(Path("unused"))
+        self.connection._store = SimpleNamespace(
+            locked=contextlib.nullcontext,
+            read=lambda _directory, *, on_read=None: {},
+        )
+        self.connection._current = lambda _binding: lambda _record: None
+        self.connection._require_dispatchable = Mock()
+        self.connection.require_active = Mock()
+        self.connection._refresh = Mock(return_value="inert")
+        self.connection._models = Mock(return_value=(self.model,))
+        self.connect.reset_mock()
+        self.connect.return_value = contextlib.nullcontext(self.sock)
+        self.notify = Mock()
+        self.selected = Mock(return_value=True)
+        self._hold_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._hold_root.chmod(0o700)
+        hold_kwargs = _l2_test_hold(self._hold_root)
+        self.broker = SessionBroker(
+            socket_path=Path("unused"), relay_proof=self.proof, worker_token=self.token,
+            lease=lease, connection=self.connection, binding=SimpleNamespace(generation=1),
+            models=(self.model,), profile_label="inert",
+            policy=SessionPolicy(
+                is_selected=self.selected, on_revoke=self.notify,
+                request_budget=_l1_test_budget(), **hold_kwargs,
+            ),
+        )
+        live = hold_kwargs["ordinary_hold_store"].acquire_live_slot(hold_kwargs["account_key"], slot_live_id=self.broker._slot_live_id)
+        self.broker._live_lock = live
+        self.addCleanup(lambda: hold_kwargs["ordinary_hold_store"].release_live_slot_clean(live))
+        self.broker._clients[self.peer] = threading.current_thread()
+        self.broker._exposure_fence = lambda _peer: contextlib.nullcontext()
+        self.broker._claim_proof_write = Mock()
+        body = json.dumps({
+            "model": self.model, "stream": True, "store": False,
+            "input": [{"role": "user", "content": "synthetic"}],
+        }).encode()
+        self.request = (
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\n"
+            f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode() + body
+        self.broker._read_peer_request = Mock(return_value=self.request)
+
+    def _framed_peer(self):
+        del self.broker._read_peer_request
+        frame = (
+            relay_mod.PROOF_PREFIX + self.proof
+            + session_broker.REQUEST_LENGTH.pack(len(self.request)) + self.request
+        )
+        self.peer.recv.side_effect = BytesIO(frame).read
+        actions = Mock()
+        actions.attach_mock(self.peer.sendall, "reply")
+        actions.attach_mock(self.peer.shutdown, "shutdown")
+        actions.attach_mock(self.peer.close, "close")
+        return actions
+
+    def _assert_original_peer_refusal(self, actions):
+        self._assert_response(b"403 Forbidden", b"exposure_hold")
+        self.assertEqual([action[0] for action in actions.mock_calls], ["reply", "shutdown", "close"])
+        self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.notify.assert_called_once()
+        self.broker._claim_proof_write.assert_not_called()
+        self.sock.send.assert_not_called()
+        self.sock.sendall.assert_not_called()
+
+    def test_fenced_exposure_refusal_is_sent_before_original_peer_retirement(self):
+        actions = self._framed_peer()
+        self.broker._exposure_dir = Path("unused")
+        del self.broker._exposure_fence
+        self.broker._record_usage = Mock()
+
+        with patch.object(session_broker, "ExposureLedger") as ledger:
+            ledger.return_value.dispatch_fence.side_effect = ExposureError("exposure_hold_changed")
+            self.broker._handle_peer(self.peer)
+
+        self._assert_original_peer_refusal(actions)
+        self.broker._record_usage.assert_called_once_with(
+            model=self.model, outcome="exposure_hold_changed", usage=None,
+        )
+        self.connect.assert_called_once()
+
+    def test_already_latched_watcher_refuses_newly_registered_original_peer(self):
+        actions = self._framed_peer()
+        self.broker._exposure_mutated = Mock(return_value=True)
+        latched = threading.Event()
+        self.notify.side_effect = latched.set
+        watcher = threading.Thread(target=self.broker._watch_revocation, daemon=True)
+        self.addCleanup(watcher.join, 1)
+        self.addCleanup(self.broker._stopped.set)
+        self.broker._clients.pop(self.peer)
+        watcher.start()
+        self.assertTrue(latched.wait(3))
+        self.broker._clients[self.peer] = threading.current_thread()
+        read = self.peer.recv.side_effect
+
+        def read_registered_peer(size):
+            with self.broker._lock:
+                registrations = [(event.is_set(), exposure) for event, exposure in self.broker._cancels.items()]
+            self.assertEqual(registrations, [(True, True)])
+            return read(size)
+
+        self.peer.recv.side_effect = read_registered_peer
+        self.broker._handle_peer(self.peer)
+
+        self._assert_original_peer_refusal(actions)
+        self.connect.assert_not_called()
+        self.connection._refresh.assert_not_called()
+        self.broker._exposure_mutated.assert_called_once()
+
+    def _assert_response(self, status, code):
+        self.peer.sendall.assert_called_once()
+        reply = self.peer.sendall.call_args.args[0]
+        self.assertIn(status, reply)
+        self.assertIn(code, reply)
+
+    def test_broker_event_cancellation_before_dispatch_has_an_exposure_reply(self):
+        def check_model(*_args):
+            self.broker._trigger_revocation(exposure=True)
+            self.peer.shutdown.assert_not_called()
+            return (self.model,)
+
+        self.connection._models.side_effect = check_model
+        self.broker._handle_peer(self.peer)
+
+        self._assert_response(b"403 Forbidden", b"exposure_hold")
+        self.peer.settimeout.assert_called_once_with(2)
+        self.notify.assert_called_once()
+        self.connect.assert_called_once()
+        self.broker._claim_proof_write.assert_not_called()
+        self.sock.send.assert_not_called()
+
+    def test_interrupted_exposure_reply_records_the_classified_refusal(self):
+        self.broker._record_usage = Mock()
+        self.peer.sendall.side_effect = KeyboardInterrupt
+
+        def check_model(*_args):
+            self.broker._trigger_revocation(exposure=True)
+            return (self.model,)
+
+        self.connection._models.side_effect = check_model
+        with self.assertRaises(KeyboardInterrupt):
+            self.broker._handle_peer(self.peer)
+
+        self.broker._record_usage.assert_called_once_with(
+            model=self.model, outcome="exposure_hold_active", usage=None,
+        )
+        self.peer.close.assert_called_once()
+        self.sock.send.assert_not_called()
+
+    def _watch_without_sleep(self):
+        error = AssertionError("watcher must retire without another poll")
+        with patch.object(self.broker._stopped, "wait", side_effect=error):
+            self.broker._watch_revocation()
+
+    def test_watch_checks_terminal_before_exposure_ledger(self):
+        self.status.return_value = "terminal"
+        self.broker._exposure_mutated = Mock(return_value=True)
+        self._watch_without_sleep()
+
+        self.broker._exposure_mutated.assert_not_called()
+        self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.notify.assert_called_once()
+        self.sock.send.assert_not_called()
+
+    def test_watch_latches_exposure_and_observes_subsequent_retirement(self):
+        for retired in ("connection", "profile", "lease"):
+            with self.subTest(retired=retired):
+                self._make_broker()
+                self.broker._exposure_mutated = Mock(return_value=True)
+
+                def retire(_timeout):
+                    wait.assert_called_once()
+                    self.peer.shutdown.assert_not_called()
+                    if retired == "connection":
+                        self.connection.require_active.side_effect = ConnectionError("connection_retired")
+                    elif retired == "profile":
+                        self.selected.return_value = False
+                    else:
+                        self.status.return_value = "terminal"
+
+                with patch.object(self.broker._stopped, "wait", side_effect=retire) as wait:
+                    self.broker._watch_revocation()
+
+                wait.assert_called_once()
+                self.broker._exposure_mutated.assert_called_once()
+                self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+                self.notify.assert_called_once()
+                self.sock.send.assert_not_called()
+
+    def test_watch_does_not_redispatch_an_already_known_generic_retirement(self):
+        self.broker._trigger_revocation()
+        self.broker._exposure_mutated = Mock()
+        self._watch_without_sleep()
+
+        self.connection.require_active.assert_not_called()
+        self.broker._exposure_mutated.assert_not_called()
+        self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.notify.assert_called_once()
+
+    def test_watcher_does_not_repeat_generic_revocation_published_during_binding_check(self):
+        def retire(_binding):
+            self.broker._trigger_revocation()
+            raise ConnectionError("connection_retired")
+
+        self.connection.require_active.side_effect = retire
+        self.broker._exposure_mutated = Mock()
+        self._watch_without_sleep()
+
+        self.broker._exposure_mutated.assert_not_called()
+        self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.notify.assert_called_once()
+
+    def test_generic_reason_takes_precedence_in_both_observation_orders(self):
+        for reasons in ((True, False), (False, True)):
+            with self.subTest(exposure_order=reasons):
+                self._make_broker()
+                for exposure in reasons:
+                    self.broker._trigger_revocation(exposure=exposure)
+                self.broker._handle_peer(self.peer)
+
+                self._assert_response(b"401 Unauthorized", b"session_revoked")
+                self.notify.assert_called_once()
+                self.sock.send.assert_not_called()
+
+    def test_exposure_skips_an_excluded_peer_and_peers_before_enrollment(self):
+        enrolled = Mock()
+        waiting = Mock()
+        excluded = self.peer
+        peers = (excluded, enrolled, waiting)
+        cancellations = [threading.Event() for _ in peers]
+        with self.broker._lock:
+            for peer, event in zip(peers, cancellations, strict=True):
+                self.broker._clients[peer] = threading.current_thread()
+                self.broker._register_peer_cancel(event)
+        self.broker._enroll_possible_send(excluded, cancellations[0])
+        self.broker._enroll_possible_send(enrolled, cancellations[1])
+
+        self.broker._trigger_revocation(exposure=True, exclude_peer=excluded)
+
+        excluded.shutdown.assert_not_called()
+        waiting.shutdown.assert_not_called()
+        enrolled.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.assertTrue(all(event.is_set() for event in cancellations))
+        self.notify.assert_called_once()
+
+    def test_preexisting_cancellation_refuses_enrollment(self):
+        cancel = threading.Event()
+        cancel.set()
+
+        with self.assertRaisesRegex(ConnectionError, "^openai_operation_cancelled$"):
+            self.broker._enroll_possible_send(self.peer, cancel)
+
+        self.assertNotIn(self.peer, self.broker._possible_send_peers)
+        self.peer.shutdown.assert_not_called()
+
+    def test_cancellation_without_a_set_registered_event_keeps_normal_refusal(self):
+        error_code = "openai_operation_cancelled"
+        foreign_cancel = threading.Event()
+        foreign_cancel.set()
+        self.connection._models.side_effect = ConnectionError(error_code)
+
+        self.assertEqual(self.broker._classify_peer_error(self.peer, foreign_cancel, error_code), error_code)
+        self.broker._handle_peer(self.peer)
+
+        self._assert_response(b"503", b"cancelled")
+        self.connect.assert_not_called()
+        self.sock.send.assert_not_called()
+
+    def test_inactive_lease_refuses_request_before_provider_work(self):
+        self.status.return_value = "pending"
+        self.broker._handle_peer(self.peer)
+
+        self._assert_response(b"401 Unauthorized", b"session_revoked")
+        self.connection._refresh.assert_not_called()
+        self.connect.assert_not_called()
+        self.sock.send.assert_not_called()
+
+    def _stop_or_revoke(self, reason):
+        if reason == "stop":
+            self.broker.close()
+        else:
+            self.broker._trigger_revocation(exposure=reason == "exposure")
+
+    def _assert_write_refused(self, reason):
+        if reason == "exposure":
+            self._assert_response(b"403 Forbidden", b"exposure_hold")
+        else:
+            self._assert_response(b"401 Unauthorized", b"session_revoked")
+        self.connect.assert_called_once()
+        self.sock.send.assert_not_called()
+        self.sock.sendall.assert_not_called()
+
+    def test_refusal_inside_write_fence_leaves_proof_unspent(self):
+        for reason in ("exposure", "generic", "stop"):
+            with self.subTest(reason=reason):
+                self._make_broker()
+
+                @contextlib.contextmanager
+                def exposure_fence(_peer):
+                    self._stop_or_revoke(reason)
+                    yield
+
+                self.broker._exposure_fence = exposure_fence
+                self.broker._handle_peer(self.peer)
+
+                self._assert_write_refused(reason)
+                self.broker._claim_proof_write.assert_not_called()
+
+    def test_refusal_after_proof_preserves_claim_and_prevents_first_write(self):
+        for reason in ("exposure", "generic", "stop"):
+            with self.subTest(reason=reason):
+                self._make_broker()
+                self.broker._claim_proof_write.side_effect = lambda *_args: self._stop_or_revoke(reason)
+                self.broker._handle_peer(self.peer)
+
+                self._assert_write_refused(reason)
+                self.broker._claim_proof_write.assert_called_once()
+
+    def test_retirement_callback_can_remove_original_reply_path_without_a_send(self):
+        retired = threading.Event()
+
+        def retire():
+            self.peer.sendall.side_effect = OSError("inert peer closed")
+            retired.set()
+
+        worker = threading.Thread(target=retire, daemon=True)
+        self.notify.side_effect = worker.start
+
+        def check_model(*_args):
+            self.broker._trigger_revocation(exposure=True)
+            self.assertTrue(retired.wait(1))
+            return (self.model,)
+
+        self.connection._models.side_effect = check_model
+        self.broker._handle_peer(self.peer)
+
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.notify.assert_called_once()
+        self.peer.sendall.assert_called_once()
+        self.sock.send.assert_not_called()
+
+    def test_lease_can_become_terminal_before_exposure_refusal(self):
+        def check_model(*_args):
+            self.broker._trigger_revocation(exposure=True)
+            self.status.return_value = "terminal"
+            return (self.model,)
+
+        self.connection._models.side_effect = check_model
+        self.broker._handle_peer(self.peer)
+
+        self._assert_response(b"401 Unauthorized", b"session_revoked")
+        self.notify.assert_called_once()
+        self.sock.send.assert_not_called()
+
+    def test_independent_errors_keep_their_existing_status_during_exposure(self):
+        for error, status, code in (
+            ("exposure_lock_busy", b"503", b"exposure_busy"),
+            ("connection_retired", b"401", b"session_revoked"),
+            ("openai_operation_timed_out", b"504", b"timeout"),
+            ("proof_gate_spent", b"403", b"proof_gate_spent"),
+            ("provider_network_error", b"502", b"provider_error"),
+        ):
+            with self.subTest(error=error):
+                self._make_broker()
+
+                def refuse(*_args):
+                    self.broker._trigger_revocation(exposure=True)
+                    raise ConnectionError(error)
+
+                self.broker._claim_proof_write.side_effect = refuse
+                self.broker._handle_peer(self.peer)
+
+                self._assert_response(status, code)
+                self.sock.send.assert_not_called()
+
+    def test_exposure_stops_an_enrolled_stream_without_a_second_response(self):
+        def next_event():
+            self.broker._send_fenced.assert_called_once()
+            self.broker._trigger_revocation(exposure=True)
+            self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            yield {"type": "response.output_text.delta", "delta": "synthetic"}
+
+        self.broker._send_fenced = Mock()
+        with (
+            patch.object(responses, "_StrictResponse", return_value=Mock(status=200)),
+            patch.object(responses, "_validate_http"),
+            patch.object(responses, "_events", return_value=next_event()),
+        ):
+            self.broker._handle_peer(self.peer)
+
+        self.sock.send.assert_called_once()
+        self.broker._send_fenced.assert_called_once()
+        self.peer.sendall.assert_not_called()
+        self.notify.assert_called_once()
+
+    def test_enrolled_cancellation_before_headers_has_no_fallback_reply(self):
+        self.broker._send_fenced = Mock()
+        self.broker._record_usage = Mock()
+        before_retirement = []
+
+        def complete_inert_send(payload):
+            self.broker._trigger_revocation(exposure=True)
+            return len(payload)
+
+        def record_before_retirement(**_usage):
+            with self.broker._lock:
+                enrolled = self.peer in self.broker._possible_send_peers
+            before_retirement.append((enrolled, self.peer.shutdown.call_count))
+
+        self.sock.send.side_effect = complete_inert_send
+        self.broker._record_usage.side_effect = record_before_retirement
+        with patch.object(self.broker, "_classify_peer_error", wraps=self.broker._classify_peer_error) as classify:
+            self.broker._handle_peer(self.peer)
+
+        self.sock.send.assert_called_once()
+        self.notify.assert_called_once()
+        classify.assert_called_once()
+        self.assertIs(classify.call_args.args[0], self.peer)
+        self.assertEqual(classify.call_args.args[2], "openai_operation_cancelled")
+        self.broker._send_fenced.assert_not_called()
+        self.peer.sendall.assert_not_called()
+        self.broker._record_usage.assert_called_once_with(
+            model=self.model, outcome="openai_operation_cancelled", usage=None,
+        )
+        self.assertEqual(before_retirement, [(True, 1)])
+        self.assertEqual(self.peer.shutdown.call_count, 2)
+        self.assertNotIn(self.peer, self.broker._possible_send_peers)
+
+    def test_failed_header_attempt_never_gets_a_second_status(self):
+        for exposure in (False, True):
+            with self.subTest(exposure=exposure):
+                self._make_broker()
+                response = Mock(status=200)
+
+                def fail_header(_peer, _payload):
+                    if exposure:
+                        self.broker._trigger_revocation(exposure=True)
+                    raise StreamAborted("session_revoked")
+
+                self.broker._send_fenced = Mock(side_effect=fail_header)
+                with (
+                    patch.object(responses, "_StrictResponse", return_value=response),
+                    patch.object(responses, "_validate_http"),
+                    patch.object(responses, "_events", return_value=iter(())),
+                ):
+                    self.broker._handle_peer(self.peer)
+
+                self.sock.send.assert_called_once()
+                self.broker._send_fenced.assert_called_once()
+                self.peer.sendall.assert_not_called()
+                if exposure:
+                    # Exposure shutdown and the outer peer retirement both own this peer.
+                    self.assertEqual(self.peer.shutdown.call_count, 2)
+
+    def test_exposure_fence_distinguishes_write_and_ledger_errors(self):
+        self.broker._exposure_dir = Path("unused")
+        del self.broker._exposure_fence
+        write_error = OSError("inert transport error")
+
+        @contextlib.contextmanager
+        def dispatch_fence(**_kwargs):
+            try:
+                yield
+            except OSError:
+                raise ExposureError("exposure_store_unavailable") from None
+
+        with patch.object(session_broker, "ExposureLedger") as ledger:
+            ledger.return_value.dispatch_fence.side_effect = dispatch_fence
+            fence = self.broker._exposure_fence(self.peer)
+            with self.assertRaises(OSError) as error, fence:
+                raise write_error
+            self.assertIs(error.exception, write_error)
+            self.notify.assert_not_called()
+
+            ledger.return_value.dispatch_fence.side_effect = ExposureError("exposure_store_unavailable")
+            fence = self.broker._exposure_fence(self.peer)
+            with contextlib.ExitStack() as stack:
+                self.assertRaisesRegex(ConnectionError, "^exposure_store_unavailable$", stack.enter_context, fence)
+            self.notify.assert_called_once()
+
+    def test_unrevoked_first_send_error_keeps_existing_provider_error(self):
+        self.sock.send.side_effect = OSError
+        self.broker._handle_peer(self.peer)
+
+        self._assert_response(b"502 Bad Gateway", b"provider_error")
+        self.sock.send.assert_called_once()
+        self.sock.sendall.assert_not_called()
+        self.connect.assert_called_once()
+
+
 class SessionBrokerTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -134,7 +666,7 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=conn, binding=object(), models=("gpt-6.2-sol",),
             profile_label="personal", usage_dir=self.usage_dir,
-        )
+            policy=SessionPolicy(request_budget=_l1_test_budget(), **_l2_test_hold(self.usage_dir)),)
         broker.start()
         self.addCleanup(broker.close)
 
@@ -181,7 +713,7 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(bad_events), binding=object(), models=("gpt-6.2-sol",),
             profile_label="personal", usage_dir=self.usage_dir,
-        )
+            policy=SessionPolicy(request_budget=_l1_test_budget(), **_l2_test_hold(self.usage_dir)),)
         broker.start()
         self.addCleanup(broker.close)
 
@@ -207,7 +739,7 @@ class SessionBrokerTests(unittest.TestCase):
         broker = SessionBroker(
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=conn, binding=object(), models=("gpt-6.2-sol",),
-            profile_label="personal", policy=SessionPolicy(on_revoke=revoked.set),
+            profile_label="personal", policy=SessionPolicy(on_revoke=revoked.set, request_budget=_l1_test_budget()),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -248,7 +780,7 @@ class SessionBrokerTests(unittest.TestCase):
                 (["--provider", "openai", "-d"], "cannot be combined"),
                 (["--provider", "openai", "-x"], "cannot be combined"),
                 (["--provider", "claude"], "not yet qualified"),
-                (["--provider", "google"], "not yet qualified"),
+                (["--provider", "google/BAD_LABEL"], "invalid provider instance label"),
                 (["--provider", "bogus"], "unsupported provider"),
                 (["--provider", "openai", "--provider", "openai"], "only be specified once"),
                 (["-i", "openai-relay", "-k"], "invalid instance name"),
@@ -274,7 +806,8 @@ class SessionBrokerTests(unittest.TestCase):
         broker = SessionBroker(
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
-            profile_label="personal", usage_dir=missing_dir, policy=SessionPolicy(exposure_dir=self.usage_dir),
+            profile_label="personal", usage_dir=missing_dir,
+            policy=SessionPolicy(exposure_dir=self.usage_dir, request_budget=_l1_test_budget(), **_l2_test_hold(self.usage_dir)),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -434,6 +967,9 @@ class SessionBrokerTests(unittest.TestCase):
 
                     def require_active(self, _binding):
                         return None
+
+                    def account_subject(self, _binding):
+                        return "fake-sub-work"
                 return self._profile, _Conn(), object()
 
             def profile_valid(self, label, epoch, *, directory, client_id):
@@ -683,7 +1219,8 @@ class SessionBrokerTests(unittest.TestCase):
         broker = SessionBroker(
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
-            profile_label="personal", usage_dir=self.usage_dir, policy=SessionPolicy(exposure_dir=self.usage_dir),
+            profile_label="personal", usage_dir=self.usage_dir,
+            policy=SessionPolicy(exposure_dir=self.usage_dir, request_budget=_l1_test_budget(), **_l2_test_hold(self.usage_dir)),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -704,15 +1241,18 @@ class SessionBrokerTests(unittest.TestCase):
         self.assertEqual(upstream_calls, [])
 
         # Exact foreground-acknowledged snapshot allows dispatch, but any new receipt immediately blocks again.
+        broker.close()
         hold = ledger.inspect_hold()
         self.assertTrue(hold.blocked)
-        broker.close()
         sock2 = self.root / "provider2.sock"
         broker2 = SessionBroker(
             socket_path=sock2, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
             profile_label="personal", usage_dir=self.usage_dir,
-            policy=SessionPolicy(exposure_dir=self.usage_dir, acknowledged_exposure_digest=hold.digest),
+            policy=SessionPolicy(
+                exposure_dir=self.usage_dir, acknowledged_exposure_digest=hold.digest,
+                request_budget=_l1_test_budget(), **_l2_test_hold(self.usage_dir),
+            ),
         )
         broker2.start()
         self.addCleanup(broker2.close)
@@ -857,6 +1397,9 @@ class SessionBrokerTests(unittest.TestCase):
                 class _Conn:
                     def models(self, _binding):
                         return ("gpt-6.2-sol",)
+
+                    def account_subject(self, _binding):
+                        return "fake-sub-work"
                 prof = Profile(label, self._state / label, "urn:uuid:" + "0" * 8 + "-0000-4000-8000-" + "0" * 12,
                                "epoch-1", "client-1", False, True)
                 return prof, _Conn(), object()
@@ -1009,7 +1552,10 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=sock_rev, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(revoke_after_completed), binding=object(),
             models=("gpt-6.2-sol",), profile_label="personal", usage_dir=self.usage_dir,
-            policy=SessionPolicy(exposure_dir=self.usage_dir, is_selected=lambda: selected[0]),
+            policy=SessionPolicy(
+                exposure_dir=self.usage_dir, is_selected=lambda: selected[0],
+                request_budget=_l1_test_budget(), **_l2_test_hold(self.usage_dir),
+            ),
         )
         broker_rev.start()
         self.addCleanup(broker_rev.close)
@@ -1104,7 +1650,7 @@ class SessionBrokerTests(unittest.TestCase):
                 exposure_dir=backend._state,
                 authorization=lambda: backend.selected_fence(label, epoch),
                 is_selected=lambda: backend.active_selection() == (label, epoch),
-            ),
+                request_budget=_l1_test_budget(), **_l2_test_hold(backend._state),),
         )
         broker_real.start()
         self.addCleanup(broker_real.close)
@@ -1179,7 +1725,7 @@ class SessionBrokerTests(unittest.TestCase):
                 exposure_dir=backend._state,
                 authorization=lambda: backend.selected_fence(label, epoch),
                 is_selected=lambda: backend.active_selection() == (label, epoch),
-            ),
+                request_budget=_l1_test_budget(), **_l2_test_hold(backend._state),),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -1235,7 +1781,10 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=sock_mb, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(two_tool_events), binding=object(),
             models=("gpt-6.2-sol",), profile_label="personal", usage_dir=self.usage_dir,
-            policy=SessionPolicy(exposure_dir=self.usage_dir, is_selected=lambda: selected[0]),
+            policy=SessionPolicy(
+                exposure_dir=self.usage_dir, is_selected=lambda: selected[0],
+                request_budget=_l1_test_budget(), **_l2_test_hold(self.usage_dir),
+            ),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -1344,7 +1893,10 @@ class SessionBrokerTests(unittest.TestCase):
             socket_path=self.sock_path, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(lambda _b: iter(())), binding=object(),
             models=("gpt-6.2-sol",), profile_label="personal", usage_dir=self.usage_dir,
-            policy=SessionPolicy(exposure_dir=self.usage_dir, authorization=tracked_auth),
+            policy=SessionPolicy(
+                exposure_dir=self.usage_dir, authorization=tracked_auth,
+                request_budget=_l1_test_budget(), **_l2_test_hold(self.usage_dir),
+            ),
         )
 
         # Create a stalled Unix socket pair whose peer stops reading so a large payload fills the kernel buffer.
@@ -1449,7 +2001,7 @@ class SessionBrokerTests(unittest.TestCase):
                 exposure_dir=backend._state,
                 authorization=lambda: backend.selected_fence(label, epoch),
                 is_selected=lambda: backend.active_selection() == (label, epoch),
-            ),
+                request_budget=_l1_test_budget(), **_l2_test_hold(backend._state),),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -1494,7 +2046,7 @@ class SessionBrokerTests(unittest.TestCase):
                 exposure_dir=backend._state,
                 authorization=lambda: backend.selected_fence(label, epoch),
                 is_selected=lambda: backend.active_selection() == (label, epoch),
-            ),
+                request_budget=_l1_test_budget(), **_l2_test_hold(backend._state),),
         )
         broker_rw.start()
         self.addCleanup(broker_rw.close)
@@ -1594,11 +2146,11 @@ class SessionBrokerTests(unittest.TestCase):
         slot_a_cm = adapter.open_slot(
             pref_a, slot_index=0, slot_root=slot_a_root, port=8401,
             worker_token=tok_a, acknowledged_exposure_digest=None, on_revoke=coordinator.on_revoke,
-        )
+         request_budget=_l1_test_budget(),)
         slot_b_cm = adapter.open_slot(
             pref_b, slot_index=1, slot_root=slot_b_root, port=8402,
             worker_token=tok_b, acknowledged_exposure_digest=None, on_revoke=coordinator.on_revoke,
-        )
+         request_budget=_l1_test_budget(),)
         with patch.object(session_broker, "_remove_container_verified", side_effect=fake_remove):
             handle_a = slot_a_cm.__enter__()
             handle_b = slot_b_cm.__enter__()
@@ -2237,7 +2789,8 @@ case "$1 $2" in
     fi
     if [[ "$*" == *"oc.ports"* ]]; then echo ""; exit 0; fi
     if [[ "$*" == *"PortBindings"* ]]; then echo "{{}}"; exit 0; fi
-    if [[ "$*" == *"oc.podcfg"* ]]; then echo "v1|"; exit 0; fi
+    if [[ "$*" == *"oc.podcfg"* ]]; then echo "v2|addr=127.0.1.2|excl=5432,9222|"; exit 0; fi
+    if [[ "$*" == *"{{{{.InfraContainerID}}}}"* ]]; then echo "{('1' * 64)}"; exit 0; fi
     if [[ "$*" == *".Containers"* ]]; then printf '%b' "${{STUB_POD_CONTAINERS:-}}"; exit 0; fi
     exit 0 ;;
   "pod create")
@@ -2265,6 +2818,9 @@ case "$1 $2" in
     exit 1 ;;
   "container inspect")
     target="${{@: -1}}"
+    if [[ "$*" == *".State.Pid"* ]]; then echo "4242"; exit 0; fi
+    if [[ "$*" == *".NetworkSettings.SandboxKey"* ]]; then echo "/run/user/1000/netns/stub"; exit 0; fi
+    if [[ "$*" == *".State.Status"* && "$target" == "{('1' * 64)}" ]]; then echo "running"; exit 0; fi
     if [[ "$*" == *"oc.role"* && "$*" != *"{{{{.Id}}}}"* ]]; then
       if [[ "$target" == *-relay-* ]]; then echo "provider-relay"; exit 0; fi
       echo ""; exit 0
@@ -2387,6 +2943,39 @@ esac
         self.assertEqual(podman_log.read_text().splitlines(), ["podman --version"])
 
         # 3. pod_relays / any_relay_running: running `oc-relay-0` blocks `-r -n`, and exact `pod inspect` is used.
+        relay_checkout = self.root / "gate4_relay_checkout"
+        relay_checkout.mkdir(mode=0o700, exist_ok=True)
+        for fname in (
+            "oc-sandbox", "oc-bridge.py", "oc-bridge-unit.py", "oc-setup-lock.py", "oc-launch-recovery.py",
+            "oc-openai-session.py", "oc-opencode-run.py", "oc-opencode-update.py",
+            "oc-opencode-supervisor.py",
+        ):
+            dst = relay_checkout / fname
+            if dst.exists():
+                dst.unlink()
+            shutil.copyfile(SOURCE / fname, dst)
+            dst.chmod(0o755 if fname == "oc-sandbox" else 0o644)
+        (relay_checkout / "tools").mkdir(mode=0o700, exist_ok=True)
+        oc_net_p = relay_checkout / "tools" / "oc_net.py"
+        oc_net_p.write_text(
+            "import os, pathlib, sys\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'excluded-ports': print('5432,9222')\n"
+            "elif cmd == 'hostname': print('oc-sandbox.internal' if sys.argv[2] == 'default' else f'{sys.argv[2]}.oc-sandbox.internal')\n"
+            "elif cmd == 'hold-lock':\n"
+            "    print(f'LOCKED {os.getpid()} 1', flush=True)\n"
+            "    sys.stdin.read()\n"
+            "elif cmd == 'allocate-addr': print('127.0.1.2')\n"
+            "elif cmd == 'write-pasta':\n"
+            "    p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True)\n"
+            "    c = p / f'pasta-{sys.argv[3]}.conf'; c.write_text('[network]\\n'); print(c)\n",
+            encoding="utf-8",
+        )
+        oc_net_p.chmod(0o644)
+        for fname, body in (("oc_dns.py", "print('already-active')\n"), ("oc_dns_route.py", "# stub\n")):
+            p = relay_checkout / "tools" / fname
+            p.write_text(body, encoding="utf-8")
+            p.chmod(0o644)
         podman_log.write_text("", encoding="utf-8")
         _, env3 = _prepare_home("relay_busy_home")
         env3["OC_OPENCODE_VERSION"] = "keep"
@@ -2394,7 +2983,7 @@ esac
         env3["STUB_POD_CONTAINERS"] = "oc-chromium\\noc-relay-0\\n"
         env3["STUB_RUNNING_RELAY"] = "oc-relay-0"
         res3 = subprocess.run(
-            ["bash", str(script), "-r", "-n"],
+            ["bash", str(relay_checkout / "oc-sandbox"), "-r", "-n"],
             env=env3, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(res3.returncode, 1, res3.stderr)
@@ -2428,6 +3017,27 @@ esac
         ):
             shutil.copyfile(SOURCE / filename, checkout / filename)
         recovery = checkout / "oc-launch-recovery.py"
+        (checkout / "tools").mkdir(mode=0o700, exist_ok=True)
+        oc_net_stub = checkout / "tools" / "oc_net.py"
+        oc_net_stub.write_text(
+            "import os, pathlib, sys\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'excluded-ports': print('5432,9222')\n"
+            "elif cmd == 'hostname': print('oc-sandbox.internal' if sys.argv[2] == 'default' else f'{sys.argv[2]}.oc-sandbox.internal')\n"
+            "elif cmd == 'hold-lock':\n"
+            "    print(f'LOCKED {os.getpid()} 1', flush=True)\n"
+            "    sys.stdin.read()\n"
+            "elif cmd == 'allocate-addr': print('127.0.1.2')\n"
+            "elif cmd == 'write-pasta':\n"
+            "    p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True)\n"
+            "    c = p / f'pasta-{sys.argv[3]}.conf'; c.write_text('[network]\\n'); print(c)\n",
+            encoding="utf-8",
+        )
+        oc_net_stub.chmod(0o644)
+        for name, body in (("oc_dns.py", "print('already-active')\n"), ("oc_dns_route.py", "# stub\n")):
+            stub_p = checkout / "tools" / name
+            stub_p.write_text(body, encoding="utf-8")
+            stub_p.chmod(0o644)
         fake_podman = self.root / "stubs" / "podman"
         pin = f"\ndef _trusted_podman():\n    return {str(fake_podman)!r}\n\n"
         recovery.write_text(recovery.read_text().replace(
@@ -2829,7 +3439,7 @@ with os.fdopen(3) as requests:
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-durable-" + "a" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root)
             coord.record_container("a" * 64, slot_index=0)
@@ -2878,7 +3488,7 @@ with os.fdopen(3) as requests:
             pref, slot_index=0, slot_root=slot_root, port=8401,
             worker_token="tok-exp-" + "a" * 24,
             acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-        )
+         request_budget=_l1_test_budget(),)
         e2e_path = backend._state / "canary-e2e.json"
         hold_payload = json.dumps({
             "run_id": "a" * 32, "binding": binding_digest("a" * 43, "b" * 43), "model": "gpt-6.2-sol",
@@ -2922,7 +3532,8 @@ with os.fdopen(3) as requests:
         broker = SessionBroker(
             socket_path=sock_e, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
-            profile_label="personal", usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir),
+            profile_label="personal", usage_dir=exp_dir,
+            policy=SessionPolicy(exposure_dir=exp_dir, request_budget=_l1_test_budget(), **_l2_test_hold(exp_dir)),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -3062,7 +3673,7 @@ esac
             pref, slot_index=0, slot_root=slot_root, port=8401,
             worker_token="tok-ack-" + "a" * 24,
             acknowledged_exposure_digest=ack_hold.digest, on_revoke=coord.on_revoke,
-        )
+         request_budget=_l1_test_budget(),)
         with patch.object(session_broker, "_remove_container_verified", side_effect=lambda cid: removed.append(cid)):
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root)
@@ -3103,7 +3714,10 @@ esac
             socket_path=sock_ack, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
             profile_label="personal", usage_dir=exp_dir,
-            policy=SessionPolicy(exposure_dir=exp_dir, acknowledged_exposure_digest=hold2.digest),
+            policy=SessionPolicy(
+                exposure_dir=exp_dir, acknowledged_exposure_digest=hold2.digest,
+                request_budget=_l1_test_budget(), **_l2_test_hold(exp_dir),
+            ),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -3147,7 +3761,10 @@ esac
             socket_path=sock_busy, relay_proof=self.proof, worker_token=self.worker_token,
             lease=self.lease, connection=_FakeConn(make_events), binding=object(), models=("gpt-6.2-sol",),
             profile_label="personal", usage_dir=exp_dir,
-            policy=SessionPolicy(exposure_dir=exp_dir, on_revoke=lambda: revoked_cb.append("revoked")),
+            policy=SessionPolicy(
+                exposure_dir=exp_dir, on_revoke=lambda: revoked_cb.append("revoked"),
+                request_budget=_l1_test_budget(), **_l2_test_hold(exp_dir),
+            ),
         )
         broker.start()
         self.addCleanup(broker.close)
@@ -3208,7 +3825,7 @@ esac
                 pref, slot_index=0, slot_root=slot_root, port=8401,
                 worker_token="tok-create-race-" + "a" * 24,
                 acknowledged_exposure_digest=None, on_revoke=coord.on_revoke,
-            )
+             request_budget=_l1_test_budget(),)
             handle = slot_cm.__enter__()
             coord.register_slot(slot_cm, handle, slot_root)
 
@@ -3489,6 +4106,1681 @@ esac
             expected_pat="simulated start failure", expect_retained=False,
         )
         self.assertEqual(removed_ids, [created_id])
+
+
+class _FakeClockBrokerL1:
+    def __init__(self, now: float = 1_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _AutoTerminalBrokerL1:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def attended(self) -> bool:
+        return True
+
+    def write(self, text: str) -> None:
+        self.lines.append(text)
+
+    def error(self, text: str) -> None:
+        self.lines.append(f"ERR: {text}")
+
+    def confirm(self, prompt: str) -> bool:
+        self.lines.append(prompt)
+        return True
+
+    def choose(self, prompt: str, options: list[str]) -> int:
+        return 0
+
+
+class _DummyLeaseL1:
+    def __init__(self) -> None:
+        self.deadline_ns = int((time.monotonic() + 3600) * 1e9)
+        self._active = True
+
+    def active(self) -> bool:
+        return self._active
+
+    def status(self) -> str:
+        return "active" if self._active else "terminal"
+
+    @contextlib.contextmanager
+    def fence(self):
+        yield
+
+
+class _FakeBrokerConnectionL1:
+    def __init__(self, stream_fn) -> None:
+        self._stream_fn = stream_fn
+        self.calls = 0
+
+    def require_active(self, _binding) -> None:
+        return None
+
+    @contextlib.contextmanager
+    def active_fence(self, _binding):
+        yield
+
+    @contextlib.contextmanager
+    def interactive_responses(self, _binding, body, before_send=None, *, write_fence=None, **kwargs):
+        self.calls += 1
+
+        def _fenced_before_send():
+            fence_ctx = write_fence() if write_fence is not None else contextlib.nullcontext()
+            with fence_ctx:
+                if before_send is not None:
+                    before_send()
+
+        events = self._stream_fn(self.calls, body, _fenced_before_send, kwargs)
+        yield iter(events)
+
+
+def _send_uds_http_l1(sock_path: Path, proof: bytes, raw_http: bytes) -> bytes:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(str(sock_path))
+        frame = relay_mod.PROOF_PREFIX + proof + len(raw_http).to_bytes(4, "big") + raw_http
+        s.sendall(frame)
+        chunks: list[bytes] = []
+        while True:
+            data = s.recv(16_384)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+
+def _http_post_responses_l1(token: str, model: str = "gpt-5.4", prompt: str = "hi", port: int = 8401) -> bytes:
+    body = json.dumps({
+        "model": model,
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+        "stream": True,
+        "store": False,
+    }).encode("utf-8")
+    return (
+        f"POST /v1/responses HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        f"Authorization: Bearer {token}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    ).encode("ascii") + body
+
+
+def _http_get_models_l1(token: str, port: int = 8401) -> bytes:
+    return (
+        f"GET /v1/models HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        f"Authorization: Bearer {token}\r\n\r\n"
+    ).encode("ascii")
+
+
+def _completed_sse_events_l1(resp_id: str, model: str, text: str, usage: dict | None) -> list[dict]:
+    msg = {
+        "id": f"msg_{resp_id}", "type": "message", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+    resp = {"id": resp_id, "object": "response", "model": model, "status": "completed", "output": [msg]}
+    if usage is not None:
+        resp["usage"] = usage
+    return [
+        {"type": "response.created", "response": {"id": resp_id, "object": "response", "model": model, "status": "in_progress", "output": []}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {**msg, "status": "in_progress", "content": []}},
+        {"type": "response.output_text.delta", "item_id": msg["id"], "output_index": 0, "content_index": 0, "delta": text},
+        {"type": "response.output_text.done", "item_id": msg["id"], "output_index": 0, "content_index": 0, "text": text},
+        {"type": "response.output_item.done", "output_index": 0, "item": msg},
+        {"type": "response.completed", "response": resp},
+    ]
+
+
+class LaunchLimitsProtocolAndConnectionTests(unittest.TestCase):
+    def test_protocol_retry_after_and_sse_budget_headers(self):
+        from oc_openai.session_protocol import format_error_response, sse_response_headers
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        r429 = format_error_response(429, "instance_prewrite_backoff", "Wait", retry_after=5)
+        self.assertIn(b"HTTP/1.1 429 Too Many Requests\r\n", r429)
+        self.assertIn(b"Retry-After: 5\r\n", r429)
+        with self.assertRaises(ValueError):
+            format_error_response(400, "x", "y", retry_after=5)
+        with self.assertRaises(ValueError):
+            format_error_response(429, "x", "y", retry_after=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            format_error_response(429, "x", "y", retry_after=0)
+
+        coord = LaunchBudgetCoordinator()
+        b = coord.budget_for("openai--w", "openai/w", max_requests=10, max_concurrent=2)
+        for _ in range(8):
+            with b.attempt(worst_case_units=200_000) as st:
+                claim = b.claim_before_write(st, worst_case_input=100_000, worst_case_output=100_000)
+                b.record_completed_usage(claim, actual_usage=(10, 5), upstream_completed=True)
+        hdrs = sse_response_headers(budget_claim=claim)
+        self.assertIn(b"X-OC-Requests-Used: 8\r\n", hdrs)
+        self.assertIn(b"X-OC-Requests-Limit: 10\r\n", hdrs)
+        self.assertIn(b"X-OC-Requests-Remaining: 2\r\n", hdrs)
+        self.assertIn(b"X-OC-Budget-Warning: instance:80\r\n", hdrs)
+
+        class _BadClaimCounts:
+            used, limit, remaining, warnings = -1, 5, 1, ()
+
+        class _BadClaimWarn:
+            used, limit, remaining, warnings = 1, 5, 4, ("evil\r\nheader",)
+
+        with self.assertRaises(ValueError):
+            sse_response_headers(budget_claim=_BadClaimCounts())
+        with self.assertRaises(ValueError):
+            sse_response_headers(budget_claim=_BadClaimWarn())
+
+    def test_models_cache_scoped_to_interactive_attempt_and_bypassed_by_canary(self):
+        from oc_openai.connection import Binding, Connection
+        from oc_openai.responses import API_HOST, MODELS
+
+        clock = _FakeClockBrokerL1(500.0)
+        calls: list[str] = []
+
+        class _FakeTransport:
+            def json(self, host, path, *, bearer, cancellation, dispatch):
+                assert host == API_HOST and path == MODELS
+                calls.append(bearer)
+                return 200, {"models": [{"slug": "gpt-5.4", "visibility": "list"}]}
+
+            @contextlib.contextmanager
+            def responses(self, body, bearer, cancellation, dispatch, **options):
+                yield iter([])
+
+        with tempfile.TemporaryDirectory() as td:
+            conn = Connection(Path(td), transport=_FakeTransport(), clock=clock)
+            conn.require_active = lambda _b: None  # type: ignore[method-assign]
+            conn._dispatch = lambda *a, **k: None  # type: ignore[method-assign]
+            conn._refresh = lambda _b, **_k: "tok_a"  # type: ignore[method-assign]
+            conn._operation = lambda *_a, **_k: contextlib.nullcontext(SimpleNamespace(check=lambda: None))  # type: ignore[method-assign]
+            binding = Binding("gen_1", "prof_1")
+
+            self.assertEqual(conn._models(binding, "tok_a", None), ("gpt-5.4",))
+            self.assertEqual(conn._models(binding, "tok_a", None), ("gpt-5.4",))
+            self.assertEqual(len(calls), 2)
+
+            self.assertEqual(conn._interactive_models(binding, "tok_a", None), ("gpt-5.4",))
+            self.assertEqual(conn._interactive_models(binding, "tok_a", None), ("gpt-5.4",))
+            self.assertEqual(len(calls), 3)
+
+            self.assertEqual(conn._models(binding, "tok_a", None, catalog_capture=object()), ("gpt-5.4",))
+            self.assertEqual(len(calls), 4)
+
+            self.assertEqual(conn._interactive_models(binding, "tok_b", None), ("gpt-5.4",))
+            self.assertEqual(len(calls), 5)
+
+            clock.advance(60.5)
+            self.assertEqual(conn._interactive_models(binding, "tok_b", None), ("gpt-5.4",))
+            self.assertEqual(len(calls), 6)
+
+            conn._clear_models_cache()
+            self.assertEqual(conn._interactive_models(binding, "tok_b", None), ("gpt-5.4",))
+            self.assertEqual(len(calls), 7)
+
+            # L1-P2-1 regression: interactive_responses warms cache (1 hit), second interactive_responses hits cache (still 1),
+            # then canary_responses MUST bypass cache and issue a fresh live GET /models (2 hits).
+            conn._clear_models_cache()
+            calls.clear()
+            body = {"model": "gpt-5.4", "input": [], "store": False, "stream": True}
+            with conn.interactive_responses(binding, body) as events:
+                list(events)
+            self.assertEqual(len(calls), 1)
+            with conn.interactive_responses(binding, body) as events:
+                list(events)
+            self.assertEqual(len(calls), 1)
+            with conn.canary_responses(
+                binding, body, authorization=contextlib.nullcontext, before_write=lambda: None,
+            ) as events:
+                list(events)
+            self.assertEqual(len(calls), 2)
+
+
+class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
+    def test_open_slot_refuses_missing_request_budget(self):
+        from oc_openai.profiles import Profile
+        from oc_openai.session_adapter import OpenAISessionAdapter, _OpenAISlotTarget
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
+
+        adapter = OpenAISessionAdapter(lambda: None)  # type: ignore[arg-type]
+        spec = ProviderInstanceSpec(kind="openai", label="work", enabled=True, auth_mode="subscription")
+        fake_prof = Profile(label="work", directory=Path("/tmp"), epoch=1, client_id="cid_1", host_id="h1")
+        pf_ok = InstancePreflight(
+            spec=spec, readiness=ReadinessState.READY, models=("gpt-5.4",),
+            handle=_OpenAISlotTarget(fake_prof, object(), object()),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ProviderIntegrityError) as err:
+                with adapter.open_slot(
+                    pf_ok, slot_index=0, slot_root=Path(td), port=8401, worker_token="tok",
+                    acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+                ):
+                    pass
+            self.assertEqual(err.exception.code, "missing_request_budget")
+
+    def test_broker_fail_closed_models_bypass_400_429_and_post_completed_disconnect_overage(self):
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="oc-l1-b-") as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            exp_dir = root / "exp"
+            exp_dir.mkdir(mode=0o700)
+            sock_path = root / "provider.sock"
+            proof = b"p" * relay_mod.PROOF_SIZE
+            token = "tok-broker-l1-test"
+
+            conn_unused = _FakeBrokerConnectionL1(lambda *a: [])
+            broker_nobudget = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=conn_unused, binding=object(), models=("gpt-5.4",), profile_label="work",
+                usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir),
+            )
+            broker_nobudget.start()
+            try:
+                raw = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertIn(b"HTTP/1.1 400 Bad Request", raw)
+                self.assertIn(b"missing_request_budget", raw)
+                self.assertEqual(conn_unused.calls, 0)
+            finally:
+                broker_nobudget.close()
+
+            clock = _FakeClockBrokerL1(1_000.0)
+            coord = LaunchBudgetCoordinator(clock=clock)
+            budget = coord.budget_for("openai--work", "openai/work", max_requests=1, max_concurrent=1)
+
+            def _ok_stream(call_idx, body, before_send, _kwargs):
+                before_send()
+                return _completed_sse_events_l1(f"r{call_idx}", "gpt-5.4", "ok", {"input_tokens": 50, "output_tokens": 5, "total_tokens": 55})
+
+            conn_ok = _FakeBrokerConnectionL1(_ok_stream)
+            broker = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=conn_ok, binding=object(), models=("gpt-5.4",), profile_label="work",
+                usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, request_budget=budget, **_l2_test_hold(exp_dir)),
+            )
+            broker.start()
+            try:
+                r1 = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertIn(b"HTTP/1.1 200 OK", r1)
+                self.assertIn(b"X-OC-Requests-Used: 1\r\n", r1)
+                self.assertIn(b"X-OC-Requests-Limit: 1\r\n", r1)
+                self.assertIn(b"X-OC-Requests-Remaining: 0\r\n", r1)
+
+                r2 = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertIn(b"HTTP/1.1 400 Bad Request", r2)
+                self.assertIn(b"instance_request_limit_reached", r2)
+                self.assertNotIn(b"Retry-After", r2)
+                self.assertFalse(broker._revoked.is_set())
+
+                rm = _send_uds_http_l1(sock_path, proof, _http_get_models_l1(token))
+                self.assertIn(b"HTTP/1.1 200 OK", rm)
+            finally:
+                broker.close()
+
+            coord_bo = LaunchBudgetCoordinator(clock=clock)
+            budget_bo = coord_bo.budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+
+            def _abort_before_write(_idx, _body, _before_send, _kwargs):
+                raise OSError("network_down_before_write")
+
+            conn_bo = _FakeBrokerConnectionL1(_abort_before_write)
+            broker_bo = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=conn_bo, binding=object(), models=("gpt-5.4",), profile_label="work",
+                usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, request_budget=budget_bo, **_l2_test_hold(exp_dir)),
+            )
+            broker_bo.start()
+            try:
+                _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertEqual(conn_bo.calls, 1)
+                r_bo = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertIn(b"HTTP/1.1 429 Too Many Requests", r_bo)
+                self.assertIn(b"Retry-After: 1\r\n", r_bo)
+                self.assertIn(b"instance_prewrite_backoff", r_bo)
+                self.assertEqual(conn_bo.calls, 1)
+            finally:
+                broker_bo.close()
+
+            # L1-P3-1: trigger a real BrokenPipeError during _send_fenced on the response.completed frame
+            # and verify finally: settlement still observes projector.usage, charges 950_010 (not uncertain), and latches overage_hold.
+            coord_ov = LaunchBudgetCoordinator(clock=clock)
+            budget_ov = coord_ov.budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+
+            def _overage_stream(call_idx, _body, before_send, _kwargs):
+                before_send()
+                return _completed_sse_events_l1(
+                    f"ov{call_idx}", "gpt-5.4", "hi",
+                    {"input_tokens": 950_000, "output_tokens": 10, "total_tokens": 950_010},
+                )
+
+            conn_ov = _FakeBrokerConnectionL1(_overage_stream)
+            broker_ov = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=conn_ov, binding=object(), models=("gpt-5.4",), profile_label="work",
+                usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, request_budget=budget_ov, **_l2_test_hold(exp_dir)),
+            )
+            real_send_fenced = broker_ov._send_fenced
+
+            def _disconnect_on_completed(peer, data):
+                if b"response.completed" in data:
+                    raise BrokenPipeError("peer disconnected on completed frame")
+                return real_send_fenced(peer, data)
+
+            broker_ov._send_fenced = _disconnect_on_completed  # type: ignore[method-assign]
+            broker_ov.start()
+            try:
+                _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertEqual(budget_ov._held_reason, "overage_hold")
+                self.assertEqual(budget_ov._usage_used, 950_010)
+                self.assertEqual(budget_ov._uncertain_charges, 0)
+                r_ov2 = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                self.assertIn(b"HTTP/1.1 400 Bad Request", r_ov2)
+                self.assertIn(b"overage_hold", r_ov2)
+                self.assertEqual(conn_ov.calls, 1)
+            finally:
+                broker_ov.close()
+
+    def test_broker_before_write_order_warnings_proof_none_cutover_and_notice_enforcement_parity(self):
+        from oc_openai import session_broker
+        from oc_openai.session_broker import (
+            _ProofTurnCutover,
+            _budget_for_admitted_item,
+            _make_launch_budget_coordinator,
+            _open_fn_accepts_request_budget,
+            _run_multi_slot_session,
+        )
+        from oc_providers.catalog import plan_interactive_launch
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
+        from oc_providers.launch_limits import BudgetExceededError, DEFAULT_MAX_REQUESTS_PER_INSTANCE, LaunchBudgetCoordinator
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="oc-l1-edge-") as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            exp_dir = root / "exp"
+            exp_dir.mkdir(mode=0o700)
+            sock_path = root / "provider.sock"
+            proof = b"q" * relay_mod.PROOF_SIZE
+            token = "tok-broker-l1-edge"
+
+            coord = LaunchBudgetCoordinator()
+            budget = coord.budget_for("openai--w", "openai/w", max_requests=5, max_concurrent=2)
+            recorded: list[tuple[str, str]] = []
+
+            def _warn_stream(call_idx, _body, before_send, _kwargs):
+                before_send()
+                return _completed_sse_events_l1(f"w{call_idx}", "gpt-5.4", "ok", {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+
+            conn_w = _FakeBrokerConnectionL1(_warn_stream)
+            broker_w = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=conn_w, binding=object(), models=("gpt-5.4",), profile_label="w",
+                usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, request_budget=budget, **_l2_test_hold(exp_dir)),
+            )
+            broker_w._record_usage = lambda *, model, outcome, usage=None: recorded.append((model, outcome))  # type: ignore[method-assign]
+            broker_w.start()
+            try:
+                for i in range(4):
+                    resp = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+                    self.assertIn(b"HTTP/1.1 200 OK", resp)
+                    if i == 3:
+                        self.assertIn(b"X-OC-Budget-Warning: instance:80,instance:95\r\n", resp)
+                self.assertIn(("gpt-5.4", "budget_warning:instance:80,instance:95"), recorded)
+            finally:
+                broker_w.close()
+
+            fake_pg = SimpleNamespace(
+                snapshot_arrival=lambda: 1,
+                register_accept_drain=lambda _fn: None,
+                unregister_accept_drain=lambda _fn: None,
+                claim_for_write=Mock(),
+            )
+            broker_pg = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+                profile_label="w", usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, proof_gate=fake_pg),
+            )
+            fake_peer = object()
+            cancel_ev = threading.Event()
+            hook_none = broker_pg._make_before_write_hook(
+                fake_peer, cancel_ev, arrival=1, outbound_body={"model": "gpt-5.4", "input": []},
+                attempt_state={}, bounds=(100, 100, 200),
+            )
+            hook_none()
+            self.assertIn(fake_peer, broker_pg._possible_send_peers)
+            fake_pg.claim_for_write.assert_called_once()
+
+            order_log: list[str] = []
+            race_budget = Mock()
+            race_budget.check_claimable.side_effect = lambda **_k: order_log.append("check")
+            race_budget.claim_before_write.side_effect = BudgetExceededError(
+                "launch_total_request_limit_reached", http_status=400, scope_label="launch", used=1, limit=1,
+            )
+            broker_race = SessionBroker(
+                socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+                connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+                profile_label="w", usage_dir=exp_dir,
+                policy=SessionPolicy(exposure_dir=exp_dir, request_budget=race_budget),
+            )
+            broker_race._claim_proof_write = lambda *_a: order_log.append("proof")  # type: ignore[method-assign]
+            race_peer = object()
+            hook_race = broker_race._make_before_write_hook(
+                race_peer, threading.Event(), arrival=None, outbound_body={"model": "gpt-5.4", "input": []},
+                attempt_state={}, bounds=(100, 100, 200),
+            )
+            with self.assertRaises(BudgetExceededError):
+                hook_race()
+            self.assertEqual(order_log, ["check", "proof"])
+            self.assertNotIn(race_peer, broker_race._possible_send_peers)
+
+            broker_race._settle_turn_budget(
+                "gpt-5.4", {"claimed": False, "claim": None}, SimpleNamespace(usage=None, completed_seen=False),
+            )
+            race_budget.record_completed_usage.assert_not_called()
+
+        # Notice-matches-enforcement parity (L1-P2-2 / claude-acp finding 2):
+        # Pre-launch disclosure and _budget_for_admitted_item use the same shared resolver.
+        spec_ovr = ProviderInstanceSpec(
+            kind="openai", label="home", enabled=True, auth_mode="subscription",
+            max_requests_per_instance=50_000, max_concurrent_requests=8,
+            max_usage_tokens_per_instance=2_000_000_000,
+        )
+
+        class _StubAdapterParity:
+            kind = "openai"
+            def is_qualified(self, a, p): return True
+            def preflight_instance(self, i): return InstancePreflight(spec=i, readiness=ReadinessState.READY, models=("gpt-5.4",))
+
+        term_p = _AutoTerminalBrokerL1()
+        plan_p = plan_interactive_launch(
+            instance_name="d", cwd="w", provider_filter="", cli_ui_mode="default",
+            config=ProviderConfig(instances=(spec_ovr,), provider_defaults={}, launch=LaunchDefaults()),
+            adapters={"openai": _StubAdapterParity()}, terminal=term_p,
+        )
+        enforced = _budget_for_admitted_item(_make_launch_budget_coordinator(plan_p), plan_p, plan_p.admitted[0])
+        self.assertEqual(enforced.limits_tuple(), (50_000, 8, 2_000_000_000))
+        ovr_lines = [line for line in term_p.lines if "Per-launch limits override for openai/home:" in line]
+        self.assertEqual(len(ovr_lines), 1)
+        self.assertIn("50000 req, 8 concurrent, 2,000,000,000 tokens", ovr_lines[0])
+
+        spec = ProviderInstanceSpec(kind="openai", label="w", enabled=True, auth_mode="subscription")
+        item = InstancePreflight(spec=spec, readiness=ReadinessState.READY, models=("gpt-5.4",))
+        coord_fb = LaunchBudgetCoordinator()
+        b_fb = _budget_for_admitted_item(coord_fb, SimpleNamespace(launch="not-launch-defaults"), item)
+        self.assertEqual(b_fb.max_requests, DEFAULT_MAX_REQUESTS_PER_INSTANCE)
+        self.assertTrue(_open_fn_accepts_request_budget(object()))
+        self.assertEqual(session_broker._slot_budget_kwargs(None, fake_plan_none := SimpleNamespace(launch=LaunchDefaults()), item, lambda x: None, allow_legacy=True), {})
+        self.assertEqual(session_broker._slot_budget_kwargs(coord_fb, fake_plan_none, item, lambda x: None, allow_legacy=True), {})
+
+        seen_budget: list[object] = []
+
+        class _StopAfterOpen(RuntimeError):
+            pass
+
+        def _fake_open_slot(_item, **kwargs):
+            seen_budget.append(kwargs.get("request_budget"))
+            raise _StopAfterOpen("budget_captured")
+
+        fake_adapter = SimpleNamespace(open_slot=_fake_open_slot)
+        disc_handle = SimpleNamespace(lease_release_confirmed=True)
+        disc_state = SimpleNamespace(
+            retired=True, lease_confirmed_released=True, handle=disc_handle,
+            allow_legacy=True, relay_id="disc-relay-0",
+        )
+        fake_coord = SimpleNamespace(
+            _lock=threading.Lock(),
+            _slots={0: disc_state},
+            _retire_threads=[],
+            _cleanup_error=None,
+            retire_slot_for_cutover=lambda _idx: None,
+            _join_retire_threads=lambda _entries: None,
+            track_slot_root=lambda _p: None,
+            on_revoke=lambda _i: None,
+        )
+        fake_plan = SimpleNamespace(launch=LaunchDefaults())
+        fake_gate = SimpleNamespace(
+            approval=SimpleNamespace(scoped_provider_id=spec.scoped_id),
+            verify_ready_for_arm=lambda: None,
+        )
+        fake_proof_opts = SimpleNamespace(
+            proof_gate=fake_gate,
+            on_slot_lease_released=None,
+            on_slot_prepare=None,
+        )
+        cutover = _ProofTurnCutover(
+            spec={"pod": "p", "instance": "i", "relay": "r"},
+            pod_id="pod-1",
+            coordinator=fake_coord,
+            sidecars=[],
+            started_relay_ids=["disc-relay-0"],
+            stop_event=threading.Event(),
+            proof_options=fake_proof_opts,
+            budget_coord=coord_fb,
+            plan=fake_plan,
+        )
+        cutover.record_discovery_slot(
+            slot_index=0, item=item, adapter=fake_adapter, port=8401, worker_token="tok", ack_digest=None,
+        )
+        with tempfile.TemporaryDirectory() as td_cut, \
+                patch.object(session_broker, "SHARED_TMP", Path(td_cut)), \
+                patch.object(session_broker, "_slot_has_active_clients", return_value=False):
+            with self.assertRaises(_StopAfterOpen):
+                cutover.arm_turn_route("row", "digest")
+        self.assertEqual(len(seen_budget), 1)
+        self.assertIsNotNone(seen_budget[0])
+
+        # Post-exit summary printed in finally: on normal exit, on exception after work, and skipped if budget_coord never created.
+        def _fake_open_single(_idx, _item, ctx):
+            b_slot = _budget_for_admitted_item(ctx["budget_coord"], ctx["plan"], _item)
+            with b_slot.attempt(worst_case_units=200_000) as st:
+                c = b_slot.claim_before_write(st, worst_case_input=100_000, worst_case_output=100_000)
+                b_slot.record_completed_usage(c, actual_usage=None, upstream_completed=False)
+
+        fake_session_plan = SimpleNamespace(
+            admitted=(item,),
+            launch=LaunchDefaults(),
+            ui_mode="default",
+            initial_provider_id=spec.scoped_id,
+            initial_model="gpt-5.4",
+        )
+        fake_slot_coord = Mock()
+        fake_slot_coord.any_active.return_value = True
+        session_spec = {"pod": "p", "instance": "i", "relay": "r", "agent": "a", "chromium": "", "postgres": "", "dind": ""}
+        cleanup_base = {
+            "clean": False, "proof_options": None, "prepared_pod": None, "checkpoint": None,
+            "before_lease": None, "created": None, "cleanup_budget": None, "prepared_route": None,
+        }
+        with patch.object(session_broker, "_SessionSlotCoordinator", return_value=fake_slot_coord), \
+                patch.object(session_broker, "_verify_pod_with_containers", return_value=("pod-1", [])), \
+                patch.object(session_broker, "_spec_for_verified_pod", side_effect=lambda s, *_: s), \
+                patch.object(session_broker, "_session_worker_config", return_value={}), \
+                patch.object(session_broker, "_write_session_opencode_config", return_value=Path("/tmp/cfg.json")), \
+                patch.object(session_broker, "_ensure_containers_idle"), \
+                patch.object(session_broker, "_open_single_admitted_slot", side_effect=_fake_open_single), \
+                patch.object(session_broker, "_start_session_agent", return_value="agent-1"), \
+                patch.object(session_broker, "_finalize_session_teardown", return_value=True):
+            term_ok = _AutoTerminalBrokerL1()
+            with tempfile.TemporaryDirectory() as td_ms, \
+                    patch.object(session_broker, "_attach_session_worker", return_value=0):
+                rc = _run_multi_slot_session(
+                    session_spec, fake_session_plan, {"openai": fake_adapter},
+                    Path(td_ms), threading.Event(), term_ok, dict(cleanup_base),
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(any(line.startswith("[budget] openai/w:") for line in term_ok.lines))
+
+            term_exc = _AutoTerminalBrokerL1()
+            with tempfile.TemporaryDirectory() as td_ms2, \
+                    patch.object(session_broker, "_attach_session_worker", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    _run_multi_slot_session(
+                        session_spec, fake_session_plan, {"openai": fake_adapter},
+                        Path(td_ms2), threading.Event(), term_exc, dict(cleanup_base),
+                    )
+            self.assertTrue(any(line.startswith("[budget] openai/w:") for line in term_exc.lines))
+
+        # Early failure before budget_coord is created hits _emit_budget_summary(..., None) cleanly.
+        term_early = _AutoTerminalBrokerL1()
+        with patch.object(session_broker, "_SessionSlotCoordinator", return_value=fake_slot_coord), \
+                patch.object(session_broker, "_verify_pod_with_containers", side_effect=RuntimeError("pod_missing")), \
+                patch.object(session_broker, "_finalize_session_teardown", return_value=True):
+            with tempfile.TemporaryDirectory() as td_ms3:
+                with self.assertRaises(RuntimeError):
+                    _run_multi_slot_session(
+                        session_spec, fake_session_plan, {"openai": fake_adapter},
+                        Path(td_ms3), threading.Event(), term_early, dict(cleanup_base),
+                    )
+        self.assertEqual(term_early.lines, [])
+
+    def test_validate_preconfirmed_plan_refuses_launch_and_instance_limit_drift(self):
+        from oc_openai.session_broker import _validate_preconfirmed_plan
+        from oc_providers.catalog import LaunchRefusedError, ResolvedLaunchPlan
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
+
+        digest = "a" * 64
+        spec_cfg = ProviderInstanceSpec(
+            kind="openai", label="work", enabled=True, auth_mode="subscription",
+            max_requests_per_instance=250, max_concurrent_requests=2,
+            max_usage_tokens_per_instance=50_000_000,
+        )
+        cfg = ProviderConfig(
+            instances=(spec_cfg,),
+            provider_defaults={},
+            launch=LaunchDefaults(max_requests_per_instance=500, max_total_requests_per_launch=1000),
+        )
+        approval = SimpleNamespace(
+            ui_mode="default",
+            scoped_provider_id=spec_cfg.scoped_id,
+            approved_model="gpt-5.4",
+            auth_mode="subscription",
+            providers_config_digest=digest,
+        )
+        gate = SimpleNamespace(approval=approval)
+        plan_ok = ResolvedLaunchPlan(
+            admitted=(InstancePreflight(spec=spec_cfg, readiness=ReadinessState.READY, models=("gpt-5.4",)),),
+            excluded=(),
+            acknowledged_digests={},
+            initial_provider_id=spec_cfg.scoped_id,
+            initial_model="gpt-5.4",
+            ui_mode="default",
+            ui_source="default",
+            launch=cfg.launch,
+        )
+        _validate_preconfirmed_plan(plan_ok, gate, cfg, digest)
+
+        # Launch defaults drift refused.
+        plan_bad_launch = ResolvedLaunchPlan(
+            admitted=plan_ok.admitted, excluded=(), acknowledged_digests={},
+            initial_provider_id=spec_cfg.scoped_id, initial_model="gpt-5.4",
+            ui_mode="default", ui_source="default",
+            launch=LaunchDefaults(max_requests_per_instance=9999),
+        )
+        with self.assertRaises(LaunchRefusedError) as err_launch:
+            _validate_preconfirmed_plan(plan_bad_launch, gate, cfg, digest)
+        self.assertEqual(err_launch.exception.code, "proof_config_mismatch")
+
+        # Per-instance limit override drift refused.
+        spec_drift = ProviderInstanceSpec(
+            kind="openai", label="work", enabled=True, auth_mode="subscription",
+            max_requests_per_instance=9999, max_concurrent_requests=2,
+            max_usage_tokens_per_instance=50_000_000,
+        )
+        plan_bad_spec = ResolvedLaunchPlan(
+            admitted=(InstancePreflight(spec=spec_drift, readiness=ReadinessState.READY, models=("gpt-5.4",)),),
+            excluded=(), acknowledged_digests={},
+            initial_provider_id=spec_cfg.scoped_id, initial_model="gpt-5.4",
+            ui_mode="default", ui_source="default",
+            launch=cfg.launch,
+        )
+        with self.assertRaises(LaunchRefusedError) as err_spec:
+            _validate_preconfirmed_plan(plan_bad_spec, gate, cfg, digest)
+        self.assertEqual(err_spec.exception.code, "proof_config_mismatch")
+
+
+class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
+    def _make_scratch(self) -> Path:
+        import pwd
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
+        root.chmod(0o700)
+        return root
+
+    def _make_real_backend(self, state_dir: Path, transport, *, subject: str = "acct-sub-1",
+                           client_id: str | None = None):
+        from oc_openai.connection import Connection, PhysicalHost
+        from oc_openai.profile_backend import ProfileBackend
+        from test_openai_connection import FixtureBrowser, FixtureVerifier
+
+        host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
+        verifier = FixtureVerifier()
+        verifier.subject = subject
+
+        def _make_browser():
+            browser = FixtureBrowser()
+            if client_id is not None:
+                browser.client = client_id
+            return browser
+
+        return ProfileBackend(
+            state_dir,
+            connection=lambda d: Connection(
+                d, transport=transport, verifier=verifier,
+                browser=_make_browser(), host_probe=lambda: host,
+            ),
+        )
+
+    def test_missing_store_fence_guard_and_pending_send_fsynced_before_upstream_write(self):
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_openai_account_key
+
+        root = self._make_scratch()
+        exp_dir = root / "exp"
+        exp_dir.mkdir(mode=0o700)
+        sock_path = root / "provider.sock"
+        proof = b"p" * relay_mod.PROOF_SIZE
+        token = "tok-l2-missing"
+
+        # 1. Fail-closed missing_ordinary_hold_store (400, 0 upstream calls).
+        coord = LaunchBudgetCoordinator()
+        budget = coord.budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        conn_unused = _FakeBrokerConnectionL1(lambda *a: [])
+        broker_no_store = SessionBroker(
+            socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=conn_unused, binding=object(), models=("gpt-5.4",), profile_label="work",
+            usage_dir=exp_dir, policy=SessionPolicy(exposure_dir=exp_dir, request_budget=budget),
+        )
+        broker_no_store.start()
+        try:
+            raw = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+            self.assertIn(b"HTTP/1.1 400 Bad Request", raw)
+            self.assertIn(b"missing_ordinary_hold_store", raw)
+            self.assertEqual(conn_unused.calls, 0)
+        finally:
+            broker_no_store.close()
+
+        # 2. Connection that skips write_fence fails closed before upstream write!
+        store = OrdinaryHoldStore(exp_dir, "openai")
+        acct_key = derive_openai_account_key("sub-fence")
+
+        class _NoFenceConn:
+            def require_active(self, _b): return None
+            @contextlib.contextmanager
+            def active_fence(self, _b): yield
+            @contextlib.contextmanager
+            def interactive_responses(self, _b, body, before_send=None, **_kw):
+                before_send()
+                yield iter([])
+
+        broker_nf = SessionBroker(
+            socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=_NoFenceConn(), binding=object(), models=("gpt-5.4",), profile_label="work",
+            usage_dir=exp_dir, policy=SessionPolicy(
+                exposure_dir=exp_dir, request_budget=budget,
+                ordinary_hold_store=store, account_key=acct_key,
+            ),
+        )
+        broker_nf.start()
+        try:
+            raw_nf = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+            self.assertIn(b"HTTP/1.1 400 Bad Request", raw_nf)
+            self.assertIn(b"hold_store_untrusted", raw_nf)
+        finally:
+            broker_nf.close()
+
+        # 3. pending-send.json MUST exist on disk BEFORE upstream stream yields/sends!
+        pending_seen: list[bool] = []
+        pending_path = exp_dir / "ordinary-holds" / acct_key / "pending-send.json"
+
+        def _check_pending_stream(call_idx, _body, before_send, _kwargs):
+            before_send()
+            pending_seen.append(pending_path.is_file())
+            return _completed_sse_events_l1(
+                f"p{call_idx}", "gpt-5.4", "ok",
+                {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            )
+
+        budget_ok = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        broker_ok = SessionBroker(
+            socket_path=sock_path, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(_check_pending_stream), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=exp_dir, policy=SessionPolicy(
+                exposure_dir=exp_dir, request_budget=budget_ok,
+                ordinary_hold_store=store, account_key=acct_key,
+            ),
+        )
+        broker_ok.start()
+        try:
+            resp = _send_uds_http_l1(sock_path, proof, _http_post_responses_l1(token))
+            self.assertIn(b"HTTP/1.1 200 OK", resp)
+            self.assertEqual(pending_seen, [True])
+            self.assertFalse(pending_path.exists())
+        finally:
+            broker_ok.close()
+
+    def test_two_same_account_slots_concurrent_close_crash_promotion_and_parallel_probe_race(self):
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_openai_account_key
+
+        root = self._make_scratch()
+        state_dir = root / "state"
+        state_dir.mkdir(mode=0o700)
+        store = OrdinaryHoldStore(state_dir, "openai")
+        acct_key = derive_openai_account_key("shared-acct")
+        proof = b"q" * relay_mod.PROOF_SIZE
+        token = "tok-l2-multi"
+
+        coord = LaunchBudgetCoordinator()
+        b_work = coord.budget_for("openai--work", "openai/work", max_requests=10, max_concurrent=2)
+        b_backup = coord.budget_for("openai--backup", "openai/backup", max_requests=10, max_concurrent=2)
+        b_work.bind_account_key(acct_key)
+        b_backup.bind_account_key(acct_key)
+
+        def _ok_stream(call_idx, _body, before_send, _kwargs):
+            before_send()
+            return _completed_sse_events_l1(
+                f"m{call_idx}", "gpt-5.4", "ok",
+                {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            )
+
+        sock_w = root / "work.sock"
+        sock_b = root / "backup.sock"
+        broker_w = SessionBroker(
+            socket_path=sock_w, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(_ok_stream), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=state_dir, policy=SessionPolicy(
+                exposure_dir=state_dir, request_budget=b_work,
+                ordinary_hold_store=store, account_key=acct_key, launch_id="1" * 32,
+            ),
+        )
+        broker_b = SessionBroker(
+            socket_path=sock_b, relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(_ok_stream), binding=object(), models=("gpt-5.4",),
+            profile_label="backup", usage_dir=state_dir, policy=SessionPolicy(
+                exposure_dir=state_dir, request_budget=b_backup,
+                ordinary_hold_store=store, account_key=acct_key, launch_id="1" * 32,
+            ),
+        )
+        broker_w.start()
+        broker_b.start()
+        try:
+            self.assertIn(b"HTTP/1.1 200 OK", _send_uds_http_l1(sock_w, proof, _http_post_responses_l1(token)))
+            self.assertIn(b"HTTP/1.1 200 OK", _send_uds_http_l1(sock_b, proof, _http_post_responses_l1(token)))
+            # Close first slot cleanly; second keeps sending and parallel probe sees healthy state!
+            broker_w.close()
+            self.assertFalse(store.inspect_account(acct_key).held)
+            self.assertIn(b"HTTP/1.1 200 OK", _send_uds_http_l1(sock_b, proof, _http_post_responses_l1(token)))
+        finally:
+            broker_w.close()
+            broker_b.close()
+        self.assertFalse(store.inspect_account(acct_key).held)
+
+        # Abrupt crash simulation + parallel probe race:
+        # Record a pending entry on a live slot, then drop its live lock without settling!
+        live_crashed = store.acquire_live_slot(acct_key, slot_live_id="a" * 32)
+        from oc_providers.ordinary_holds import PendingSendEntry
+        with store.write_fence(acct_key) as acct:
+            store.record_pending_send_locked(
+                acct,
+                PendingSendEntry(
+                    operation_id="b" * 32, launch_id="c" * 32, slot_live_id="a" * 32,
+                    model="gpt-5.4", worst_case_input=25, worst_case_output=25,
+                    worst_case_units=50, created_at_unix=1_700_000_000,
+                ),
+            )
+        live_crashed.release_without_unlink()
+
+        # Concurrent inspect_account threads racing with broker_next MUST NEVER misclassify dead lock as alive!
+        stop_probe = threading.Event()
+        probe_results: list[bool] = []
+
+        def _probe_loop():
+            while not stop_probe.is_set():
+                try:
+                    probe_results.append(store.inspect_account(acct_key).held)
+                except Exception:
+                    pass
+
+        probe_t = threading.Thread(target=_probe_loop, daemon=True)
+        probe_t.start()
+        conn_next = _FakeBrokerConnectionL1(_ok_stream)
+        b_next = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        broker_next = SessionBroker(
+            socket_path=root / "next.sock", relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=conn_next, binding=object(), models=("gpt-5.4",), profile_label="work",
+            usage_dir=state_dir, policy=SessionPolicy(
+                exposure_dir=state_dir, request_budget=b_next,
+                ordinary_hold_store=store, account_key=acct_key, launch_id="d" * 32,
+            ),
+        )
+        broker_next.start()
+        try:
+            raw_crash = _send_uds_http_l1(root / "next.sock", proof, _http_post_responses_l1(token))
+            self.assertIn(b"HTTP/1.1 400 Bad Request", raw_crash)
+            self.assertIn(b"unsettled_crash_hold", raw_crash)
+            # Promoted to durable ordinary-hold.json!
+            self.assertTrue((state_dir / "ordinary-holds" / acct_key / "ordinary-hold.json").is_file())
+        finally:
+            stop_probe.set()
+            probe_t.join(timeout=3.0)
+            broker_next.close()
+        self.assertTrue(all(probe_results), f"probe saw non-held during crash race: {probe_results}")
+
+    def test_slow_handler_close_settlement_two_case_storage_failure_and_pending_dir_sync_error(self):
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import (
+            OrdinaryHoldError,
+            OrdinaryHoldLockBusyError,
+            OrdinaryHoldStore,
+            PendingWriteDirSyncError,
+            derive_openai_account_key,
+        )
+
+        root = self._make_scratch()
+        state_dir = root / "state"
+        state_dir.mkdir(mode=0o700)
+        store = OrdinaryHoldStore(state_dir, "openai")
+        proof = b"r" * relay_mod.PROOF_SIZE
+        token = "tok-l2-fail"
+
+        # 1. Slow daemon handler exceeding close() join timeout:
+        #    (a) normal mid-stream turn -> relaunch is READY (pending settled cleanly in close()).
+        acct_norm = derive_openai_account_key("sub-slow-norm")
+        in_stream = threading.Event()
+        release_stream = threading.Event()
+
+        def _slow_normal(call_idx, _body, before_send, _kwargs):
+            before_send()
+            yield {"type": "response.created", "response": {"id": f"s{call_idx}", "status": "in_progress"}}
+            in_stream.set()
+            release_stream.wait(timeout=3.0)
+
+        b_sn = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        broker_sn = SessionBroker(
+            socket_path=root / "sn.sock", relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(_slow_normal), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=state_dir, policy=SessionPolicy(
+                exposure_dir=state_dir, request_budget=b_sn,
+                ordinary_hold_store=store, account_key=acct_norm,
+            ),
+        )
+        broker_sn.start()
+        t_cli = threading.Thread(
+            target=lambda: _send_uds_http_l1(root / "sn.sock", proof, _http_post_responses_l1(token)),
+            daemon=True,
+        )
+        t_cli.start()
+        self.assertTrue(in_stream.wait(timeout=3.0))
+        # Close broker while handler is still blocked in stream!
+        broker_sn.close()
+        release_stream.set()
+        t_cli.join(timeout=3.0)
+        self.assertFalse(store.inspect_account(acct_norm).held)
+
+        #    (b) slow handler that ALREADY observed overage in projector.usage before stalling ->
+        #        close() still persists overage_hold!
+        acct_ov = derive_openai_account_key("sub-slow-ov")
+        ov_observed = threading.Event()
+        ov_release = threading.Event()
+
+        def _slow_overage(call_idx, _body, before_send, _kwargs):
+            before_send()
+            yield {"type": "response.created", "response": {"id": f"ov{call_idx}", "status": "in_progress"}}
+            yield {
+                "type": "response.completed",
+                "response": {
+                    "id": f"ov{call_idx}", "status": "completed", "output": [],
+                    "usage": {"input_tokens": 950_000, "output_tokens": 10, "total_tokens": 950_010},
+                },
+            }
+            ov_observed.set()
+            ov_release.wait(timeout=3.0)
+
+        b_so = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        broker_so = SessionBroker(
+            socket_path=root / "so.sock", relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(_slow_overage), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=state_dir, policy=SessionPolicy(
+                exposure_dir=state_dir, request_budget=b_so,
+                ordinary_hold_store=store, account_key=acct_ov,
+            ),
+        )
+        broker_so.start()
+        t_ov = threading.Thread(
+            target=lambda: _send_uds_http_l1(root / "so.sock", proof, _http_post_responses_l1(token)),
+            daemon=True,
+        )
+        t_ov.start()
+        self.assertTrue(ov_observed.wait(timeout=3.0))
+        time.sleep(0.05)
+        broker_so.close()
+        ov_release.set()
+        t_ov.join(timeout=3.0)
+        insp_so = store.inspect_account(acct_ov)
+        self.assertTrue(insp_so.held)
+        self.assertEqual(insp_so.reason, "overage_hold")
+
+        # 2. Two-case settlement storage failure:
+        #    Case A: hold-due persistence failure -> latches account-wide hold, revokes slot,
+        #    calls release_without_unlink() so pending-send.json + dead live lock fail closed next launch!
+        acct_hfail = derive_openai_account_key("sub-hold-fail")
+        coord_hf = LaunchBudgetCoordinator()
+        b_hf1 = coord_hf.budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        b_hf2 = coord_hf.budget_for("openai--backup", "openai/backup", max_requests=5, max_concurrent=2)
+        b_hf1.bind_account_key(acct_hfail)
+        b_hf2.bind_account_key(acct_hfail)
+        revoked_hf = threading.Event()
+
+        def _ov_stream_once(call_idx, _body, before_send, _kwargs):
+            before_send()
+            return _completed_sse_events_l1(
+                f"hf{call_idx}", "gpt-5.4", "ok",
+                {"input_tokens": 950_000, "output_tokens": 50, "total_tokens": 950_050},
+            )
+
+        broker_hf = SessionBroker(
+            socket_path=root / "hf.sock", relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(_ov_stream_once), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=state_dir, policy=SessionPolicy(
+                exposure_dir=state_dir, request_budget=b_hf1, on_revoke=revoked_hf.set,
+                ordinary_hold_store=store, account_key=acct_hfail,
+            ),
+        )
+        broker_hf.start()
+        try:
+            with patch.object(store, "settle_pending_send", side_effect=OrdinaryHoldError("hold_write_failed", "ENOSPC")):
+                _send_uds_http_l1(root / "hf.sock", proof, _http_post_responses_l1(token))
+            self.assertTrue(revoked_hf.is_set())
+            self.assertEqual(b_hf2._held_reason, "overage_hold")
+            # Dead live lock + unsettled pending-send.json force fail-closed crash hold on next inspect!
+            insp_hf = store.inspect_account(acct_hfail)
+            self.assertTrue(insp_hf.held)
+            self.assertEqual(insp_hf.reason, "unsettled_crash_hold")
+        finally:
+            broker_hf.close()
+
+        #    Case B: no-hold transient OrdinaryHoldLockBusyError -> keeps slot alive, queues _pending_removals,
+        #    clears cleanly in close()!
+        acct_busy = derive_openai_account_key("sub-busy-ok")
+        b_busy = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        revoked_busy = threading.Event()
+
+        def _normal_stream(call_idx, _body, before_send, _kwargs):
+            before_send()
+            return _completed_sse_events_l1(
+                f"ok{call_idx}", "gpt-5.4", "ok",
+                {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            )
+
+        broker_busy = SessionBroker(
+            socket_path=root / "busy.sock", relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(_normal_stream), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=state_dir, policy=SessionPolicy(
+                exposure_dir=state_dir, request_budget=b_busy, on_revoke=revoked_busy.set,
+                ordinary_hold_store=store, account_key=acct_busy,
+            ),
+        )
+        broker_busy.start()
+        try:
+            with patch.object(store, "settle_pending_send", side_effect=OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "busy")):
+                r_b1 = _send_uds_http_l1(root / "busy.sock", proof, _http_post_responses_l1(token))
+            self.assertIn(b"HTTP/1.1 200 OK", r_b1)
+            self.assertFalse(revoked_busy.is_set())
+            self.assertTrue(bool(broker_busy._pending_removals))
+            # Next turn succeeds and drains _pending_removals cleanly!
+            r_b2 = _send_uds_http_l1(root / "busy.sock", proof, _http_post_responses_l1(token))
+            self.assertIn(b"HTTP/1.1 200 OK", r_b2)
+            self.assertFalse(broker_busy._pending_removals)
+        finally:
+            broker_busy.close()
+        self.assertFalse(store.inspect_account(acct_busy).held)
+
+        # 3. PendingWriteDirSyncError before upstream write rolls back in-memory claim and sends 0 upstream bytes!
+        acct_ds = derive_openai_account_key("sub-dirsync")
+        b_ds = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        upstream_after_before = [0]
+
+        def _ds_stream(call_idx, _body, before_send, _kwargs):
+            before_send()
+            upstream_after_before[0] += 1
+            return []
+
+        broker_ds = SessionBroker(
+            socket_path=root / "ds.sock", relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(_ds_stream), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=state_dir, policy=SessionPolicy(
+                exposure_dir=state_dir, request_budget=b_ds,
+                ordinary_hold_store=store, account_key=acct_ds,
+            ),
+        )
+        broker_ds.start()
+        try:
+            with patch.object(store, "record_pending_send_locked", side_effect=PendingWriteDirSyncError("hold_write_failed", "dir fsync failed")):
+                r_ds = _send_uds_http_l1(root / "ds.sock", proof, _http_post_responses_l1(token))
+            self.assertIn(b"HTTP/1.1 400 Bad Request", r_ds)
+            self.assertIn(b"hold_write_failed", r_ds)
+            self.assertEqual(upstream_after_before[0], 0)
+            self.assertEqual(b_ds._used, 0)
+            self.assertEqual(b_ds._held_reason, "hold_write_failed")
+        finally:
+            broker_ds.close()
+
+    def test_adapter_zero_models_on_hold_disconnect_reconnect_isolation_post_models_recheck_and_coexistence(self):
+        from oc_openai.responses import MODELS
+        from oc_openai.exposure import ExposureLedger
+        from oc_openai.session_adapter import OpenAISessionAdapter
+        from oc_providers.contracts import ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
+        from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore, PendingSendEntry, derive_openai_account_key
+        from test_openai_connection import FixtureTransport
+
+        root = self._make_scratch()
+        models_calls: list[str] = []
+        on_models_hook: list[object] = []
+
+        class _CountingTransport(FixtureTransport):
+            def json(self, host, path, *, cancellation, dispatch, body=None, bearer=None, revocation=False):
+                if path == MODELS:
+                    models_calls.append("models")
+                    if on_models_hook:
+                        on_models_hook[0]()
+                return super().json(
+                    host, path, cancellation=cancellation, dispatch=dispatch,
+                    body=body, bearer=bearer, revocation=revocation,
+                )
+
+        transport = _CountingTransport()
+        with patch("oc_openai.connection._open_host_browser", side_effect=AssertionError("browser")):
+            backend_a = self._make_real_backend(root / "openai", transport, subject="sub-acct-A", client_id="oaiapp_fixture-acct-a")
+            backend_a.connect("work")
+            # Connect a second profile on a DIFFERENT OpenAI account in the same state dir!
+            backend_b = self._make_real_backend(root / "openai", transport, subject="sub-acct-B", client_id="oaiapp_fixture-acct-b")
+            backend_b.connect("personal")
+
+            acct_a = derive_openai_account_key("sub-acct-A")
+            store = backend_a.ordinary_hold_store()
+
+            # Persist durable overage_hold on Account A.
+            live = store.acquire_live_slot(acct_a, slot_live_id="1" * 32)
+            try:
+                with store.write_fence(acct_a) as acct:
+                    store.record_pending_send_locked(
+                        acct,
+                        PendingSendEntry(
+                            operation_id="2" * 32, launch_id="3" * 32, slot_live_id="1" * 32,
+                            model="gpt-5.4", worst_case_input=5, worst_case_output=5,
+                            worst_case_units=10, created_at_unix=1_700_000_000,
+                        ),
+                    )
+                hold_rec = OrdinaryHoldRecord(
+                    provider="openai", account_key=acct_a, reason="overage_hold",
+                    created_at_unix=1_700_000_001, launch_id="3" * 32, slot_live_id="1" * 32,
+                    operation_id="2" * 32, model="gpt-5.4", worst_case_input=5,
+                    worst_case_output=5, worst_case_units=10, observed_input=950_000,
+                    observed_output=10_000, consecutive_missing_usage=0,
+                )
+                store.settle_pending_send(
+                    acct_a, operation_id="2" * 32, settlement_outcome="overage_hold",
+                    hold_on_ambiguity=False, hold_record=hold_rec,
+                )
+            finally:
+                store.release_live_slot_clean(live)
+
+            # 1. Coexistence: ordinary-holds/ inside OpenAI state dir does NOT break Profiles or ExposureLedger!
+            self.assertFalse(ExposureLedger(backend_a._state).inspect_hold().blocked)
+            self.assertEqual({p.label for p in backend_a.status().saved}, {"work", "personal"})
+
+            # 2. Preflight on held Account A returns HELD with ZERO /models network calls!
+            adapter = OpenAISessionAdapter(backend_a)
+            models_calls.clear()
+            pf_a = adapter.preflight_instance(ProviderInstanceSpec("openai", "work", True, "subscription"))
+            self.assertIs(pf_a.readiness, ReadinessState.HELD)
+            self.assertEqual(pf_a.ordinary_hold.reason, "overage_hold")
+            self.assertEqual(models_calls, [])
+
+            # 3. Account B stays READY (per-account isolation, even when Account A's hold is corrupt)!
+            (backend_a._state / "ordinary-holds" / acct_a / "ordinary-hold.json").write_bytes(b"{corrupt")
+            pf_a_corrupt = adapter.preflight_instance(ProviderInstanceSpec("openai", "work", True, "subscription"))
+            self.assertIs(pf_a_corrupt.readiness, ReadinessState.HELD)
+            self.assertEqual(pf_a_corrupt.ordinary_hold.reason, "ordinary_hold_corrupt")
+            self.assertEqual(models_calls, [])
+
+            pf_b = adapter.preflight_instance(ProviderInstanceSpec("openai", "personal", True, "subscription"))
+            self.assertIs(pf_b.readiness, ReadinessState.READY)
+            self.assertEqual(len(models_calls), 1)
+
+            # 4. Disconnect work and reconnect under a NEW label 'work-new' -> durable hold persists & blocks!
+            backend_a.select("work")
+            backend_a.disconnect()
+            backend_a2 = self._make_real_backend(root / "openai", transport, subject="sub-acct-A", client_id="oaiapp_fixture-acct-a2")
+            backend_a2.connect("work-new")
+            models_calls.clear()
+            pf_new = adapter.preflight_instance(ProviderInstanceSpec("openai", "work-new", True, "subscription"))
+            self.assertIs(pf_new.readiness, ReadinessState.HELD)
+            self.assertEqual(models_calls, [])
+
+            # 5. Post-/models re-check in preflight_for_admission catches hold written during /models call!
+            acct_b = derive_openai_account_key("sub-acct-B")
+
+            def _hold_b_during_models():
+                (backend_a._state / "ordinary-holds" / acct_b).mkdir(parents=True, exist_ok=True)
+                (backend_a._state / "ordinary-holds" / acct_b).chmod(0o700)
+                (backend_a._state / "ordinary-holds" / acct_b / "ordinary-hold.json").write_bytes(b"{corrupt-during-models")
+                (backend_a._state / "ordinary-holds" / acct_b / "ordinary-hold.json").chmod(0o600)
+
+            on_models_hook.append(_hold_b_during_models)
+            try:
+                pf_b_race = adapter.preflight_for_admission(
+                    ProviderInstanceSpec("openai", "personal", True, "subscription"),
+                    deadline=time.monotonic() + 5.0,
+                )
+            finally:
+                on_models_hook.clear()
+            self.assertIs(pf_b_race.readiness, ReadinessState.HELD)
+
+            # 6. _open_slot_phase refuses opening a slot when account becomes held after preflight!
+            with self.assertRaises(ProviderIntegrityError) as open_err:
+                with adapter.open_slot(
+                    pf_b, slot_index=0, slot_root=root / "slot_held", port=8401, worker_token="tok-h",
+                    acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+                    request_budget=_l1_test_budget(),
+                ):
+                    pass
+            self.assertIn(open_err.exception.code, ("ordinary_hold_corrupt", "untrusted_hold_store"))
+
+    def test_l2_edge_paths_across_connection_backend_adapter_and_broker(self):
+        from oc_openai.connection import Connection, ConnectionError as OaiConnError
+        from oc_openai.profile_backend import ProfileBackend
+        from oc_openai.session_adapter import OpenAISessionAdapter, _OpenAISlotTarget
+        from oc_providers.contracts import ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import (
+            OrdinaryHoldActiveError,
+            OrdinaryHoldError,
+            OrdinaryHoldLockBusyError,
+            OrdinaryHoldStore,
+            PendingWriteDirSyncError,
+            derive_openai_account_key,
+        )
+        from test_openai_connection import FixtureTransport
+
+        root = self._make_scratch()
+        # 1. Connection.account_subject & saved_account_subject edge paths.
+        empty_dir = root / "empty_conn"
+        empty_dir.mkdir(mode=0o700)
+        c_empty = Connection(empty_dir)
+        self.assertIsNone(c_empty.saved_account_subject())
+        c_bad = Connection(empty_dir)
+        c_bad._store = SimpleNamespace(locked=contextlib.nullcontext, read=lambda _d: {"subject": "", "client": "c1"})
+        c_bad._current = lambda _b: lambda _r: None
+        with self.assertRaises(OaiConnError) as sub_err:
+            c_bad.account_subject(SimpleNamespace(generation=1))
+        self.assertEqual(sub_err.exception.code, "invalid_openai_identity")
+        self.assertIsNone(c_bad.saved_account_subject(expected_client="other_client"))
+
+        # 2. ProfileBackend._safe_profile_hold_reason & resolve_saved_account_key error/isolation branches.
+        transport = FixtureTransport()
+        with patch("oc_openai.connection._open_host_browser", side_effect=AssertionError("browser")):
+            backend = self._make_real_backend(root / "pb", transport, subject="sub-pb-1", client_id="oaiapp_pb-1")
+            backend.connect("work")
+            backend_b = self._make_real_backend(root / "pb", transport, subject="sub-pb-2", client_id="oaiapp_pb-2")
+            backend_b.connect("other")
+        self.assertIsNone(backend._safe_profile_hold_reason(object(), None))
+        err_conn = SimpleNamespace(saved_account_subject=Mock(side_effect=OaiConnError("broken")))
+        none_conn = SimpleNamespace(saved_account_subject=Mock(return_value=None))
+        ok_conn = SimpleNamespace(saved_account_subject=Mock(return_value="sub-pb-1"))
+        self.assertIsNone(backend._safe_profile_hold_reason(err_conn, None))
+        self.assertIsNone(backend._safe_profile_hold_reason(none_conn, None))
+        with patch.object(backend._ordinary_holds, "inspect_account", side_effect=OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "busy")):
+            self.assertEqual(backend._safe_profile_hold_reason(ok_conn, None), "ordinary_hold_lock_busy")
+        # resolve_saved_account_key: sibling with different subject + sibling ConnectionError + target error/empty.
+        ak, affected = backend.resolve_saved_account_key("work")
+        self.assertEqual(affected, ("openai/work",))
+        with patch.object(backend, "_connection", side_effect=[ok_conn, err_conn, ok_conn]):
+            _, aff2 = backend.resolve_saved_account_key("work")
+            self.assertEqual(aff2, ("openai/work",))
+        with patch.object(backend, "_connection", return_value=err_conn):
+            with self.assertRaises(Exception):
+                backend.resolve_saved_account_key("work")
+        with patch.object(backend, "_connection", return_value=none_conn):
+            with self.assertRaises(Exception):
+                backend.resolve_saved_account_key("work")
+        # ProfileBackend.active_selection() when none selected + status() ConnectionError + reclaimable unpublished.
+        with patch.object(backend.profiles, "selected", return_value=None):
+            self.assertIsNone(backend.active_selection())
+        err_status_conn = SimpleNamespace(revocation_unconfirmed=Mock(side_effect=OaiConnError("broken")))
+        with patch.object(backend, "_connection", return_value=err_status_conn):
+            with self.assertRaises(Exception):
+                backend.status()
+        reclaim_prof = SimpleNamespace(label="temp", directory=root / "pb", client_id=None, retiring=False)
+        reclaim_view = SimpleNamespace(saved=(), unpublished=(reclaim_prof,), active=None)
+        reclaim_conn = SimpleNamespace(revocation_unconfirmed=lambda: False, reclaimable_registration=lambda: True)
+        with patch.object(backend.profiles, "snapshot", return_value=reclaim_view), \
+             patch.object(backend, "_connection", return_value=reclaim_conn):
+            self.assertEqual(backend.status().saved, ())
+
+        # 3. OpenAISessionAdapter edge paths: lock busy, hold_store_untrusted detail, ConnectionError,
+        #    clean post-/models recheck, discovery_only, missing identity, busy in _resolve_slot_ordinary_hold.
+        adapter = OpenAISessionAdapter(backend)
+        spec_w = ProviderInstanceSpec("openai", "work", True, "subscription")
+        with patch.object(OrdinaryHoldStore, "inspect_account", side_effect=OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "busy")):
+            self.assertIs(adapter.preflight_instance(spec_w).readiness, ReadinessState.NEEDS_VERIFY)
+        from oc_providers.ordinary_holds import AccountHoldInspection
+        with patch.object(OrdinaryHoldStore, "inspect_account", return_value=AccountHoldInspection(held=True, reason="hold_store_untrusted", digest="a" * 64)):
+            pf_untrusted = adapter.preflight_instance(spec_w)
+            self.assertIs(pf_untrusted.readiness, ReadinessState.HELD)
+            self.assertIn("per-label recover-hold cannot repair", pf_untrusted.ordinary_hold.detail)
+        # Clean post-/models preflight_for_admission (deadline is not None, not held) & absent account_subject.
+        pf_clean = adapter.preflight_for_admission(spec_w, deadline=time.monotonic() + 5.0)
+        self.assertIs(pf_clean.readiness, ReadinessState.READY)
+        with patch.object(Connection, "account_subject", side_effect=OaiConnError("bad_id")):
+            self.assertIs(adapter.preflight_instance(spec_w).readiness, ReadinessState.NEEDS_VERIFY)
+        with patch.object(adapter, "_resolve_account_key", return_value=None):
+            self.assertIs(adapter.preflight_for_admission(spec_w, deadline=time.monotonic() + 5.0).readiness, ReadinessState.READY)
+
+        prof, conn, binding = backend.profile_connection("work")
+        target = _OpenAISlotTarget(prof, conn, binding)
+        self.assertEqual(adapter._resolve_slot_ordinary_hold(backend, target, discovery_only=True, request_budget=None), (None, None))
+        with patch.object(conn, "account_subject", side_effect=OaiConnError("bad_id")):
+            with self.assertRaises(ProviderIntegrityError) as e_id:
+                adapter._resolve_slot_ordinary_hold(backend, target, discovery_only=False, request_budget=None)
+            self.assertEqual(e_id.exception.code, "bad_id")
+        with patch.object(adapter, "_resolve_account_key", return_value=None):
+            with self.assertRaises(ProviderIntegrityError) as e_none:
+                adapter._resolve_slot_ordinary_hold(backend, target, discovery_only=False, request_budget=None)
+            self.assertEqual(e_none.exception.code, "invalid_openai_identity")
+        with patch.object(OrdinaryHoldStore, "inspect_account", side_effect=OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "busy")):
+            with self.assertRaises(ProviderIntegrityError) as e_busy:
+                adapter._resolve_slot_ordinary_hold(backend, target, discovery_only=False, request_budget=None)
+            self.assertEqual(e_busy.exception.code, "ordinary_hold_lock_busy")
+        # request_budget=None (no bind_account_key) succeeds cleanly when not held.
+        s_ok, k_ok = adapter._resolve_slot_ordinary_hold(backend, target, discovery_only=False, request_budget=None)
+        self.assertIsNotNone(s_ok)
+        self.assertEqual(k_ok, ak)
+
+        # L2G2-P2-3: non-discovery proof slot STILL enforces ordinary holds when account_key is resolvable!
+        adapter_proof = OpenAISessionAdapter(backend, proof_gate=object())
+        self.assertEqual(adapter_proof._resolve_slot_ordinary_hold(backend, target, discovery_only=False, request_budget=None), (None, None))
+        with patch.object(adapter_proof, "_resolve_account_key", return_value=None):
+            self.assertEqual(adapter_proof._resolve_slot_ordinary_hold(backend, target, discovery_only=False, request_budget=None), (None, None))
+        with patch.object(OrdinaryHoldStore, "inspect_account", return_value=AccountHoldInspection(held=True, reason="overage_hold", digest="a" * 64)):
+            with self.assertRaises(ProviderIntegrityError) as proof_held_e:
+                adapter_proof._resolve_slot_ordinary_hold(backend, target, discovery_only=False, request_budget=None)
+            self.assertEqual(proof_held_e.exception.code, "overage_hold")
+
+        # 4. SessionBroker edge paths: start() bind failure releases live lock, _ordinary_hold_fence error/None paths,
+        #    _drain_pending_removals busy/error, _settle_turn_budget double-call & hold_due busy,
+        #    _rollback_pending_write error/non-dirsync, _handle_peer_exception 503.
+        st_dir = root / "b_edge"
+        st_dir.mkdir(mode=0o700)
+        hstore = OrdinaryHoldStore(st_dir, "openai")
+        akey = derive_openai_account_key("broker-edge-sub")
+        proof = b"z" * relay_mod.PROOF_SIZE
+        # start() failure cleans up live lock!
+        bad_sock = root / "nonexistent_parent" / "provider.sock"
+        b_fail = SessionBroker(
+            socket_path=bad_sock, relay_proof=proof, worker_token="tok-e", lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=st_dir, policy=SessionPolicy(
+                exposure_dir=st_dir, request_budget=_l1_test_budget(),
+                ordinary_hold_store=hstore, account_key=akey,
+            ),
+        )
+        with self.assertRaises(OSError):
+            b_fail.start()
+        self.assertIsNone(b_fail._live_lock)
+
+        # Broker helper edges without starting listener
+        b_h = SessionBroker(
+            socket_path=root / "bh.sock", relay_proof=proof, worker_token="tok-e", lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=st_dir, policy=SessionPolicy(
+                exposure_dir=st_dir, ordinary_hold_store=hstore, account_key=akey,
+            ),
+        )
+        # _ordinary_hold_fence with write_ctx=None, lock busy, generic OrdinaryHoldError
+        with b_h._ordinary_hold_fence(None):
+            pass
+        with patch.object(hstore, "write_fence", side_effect=OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "busy")):
+            with self.assertRaises(OaiConnError) as ce:
+                with b_h._ordinary_hold_fence({}):
+                    pass
+            self.assertEqual(ce.exception.code, "ordinary_hold_lock_busy")
+        with patch.object(hstore, "write_fence", side_effect=OrdinaryHoldError("hold_store_untrusted", "bad")):
+            with self.assertRaises(OrdinaryHoldActiveError):
+                with b_h._ordinary_hold_fence({}):
+                    pass
+        # _latch_in_memory_hold with request_budget=None, _fail_closed_durable_settlement with live_lock=None
+        b_h._latch_in_memory_hold("overage_hold")
+        b_h._fail_closed_durable_settlement("overage_hold")
+        # _drain_pending_removals busy + error
+        b_h._pending_removals.add("1" * 32)
+        with patch.object(hstore, "settle_pending_send", side_effect=OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "busy")):
+            b_h._drain_pending_removals()
+        with patch.object(hstore, "settle_pending_send", side_effect=OrdinaryHoldError("hold_store_untrusted", "bad")):
+            b_h._drain_pending_removals()
+        # before_write with projector=None:
+        # (a) without ordinary_hold_store -> skips pending record;
+        # (b) with ordinary_hold_store -> refuses fail-closed and rolls back unwritten claim!
+        b_noproj = SessionBroker(
+            socket_path=root / "bnp.sock", relay_proof=proof, worker_token="tok-e", lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=st_dir, policy=SessionPolicy(request_budget=_l1_test_budget()),
+        )
+        np_budget = b_noproj._request_budget
+        assert np_budget is not None
+        with np_budget.attempt(worst_case_units=10) as np_state:
+            bw_np = b_noproj._make_before_write_hook(
+                Mock(), threading.Event(), None, {"model": "gpt-5.4"}, np_state, (5, 5, 10),
+                model="gpt-5.4", projector=None, write_ctx={},
+            )
+            bw_np()
+            np_budget.abort_unwritten_claim(np_state, np_state["claim"])
+
+        bud_np_hold = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        b_np_hold = SessionBroker(
+            socket_path=root / "bnph.sock", relay_proof=proof, worker_token="tok-e", lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=st_dir, policy=SessionPolicy(
+                exposure_dir=st_dir, request_budget=bud_np_hold,
+                ordinary_hold_store=hstore, account_key=akey,
+            ),
+        )
+        # L2G2-P3: before_write() with inactive _live_lock fails closed and latches live_slot_lock_inactive!
+        with bud_np_hold.attempt(worst_case_units=10) as npl_state:
+            bw_npl = b_np_hold._make_before_write_hook(
+                Mock(), threading.Event(), None, {"model": "gpt-5.4"}, npl_state, (5, 5, 10),
+                model="gpt-5.4", projector=None, write_ctx={},
+            )
+            with self.assertRaises(OrdinaryHoldActiveError) as npl_err:
+                bw_npl()
+            self.assertEqual(npl_err.exception.code, "live_slot_lock_inactive")
+
+        bud_np_hold2 = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        b_np_hold2 = SessionBroker(
+            socket_path=root / "bnph2.sock", relay_proof=proof, worker_token="tok-e", lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=st_dir, policy=SessionPolicy(
+                exposure_dir=st_dir, request_budget=bud_np_hold2,
+                ordinary_hold_store=hstore, account_key=akey,
+            ),
+        )
+        live_np = hstore.acquire_live_slot(akey, slot_live_id=b_np_hold2._slot_live_id)
+        b_np_hold2._live_lock = live_np
+        try:
+            with bud_np_hold2.attempt(worst_case_units=10) as nph_state:
+                with hstore.write_fence(akey) as locked_acct:
+                    bw_nph = b_np_hold2._make_before_write_hook(
+                        Mock(), threading.Event(), None, {"model": "gpt-5.4"}, nph_state, (5, 5, 10),
+                        model="gpt-5.4", projector=None, write_ctx={"acct": locked_acct},
+                    )
+                    with self.assertRaises(OrdinaryHoldError) as nph_err:
+                        bw_nph()
+                    self.assertEqual(nph_err.exception.code, "hold_store_untrusted")
+        finally:
+            hstore.release_live_slot_clean(live_np)
+        self.assertEqual(bud_np_hold2._used, 0)
+        # _rollback_unwritten_pending: non-dirsync, no abort callable, and dirsync remove failure
+        fake_claim = SimpleNamespace(claim_id="2" * 32)
+        b_h._request_budget = SimpleNamespace()
+        b_h._rollback_unwritten_pending(
+            Mock(), {}, fake_claim, None, OrdinaryHoldError("other", "x"),
+        )
+        with patch.object(hstore, "remove_pending_send_locked", side_effect=OrdinaryHoldError("fail", "f")):
+            b_h._rollback_unwritten_pending(
+                Mock(), {}, fake_claim, object(), PendingWriteDirSyncError("dir_sync", "d"),
+            )
+        self.assertIn("2" * 32, b_h._pending_removals)
+        # _settle_turn_budget: P2-1 regression — slow handler unwinding AFTER _finalize_ordinary_hold_shutdown
+        # settles & pops _active_turns MUST be a clean no-op (zero duplicate record_completed_usage).
+        b_s = SessionBroker(
+            socket_path=root / "bs.sock", relay_proof=proof, worker_token="tok-e", lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=st_dir, policy=SessionPolicy(
+                exposure_dir=st_dir, request_budget=_l1_test_budget(),
+                ordinary_hold_store=hstore, account_key=akey,
+            ),
+        )
+        coord_dup = LaunchBudgetCoordinator()
+        bud_dup = coord_dup.budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        b_s._request_budget = bud_dup
+        proj_dup = SimpleNamespace(usage=(10, 5, 15), completed_seen=True)
+        with bud_dup.attempt(worst_case_units=50) as st_dup:
+            cl_dup = bud_dup.claim_before_write(st_dup, worst_case_input=25, worst_case_output=25, claim_id="3" * 32)
+            b_s._active_turns[cl_dup.claim_id] = {
+                "model": "gpt-5.4", "attempt_state": st_dup, "projector": proj_dup, "done": threading.Event(),
+            }
+            # 1. Shutdown settles first and pops _active_turns (no-hold case).
+            b_s._finalize_ordinary_hold_shutdown()
+            self.assertEqual(b_s._active_turns, {})
+            self.assertTrue(st_dup.get("settled"))
+            # 2. Slow handler later unwinds into finally: _settle_turn_budget -> MUST be a clean no-op!
+            b_s._settle_turn_budget("gpt-5.4", st_dup, proj_dup)
+        self.assertEqual(bud_dup._usage_used, 15)
+
+        # Same close-first, handler-second race in the hold-due (overage_hold) case!
+        akey_ov_dup = derive_openai_account_key("broker-edge-ov-dup")
+        bud_ov_dup = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        b_s_ov = SessionBroker(
+            socket_path=root / "bsov.sock", relay_proof=proof, worker_token="tok-e", lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=st_dir, policy=SessionPolicy(
+                exposure_dir=st_dir, request_budget=bud_ov_dup,
+                ordinary_hold_store=hstore, account_key=akey_ov_dup,
+            ),
+        )
+        proj_ov_dup = SimpleNamespace(usage=(950_000, 100, 950_100), completed_seen=True)
+        with bud_ov_dup.attempt(worst_case_units=50) as st_ov_dup:
+            cl_ov_dup = bud_ov_dup.claim_before_write(st_ov_dup, worst_case_input=25, worst_case_output=25, claim_id="5" * 32)
+            b_s_ov._active_turns[cl_ov_dup.claim_id] = {
+                "model": "gpt-5.4", "attempt_state": st_ov_dup, "projector": proj_ov_dup, "done": threading.Event(),
+            }
+            b_s_ov._finalize_ordinary_hold_shutdown()
+            self.assertTrue(st_ov_dup.get("settled"))
+            self.assertTrue(hstore.inspect_account(akey_ov_dup).held)
+            b_s_ov._settle_turn_budget("gpt-5.4", st_ov_dup, proj_ov_dup)
+        self.assertEqual(bud_ov_dup._usage_used, 950_100)
+
+        # L2G2-P1-1: handler-first mid-I/O race — shutdown MUST wait on turn_rec["done"] before releasing live lock!
+        akey_mid = derive_openai_account_key("broker-edge-mid-io")
+        bud_mid = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        b_mid = SessionBroker(
+            socket_path=root / "bmid.sock", relay_proof=proof, worker_token="tok-e", lease=_DummyLeaseL1(),
+            connection=_FakeBrokerConnectionL1(lambda *a: []), binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=st_dir, policy=SessionPolicy(
+                exposure_dir=st_dir, request_budget=bud_mid,
+                ordinary_hold_store=hstore, account_key=akey_mid,
+            ),
+        )
+        b_mid._live_lock = hstore.acquire_live_slot(akey_mid, slot_live_id=b_mid._slot_live_id)
+        in_settle = threading.Event()
+        allow_finish = threading.Event()
+        order: list[str] = []
+        real_settle_durable = b_mid._settle_durable_hold
+
+        def _slow_durable(*a, **kw):
+            in_settle.set()
+            allow_finish.wait(timeout=3.0)
+            real_settle_durable(*a, **kw)
+            order.append("durable_done")
+
+        real_release_clean = hstore.release_live_slot_clean
+
+        def _track_release(ll, **kw):
+            order.append("live_released")
+            return real_release_clean(ll, **kw)
+
+        proj_mid = SimpleNamespace(usage=(10, 5, 15), completed_seen=True)
+        with bud_mid.attempt(worst_case_units=50) as st_mid:
+            cl_mid = bud_mid.claim_before_write(st_mid, worst_case_input=25, worst_case_output=25, claim_id="6" * 32)
+            with hstore.write_fence(akey_mid) as locked_mid:
+                from oc_providers.ordinary_holds import PendingSendEntry
+                hstore.record_pending_send_locked(
+                    locked_mid,
+                    PendingSendEntry(
+                        operation_id=cl_mid.claim_id, launch_id="a" * 32, slot_live_id=b_mid._slot_live_id,
+                        model="gpt-5.4", worst_case_input=25, worst_case_output=25, worst_case_units=50,
+                        created_at_unix=1_700_000_000,
+                    ),
+                )
+            b_mid._active_turns[cl_mid.claim_id] = {
+                "model": "gpt-5.4", "attempt_state": st_mid, "projector": proj_mid, "done": threading.Event(),
+            }
+            with patch.object(b_mid, "_settle_durable_hold", side_effect=_slow_durable), \
+                 patch.object(hstore, "release_live_slot_clean", side_effect=_track_release):
+                t_handler = threading.Thread(
+                    target=lambda: b_mid._settle_turn_budget("gpt-5.4", st_mid, proj_mid),
+                    daemon=True,
+                )
+                t_handler.start()
+                self.assertTrue(in_settle.wait(timeout=3.0))
+                t_shut = threading.Thread(target=b_mid._finalize_ordinary_hold_shutdown, daemon=True)
+                t_shut.start()
+                time.sleep(0.05)
+                # Shutdown MUST still be waiting — live lock not released yet!
+                self.assertEqual(order, [])
+                allow_finish.set()
+                t_handler.join(timeout=3.0)
+                t_shut.join(timeout=3.0)
+        self.assertEqual(order, ["durable_done", "live_released"])
+        self.assertFalse(hstore.inspect_account(akey_mid).held)
+
+        # L2G2-P1-2: ENOSPC during _promote_dead_pending_locked -> HTTP 400 (NOT 502) + latches in-memory hold!
+        akey_enospc = derive_openai_account_key("broker-edge-enospc")
+        dead_live_e = hstore.acquire_live_slot(akey_enospc, slot_live_id="7" * 32)
+        with hstore.write_fence(akey_enospc) as locked_e:
+            from oc_providers.ordinary_holds import PendingSendEntry
+            hstore.record_pending_send_locked(
+                locked_e,
+                PendingSendEntry(
+                    operation_id="8" * 32, launch_id="a" * 32, slot_live_id="7" * 32,
+                    model="gpt-5.4", worst_case_input=25, worst_case_output=25, worst_case_units=50,
+                    created_at_unix=1_700_000_000,
+                ),
+            )
+        dead_live_e.release_without_unlink()
+        bud_enospc = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        conn_enospc = _FakeBrokerConnectionL1(lambda _i, _b, bs, _kw: (bs(), [])[1])
+        b_enospc = SessionBroker(
+            socket_path=root / "benospc.sock", relay_proof=proof, worker_token="tok-e", lease=_DummyLeaseL1(),
+            connection=conn_enospc, binding=object(), models=("gpt-5.4",),
+            profile_label="work", usage_dir=st_dir, policy=SessionPolicy(
+                exposure_dir=st_dir, request_budget=bud_enospc,
+                ordinary_hold_store=hstore, account_key=akey_enospc,
+            ),
+        )
+        b_enospc.start()
+        try:
+            with patch("os.replace", side_effect=OSError(28, "No space left on device")):
+                raw_enospc = _send_uds_http_l1(root / "benospc.sock", proof, _http_post_responses_l1("tok-e"))
+            self.assertIn(b"HTTP/1.1 400 Bad Request", raw_enospc)
+            self.assertIn(b"hold_store_io_error", raw_enospc)
+            self.assertEqual(bud_enospc._held_reason, "hold_store_io_error")
+        finally:
+            b_enospc.close()
+
+        # Generic OrdinaryHoldError maps to HTTP 400 Bad Request (NOT 502) in _handle_peer_exception!
+        mock_peer_400 = Mock()
+        st_400 = {"headers_sent": False, "outcome": "error"}
+        b_s._handle_peer_exception(
+            mock_peer_400, threading.Event(), st_400,
+            OrdinaryHoldError("hold_store_io_error", "io fail"),
+        )
+        self.assertEqual(st_400["outcome"], "hold_store_io_error")
+        self.assertIn(b"HTTP/1.1 400 Bad Request", mock_peer_400.sendall.call_args.args[0])
+        # Verify _durable_hold_reason across all route-policy cases.
+        self.assertEqual(b_s._durable_hold_reason("overage_hold"), "overage_hold")
+        self.assertIsNone(b_s._durable_hold_reason("uncertain_charged"))
+        b_s._hold_on_ambiguity = True
+        self.assertEqual(b_s._durable_hold_reason("uncertain_charged"), "ambiguous_send_hold")
+        b_s._hold_on_ambiguity = False
+        # hold_due + OrdinaryHoldLockBusyError -> fail-closed durable settlement!
+        coord_sb = LaunchBudgetCoordinator()
+        bud_sb = coord_sb.budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
+        b_s._request_budget = bud_sb
+        with bud_sb.attempt(worst_case_units=10) as st_sb:
+            cl_sb = bud_sb.claim_before_write(st_sb, worst_case_input=5, worst_case_output=5, claim_id="4" * 32)
+            with patch.object(hstore, "settle_pending_send", side_effect=OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "busy")):
+                b_s._settle_turn_budget(
+                    "gpt-5.4", st_sb,
+                    SimpleNamespace(usage=(950_000, 100, 950_100), completed_seen=True),
+                )
+        self.assertTrue(b_s._revoked.is_set())
+        # _handle_peer_exception with OrdinaryHoldLockBusyError -> 503!
+        mock_peer = Mock()
+        st_503 = {"headers_sent": False, "outcome": "error"}
+        b_s._handle_peer_exception(
+            mock_peer, threading.Event(), st_503,
+            OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "busy"),
+        )
+        self.assertEqual(st_503["outcome"], "ordinary_hold_lock_busy")
+        self.assertIn(b"503 Service Unavailable", mock_peer.sendall.call_args.args[0])
 
 
 if __name__ == "__main__":

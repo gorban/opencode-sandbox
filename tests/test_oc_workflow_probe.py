@@ -2442,6 +2442,37 @@ class TestProbeLifecycleEdges(unittest.TestCase):
             probe_mod._verify_flocked_inode(1 << 20, "absent", 1 << 20)
         self.assertEqual(raised.exception.code, ERR_LANE_PROBE_FENCE_UNPROVABLE)
 
+    def test_scrub_and_bound_output_enforces_expanded_unicode_policy(self) -> None:
+        raw = (
+            "\x1b[31merr\x1b[0m \U000e0100\u2800\ufdd0\U00013430\u180b\U0010ffff "
+            "a\u200db a\ufe0fb \u26a0\ufe0f\u200d\U0001f308 \U0001f3f3\ufe0f\u200da "
+            "می\u200cخواهم \U0001f468\u200d\U0001f469\u200d\U0001f467 "
+            "\u26a0\ufe0f \U0001f3f3\ufe0f\u200d\U0001f308"
+        ).encode("utf-8")
+        cleaned = probe_mod._scrub_and_bound_output(raw, b"")
+        self.assertEqual(
+            cleaned,
+            "err  ab ab \u26a0\U0001f308 \U0001f3f3a "
+            "می\u200cخواهم \U0001f468\u200d\U0001f469\u200d\U0001f467 "
+            "\u26a0\ufe0f \U0001f3f3\ufe0f\u200d\U0001f308",
+        )
+        # Escape stripping runs before sanitise and the combined pass is idempotent.
+        self.assertEqual(probe_mod._scrub_and_bound_output(cleaned.encode("utf-8"), b""), cleaned)
+
+        # Truncation at MAX_VERIFY_OUTPUT_BYTES must not leave dangling ZWJ or FE0F+200D joiners.
+        from oc_workflow.canonical import check_no_control_or_bidi, has_forbidden_text
+        from oc_workflow.probe import MAX_VERIFY_OUTPUT_BYTES
+
+        for payload in (
+            ("a" * (MAX_VERIFY_OUTPUT_BYTES - 7) + "\U0001f468\u200d\U0001f469").encode("utf-8"),
+            ("a" * (MAX_VERIFY_OUTPUT_BYTES - 10) + "\U0001f3f3\ufe0f\u200d\U0001f308").encode("utf-8"),
+        ):
+            bounded = probe_mod._scrub_and_bound_output(payload, b"")
+            self.assertLessEqual(len(bounded.encode("utf-8")), MAX_VERIFY_OUTPUT_BYTES)
+            self.assertFalse(has_forbidden_text(bounded, allow_newlines=True), repr(bounded[-16:]))
+            check_no_control_or_bidi(bounded, label="verify_output", allow_newlines=True)
+            self.assertEqual(probe_mod._scrub_and_bound_output(bounded.encode("utf-8"), b""), bounded)
+
 
 if __name__ == "__main__":
     unittest.main()

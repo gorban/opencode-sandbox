@@ -26,11 +26,22 @@ check 'shorthand participates in duplicate checks' bash -c '! bash "$1" 1 5432,5
 sed -n '/^if pod_exists && (( !PORTS_SET )); then/,/^want_podcfg=/p' "$SCRIPT" | sed '$d' >"$T/restore.block"
 cat >"$T/restore.sh" <<EOF2
 set -u -o pipefail
-H=(); PG=0; PORT_ARGS=(); PORTS=(); PORTS_SET=0; INHERITED_PG_VERIFIED=0; POD=oc; have_ports='15432:5432'
+H=(); PG=0; PORT_ARGS=(); PORTS=(); PORTS_SET=0; INHERITED_PG_VERIFIED=0; POD=oc; ILABEL=default; have_ports='15432:5432'
+SB=$T/sandbox NET_STATE=$T/net ADDR_LOCK_OWNER_PID=\$\$ ADDR_LOCK_OWNER_START=0
 $(grep '^SENSITIVE_PORTS=' "$SCRIPT")
 die() { echo "\$*" >&2; exit 2; }
 $(fn parse_ports)
 pod_exists() { return 0; }
+acquire_addr_lock() { :; }
+release_addr_lock() { :; }
+oc_net_run() {
+  case "\$1" in
+    excluded-ports) printf '5432,9222\\n' ;;
+    hostname) printf 'oc-sandbox.internal\\n' ;;
+    allocate-addr) printf '127.0.10.1\\n' ;;
+    *) return 0 ;;
+  esac
+}
 pm() { echo '15432:5432'; }
 $(cat "$T/restore.block")
 printf 'accepted:%s\\n' "\${PORTS[*]}"
@@ -69,12 +80,23 @@ check 'port validation ignores python3 found through PATH' bash -c '[[ $1 -eq 0 
 sed -n '/^INHERITED_PG_VERIFIED=0$/,/^want_podcfg=/p' "$SCRIPT" | sed '$d' >"$T/inherit.block"
 cat >"$T/inherit.sh" <<EOF2
 set -u -o pipefail
-PG=0; PORTS_SET=0; PORTS=(); PORT_ARGS=(); POD=oc
+PG=0; PORTS_SET=0; PORTS=(); PORT_ARGS=(); POD=oc; ILABEL=default
+SB=$T/sandbox NET_STATE=$T/net ADDR_LOCK_OWNER_PID=\$\$ ADDR_LOCK_OWNER_START=0
 $(grep '^SENSITIVE_PORTS=' "$SCRIPT")
 $(fn parse_ports)
 $(fn validate_existing_ports)
 die() { echo "\$*" >&2; exit 2; }
 pod_exists() { return 0; }
+acquire_addr_lock() { :; }
+release_addr_lock() { :; }
+oc_net_run() {
+  case "\$1" in
+    excluded-ports) printf '5432,9222\\n' ;;
+    hostname) printf 'oc-sandbox.internal\\n' ;;
+    allocate-addr) printf '127.0.10.1\\n' ;;
+    *) return 0 ;;
+  esac
+}
 agent_pg_passfile() { [[ \${VERIFIED:-0} == 1 ]]; }
 pm() { if [[ \$* == *PortBindings* ]]; then printf '%s\\n' '{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"15432"}]}'; else echo 15432:5432; fi; }
 $(cat "$T/inherit.block")
@@ -103,6 +125,10 @@ $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(
 ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 cstate() { printf '%s\\n' "\${FAKE_STATE:-none}"; }
 log() { :; }; sleep() { :; }
+pm_pod() {
+  [[ \${FAIL_PG_RUN:-0} == 1 && \$1 == run ]] && return 1
+  pm "\$@"
+}
 pm() {
   printf '%s\\0' "\$@" >>"$T/argv"; printf '\\n' >>"$T/argv"
   case "\$1 \${2:-}" in
@@ -125,6 +151,9 @@ check 'launch forces SCRAM password encryption' grep -qaF 'password_encryption=s
 check 'private passfile is mounted mode 0600' grep -qaF 'oc-pgpass,mode=0600' "$T/argv"
 check 'pgpass escapes colons and backslashes' grep -qxF '127.0.0.1:5432:db:app:p\:a\\b' "$T/secret.oc-pg-passfile"
 check 'host connection URL has no password' grep -qxF '  Host: postgresql://app@127.0.0.1:15432/db' "$T/out"
+: >"$T/argv"
+FAIL_PG_RUN=1 bash "$T/pg.sh" >"$T/run-fail.out" 2>&1; rc=$?
+check 'failed Postgres container launch returns immediately without polling readiness' bash -c '[[ $1 -ne 0 ]] && ! grep -qa "pg_isready" "$2"' _ "$rc" "$T/argv"
 : >"$T/argv"
 FAIL_AUTH=1 bash "$T/pg.sh" >"$T/fail-out" 2>&1; rc=$?
 check 'failed authenticated login stops Postgres and fails' bash -c '[[ $1 -ne 0 ]] && grep -qa "stop" "$2" && grep -q "SCRAM login failed" "$3"' _ "$rc" "$T/argv" "$T/fail-out"
@@ -176,6 +205,8 @@ cat >"$T/recreate.sh" <<EOF2
 set -euo pipefail
 PG=\$1 POD=oc AGENT=oc-agent PGC=oc-postgres DINDC=oc-dind ILABEL=default
 PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PGSECRET=oc-pg-password
+NET_STATE=$T/net SB=$T/sandbox INST_ADDR=127.0.10.1 EXCL_CSV=5432,9222
+ADDR_LOCK_OWNER_PID=\$\$ ADDR_LOCK_OWNER_START=0
 recreate='port mapping changed'
 $(fn secret_name_inventory)
 $(fn secret_ownership)
@@ -184,6 +215,14 @@ $(fn preflight_pg_secrets)
 cstate() { if [[ \$1 == oc-postgres ]]; then printf '%s\\n' "\${FAKE_PG_STATE:-none}"; else echo none; fi; }
 any_relay_running() { return 1; }
 load_pg_config() { :; }
+release_addr_lock() { printf 'release_addr_lock\\n' >>"$T/recreate.log"; }
+oc_net_run() {
+  printf 'oc_net_run %s\\n' "\$1" >>"$T/recreate.log"
+  case "\$1" in
+    write-pasta) printf '%s/pasta.conf\\n' "$T" ;;
+    abort-addr) return 0 ;;
+  esac
+}
 log() { :; }; die() { echo "\$*" >&2; exit 2; }
 pm() {
   printf '%s\\n' "\$*" >>"$T/recreate.log"

@@ -106,3 +106,18 @@ def rebind_subject(key: bytes, bearer: bytes, body: bytes, expected_digest: byte
         MetadataOperation.LOAD_CODE_ASSIST,
         MetadataOperation.FETCH_AVAILABLE_MODELS,
     }))
+
+
+def derive_shared_account_hold_key(shared_key: bytes, body: bytes) -> str:
+    """Derive a provider-wide 64-hex Google ordinary-hold account key from verified userinfo.
+
+    Uses the workstation-wide 32-byte `account-scope.key` so two Google config labels bound
+    to the same Google account derive the same hold key without storing raw userinfo IDs.
+    """
+    from oc_providers.ordinary_holds import derive_keyed_account_key
+
+    if type(shared_key) is not bytes or len(shared_key) != 32:
+        raise AccountBindingError("Invalid Google shared account scope key")
+    subject = _subject(body)
+    payload = len(_ISSUER).to_bytes(4, "big") + _ISSUER + len(subject).to_bytes(4, "big") + subject
+    return derive_keyed_account_key("google", shared_key, payload)

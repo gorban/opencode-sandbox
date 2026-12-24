@@ -12,14 +12,18 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools.ci import core_coverage
 from tools.ci import run as ci
 from tools.ci import supervisor as lifecycle
 from tools.ci.supervisor import Supervisor
 
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
 # The coverage measurement sets exactly this, and runs on a copy of the tree without .git. Only
 # there may a test that needs the Git checkout skip; anywhere else a missing .git fails it.
@@ -60,6 +64,32 @@ class CoverageTests(unittest.TestCase):
                              ['run'] * len(core_coverage.SUITES) + ['json', 'xml'])
 
 
+    def test_main_runs_a_present_package_suite_from_its_own_directory_with_its_own_timeout(self):
+        calls = []
+
+        def record(command, **kwargs):
+            calls.append((command[4:], kwargs['timeout']))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'tools/dashboard/tests').mkdir(parents=True)
+            (root / 'tools/dashboard/tests/test_box.py').write_text('')
+            with patch.object(core_coverage, 'ROOT', root), \
+                    patch.object(core_coverage, 'install_coverage', return_value='python'), \
+                    patch.object(core_coverage, 'report_coverage'), \
+                    patch.object(core_coverage.subprocess, 'run', side_effect=record):
+                core_coverage.main()
+        runs = [(args, timeout) for args, timeout in calls if args[0] == 'run']
+        self.assertEqual(len(runs), len(core_coverage.SUITES) + 1)
+        self.assertEqual(runs[0][0], ['run', '--append', '-m', 'unittest', 'discover',
+                                      '-s', 'tests', '-t', 'tests', '-p', core_coverage.SUITES[0]])
+        self.assertEqual(runs[-1][0], ['run', '--append', '-m', 'unittest', 'discover',
+                                       '-s', 'tools/dashboard/tests', '-t', '.', '-p', 'test_*.py'])
+        self.assertEqual({timeout for _, timeout in runs[:-1]}, {60})
+        self.assertEqual(runs[-1][1], core_coverage.OWN_SUITE_TIMEOUT)
+        self.assertGreater(core_coverage.OWN_SUITE_TIMEOUT, 60)
+        self.assertEqual([args[0] for args, _ in calls[-2:]], ['json', 'xml'])
+
     def package_tree(self, root):
         (root / 'oc_bridge_merge.py').write_text('x = 1\n')
         (root / 'oc_controller.py').write_text('x = 1\n')
@@ -81,6 +111,59 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(required, {'oc_bridge_merge.py', 'oc_controller.py', 'pkg/code.py', 'pkg/sub/deep.py'})
         self.assertEqual(empty, {'pkg/__init__.py', 'pkg/empty.py'})
 
+    def test_root_script_inventory_reads_only_registered_regular_files(self):
+        scripts = {name: 'test_root.py' for name in ('oc-present.py', 'oc-empty.py', 'oc-absent.py')}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.ROOT_SCRIPTS, scripts, clear=True), \
+                patch.dict(core_coverage.PACKAGES, {}, clear=True):
+            root = Path(directory)
+            present = root / 'oc-present.py'
+            present.write_text('VALUE = 1\n')
+            (root / 'oc-empty.py').write_text('"""Only a docstring."""\n')
+            unlisted = root / 'oc-unlisted.py'
+            unlisted.write_text('unparsable ?\n')
+            self.assertEqual(core_coverage.measured_files(root),
+                             (set(core_coverage.CORES) | {'oc-present.py'}, {'oc-empty.py'}))
+            with patch.object(core_coverage, 'INVENTORY_ENTRY_LIMIT', 1), \
+                    self.assertRaisesRegex(ValueError, 'entry limit'):
+                core_coverage.measured_files(root)
+            with patch.object(core_coverage, 'INVENTORY_BYTE_LIMIT', 1), \
+                    self.assertRaisesRegex(ValueError, 'byte limit'):
+                core_coverage.measured_files(root)
+            present.unlink()
+            present.symlink_to(unlisted)
+            with self.assertRaises(OSError):
+                core_coverage.measured_files(root)
+            present.unlink()
+            os.mkfifo(present)
+            with self.assertRaisesRegex(ValueError, 'not a regular file'):
+                core_coverage.measured_files(root)
+            present.unlink()
+            present.mkdir()
+            with self.assertRaisesRegex(ValueError, 'Measured path oc-present.py is not a regular file'):
+                core_coverage.measured_files(root)
+
+    def test_inventory_closes_an_opened_directory_before_wrapping_it_as_a_file(self):
+        file = Mock(side_effect=AssertionError('wrapped a directory as a file'))
+        closed = Mock()
+        with patch.object(core_coverage.os, 'open', return_value=79), \
+                patch.object(core_coverage.os, 'fstat', return_value=Mock(st_mode=stat.S_IFDIR)), \
+                patch.object(core_coverage.os, 'fdopen', file), patch.object(core_coverage.os, 'close', closed):
+            with self.assertRaisesRegex(ValueError, 'Measured path oc-directory.py is not a regular file'):
+                core_coverage.read_bounded('oc-directory.py', 'oc-directory.py', 4, 80)
+        file.assert_not_called()
+        closed.assert_called_once_with(79)
+
+    def test_inventory_closes_a_regular_file_when_reader_setup_fails(self):
+        with patch.object(core_coverage.os, 'open', return_value=79), \
+                patch.object(core_coverage.os, 'fstat', return_value=Mock(st_mode=stat.S_IFREG)), \
+                patch.object(core_coverage.os, 'fdopen', side_effect=OSError('reader setup failed')) as reader, \
+                patch.object(core_coverage.os, 'close') as closed:
+            with self.assertRaisesRegex(OSError, 'reader setup failed'):
+                core_coverage.read_bounded('oc-file.py', 'oc-file.py', 4, 80)
+        reader.assert_called_once_with(79, 'rb', closefd=False)
+        closed.assert_called_once_with(79)
+
     def test_measured_files_refuse_a_link_and_unparsable_source(self):
         for name, make, error in (
             ('link', lambda package: (package / 'link.py').symlink_to(package / 'code.py'), ValueError),
@@ -92,6 +175,465 @@ class CoverageTests(unittest.TestCase):
                 make(self.package_tree(root))
                 with self.assertRaises(error):
                     core_coverage.measured_files(root)
+
+    def test_a_package_test_directory_is_not_walked_or_measured(self):
+        # Its files are tests: a link, a special file or unparsable source there changes nothing.
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True), \
+                patch.object(core_coverage, 'TEST_DIRECTORIES', frozenset({'pkg/sub/tests'})):
+            root = Path(directory)
+            package = self.package_tree(root)
+            tests = package / 'sub/tests'
+            (tests / 'helpers').mkdir(parents=True)
+            (tests / 'test_a.py').write_text('x = 1\n')
+            (tests / 'helpers/bad.py').write_text('def (:\n')
+            (tests / 'link.py').symlink_to(tests / 'test_a.py')
+            os.mkfifo(tests / 'pipe')
+            required, empty = core_coverage.measured_files(root)
+            self.assertEqual(required, {'oc_bridge_merge.py', 'oc_controller.py', 'pkg/code.py', 'pkg/sub/deep.py'})
+            self.assertEqual(empty, {'pkg/__init__.py', 'pkg/empty.py'})
+            # A directory of the same name elsewhere is measured as usual.
+            (package / 'tests').mkdir()
+            (package / 'tests/bad.py').write_text('def (:\n')
+            with self.assertRaises(SyntaxError):
+                core_coverage.measured_files(root)
+
+    def test_the_scope_omits_package_test_directories(self):
+        self.assertEqual(core_coverage.OMIT, ('tools/dashboard/tests/*',))
+        self.assertTrue(core_coverage.within('tools/dashboard/box.py'))
+        self.assertTrue(core_coverage.within('tools/dashboard/tests_support.py'))
+        self.assertFalse(core_coverage.within('tools/dashboard/tests/test_box.py'))
+        self.assertFalse(core_coverage.within('tools/dashboard/tests/helpers/print_text.py'))
+        config = core_coverage.coverage_config()
+        head, _, tail = config.partition('\nomit =\n')
+        self.assertEqual(head.split('include =\n')[1].split(), list(core_coverage.INCLUDE))
+        self.assertEqual(tail.split(), list(core_coverage.OMIT))
+        self.assertTrue(head.startswith('[run]\nbranch = true\nrelative_files = true\n'))
+        # Two containers: the files of a package of own suites belong to exactly one of them.
+        self.assertEqual(core_coverage.OWN_INCLUDE, ('tools/dashboard/*',))
+        root, own = core_coverage.coverage_config('root'), core_coverage.coverage_config('own')
+        self.assertEqual(root.partition('\nomit =\n')[2].split(), [*core_coverage.OMIT, *core_coverage.OWN_INCLUDE])
+        self.assertEqual(own.split('include =\n')[1].partition('\nomit =\n')[0].split(), list(core_coverage.OWN_INCLUDE))
+        self.assertEqual(own.partition('\nomit =\n')[2].split(), list(core_coverage.OMIT))
+
+    def test_the_measurement_and_its_hosted_jobs_allow_the_longest_suite_run(self):
+        from tools.ci import sonar_coverage, sonar_sandbox
+
+        containers = 1 + len(core_coverage.OWN_SUITES)
+        # Store retirement: rm 45, ps 30, one image inventory 30, one 45-second removal per distinct
+        # image the store may hold, the final image check 30 and unshare 45.
+        retire = {leaf: 45 + 30 + 30 + 45 * images + 30 + 45 for leaf, images in sonar_sandbox.RETIRE_IMAGES.items()}
+        self.assertEqual(retire, {'measure-store': 270, 'measure-go-store': 225, 'measure-js-store': 225,
+                                  'scan-store': 225})
+        # The Python store's retirement was 195 seconds of its 600-second allowance; it now needs 75 more.
+        # On x86_64, prepare_tooling downloads a second pinned wheel (12 s worst-case child timeout).
+        root_wheel_download = 12 * int(sonar_sandbox.WHEEL_ROOT_X86_64 != core_coverage.WHEEL)
+        python = containers * (sonar_sandbox.PULL_TIMEOUT + sonar_sandbox.MEASURE_TIMEOUT) + 600
+        python += retire[sonar_sandbox.MEASURE_STORE] - 195 + root_wheel_download
+        self.assertEqual(python, 4287)
+        # C uses the Python store. Each of Go and JavaScript needs a new store with separate
+        # verification, one deadline for both empty inventories, and bounded verified cleanup.
+        child_stores = sum(30 + 30 + retire[leaf] for leaf in sonar_sandbox.CHILD_STORES.values())
+        c = 20 + 75 + 45 + 30
+        go = 360 + 30 + 2 * (130 + 75)
+        javascript = 750  # Includes the shared 120-second source custody budget.
+        joint = python + c + go + javascript + child_stores
+        self.assertEqual(joint, 6577)
+        self.assertEqual(115 * 60 - joint, 323)
+
+        active = bool(sonar_coverage.generic_paths())
+        expected, worst = (115, joint) if active else (75, python)
+        for workflow, job in (('sonar-analysis.yml', 'validate'), ('ci-baselines.yml', 'coverage')):
+            text = (ci.ROOT / '.github/workflows' / workflow).read_text()
+            with self.subTest(workflow=workflow, job=job):
+                body, = re.findall(rf'^  {job}:\n(.*?)(?=^  \S|\Z)', text, re.MULTILINE | re.DOTALL)
+                timeout, = re.findall(r'^    timeout-minutes: (\d+)$', body, re.MULTILINE)
+                minutes = int(timeout)
+                self.assertEqual(minutes, expected)
+                self.assertLessEqual(worst, minutes * 60 - 300, 'a margin of five minutes')
+
+    def test_root_wheel_selection_and_cp312_image_coupling(self):
+        from tools.ci import sonar_http, sonar_sandbox
+
+        self.assertEqual(sonar_http.WHEEL_ROOT_X86_64, sonar_sandbox.WHEEL_ROOT_X86_64)
+        with patch.object(sonar_sandbox.os, 'uname', return_value=SimpleNamespace(machine='x86_64')):
+            self.assertEqual(
+                sonar_sandbox.root_wheel(),
+                (sonar_sandbox.WHEEL_ROOT_X86_64, sonar_sandbox.WHEEL_ROOT_X86_64_HASH, 'CTracer'),
+            )
+        for machine in ('aarch64', 'riscv64'):
+            with self.subTest(machine=machine), \
+                    patch.object(sonar_sandbox.os, 'uname', return_value=SimpleNamespace(machine=machine)):
+                self.assertEqual(
+                    sonar_sandbox.root_wheel(),
+                    (core_coverage.WHEEL, core_coverage.WHEEL_HASH, None),
+                )
+        self.assertRegex(sonar_sandbox.WHEEL_ROOT_X86_64_HASH, r'^[0-9a-f]{64}$')
+        self.assertNotEqual(sonar_sandbox.WHEEL_ROOT_X86_64_HASH, core_coverage.WHEEL_HASH)
+        # Keep the compiled wheel's Coverage.py version coupled to the portable wheel pin
+        # and its CPython ABI tag coupled to the pinned root container image.
+        portable_version = re.fullmatch(
+            r'coverage-([0-9]+(?:\.[0-9]+)*)-py3-none-any\.whl',
+            Path(core_coverage.WHEEL).name,
+        )
+        self.assertIsNotNone(portable_version)
+        expected_version = re.escape(portable_version.group(1))
+        image_version = re.search(r'python:(\d+)\.(\d+)-bookworm@sha256:[0-9a-f]{64}$', sonar_sandbox.PYTHON)
+        self.assertIsNotNone(image_version)
+        expected_tag = f'cp{image_version.group(1)}{image_version.group(2)}'
+        wheel_name = Path(sonar_sandbox.WHEEL_ROOT_X86_64).name
+        self.assertRegex(
+            wheel_name,
+            rf'^coverage-{expected_version}-{expected_tag}-{expected_tag}-manylinux.*x86_64\.whl$',
+        )
+
+    def test_root_tracer_check_enforces_expected_tracer_fail_closed(self):
+        from tools.ci import sonar_sandbox
+
+        def run_check(*, expect_tracer, reported_tracer, has_collector=True, inside_prefix=True):
+            events = []
+            with tempfile.TemporaryDirectory() as prefix, tempfile.TemporaryDirectory() as outside:
+                cov_root = Path(prefix if inside_prefix else outside)
+                fake_cov_file = cov_root / 'lib/coverage/__init__.py'
+                fake_cov_file.parent.mkdir(parents=True)
+                fake_cov_file.write_text('', encoding='ascii')
+
+                class FakeCollector:
+                    def tracer_name(self):
+                        return reported_tracer
+
+                class FakeCoverage:
+                    def __init__(self, *, data_file='unset'):
+                        events.append(('init', data_file))
+                        self._collector = FakeCollector() if has_collector else None
+
+                    def start(self):
+                        events.append('start')
+
+                    def stop(self):
+                        events.append('stop')
+
+                fake_cov = types.ModuleType('coverage')
+                fake_cov.__file__ = str(fake_cov_file)
+                fake_cov.Coverage = FakeCoverage
+
+                env_patch = {'OC_COVERAGE_EXPECT_TRACER': expect_tracer} if expect_tracer is not None else {}
+                with patch.dict(sys.modules, {'coverage': fake_cov}), \
+                        patch.dict(os.environ, env_patch, clear=True), \
+                        patch.object(sys, 'prefix', prefix):
+                    try:
+                        exec(compile(sonar_sandbox.ROOT_TRACER_CHECK, 'check_tracer.py', 'exec'), {'__name__': '__main__'})
+                    except SystemExit as exit_exc:
+                        return exit_exc.code, events
+                return 0, events
+
+        code, events = run_check(expect_tracer='CTracer', reported_tracer='CTracer')
+        self.assertEqual(code, 0)
+        self.assertEqual(events, [('init', None), 'start', 'stop'])
+
+        code, events = run_check(expect_tracer='CTracer', reported_tracer='PyTracer')
+        self.assertIn('CTracer', str(code))
+        self.assertIn('PyTracer', str(code))
+        self.assertEqual(events, [('init', None), 'start', 'stop'])
+
+        code, events = run_check(expect_tracer='CTracer', reported_tracer=None, has_collector=False)
+        self.assertIn('CTracer', str(code))
+
+        code, events = run_check(expect_tracer=None, reported_tracer='CTracer')
+        self.assertIn('OC_COVERAGE_EXPECT_TRACER', str(code))
+        self.assertEqual(events, [])
+
+        code, events = run_check(expect_tracer='CTracer', reported_tracer='CTracer', inside_prefix=False)
+        self.assertIn('private environment', str(code))
+        self.assertEqual(events, [])
+
+    def test_a_measured_file_may_not_import_code_from_a_package_test_directory(self):
+        # Code there is omitted from every report and from the analysis: logic moved into it would count
+        # for nothing while the importing file reaches 100% through it.
+        refused = {
+            'absolute from': 'from tools.dashboard.tests.sub.impl import decide\n\n\ndef gate(x):\n    return decide(x)\n',
+            'absolute import': 'import tools.dashboard.tests.sub.impl\n',
+            'import as': 'import tools.dashboard.tests.sub.impl as impl\n',
+            'the package itself': 'import tools.dashboard.tests\n',
+            'a name that is a module': 'from tools.dashboard import tests\n',
+            'inside a function': 'def late():\n    from tools.dashboard.tests.sub import impl\n    return impl\n',
+            'relative': 'from .tests.sub import impl\n',
+            'relative name': 'from . import tests\n',
+            'root tests': 'import tests.helper\n',
+            'importlib': 'import importlib\nimpl = importlib.import_module("tools.dashboard.tests.sub.impl")\n',
+            'importlib keyword': 'import importlib\nimpl = importlib.import_module(name="tools.dashboard.tests.sub.impl")\n',
+            'importlib relative': 'import importlib\nimpl = importlib.import_module(".tests.sub.impl", package="tools.dashboard")\n',
+            'importlib relative positional': 'import importlib\nimpl = importlib.import_module(".tests.sub.impl", "tools.dashboard")\n',
+            'importlib relative module package': 'import importlib\nimpl = importlib.import_module(".tests.sub.impl", __package__)\n',
+            'importlib relative package': 'import importlib\nimpl = importlib.import_module(".sub.impl", "tools.dashboard.tests")\n',
+            'importlib unknown package': 'import importlib\nimpl = importlib.import_module(".tests.sub.impl", package=chosen)\n',
+            'importlib above package': 'import importlib\nimpl = importlib.import_module("....tests.impl", package="tools.dashboard")\n',
+            'dunder import': 'impl = __import__("tools.dashboard.tests.sub.impl")\n',
+            'dunder import keyword': 'impl = __import__(name="tools.dashboard.tests.sub.impl")\n',
+            'dunder relative': 'impl = __import__("tests.sub.impl", globals(), {}, (), 1)\n',
+            'dunder relative keyword': 'impl = __import__(name="tests.sub.impl", level=1)\n',
+            'dunder dynamic level': 'impl = __import__("tests.sub.impl", globals(), {}, (), depth)\n',
+            'dunder explicit zero level': 'impl = __import__("tools.dashboard.tests.impl", level=0)\n',
+            'dunder fromlist': 'impl = __import__("tools.dashboard", fromlist=["tests"])\n',
+            'dunder tuple fromlist': 'impl = __import__("tools.dashboard", fromlist=("tests",))\n',
+            'dunder set fromlist': 'impl = __import__("tools.dashboard", fromlist={"tests"})\n',
+            'dunder relative set fromlist': 'impl = __import__("", globals(), {}, {"tests"}, 1)\n',
+            'dunder mixed fromlist': 'impl = __import__("tools.dashboard", fromlist=[42, "tests"])\n',
+            'module attribute': 'from importlib import import_module\nimpl = import_module("tools.dashboard.tests")\n',
+        }
+        allowed = {
+            'a sibling whose name starts alike': 'from tools.dashboard import tests_support\nfrom .testsuite import x\n',
+            'another package': 'from tools.ci import tests\nimport os\n',
+            'a dynamic name': 'import importlib\nimpl = importlib.import_module(name)\nother = __import__(name + "x")\n',
+            'a dynamic fromlist': 'impl = __import__("tools.dashboard", fromlist=selected)\n',
+            'a call with no name': 'import importlib\nimportlib.import_module()\nprint("tools.dashboard.tests")\n',
+            'a relative import above the package': 'from ... import x\nfrom .. import y\n',
+            'importlib relative sibling': 'import importlib\nimpl = importlib.import_module(".sibling", package="tools.dashboard")\n',
+            'dunder relative sibling': 'impl = __import__("sibling", globals(), {}, (), 1)\n',
+        }
+        for name, source in {**refused, **allowed}.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(core_coverage.PACKAGES, {'tools': ()}, clear=True):
+                root = Path(directory)
+                self.suite_tree(root, {'tools/dashboard/gate.py': source, 'tools/dashboard/tests/sub/impl.py': 'x = 1\n'})
+                if name in refused:
+                    with self.assertRaisesRegex(ValueError, r'tools/dashboard/gate\.py imports (tools\.dashboard\.tests|tests\.|\.)'):
+                        core_coverage.measured_files(root)
+                else:
+                    self.assertEqual(core_coverage.measured_files(root)[0] - set(core_coverage.CORES),
+                                     {'tools/dashboard/gate.py'})
+        # The same rule for a module of a nested package, whose relative imports start from its own directory.
+        with tempfile.TemporaryDirectory() as directory, patch.dict(core_coverage.PACKAGES, {'tools': ()}, clear=True):
+            root = Path(directory)
+            self.suite_tree(root, {'tools/dashboard/sub/deep.py': 'from ..tests import helper\n'})
+            with self.assertRaisesRegex(ValueError, r'tools/dashboard/sub/deep\.py imports tools\.dashboard\.tests'):
+                core_coverage.measured_files(root)
+            self.suite_tree(root, {'tools/dashboard/sub/deep.py': 'from . import tests\n'})
+            self.assertEqual(core_coverage.measured_files(root)[0] - set(core_coverage.CORES),
+                             {'tools/dashboard/sub/deep.py'})
+        with tempfile.TemporaryDirectory() as directory, patch.dict(core_coverage.PACKAGES, {}, clear=True):
+            root = Path(directory)
+            self.suite_tree(root, {'oc_bridge_merge.py': 'import tools.dashboard.tests.impl\n'})
+            with self.assertRaisesRegex(ValueError, r'oc_bridge_merge\.py imports tools\.dashboard\.tests'):
+                core_coverage.measured_files(root)
+
+    def test_each_container_reports_only_its_own_files(self):
+        for name, root, own in (
+            ('a root package file', True, False), ('a core', True, False),
+            ('a file of the own suites package', False, True),
+            ('a test file of the own suites', False, False), ('a nested test file', False, False),
+            ('a file nothing measures', False, False),
+        ):
+            path = {'a root package file': 'oc_claude/text_turn.py', 'a core': 'oc_controller.py',
+                    'a file of the own suites package': 'tools/dashboard/box.py',
+                    'a test file of the own suites': 'tools/dashboard/tests/test_box.py',
+                    'a nested test file': 'tools/dashboard/tests/helpers/x.py',
+                    'a file nothing measures': 'docs/x.py'}[name]
+            with self.subTest(name):
+                self.assertEqual((core_coverage.reported_by('root', path), core_coverage.reported_by('own', path)),
+                                 (root, own))
+        # tools/ci is a root file and tools/dashboard is not, though both are under `tools`.
+        self.assertTrue(core_coverage.reported_by('root', 'tools/ci/run.py'))
+        self.assertFalse(core_coverage.reported_by('own', 'tools/ci/run.py'))
+        with patch.object(core_coverage, 'INCLUDE', ('tools/ci/*',)):
+            self.assertFalse(core_coverage.reported_by('own', 'tools/dashboard/new.py'))
+
+    def suite_tree(self, root, files):
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+
+    def test_suite_jobs_run_the_root_suites_and_a_present_package_suite(self):
+        root_jobs = [('tests', 'tests', suite) for suite in core_coverage.SUITES]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # No package at all, then a package without the test directory's first component, with
+            # the parent present: nothing is added, and nothing fails.
+            self.assertEqual(core_coverage.suite_jobs(root), root_jobs)
+            self.suite_tree(root, {'tools/ci/x.py': ''})
+            self.assertEqual(core_coverage.suite_jobs(root), root_jobs)
+            self.suite_tree(root, {'tools/dashboard/box.py': 'x = 1\n'})
+            self.assertEqual(core_coverage.suite_jobs(root), root_jobs)
+            self.suite_tree(root, {'tools/dashboard/tests/__init__.py': '', 'tools/dashboard/tests/helper.py': '',
+                                   'tools/dashboard/tests/test_box.py': ''})
+            self.assertEqual(core_coverage.suite_jobs(root),
+                             [*root_jobs, ('tools/dashboard/tests', '.', 'test_*.py')])
+            # A new test file in the directory needs no change to the harness.
+            self.suite_tree(root, {'tools/dashboard/tests/test_new.py': ''})
+            self.assertEqual(core_coverage.suite_jobs(root)[-1], ('tools/dashboard/tests', '.', 'test_*.py'))
+
+    def test_a_present_suite_directory_must_hold_a_test_file(self):
+        for name, files in (
+            ('empty', {}),
+            ('support files only', {'tools/dashboard/tests/__init__.py': '', 'tools/dashboard/tests/run.py': '',
+                                   'tools/dashboard/tests/test_.txt': ''}),
+            ('only a nested support file', {'tools/dashboard/tests/sub/helper.py': ''}),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'tools/dashboard/tests').mkdir(parents=True)
+                self.suite_tree(root, files)
+                with self.assertRaisesRegex(ValueError, 'tools/dashboard/tests has no file matching test_'):
+                    core_coverage.suite_jobs(root)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.suite_tree(root, {'tools/dashboard/tests/sub/__init__.py': '',
+                                   'tools/dashboard/tests/sub/test_x.py': ''})
+            self.assertIn(('tools/dashboard/tests', '.', 'test_*.py'), core_coverage.suite_jobs(root))
+
+    def test_nested_suite_test_requires_a_discoverable_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.suite_tree(root, {
+                'tools/__init__.py': '',
+                'tools/dashboard/__init__.py': '',
+                'tools/dashboard/tests/__init__.py': '',
+                'tools/dashboard/tests/test_pass.py':
+                    'import unittest\nclass Pass(unittest.TestCase):\n    def test_pass(self):\n        self.assertTrue(True)\n',
+                'tools/dashboard/tests/sub/test_fail.py':
+                    'import unittest\nclass Fail(unittest.TestCase):\n    def test_fail(self):\n        self.fail("nested test ran")\n',
+            })
+            def discover():
+                return subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover',
+                                       '-s', 'tools/dashboard/tests', '-p', 'test_*.py', '-t', '.'],
+                                      cwd=root, env={**os.environ, 'PYTHONPATH': str(root)},
+                                      capture_output=True, text=True, timeout=10)
+
+            skipped = discover()
+            self.assertEqual(skipped.returncode, 0, skipped.stderr)
+            self.assertIn('Ran 1 test', skipped.stderr)
+            with self.assertRaisesRegex(ValueError, 'tools/dashboard/tests/sub has tests but is not a discoverable package'):
+                core_coverage.suite_jobs(root)
+            self.suite_tree(root, {'tools/dashboard/tests/sub/__init__.py': ''})
+            self.assertIn(('tools/dashboard/tests', '.', 'test_*.py'), core_coverage.suite_jobs(root))
+            discovered = discover()
+            self.assertNotEqual(discovered.returncode, 0)
+            self.assertIn('Ran 2 tests', discovered.stderr)
+            self.assertIn('nested test ran', discovered.stderr)
+
+    def test_suite_file_name_must_be_discoverable(self):
+        for invalid in ('test_fail-bad.py', 'test_e\u0301.py'):
+            with self.subTest(invalid), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.suite_tree(root, {
+                    'tools/__init__.py': '',
+                    'tools/dashboard/__init__.py': '',
+                    'tools/dashboard/tests/__init__.py': '',
+                    'tools/dashboard/tests/test_pass.py':
+                        'import unittest\nclass Pass(unittest.TestCase):\n    def test_pass(self):\n        self.assertTrue(True)\n',
+                    f'tools/dashboard/tests/{invalid}':
+                        'import unittest\nclass Fail(unittest.TestCase):\n    def test_fail(self):\n        self.fail("unlisted test ran")\n',
+                })
+                command = [sys.executable, '-B', '-m', 'unittest', 'discover',
+                           '-s', 'tools/dashboard/tests', '-p', 'test_*.py', '-t', '.']
+                env = {**os.environ, 'PYTHONPATH': str(root)}
+                skipped = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(skipped.returncode, 0, skipped.stderr)
+                self.assertIn('Ran 1 test', skipped.stderr)
+                with self.assertRaisesRegex(ValueError, 'is not a discoverable test module'):
+                    core_coverage.suite_jobs(root)
+                (root / 'tools/dashboard/tests' / invalid).rename(root / 'tools/dashboard/tests/test_fail.py')
+                self.assertIn(('tools/dashboard/tests', '.', 'test_*.py'), core_coverage.suite_jobs(root))
+                discovered = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(discovered.returncode, 0)
+                self.assertIn('Ran 2 tests', discovered.stderr)
+                self.assertIn('unlisted test ran', discovered.stderr)
+
+    def test_suite_jobs_refuse_a_link_a_special_file_or_a_non_directory(self):
+        def link(root):
+            (root / 'tools/dashboard').mkdir(parents=True)
+            (root / 'elsewhere').mkdir()
+            (root / 'elsewhere/test_x.py').write_text('')
+            (root / 'tools/dashboard/tests').symlink_to(root / 'elsewhere', target_is_directory=True)
+
+        def parent_link(root):
+            (root / 'elsewhere/dashboard/tests').mkdir(parents=True)
+            (root / 'elsewhere/dashboard/tests/test_x.py').write_text('')
+            (root / 'tools').symlink_to(root / 'elsewhere', target_is_directory=True)
+
+        def file_parent(root):
+            (root / 'tools').write_text('')
+
+        def linked_entry(root):
+            (root / 'tools/dashboard/tests').mkdir(parents=True)
+            (root / 'tools/dashboard/tests/test_x.py').write_text('')
+            (root / 'tools/dashboard/tests/test_link.py').symlink_to(root / 'tools/dashboard/tests/test_x.py')
+
+        def nested_link(root):
+            self.suite_tree(root, {'tools/dashboard/tests/test_x.py': '', 'tools/dashboard/tests/sub/__init__.py': ''})
+            (root / 'tools/dashboard/tests/sub/test_link.py').symlink_to(root / 'tools/dashboard/tests/test_x.py')
+
+        def nested_directory_link(root):
+            self.suite_tree(root, {'tools/dashboard/tests/test_x.py': ''})
+            (root / 'tools/dashboard/tests/sub').symlink_to(root / 'tools/dashboard/tests', target_is_directory=True)
+
+        def nested_fifo(root):
+            self.suite_tree(root, {'tools/dashboard/tests/test_x.py': '', 'tools/dashboard/tests/sub/__init__.py': ''})
+            os.mkfifo(root / 'tools/dashboard/tests/sub/pipe')
+
+        for name, make, error in (
+            ('linked test directory', link, 'is not a directory'),
+            ('linked parent', parent_link, 'is not a directory'),
+            ('file in place of a directory', file_parent, 'is not a directory'),
+            ('linked entry', linked_entry, 'is not a regular file'),
+            ('nested linked file', nested_link, 'is not a regular file'),
+            ('nested linked directory', nested_directory_link, 'is not a regular file'),
+            ('nested named pipe', nested_fifo, 'is not a regular file'),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                make(root)
+                with self.assertRaisesRegex(ValueError, error):
+                    core_coverage.suite_jobs(root)
+
+    def test_suite_jobs_close_every_descriptor_and_pass_other_errors_on(self):
+        opened, closed = [], []
+        real_open, real_dup, real_close = os.open, os.dup, os.close
+
+        def record_open(*args, **kwargs):
+            descriptor = real_open(*args, **kwargs)
+            opened.append(descriptor)
+            return descriptor
+
+        def record_dup(descriptor):
+            duplicate = real_dup(descriptor)
+            opened.append(duplicate)
+            return duplicate
+
+        def record_close(descriptor):
+            closed.append(descriptor)
+            real_close(descriptor)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for files in ({}, {'tools/dashboard/tests/test_x.py': ''}, {'tools/dashboard/x.py': ''}):
+                self.suite_tree(root, files)
+                with patch.object(core_coverage.os, 'open', record_open), \
+                        patch.object(core_coverage.os, 'dup', record_dup), \
+                        patch.object(core_coverage.os, 'close', record_close):
+                    core_coverage.suite_jobs(root)
+            denied = PermissionError(13, 'denied')
+            with patch.object(core_coverage, 'open_directory', side_effect=denied), \
+                    patch.object(core_coverage.os, 'open', record_open), \
+                    patch.object(core_coverage.os, 'dup', record_dup), \
+                    patch.object(core_coverage.os, 'close', record_close), \
+                    self.assertRaises(PermissionError):
+                core_coverage.suite_jobs(root)
+        self.assertTrue(opened)
+        self.assertEqual(sorted(opened), sorted(closed))
+
+    def test_suite_inventory_limits_include_nested_entries_and_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.suite_tree(root, {'tools/dashboard/tests/test_x.py': '',
+                                   'tools/dashboard/tests/sub/__init__.py': '',
+                                   'tools/dashboard/tests/sub/test_y.py': 'x = 1\n'})
+            with patch.object(core_coverage, 'INVENTORY_ENTRY_LIMIT', 3), \
+                    self.assertRaisesRegex(ValueError, 'entry limit'):
+                core_coverage.suite_jobs(root)
+            with patch.object(core_coverage, 'INVENTORY_BYTE_LIMIT', 4), \
+                    self.assertRaisesRegex(ValueError, 'byte limit'):
+                core_coverage.suite_jobs(root)
 
     def test_measured_inventory_refuses_links_special_files_and_oversized_trees(self):
         # PR #229 review: coverage_check.py reads an ordinary checkout, so the inventory itself
@@ -159,9 +701,10 @@ class CoverageTests(unittest.TestCase):
         real_open = os.open
 
         def record(path, flags, *args, dir_fd=None, **kwargs):
+            descriptor = real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
             if dir_fd is not None or str(path).endswith('.py'):
                 opened.append((str(path), dir_fd, flags))
-            return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+            return descriptor
 
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True), \
@@ -171,7 +714,7 @@ class CoverageTests(unittest.TestCase):
             core_coverage.measured_files(root)
         reads = [(path, fd) for path, fd, flags in opened if path.endswith('.py')]
         self.assertEqual(sorted(path for path, _fd in reads),
-                         ['__init__.py', 'code.py', 'deep.py', 'empty.py'])
+                         ['__init__.py', 'code.py', 'deep.py', 'empty.py', 'oc_bridge_merge.py', 'oc_controller.py'])
         for path, fd, flags in opened:
             if path.endswith('.py'):
                 self.assertIsInstance(fd, int)
@@ -246,8 +789,8 @@ class CoverageTests(unittest.TestCase):
             reads = []
             real_fdopen = os.fdopen
 
-            def tracked(descriptor, mode):
-                handle = real_fdopen(descriptor, mode)
+            def tracked(descriptor, mode, **kwargs):
+                handle = real_fdopen(descriptor, mode, **kwargs)
                 read = handle.read
                 handle.read = lambda size=-1: reads.append(size) or read(size)
                 return handle
@@ -273,8 +816,32 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('oc_workflow/controller_adapter.py'))
         self.assertTrue(core_coverage.within('oc_orchestrator/runtime.py'))
         self.assertTrue(core_coverage.within('tools/ci/sonar_publish.py'))
+        self.assertTrue(core_coverage.within('tools/lockcmp.py'))
+        self.assertTrue(core_coverage.within('tools/host_tools.py'))
+        self.assertTrue(core_coverage.within('tools/nss_trust.py'))
+        self.assertTrue(core_coverage.within('tools/oc_net.py'))
+        self.assertTrue(core_coverage.within('tools/oc_dns.py'))
         self.assertTrue(core_coverage.within('oc_openai/session_broker.py'))
+        self.assertTrue(core_coverage.within('oc_egress/policy.py'))
+        self.assertIn('oc_remote/*', core_coverage.INCLUDE)
+        self.assertTrue(core_coverage.within('oc_remote/ssh.py'))
         self.assertFalse(core_coverage.within('examples/oc_openai/session_broker.py'))
+
+    def test_every_root_script_is_measured_by_a_portable_suite(self):
+        self.assertEqual(set(core_coverage.ROOT_SCRIPTS), {path.name for path in ci.ROOT.glob('oc-*.py')})
+        self.assertTrue(set(core_coverage.ROOT_SCRIPTS).isdisjoint(core_coverage.CORES | core_coverage.PACKAGES))
+        portable_suites = {item.path: item for item in ci.SUITES}
+        for name, suite in core_coverage.ROOT_SCRIPTS.items():
+            with self.subTest(script=name):
+                self.assertTrue(set(name).isdisjoint('/\\*?[]'))
+                self.assertTrue(core_coverage.within(name))
+                self.assertFalse(core_coverage.within(f'examples/{name}'))
+                self.assertTrue(core_coverage.reported_by('root', name))
+                self.assertFalse(core_coverage.reported_by('own', name))
+                self.assertIn(suite, core_coverage.SUITES)
+                self.assertRegex(suite, r'^[A-Za-z_][A-Za-z_0-9]*\.py$')
+                self.assertTrue(portable_suites[f'tests/{suite}'].unittest)
+        self.assertFalse(core_coverage.within('oc-unregistered.py'))
 
     def report(self, root, files):
         json_report, xml_report = root / 'coverage.json', root / 'coverage.xml'
@@ -290,12 +857,18 @@ class CoverageTests(unittest.TestCase):
                               + '</classes></package></packages></coverage>')
         return json_report, xml_report
 
-    def test_report_requires_every_package_file_at_full_coverage(self):
-        full = {'oc_bridge_merge.py': (10, 1, 4, 1), 'oc_controller.py': (10, 0, 2, 0),
-                'pkg/code.py': (1, 0, 0, 0), 'pkg/sub/deep.py': (2, 0, 0, 0), 'pkg/__init__.py': (0, 0, 0, 0)}
+    def test_report_requires_every_package_file_and_root_script_at_full_coverage(self):
+        full = {'oc_bridge_merge.py': (10, 0, 4, 0), 'oc_controller.py': (10, 0, 2, 0),
+                'oc-openai.py': (2, 0, 2, 0), 'pkg/code.py': (1, 0, 0, 0),
+                'pkg/sub/deep.py': (2, 0, 0, 0), 'pkg/__init__.py': (0, 0, 0, 0)}
         cases = {
-            'complete, with partial cores': (full, None),
+            'complete': (full, None),
+            'uncovered core line': ({**full, 'oc_bridge_merge.py': (10, 1, 4, 0)},
+                                    'fully covered: oc_bridge_merge.py'),
+            'uncovered core branch': ({**full, 'oc_controller.py': (10, 0, 2, 1)}, 'fully covered: oc_controller.py'),
             'missing package file': ({k: v for k, v in full.items() if k != 'pkg/sub/deep.py'}, 'pkg/sub/deep.py'),
+            'missing script': ({k: v for k, v in full.items() if k != 'oc-openai.py'}, 'oc-openai.py'),
+            'uncovered script branch': ({**full, 'oc-openai.py': (2, 0, 2, 1)}, 'fully covered: oc-openai.py'),
             'uncovered line': ({**full, 'pkg/code.py': (1, 1, 0, 0)}, 'fully covered: pkg/code.py'),
             'uncovered branch': ({**full, 'pkg/sub/deep.py': (2, 0, 2, 1)}, 'fully covered: pkg/sub/deep.py'),
             'file outside the measured set': ({**full, 'other.py': (1, 0, 0, 0)}, 'exactly the measured files'),
@@ -308,6 +881,7 @@ class CoverageTests(unittest.TestCase):
                     redirect_stdout(io.StringIO()):
                 root = Path(directory)
                 self.package_tree(root)
+                (root / 'oc-openai.py').write_text('x = 1\n')
                 reports = self.report(root, files)
                 if error is None:
                     core_coverage.report_coverage(*reports, root=root)
@@ -328,14 +902,17 @@ class CoverageTests(unittest.TestCase):
         from tools.ci import coverage_check as check
 
         full = {'lines_to_cover': 2, 'uncovered_lines': 0, 'conditions_to_cover': 2, 'uncovered_conditions': 0}
-        metrics = {'oc_controller.py': {**full, 'uncovered_lines': 1}, 'oc_claude/a.py': full,
+        metrics = {'oc_controller.py': {**full, 'uncovered_lines': 1},
+                   'oc_bridge_merge.py': {**full, 'uncovered_conditions': 1}, 'oc_claude/a.py': full,
                    'oc_claude/b.py': {**full, 'uncovered_conditions': 1}, 'oc_claude/c.py': {**full, 'uncovered_lines': 2}}
-        self.assertEqual(check.incomplete(metrics), ['oc_claude/b.py', 'oc_claude/c.py'])
-        report = check.coverage.Coverage(b'', {'oc_controller.py': {**full, 'uncovered_lines': 1},
+        missing = ['oc_bridge_merge.py', 'oc_claude/b.py', 'oc_claude/c.py', 'oc_controller.py']
+        self.assertEqual(check.incomplete(metrics), missing)
+        self.assertEqual(check.incomplete({'oc-openai.py': {**full, 'uncovered_lines': 1}}), ['oc-openai.py'])
+        report = check.coverage.Coverage(b'', {'oc_controller.py': full,
                                                'oc_claude/a.py': full})
         for name, outcome, status, message in (
             ('complete', report, 0, 'oc_claude/a.py: 2/2 lines, 2/2 branches'),
-            ('incomplete', check.coverage.Coverage(b'', metrics), 1, 'fully covered: oc_claude/b.py, oc_claude/c.py'),
+            ('incomplete', check.coverage.Coverage(b'', metrics), 1, 'fully covered: ' + ', '.join(missing)),
             ('unmeasurable', check.PublishError('Coverage measurement failed (container exit 1)'), 1,
              '::error::Coverage measurement failed (container exit 1). A measured suite'),
         ):
@@ -358,28 +935,64 @@ class CoverageTests(unittest.TestCase):
             pass
 
         @contextmanager
-        def private_store(root):
-            calls['store'] = root
+        def private_store(root, *, generic_measurement=False):
+            calls['store'] = (root, generic_measurement)
             yield Store()
 
         def measure(store, root, tooling, wheel):
             calls['measure'] = (type(store), root, wheel)
             return b'raw'
 
+        for machine, expected_downloads, expected_root_data in (
+            (
+                'x86_64',
+                [
+                    ((check.wheel.WHEEL, 300_000), {'mode': 'wheel', 'label': 'wheel'}),
+                    ((check.sandbox.WHEEL_ROOT_X86_64, 300_000), {'mode': 'wheel', 'label': 'wheel'}),
+                ],
+                b'wheel',
+            ),
+            (
+                'aarch64',
+                [((check.wheel.WHEEL, 300_000), {'mode': 'wheel', 'label': 'wheel'})],
+                None,
+            ),
+        ):
+            calls.clear()
+            with self.subTest(machine=machine), \
+                    tempfile.TemporaryDirectory() as directory, \
+                    patch.object(check.sandbox.os, 'uname', return_value=SimpleNamespace(machine=machine)), \
+                    patch.object(check.coverage, 'GENERIC_COHORTS', ()), \
+                    patch.object(check.sandbox.cloud, 'download', return_value=b'wheel') as download, \
+                    patch.object(check.sandbox, 'measurement_inputs') as inputs, \
+                    patch.object(check.sandbox, 'private_store', private_store), \
+                    patch.object(check.sandbox, 'measure', side_effect=measure), \
+                    patch.object(check.sandbox.coverage, 'canonical_report', return_value='report') as canonical:
+                scratch = Path(directory)
+                self.assertEqual(check.measure(ci.ROOT, scratch), 'report')
+            self.assertEqual([(c.args, c.kwargs) for c in download.call_args_list], expected_downloads)
+            self.assertEqual(inputs.call_args.args[:2], (scratch / 'tooling', check.wheel))
+            self.assertEqual(inputs.call_args.kwargs, {'root_wheel_data': expected_root_data})
+            self.assertEqual(calls['store'], (scratch / 'store', False))
+            self.assertEqual(calls['measure'], (Store, ci.ROOT, check.wheel))
+            self.assertEqual(canonical.call_args.args,
+                             (b'raw', ci.ROOT, check.wheel.measured_files(ci.ROOT), check.wheel.CORES))
+
+    def test_coverage_check_binds_the_active_local_checkout_inputs(self):
+        from tools.ci import coverage_check as check
+
+        snapshot = object()
+        measured = ({'fixture.py'}, set())
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(check.cloud, 'download', return_value=b'wheel') as download, \
-                patch.object(check.sandbox, 'measurement_inputs') as inputs, \
-                patch.object(check.sandbox, 'private_store', private_store), \
-                patch.object(check.sandbox, 'measure', side_effect=measure), \
-                patch.object(check.coverage, 'canonical_report', return_value='report') as canonical:
+                patch.object(check.wheel, 'measured_files', return_value=measured), \
+                patch.object(check.coverage, 'checkout_generic_assets', return_value=snapshot) as assets, \
+                patch.object(check.sandbox, 'measure_checkout', return_value='report') as measure:
             scratch = Path(directory)
             self.assertEqual(check.measure(ci.ROOT, scratch), 'report')
-        download.assert_called_once_with(check.wheel.WHEEL, 300_000, mode='wheel')
-        self.assertEqual(inputs.call_args.args[:2], (scratch / 'tooling', check.wheel))
-        self.assertEqual(calls['store'], scratch / 'store')
-        self.assertEqual(calls['measure'], (Store, ci.ROOT, check.wheel))
-        self.assertEqual(canonical.call_args.args,
-                         (b'raw', ci.ROOT, check.wheel.measured_files(ci.ROOT), check.wheel.CORES))
+            assets.assert_called_once_with(ci.ROOT)
+            measure.assert_called_once_with(ci.ROOT, scratch / 'tooling', scratch / 'store', measured,
+                                            assets=snapshot, allow_git_worktree=True,
+                                            trusted_settings=(check.TOOLS / 'sonar-project.properties').read_bytes())
 
 
 def workflow_blocks(lines, indent):
@@ -465,6 +1078,81 @@ class BaselineWorkflowTests(unittest.TestCase):
         self.assertNotIn('secrets.', self.text)
 
 
+class PrWorkflowTests(unittest.TestCase):
+    """The required PR workflow runs tests and quality concurrently without weakening fork safety."""
+
+    def setUp(self):
+        self.text = (ci.ROOT / '.github/workflows/pr.yml').read_text()
+        self.top = workflow_blocks(self.text.splitlines(), 0)
+        self.jobs = workflow_blocks(self.top['jobs'], 2)
+
+    def test_parallel_quality_concurrency_and_required_gate(self):
+        self.assertEqual(self.top['permissions'], ['{}'])
+        on_text = '\n'.join(self.top['on'])
+        self.assertIn('pull_request:', on_text)
+        self.assertIn('push:', on_text)
+        self.assertEqual(stripped(self.top['concurrency']), [
+            'group: ci-pr-${{ github.event.pull_request.number || github.run_id }}',
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+        ])
+        self.assertEqual(set(self.jobs), {'invariants', 'tests', 'quality', 'dashboard-tool-tests', 'required'})
+        invariants_job = workflow_blocks(self.jobs['invariants'], 4)
+        tests_job = workflow_blocks(self.jobs['tests'], 4)
+        quality_job = workflow_blocks(self.jobs['quality'], 4)
+        dashboard_job = workflow_blocks(self.jobs['dashboard-tool-tests'], 4)
+        required_job = workflow_blocks(self.jobs['required'], 4)
+        self.assertNotIn('needs', invariants_job)
+        self.assertNotIn('needs', quality_job)
+        self.assertEqual(stripped(invariants_job['permissions']), ['contents: read'])
+        self.assertEqual(stripped(tests_job['permissions']), ['contents: read'])
+        self.assertEqual(stripped(quality_job['permissions']), ['contents: read'])
+        self.assertEqual(stripped(dashboard_job['permissions']), ['contents: read'])
+        self.assertEqual(dashboard_job['if'], ["${{ github.event_name == 'push' }}"])
+        self.assertEqual(required_job['permissions'], ['{}'])
+        self.assertEqual(required_job['name'], ['oc-sandbox / required'])
+        self.assertEqual(required_job['needs'], ['[invariants, tests, quality, dashboard-tool-tests]'])
+        self.assertEqual(required_job['if'], ['${{ always() }}'])
+        invariants_text = '\n'.join(self.jobs['invariants'])
+        tests_text = '\n'.join(self.jobs['tests'])
+        quality_text = '\n'.join(self.jobs['quality'])
+        dashboard_text = '\n'.join(self.jobs['dashboard-tool-tests'])
+        required_text = '\n'.join(self.jobs['required'])
+        self.assertIn('exec python3 -B tools/ci/run.py invariants', invariants_text)
+        self.assertIn('exec python3 -B tools/ci/run.py tests --jobs auto', tests_text)
+        self.assertEqual(stripped(dashboard_job['env']), ["GIT_CONFIG_NOSYSTEM: '1'"])
+        dashboard_cmd = '/usr/bin/python3 -I -B -m unittest discover -s tools/dashboard/tests -t .'
+        self.assertIn(dashboard_cmd, dashboard_text)
+        dashboard_wf = (ci.ROOT / '.github/workflows/dashboard.yml').read_text()
+        dashboard_wf_jobs = workflow_blocks(workflow_blocks(dashboard_wf.splitlines(), 0)['jobs'], 2)
+        dashboard_gate_job = workflow_blocks(dashboard_wf_jobs['gate'], 4)
+        self.assertIn("GIT_CONFIG_NOSYSTEM: '1'", stripped(dashboard_gate_job['env']))
+        self.assertIn(dashboard_cmd, '\n'.join(dashboard_wf_jobs['gate']))
+        for text in (invariants_text, tests_text, quality_text, dashboard_text):
+            self.assertIn('[[ "$checked_sha" == "$GITHUB_SHA" ]]', text)
+        self.assertIn(
+            '[[ "$INVARIANTS_RESULT" == success && "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success ]]',
+            required_text,
+        )
+        self.assertIn('[[ "$DASHBOARD_TESTS_RESULT" == success ]]', required_text)
+        self.assertIn('[[ "$DASHBOARD_TESTS_RESULT" == skipped ]]', required_text)
+
+    def test_least_privilege_pinned_actions_and_no_run_interpolation(self):
+        uses = re.findall(r'uses: (\S+)(.*)', self.text)
+        self.assertTrue(uses)
+        for action, comment in uses:
+            with self.subTest(action=action):
+                self.assertRegex(action, r'^[\w./-]+@[0-9a-f]{40}$')
+                self.assertRegex(comment, r'^ # v\d+\.\d+\.\d+$')
+        checkouts = self.text.count('uses: actions/checkout@')
+        self.assertEqual(checkouts, 4)
+        self.assertEqual(self.text.count('persist-credentials: false'), checkouts)
+        self.assertEqual(self.text.count('ref: ${{ github.sha }}'), checkouts)
+        self.assertNotIn('secrets.', self.text)
+        self.assertNotIn('pull_request_target', self.text)
+        for block in run_blocks(self.text):
+            self.assertNotIn('${{', block)
+
+
 def run_blocks(text):
     """The body of every `run:` step, including folded and literal block scalars."""
     lines, blocks = text.splitlines(), []
@@ -498,6 +1186,36 @@ def sonar_pattern(pattern):
     return re.compile(out)
 
 
+SONAR_COVERABLE_SUFFIXES = (
+    '.py', '.c', '.h', '.cc', '.cpp', '.go', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.svelte',
+)
+R5_GO_SOURCE = 'docs/prds/spikes/e1/clients/go_tls.go'
+R5_NATIVE_SOURCES = {
+    'oc_claude/native_namespace.c', R5_GO_SOURCE,
+    *('apps/dashboard/src/lib/fixtures/generate/' + name + '.mjs' for name in (
+        'commands', 'common', 'crew-parts', 'crew-views', 'crew', 'design', 'events', 'gaps', 'host',
+        'hostile', 'lib', 'main', 'mergemap', 'meta', 'mini', 'negative', 'policy',
+    )),
+}
+R5_REVIEWED_ASSETS = {
+    'tests/coverage/c_native_namespace.py',
+    'tests/coverage/native_namespace_model.c',
+    'tests/go-tls-coverage/go_tls_test.go',
+    'tests/js-generator-coverage/coverage-edges.test.mjs',
+    'tests/js-generator-coverage/fixture-generation.test.mjs',
+    'tests/js-generator-coverage/pack.mjs',
+    'tests/js-generator-coverage/expected-fixture-paths.txt',
+}
+
+
+def coverage_scope_errors(tracked, owners, settings):
+    """Paths that are both covered and excluded, or neither, under the fixed analyzer suffix scope."""
+    patterns = [sonar_pattern(item) for setting in ('sonar.exclusions', 'sonar.coverage.exclusions')
+                for item in settings[setting].split(',')]
+    return [name for name in sorted(tracked) if name.lower().endswith(SONAR_COVERABLE_SUFFIXES)
+            and (name in owners) == any(pattern.fullmatch(name) for pattern in patterns)]
+
+
 class SonarWorkflowTests(unittest.TestCase):
     """CI-based Sonar analysis (K1-A): an untrusted producer and a trusted, dormant consumer."""
 
@@ -512,6 +1230,21 @@ class SonarWorkflowTests(unittest.TestCase):
 
     def job(self, name):
         return workflow_blocks(self.consumer_jobs[name], 4)
+
+    def artifact_steps(self, action):
+        """Select scan artifact steps by action, keeping each condition beside its destination."""
+        steps = []
+        for line in self.job('scan')['steps']:
+            if line.startswith('      - '):
+                steps.append([line[8:]])
+            elif steps:
+                steps[-1].append(line[8:])
+        result = []
+        for lines in steps:
+            fields = workflow_blocks(lines, 0)
+            if fields.get('uses', [''])[0].startswith('actions/' + action + '-artifact@'):
+                result.append((fields, workflow_blocks(fields['with'], 2)))
+        return result
 
     @staticmethod
     def prose(text):
@@ -558,6 +1291,18 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertNotIn("A PR's producer does not run again when only `main` moves", table)
         self.assertIn('three dispatched retries could not use a newer `main`', runbook)
         self.assertIn('The branch need not be updated', table)
+
+    def test_tag_admission_is_withdrawn_at_the_end_of_each_checkpoint(self):
+        # PR #404 review: a successful tagged checkpoint must not leave temporary tag admission
+        # open while the later ordinary main and PR proofs are pending. The runtime cutoff does
+        # not remove the Environment permission.
+        runbook = self.prose((ci.ROOT / 'docs/sonar-publisher.md').read_text())
+        self.assertNotIn('before successful return to main-only admission', runbook)
+        self.assertIn('At the end of each tagged checkpoint, remove temporary tag admission and '
+                      'independently confirm the full main-only policy.', runbook)
+        self.assertIn('verify fresh automatic publication on main and a real ordinary PR before '
+                      'declaring recovery complete', runbook)
+        self.assertIn('independent complete main-only policy readback within five minutes', runbook)
 
     def test_producer_checks_out_nothing_and_only_names_the_revision(self):
         self.assertEqual(self.producer['name'], ['oc-sandbox sonar coverage'])
@@ -652,28 +1397,59 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertIn('target: ${{ steps.validate.outputs.target }}', '\n'.join(self.consumer_jobs['validate']))
 
     def test_baseline_receipts_come_only_from_main_scan_runs(self):
-        uploads = [line for line in stripped(self.consumer_text.splitlines()) if line.startswith('name: sonar-')]
-        self.assertEqual(uploads, ['name: sonar-request', 'name: sonar-validated', 'name: sonar-validated',
-                                   'name: sonar-baseline-${{ steps.prepare.outputs.main }}',
-                                   'name: sonar-baseline-${{ github.sha }}'])
-        scan = '\n'.join(self.consumer_jobs['scan'])
-        upload = scan[scan.index('uses: actions/upload-artifact'):]
-        self.assertIn("github.event.workflow_run.event == 'push'", scan[scan.rindex('- if:'):])
-        self.assertIn('retention-days: 90', upload)
+        uploads = self.artifact_steps('upload')
+        self.assertEqual(len(uploads), 2)
+        by_name = {fields['name'][0]: (step, fields) for step, fields in uploads}
+        self.assertEqual(set(by_name), {'sonar-baseline-${{ github.sha }}',
+                                        'sonar-baseline-${{ steps.prepare.outputs.main }}'})
+        for name, (_step, fields) in by_name.items():
+            with self.subTest(artifact=name):
+                self.assertEqual(fields['path'], ['${{ runner.temp }}/baseline-out/'])
+                self.assertEqual(fields['retention-days'], ['90'])
+                self.assertEqual(fields['if-no-files-found'], ['error'])
+        downloads = self.artifact_steps('download')
+        self.assertEqual(len(downloads), 3)
+        evidence = [(step, fields) for step, fields in downloads
+                    if fields['path'] == ['${{ runner.temp }}/baseline-validated']]
+        self.assertEqual(len(evidence), 1)
+        step, fields = evidence[0]
+        self.assertEqual(fields, {
+            'name': ['sonar-validated'], 'path': ['${{ runner.temp }}/baseline-validated'],
+            'run-id': ['${{ steps.prepare.outputs.baseline-run }}'],
+            'github-token': ['${{ github.token }}'],
+        })
+        from tools.ci import sonar_ci
+        self.assertEqual(sonar_ci.BOOTSTRAP_TAG, 'sonar-ce-auth-bootstrap-20261225-6b8712d4')
+        self.assertEqual(stripped(step['if']), [
+            '>-', f"github.ref == 'refs/tags/{sonar_ci.BOOTSTRAP_TAG}'",
+            "&& steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != ''",
+        ])
+        baseline = [(step, fields) for step, fields in downloads
+                    if fields['path'] == ['${{ runner.temp }}/baseline']]
+        self.assertEqual(len(baseline), 1)
+        self.assertEqual(baseline[0][1]['name'], ['sonar-baseline-${{ steps.prepare.outputs.main }}'])
+        self.assertEqual(baseline[0][1]['run-id'], ['${{ steps.prepare.outputs.baseline-run }}'])
         self.assertNotIn('sonar-baseline', '\n'.join(self.consumer_jobs['validate']))
 
     def test_baseline_upload_depends_only_on_a_successful_main_scan(self):
-        # PR #217 review: the upload runs under GitHub's default success() condition, and PR runs
-        # look only for successful main runs. So the main scan step must exit 0 once the analysis
-        # is verified, whatever main's gate says (tests/test_sonar_ci.py covers that exit status).
+        # Each upload uses default success(), preserves its own origin, and never overrides failures.
+        by_name = {fields['name'][0]: step for step, fields in self.artifact_steps('upload')}
+        self.assertEqual(set(by_name), {'sonar-baseline-${{ github.sha }}',
+                                        'sonar-baseline-${{ steps.prepare.outputs.main }}'})
+        self.assertEqual(by_name['sonar-baseline-${{ github.sha }}']['if'], [
+            "${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
+        from tools.ci import sonar_ci
+        self.assertEqual(sonar_ci.BOOTSTRAP_TAG, 'sonar-ce-auth-bootstrap-20261225-6b8712d4')
+        self.assertEqual(stripped(by_name['sonar-baseline-${{ steps.prepare.outputs.main }}']['if']), [
+            '>-', f"github.ref == 'refs/tags/{sonar_ci.BOOTSTRAP_TAG}'",
+            "&& steps.scan.outputs.baseline == 'written'",
+        ])
         scan = '\n'.join(self.consumer_jobs['scan'])
-        upload = scan[scan.rindex('- if:'):]
-        self.assertEqual(stripped([upload.splitlines()[0]]), [
-            "- if: ${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
         self.assertNotIn('continue-on-error', scan)
         self.assertNotIn('always()', scan)
         lookup = (ci.ROOT / 'tools/ci/sonar_ci.py').read_text()
-        self.assertIn("&branch=main&status=success&head_sha={base}", lookup)
+        self.assertIn("&branch=main&head_sha={base}&per_page=100", lookup)
+        self.assertIn("item.get('status') == 'completed'", lookup)
         self.assertIn("item['conclusion'] == 'success'", lookup)
 
     def test_no_untrusted_text_in_run_lines_and_no_privileged_triggers(self):
@@ -695,25 +1471,68 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertNotRegex(self.consumer_text, r'(?m)^\s+ref:')
         self.assertEqual(self.consumer_text.count('path: trusted'), 2)
 
-    @unittest.skipIf(MEASUREMENT_COPY, 'the coverage measurement runs on a copy of the tree without .git')
-    def test_every_tracked_python_file_is_measured_or_excluded_from_coverage(self):
+    def test_a_package_test_directory_is_a_test_path_and_neither_a_source_nor_a_measured_file(self):
         settings = {}
         for line in (ci.ROOT / 'tools/ci/sonar-project.properties').read_text().splitlines():
             if line and not line.startswith('#'):
                 key, _, value = line.partition('=')
                 settings[key] = value
-        patterns = [sonar_pattern(item) for item in settings['sonar.coverage.exclusions'].split(',')]
-        tracked = subprocess.run(['git', 'ls-files', '-z'], cwd=ci.ROOT, check=True,
-                                 capture_output=True).stdout.decode().split('\0')[:-1]
+        for name in ('sonar.coverage.exclusions', 'sonar.exclusions'):
+            patterns = [sonar_pattern(item) for item in settings[name].split(',')]
+            for _, start, pattern in core_coverage.OWN_SUITES:
+                with self.subTest(setting=name, directory=start):
+                    # Sonar sees the directory's files, nested ones included, as excluded.
+                    for path in (f'{start}/{pattern.replace("*", "x")}', f'{start}/helpers/support.py'):
+                        self.assertTrue(any(item.fullmatch(path) for item in patterns), path)
+                    self.assertFalse(core_coverage.within(f'{start}/helpers/support.py'))
+
+    def test_the_native_registry_has_the_reviewed_sources_and_assets(self):
+        from tools.ci import sonar_coverage, sonar_publish
+
+        native = sonar_coverage.generic_paths()
+        self.assertEqual(len(R5_NATIVE_SOURCES), 19)
+        self.assertEqual(len(R5_REVIEWED_ASSETS), 7)
+        self.assertEqual(native, R5_NATIVE_SOURCES if native else set())
+        expected = R5_REVIEWED_ASSETS if native else set()
+        digests = sonar_coverage.generic_asset_digests()
+        self.assertEqual(set(digests), expected)
+        self.assertCountEqual(sonar_publish.PUBLISHER_ASSETS, expected)
+        self.assertEqual(sonar_coverage.checkout_generic_assets(ci.ROOT).digests, digests)
+
+    def test_effective_coverage_scope_enforces_ownership_exclusion_and_suffixes(self):
+        settings = {'sonar.exclusions': 'apps/dashboard/.claude/**',
+                    'sonar.coverage.exclusions': 'docs/prds/spikes/i4f/**'}
+        old_ordinary = 'docs/prds/spikes/i4f/ordinary-dual-provider/entry-discovery/ordinary-client'
+        hidden = 'apps/dashboard/.claude/deep/Fixture.TsX'
+        self.assertEqual(coverage_scope_errors({old_ordinary, hidden, R5_GO_SOURCE}, {R5_GO_SOURCE}, settings), [])
+        self.assertEqual(coverage_scope_errors({hidden}, {hidden}, settings), [hidden])
+        new_paths = {f'future/source.{suffix}' for suffix in (
+            'PY', 'C', 'H', 'CC', 'CPP', 'GO', 'JS', 'MJS', 'CJS', 'JSX', 'TS', 'TSX', 'SVELTE',
+        )}
+        self.assertEqual(coverage_scope_errors(new_paths | {'oc-sandbox', 'notes.txt'}, set(), settings), sorted(new_paths))
+        self.assertEqual(coverage_scope_errors(new_paths, new_paths, settings), [])
+
+    @unittest.skipIf(MEASUREMENT_COPY, 'the coverage measurement runs on a copy of the tree without .git')
+    def test_every_tracked_coverable_file_has_one_owner_or_is_effectively_excluded(self):
+        from tools.ci import sonar_coverage
+
+        settings = {}
+        for line in (ci.ROOT / 'tools/ci/sonar-project.properties').read_text().splitlines():
+            if line and not line.startswith('#'):
+                key, _, value = line.partition('=')
+                settings[key] = value
+        result = subprocess.run(['git', 'ls-files', '-z'], cwd=ci.ROOT, check=True, capture_output=True)
+        tracked = set(result.stdout.decode().split('\0')[:-1])
         self.assertGreater(len(tracked), 100)
         required, empty = core_coverage.measured_files(ci.ROOT)
+        native = sonar_coverage.generic_paths()
         self.assertIn('oc_claude/text_turn.py', required)
-        for name in tracked:
-            if not name.endswith(('.py', '.c', '.ts', '.mjs', '.js', '.go', '.svelte')):
-                continue
-            with self.subTest(path=name):
-                excluded = any(pattern.fullmatch(name) for pattern in patterns)
-                self.assertNotEqual(excluded, name in required | empty)
+        self.assertFalse(required & empty)
+        self.assertFalse((required | empty) & native)
+        owners = required | empty | native
+        self.assertLessEqual(native, tracked)
+        self.assertEqual(coverage_scope_errors(tracked, owners, settings), [])
+
         auto = (ci.ROOT / '.sonarcloud.properties').read_text()
         for key in ('sonar.sources', 'sonar.tests', 'sonar.exclusions', 'sonar.cpd.exclusions',
                     'sonar.python.version'):
@@ -769,14 +1588,21 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'docs/prds/spikes/m/ui-contract/harness',
              '-p', 'test_generated.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'bridge_merge_core.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests',
+             '-p', 'test_bridge_unit_and_setup_lock.py'),
             ('python3', '-B', 'tests/setup-lifecycle.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests',
+             '-p', 'test_launch_recovery_and_opencode_run.py'),
             ('python3', '-B', 'tests/host_state_leaves.py'),
             ('bash', 'tests/worktrees.sh'),
             ('python3', '-B', 'tests/worktree_review_regressions.py'),
             ('python3', '-B', 'tests/worktree_state_regressions.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_opencode_supervisor.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_opencode_update.py'),
             ('bash', 'tests/postgres-host.sh'),
             ('python3', '-B', 'tests/parallel-isolated-test.py'),
             ('python3', '-B', 'tests/parallel-isolated.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_bridge_script.py'),
             ('bash', 'tests/security.sh'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci_supervisor.py'),
@@ -786,6 +1612,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_sonar_ci.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_cli.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_cli_launcher.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_root_entry_points.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_proof_harness.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_connection.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_connection_job.py'),
@@ -830,8 +1657,13 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_text_fixture.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_native_holder.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_offline_upstream.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_t2c_multi_provider_e2e.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_t2c_egress_bridge.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_t2c_profiles_and_cli.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_canary.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_shell_e2e_harness.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests',
+             '-p', 'test_interactive_sandbox_e2e_offline.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_musl_intake.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_split_package.py'),
             ('python3', '-B', 'docs/prds/spikes/i4f/stock-text-envelope/check_held_musl_records.py'),
@@ -868,6 +1700,20 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_supervision_policy.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_supervision_throttler.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_supervision_runtime.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_egress_policy.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_egress_host_view.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_egress_relay.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_egress_seccomp_launcher.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_lockcmp.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_host_tools.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_nss_trust.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_net.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_dns.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_ssh.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_bundle_preflight.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_worker.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_transfer.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_session.py'),
         ]
         seen = []
         roots = set()
@@ -993,6 +1839,1091 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), 'ABCDE')
 
 
+class _FakeProc:
+    def __init__(self, pid, polls):
+        self.pid = pid
+        self._polls = list(polls)
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None and self._polls:
+            value = self._polls.pop(0)
+            if value is not None:
+                self.returncode = value
+        return self.returncode
+
+
+class ParallelTests(unittest.TestCase):
+    def _pipe_worker(self, index, suite, proc, payload=b'', *, close_write=True, deadline=10_000.0):
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        if payload:
+            os.write(write_fd, payload)
+        if close_write:
+            os.close(write_fd)
+            write_fd = None
+        worker = ci.ActiveWorker(index, suite, proc, read_fd, bytearray(), deadline)
+        self.addCleanup(worker.close_pipe)
+        if write_fd is not None:
+            self.addCleanup(lambda fd=write_fd: os.close(fd) if _fd_open(fd) else None)
+        return worker, write_fd
+
+    def test_cli_arguments_and_jobs_range_guards(self):
+        with patch.object(ci.os, 'cpu_count', return_value=16):
+            self.assertEqual(ci.default_jobs(), 4)
+            auto_args = ci.parse_args(['tests', '--jobs', 'auto'])
+            self.assertEqual((auto_args.phase, auto_args.jobs, auto_args.suite), ('tests', 4, None))
+        with patch.object(ci.os, 'cpu_count', return_value=None):
+            self.assertEqual(ci.default_jobs(), 2)
+        default_args = ci.parse_args(['tests'])
+        self.assertEqual((default_args.phase, default_args.jobs, default_args.suite), ('tests', 1, None))
+        explicit_args = ci.parse_args(['tests', '--jobs', '3'])
+        self.assertEqual(explicit_args.jobs, 3)
+        suite_args = ci.parse_args(['tests', '--suite', '0'])
+        self.assertEqual((suite_args.phase, suite_args.jobs, suite_args.suite), ('tests', None, 0))
+        quality_args = ci.parse_args(['quality'])
+        self.assertEqual((quality_args.phase, quality_args.jobs, quality_args.suite), ('quality', None, None))
+        inv_args = ci.parse_args(['invariants'])
+        self.assertEqual((inv_args.phase, inv_args.jobs, inv_args.suite), ('invariants', None, None))
+        bad_argvs = (
+            ['tests', '--jobs', 'nope'], ['tests', '--jobs', '0'], ['tests', '--jobs', str(ci.MAX_WORKERS + 1)],
+            ['tests', '--suite', 'nope'], ['tests', '--suite', '-1'], ['tests', '--suite', str(len(ci.SUITES))],
+            ['quality', '--jobs', '2'], ['quality', '--suite', '0'],
+            ['invariants', '--jobs', '2'], ['invariants', '--suite', '0'],
+            ['tests', '--suite', '0', '--jobs', '2'],
+        )
+        for argv in bad_argvs:
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as exited:
+                    ci.parse_args(argv)
+                self.assertEqual(exited.exception.code, 2)
+        for bad_jobs in (0, ci.MAX_WORKERS + 1):
+            with self.subTest(jobs=bad_jobs), self.assertRaisesRegex(ci.CheckError, 'Invalid worker count'):
+                ci.tests(Supervisor(), jobs=bad_jobs)
+
+    def test_main_dispatches_quality_single_suite_and_parallel_tests(self):
+        with patch.object(sys, 'argv', ['ci', 'quality']), patch.object(ci, 'quality') as quality_fn, \
+                patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
+            self.assertEqual(ci.main(), 0)
+            quality_fn.assert_called_once()
+        with patch.object(sys, 'argv', ['ci', 'invariants']), patch.object(ci, 'invariants') as inv_fn, \
+                patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
+            self.assertEqual(ci.main(), 0)
+            inv_fn.assert_called_once()
+        with patch.object(sys, 'argv', ['ci', 'tests', '--suite', '0']), \
+                patch.object(ci, 'single_suite') as single_fn, \
+                patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
+            self.assertEqual(ci.main(), 0)
+            self.assertEqual(single_fn.call_args.args[1], 0)
+        with patch.object(sys, 'argv', ['ci', 'tests', '--jobs', '2']), \
+                patch.object(ci, 'tests') as tests_fn, \
+                patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
+            self.assertEqual(ci.main(), 0)
+            self.assertEqual(tests_fn.call_args.kwargs, {'jobs': 2})
+
+    def test_invariants_phase_and_timing_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / 'summary.md'
+            entries = [('Fast suite', 'tests/a.py', 0.5), ('Slow suite', 'tests/b.py', 3.25)]
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}, clear=False), \
+                    redirect_stdout(io.StringIO()) as out:
+                ci.write_timing_summary('Portable test suites', entries, 4.0, jobs=2)
+            self.assertIn('TIMING total 4.00s (2 suites): Slow suite=3.25s, Fast suite=0.50s', out.getvalue())
+            body = summary.read_text(encoding='utf-8')
+            self.assertIn('### Portable test suites (4.00s, jobs=2)', body)
+            self.assertLess(body.index('Slow suite'), body.index('Fast suite'))
+
+            symlink = Path(tmp) / 'link.md'
+            symlink.symlink_to(summary)
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(symlink)}, clear=False), \
+                    redirect_stdout(io.StringIO()):
+                with self.assertRaises(OSError):
+                    ci.write_timing_summary('Portable test suites', entries, 1.0)
+
+            fifo = Path(tmp) / 'summary.fifo'
+            os.mkfifo(fifo)
+            fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(fifo)}, clear=False), \
+                        redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(ci.CheckError, 'not a regular file'):
+                        ci.write_timing_summary('Portable test suites', entries, 1.0)
+            finally:
+                os.close(fd)
+
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}, clear=False), \
+                    redirect_stdout(io.StringIO()):
+                ci.write_timing_summary('Repository-wide invariants', [('Inv', 'tests/test_ci.py', 1.2)], 1.2)
+            self.assertIn('### Repository-wide invariants (1.20s)', summary.read_text(encoding='utf-8'))
+
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': ''}, clear=False), \
+                    redirect_stdout(io.StringIO()) as out_no_file:
+                ci.write_timing_summary('Repository-wide invariants', [('Inv', 'tests/test_ci.py', 1.2)], 1.2)
+            self.assertIn('TIMING total 1.20s (1 suites): Inv=1.20s', out_no_file.getvalue())
+
+        expected_ran = f'Ran {len(ci.INVARIANT_TESTS)} tests in 0.12s\nOK\n'
+        with patch.object(ci, 'require_tools'), patch.object(ci, 'run', return_value=expected_ran) as run_fn, \
+                patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': ''}, clear=False), \
+                redirect_stdout(io.StringIO()) as out_inv:
+            ci.invariants(Supervisor())
+        self.assertEqual(run_fn.call_args.args[0], ('python3', '-B', '-m', 'unittest', *ci.INVARIANT_TESTS))
+        self.assertIn('TIMING total', out_inv.getvalue())
+
+        for bad_output in ('', 'Ran 1 test in 0.01s\nOK\n'):
+            with patch.object(ci, 'require_tools'), patch.object(ci, 'run', return_value=bad_output):
+                with self.assertRaisesRegex(ci.CheckError, 'Invariants expected'):
+                    ci.invariants(Supervisor())
+
+    def test_single_suite_and_dispatch_order_and_serial_marker(self):
+        relay = [suite for suite in ci.SUITES if suite.path == 'tests/test_google_text_relay.py']
+        self.assertEqual(len(relay), 1)
+        self.assertTrue(relay[0].serial)
+        parallel_indices = [index for index, suite in enumerate(ci.SUITES) if not suite.serial]
+        order = ci.dispatch_order(parallel_indices)
+        self.assertTrue(ci.SUITES[order[0]].stub_security)
+        self.assertEqual(sorted(order), parallel_indices)
+        with patch.object(ci, 'run_suites') as run_batch:
+            ci.single_suite(Supervisor(), 0)
+        run_batch.assert_called_once()
+        self.assertEqual(run_batch.call_args.args[0], (ci.SUITES[0],))
+
+    def test_spawn_worker_environment_and_pipe_cleanup(self):
+        supervisor = Supervisor()
+        created = []
+        real_pipe = os.pipe
+
+        def track_pipe():
+            pair = real_pipe()
+            created.append(pair)
+            return pair
+
+        with patch.object(ci.os, 'pipe', side_effect=track_pipe), \
+                patch.object(ci.subprocess, 'Popen', return_value=_FakeProc(900, [0])) as popen:
+            worker = ci.spawn_worker('/usr/bin/python3', '/repo/run.py', 0, ci.worker_environment(), supervisor)
+            self.addCleanup(worker.close_pipe)
+        self.assertFalse(supervisor.drained)
+        read_fd, write_fd = created[0]
+        self.assertEqual(worker.pipe_fd, read_fd)
+        self.assertFalse(_fd_open(write_fd))
+        self.assertTrue(_fd_open(read_fd))
+        self.assertEqual(popen.call_args.args[0], ('/usr/bin/python3', '-B', '/repo/run.py', 'tests', '--suite', '0'))
+        self.assertEqual(popen.call_args.kwargs['cwd'], ci.ROOT)
+        self.assertEqual(popen.call_args.kwargs['env'],
+                         {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'})
+        self.assertIs(popen.call_args.kwargs['start_new_session'], True)
+        self.assertEqual(popen.call_args.kwargs['stdin'], subprocess.DEVNULL)
+        worker.close_pipe()
+        worker.close_pipe()
+        self.assertFalse(_fd_open(read_fd))
+
+        with patch.object(ci.os, 'pipe', side_effect=track_pipe), \
+                patch.object(ci.subprocess, 'Popen', side_effect=OSError('spawn failed')):
+            with self.assertRaisesRegex(OSError, 'spawn failed'):
+                ci.spawn_worker('/usr/bin/python3', '/repo/run.py', 0, ci.worker_environment(), Supervisor())
+        failed_read, failed_write = created[1]
+        self.assertFalse(_fd_open(failed_read))
+        self.assertFalse(_fd_open(failed_write))
+
+    def test_drain_worker_pipe_limits_and_budgets(self):
+        suite_a = ci.Suite('Suite A', 'a.py', ('true',))
+        suite_b = ci.Suite('Suite B', 'b.py', ('true',))
+
+        # Live worker exceeding per-worker limit closes pipe immediately and fails closed.
+        with patch.object(ci, 'WORKER_LOG_LIMIT', 5), patch.object(ci, 'TOTAL_LOG_BUDGET', 100):
+            worker, write_fd = self._pipe_worker(0, suite_a, _FakeProc(10, [None]), b'123456', close_write=False)
+            added, code, failure = ci.check_active_worker(worker, 0.0, 50)
+            self.assertEqual((added, code), (6, None))
+            self.assertIsNone(worker.pipe_fd)
+            self.assertIn('exceeded the 5-byte limit', failure.message)
+            os.close(write_fd)
+
+        # Fast-exiting code == 0 burst worker exceeding per-worker limit fails immediately without queueing.
+        with patch.object(ci, 'WORKER_LOG_LIMIT', 5), patch.object(ci, 'TOTAL_LOG_BUDGET', 100):
+            worker, _ = self._pipe_worker(0, suite_a, _FakeProc(11, [0]), b'123456')
+            active, completed = {0: worker}, {}
+            failure, total = ci.poll_active_workers(active, completed, 0)
+            self.assertEqual((total, active, completed), (6, {}, {}))
+            self.assertIn('exceeded the 5-byte limit', failure.message)
+
+        # Two active workers hitting aggregate TOTAL_LOG_BUDGET: first trips added >= max_extra,
+        # second hits limit <= 0 in the same poll loop without over-reading.
+        with patch.object(ci, 'WORKER_LOG_LIMIT', 50), patch.object(ci, 'TOTAL_LOG_BUDGET', 8):
+            w0, _ = self._pipe_worker(0, suite_a, _FakeProc(12, [None]), b'AAAAAAAAA')
+            w1, _ = self._pipe_worker(1, suite_b, _FakeProc(13, [None]), b'BBBB')
+            active, completed = {0: w0, 1: w1}, {}
+            failure, total = ci.poll_active_workers(active, completed, 0)
+            self.assertEqual(total, 9)
+            self.assertEqual(len(w1.output), 0)
+            self.assertIn('exceeded the 8-byte total budget', failure.message)
+
+        # BlockingIOError on an open empty pipe, EOF once closed, and no-op when already closed.
+        empty, empty_write = self._pipe_worker(0, suite_a, _FakeProc(14, [None]), b'', close_write=False)
+        self.assertEqual(ci.drain_worker_pipe(empty, 100), (0, False, False))
+        os.close(empty_write)
+        self.assertEqual(ci.drain_worker_pipe(empty, 100), (0, False, False))
+        self.assertIsNone(empty.pipe_fd)
+        self.assertEqual(ci.drain_worker_pipe(empty, 100), (0, False, False))
+
+    def test_timeout_negative_signal_and_lowest_index_selection(self):
+        self.assertEqual((ci.exit_status(7), ci.exit_status(-9)), (7, 137))
+        s0 = ci.Suite('Slow', 'a.py', ('true',))
+        s1 = ci.Suite('Killed', 'b.py', ('true',))
+        s2 = ci.Suite('Failed', 'c.py', ('true',))
+        w0, _ = self._pipe_worker(0, s0, _FakeProc(20, [None]), b'working', deadline=5.0)
+        w1, _ = self._pipe_worker(1, s1, _FakeProc(21, [-9]), b'boom')
+        w2, _ = self._pipe_worker(2, s2, _FakeProc(22, [7]), b'err')
+        active, completed = {0: w0, 1: w1, 2: w2}, {}
+        with patch.object(ci.time, 'monotonic', return_value=10.0):
+            failure, _total = ci.poll_active_workers(active, completed, 0)
+        self.assertEqual((failure.index, failure.status), (0, 124))
+        self.assertIn('timed out for Slow', failure.message)
+        w0.close_pipe()
+
+        # Negative signal maps to 128 - code and beats higher-index failure.
+        w1b, _ = self._pipe_worker(1, s1, _FakeProc(23, [-9]), b'boom')
+        w2b, _ = self._pipe_worker(2, s2, _FakeProc(24, [7]), b'err')
+        failure2, _ = ci.poll_active_workers({1: w1b, 2: w2b}, {}, 0)
+        self.assertEqual((failure2.index, failure2.status), (1, 137))
+
+    def test_primary_failure_preserved_when_reporting_raises_oserror(self):
+        for status, msg in ((124, 'Worker timed out'), (143, 'Interrupted'), (7, 'Suite failed')):
+            with self.subTest(status=status):
+                exc = ci.CheckError(msg, status=status)
+                completed = {0: bytearray(b'ok0')}
+                failure = ci.WorkerFailure(1, bytearray(b'fail1'), msg, status)
+                with patch('builtins.print', side_effect=OSError('broken pipe')):
+                    ci.flush_pending_on_failure(completed, [0, 1, 2], 0, failure, exc)
+                self.assertEqual(exc.status, status)
+                self.assertEqual(len(exc.__notes__), 2)
+                self.assertTrue(all('Failure log could not be reported: broken pipe' in note for note in exc.__notes__))
+
+        exc2 = ci.CheckError('boom', status=3)
+        completed2 = {0: bytearray(b'first\n')}
+        failure2 = ci.WorkerFailure(2, bytearray(b'third\n'), 'boom', 3)
+        with redirect_stdout(io.StringIO()) as out:
+            ci.flush_pending_on_failure(completed2, [0, 1, 2], 0, failure2, exc2)
+        self.assertEqual(out.getvalue(), 'first\nthird\n')
+
+    def test_confirm_drained_stop_workers_and_wait_for_workers(self):
+        # confirm_drained loops on REAP_PENDING, succeeds on DRAINED, fails on LIVE.
+        sup = Supervisor()
+        with patch.object(sup, 'reap', side_effect=[ci.Children.REAP_PENDING, ci.Children.DRAINED]):
+            ci.confirm_drained(sup)
+        with patch.object(sup, 'reap', return_value=ci.Children.LIVE), \
+                self.assertRaisesRegex(ci.CheckError, 'exited with live children'):
+            ci.confirm_drained(sup)
+
+        # wait_for_workers skips waiting when empty or an idle slot can refill, uses select.poll when
+        # pipe_fd is open, and time.sleep when all pipe_fds are closed.
+        suite = ci.Suite('S', 's.py', ('true',))
+        w_open, _ = self._pipe_worker(0, suite, _FakeProc(30, [None]), b'x')
+        w_closed = ci.ActiveWorker(1, suite, _FakeProc(31, [None]), None, bytearray(), 100.0)
+        with patch.object(ci.time, 'sleep') as sleep_fn, patch.object(ci.select, 'poll') as poll_cls:
+            ci.wait_for_workers({}, [], 2)
+            ci.wait_for_workers({0: w_open}, [1], 2)
+            poll_cls.assert_not_called()
+            sleep_fn.assert_not_called()
+        with patch.object(ci.time, 'sleep') as sleep_fn:
+            ci.wait_for_workers({0: w_open, 1: w_closed}, [], 2)
+            sleep_fn.assert_not_called()
+            ci.wait_for_workers({1: w_closed}, [], 1)
+            sleep_fn.assert_called_once_with(ci.WORKER_POLL_INTERVAL)
+
+        # stop_workers is idempotent when empty and drained, and breaks without sleeping
+        # when every active worker exits promptly on first poll.
+        idle = Supervisor()
+        with patch.object(idle, 'drain') as drain_fn:
+            ci.stop_workers({}, idle)
+            drain_fn.assert_not_called()
+
+        sup_fast = Supervisor()
+        sup_fast.drained = False
+        w_fast, _ = self._pipe_worker(0, suite, _FakeProc(39, [0]), b'')
+        with patch.object(ci.time, 'sleep') as fast_sleep, \
+                patch.object(sup_fast, 'drain', side_effect=lambda _p: setattr(sup_fast, 'drained', True)):
+            ci.stop_workers({0: w_fast}, sup_fast)
+        fast_sleep.assert_not_called()
+
+        # stop_workers pops exited workers, SIGTERMs live ones once, drains, and syncs unpolled Popen handles.
+        sup2 = Supervisor()
+        sup2.drained = False
+        w_exited, _ = self._pipe_worker(0, suite, _FakeProc(40, [0]), b'')
+        w_stubborn, _ = self._pipe_worker(1, suite, _FakeProc(41, [None, None, None]), b'')
+        w_already = ci.ActiveWorker(2, suite, _FakeProc(42, []), None, bytearray(), 100.0)
+        w_already.proc.returncode = 0
+        clock = iter([0.0, 0.0, 0.01, 5.0])
+        active = {0: w_exited, 1: w_stubborn}
+
+        def finish_drain(_proc):
+            sup2.drained = True
+
+        with patch.object(ci.time, 'monotonic', side_effect=lambda: next(clock, 5.0)), \
+                patch.object(ci.time, 'sleep'), \
+                patch.object(ci, 'signal_child', return_value=True) as sig_fn, \
+                patch.object(sup2, 'drain', side_effect=finish_drain):
+            ci.stop_workers(active, sup2)
+        sig_fn.assert_called_once_with(41, signal.SIGTERM)
+        self.assertEqual(active, {})
+        self.assertEqual(w_stubborn.proc.returncode, -signal.SIGKILL)
+        self.assertIsNone(w_stubborn.pipe_fd)
+
+        # _finalize_stopped_workers preserves already-set returncode and handles drained=False.
+        keep = {0: w_already}
+        ci._finalize_stopped_workers(keep, False)
+        self.assertEqual(keep, {0: w_already})
+        ci._finalize_stopped_workers(keep, True)
+        self.assertEqual(w_already.proc.returncode, 0)
+        self.assertEqual(keep, {})
+
+    def test_parallel_cleanup_attaches_note_when_stop_workers_fails(self):
+        suite = ci.Suite('Broken', 'tests/test_ci.py', ('true',))
+        sup = Supervisor()
+        w_fail, _ = self._pipe_worker(0, suite, _FakeProc(50, [2]), b'bad\n')
+        with patch.object(ci, 'SUITES', (suite,)), \
+                patch.object(ci, 'spawn_worker', return_value=w_fail), \
+                patch.object(ci, 'stop_workers', side_effect=ci.CheckError('drain failed')), \
+                redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(ci.CheckError) as caught:
+                ci.tests(sup, jobs=2)
+        self.assertEqual(caught.exception.status, 2)
+        self.assertIn('Worker cleanup could not be verified: drain failed', caught.exception.__notes__[0])
+        self.assertEqual(out.getvalue(), 'bad\n')
+
+    def test_parallel_interrupt_cleans_up_without_flushing_failure_output(self):
+        suite = ci.Suite('S', 'tests/test_ci.py', ('true',))
+        sup = Supervisor()
+        sup.latch(signal.SIGTERM, None)
+        with patch.object(ci, 'SUITES', (suite,)), patch.object(ci, 'stop_workers') as stop_fn, \
+                patch.object(ci, 'flush_pending_on_failure') as flush_fn:
+            with self.assertRaisesRegex(ci.CheckError, 'Interrupted by SIGTERM') as caught:
+                ci.run_parallel_tests(sup, 2)
+        self.assertEqual(caught.exception.status, 143)
+        stop_fn.assert_called_once()
+        flush_fn.assert_not_called()
+
+    def test_parallel_e2e_ordering_serial_tail_and_leaked_grandchild_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 's0.py').write_text('import time; time.sleep(0.15); print("OUT-0")\n')
+            (root / 's1.py').write_text('print("OUT-1")\n')
+            (root / 's2.py').write_text('print("OUT-SERIAL")\n')
+            suites = (
+                ci.Suite('First', 's0.py', (sys.executable, '-B', str(root / 's0.py'))),
+                ci.Suite('Second', 's1.py', (sys.executable, '-B', str(root / 's1.py'))),
+                ci.Suite('Serial', 's2.py', (sys.executable, '-B', str(root / 's2.py')), serial=True),
+            )
+
+            def fake_spawn(python, _script, index, env, supervisor):
+                suite = suites[index]
+                read_fd, write_fd = os.pipe()
+                os.set_blocking(read_fd, False)
+                supervisor.drained = False
+                try:
+                    proc = subprocess.Popen(
+                        suite.command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                        stdout=write_fd, stderr=subprocess.STDOUT, start_new_session=True,
+                    )
+                finally:
+                    os.close(write_fd)
+                return ci.ActiveWorker(index, suite, proc, read_fd, bytearray(), ci.time.monotonic() + 10)
+
+            with patch.object(ci, 'ROOT', root), patch.object(ci, 'SUITES', suites), \
+                    patch.object(ci, 'spawn_worker', side_effect=fake_spawn), \
+                    lifecycle.supervise() as sup, redirect_stdout(io.StringIO()) as out:
+                ci.tests(sup, jobs=2)
+            text = out.getvalue()
+            self.assertLess(text.index('OUT-0'), text.index('OUT-1'))
+            self.assertLess(text.index('OUT-1'), text.index('OUT-SERIAL'))
+            self.assertIn('SKIP real Podman security checks', text)
+
+            # Real leaked grandchild keeping write_fd open after worker exits 0 does not hang
+            # check_active_worker and is caught and drained fail-closed by confirm_drained.
+            (root / 'leak.py').write_text(
+                'import os, time\n'
+                'pid = os.fork()\n'
+                'if pid == 0:\n'
+                '    os.setsid()\n'
+                '    time.sleep(30)\n'
+                '    os._exit(0)\n'
+                'print("PARENT-EXIT", flush=True)\n'
+            )
+            leak_suites = (ci.Suite('Leak', 'leak.py', (sys.executable, '-B', str(root / 'leak.py'))),)
+            with patch.object(ci, 'ROOT', root), patch.object(ci, 'SUITES', leak_suites), \
+                    patch.object(ci, 'spawn_worker', side_effect=lambda py, _sc, idx, env, sup: _spawn_raw(
+                        leak_suites[idx], root, env, sup, idx)), \
+                    lifecycle.supervise() as sup, redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ci.CheckError, 'exited with live children'):
+                    ci.run_parallel_tests(sup, 2)
+                self.assertTrue(sup.drained)
+
+            # Deadlock-free stop_workers regression: fill a live stdout pipe to EAGAIN
+            # (proving a genuinely full kernel pipe regardless of PAGE_SIZE / pipe-max-size)
+            # and block on a write > F_GETPIPE_SZ with a non-raising SIGTERM latch like
+            # supervise(); stop_workers closes pipe_fd before signalling so the worker
+            # unblocks via EPIPE, deletes its scratch dir, and exits without SIGKILL.
+            scratch_marker = root / 'sibling-scratch'
+            scratch_marker.mkdir(mode=0o700)
+            ready_flag = root / 'sibling-ready'
+            (root / 'verbose_sibling.py').write_text(
+                'import fcntl, os, pathlib, shutil, signal\n'
+                'latched = False\n'
+                'def latch(_sig, _frame):\n'
+                '    global latched\n'
+                '    latched = True\n'
+                'signal.signal(signal.SIGTERM, latch)\n'
+                'pipe_sz = fcntl.fcntl(1, fcntl.F_GETPIPE_SZ)\n'
+                'assert pipe_sz > 0\n'
+                'os.set_blocking(1, False)\n'
+                'filled = 0\n'
+                'for chunk in (b"F" * 4096, b"F"):\n'
+                '    while True:\n'
+                '        try:\n'
+                '            filled += os.write(1, chunk)\n'
+                '        except BlockingIOError:\n'
+                '            break\n'
+                'assert filled >= pipe_sz\n'
+                'os.set_blocking(1, True)\n'
+                f'pathlib.Path({str(ready_flag)!r}).write_text(f"{{pipe_sz}},{{filled}}")\n'
+                'try:\n'
+                '    os.write(1, b"X" * (pipe_sz * 2))\n'
+                'except BrokenPipeError:\n'
+                '    pass\n'
+                'finally:\n'
+                f'    shutil.rmtree({str(scratch_marker)!r})\n'
+            )
+            sibling_suite = ci.Suite('Verbose', 'verbose_sibling.py',
+                                     (sys.executable, '-B', str(root / 'verbose_sibling.py')))
+            with lifecycle.supervise() as sup:
+                worker = _spawn_raw(sibling_suite, root, ci.worker_environment(), sup, 0)
+                deadline = ci.time.monotonic() + 5
+                while not ready_flag.exists() and ci.time.monotonic() < deadline:
+                    ci.time.sleep(0.01)
+                self.assertTrue(ready_flag.exists())
+                pipe_sz_str, filled_str = ready_flag.read_text().split(',')
+                self.assertGreater(int(pipe_sz_str), 0)
+                self.assertGreaterEqual(int(filled_str), int(pipe_sz_str))
+                self.assertIsNone(worker.proc.poll())
+                t0 = ci.time.monotonic()
+                ci.stop_workers({0: worker}, sup)
+                self.assertLess(ci.time.monotonic() - t0, 2.0)
+                self.assertTrue(sup.drained)
+                self.assertFalse(scratch_marker.exists())
+                self.assertNotEqual(worker.proc.returncode, -signal.SIGKILL)
+
+            # Same guarantee through run_parallel_tests: failing suite triggers stop_workers
+            # while active sibling writes 2 * F_GETPIPE_SZ bytes in its SIGTERM finally block.
+            para_scratch = root / 'para-sibling-scratch'
+            para_scratch.mkdir(mode=0o700)
+            para_ready = root / 'para-sibling-ready'
+            (root / 'fail_after_ready.py').write_text(
+                'import pathlib, sys, time\n'
+                f'flag = pathlib.Path({str(para_ready)!r})\n'
+                'deadline = time.monotonic() + 5\n'
+                'while not flag.exists() and time.monotonic() < deadline:\n'
+                '    time.sleep(0.01)\n'
+                'sys.exit(2)\n'
+            )
+            (root / 'term_writer.py').write_text(
+                'import fcntl, os, pathlib, shutil, signal, time\n'
+                'latched = False\n'
+                'def latch(_sig, _frame):\n'
+                '    global latched\n'
+                '    latched = True\n'
+                'signal.signal(signal.SIGTERM, latch)\n'
+                'pipe_sz = fcntl.fcntl(1, fcntl.F_GETPIPE_SZ)\n'
+                f'pathlib.Path({str(para_ready)!r}).touch()\n'
+                'try:\n'
+                '    while not latched:\n'
+                '        time.sleep(0.01)\n'
+                '    os.write(1, b"Y" * (pipe_sz * 2))\n'
+                'except BrokenPipeError:\n'
+                '    pass\n'
+                'finally:\n'
+                f'    shutil.rmtree({str(para_scratch)!r})\n'
+            )
+            para_suites = (
+                ci.Suite('FailFast', 'fail_after_ready.py',
+                         (sys.executable, '-B', str(root / 'fail_after_ready.py'))),
+                ci.Suite('TermWriter', 'term_writer.py',
+                         (sys.executable, '-B', str(root / 'term_writer.py'))),
+            )
+            with patch.object(ci, 'ROOT', root), patch.object(ci, 'SUITES', para_suites), \
+                    patch.object(ci, 'spawn_worker', side_effect=lambda _py, _sc, idx, env, sup: (
+                        _spawn_raw(para_suites[idx], root, env, sup, idx)
+                    )), lifecycle.supervise() as sup, redirect_stdout(io.StringIO()):
+                t0 = ci.time.monotonic()
+                with self.assertRaises(ci.CheckError) as cm:
+                    ci.run_parallel_tests(sup, 2)
+                self.assertEqual(cm.exception.status, 2)
+                self.assertLess(ci.time.monotonic() - t0, 2.0)
+                self.assertTrue(sup.drained)
+                self.assertFalse(para_scratch.exists())
+
+        # Real --suite worker invocation end-to-end (use bridge_merge_core.py, which has no
+        # Python 3.12+ dependency when run under /usr/bin/python3 inside the bookworm coverage image).
+        bridge_idx = next(i for i, suite in enumerate(ci.SUITES) if suite.path == 'tests/bridge_merge_core.py')
+        result = subprocess.run(
+            (sys.executable, '-B', str(ci.ROOT / 'tools/ci/run.py'), 'tests', '--suite', str(bridge_idx)),
+            cwd=ci.ROOT, env=ci.worker_environment(), text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'== {ci.SUITES[bridge_idx].name} ==', result.stdout)
+
+
+def _fd_open(fd):
+    try:
+        os.fstat(fd)
+        return True
+    except OSError:
+        return False
+
+
+def _spawn_raw(suite, root, env, supervisor, index):
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    supervisor.drained = False
+    try:
+        proc = subprocess.Popen(
+            suite.command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+            stdout=write_fd, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+    finally:
+        os.close(write_fd)
+    return ci.ActiveWorker(index, suite, proc, read_fd, bytearray(), ci.time.monotonic() + 10)
+
+
+class PlanTests(unittest.TestCase):
+    LEAF = 'tests/test_google_text_adapter.py'
+    HELPER = 'tests/test_mixed_provider_launch.py'
+    ROUTE = 'tests/test_prepared_provider_route.py'
+
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix='oc-ci-plan-'))
+        self.root = Path(temporary) / 'repo'
+        self.root.mkdir()
+        self.home = Path(temporary) / 'home'
+        self.home.mkdir(mode=0o700)
+        self.git_env = {
+            'HOME': str(self.home), 'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8',
+            'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+            'GIT_AUTHOR_NAME': 'CI Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.invalid',
+            'GIT_COMMITTER_NAME': 'CI Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.invalid',
+            'GIT_AUTHOR_DATE': '2001-01-01T00:00:00+00:00',
+            'GIT_COMMITTER_DATE': '2001-01-01T00:00:00+00:00',
+        }
+        self.git('init', '--quiet', '--initial-branch=main', '--object-format=sha1', '--template=')
+        self.git('config', 'core.filemode', 'true')
+        (self.root / 'tests').mkdir()
+        for name, data in ((self.LEAF, 'base\n'), (self.HELPER, 'helper\n'), (self.ROUTE, 'route\n')):
+            (self.root / name).write_text(data)
+        (self.root / 'tools/ci').mkdir(parents=True)
+        for name in ('run.py', 'supervisor.py'):
+            shutil.copyfile(Path(ci.__file__).with_name(name), self.root / 'tools/ci' / name)
+        self.git('add', '--all')
+        self.git('commit', '--quiet', '-m', 'Fixture base')
+        self.base = self.git('rev-parse', 'HEAD')
+        self.head = self.branch(self.base, {self.LEAF: 'head\n'})
+        self.merge = self.preview(self.base, self.head)
+
+    def git(self, *args, input=None, directory=None):
+        result = subprocess.run(('/usr/bin/git', *args), cwd=directory or self.root, input=input,
+                                env=self.git_env, check=True, capture_output=True, timeout=10)
+        return result.stdout.decode().strip()
+
+    def branch(self, parent, files, *, message='Fixture head'):
+        self.git('checkout', '--quiet', '--detach', parent)
+        for name, data in files.items():
+            target = self.root / name
+            if data is None:
+                target.unlink()
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(data)
+        return self.commit(message)
+
+    def commit(self, message):
+        self.git('add', '--all')
+        self.git('commit', '--quiet', '--allow-empty', '-m', message)
+        return self.git('rev-parse', 'HEAD')
+
+    def preview(self, base, head, *, tree=None, parents=None):
+        if tree is None:
+            tree = self.git('merge-tree', '--write-tree', base, head)
+        args = [item for parent in (parents if parents is not None else (base, head))
+                for item in ('-p', parent)]
+        return self.git('commit-tree', tree, *args, '-m', 'Fixture synthetic preview')
+
+    def argv(self, *, base=None, head=None, merge=None):
+        return ['plan-tests', '--base', self.base if base is None else base,
+                '--head', self.head if head is None else head,
+                '--merge', self.merge if merge is None else merge]
+
+    def invoke(self, argv=None, *, root=None):
+        argv = self.argv() if argv is None else argv
+        with patch.object(ci, 'ROOT', self.root if root is None else root), \
+                patch.object(sys, 'argv', ['run.py', *argv]), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            status = ci.main()
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def plan(self, **pins):
+        status, stdout, stderr = self.invoke(self.argv(**pins))
+        self.assertEqual((status, stderr), (0, ''))
+        self.assertTrue(stdout.endswith('\n'))
+        self.assertEqual(stdout.count('\n'), 1)
+        return json.loads(stdout)
+
+    def no_plan(self, argv=None, *, root=None):
+        status, stdout, stderr = self.invoke(argv, root=root)
+        self.assertEqual((status, stdout), (1, ''))
+        self.assertEqual(len(stderr.splitlines()), 1)
+        self.assertNotIn('fixture-private-detail', stderr)
+        return stderr
+
+    def full(self, paths, reasons, **pins):
+        data = self.plan(**pins)
+        self.assertEqual(data['mode'], 'full')
+        self.assertEqual(data['changed_paths'], sorted(paths))
+        self.assertEqual(data['reasons'], sorted(reasons))
+        self.assertEqual(data['selected_suites'], [])
+        self.assertEqual(data['registered_suite_count'], len(ci.SUITES))
+
+    def test_exact_preview_shadow_is_deterministic_and_not_the_checked_out_commit(self):
+        tree = self.git('rev-parse', self.merge + '^{tree}')
+        self.assertNotEqual(self.git('rev-parse', 'HEAD'), self.merge)
+        expected = {
+            'schema': 1, 'base': self.base, 'head': self.head, 'merge': self.merge,
+            'merge_base': self.base, 'tree': tree, 'changed_paths': [self.LEAF],
+            'mode': 'shadow', 'reasons': [],
+            'selected_suites': [index for index, suite in enumerate(ci.SUITES)
+                                if suite.path in {self.LEAF, self.HELPER, self.ROUTE}],
+            'registered_suite_count': len(ci.SUITES),
+        }
+        self.assertEqual(len(expected['selected_suites']), 3)
+        self.assertEqual(self.plan(), expected)
+        result = subprocess.run((sys.executable, '-B', str(self.root / 'tools/ci/run.py'), *self.argv()),
+                                env=self.git_env, check=True, capture_output=True, timeout=20)
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(json.loads(result.stdout), expected)
+        canonical = json.dumps(expected, sort_keys=True, separators=(',', ':')) + '\n'
+        self.assertEqual(result.stdout, canonical.encode())
+        self.assertEqual(self.invoke()[1], canonical)
+
+    def test_usage_errors_do_not_produce_a_plan(self):
+        variants = [
+            self.argv()[:-2], self.argv() + ['--jobs', '1'], self.argv() + ['--suite', '0'],
+            self.argv() + ['--base', self.base], self.argv() + ['--head', self.head],
+            self.argv() + ['--merge', self.merge], self.argv(base='a' * 39),
+            self.argv(head='A' * 40), self.argv(merge='--path'), ['tests', '--head', self.head],
+            ['quality', '--merge', self.merge], self.argv() + ['--unknown'], ['plan-tests', '--bas', self.base],
+        ]
+        for argv in variants:
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit) as error, patch.object(sys, 'argv', ['run.py', *argv]), \
+                        redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                    ci.main()
+                self.assertEqual((error.exception.code, stdout.getvalue()), (2, ''))
+                self.assertIn('usage:', stderr.getvalue())
+
+    def test_distinct_base_and_head_compares_both_ranges(self):
+        moved = self.branch(self.base, {'README': 'base moved\n'}, message='Advance base independently')
+        current_preview = self.preview(moved, self.head)
+        plan = self.plan(base=moved, merge=current_preview)
+        self.assertEqual((plan['base'], plan['merge_base'], plan['changed_paths']),
+                         (moved, self.base, [self.LEAF]))
+        self.assertEqual(plan['mode'], 'shadow')
+        self.no_plan(self.argv(base=moved))
+        # A structurally correct pair can still carry extra changes in the preview tree.
+        modified_preview = self.branch(current_preview, {'only-in-preview': 'extra\n'})
+        tree = self.git('rev-parse', modified_preview + '^{tree}')
+        with_extra = self.preview(moved, self.head, tree=tree)
+        self.full([self.LEAF, 'only-in-preview'], ['non_body_change', 'unmapped_path'],
+                  base=moved, merge=with_extra)
+        # A path present only in the head comparison must still govern classification.
+        unusual_head = self.branch(self.base, {self.HELPER: 'changed helper\n'})
+        base_tree = self.git('rev-parse', moved + '^{tree}')
+        omitted_helper = self.preview(moved, unusual_head, tree=base_tree)
+        self.full([self.HELPER], ['unmapped_path'],
+                  base=moved, head=unusual_head, merge=omitted_helper)
+
+    def test_helper_source_docs_and_unusual_names_keep_authoritative_full_command(self):
+        for files in ({self.HELPER: 'changed\n'}, {self.HELPER: 'changed\n', self.LEAF: 'new leaf\n'},
+                      {'README with spaces\tand\nnewline.md': 'doc\n'},
+                      {'oc_google/text_adapter.py': 'source\n'}):
+            with self.subTest(files=list(files)):
+                head = self.branch(self.base, files)
+                expected = ['unmapped_path']
+                if not set(files) <= {self.HELPER, self.LEAF}:
+                    expected.append('non_body_change')
+                self.full(files, expected, head=head, merge=self.preview(self.base, head))
+
+    def test_no_changes_and_non_body_changes_keep_authoritative_full_command(self):
+        empty = self.branch(self.base, {})
+        self.full([], ['no_changes'], head=empty, merge=self.preview(self.base, empty))
+        self.git('checkout', '--quiet', '--detach', self.base)
+        (self.root / self.LEAF).chmod(0o755)
+        mode = self.commit('Executable bit')
+        self.full([self.LEAF], ['non_body_change'], head=mode, merge=self.preview(self.base, mode))
+        body_tree = self.git('rev-parse', self.head + '^{tree}')
+        partial = self.preview(self.base, mode, tree=body_tree)
+        self.full([self.LEAF], ['non_body_change'], head=mode, merge=partial)
+
+        self.git('checkout', '--quiet', '--detach', self.base)
+        target = self.root / self.LEAF
+        target.unlink()
+        target.symlink_to('missing-target')
+        link = self.commit('Change file to symbolic link')
+        self.full([self.LEAF], ['non_body_change'], head=link, merge=self.preview(self.base, link))
+
+        deleted = self.branch(self.base, {self.LEAF: None})
+        self.full([self.LEAF], ['non_body_change'], head=deleted, merge=self.preview(self.base, deleted))
+        renamed = self.branch(self.base, {self.LEAF: None, 'tests/renamed.py': 'base\n'})
+        self.full([self.LEAF, 'tests/renamed.py'], ['non_body_change', 'unmapped_path'],
+                  head=renamed, merge=self.preview(self.base, renamed))
+
+    def test_non_utf8_path_never_returns_a_plan(self):
+        path = os.fsencode(self.root) + b'/tests/a\xff.py'
+        with open(path, 'wb') as stream:
+            stream.write(b'fixture\n')
+        head = self.commit('Non-UTF-8 path')
+        self.no_plan(self.argv(head=head, merge=self.preview(self.base, head)))
+
+    def test_commit_and_parent_structure_refusals(self):
+        tree = self.git('rev-parse', self.head + '^{tree}')
+        blob = self.git('rev-parse', self.head + ':' + self.LEAF)
+        moved = self.branch(self.base, {'unrelated': 'base\n'}, message='Unrelated third parent')
+        for argv in (self.argv(base=tree), self.argv(head=blob), self.argv(merge='0' * 40),
+                     self.argv(merge=self.head),
+                     self.argv(merge=self.preview(self.base, self.head, parents=(self.head, self.base))),
+                     self.argv(merge=self.preview(self.base, self.head, parents=(self.base, self.head, moved))),
+                     self.argv(merge=self.preview(self.base, self.head, parents=()))):
+            with self.subTest(argv=argv):
+                self.no_plan(argv)
+        original = self.plan()
+        self.git('replace', self.head, moved)
+        self.assertEqual(self.plan(), original)
+
+    def test_multiple_merge_bases_are_not_collapsed_to_one(self):
+        side = self.branch(self.base, {'independent-path': 'separate\n'}, message='Alternate ancestor')
+        tree = self.git('rev-parse', self.head + '^{tree}')
+        left = self.preview(self.head, side, tree=tree)
+        right = self.preview(side, self.head, tree=tree)
+        self.assertEqual(set(self.git('merge-base', '--all', left, right).splitlines()), {self.head, side})
+        merge = self.preview(left, right, tree=tree)
+        self.no_plan(self.argv(base=left, head=right, merge=merge))
+
+    def test_dirty_planner_and_backing_store_refusals(self):
+        status = self.no_plan(root=self.root / 'tools')
+        for name, content in (
+                ('tools/ci/run.py', b'# fixture-private-detail\n'),
+                ('tools/ci/untracked.py', b'# fixture-private-detail\n'),
+                ('.git/shallow', (self.base + '\n').encode()),
+                ('.git/info/grafts', (self.head + '\n').encode()),
+                ('.git/objects/info/alternates', b'/fixture-private-detail\n'),
+                ('.git/objects/pack/pack-test.promisor', b'fixture-private-detail\n')):
+            with self.subTest(name=name):
+                path = self.root / name
+                old = path.read_bytes() if path.exists() else None
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                try:
+                    self.assertEqual(self.no_plan(), status)
+                finally:
+                    if old is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(old)
+        bare = self.root.parent / 'bare'
+        bare.mkdir()
+        self.git('init', '--quiet', '--bare', '--template=', directory=bare)
+        self.assertEqual(self.no_plan(root=bare), status)
+
+    def test_linked_trusted_worktree_and_hidden_dirty_planner(self):
+        linked = self.root.parent / 'linked'
+        self.git('worktree', 'add', '--quiet', '--detach', str(linked), self.base)
+        expected = self.invoke()
+        self.assertEqual(self.invoke(root=linked), expected)
+        self.git('config', 'extensions.worktreeConfig', 'true')
+        self.git('config', '--worktree', 'fixture.enabled', 'true', directory=linked)
+        self.assertEqual(self.invoke(root=linked), expected)
+        self.git('update-index', '--assume-unchanged', 'tools/ci/run.py', directory=linked)
+        (linked / 'tools/ci/run.py').write_text('# fixture-private-detail\n')
+        self.no_plan(root=linked)
+
+    def test_ignored_file_in_planner_directory_is_still_dirty(self):
+        self.branch(self.base, {'tools/ci/.gitignore': 'ignored_fixture.py\n'})
+        self.assertEqual(self.plan()['mode'], 'shadow')
+        (self.root / 'tools/ci/ignored_fixture.py').write_text('# fixture-private-detail\n')
+        self.no_plan()
+
+    def test_local_config_indirections_are_refused(self):
+        for key in ('include.path', 'includeIf.gitdir:/test/.path', 'extensions.partialClone',
+                    'remote.origin.promisor', 'remote.origin.partialCloneFilter'):
+            with self.subTest(key=key):
+                self.git('config', key, '/fixture-private-detail')
+                try:
+                    self.no_plan()
+                finally:
+                    self.git('config', '--unset-all', key)
+
+    def test_stage_mode_and_directory_custody(self):
+        path = 'tools/ci/nested/worker.py'
+        self.branch(self.base, {path: 'fixture\n'})
+        target = self.root / path
+        target.chmod(0o755)
+        self.commit('Trusted executable')
+        self.assertEqual(self.plan()['mode'], 'shadow')
+        original = target.read_bytes()
+        target.write_bytes(b'fixture-private-detail\n')
+        self.git('add', '--', path)
+        self.no_plan()
+        self.git('restore', '--staged', '--', path)
+        target.write_bytes(original)
+        extra_dir = self.root / 'tools/ci/unused'
+        extra_dir.mkdir()
+        self.no_plan()
+        extra_dir.rmdir()
+        target.unlink()
+        self.no_plan()
+        target.parent.rmdir()
+        target.parent.symlink_to(self.home, target_is_directory=True)
+        self.no_plan()
+
+    def test_malformed_preview_commit_is_not_accepted_by_object_type_alone(self):
+        tree = self.git('rev-parse', self.merge + '^{tree}')
+        parents = f'parent {self.base}\nparent {self.head}\n'
+        variants = (f'not-tree {tree}\n{parents}\nmessage',
+                    f'tree {"0" * 40}\n{parents}\nmessage',
+                    f'tree {tree}\n{parents.rstrip()}')
+        for raw in variants:
+            with self.subTest(raw=raw.partition('\n')[0]):
+                commit = self.git('hash-object', '--literally', '-t', 'commit', '-w', '--stdin',
+                                  input=raw.encode())
+                self.no_plan(self.argv(merge=commit))
+        self.no_plan(self.argv(head=self.base))
+
+    def test_missing_changed_blob_refuses_instead_of_using_worktree_bytes(self):
+        blob = self.git('rev-parse', self.head + ':' + self.LEAF)
+        (self.root / '.git' / 'objects' / blob[:2] / blob[2:]).unlink()
+        self.assertEqual((self.root / self.LEAF).read_text(), 'head\n')
+        self.no_plan()
+
+    def test_missing_unchanged_selected_blobs_refuse_shadow_even_with_worktree_bytes(self):
+        full_head = self.branch(self.base, {'README': 'unmapped\n'})
+        full_merge = self.preview(self.base, full_head)
+        self.git('checkout', '--quiet', '--detach', self.head)
+        self.assertEqual(self.plan()['mode'], 'shadow')
+        for selected in (self.HELPER, self.ROUTE):
+            with self.subTest(selected=selected):
+                blob = self.git('rev-parse', f'{self.merge}:{selected}')
+                self.assertEqual(self.git('rev-parse', f'{self.base}:{selected}'), blob)
+                self.assertEqual(self.git('rev-parse', f'{self.head}:{selected}'), blob)
+                target = self.root / '.git' / 'objects' / blob[:2] / blob[2:]
+                original = target.read_bytes()
+                working = (self.root / selected).read_bytes()
+                target.unlink()
+                try:
+                    self.assertEqual((self.root / selected).read_bytes(), working)
+                    self.no_plan()
+                    self.full(['README'], ['non_body_change', 'unmapped_path'],
+                              head=full_head, merge=full_merge)
+                finally:
+                    target.write_bytes(original)
+        self.assertEqual(self.plan()['mode'], 'shadow')
+
+    def test_selected_preview_path_must_exist_as_a_regular_file(self):
+        missing = self.branch(self.base, {self.ROUTE: None})
+        self.git('checkout', '--quiet', '--detach', missing)
+        (self.root / self.ROUTE).symlink_to(Path(self.LEAF).name)
+        symlinked = self.commit('Selected route is a symlink')
+        for base in (missing, symlinked):
+            with self.subTest(base=base):
+                head = self.branch(base, {self.LEAF: 'body edit\n'})
+                merge = self.preview(base, head)
+                self.no_plan(self.argv(base=base, head=head, merge=merge))
+
+    def test_planner_failures_emit_only_the_fixed_message(self):
+        with patch.object(ci, 'PLAN_TIMEOUT', 0):
+            timeout = self.no_plan()
+        with patch.object(ci, 'PLAN_OUTPUT_LIMIT', 1):
+            self.assertEqual(self.no_plan(), timeout)
+        with patch.object(ci, 'PLAN_GIT', ('/fixture-private-detail',)):
+            self.assertEqual(self.no_plan(), timeout)
+        with patch.object(ci, 'PLAN_GIT', (sys.executable, '-IB', '-c', 'raise SystemExit(4)')):
+            self.assertEqual(self.no_plan(), timeout)
+        with patch.object(ci, '_plan_tests', side_effect=OSError('fixture-private-detail')):
+            self.assertEqual(self.no_plan(), timeout)
+        with patch.object(ci, '_plan_tests', return_value={'mock': 'a' * 99}), \
+                patch.object(ci, 'PLAN_OUTPUT_LIMIT', 16):
+            self.assertEqual(self.no_plan(), timeout)
+        self.assertEqual(timeout, 'FAIL test planning unavailable\n')
+
+    def test_caller_git_configuration_cannot_change_the_object_database(self):
+        expected = self.plan()
+        with patch.dict(os.environ, {
+            'PATH': '/fixture-private-detail', 'GIT_DIR': '/fixture-private-detail',
+            'GIT_OBJECT_DIRECTORY': '/fixture-private-detail', 'GIT_WORK_TREE': '/fixture-private-detail',
+            'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'core.hooksPath',
+            'GIT_CONFIG_VALUE_0': '/fixture-private-detail', 'GIT_CONFIG_GLOBAL': '/fixture-private-detail',
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES': '/fixture-private-detail',
+            'GIT_CONFIG_SYSTEM': '/fixture-private-detail', 'GIT_REPLACE_REF_BASE': 'refs/other',
+            'GIT_EXTERNAL_DIFF': '/fixture-private-detail',
+        }):
+            self.assertEqual(self.plan(), expected)
+
+    def test_registry_identity_is_unique_and_required(self):
+        self.assertEqual(self.plan()['mode'], 'shadow')
+        leaf = next(suite for suite in ci.SUITES if suite.path == self.LEAF)
+        for suites in (tuple(suite for suite in ci.SUITES if suite is not leaf), (*ci.SUITES, leaf)):
+            with self.subTest(length=len(suites)), patch.object(ci, 'SUITES', suites):
+                self.no_plan()
+
+
+class PlanBoundaryTests(unittest.TestCase):
+    BEFORE = b'1' * 40
+    AFTER = b'2' * 40
+    NIL = b'0' * 40
+
+    @staticmethod
+    def diff(path, old_mode, new_mode, old_oid, new_oid, status):
+        return b':' + b' '.join((old_mode, new_mode, old_oid, new_oid, status)) + b'\0' + path + b'\0'
+
+    def row(self, path=b'tests/row.py'):
+        return self.diff(path, b'100644', b'100644', self.BEFORE, self.AFTER, b'M')
+
+    def test_raw_diff_rejects_bad_framing_rows_paths_and_object_modes(self):
+        row = self.row()
+        cases = {
+            'no final NUL': row[:-1],
+            'unpaired descriptor': row.split(b'\0')[0] + b'\0',
+            'bad descriptor': b':raw\0path\0',
+            'unexpected rename': row.replace(b' M\0', b' R100\0'),
+            'duplicate path': row * 2,
+            'relative traversal': self.row(b'tests/../row.py'),
+            'invalid bytes': self.row(b'tests/\xff.py'),
+            'long UTF-8 path': self.row(('é' * (ci.PLAN_PATH_BYTES // 2 + 1)).encode()),
+            'null ID on file': self.diff(b'file', b'100644', b'100644', self.NIL, self.AFTER, b'M'),
+            'non-null ID on absence': self.diff(b'file', b'000000', b'100644', self.BEFORE, self.AFTER, b'A'),
+            'same input and output': self.diff(b'file', b'100644', b'100644', self.BEFORE, self.BEFORE, b'M'),
+            'invalid status and mode pair': self.diff(b'file', b'100644', b'100644', self.BEFORE, self.AFTER, b'D'),
+            'incorrect type status': self.diff(b'file', b'100644', b'120000', self.BEFORE, self.AFTER, b'M'),
+        }
+        for label, raw in cases.items():
+            with self.subTest(label=label), self.assertRaises((ci.PlanError, UnicodeError)):
+                ci._parse_plan_diff(raw)
+        gitlink = self.diff(b'path', b'000000', b'160000', self.NIL, self.AFTER, b'A')
+        self.assertEqual(ci._parse_plan_diff(gitlink), ({'path': False}, {}))
+
+    def test_raw_and_combined_path_counts_are_bounded(self):
+        raw = self.row(b'first') + self.row(b'second')
+        args = ci.parse_args(['plan-tests', '--base', 'a' * 40, '--head', 'b' * 40, '--merge', 'c' * 40])
+        with patch.object(ci, 'PLAN_PATH_LIMIT', 1):
+            with self.assertRaises(ci.PlanError):
+                ci._parse_plan_diff(raw)
+            git = Mock(side_effect=[self.row(b'first'), self.row(b'second')])
+            with self.assertRaises(ci.PlanError):
+                ci._plan_changes(git, args, args.base)
+            self.assertEqual(git.call_count, 2)
+
+    def test_malformed_git_store_locations_fail_before_open(self):
+        for raw in (b'relative\n', b'/absolute', b'/one\n/two\n'):
+            with self.subTest(raw=raw):
+                git = Mock(return_value=raw)
+                with self.assertRaises(ci.PlanError):
+                    ci._plan_git_directory(git, '--git-common-dir')
+                git.assert_called_once_with('rev-parse', '--path-format=absolute', '--git-common-dir')
+
+    def test_malformed_trusted_tree_listing_refuses(self):
+        metadata = b'100644 blob ' + self.BEFORE + b'\t'
+        variants = (b'bad\0', metadata + b'elsewhere/file\0',
+                    (metadata + b'tools/ci/file\0') * 2, b'')
+        for tree in variants:
+            with self.subTest(tree=tree), patch.object(ci, '_plan_open') as opened:
+                with self.assertRaises(ci.PlanError):
+                    ci._plan_clean_tree(Mock(side_effect=[b'', tree]))
+                opened.assert_not_called()
+
+    def test_selected_tree_listing_requires_exact_distinct_regular_paths_and_blob_types(self):
+        tree = 'a' * 40
+        paths = sorted((PlanTests.LEAF, PlanTests.HELPER, PlanTests.ROUTE))
+
+        def row(path, *, mode=b'100644', kind=b'blob', oid=self.BEFORE):
+            return b' '.join((mode, kind, oid)) + b'\t' + path.encode() + b'\0'
+
+        rows = [row(paths[0]), row(paths[1], mode=b'100755'), row(paths[2], oid=self.AFTER)]
+        argv = ('ls-tree', '-r', '-z', '--full-tree', tree, '--', *paths)
+        for label, output in (
+                ('absent', b''.join(rows[:-1])),
+                ('duplicate', b''.join(rows + rows[:1])),
+                ('unexpected', b''.join(rows + [row('tests/extra.py')])),
+                ('symlink', b''.join(rows[:-1] + [row(paths[-1], mode=b'120000')])),
+                ('directory', b''.join(rows[:-1] + [row(paths[-1] + '/entry.py')])),
+                ('truncated', b''.join(rows)[:-1]),
+                ('null object', b''.join(rows[:-1] + [row(paths[-1], oid=self.NIL)]))):
+            with self.subTest(label=label):
+                git = Mock(return_value=output)
+                with self.assertRaises(ci.PlanError):
+                    ci._plan_shadow_suites(git, tree)
+                git.assert_called_once_with(*argv)
+        expected_types = self.BEFORE + b' blob\n' + self.AFTER + b' blob\n'
+        # Distinct selected paths may share the same exact blob.
+        git = Mock(side_effect=[b''.join(rows), expected_types])
+        self.assertIsNone(ci._plan_shadow_suites(git, tree))
+        self.assertEqual(git.call_args_list[0].args, argv)
+        git.assert_called_with('cat-file', '--batch-check=%(objectname) %(objecttype)',
+                               payload=self.BEFORE + b'\n' + self.AFTER + b'\n')
+        for wrong_type in (b'tree', b'commit', b'missing'):
+            with self.subTest(wrong_type=wrong_type):
+                git = Mock(side_effect=[b''.join(rows), expected_types.replace(b'blob', wrong_type, 1)])
+                with self.assertRaises(ci.PlanError):
+                    ci._plan_shadow_suites(git, tree)
+
+    def test_owned_file_custody_refuses_unexpected_sizes_and_types(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / 'body'
+            path.write_bytes(b'x')
+            with patch.object(ci, 'PLAN_FILE_LIMIT', 0), self.assertRaises(ci.PlanError):
+                ci._plan_file_identity(path, None)
+            with patch.object(ci.os, 'fdopen', return_value=io.BytesIO()), self.assertRaises(ci.PlanError):
+                ci._plan_file_identity(path, None)
+            path.unlink()
+            os.mkfifo(path)
+            with self.assertRaises(ci.PlanError):
+                ci._plan_file_identity(path, None)
+
+    def test_streaming_git_cumulatively_counts_stdout_and_stderr(self):
+        # Only a synthetic child runs here. It has no Git/host arguments or inherited environment.
+        command = (sys.executable, '-IB', '-c',
+                   "import os; os.write(2, b'EF'); os.write(1, b'AB')")
+        with patch.object(ci, 'PLAN_GIT', command), patch.object(ci, 'PLAN_OUTPUT_LIMIT', 7), \
+                ci.supervise() as supervisor:
+            git = ci._PlanGit(supervisor)
+            self.assertEqual(git(), b'AB')
+            self.assertTrue(supervisor.drained)
+            with self.assertRaises(ci.PlanError):
+                git()
+            self.assertTrue(supervisor.drained)
+
+    def test_wait_accepts_only_confirmed_retirement_and_checks_cancellation(self):
+        supervisor = Mock()
+        process = Mock(returncode=None)
+        git = ci._PlanGit(supervisor)
+        supervisor.reap.side_effect = [ci.Children.LIVE, ci.Children.DRAINED]
+        with patch.object(ci.time, 'sleep') as sleep:
+            git._wait(process)
+        sleep.assert_called_once()
+
+        process.returncode = 0
+        supervisor.reap.side_effect = None
+        supervisor.reap.return_value = ci.Children.LIVE
+        with self.assertRaises(ci.PlanError):
+            git._wait(process)
+
+        supervisor.check_interrupted.side_effect = ci.CheckError('synthetic cancellation')
+        with self.assertRaisesRegex(ci.CheckError, 'synthetic cancellation'):
+            git.remaining()
+
+
 class QualityTests(unittest.TestCase):
     def test_scope_and_shellcheck_invocation(self):
         def fake_tools(command, env, timeout, supervisor, *, scratch, print_output=True):
@@ -1003,8 +2934,9 @@ class QualityTests(unittest.TestCase):
             return '/binary/bash version\n' if command[0].endswith('/bash') else 'version: 0.9.0\n'
 
         shell_files = (
-            'oc-sandbox', 'tests/parallel.sh', 'tests/postgres-host.sh',
+            'oc-sandbox', 'tests/host-tools-mise.sh', 'tests/parallel.sh', 'tests/postgres-host.sh',
             'tests/bridge-manager-fixture.sh', 'tests/security.sh', 'tests/worktrees.sh',
+            'tools/desktop-entry/oc-sandbox', 'tools/ordinary-entry/oc-sandbox',
         )
         with patch.dict(os.environ, {'BASH_ENV': '/host/bashenv', 'SHELLCHECK_OPTS': '-x'}), \
                 patch.object(ci, 'tool_required', side_effect=lambda name, path: f'/binary/{name}'), \
@@ -1026,7 +2958,7 @@ class QualityTests(unittest.TestCase):
             archive.mkdir(parents=True)
             (archive / 'probe.py').touch()
             ci.validate_scope()
-            for name in ('new.sh', 'tests/fixtures/new.py', 'tools/ci/new.py', 'oc_openai/new.py', 'oc_workflow/new.py'):
+            for name in ('new.sh', 'tests/fixtures/new.py', 'tools/new.py', 'tools/ci/new.py', 'oc_openai/new.py', 'oc_remote/new.py', 'oc_workflow/new.py'):
                 with self.subTest(name=name):
                     path = ci.ROOT / name
                     path.parent.mkdir(parents=True, exist_ok=True)

@@ -473,7 +473,8 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     and contract tests.
   - Recommended: yes. Run the coverage interpreter with `-I -B` so the measured run uses the same
     isolation as the normal one.
-- [ ] Other Python modules join **by package, each at 100%**, decided by the owner on 2026-12-01
+- [x] Other Python modules join **by package, each at 100%** (`codex/sonar-root-cores`),
+  decided by the owner on 2026-12-01
   (also recorded in [prd_o2](prd_o2.md)). One PR per package adds it and its suites to
   `PACKAGES` in `core_coverage.py`, removes its directory from `sonar.coverage.exclusions`, and
   brings every file in it to 100% of lines and branches. The owner merges one at a time, each
@@ -575,9 +576,17 @@ are implemented, with their tests, on `sonar-ci-coverage`.
         workstation before this change, so the hosted margin is about a quarter of the limit. The
         harness change that measures a package's own suites in a second container
         (`ci/measure-dashboard-tools`) raises the limit to 1200 s per container.
-    - [ ] The root scripts (`oc-*.py`) [35%]. Most run only as subprocesses, so they need
-      in-process tests first.
-    - [ ] The two root cores, which are measured but not yet held to 100% (99.1% and 94.9%).
+    - [x] The ten root Python scripts (`oc-*.py`) are measured at 100% (`codex/sonar-root-registration`).
+      - The pinned Python 3.12 container measures 1,827/1,827 statements and 620/620 branches.
+      - The portable suites exercise the entry points in-process using scratch directories and
+        controlled process, descriptor and service observations.
+      - The coverage inventory lists the root script names and their suites explicitly.
+    - [x] Require 100% statements and branches in both root cores (`codex/sonar-root-cores`).
+      - `oc_bridge_merge.py` measures 375/375 statements and 94/94 branches. The merge suite
+        checks that a digest failure enters recovery and retains the original inputs.
+      - `oc_controller.py` measures 1,290/1,290 statements and 544/544 branches. The controller suite
+        checks invalid fixture inputs, denial without state changes, and dispatch at the attempt cap.
+      - The local report and hosted coverage baseline both reject an uncovered core line or branch.
   - The measurement container had to match the CI runner first. The first container was a
     minimal Alpine image that ran the suites as root, with a read-only `/tmp` and `/dev/shm`, no
     `git` and no `/usr/bin` coreutils. Three of the six `oc_claude` suites failed in it, and
@@ -635,6 +644,9 @@ are implemented, with their tests, on `sonar-ci-coverage`.
   - Estimate: about 2 to 3 days, for little signal.
   - Instead: keep ShellCheck, the real Podman gates in `AGENTS.md`, and the behavior tests.
     Revisit if launcher logic moves into Python under `src/oc_sandbox/`.
+  - [Standalone Bash qualification replay](spikes/k1/bash-qualification/README.md) records
+    the local paired-build and synthetic parse evidence. Shipped runtime measurement, hosted
+    collection, and scanner registration remain open.
 
 ## 3 · GitHub's own coverage and code quality rules
 
@@ -657,17 +669,17 @@ GitHub's own coverage and Code Quality results, not Sonar's.
 Change this list together with the matching item in
 [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud).
 
-1. Planned: the `dashboard-gates` PR merges first. On 2026-11-30 the owner chose to implement
-   K1-A first (`sonar-ci-coverage`). So when `dashboard-gates` rebases, it adds both workflow
-   files to its closed list. It also mirrors its `.sonarcloud.properties` changes in
+1. Done on branch `dashboard-gates`. On 2026-11-30 the owner chose to implement K1-A first
+   (`sonar-ci-coverage`). So when `dashboard-gates` rebased onto current `main`, it added
+   both workflow files to its closed list. It also mirrors its `.sonarcloud.properties` changes in
    `tools/ci/sonar-project.properties`, and a contract test keeps the shared keys equal.
 2. The owner decides sections 1 to 3. K1-A was chosen on 2026-11-30. The
    [walkthrough](#6--k1-a-gate-1-walkthrough) proposes a resolution for each choice still open.
    The walkthrough gets both reviews, and the owner confirms the proposals.
 3. A feature PR from current `main`: the producer keeps the report, the consumer is added in its
-   dormant state, scanner settings are added, and contract tests are added. If `dashboard-gates`
-   has merged by then, its closed list of workflow files gains the two new files first, in a
-   change to `tools/dashboard/` ([section 5](#5--restrictions-on-new-workflows)).
+   dormant state, scanner settings are added, and contract tests are added. The `dashboard-gates`
+   closed list of workflow files already holds the two new files (item 1), so no change to
+   `tools/dashboard/` is needed for them ([section 5](#5--restrictions-on-new-workflows)).
 4. External and human review, then merge.
 5. The merge-time current-base gate is in place: (b) is turned on, or (c) is reviewed and merged.
    Or a revised Gate 1 verdict accepting the owner's deferral is recorded (recorded at
@@ -679,7 +691,41 @@ Change this list together with the matching item in
    publisher qualification is not a prerequisite.
 7. A separate PR adds `tools/dashboard/` to the measured scope.
 
+### TypeScript coverage dependency order
+
+- [ ] If the final relay has no qualified hosted placement and no reviewed equivalent runner
+      observation is available, land the exact trusted admission before adding the temporary
+      manual K1 observation workflow. In the assigned TypeScript window, dispatch it from the
+      verified protected main on the reviewed ubuntu-24.04 runner. The credential-free workflow
+      collects bounded placement facts without checking out analyzed code or fetching packages.
+      Verify the run, job, workflow, runner and observation externally before using those facts
+      to qualify the relay.
+- [ ] K1 coverage owns the two retirement steps once a reviewed live placement check supersedes
+      the observation or the attempt is retired. Remove the workflow, verify green protected
+      main, then remove the exact admission in a separate PR. The
+      [Slice 1 migration](prd_l1a.md#ordering-and-cross-links) owns any separate temporary fetch
+      cleanup. An already qualified relay skips the temporary fetch and any duplicate placement
+      observation.
+- [ ] Use the [Slice 1 `registries-only` relay route](prd_l1a.md#ordering-and-cross-links) when it
+      is qualified for the token-free coverage runner. If qualified before the temporary fetch
+      lands, ship coverage using the relay and skip the fetch exception.
+- [ ] If the relay is still pending, the operator authorized a temporary fetch on 2026-12-03
+      for the existing [UI contract harness lockfile](spikes/m/ui-contract/harness/package-lock.json).
+      The token-free job may fetch only the pinned npm tarballs on `registry.npmjs.org`, verify
+      each SHA-512 integrity digest, and reject off-registry redirects. Installation and tests run
+      offline. [M Wave 0](prd_m.md#wave-0-egress-relay) records the separate scope of this decision.
+- [ ] If the temporary fetch lands first, [the Slice 1 migration](prd_l1a.md#ordering-and-cross-links)
+      owns switching this job to the relay and removing temporary fetch code, cache staging, and
+      the CI exception in that change. Keep the offline test and per-file coverage checks through
+      the migration.
+
 ## 5 · Restrictions on new workflows
+
+- [ ] Stage temporary [TypeScript runner observation](#typescript-coverage-dependency-order)
+      admission in the trusted judge first. Verify green protected main with the workflow file
+      absent, then add the exact workflow in a separate PR. When the live relay supersedes the
+      observation or the attempt ends, remove the workflow file first. Verify green protected
+      main without it, then remove the exact admission in a separate PR.
 
 Read with GET requests only, on 2026-11-30. Recheck before the implementing PR and again at
 cutover.
@@ -704,16 +750,26 @@ cutover.
     with the same name cannot satisfy those checks. The ruleset also has a CodeQL code scanning
     rule.
   - **`tests/test_ci.py`** pins the triggers, permissions and action SHAs of `ci-baselines.yml`.
-  - **The `dashboard-gates` lane, not yet on `main`.** Its `tools/dashboard/gate.py` judges every
+  - **The `dashboard-gates` lane is now on `main`.** Its `tools/dashboard/gate.py` judges every
     PR from the base commit. Its judges allow workflow files only from a closed list (`pr.yml`,
-    `ci-baselines.yml`, `dashboard.yml`, `dashboard-trusted.yml`). They also reject any other
-    workflow that can write `checks` or `statuses`, or whose text holds the dashboard control
-    names.
-- [ ] Before the implementing PR, add `sonar-coverage.yml` and `sonar-analysis.yml` to the
-  `dashboard-gates` closed list, if that lane is on `main` by then. Its judges run from the base
-  commit, so the list must change on `main` before the PR that adds the files. Neither K1-A
+    `ci-baselines.yml`, `dashboard.yml`, `dashboard-trusted.yml`, `sonar-coverage.yml`,
+    `sonar-analysis.yml`, `ci-images-mirror.yml`). `sonar-analysis.yml` is held byte for byte to the pinned copy
+    `tools/dashboard/sonar-analysis.yml.template`, so a change to it takes two pull requests (the
+    template first, then the workflow). It alone is admitted with `workflow_run`, the name
+    `oc-sandbox sonar coverage` is reserved for `sonar-coverage.yml`, and a `workflow_run` trigger
+    in any other workflow is red. The code the consumer runs is pinned in the same two-pull-request
+    way, and so is the listing of `tools/ci/`: a new path there is a two-pull-request change too.
+    They also reject any other workflow that can write `checks` or `statuses`, or whose text
+    holds the dashboard control names.
+    The exact admission for `.github/workflows/k1-placement-observation.yml` is already on
+    `main` (#373). The trusted judge pins the optional workflow by mode and bytes.
+- [x] The `dashboard-gates` lane added `sonar-coverage.yml` and `sonar-analysis.yml` to the
+  closed list on `main` before the implementing PR. Its judges run from the base commit,
+  so future entries must land on `main` before the PR that adds the files. Neither K1-A
   workflow needs `checks` or `statuses` write. Option (c), the merge-time verifier, would need
-  `statuses: write` and conflicts with that judge. This is one more reason for (b).
+  `statuses: write` and conflicts with that judge. This is one more reason for (b). Done on branch
+  `dashboard-gates`, together with the mirror of its `.sonarcloud.properties` changes in
+  `tools/ci/sonar-project.properties`.
 - [ ] `(decision needed)` **Actions policy for the consumer.** (i) Change nothing. The current
   block policy already allows `workflow_run`. About 0 hours. (ii) Mirror the `dashboard-trusted`
   pattern: add an allow policy for `.github/workflows/sonar-analysis.yml` with only

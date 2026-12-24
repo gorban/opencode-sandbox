@@ -45,6 +45,19 @@ function neg(name, op, base, path, mutation, spec, repairOverride) {
 const schema = (error, path, why, extra = {}) => ({ error, path, why, stage: 'schema', ...extra });
 const semantic = (error, path, why, extra = {}) => ({ error, path, why, stage: 'semantic', ...extra });
 
+export function annotateSchemaKeywords(negatives, keywords) {
+  for (const negative of negatives) {
+    if (negative.stage !== 'schema') continue;
+    const keyword = keywords[negative.name];
+    if (!keyword) throw new Error(`schema negative ${negative.name} has no keyword`);
+    if (Array.isArray(keyword)) {
+      [negative.path, negative.keyword] = keyword;
+    } else {
+      negative.keyword = keyword;
+    }
+  }
+}
+
 export function buildNegatives() {
   const mini = ok(miniTree(), { seq: 20 });
   const gate = frameOf('pl-gate-open', 'query.inbox.get:hi-pl-01');
@@ -173,12 +186,7 @@ export function buildNegatives() {
     'lease-semantics-version': 'const', 'lease-sixth-input': 'additionalProperties', 'number-float': 'type', 'number-unsafe-integer': 'maximum', 'page-cursor-oversize': 'maxLength', 'surface-chip-kind-unknown': 'enum',
     'surface-chip-own-label': 'additionalProperties', 'surface-kind-outside-closed-eight': 'const', 'surface-title-source-sandbox': 'enum', 'thread-badge-fake-verified': 'const', 'thread-badge-unknown': 'const', 'withheld-bad-reason': 'enum'
   };
-  for (const n of out) {
-    if (n.stage !== 'schema') continue;
-    const k = KEYWORD[n.name];
-    if (!k) throw new Error(`schema negative ${n.name} has no keyword`);
-    if (Array.isArray(k)) { n.path = k[0]; n.keyword = k[1]; } else n.keyword = k;
-  }
+  annotateSchemaKeywords(out, KEYWORD);
   const written = [];
   for (const n of out) {
     const rel = `negative/${n.name}.json`;

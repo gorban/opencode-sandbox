@@ -17,15 +17,23 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from oc_google import text_adapter, text_turn
 from oc_google.text_adapter import SyntheticGooglePolicy, SyntheticGoogleProfile, SyntheticGoogleTextAdapter
 from oc_google.text_protocol import PROMPT_ID
+from oc_google.text_turn import GoogleTextBinding
 from oc_openai import session_relay
+from oc_providers.catalog import ResolvedLaunchPlan, project_picker_rows
 from oc_providers.contracts import (
-    ProviderInstanceSpec, ProviderIntegrityError, ReadinessState, SelectionState,
+    ActiveBinding, ExposureHoldSummary, InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError,
+    ReadinessState, SelectionState,
 )
+from oc_providers.prepared_route import PreparedRouteBinding, project_prepared_route
+from tests import google_tool_continuation_cases
+
+# Collect the cases through the suite that the trusted coverage runner selects from main.
+TestToolContinuation = google_tool_continuation_cases.ToolContinuationTests
 
 
 MODEL = "gemini-2.5-flash"
@@ -124,6 +132,189 @@ def _legacy_request(handle, token, body, *, host=None):
         relay.sendall(session_relay.relay.PROOF_PREFIX + handle.job.relay_proof
                       + session_relay.REQUEST_LENGTH.pack(len(request)) + request)
         return _http_response(_read_closed(relay))
+
+
+class _SpoofedText(str):
+    compared = False
+
+    def __eq__(self, other):
+        self.compared = True
+        raise AssertionError("malformed text reached equality")
+
+    def __hash__(self):
+        self.compared = True
+        raise AssertionError("malformed text reached hashing")
+
+
+class PreparedGoogleFixtureTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.profile = SyntheticGoogleProfile("personal", "generation-1", "selection-1", (MODEL, OTHER))
+        self.config_current = Mock(return_value=True)
+        self.profile_current = Mock(return_value=True)
+        self.peer = Mock(side_effect=AssertionError("prepared preflight opened a peer"))
+        self.policy = SyntheticGooglePolicy(
+            (SCOPED, MODEL), "0" * 64, "1" * 64, LIMIT, self.root, self.config_current,
+            self.profile_current, Mock(return_value=True), self.peer,
+        )
+        self.adapter = SyntheticGoogleTextAdapter((self.profile,), self.policy)
+        self.full = self.adapter.preflight_instance(self.adapter.discover_instances()[0])
+        self.binding = PreparedRouteBinding(
+            registration=ActiveBinding("google", "registration-1", self.profile.generation,
+                                       self.profile.label, self.profile.selection_epoch),
+            auth_mode="subscription", model=MODEL, route_policy=self.full.route_policy,
+            worker_incarnation="worker-1", turn="turn-1", config_digest=self.policy.config_digest,
+            placement_digest="2" * 64, exposure_digest=None,
+        )
+        sibling = InstancePreflight(
+            ProviderInstanceSpec("claude", "work", True, "subscription"),
+            ReadinessState.READY, ("claude-fixture",), route_policy="synthetic Claude",
+        )
+        plan = ResolvedLaunchPlan((self.full, sibling), (), {}, SCOPED, MODEL, "full", "fixture")
+        self.projected = project_prepared_route(plan, self.binding).worker_plan.admitted[0]
+        self.owner = Mock(return_value=None)
+        self.allocate = Mock()
+        self.addCleanup(self.peer.assert_not_called)
+        self.addCleanup(lambda: self.assertEqual(list(self.root.iterdir()), []))
+
+    def prepare(self, **overrides):
+        inputs = {
+            "projected": self.projected, "approved_binding": self.binding,
+            "approved_full": self.full, "require_owner_current": self.owner,
+        }
+        inputs.update(overrides)
+        verified = self.adapter.verify_prepared_fixture_preflight(**inputs)
+        self.allocate(verified)
+        return verified
+
+    def assert_refused(self, **overrides):
+        with self.assertRaisesRegex(ProviderIntegrityError, "google_prepared_fixture_refused") as refused:
+            self.prepare(**overrides)
+        self.allocate.assert_not_called()
+        return refused.exception
+
+    def test_actual_projected_row_reaches_one_inert_allocation(self):
+        self.profile_current.reset_mock()
+        verified = self.prepare()
+        self.assertEqual(verified.models, (MODEL,))
+        self.assertIs(verified.handle, self.profile)
+        self.assertIsNot(verified, self.projected)
+        self.allocate.assert_called_once_with(verified)
+        self.assertEqual(self.owner.call_args_list, [call(self.binding, self.full)] * 2)
+        self.assertEqual(self.profile_current.call_args_list, [call(self.profile)] * 2)
+        self.config_current.assert_called_once_with()
+
+    def test_existing_regular_and_discovery_slots_still_refuse_the_singleton(self):
+        with patch.object(text_adapter, "_SessionJob") as job:
+            for opener in (self.adapter.open_slot, self.adapter.open_discovery_slot):
+                with self.subTest(opener=opener.__name__):
+                    with self.assertRaisesRegex(ProviderIntegrityError, "Synthetic Google slot authority changed"):
+                        with opener(
+                            self.projected, slot_index=0, slot_root=self.root, port=PORT, worker_token=TOKEN,
+                            acknowledged_exposure_digest=None, on_revoke=self.fail,
+                        ):
+                            self.fail("legacy synthetic slot accepted the singleton")
+            job.assert_not_called()
+
+    def test_other_models_and_non_model_projection_changes_refuse(self):
+        changed = {
+            "other model": replace(self.projected, models=(OTHER,)),
+            "extra model": replace(self.projected, models=(MODEL, OTHER)),
+            "missing model": replace(self.projected, models=()),
+            "other spec": replace(self.projected, spec=replace(self.full.spec, credential_ref="other")),
+            "other readiness": replace(self.projected, readiness=ReadinessState.DISCONNECTED),
+            "unexpected hold": replace(self.projected, exposure_hold=ExposureHoldSummary("pool", 1, 0, "3" * 64)),
+            "different policy": replace(self.projected, route_policy="different"),
+            "other profile": replace(self.projected, handle=replace(self.profile, generation="generation-2")),
+        }
+        for case, row in changed.items():
+            with self.subTest(case=case):
+                self.assert_refused(projected=row)
+
+    def test_wrong_binding_scope_or_policy_refuses(self):
+        registration = self.binding.registration
+        changes = (
+            {"registration": replace(registration, provider="claude")}, {"auth_mode": "api_key"},
+            {"registration": replace(registration, label="work")},
+            {"registration": replace(registration, generation="generation-2")},
+            {"registration": replace(registration, selection_epoch="selection-2")},
+            {"config_digest": "f" * 64}, {"route_policy": "different"},
+            {"exposure_digest": "3" * 64}, {"model": "unlisted"}, {"model": OTHER},
+        )
+        for values in changes:
+            with self.subTest(values=values):
+                other = replace(self.binding, **values)
+                self.assert_refused(approved_binding=other)
+
+    def test_malformed_rows_and_selection_do_not_reach_equality(self):
+        spoofed = _SpoofedText("equal fixture values")
+        for case, row in (
+            ("spec", replace(self.full, spec=replace(self.full.spec, default_model=spoofed))),
+            ("policy", replace(self.full, route_policy=spoofed)),
+            ("models", replace(self.full, models=(spoofed,))),
+            ("handle", replace(self.full, handle=replace(self.profile, selection_epoch=spoofed))),
+        ):
+            with self.subTest(case=case):
+                self.assert_refused(approved_full=row)
+        self.owner.assert_not_called()
+        for selection in ((SCOPED,), (spoofed, MODEL)):
+            with self.subTest(length=len(selection)):
+                self.adapter = SyntheticGoogleTextAdapter((self.profile,), replace(self.policy, selected=selection))
+                self.assert_refused()
+        self.assertFalse(spoofed.compared)
+
+    def test_incomplete_exact_type_objects_refuse_without_disclosing_fields(self):
+        for field, uninitialized in (
+            ("approved_binding", object.__new__(PreparedRouteBinding)),
+            ("projected", object.__new__(InstancePreflight)),
+            ("approved_full", object.__new__(InstancePreflight)),
+        ):
+            with self.subTest(field=field):
+                refused = self.assert_refused(**{field: uninitialized})
+                self.assertTrue(refused.__suppress_context__)
+        self.owner.assert_not_called()
+
+    def test_full_inventory_drift_and_receipt_or_profile_loss_prevent_allocation(self):
+        self.assert_refused(approved_full=replace(self.full, models=(MODEL,)))
+        changed = replace(self.profile, models=(MODEL,))
+        with patch.dict(self.adapter._profiles, {self.profile.label: changed}):
+            self.assert_refused()
+        self.config_current.return_value = False
+        self.assert_refused()
+        self.config_current.return_value = True
+        original = self.root.stat()
+        replacement = SimpleNamespace(st_dev=original.st_dev, st_ino=original.st_ino + 1)
+        with patch.object(text_adapter, "_receipt_identity", return_value=replacement):
+            self.assert_refused()
+        self.profile_current.side_effect = (True, False)
+        self.assert_refused()
+
+    def test_owner_assertion_is_required_and_rechecked_before_return(self):
+        self.assert_refused(require_owner_current=None)
+        self.owner.return_value = False
+        with patch.object(self.adapter, "preflight_instance") as read:
+            self.assert_refused()
+            read.assert_not_called()
+        self.owner.reset_mock()
+        self.owner.side_effect = (None, False)
+        self.assert_refused()
+        self.assertEqual(self.owner.call_args_list, [call(self.binding, self.full)] * 2)
+
+    def test_owner_exception_is_redacted_and_interrupt_propagates(self):
+        foreign = replace(self.binding.registration, registration_id="foreign")
+
+        def validate_registration(binding, _full):
+            if binding.registration != self.binding.registration:
+                raise RuntimeError("private registration")
+
+        self.owner.side_effect = validate_registration
+        refused = self.assert_refused(approved_binding=replace(self.binding, registration=foreign))
+        self.assertTrue(refused.__suppress_context__)
+        self.assertNotIn("private registration", str(refused))
+        self.owner.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.prepare()
+        self.allocate.assert_not_called()
 
 
 class GoogleTextAdapterTests(unittest.TestCase):
@@ -245,26 +436,75 @@ class GoogleTextAdapterTests(unittest.TestCase):
         )["models"][MODEL]["capabilities"], {"tools": False, "input": ["text"], "output": ["text"]})
         selected = self._open()
         sibling = self._open(1)
-        for slot, token in ((sibling, "sibling-token"), (selected, TOKEN)):
-            self.assertEqual(self._broker_request(slot, token, None)[0], 200)
-        for slot, token, status in ((selected, "sibling-token", 401), (sibling, TOKEN, 401),
-                                     (sibling, "sibling-token", 403)):
-            self.assertEqual(self._broker_request(slot, token, _stock_body())[0], status)
-        self.assertEqual(self.opened, [])
+        self._assert_only_selected_slot_sends(
+            selected, TOKEN, sibling, "sibling-token",
+            GoogleTextBinding(SCOPED, MODEL, selected.job.incarnation, "registration-personal", "selection-1",
+                              self.policy.config_digest),
+        )
 
-        status, raw = self._broker_request(selected, TOKEN, _stock_body())
+    def test_same_model_work_row_reaches_only_its_approved_peer(self):
+        rows = [row for row in project_picker_rows(self.preflight) if row.upstream_model_id == MODEL]
+        self.assertEqual(
+            [(row.scoped_provider_id, row.kind, row.label, row.auth_mode) for row in rows],
+            [(SCOPED, "google", "personal", "subscription"), ("google--work", "google", "work", "subscription")],
+        )
+        work = next(row for row in rows if row.scoped_provider_id == "google--work")
+
+        def approve_work(binding):
+            return (binding.scoped_id, binding.model, binding.profile_generation, binding.selection_epoch,
+                    binding.config_digest, binding.placement, binding.auth_mode) == (
+                "google--work", MODEL, "registration-work", "selection-2", self.policy.config_digest,
+                "sandbox", "subscription",
+            )
+
+        self.adapter = SyntheticGoogleTextAdapter(self.profiles, replace(
+            self.policy, selected=(work.scoped_provider_id, work.upstream_model_id), launch_approved=approve_work,
+        ))
+        personal_slot = self._open()
+        work_slot = self._open(1)
+        approved = GoogleTextBinding(
+            "google--work", MODEL, work_slot.job.incarnation, "registration-work", "selection-2",
+            self.policy.config_digest,
+        )
+        self._assert_only_selected_slot_sends(work_slot, "sibling-token", personal_slot, TOKEN, approved)
+
+    def _assert_only_selected_slot_sends(self, selected, selected_token, sibling, sibling_token, approved):
+        for slot, token in ((sibling, sibling_token), (selected, selected_token)):
+            self.assertEqual(self._broker_request(slot, token, None)[0], 200)
+        for slot, token, status in ((selected, sibling_token, 401), (sibling, selected_token, 401),
+                                    (sibling, sibling_token, 403)):
+            self.assertEqual(self._broker_request(slot, token, _stock_body())[0], status)
+        self.assertEqual((self.opened, self.prompts), ([], []))
+        claim_path = self.root / "google-acp-claim.json"
+        self.assertFalse(claim_path.exists())
+
+        status, raw = self._broker_request(selected, selected_token, _stock_body())
         self.assertEqual(status, 200)
         self.assertEqual(_text_deltas(raw), [REPLY])
         self.assertEqual(list(map(json.loads, self.prompts)), [{
             "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
             "params": {"sessionId": selected.job.incarnation, "prompt": [{"type": "text", "text": PROMPT}]},
         }])
-        self.assertEqual(len(self.opened), 1)
-        self.assertNotIn(PROMPT.encode("utf-8"), (self.root / "google-acp-claim.json").read_bytes())
-        self.assertEqual(json.loads((self.root / "google-acp-handoff.json").read_text())["tools"], 0)
+        self.assertEqual(self.opened, [approved])
+        claim_bytes = claim_path.read_bytes()
+        self.assertNotIn(PROMPT.encode("utf-8"), claim_bytes)
+        claim = json.loads(claim_bytes)
+        self.assertEqual(
+            (claim["instance"], claim["model"], claim["incarnation"], claim["profile_generation"],
+             claim["selection_epoch"], claim["config_digest"]),
+            (approved.scoped_id, approved.model, approved.incarnation, approved.profile_generation,
+             approved.selection_epoch, approved.config_digest),
+        )
+        handoff_path = self.root / "google-acp-handoff.json"
+        handoff_bytes = handoff_path.read_bytes()
+        self.assertEqual(json.loads(handoff_bytes)["tools"], 0)
         self.assertEqual(list(self.root.glob("*.pending")), [])
-        self.assertEqual(self._broker_request(selected, TOKEN, _stock_body())[0], 403)
+        self.assertEqual(self._broker_request(selected, selected_token, _stock_body())[0], 403)
+        self.assertEqual(self.opened, [approved])
         self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(claim_path.read_bytes(), claim_bytes)
+        self.assertEqual(handoff_path.read_bytes(), handoff_bytes)
+        self.assertEqual(list(self.root.glob("*.pending")), [])
 
     def test_legacy_queue_is_rejected_before_strict_owner_inference(self):
         slot = self._open()
@@ -1045,6 +1285,3046 @@ class GoogleTextAdapterTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "did not retire"):
             self.stack.close()
         self.assertFalse(slot.lease_release_confirmed())
+
+    def test_two_google_labels_sharing_account_key_share_ordinary_hold_and_isolate_other_account(self):
+        from oc_google.account_binding import derive_shared_account_hold_key
+        from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore, PendingSendEntry
+
+        hold_store = OrdinaryHoldStore(self.root, "google")
+        shared_key = hold_store.load_or_create_scope_key()
+        acct_shared = derive_shared_account_hold_key(shared_key, b'{"id":"00123456"}')
+        acct_other = derive_shared_account_hold_key(shared_key, b'{"id":"00999999"}')
+
+        profiles = (
+            replace(self.profiles[0], label="work", account_key=acct_shared),
+            replace(self.profiles[0], label="backup", account_key=acct_shared),
+            replace(self.profiles[1], label="other", account_key=acct_other),
+        )
+        policy = replace(self.policy, ordinary_hold_store=hold_store, profile_current=lambda p: p in profiles)
+        adapter = SyntheticGoogleTextAdapter(profiles, policy)
+
+        spec_work = ProviderInstanceSpec("google", "work", True, "subscription")
+        spec_backup = ProviderInstanceSpec("google", "backup", True, "subscription")
+        spec_other = ProviderInstanceSpec("google", "other", True, "subscription")
+        self.assertIs(adapter.preflight_instance(spec_work).readiness, ReadinessState.READY)
+        self.assertIs(adapter.preflight_instance(spec_backup).readiness, ReadinessState.READY)
+        self.assertIs(adapter.preflight_instance(spec_other).readiness, ReadinessState.READY)
+
+        # Hold acct_shared via google/work -> BOTH work and backup become HELD; other stays READY.
+        live = hold_store.acquire_live_slot(acct_shared, slot_live_id="a" * 32)
+        try:
+            with hold_store.write_fence(acct_shared) as acct:
+                hold_store.record_pending_send_locked(
+                    acct,
+                    PendingSendEntry(
+                        operation_id="1" * 32, launch_id="2" * 32, slot_live_id="a" * 32,
+                        model="gemini-2.5-pro", worst_case_input=50, worst_case_output=50,
+                        worst_case_units=100, created_at_unix=1_700_000_000,
+                    ),
+                )
+            hold_rec = OrdinaryHoldRecord(
+                provider="google", account_key=acct_shared, reason="ambiguous_send_hold",
+                created_at_unix=1_700_000_001, launch_id="2" * 32, slot_live_id="a" * 32,
+                operation_id="1" * 32, model="gemini-2.5-pro", worst_case_input=50,
+                worst_case_output=50, worst_case_units=100, observed_input=None,
+                observed_output=None, consecutive_missing_usage=0,
+            )
+            hold_store.settle_pending_send(
+                acct_shared, operation_id="1" * 32, settlement_outcome="uncertain_charged",
+                hold_on_ambiguity=True, hold_record=hold_rec,
+            )
+        finally:
+            hold_store.release_live_slot_clean(live)
+
+        pf_work = adapter.preflight_instance(spec_work)
+        pf_backup = adapter.preflight_instance(spec_backup)
+        pf_other = adapter.preflight_instance(spec_other)
+        self.assertIs(pf_work.readiness, ReadinessState.HELD)
+        self.assertIs(pf_backup.readiness, ReadinessState.HELD)
+        self.assertEqual(pf_work.ordinary_hold.reason, "ambiguous_send_hold")
+        self.assertEqual(pf_backup.ordinary_hold.reason, "ambiguous_send_hold")
+        self.assertIs(pf_other.readiness, ReadinessState.READY)
+
+        # Contended ordinary-hold.lock -> NEEDS_VERIFY (fail closed without misclassifying as READY).
+        with hold_store.write_fence(acct_other):
+            pf_busy = adapter.preflight_instance(spec_other)
+        self.assertIs(pf_busy.readiness, ReadinessState.NEEDS_VERIFY)
+
+
+class _FakeBudgetError(RuntimeError):
+    def __init__(self, code: str, message: str = "budget exceeded", *, retry_after: int | None = None):
+        super().__init__(message)
+        self.code = code
+        self.retry_after = retry_after
+
+
+class _FakeRequestBudget:
+    """Minimal L1 r4.1 RequestBudgetProtocol test double."""
+
+    def __init__(self, *, max_requests: int = 100, max_usage: int = 10_000_000):
+        self.max_requests = max_requests
+        self.max_usage = max_usage
+        self.used_requests = 0
+        self.used_tokens = 0
+        self.inflight = 0
+        self.held_reason: str | None = None
+        self.missing_streak = 0
+        self.claims: list[dict] = []
+        self.settlements: list[tuple] = []
+
+    def _check(self, worst_case_units: int, attempts: int) -> None:
+        if self.held_reason is not None:
+            raise _FakeBudgetError(self.held_reason, f"Instance held: {self.held_reason}")
+        if self.used_requests + attempts > self.max_requests:
+            raise _FakeBudgetError("instance_request_limit_reached", "Instance request limit reached")
+        if self.used_tokens + worst_case_units > self.max_usage:
+            raise _FakeBudgetError("instance_usage_limit_reached", "Instance usage limit reached")
+
+    @contextmanager
+    def attempt(self, *, worst_case_units: int, attempts: int = 1):
+        self._check(worst_case_units, attempts)
+        self.inflight += 1
+        state = {"claimed": False, "claim": None}
+        try:
+            yield state
+        finally:
+            self.inflight -= 1
+
+    def check_claimable(self, *, worst_case_units: int, attempts: int = 1) -> None:
+        self._check(worst_case_units, attempts)
+
+    def claim_before_write(
+        self, state: dict, *, worst_case_input: int, worst_case_output: int, attempts: int = 1, claim_id: str | None = None,
+    ):
+        wc_total = attempts * (worst_case_input + worst_case_output)
+        self._check(wc_total, attempts)
+        self.used_requests += attempts
+        self.used_tokens += wc_total
+        claim = SimpleNamespace(
+            claim_id=claim_id if claim_id is not None else f"{len(self.claims) + 1:032x}",
+            worst_case_input=worst_case_input,
+            worst_case_output=worst_case_output,
+            worst_case_units=wc_total,
+        )
+        self.claims.append({"in": worst_case_input, "out": worst_case_output, "total": wc_total})
+        state["claimed"] = True
+        state["claim"] = claim
+        return claim
+
+    def record_completed_usage(self, claim, *, actual_usage, upstream_completed: bool) -> str:
+        self.settlements.append((actual_usage, upstream_completed))
+        if actual_usage is not None:
+            in_tok, out_tok = actual_usage
+            self.missing_streak = 0
+            if in_tok > claim.worst_case_input or out_tok > claim.worst_case_output or (in_tok + out_tok) > claim.worst_case_units:
+                self.held_reason = "overage_hold"
+                return "overage_hold"
+            self.used_tokens -= claim.worst_case_units - (in_tok + out_tok)
+            return "ok"
+        if upstream_completed:
+            self.missing_streak += 1
+            if self.missing_streak >= 3:
+                self.held_reason = "telemetry_missing_hold"
+                return "telemetry_missing_hold"
+            return "telemetry_missing_warn"
+        return "uncertain_charged"
+
+
+class GoogleLiveSessionAdapterTest(unittest.TestCase):
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def _pipe_acp_pair(self):
+        c2s_r, c2s_w = os.pipe()
+        s2c_r, s2c_w = os.pipe()
+        proc = SimpleNamespace(
+            stdin=os.fdopen(c2s_w, "wb", buffering=0),
+            stdout=os.fdopen(s2c_r, "rb", buffering=0),
+            poll=lambda: None,
+        )
+        server_in = os.fdopen(c2s_r, "rb", buffering=0)
+        server_out = os.fdopen(s2c_w, "wb", buffering=0)
+        self.addCleanup(proc.stdin.close)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(server_in.close)
+        self.addCleanup(server_out.close)
+        return proc, server_in, server_out
+
+    def test_live_acp_client_enforces_enabled_tools_empty_prompt_prefix_tool_fault_and_receipt_authority(self):
+        from oc_google.live_acp_client import AcpAuthExpiredError, AcpToolFaultError, LiveAcpClient
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.metadata_ingress import TurnPermit
+
+        proc, server_in, server_out = self._pipe_acp_pair()
+        captured: list[dict] = []
+
+        def fake_server():
+            while True:
+                line = server_in.readline()
+                if not line:
+                    break
+                msg = json.loads(line.decode("utf-8"))
+                captured.append(msg)
+                mid = msg["id"]
+                method = msg["method"]
+                if method == "initialize":
+                    reply = {"jsonrpc": "2.0", "id": mid, "result": {
+                        "protocolVersion": 1,
+                        "agentInfo": {"name": "antigravity-acp", "version": "1.5.2"},
+                        "authMethods": [{"id": "oauth-personal"}],
+                    }}
+                elif method == "session/new":
+                    reply = {"jsonrpc": "2.0", "id": mid, "result": {"sessionId": f"sid-{mid}"}}
+                elif method == "session/set_config_option":
+                    reply = {"jsonrpc": "2.0", "id": mid, "result": {
+                        "configOptions": [{"id": "model", "currentValue": msg["params"]["value"]}],
+                    }}
+                elif method == "session/prompt":
+                    text = msg["params"]["prompt"][0]["text"]
+                    if "TRIGGER_PERM" in text:
+                        perm = {"jsonrpc": "2.0", "id": 999, "method": "session/request_permission", "params": {}}
+                        server_out.write(json.dumps(perm).encode("utf-8") + b"\n")
+                        continue
+                    chunk = {
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": {"sessionId": msg["params"]["sessionId"], "update": {
+                            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello 世界"},
+                        }},
+                    }
+                    server_out.write(json.dumps(chunk).encode("utf-8") + b"\n")
+                    reply = {"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}
+                else:
+                    reply = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unknown"}}
+                server_out.write(json.dumps(reply).encode("utf-8") + b"\n")
+
+        t = threading.Thread(target=fake_server, daemon=True)
+        t.start()
+
+        client = LiveAcpClient(proc)
+        client.initialize(deadline=time.monotonic() + 5)
+        sid = client.new_session(deadline=time.monotonic() + 5)
+        self.assertEqual(captured[1]["params"]["_meta"], {"antigravity": {"enabledTools": []}})
+        client.set_model(sid, "gemini-2.5-pro", deadline=time.monotonic() + 5)
+
+        # Clean turn with verified 200 SSE receipt succeeds and always prefixes [OC_CURRENT_USER_MESSAGE]\n.
+        ok_permit = TurnPermit(expected_model="gemini-2.5-pro")
+        ok_permit.receipt = InferenceForwardReceipt(
+            status=200, raw_sse=b"", complete_200_sse=True, finish_reason="STOP",
+            prompt_tokens=100, candidates_tokens=20, thoughts_tokens=5, total_tokens=125,
+            saw_function_call=False,
+        )
+        res = client.prompt(sid, "hi there", permit=ok_permit, deadline=time.monotonic() + 5)
+        self.assertEqual(res.text, "Hello 世界")
+        self.assertTrue(captured[3]["params"]["prompt"][0]["text"].startswith("[OC_CURRENT_USER_MESSAGE]\n"))
+
+        # Forwarder receipt authority: even with ACP stopReason=end_turn, refused_extra_call raises AcpToolFaultError!
+        refused_permit = TurnPermit(expected_model="gemini-2.5-pro")
+        refused_permit.refused_extra_call = True
+        with self.assertRaises(AcpToolFaultError):
+            client.prompt(sid, "second", permit=refused_permit, deadline=time.monotonic() + 5)
+
+        # Forwarder receipt 401 raises AcpAuthExpiredError even with ACP end_turn!
+        auth_permit = TurnPermit(expected_model="gemini-2.5-pro")
+        auth_permit.receipt = InferenceForwardReceipt(
+            status=401, raw_sse=b"", complete_200_sse=False, finish_reason=None,
+            prompt_tokens=None, candidates_tokens=None, thoughts_tokens=None, total_tokens=None,
+            saw_function_call=False,
+        )
+        with self.assertRaises(AcpAuthExpiredError):
+            client.prompt(sid, "third", permit=auth_permit, deadline=time.monotonic() + 5)
+
+        # Inbound session/request_permission immediately raises AcpToolFaultError with 0 approval replies written.
+        sent_before = len(captured)
+        perm_permit = TurnPermit(expected_model="gemini-2.5-pro")
+        with self.assertRaises(AcpToolFaultError):
+            client.prompt(sid, "TRIGGER_PERM", permit=perm_permit, deadline=time.monotonic() + 5)
+        self.assertEqual(len(captured), sent_before + 1)  # only the prompt itself, zero approval replies!
+
+    def test_google_session_adapter_one_picker_hooks_history_wire_budget_queue_and_isolation(self):
+        from oc_google.live_acp_client import AcpAuthExpiredError, AcpToolFaultError, LiveAcpTurnResult
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.session_adapter import GoogleSessionAdapter, GoogleProfileSnapshot
+        from oc_openai.session_broker import _REQUIRED_CALLABLE_SLOT_HOOKS
+        from oc_providers.catalog import (
+            expected_provider_display_name,
+            plan_interactive_launch,
+        )
+        from oc_providers.contracts import RelayMountPaths
+        from oc_providers.registry import UnqualifiedProviderAdapter
+
+        from oc_providers.ordinary_holds import OrdinaryHoldStore
+
+        hold_state = self.root / "hold-state-1"
+        hold_state.mkdir(mode=0o700)
+        OrdinaryHoldStore(hold_state, "google", sandbox_root=self.root / "opencode-sandbox").load_or_create_scope_key()
+        profiles = {
+            "personal": GoogleProfileSnapshot(
+                label="personal", generation="gen-p", build_digest="a" * 64,
+                models=("gemini-2.5-pro", "gemini-2.5-flash"),
+                profile_dir=self.root / "prof-p",
+                account_hold_key="d" * 64,
+            ),
+            "work": GoogleProfileSnapshot(
+                label="work", generation="gen-w", build_digest="a" * 64,
+                models=("gemini-2.5-pro",),
+                profile_dir=self.root / "prof-w",
+                account_hold_key="e" * 64,
+            ),
+        }
+
+        starts: list[str] = []
+        kills: list[str] = []
+        sessions_opened: list[tuple[str, str]] = []
+        prompts_sent: list[tuple[str, str, str]] = []
+        behavior = {"mode": "ok", "hold_turn": None, "hold_entered": None, "thoughts": 10, "missing_usage": False}
+
+        class _FakeRunner:
+            def __init__(self, label):
+                self.label = label
+                self.alive = True
+                self._sid_n = 0
+                starts.append(label)
+
+            def new_session(self, *, deadline):
+                self._sid_n += 1
+                sid = f"{self.label}-s{self._sid_n}"
+                sessions_opened.append((self.label, sid))
+                return sid
+
+            def run_turn(self, *, session_id, model, prompt_text, deadline, cancel_event, claim_budget, on_receipt=None):
+                del on_receipt
+                prompts_sent.append((self.label, session_id, prompt_text))
+                reenc = json.dumps({"model": model, "project": "p", "request": {"contents": [{"role": "user", "parts": [{"text": prompt_text}]}]}}).encode("utf-8")
+                wc_in = len(reenc) + 16_384
+                claim_budget(wc_in)
+                if behavior["hold_entered"] is not None:
+                    behavior["hold_entered"].set()
+                if behavior["hold_turn"] is not None:
+                    behavior["hold_turn"].wait(timeout=3.0)
+                mode = behavior["mode"]
+                if mode == "tool_fault":
+                    raise AcpToolFaultError("model_tool_fault")
+                if mode == "auth_401":
+                    raise AcpAuthExpiredError("upstream_auth_failed")
+                if mode == "cancel":
+                    raise RuntimeError("cancelled")
+                prompt_tok = None if behavior["missing_usage"] else 100
+                cand_tok = None if behavior["missing_usage"] else 25
+                thoughts_tok = None if behavior["missing_usage"] else behavior["thoughts"]
+                total_tok = None if behavior["missing_usage"] else (100 + 25 + behavior["thoughts"])
+                receipt = InferenceForwardReceipt(
+                    status=200, raw_sse=b"", complete_200_sse=True, finish_reason="STOP",
+                    prompt_tokens=prompt_tok, candidates_tokens=cand_tok,
+                    thoughts_tokens=thoughts_tok, total_tokens=total_tok,
+                    saw_function_call=False,
+                )
+                return LiveAcpTurnResult(text=f"reply:{session_id}:世界", receipt=receipt)
+
+            def close(self):
+                if self.alive:
+                    self.alive = False
+                    kills.append(self.label)
+
+        adapter = GoogleSessionAdapter(
+            profile_loader=lambda: profiles,
+            runner_factory=lambda snap: _FakeRunner(snap.label),
+            expected_build_digest=lambda: "a" * 64,
+            hold_state_dir=hold_state,
+        )
+        self.assertFalse(getattr(adapter, "requires_prepared_grant", False))
+        self.assertTrue(adapter.is_qualified("subscription", "sandbox"))
+        self.assertFalse(adapter.is_qualified("api_key", "sandbox"))
+
+        # Plain multi-provider launch: discovers both Google instances; Claude stays unqualified/excluded.
+        discovered = adapter.discover_instances()
+        self.assertEqual([s.scoped_id for s in discovered], ["google--personal", "google--work"])
+        pref_p = adapter.preflight_instance(discovered[0])
+        pref_w = adapter.preflight_instance(discovered[1])
+        self.assertIs(pref_p.readiness, ReadinessState.READY)
+        self.assertIs(pref_w.readiness, ReadinessState.READY)
+        entry = adapter.provider_config_entry(pref_p, port=8402, worker_token="tok-p", display_label="google/personal")
+        self.assertEqual(entry["name"], expected_provider_display_name(pref_p, "google/personal"))
+        self.assertIs(entry["models"]["gemini-2.5-pro"]["capabilities"]["tools"], False)
+        self.assertEqual(entry["models"]["gemini-2.5-pro"]["limit"]["output"], 65535)
+
+        class _Term:
+            def attended(self): return True
+            def write(self, _t): pass
+            def error(self, _t): pass
+            def confirm(self, _p): return True
+            def choose(self, _p, _opts): return 0
+
+        plan = plan_interactive_launch(
+            instance_name="default", cwd="work", provider_filter="",
+            cli_ui_mode="default", config=None,
+            adapters={"google": adapter, "claude": UnqualifiedProviderAdapter("claude")},
+            terminal=_Term(),
+        )
+        self.assertEqual([a.spec.scoped_id for a in plan.admitted], ["google--personal", "google--work"])
+
+        # Narrowed launch (--provider google/work).
+        plan_w = plan_interactive_launch(
+            instance_name="default", cwd="work", provider_filter="google/work",
+            cli_ui_mode="default", config=None,
+            adapters={"google": adapter, "claude": UnqualifiedProviderAdapter("claude")},
+            terminal=_Term(),
+        )
+        self.assertEqual([a.spec.scoped_id for a in plan_w.admitted], ["google--work"])
+
+        # Open slots for both Google instances: verify lazy start (0 runners started) + all 12 SlotHandle hooks!
+        budget_p = _FakeRequestBudget()
+        budget_w = _FakeRequestBudget()
+        slot_root_p = self.root / "slot-p"
+        slot_root_w = self.root / "slot-w"
+        slot_root_p.mkdir(mode=0o700)
+        slot_root_w.mkdir(mode=0o700)
+        revoked: list[int] = []
+
+        def _send_http(handle, token, body_dict, *, port):
+            from oc_openai.session_broker import REQUEST_LENGTH, relay_mod as _relay_mod
+
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(5.0)
+                sock.connect(str(handle.relay_paths.provider_socket))
+                if body_dict is None:
+                    req = (
+                        f"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        f"Authorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                    ).encode("ascii")
+                else:
+                    raw_body = json.dumps(body_dict).encode("utf-8")
+                    req = (
+                        f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        f"Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"
+                        f"Content-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n"
+                    ).encode("ascii") + raw_body
+                sock.sendall(_relay_mod.PROOF_PREFIX + handle.job.relay_proof + REQUEST_LENGTH.pack(len(req)) + req)
+                out = bytearray()
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    out.extend(chunk)
+                head, _, body = bytes(out).partition(b"\r\n\r\n")
+                status = int(head.split(b" ", 2)[1])
+                return status, head, body
+            finally:
+                sock.close()
+
+        with adapter.open_slot(
+            pref_p, slot_index=0, slot_root=slot_root_p, port=8402, worker_token="tok-p",
+            acknowledged_exposure_digest=None, on_revoke=revoked.append, request_budget=budget_p,
+        ) as slot_p, adapter.open_slot(
+            pref_w, slot_index=1, slot_root=slot_root_w, port=8403, worker_token="tok-w",
+            acknowledged_exposure_digest=None, on_revoke=revoked.append, request_budget=budget_w,
+        ) as slot_w:
+            # Verify all 12 required SlotHandle hooks + relay_paths + lazy start (0 processes yet).
+            self.assertEqual(starts, [])
+            self.assertIsInstance(slot_p.relay_paths, RelayMountPaths)
+            for hook in _REQUIRED_CALLABLE_SLOT_HOOKS:
+                self.assertTrue(callable(getattr(slot_p, hook)), f"missing hook {hook}")
+            slot_p.activate_route()
+            slot_w.activate_route()
+
+            # 1. OpenCode v2.3.0 wire: drops tools/tool_choice/include silently, replaces 8.6 KB instructions, returns UTF-8 SSE.
+            st, _, body = _send_http(slot_p, "tok-p", {
+                "model": "gemini-2.5-pro",
+                "instructions": "X" * 8600,
+                "tools": [{"type": "function", "name": f"t{i}", "parameters": {"type": "object"}} for i in range(12)],
+                "tool_choice": "auto",
+                "include": ["reasoning.encrypted_content"],
+                "stream": True,
+                "store": False,
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+            }, port=8402)
+            self.assertEqual(st, 200)
+            self.assertIn("世界".encode("utf-8"), body)
+            self.assertEqual(starts, ["personal"])
+            self.assertEqual(budget_p.claims[-1]["out"], 65535)
+            self.assertEqual(budget_p.settlements[-1], ((100, 35), True))  # 25 candidates + 10 thoughts!
+
+            # 2. Disposable auxiliary title request does NOT touch main session!
+            main_sid = sessions_opened[-1][1]
+            st_t, _, _ = _send_http(slot_p, "tok-p", {
+                "model": "gemini-2.5-pro",
+                "instructions": "You name conversations with a short title.",
+                "stream": True,
+                "store": False,
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<message>hello</message>"}]}],
+            }, port=8402)
+            self.assertEqual(st_t, 200)
+            self.assertNotEqual(sessions_opened[-1][1], main_sid)
+
+            # 3. Slash command refusal on ASCII + Unicode whitespace + BOM (HTTP 400, 0 budget claimed).
+            claims_before = len(budget_p.claims)
+            for bad_slash in ("/logout", "/usage", "\t/logout", "\n/logout", "\u00a0/logout", "\u2003/logout", "\u3000/logout", "\ufeff/logout"):
+                st_s, _, body_s = _send_http(slot_p, "tok-p", {
+                    "model": "gemini-2.5-pro", "stream": True, "store": False,
+                    "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": bad_slash}]}],
+                }, port=8402)
+                self.assertEqual(st_s, 400, bad_slash)
+                self.assertIn(b"slash_command_blocked", body_s)
+            self.assertEqual(len(budget_p.claims), claims_before)
+
+            # 4. Large GPT->Gemini history with 512 items + control chars + >384 KiB tool output shortens cleanly; >64 KiB newest refuses 400.
+            st_big_new, _, body_big = _send_http(slot_p, "tok-p", {
+                "model": "gemini-2.5-pro", "stream": True, "store": False,
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "A" * 65537}]}],
+            }, port=8402)
+            self.assertEqual(st_big_new, 400)
+            self.assertIn(b"message_too_large", body_big)
+
+            big_hist = [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "check repo"}]},
+                {"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": '{"path":"a"}'},
+                {"type": "function_call_output", "call_id": "c1", "output": "bad\x01ctrl" + ("Z" * 410_000)},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "partial esc reply"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "now summarize"}]},
+            ]
+            st_h, _, _ = _send_http(slot_p, "tok-p", {
+                "model": "gemini-2.5-pro", "stream": True, "store": False, "input": big_hist,
+            }, port=8402)
+            self.assertEqual(st_h, 200)
+            last_prompt = prompts_sent[-1][2]
+            self.assertIn("[OC_PRIOR_TOOL_OUTPUT_SHORTENED original_bytes=", last_prompt)
+            self.assertNotIn("\x01", last_prompt)
+
+            # 5. Wait queue bound (max 3 waiters -> all 3 succeed, 4th gets 429 + Retry-After: 2)
+            hold_ev = threading.Event()
+            entered_ev = threading.Event()
+            behavior["hold_turn"] = hold_ev
+            behavior["hold_entered"] = entered_ev
+            req_body = {
+                "model": "gemini-2.5-pro", "stream": True, "store": False,
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "queued"}]}],
+            }
+            results_q: list[tuple[int, bytes]] = []
+            def _worker_call():
+                s, h, _ = _send_http(slot_p, "tok-p", req_body, port=8402)
+                results_q.append((s, h))
+
+            t_active = threading.Thread(target=_worker_call, daemon=True)
+            t_active.start()
+            self.assertTrue(entered_ev.wait(2.0))
+            wait_threads = [threading.Thread(target=_worker_call, daemon=True) for _ in range(3)]
+            for wt in wait_threads:
+                wt.start()
+            # Wait briefly until all 3 waiters are genuinely queued behind the 1 active turn!
+            deadline_q = time.monotonic() + 2.0
+            while slot_p.broker._waiter_count() < 3 and time.monotonic() < deadline_q:
+                time.sleep(0.01)
+            self.assertEqual(slot_p.broker._waiter_count(), 3)
+            # 4th waiter immediately gets 429 + Retry-After: 2!
+            st_429, hdr_429, _ = _send_http(slot_p, "tok-p", req_body, port=8402)
+            self.assertEqual(st_429, 429)
+            self.assertIn(b"Retry-After: 2", hdr_429)
+            hold_ev.set()
+            t_active.join(timeout=3.0)
+            for wt in wait_threads:
+                wt.join(timeout=3.0)
+            self.assertEqual([st for st, _ in results_q], [200, 200, 200, 200])
+            behavior["hold_turn"] = None
+            behavior["hold_entered"] = None
+
+            # 5b. Post-acquire disconnected-client recheck: queued client closes before lock release -> 0 budget claimed!
+            hold_ev2 = threading.Event()
+            entered_ev2 = threading.Event()
+            behavior["hold_turn"] = hold_ev2
+            behavior["hold_entered"] = entered_ev2
+            claims_pre_dc = len(budget_p.claims)
+            t_active2 = threading.Thread(target=_worker_call, daemon=True)
+            t_active2.start()
+            self.assertTrue(entered_ev2.wait(2.0))
+            self.assertEqual(slot_p.broker._waiter_count(), 0)
+            from oc_openai.session_broker import REQUEST_LENGTH as _REQ_LEN, relay_mod as _rm
+            dc_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            dc_sock.connect(str(slot_p.relay_paths.provider_socket))
+            dc_body = json.dumps(req_body).encode("utf-8")
+            dc_req = (
+                f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8402\r\n"
+                f"Authorization: Bearer tok-p\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(dc_body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + dc_body
+            dc_sock.sendall(_rm.PROOF_PREFIX + slot_p.job.relay_proof + _REQ_LEN.pack(len(dc_req)) + dc_req)
+            deadline_dc = time.monotonic() + 2.0
+            while slot_p.broker._waiter_count() < 1 and time.monotonic() < deadline_dc:
+                time.sleep(0.01)
+            self.assertEqual(slot_p.broker._waiter_count(), 1)
+            dc_sock.close()
+            time.sleep(0.05)
+            hold_ev2.set()
+            t_active2.join(timeout=3.0)
+            deadline_drain = time.monotonic() + 2.0
+            while slot_p.broker._waiter_count() > 0 and time.monotonic() < deadline_drain:
+                time.sleep(0.01)
+            # Only t_active2 claimed budget (+1); the disconnected waiter claimed ZERO!
+            self.assertEqual(len(budget_p.claims), claims_pre_dc + 1)
+            behavior["hold_turn"] = None
+            behavior["hold_entered"] = None
+
+            # 6. Overage (candidates + thoughts > 65535) triggers budget hold -> next turn gets HTTP 400!
+            behavior["thoughts"] = 65520  # 25 + 65520 = 65545 > 65535!
+            st_ov, _, _ = _send_http(slot_p, "tok-p", req_body, port=8402)
+            self.assertEqual(st_ov, 200)
+            self.assertEqual(budget_p.held_reason, "overage_hold")
+            st_held, _, body_held = _send_http(slot_p, "tok-p", req_body, port=8402)
+            self.assertEqual(st_held, 400)
+            self.assertIn(b"overage_hold", body_held)
+            budget_p.held_reason = None
+            hold_json_p = hold_state / "ordinary-holds" / ("d" * 64) / "ordinary-hold.json"
+            if hold_json_p.exists():
+                hold_json_p.unlink()
+            behavior["thoughts"] = 10
+
+            # 7. 3 consecutive tool faults close ONLY personal slot; work slot keeps answering!
+            behavior["mode"] = "tool_fault"
+            for attempt_i in range(3):
+                st_tf, _, body_tf = _send_http(slot_p, "tok-p", req_body, port=8402)
+                self.assertEqual(st_tf, 400, attempt_i)
+                if attempt_i == 2:
+                    self.assertIn(b"slot_closed", body_tf)
+            behavior["mode"] = "ok"
+            # Personal stays closed (400), while sibling google--work still answers 200!
+            st_p_closed, _, _ = _send_http(slot_p, "tok-p", req_body, port=8402)
+            self.assertEqual(st_p_closed, 400)
+            st_w_ok, _, _ = _send_http(slot_w, "tok-w", req_body, port=8403)
+            self.assertEqual(st_w_ok, 200)
+
+            # 8. Upstream 401 on work returns HTTP 400 with reconnect instruction.
+            behavior["mode"] = "auth_401"
+            st_401, _, body_401 = _send_http(slot_w, "tok-w", req_body, port=8403)
+            self.assertEqual(st_401, 400)
+            self.assertIn(b"oc-sandbox google disconnect work", body_401)
+
+    def test_pr1b_r2_security_and_general_regressions(self):
+        import stat as _stat
+        from oc_google import live_acp_client, registration as _reg, session_adapter as _sa
+        from oc_google.live_acp_client import AcpAuthExpiredError, AcpToolFaultError, AcpUpstreamError, _verify_turn_receipt
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.metadata_ingress import InferenceGateState, TurnPermit
+        from oc_google.session_adapter import (
+            GoogleProfileSnapshot,
+            GoogleSessionAdapter,
+            _InferenceForwardServer,
+            _LiveAgyProcessRunner,
+            _is_auxiliary_turn,
+        )
+        from oc_openai.session_broker import REQUEST_LENGTH as _RL, relay_mod as _rm
+        from oc_providers.catalog import plan_interactive_launch
+
+        def _send(handle, token, body_dict, *, port):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(5.0)
+                sock.connect(str(handle.relay_paths.provider_socket))
+                raw_body = json.dumps(body_dict).encode("utf-8")
+                req = (
+                    f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n"
+                ).encode("ascii") + raw_body
+                sock.sendall(_rm.PROOF_PREFIX + handle.job.relay_proof + _RL.pack(len(req)) + req)
+                out = bytearray()
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    out.extend(chunk)
+                head, _, body = bytes(out).partition(b"\r\n\r\n")
+                status = int(head.split(b" ", 2)[1]) if head else 0
+                return status, head, body
+            finally:
+                sock.close()
+
+        req_body = {
+            "model": "gemini-2.5-pro", "stream": True, "store": False,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "ping"}]}],
+        }
+
+        # --- Reg 1 (Sec P2-3): 429/503/401 + retry hitting 403 gate must NEVER become AcpToolFaultError ---
+        for code, expected_exc in ((429, AcpUpstreamError), (503, AcpUpstreamError), (401, AcpAuthExpiredError)):
+            p = TurnPermit(expected_model="gemini-2.5-pro")
+            p.receipt = InferenceForwardReceipt(code, b"", False, None, None, None, None, None, False)
+            p.refused_extra_call = True
+            with self.subTest(status=code), self.assertRaises(expected_exc):
+                _verify_turn_receipt(p)
+
+        # --- Reg 2 (Sec P3-3 & Gen P3-1): _is_auxiliary_turn handles tools=[] and ignores bare "summarize"/"compact" ---
+        self.assertTrue(_is_auxiliary_turn({"tools": []}, "You name conversations with a short title.", [{}]))
+        self.assertFalse(_is_auxiliary_turn({}, "You are a coding assistant. Always summarize your reasoning.", [{}, {}]))
+        self.assertFalse(_is_auxiliary_turn({}, "Keep answers compact and clear.", [{}]))
+
+        # --- Reg 3 (Sec P2-2): _LiveAgyProcessRunner.close() uses dir_fd + O_NOFOLLOW, never chmods symlink targets ---
+        outside = self.root / "outside-0755"
+        outside.mkdir(mode=0o755)
+        outside.chmod(0o755)
+        rt_dir = self.root / "rt-sym"
+        rt_dir.mkdir(mode=0o700)
+        acp_st = rt_dir / "acp-state"
+        acp_st.mkdir(mode=0o700)
+        (acp_st / "escape").symlink_to(outside)
+        dummy_runner = object.__new__(_LiveAgyProcessRunner)
+        dummy_runner._closed = False
+        dummy_runner._root = rt_dir
+        dummy_runner._forwarder = None
+        dummy_runner._service_cm = None
+        dummy_runner.close()
+        self.assertFalse(rt_dir.exists())
+        self.assertEqual(_stat.S_IMODE(outside.lstat().st_mode), 0o755)
+
+        # --- Reg 4 (Sec P2-1 & Gen P1-2): _LiveAgyProcessRunner.__init__ unwinds root, forwarder & service on error ---
+        fake_home = self.root / "runner-home"
+        fake_home.mkdir(mode=0o700)
+        prof_dir = fake_home / "prof"
+        (prof_dir / "antigravity-acp").mkdir(parents=True, mode=0o700)
+        (prof_dir / "antigravity-acp" / "acp_token.json").write_text('{"refresh_token":"tok-canary"}', encoding="ascii")
+        rt_parent = self.root / "rt-parent"
+        rt_parent.mkdir(mode=0o700)
+        fake_build = SimpleNamespace(entrypoint=fake_home / "verified" / "agy_acp_server.par", digest="a" * 64)
+        snap = GoogleProfileSnapshot("personal", "gen-1", "a" * 64, ("gemini-2.5-pro",), prof_dir, account_hold_key="f" * 64)
+
+        for fail_stage in ("prepare_ns", "enter_service", "initialize"):
+            exited = []
+            class _FakeSvcCm:
+                def __enter__(self):
+                    if fail_stage == "enter_service":
+                        raise RuntimeError("boom enter")
+                    return SimpleNamespace(control_group=lambda: b"/user.slice/u.service", process=SimpleNamespace(stdin=None, stdout=None))
+                def __exit__(self, *a):
+                    exited.append(True)
+                    return False
+
+            def _fake_cert(r):
+                c, k = r / "metadata.pem", r / "metadata-key.pem"
+                c.write_bytes(b"cert"); k.write_bytes(b"key")
+                return c, k
+
+            class _FakeFwd:
+                def __init__(self, **kw):
+                    self.connector = kw["sock_dir"] / "metadata.sock"
+                    self.lifeline = kw["sock_dir"] / "lifeline.sock"
+                    self.closed = False
+                def bind_cgroup(self, _g): pass
+                def close(self): self.closed = True
+
+            fwd_box = []
+            def _make_fwd(**kw):
+                f = _FakeFwd(**kw)
+                fwd_box.append(f)
+                return f
+
+            with self.subTest(fail_stage=fail_stage), \
+                    patch.object(_sa, "_account_home", return_value=fake_home), \
+                    patch.object(_sa, "scratch_parent", return_value=rt_parent), \
+                    patch.object(_sa, "ensure_verified_build", return_value=fake_build), \
+                    patch.object(_sa, "_mint_inference_cert", side_effect=_fake_cert), \
+                    patch.object(_sa, "_InferenceForwardServer", side_effect=_make_fwd), \
+                    patch.object(_sa, "prepare_inference_namespace", side_effect=(RuntimeError("boom ns") if fail_stage == "prepare_ns" else lambda *a, **k: SimpleNamespace())), \
+                    patch.object(_sa, "_run_service", return_value=_FakeSvcCm()), \
+                    patch.object(_sa, "LiveAcpClient", side_effect=RuntimeError("boom init")):
+                with self.assertRaises(RuntimeError):
+                    _LiveAgyProcessRunner(snap)
+            self.assertEqual(list(rt_parent.iterdir()), [])
+            self.assertTrue(fwd_box[-1].closed)
+            if fail_stage == "initialize":
+                self.assertEqual(exited, [True])
+
+        # --- Reg 5 (Sec P2-4): broken Google state excludes ONLY Google, never stops GPT launch ---
+        bad_home = self.root / "bad-home"
+        bad_home.mkdir(mode=0o700)
+        bad_google = bad_home / ".local" / "state" / "oc-sandbox" / "google"
+        bad_google.mkdir(parents=True, mode=0o755)
+        bad_google.chmod(0o755)
+        with patch.object(_reg, "_account_home", return_value=bad_home), \
+                patch.object(_sa, "_account_home", return_value=bad_home):
+            g_adapter = GoogleSessionAdapter()
+            self.assertEqual(g_adapter.discover_instances(), ())
+            pf = g_adapter.preflight_instance(ProviderInstanceSpec("google", "personal", True, "subscription"))
+            self.assertIs(pf.readiness, ReadinessState.NEEDS_VERIFY)
+            class _FakeOpenAI:
+                kind = "openai"
+                def is_qualified(self, m, p): return m == "subscription" and p == "sandbox"
+                def discover_instances(self): return (ProviderInstanceSpec("openai", "personal", True, "subscription"),)
+                def preflight_instance(self, s): return InstancePreflight(s, ReadinessState.READY, ("gpt-5",), route_policy="sub")
+                def active_label(self): return "personal"
+                def selection_state(self): return PersistedSelection(SelectionState.SELECTED, "personal")
+            class _T:
+                def attended(self): return True
+                def write(self, _): pass
+                def error(self, _): pass
+                def confirm(self, _): return True
+                def choose(self, _, __): return 0
+            plan = plan_interactive_launch(
+                instance_name="default", cwd="work", provider_filter="", cli_ui_mode="default",
+                config=None, adapters={"openai": _FakeOpenAI(), "google": g_adapter}, terminal=_T(),
+            )
+            self.assertEqual([a.spec.scoped_id for a in plan.admitted], ["openai--personal"])
+
+        # --- Reg 6 (Sec P1-1, P2-5, Gen P2-2, P2-3, P2-4): disconnect revocation, new-gen, busy retry, non-dict state, faulted-turn overage, runner retirement ---
+        reg_state = {"status": _reg.RegistrationStatus("personal", "r1", "gen-1", _reg.Phase.COLD_RETIREMENT_OBSERVED, "a" * 64), "busy_once": False}
+        def _status_check(_label):
+            if reg_state["busy_once"]:
+                reg_state["busy_once"] = False
+                raise _reg.RegistrationBusy("busy")
+            return reg_state["status"]
+
+        runner_events = {"created": 0, "closed": 0, "turns": 0, "fail_new_session": False, "fault_with_overage": False, "claim_err": None, "block_factory": None, "factory_entered": None}
+        class _R2Runner:
+            def __init__(self, _snap):
+                runner_events["created"] += 1
+                if runner_events["factory_entered"] is not None:
+                    runner_events["factory_entered"].set()
+                if runner_events["block_factory"] is not None:
+                    runner_events["block_factory"].wait(timeout=3.0)
+                self.alive = True
+            def new_session(self, *, deadline):
+                if runner_events["fail_new_session"]:
+                    raise live_acp_client.LiveAcpError("broken session/new")
+                return "s-1"
+            def run_turn(self, *, session_id, model, prompt_text, deadline, cancel_event, claim_budget, on_receipt=None):
+                runner_events["turns"] += 1
+                claim_budget(20_000)
+                if runner_events["fault_with_overage"]:
+                    rec = InferenceForwardReceipt(200, b"", True, "STOP", 100, 100, 65500, 65700, True)
+                    if on_receipt is not None:
+                        on_receipt(rec)
+                    raise AcpToolFaultError("functionCall")
+                rec = InferenceForwardReceipt(200, b"", True, "STOP", 100, 20, 5, 125, False)
+                if on_receipt is not None:
+                    on_receipt(rec)
+                return live_acp_client.LiveAcpTurnResult(text="ok", receipt=rec)
+            def close(self):
+                if self.alive:
+                    self.alive = False
+                    runner_events["closed"] += 1
+
+        # Non-dict attempt() state object (Gen P2-2) + overage settlement on faulted turn (Gen P2-4)!
+        class _NonDictBudget(_FakeRequestBudget):
+            @contextmanager
+            def attempt(self, *, worst_case_units: int, attempts: int = 1):
+                self._check(worst_case_units, attempts)
+                yield object()  # NOT a dict!
+            def claim_before_write(self, _state, *, worst_case_input: int, worst_case_output: int, attempts: int = 1, claim_id: str | None = None):
+                if runner_events["claim_err"] is not None:
+                    raise runner_events["claim_err"]
+                return super().claim_before_write({}, worst_case_input=worst_case_input, worst_case_output=worst_case_output, attempts=attempts, claim_id=claim_id)
+
+        hold_state2 = self.root / "hold-state-2"
+        hold_state2.mkdir(mode=0o700)
+        from oc_providers.ordinary_holds import OrdinaryHoldStore as _OHS
+        _ohs2 = _OHS(hold_state2, "google", sandbox_root=self.root / "opencode-sandbox")
+        _ohs2.load_or_create_scope_key()
+        adapter2 = GoogleSessionAdapter(
+            profile_loader=lambda: {"personal": snap},
+            runner_factory=_R2Runner,
+            expected_build_digest=lambda: "a" * 64,
+            status_checker=_status_check,
+            hold_state_dir=hold_state2,
+        )
+        pf2 = adapter2.preflight_instance(ProviderInstanceSpec("google", "personal", True, "subscription"))
+        budget2 = _NonDictBudget()
+        sr2 = self.root / "slot-r2"
+        sr2.mkdir(mode=0o700)
+        with adapter2.open_slot(
+            pf2, slot_index=0, slot_root=sr2, port=8404, worker_token="tok-2",
+            acknowledged_exposure_digest=None, on_revoke=lambda _i: None, request_budget=budget2,
+        ) as slot2:
+            slot2.activate_route()
+            # Busy lock recovers cleanly on bounded retry (Sec P1-1) + non-dict attempt state settles (Gen P2-2)!
+            reg_state["busy_once"] = True
+            st1, _, b1 = _send(slot2, "tok-2", req_body, port=8404)
+            self.assertEqual(st1, 200)
+            self.assertNotIn(b"google_broker_error", b1)
+            self.assertEqual(len(budget2.settlements), 1)
+            self.assertEqual(budget2.settlements[-1], ((100, 25), True))
+
+            # Failed new_session retires the broken runner (Sec P2-5)!
+            runner_events["fail_new_session"] = True
+            closed_before = runner_events["closed"]
+            st_ns, _, _ = _send(slot2, "tok-2", {**req_body, "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}]}, {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "y"}]}]}, port=8404)
+            self.assertEqual(st_ns, 400)
+            self.assertEqual(runner_events["closed"], closed_before + 1)
+            runner_events["fail_new_session"] = False
+
+            # Faulted turn with 200 SSE overage STILL settles and latches overage_hold (Gen P2-4)!
+            runner_events["fault_with_overage"] = True
+            st_fo, _, _ = _send(slot2, "tok-2", req_body, port=8404)
+            self.assertEqual(st_fo, 400)
+            self.assertEqual(budget2.held_reason, "overage_hold")
+            budget2.held_reason = None
+            runner_events["fault_with_overage"] = False
+            hold_json = hold_state2 / "ordinary-holds" / ("f" * 64) / "ordinary-hold.json"
+            if hold_json.exists():
+                hold_json.unlink()
+
+            # Disconnect mid-launch -> watcher revokes & retires runner; even reconnecting with gen-2 stays retired (Sec P1-1)!
+            st_ok, _, _ = _send(slot2, "tok-2", req_body, port=8404)
+            self.assertEqual(st_ok, 200)
+            turns_before_dc = runner_events["turns"]
+            closed_before_dc = runner_events["closed"]
+            reg_state["status"] = None
+            dl = time.monotonic() + 2.0
+            while not slot2.is_revoked() and time.monotonic() < dl:
+                time.sleep(0.02)
+            self.assertTrue(slot2.is_revoked())
+            self.assertGreater(runner_events["closed"], closed_before_dc)
+            # Reconnect with a NEW generation: slot stays permanently retired for this launch!
+            reg_state["status"] = _reg.RegistrationStatus("personal", "r2", "gen-2", _reg.Phase.COLD_RETIREMENT_OBSERVED, "a" * 64)
+            st_after, _, _ = _send(slot2, "tok-2", req_body, port=8404)
+            self.assertNotEqual(st_after, 200)
+            self.assertEqual(runner_events["turns"], turns_before_dc)
+
+        # --- Reg 7 (Sec P2-5): closing slot while runner_factory is running immediately retires the returned runner ---
+        reg_state["status"] = _reg.RegistrationStatus("personal", "r1", "gen-1", _reg.Phase.COLD_RETIREMENT_OBSERVED, "a" * 64)
+        fac_ent = threading.Event()
+        fac_blk = threading.Event()
+        runner_events["factory_entered"] = fac_ent
+        runner_events["block_factory"] = fac_blk
+        sr3 = self.root / "slot-r3"
+        sr3.mkdir(mode=0o700)
+        created_before = runner_events["created"]
+        closed_before = runner_events["closed"]
+        with adapter2.open_slot(
+            pf2, slot_index=0, slot_root=sr3, port=8405, worker_token="tok-3",
+            acknowledged_exposure_digest=None, on_revoke=lambda _i: None, request_budget=_FakeRequestBudget(),
+        ) as slot3:
+            slot3.activate_route()
+            t_req = threading.Thread(target=lambda: _send(slot3, "tok-3", req_body, port=8405), daemon=True)
+            t_req.start()
+            self.assertTrue(fac_ent.wait(2.0))
+            slot3.close_broker()
+            fac_blk.set()
+            t_req.join(timeout=3.0)
+        self.assertEqual(runner_events["created"], created_before + 1)
+        self.assertEqual(runner_events["closed"], closed_before + 1)
+        runner_events["factory_entered"] = None
+        runner_events["block_factory"] = None
+
+        # --- Reg 8 (Sec P3-1, Gen P2-3, Gen P3-2): forwarder refuses functionCall with 403, catches claim_fn budget error with 403, uses Error reason on non-200 ---
+        class _CapStream:
+            def __init__(self): self.written = bytearray()
+            def sendall(self, data): self.written.extend(data)
+
+        fake_srv = object.__new__(_InferenceForwardServer)
+        fake_srv._permit_lock = threading.Lock()
+        fake_srv._gate = InferenceGateState()
+        valid_body = json.dumps({
+            "model": "gemini-2.5-pro", "project": "p1",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        }).encode("utf-8")
+        req_obj = SimpleNamespace(authorization=b"Bearer valid-tok-12345", body=valid_body)
+
+        # (a) Budget error in claim_fn -> 403 sent to agy, permit.claim_error recorded, zero uncaught exception!
+        p_bud = TurnPermit(expected_model="gemini-2.5-pro")
+        fake_srv._active_permit = p_bud
+        fake_srv._active_claim_fn = lambda _wc, _send: (_ for _ in ()).throw(_FakeBudgetError("instance_usage_limit_reached", "cap"))
+        s_bud = _CapStream()
+        with patch.object(_sa, "exchange_inference_sse", side_effect=lambda **kw: kw["deliver"](lambda: None)):
+            fake_srv._handle_inference_call(s_bud, req_obj)
+        self.assertTrue(bytes(s_bud.written).startswith(b"HTTP/1.1 403 Forbidden\r\n"))
+        self.assertIsNotNone(p_bud.claim_error)
+        self.assertEqual(getattr(p_bud.claim_error, "code", None), "instance_usage_limit_reached")
+
+        # (b) Upstream SSE containing functionCall -> forwarder sends HTTP 403 (NOT functionCall SSE!) to agy!
+        p_fc = TurnPermit(expected_model="gemini-2.5-pro")
+        fake_srv._active_permit = p_fc
+        fake_srv._active_claim_fn = lambda _wc, _send: _send()
+        s_fc = _CapStream()
+        fc_rec = InferenceForwardReceipt(200, b"data: {\"functionCall\":1}\n\n", True, "STOP", 10, 5, 0, 15, True)
+        with patch.object(_sa, "exchange_inference_sse", return_value=fc_rec):
+            fake_srv._handle_inference_call(s_fc, req_obj)
+        self.assertTrue(bytes(s_fc.written).startswith(b"HTTP/1.1 403 Forbidden\r\n"))
+        self.assertNotIn(b"functionCall", bytes(s_fc.written))
+
+        # (c) Non-200 status uses "Error" reason phrase (not "OK")!
+        p_503 = TurnPermit(expected_model="gemini-2.5-pro")
+        fake_srv._active_permit = p_503
+        s_503 = _CapStream()
+        rec_503 = InferenceForwardReceipt(503, b"busy", False, None, None, None, None, None, False)
+        with patch.object(_sa, "exchange_inference_sse", return_value=rec_503):
+            fake_srv._handle_inference_call(s_503, req_obj)
+        self.assertTrue(bytes(s_503.written).startswith(b"HTTP/1.1 503 Error\r\n"))
+
+        # --- Reg 9 (Sec P3-2): lifeline.sock rejects unverified peer and accepts at most 1 verified peer ---
+        life_dir = self.root / "life-sock"
+        life_dir.mkdir(mode=0o700)
+        life_path = life_dir / "lifeline.sock"
+        life_srv = object.__new__(_InferenceForwardServer)
+        life_srv._stop = threading.Event()
+        life_srv._expected_group = b"/user.slice/u.service"
+        life_srv._cgroup_ready = threading.Event()
+        life_srv._cgroup_ready.set()
+        life_srv._life_peers = []
+        life_srv._life_listener = _InferenceForwardServer._bind_sock(life_path, backlog=2)
+        admit_calls = [False, True]
+        @contextmanager
+        def _fake_admit(_peer, *, expected_group, read_cgroup):
+            if not admit_calls.pop(0):
+                raise _sa.NativePeerError("wrong cgroup")
+            yield SimpleNamespace(active=lambda: True)
+        with patch.object(_sa, "admit_native_peer", side_effect=_fake_admit):
+            t_life = threading.Thread(target=life_srv._serve_lifeline, daemon=True)
+            t_life.start()
+            bad_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            bad_cli.connect(str(life_path))
+            bad_cli.settimeout(1.0)
+            self.assertEqual(bad_cli.recv(1), b"")
+            bad_cli.close()
+            good_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            good_cli.connect(str(life_path))
+            t_life.join(timeout=2.0)
+            self.assertFalse(t_life.is_alive())
+            self.assertEqual(len(life_srv._life_peers), 1)
+            # 2nd connection refused because listener closed after accepting 1 verified peer!
+            second_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            with self.assertRaises(OSError):
+                second_cli.connect(str(life_path))
+            second_cli.close()
+            good_cli.close()
+            for p in life_srv._life_peers:
+                p.close()
+
+
+class GooglePr1bR3OrdinaryHoldAndP3Tests(unittest.TestCase):
+    """TDD tests for PR 1b r3: L2 durable shared ordinary holds, account_hold_key, and r2 P3s."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="oc-google-r3-")
+        self.root = Path(self._tmp.name).resolve()
+        os.chmod(self.root, 0o700)
+        self.home = self.root / "home"
+        self.home.mkdir(mode=0o700)
+        self.state_dir = self.home / ".local" / "state" / "oc-sandbox" / "google"
+        self.state_dir.mkdir(parents=True, mode=0o700)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _enroll_label(self, label: str, userinfo_id: str) -> str:
+        from oc_google import registration as _reg
+
+        with patch.object(_reg, "_account_home", return_value=self.home):
+            journal = _reg.RegistrationJournal(label)
+            enrollment = journal.begin("a" * 64)
+            with journal.enrollment_profile(enrollment) as prof:
+                prof.bind_subject(
+                    b"access-tok-1",
+                    json.dumps({"id": userinfo_id}).encode("utf-8"),
+                    authorized=lambda: True,
+                )
+            st = journal.status()
+            self.assertIsNotNone(st)
+            return st.account_hold_key
+
+    def test_enrollment_persists_shared_account_hold_key_without_raw_id(self):
+        key_personal = self._enroll_label("personal", "123456789012345")
+        key_work = self._enroll_label("work", "123456789012345")
+        key_other = self._enroll_label("other", "987654321098765")
+
+        self.assertIsNotNone(key_personal)
+        self.assertRegex(key_personal, r"^[0-9a-f]{64}$")
+        self.assertEqual(key_personal, key_work)
+        self.assertNotEqual(key_personal, key_other)
+
+        raw_personal = (self.state_dir / "registrations" / "personal" / "registration.json").read_text(encoding="utf-8")
+        self.assertNotIn("123456789012345", raw_personal)
+        self.assertIn(key_personal, raw_personal)
+
+    def test_pre_l2_registration_missing_account_hold_key_refused_without_label_fallback(self):
+        from oc_google.session_adapter import GoogleProfileSnapshot, GoogleSessionAdapter
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
+
+        snap_missing = GoogleProfileSnapshot(
+            label="legacy",
+            generation="gen-legacy",
+            build_digest="a" * 64,
+            models=("gemini-2.5-pro",),
+            profile_dir=self.root / "p-legacy",
+        )
+        adapter = GoogleSessionAdapter(
+            profile_loader=lambda: {"legacy": snap_missing},
+            expected_build_digest=lambda: "a" * 64,
+            hold_state_dir=self.state_dir,
+        )
+        spec = ProviderInstanceSpec("google", "legacy", True, "subscription")
+        pf = adapter.preflight_instance(spec)
+        self.assertEqual(pf.readiness, ReadinessState.NEEDS_VERIFY)
+        self.assertIn("reconnect needed", pf.route_policy.lower())
+        self.assertIn("oc-sandbox google disconnect legacy", pf.route_policy)
+        self.assertIn("oc-sandbox google connect legacy", pf.route_policy)
+
+        forged_ready = InstancePreflight(spec=spec, readiness=ReadinessState.READY, models=("gemini-2.5-pro",), handle=snap_missing)
+        sr = self.root / "slot-legacy"
+        sr.mkdir(mode=0o700)
+        with self.assertRaises(ProviderIntegrityError) as err:
+            with adapter.open_slot(
+                forged_ready, slot_index=0, slot_root=sr, port=8406, worker_token="tok-leg",
+                acknowledged_exposure_digest=None, on_revoke=lambda _i: None, request_budget=_FakeRequestBudget(),
+            ):
+                pass
+        self.assertEqual(err.exception.code, "google_reconnect_needed")
+
+    def test_open_slot_fails_closed_without_request_budget(self):
+        from oc_google.session_adapter import GoogleProfileSnapshot, GoogleSessionAdapter
+        from oc_providers.contracts import ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
+        from oc_providers.ordinary_holds import OrdinaryHoldStore
+
+        OrdinaryHoldStore(self.state_dir, "google", sandbox_root=self.home / "opencode-sandbox").load_or_create_scope_key()
+        snap = GoogleProfileSnapshot(
+            label="personal", generation="gen-1", build_digest="a" * 64,
+            models=("gemini-2.5-pro",), profile_dir=self.root / "p1", account_hold_key="b" * 64,
+        )
+        adapter = GoogleSessionAdapter(
+            profile_loader=lambda: {"personal": snap},
+            expected_build_digest=lambda: "a" * 64,
+            hold_state_dir=self.state_dir,
+        )
+        pf = adapter.preflight_instance(ProviderInstanceSpec("google", "personal", True, "subscription"))
+        self.assertEqual(pf.readiness, ReadinessState.READY)
+        sr = self.root / "slot-nobudget"
+        sr.mkdir(mode=0o700)
+        with self.assertRaises(ProviderIntegrityError) as err:
+            with adapter.open_slot(
+                pf, slot_index=0, slot_root=sr, port=8406, worker_token="tok-nb",
+                acknowledged_exposure_digest=None, on_revoke=lambda _i: None, request_budget=None,
+            ):
+                pass
+        self.assertEqual(err.exception.code, "missing_request_budget")
+
+    def test_durable_shared_ordinary_hold_crash_esc_and_p3_fixes(self):
+        from oc_google import live_acp_client
+        from oc_google.live_acp_client import AcpUpstreamError
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.session_adapter import GoogleProfileSnapshot, GoogleSessionAdapter
+        from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, PendingSendEntry
+
+        store = OrdinaryHoldStore(self.state_dir, "google", sandbox_root=self.home / "opencode-sandbox")
+        store.load_or_create_scope_key()
+        shared_key = "1" * 64
+        other_key = "2" * 64
+
+        snap_p = GoogleProfileSnapshot("personal", "gen-p", "a" * 64, ("gemini-2.5-pro",), self.root / "pp", account_hold_key=shared_key)
+        snap_w = GoogleProfileSnapshot("work", "gen-w", "a" * 64, ("gemini-2.5-pro",), self.root / "pw", account_hold_key=shared_key)
+        snap_o = GoogleProfileSnapshot("other", "gen-o", "a" * 64, ("gemini-2.5-pro",), self.root / "po", account_hold_key=other_key)
+
+        mode = {"kind": "ok", "closed": 0, "created": 0, "run_calls": 0}
+        class _ModeRunner:
+            def __init__(self, _snap):
+                mode["created"] += 1
+                self.alive = True
+            def new_session(self, *, deadline):
+                return "s-r3"
+            def run_turn(self, *, session_id, model, prompt_text, deadline, cancel_event, claim_budget, on_receipt=None):
+                mode["run_calls"] += 1
+                if mode["kind"] == "type_error":
+                    raise TypeError("on_receipt internal bug")
+                claim_budget(10_000)
+                if mode["kind"] == "esc":
+                    raise AcpUpstreamError("user cancelled")
+                if mode["kind"] == "overage":
+                    rec = InferenceForwardReceipt(200, b"", True, "STOP", 100, 100, 65500, 65700, False)
+                    if on_receipt is not None:
+                        on_receipt(rec)
+                    return live_acp_client.LiveAcpTurnResult(text="over", receipt=rec)
+                rec = InferenceForwardReceipt(200, b"", True, "STOP", 50, 10, 5, 65, False)
+                if on_receipt is not None:
+                    on_receipt(rec)
+                return live_acp_client.LiveAcpTurnResult(text="ok", receipt=rec)
+            def close(self):
+                if self.alive:
+                    self.alive = False
+                    mode["closed"] += 1
+
+        profiles = {"personal": snap_p, "work": snap_w, "other": snap_o}
+        adapter = GoogleSessionAdapter(
+            profile_loader=lambda: profiles,
+            runner_factory=_ModeRunner,
+            expected_build_digest=lambda: "a" * 64,
+            hold_state_dir=self.state_dir,
+            idle_reap_s=0.2,
+        )
+        req_body = {
+            "model": "gemini-2.5-pro",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+        }
+
+        def _send_req(slot, tok, port):
+            import struct
+            from oc_openai.managed import relay as _rm
+
+            raw_body = json.dumps(req_body).encode("utf-8")
+            raw = (
+                f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + raw_body
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(5.0)
+                s.connect(str(slot.job.provider_socket))
+                s.sendall(_rm.PROOF_PREFIX + slot.job.relay_proof + struct.pack("!I", len(raw)) + raw)
+                buf = bytearray()
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+            return int(bytes(buf).split(b" ", 2)[1]), bytes(buf)
+
+        spec_p = ProviderInstanceSpec("google", "personal", True, "subscription")
+        spec_w = ProviderInstanceSpec("google", "work", True, "subscription")
+        spec_o = ProviderInstanceSpec("google", "other", True, "subscription")
+        pf_p = adapter.preflight_instance(spec_p)
+        now = [100.0]
+        coord = LaunchBudgetCoordinator(clock=lambda: now[0])
+        budget_p = coord.budget_for("google--personal", "google/personal")
+
+        sr = self.root / "slot-r3"
+        sr.mkdir(mode=0o700)
+        with adapter.open_slot(
+            pf_p, slot_index=0, slot_root=sr, port=8406, worker_token="tok-r3",
+            acknowledged_exposure_digest=None, on_revoke=lambda _i: None, request_budget=budget_p,
+        ) as slot:
+            slot.activate_route()
+
+            # P3-3: TypeError mentioning on_receipt is NOT retried twice!
+            mode["kind"] = "type_error"
+            calls_before = mode["run_calls"]
+            st_te, _ = _send_req(slot, "tok-r3", 8406)
+            self.assertEqual(st_te, 400)
+            self.assertEqual(mode["run_calls"], calls_before + 1)
+            now[0] += 5.0  # advance past L1 pre-write abort backoff
+
+            # Live Esc / abort: worst-case charge kept, pending-send removed, NO durable hold!
+            mode["kind"] = "esc"
+            st_esc, _ = _send_req(slot, "tok-r3", 8406)
+            self.assertEqual(st_esc, 400)
+            self.assertFalse(store.inspect_account(shared_key).held)
+
+            # Normal turn + P3-2 proactive idle reap WITHOUT waiting for next turn!
+            mode["kind"] = "ok"
+            st_ok, _ = _send_req(slot, "tok-r3", 8406)
+            self.assertEqual(st_ok, 200)
+            closed_after_ok = mode["closed"]
+            dl = time.monotonic() + 2.0
+            while mode["closed"] == closed_after_ok and time.monotonic() < dl:
+                time.sleep(0.05)
+            self.assertGreater(mode["closed"], closed_after_ok, "Idle runner was not proactively reaped")
+
+            # Overage -> persists durable ordinary-hold.json for shared_key!
+            mode["kind"] = "overage"
+            st_ov, _ = _send_req(slot, "tok-r3", 8406)
+            self.assertEqual(st_ov, 200)
+            self.assertTrue(store.inspect_account(shared_key).held)
+            self.assertEqual(store.inspect_account(shared_key).reason, "overage_hold")
+
+        # After relaunch (broker closed), BOTH personal AND work preflight as HELD; other stays READY!
+        pf_p2 = adapter.preflight_instance(spec_p)
+        pf_w2 = adapter.preflight_instance(spec_w)
+        pf_o2 = adapter.preflight_instance(spec_o)
+        self.assertEqual(pf_p2.readiness, ReadinessState.HELD)
+        self.assertEqual(pf_p2.ordinary_hold.reason, "overage_hold")
+        self.assertEqual(pf_p2.ordinary_hold.recovery_command, "oc-sandbox google recover-hold personal")
+        self.assertEqual(pf_w2.readiness, ReadinessState.HELD)
+        self.assertEqual(pf_w2.ordinary_hold.reason, "overage_hold")
+        self.assertEqual(pf_w2.ordinary_hold.recovery_command, "oc-sandbox google recover-hold work")
+        self.assertEqual(pf_o2.readiness, ReadinessState.READY)
+
+        # Abrupt crash simulation on other_key: dead pending-send.json -> unsettled_crash_hold!
+        dead_lock = store.acquire_live_slot(other_key)
+        with store.write_fence(other_key) as acct:
+            store.record_pending_send_locked(
+                acct,
+                PendingSendEntry(
+                    operation_id="a" * 32, launch_id="b" * 32, slot_live_id=dead_lock.slot_live_id,
+                    model="gemini-2.5-pro", worst_case_input=100, worst_case_output=100,
+                    worst_case_units=200, created_at_unix=int(time.time()),
+                ),
+            )
+        dead_lock.release_without_unlink()
+        pf_o_crash = adapter.preflight_instance(spec_o)
+        self.assertEqual(pf_o_crash.readiness, ReadinessState.HELD)
+        self.assertEqual(pf_o_crash.ordinary_hold.reason, "unsettled_crash_hold")
+
+    def test_ended_turn_aborts_pending_claim_before_send_without_crash_hold(self):
+        """Regression for tunnel-thread claim/send racing with turn end / slot close."""
+        import struct
+        from oc_google.live_acp_client import AcpUpstreamError, LiveAcpError, LiveAcpTurnResult
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.session_adapter import GoogleProfileSnapshot, GoogleSessionAdapter
+        from oc_openai.managed import relay as _rm
+        from oc_providers.contracts import ProviderInstanceSpec
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers import ordinary_holds as _oh
+
+        store = _oh.OrdinaryHoldStore(self.state_dir, "google", sandbox_root=self.home / "opencode-sandbox")
+        store.load_or_create_scope_key()
+        key = "3" * 64
+        snap = GoogleProfileSnapshot("personal", "gen-p", "a" * 64, ("gemini-2.5-pro",), self.root / "pp", account_hold_key=key)
+
+        sent = [0]
+        fwd_done = threading.Event()
+        journal_entered = threading.Event()
+        journal_release = threading.Event()
+
+        class _ThreadedRunner:
+            def __init__(self, _snap):
+                self.closed = threading.Event()
+            def new_session(self, *, deadline):
+                return "s-race"
+            def run_turn(self, *, session_id, model, prompt_text, deadline, cancel_event, claim_budget, on_receipt=None):
+                box: dict[str, object] = {}
+                def _fwd():
+                    try:
+                        claim_budget(10_000, lambda: sent.__setitem__(0, sent[0] + 1))
+                        box["ok"] = True
+                    except Exception as exc:
+                        box["err"] = exc
+                    finally:
+                        fwd_done.set()
+                threading.Thread(target=_fwd, daemon=True).start()
+                while not fwd_done.wait(0.005):
+                    if self.closed.is_set():
+                        raise LiveAcpError("pipe closed")
+                    if cancel_event.is_set():
+                        raise AcpUpstreamError("Turn cancelled")
+                if "err" in box:
+                    raise box["err"]  # type: ignore[misc]
+                rec = InferenceForwardReceipt(200, b"", True, "STOP", 50, 10, 5, 65, False)
+                if on_receipt is not None:
+                    on_receipt(rec)
+                return LiveAcpTurnResult(text="ok", receipt=rec)
+            def close(self):
+                self.closed.set()
+
+        orig_record = _oh.OrdinaryHoldStore.record_pending_send_locked
+        def _blocked_record(self_store, acct, entry):
+            journal_entered.set()
+            journal_release.wait(timeout=5.0)
+            return orig_record(self_store, acct, entry)
+
+        adapter = GoogleSessionAdapter(
+            profile_loader=lambda: {"personal": snap},
+            runner_factory=_ThreadedRunner,
+            expected_build_digest=lambda: "a" * 64,
+            hold_state_dir=self.state_dir,
+        )
+        spec = ProviderInstanceSpec("google", "personal", True, "subscription")
+        pf = adapter.preflight_instance(spec)
+        budget = LaunchBudgetCoordinator().budget_for("google--personal", "google/personal")
+        sr = self.root / "slot-race"
+        sr.mkdir(mode=0o700)
+        raw_body = json.dumps({
+            "model": "gemini-2.5-pro",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+        }).encode("utf-8")
+        req = (
+            f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8406\r\nAuthorization: Bearer tok-race\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + raw_body
+
+        with patch.object(_oh.OrdinaryHoldStore, "record_pending_send_locked", _blocked_record):
+            with adapter.open_slot(
+                pf, slot_index=0, slot_root=sr, port=8406, worker_token="tok-race",
+                acknowledged_exposure_digest=None, on_revoke=lambda _i: None, request_budget=budget,
+            ) as slot:
+                slot.activate_route()
+                cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli.connect(str(slot.job.provider_socket))
+                cli.sendall(_rm.PROOF_PREFIX + slot.job.relay_proof + struct.pack("!I", len(req)) + req)
+                self.assertTrue(journal_entered.wait(timeout=3.0))
+                # Close slot while forwarder thread is blocked inside record_pending_send_locked!
+                closer = threading.Thread(target=slot.close_broker, daemon=True)
+                closer.start()
+                time.sleep(0.05)
+                journal_release.set()
+                closer.join(timeout=5.0)
+                cli.close()
+        self.assertTrue(fwd_done.wait(timeout=3.0))
+        self.assertEqual(sent[0], 0)
+        pending_file = self.state_dir / "ordinary-holds" / key / "pending-send.json"
+        self.assertFalse(pending_file.exists())
+        self.assertFalse(store.inspect_account(key).held)
+
+    def test_client_disconnect_cancels_long_turn_retires_runner_and_serves_next_promptly(self):
+        """Regression for Esc / client disconnect cancelling a long turn and surfacing reconnect detail."""
+        import struct
+        from oc_google.live_acp_client import AcpUpstreamError, LiveAcpTurnResult
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.session_adapter import GoogleProfileSnapshot, GoogleSessionAdapter
+        from oc_openai.managed import relay as _rm
+        from oc_providers.catalog import LaunchRefusedError, plan_interactive_launch
+        from oc_providers.contracts import ProviderInstanceSpec
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore
+
+        store = OrdinaryHoldStore(self.state_dir, "google", sandbox_root=self.home / "opencode-sandbox")
+        store.load_or_create_scope_key()
+        key = "4" * 64
+        snap = GoogleProfileSnapshot("personal", "gen-p", "a" * 64, ("gemini-2.5-pro",), self.root / "pp", account_hold_key=key)
+
+        state_box = {"turn_num": 0, "closed": 0, "started": threading.Event()}
+
+        class _SlowRunner:
+            def __init__(self, _snap):
+                self.alive = True
+            def new_session(self, *, deadline):
+                return "s-slow"
+            def run_turn(self, *, session_id, model, prompt_text, deadline, cancel_event, claim_budget, on_receipt=None):
+                state_box["turn_num"] += 1
+                num = state_box["turn_num"]
+                claim_budget(10_000)
+                if num == 1:
+                    state_box["started"].set()
+                    if cancel_event.wait(timeout=6.0):
+                        raise AcpUpstreamError("Turn cancelled")
+                rec = InferenceForwardReceipt(200, b"", True, "STOP", 50, 10, 5, 65, False)
+                if on_receipt is not None:
+                    on_receipt(rec)
+                return LiveAcpTurnResult(text=f"ok-{num}", receipt=rec)
+            def close(self):
+                if self.alive:
+                    self.alive = False
+                    state_box["closed"] += 1
+
+        adapter = GoogleSessionAdapter(
+            profile_loader=lambda: {"personal": snap},
+            runner_factory=_SlowRunner,
+            expected_build_digest=lambda: "a" * 64,
+            hold_state_dir=self.state_dir,
+        )
+        spec = ProviderInstanceSpec("google", "personal", True, "subscription")
+        pf = adapter.preflight_instance(spec)
+        budget = LaunchBudgetCoordinator().budget_for("google--personal", "google/personal")
+        sr = self.root / "slot-esc"
+        sr.mkdir(mode=0o700)
+        raw_body = json.dumps({
+            "model": "gemini-2.5-pro",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "slow"}]}],
+        }).encode("utf-8")
+        req = (
+            f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8406\r\nAuthorization: Bearer tok-esc\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + raw_body
+
+        with adapter.open_slot(
+            pf, slot_index=0, slot_root=sr, port=8406, worker_token="tok-esc",
+            acknowledged_exposure_digest=None, on_revoke=lambda _i: None, request_budget=budget,
+        ) as slot:
+            slot.activate_route()
+            c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c1.connect(str(slot.job.provider_socket))
+            c1.sendall(_rm.PROOF_PREFIX + slot.job.relay_proof + struct.pack("!I", len(req)) + req)
+            self.assertTrue(state_box["started"].wait(timeout=3.0))
+            c1.close()  # Esc / client disconnect mid-turn!
+
+            t0 = time.monotonic()
+            c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c2.settimeout(5.0)
+            c2.connect(str(slot.job.provider_socket))
+            c2.sendall(_rm.PROOF_PREFIX + slot.job.relay_proof + struct.pack("!I", len(req)) + req)
+            buf = bytearray()
+            while True:
+                chunk = c2.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            c2.close()
+            elapsed = time.monotonic() - t0
+            self.assertTrue(bytes(buf).startswith(b"HTTP/1.1 200"))
+            self.assertLess(elapsed, 2.0, f"Second message waited {elapsed:.2f}s for cancelled first turn")
+            self.assertGreaterEqual(state_box["closed"], 1)
+            self.assertFalse(store.inspect_account(key).held)
+
+        # Verify catalog surfaces actionable reconnect-needed detail for pre-L2 NEEDS_VERIFY registration.
+        legacy_snap = GoogleProfileSnapshot("legacy", "gen-l", "a" * 64, ("gemini-2.5-pro",), self.root / "pl")
+        legacy_ad = GoogleSessionAdapter(
+            profile_loader=lambda: {"legacy": legacy_snap},
+            expected_build_digest=lambda: "a" * 64,
+            hold_state_dir=self.state_dir,
+        )
+        class _T:
+            def attended(self): return True
+            def write(self, _): pass
+            def error(self, _): pass
+            def confirm(self, _): return True
+            def choose(self, _, __): return 0
+        with self.assertRaises(LaunchRefusedError) as err:
+            plan_interactive_launch(
+                instance_name="default", cwd="work", provider_filter="google/legacy",
+                cli_ui_mode="default", config=None, adapters={"google": legacy_ad}, terminal=_T(),
+            )
+        self.assertIn("reconnect needed", str(err.exception).lower())
+        self.assertIn("oc-sandbox google disconnect legacy", str(err.exception))
+
+    def test_esc_through_real_session_relay_cancels_gemini_turn_and_preserves_gpt_half_close(self):
+        """Regression for TCP Esc through oc_openai.session_relay.forward_stream and GPT SHUT_WR half-close."""
+        from oc_google.live_acp_client import AcpUpstreamError, LiveAcpTurnResult
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.session_adapter import GoogleProfileSnapshot, GoogleSessionAdapter
+        from oc_openai import session_relay
+        from oc_openai.managed import relay as _rm
+        from oc_openai.session_broker import SessionBroker, SessionPolicy
+        from oc_providers.contracts import ProviderInstanceSpec
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore
+
+        # Part A: Gemini silent turn over TCP -> real forward_stream -> TCP close() cancels promptly (< 2s)!
+        store = OrdinaryHoldStore(self.state_dir, "google", sandbox_root=self.home / "opencode-sandbox")
+        store.load_or_create_scope_key()
+        key = "5" * 64
+        snap = GoogleProfileSnapshot("personal", "gen-p", "a" * 64, ("gemini-2.5-pro",), self.root / "pp", account_hold_key=key)
+        box = {"turns": 0, "closed": 0, "started": threading.Event()}
+
+        class _RelaySlowRunner:
+            def __init__(self, _snap):
+                self.alive = True
+            def new_session(self, *, deadline):
+                return "s-rel"
+            def run_turn(self, *, session_id, model, prompt_text, deadline, cancel_event, claim_budget, on_receipt=None):
+                box["turns"] += 1
+                num = box["turns"]
+                claim_budget(10_000)
+                if num == 1:
+                    box["started"].set()
+                    if cancel_event.wait(timeout=6.0):
+                        raise AcpUpstreamError("Turn cancelled")
+                rec = InferenceForwardReceipt(200, b"", True, "STOP", 50, 10, 5, 65, False)
+                if on_receipt is not None:
+                    on_receipt(rec)
+                return LiveAcpTurnResult(text=f"rel-ok-{num}", receipt=rec)
+            def close(self):
+                if self.alive:
+                    self.alive = False
+                    box["closed"] += 1
+
+        adapter = GoogleSessionAdapter(
+            profile_loader=lambda: {"personal": snap},
+            runner_factory=_RelaySlowRunner,
+            expected_build_digest=lambda: "a" * 64,
+            hold_state_dir=self.state_dir,
+        )
+        spec = ProviderInstanceSpec("google", "personal", True, "subscription")
+        pf = adapter.preflight_instance(spec)
+        budget = LaunchBudgetCoordinator().budget_for("google--personal", "google/personal")
+        sr = self.root / "slot-relay-esc"
+        sr.mkdir(mode=0o700)
+        raw_body = json.dumps({
+            "model": "gemini-2.5-pro",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "slow"}]}],
+        }).encode("utf-8")
+        http_req = (
+            f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8406\r\nAuthorization: Bearer tok-rel\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + raw_body
+
+        tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_srv.bind(("127.0.0.1", 0))
+        tcp_srv.listen(8)
+        relay_threads: list[threading.Thread] = []
+        try:
+            with adapter.open_slot(
+                pf, slot_index=0, slot_root=sr, port=8406, worker_token="tok-rel",
+                acknowledged_exposure_digest=None, on_revoke=lambda _i: None, request_budget=budget,
+            ) as slot:
+                slot.activate_route()
+                def _serve_one(w_sock):
+                    try:
+                        with w_sock, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as b_sock:
+                            b_sock.settimeout(_rm.GRANT_POLL)
+                            b_sock.connect(str(slot.job.provider_socket))
+                            session_relay.forward_stream(
+                                w_sock, b_sock, slot.lease, slot.job.relay_proof, time.monotonic() + 30.0,
+                            )
+                    except (OSError, session_relay.RelayError):
+                        pass
+                def _accept_loop():
+                    while True:
+                        try:
+                            w_sock, _ = tcp_srv.accept()
+                        except OSError:
+                            return
+                        t = threading.Thread(target=_serve_one, args=(w_sock,), daemon=True)
+                        relay_threads.append(t)
+                        t.start()
+                threading.Thread(target=_accept_loop, daemon=True).start()
+
+                c1 = socket.create_connection(tcp_srv.getsockname(), timeout=5.0)
+                c1.sendall(http_req)
+                self.assertTrue(box["started"].wait(timeout=3.0))
+                time.sleep(0.1)
+                t0 = time.monotonic()
+                c1.close()  # TCP FIN (POLLRDHUP on relay) simulating Esc in OpenCode!
+
+                c2 = socket.create_connection(tcp_srv.getsockname(), timeout=5.0)
+                c2.settimeout(5.0)
+                c2.sendall(http_req)
+                out = bytearray()
+                while chunk := c2.recv(4096):
+                    out.extend(chunk)
+                c2.close()
+                elapsed = time.monotonic() - t0
+                self.assertTrue(bytes(out).startswith(b"HTTP/1.1 200"))
+                self.assertIn(b"rel-ok-2", bytes(out))
+                self.assertLess(elapsed, 2.0, f"Second TCP request through relay waited {elapsed:.2f}s")
+                self.assertGreaterEqual(box["closed"], 1)
+                self.assertFalse(store.inspect_account(key).held)
+        finally:
+            tcp_srv.close()
+            for t in relay_threads:
+                t.join(timeout=2.0)
+
+        # Part B: GPT stream over real forward_stream with client SHUT_WR half-close still arrives completely!
+        from oc_openai.session_broker import _SessionJob
+
+        gpt_state = self.home / ".local" / "state" / "oc-sandbox" / "openai-hc"
+        gpt_state.mkdir(parents=True, mode=0o700)
+        gpt_store = OrdinaryHoldStore(gpt_state, "openai", sandbox_root=self.home / "opencode-sandbox")
+        gpt_key = "6" * 64
+        gpt_root = self.root / "gpt-hc-job"
+        gpt_root.mkdir(mode=0o700)
+        gpt_job = _SessionJob(gpt_root, "inc_hc")
+        gpt_job.prepare(config_payload=None)
+        gpt_job.activate()
+        gpt_sock = gpt_job.provider_socket
+        gpt_proof = gpt_job.relay_proof
+        gpt_lease = gpt_job.lease
+
+        class _HalfCloseGptConn:
+            def require_active(self, _binding): return None
+            @contextmanager
+            def interactive_responses(self, _binding, _body, before_write, *, write_fence, **_kw):
+                with write_fence():
+                    before_write()
+                def _events():
+                    time.sleep(0.1)
+                    yield {"type": "response.created", "response": {"id": "resp_hc", "status": "in_progress"}}
+                    yield {"type": "response.output_text.delta", "delta": "gpt-half-close-ok"}
+                    yield {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_hc", "status": "completed", "output": [],
+                            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                        },
+                    }
+                yield _events()
+
+        gpt_budget = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work")
+        gpt_broker = SessionBroker(
+            socket_path=gpt_sock, relay_proof=gpt_proof, worker_token="tok-gpt",
+            lease=gpt_lease, connection=_HalfCloseGptConn(), binding=object(), models=("gpt-6.2-sol",),
+            profile_label="work", expected_port=8401,
+            policy=SessionPolicy(
+                exposure_dir=gpt_state, request_budget=gpt_budget,
+                ordinary_hold_store=gpt_store, account_key=gpt_key, hold_on_ambiguity=False,
+            ),
+        )
+        gpt_broker.start()
+        try:
+            w_cli, w_rel = socket.socketpair()
+            b_rel = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            b_rel.settimeout(_rm.GRANT_POLL)
+            b_rel.connect(str(gpt_sock))
+            def _run_gpt_relay():
+                with w_rel, b_rel:
+                    session_relay.forward_stream(w_rel, b_rel, gpt_lease, gpt_proof, time.monotonic() + 15.0)
+
+            t_rel = threading.Thread(target=_run_gpt_relay, daemon=True)
+            t_rel.start()
+            gpt_body = json.dumps({
+                "model": "gpt-6.2-sol", "stream": True, "store": False,
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            }).encode("utf-8")
+            gpt_req = (
+                f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nAuthorization: Bearer tok-gpt\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(gpt_body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + gpt_body
+            w_cli.settimeout(5.0)
+            w_cli.sendall(gpt_req)
+            w_cli.shutdown(socket.SHUT_WR)  # Half-close BEFORE server replies!
+            chunks = bytearray()
+            while data := w_cli.recv(4096):
+                chunks.extend(data)
+            w_cli.close()
+            t_rel.join(timeout=5.0)
+            self.assertIn(b"gpt-half-close-ok", bytes(chunks))
+            self.assertIn(b"response.completed", bytes(chunks))
+        finally:
+            gpt_broker.close()
+
+
+class LiveAcpClientCoverageTests(unittest.TestCase):
+    """Behavioral tests covering all frame parsing, transport, receipt, and protocol edges in live_acp_client.py."""
+
+    def _pipe_client(self):
+        from oc_google.live_acp_client import LiveAcpClient
+
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        in_rf = os.fdopen(in_r, "rb", buffering=0)
+        in_wf = os.fdopen(in_w, "wb", buffering=0)
+        out_rf = os.fdopen(out_r, "rb", buffering=0)
+        out_wf = os.fdopen(out_w, "wb", buffering=0)
+        for f in (in_rf, in_wf, out_rf, out_wf):
+            self.addCleanup(f.close)
+        proc = SimpleNamespace(stdin=in_wf, stdout=out_rf)
+        return LiveAcpClient(proc), in_rf, out_wf
+
+    def test_frame_parsing_method_filters_config_match_and_receipt_verification(self):
+        from oc_google import live_acp_client as lac
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.metadata_ingress import TurnPermit
+
+        # _parse_acp_frame errors
+        for bad in (b"", b"{\"jsonrpc\":\"2.0\"}\r", b"\xef\xbb\xbf{\"jsonrpc\":\"2.0\"}"):
+            with self.assertRaisesRegex(lac.LiveAcpError, "frame ending"):
+                lac._parse_acp_frame(bad)
+        with self.assertRaisesRegex(lac.LiveAcpError, "Malformed"):
+            lac._parse_acp_frame(b"{not-json")
+        with self.assertRaisesRegex(lac.LiveAcpError, "envelope"):
+            lac._parse_acp_frame(b"[]")
+        with self.assertRaisesRegex(lac.LiveAcpError, "envelope"):
+            lac._parse_acp_frame(b'{"jsonrpc":"1.0"}')
+
+        # _is_forbidden_method & _extract_chunk_or_fault
+        self.assertFalse(lac._is_forbidden_method(123))
+        self.assertTrue(lac._is_forbidden_method("session/request_permission"))
+        self.assertTrue(lac._is_forbidden_method("fs/read"))
+        self.assertFalse(lac._is_forbidden_method("session/update"))
+
+        self.assertEqual(lac._extract_chunk_or_fault({"method": "other"}, "s1"), "")
+        self.assertEqual(lac._extract_chunk_or_fault({"method": "session/update", "params": "bad"}, "s1"), "")
+        self.assertEqual(lac._extract_chunk_or_fault({"method": "session/update", "params": {"sessionId": "other"}}, "s1"), "")
+        self.assertEqual(lac._extract_chunk_or_fault({"method": "session/update", "params": {"sessionId": "s1", "update": "bad"}}, "s1"), "")
+        with self.assertRaisesRegex(lac.AcpToolFaultError, "tool_call"):
+            lac._extract_chunk_or_fault({"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call"}}}, "s1")
+        self.assertEqual(
+            lac._extract_chunk_or_fault({"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "plan"}}}, "s1"),
+            "",
+        )
+        self.assertEqual(
+            lac._extract_chunk_or_fault({"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "other_kind"}}}, "s1"),
+            "",
+        )
+        self.assertEqual(
+            lac._extract_chunk_or_fault(
+                {"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "image"}}}},
+                "s1",
+            ),
+            "",
+        )
+
+        # _config_option_matches
+        self.assertFalse(lac._config_option_matches("not-dict", "m1"))
+        self.assertTrue(lac._config_option_matches({"currentValue": "m1"}, "m1"))
+        self.assertFalse(lac._config_option_matches({"configOptions": "not-list"}, "m1"))
+        self.assertTrue(lac._config_option_matches({"configOptions": [{"id": "model", "currentValue": "m1"}]}, "m1"))
+
+        # _verify_turn_receipt error branches
+        p_err = TurnPermit(expected_model="m1")
+        p_err.claim_error = RuntimeError("claim boom")
+        with self.assertRaisesRegex(RuntimeError, "claim boom"):
+            lac._verify_turn_receipt(p_err)
+
+        p_val = TurnPermit(expected_model="m1")
+        p_val.refused_validation = True
+        with self.assertRaisesRegex(lac.AcpUpstreamError, "validation"):
+            lac._verify_turn_receipt(p_val)
+
+        p_extra0 = TurnPermit(expected_model="m1")
+        p_extra0.refused_extra_call = True
+        with self.assertRaisesRegex(lac.AcpToolFaultError, "extra inference"):
+            lac._verify_turn_receipt(p_extra0)
+
+        p_none = TurnPermit(expected_model="m1")
+        with self.assertRaisesRegex(lac.AcpUpstreamError, "no upstream inference receipt"):
+            lac._verify_turn_receipt(p_none)
+
+        base_kw = dict(raw_sse=b"", prompt_tokens=1, candidates_tokens=1, thoughts_tokens=0, total_tokens=2, finish_reason="STOP", complete_200_sse=True)
+        p_fn = TurnPermit(expected_model="m1")
+        p_fn.receipt = InferenceForwardReceipt(status=200, saw_function_call=True, **base_kw)
+        with self.assertRaisesRegex(lac.AcpToolFaultError, "functionCall"):
+            lac._verify_turn_receipt(p_fn)
+
+        p_extra200 = TurnPermit(expected_model="m1")
+        p_extra200.refused_extra_call = True
+        p_extra200.receipt = InferenceForwardReceipt(status=200, saw_function_call=False, **base_kw)
+        with self.assertRaisesRegex(lac.AcpToolFaultError, "extra inference call after 200"):
+            lac._verify_turn_receipt(p_extra200)
+
+        p_inc = TurnPermit(expected_model="m1")
+        p_inc.receipt = InferenceForwardReceipt(status=200, saw_function_call=False, **{**base_kw, "complete_200_sse": False})
+        with self.assertRaisesRegex(lac.AcpUpstreamError, "incomplete 200 SSE"):
+            lac._verify_turn_receipt(p_inc)
+
+    def test_client_io_poll_and_protocol_error_paths(self):
+        from oc_google import live_acp_client as lac
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.metadata_ingress import TurnPermit
+
+        client, in_rf, out_wf = self._pipe_client()
+        dl = time.monotonic() + 5.0
+
+        # _wait_fd cancellation, empty poll retry, POLLHUP, and POLLIN-ignore-other
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaisesRegex(lac.AcpUpstreamError, "cancelled"):
+            client._wait_fd(client._output, lac.select.POLLIN, dl, ev)
+
+        polls = iter([[], [(client._output, lac.select.POLLIN)]])
+        fake_poll = SimpleNamespace(register=lambda *_a: None, poll=lambda _ms: next(polls))
+        with patch.object(lac.select, "poll", return_value=fake_poll):
+            client._wait_fd(client._output, lac.select.POLLIN, dl)
+
+        polls_hup = iter([[(client._output, 0)], [(client._output, lac.select.POLLHUP)]])
+        fake_poll_hup = SimpleNamespace(register=lambda *_a: None, poll=lambda _ms: next(polls_hup))
+        with (
+            patch.object(lac.select, "poll", return_value=fake_poll_hup),
+            self.assertRaisesRegex(lac.LiveAcpError, "pipe closed"),
+        ):
+            client._wait_fd(client._output, lac.select.POLLIN, dl)
+
+        # _write_all BlockingIOError retry, OSError, and 0-byte write
+        writes = iter([BlockingIOError(), 2])
+        def fake_write(_fd, data):
+            nxt = next(writes)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return len(data)
+        with patch.object(lac.os, "write", side_effect=fake_write):
+            client._write_all(b"hi", dl)
+        with patch.object(lac.os, "write", side_effect=OSError("broken")), self.assertRaisesRegex(lac.LiveAcpError, "Failed to write"):
+            client._write_all(b"hi", dl)
+        with patch.object(lac.os, "write", return_value=0), self.assertRaisesRegex(lac.LiveAcpError, "stdin closed"):
+            client._write_all(b"hi", dl)
+
+        # _read_frame BlockingIOError retry, OSError, EOF, oversize
+        reads = iter([BlockingIOError(), b'{"jsonrpc":"2.0","id":1}\n'])
+        def fake_read(_fd, _n):
+            nxt = next(reads)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+        with patch.object(client, "_wait_fd"), patch.object(lac.os, "read", side_effect=fake_read):
+            self.assertEqual(client._read_frame(dl)["id"], 1)
+        with patch.object(client, "_wait_fd"), patch.object(lac.os, "read", side_effect=OSError("io")), \
+                self.assertRaisesRegex(lac.LiveAcpError, "Failed to read"):
+            client._read_frame(dl)
+        with patch.object(client, "_wait_fd"), patch.object(lac.os, "read", return_value=b""), \
+                self.assertRaisesRegex(lac.LiveAcpError, "closed stdout"):
+            client._read_frame(dl)
+        with (
+            patch.object(lac, "_FRAME_LIMIT", 4),
+            patch.object(client, "_wait_fd"),
+            patch.object(lac.os, "read", return_value=b"12345"),
+            self.assertRaisesRegex(lac.LiveAcpError, "size bound"),
+        ):
+            client._read_frame(dl)
+        client._buffer.clear()
+
+        # _read_reply skips benign notification, faults on forbidden method, rejects wrong id
+        frames = iter([
+            {"jsonrpc": "2.0", "method": "session/update"},
+            {"jsonrpc": "2.0", "id": 5, "result": {}},
+        ])
+        with patch.object(client, "_read_frame", side_effect=lambda *_a: next(frames)):
+            self.assertEqual(client._read_reply(5, dl)["id"], 5)
+        with patch.object(client, "_read_frame", return_value={"jsonrpc": "2.0", "method": "fs/write"}), \
+                self.assertRaisesRegex(lac.AcpToolFaultError, "Forbidden"):
+            client._read_reply(5, dl)
+        with patch.object(client, "_read_frame", return_value={"jsonrpc": "2.0", "id": 99}), \
+                self.assertRaisesRegex(lac.LiveAcpError, "response id"):
+            client._read_reply(5, dl)
+
+        # initialize, new_session, set_model error branches
+        with patch.object(client, "_send_request", return_value=1):
+            with patch.object(client, "_read_reply", return_value={"result": {"protocolVersion": 2}}), \
+                    self.assertRaisesRegex(lac.LiveAcpError, "protocolVersion"):
+                client.initialize(deadline=dl)
+            with patch.object(client, "_read_reply", return_value={"result": {"protocolVersion": 1, "agentInfo": {"version": "0.0"}}}), \
+                    self.assertRaisesRegex(lac.LiveAcpError, "identity"):
+                client.initialize(deadline=dl)
+            with patch.object(client, "_read_reply", return_value={"result": {"sessionId": "bad id!"}}), \
+                    self.assertRaisesRegex(lac.LiveAcpError, "valid sessionId"):
+                client.new_session(deadline=dl)
+            with patch.object(client, "_read_reply", return_value={"result": {"currentValue": "wrong"}}), \
+                    self.assertRaisesRegex(lac.LiveAcpError, "confirm requested model"):
+                client.set_model("s1", "gemini-2.5-pro", deadline=dl)
+
+        # _append_chunk empty and oversize
+        chunks: list[str] = []
+        self.assertEqual(client._append_chunk(chunks, 3, ""), 3)
+        with patch.object(lac, "_MAX_ANSWER_BYTES", 4), self.assertRaisesRegex(lac.AcpUpstreamError, "byte limit"):
+            client._append_chunk(chunks, 3, "ab")
+
+        # prompt wrong id & bad stopReason
+        permit = TurnPermit(expected_model="m1")
+        permit.receipt = InferenceForwardReceipt(
+            status=200, saw_function_call=False, raw_sse=b"", prompt_tokens=1, candidates_tokens=1,
+            thoughts_tokens=0, total_tokens=2, finish_reason="STOP", complete_200_sse=True,
+        )
+        with patch.object(client, "_send_request", return_value=7):
+            with patch.object(client, "_read_frame", return_value={"jsonrpc": "2.0", "id": 8}), \
+                    self.assertRaisesRegex(lac.LiveAcpError, "prompt response id"):
+                client.prompt("s1", "hi", permit=permit, deadline=dl)
+            with patch.object(client, "_read_frame", return_value={"jsonrpc": "2.0", "id": 7, "result": {"stopReason": "cancelled"}}), \
+                    self.assertRaisesRegex(lac.AcpUpstreamError, "finish cleanly"):
+                client.prompt("s1", "hi", permit=permit, deadline=dl)
+        _ = (in_rf, out_wf)
+
+
+class GoogleSessionAdapterCoverageTests(unittest.TestCase):
+    """Behavioral tests covering budget, parser, forwarder, runner, broker, and adapter edges in session_adapter.py."""
+
+    def test_default_launch_budget_parsing_prompt_and_helpers(self):
+        from tempfile import TemporaryDirectory
+        from oc_google import session_adapter as sa
+        from oc_google.metadata_ingress import MetadataRoute
+
+        # _DefaultLaunchBudget full lifecycle
+        budget = sa._DefaultLaunchBudget(max_requests=2, max_usage=100)
+        self.assertEqual(budget.consecutive_missing_usage, 0)
+        budget.check_claimable(worst_case_units=50, attempts=1)
+        with budget.attempt(worst_case_units=50, attempts=1) as st:
+            claim = budget.claim_before_write(st, worst_case_input=20, worst_case_output=30, attempts=1, claim_id="c1")
+            self.assertTrue(st["claimed"])
+            self.assertEqual(claim.claim_id, "c1")
+            budget.abort_unwritten_claim(st, claim)
+            self.assertFalse(st["claimed"])
+            claim2 = budget.claim_before_write("non-dict", worst_case_input=20, worst_case_output=30)
+            budget.abort_unwritten_claim("non-dict", claim2)
+            c_ok = budget.claim_before_write(st, worst_case_input=20, worst_case_output=30)
+            self.assertEqual(budget.record_completed_usage(c_ok, actual_usage=(10, 10), upstream_completed=True), "ok")
+            self.assertEqual(budget.record_completed_usage(c_ok, actual_usage=None, upstream_completed=False), "uncertain_charged")
+            self.assertEqual(budget.record_completed_usage(c_ok, actual_usage=None, upstream_completed=True), "telemetry_missing_warn")
+            self.assertEqual(budget.record_completed_usage(c_ok, actual_usage=None, upstream_completed=True), "telemetry_missing_warn")
+            self.assertEqual(budget.record_completed_usage(c_ok, actual_usage=None, upstream_completed=True), "telemetry_missing_hold")
+            self.assertEqual(budget.consecutive_missing_usage, 3)
+
+        budget_ov = sa._DefaultLaunchBudget(max_requests=1, max_usage=100)
+        with self.assertRaisesRegex(sa._LocalBudgetError, "request limit"):
+            budget_ov.check_claimable(worst_case_units=10, attempts=2)
+        with self.assertRaisesRegex(sa._LocalBudgetError, "usage limit"):
+            budget_ov.check_claimable(worst_case_units=200, attempts=1)
+        c_ov = budget_ov.claim_before_write({}, worst_case_input=10, worst_case_output=10)
+        self.assertEqual(budget_ov.record_completed_usage(c_ov, actual_usage=(15, 10), upstream_completed=True), "overage_hold")
+        budget_ov.latch_hold("second_reason")
+        with self.assertRaisesRegex(sa._LocalBudgetError, "overage_hold"):
+            budget_ov.check_claimable(worst_case_units=1, attempts=1)
+
+        budget_latch = sa._DefaultLaunchBudget()
+        budget_latch.latch_hold("manual_hold", account_key="k")
+        with self.assertRaisesRegex(sa._LocalBudgetError, "manual_hold"):
+            budget_latch.check_claimable(worst_case_units=1)
+
+        # _extract_content_text
+        self.assertEqual(sa._extract_content_text("plain"), "plain")
+        with self.assertRaises(sa.RequestRefused):
+            sa._extract_content_text(123)
+        with self.assertRaises(sa.RequestRefused):
+            sa._extract_content_text(["bad"])
+        self.assertEqual(sa._extract_content_text([{"type": "refusal", "refusal": "nope"}]), "nope")
+        with self.assertRaises(sa.RequestRefused):
+            sa._extract_content_text([{"type": "image_url"}])
+
+        # _parse_header_map & _parse_http_head
+        with self.assertRaises(sa.RequestRefused):
+            sa._parse_header_map([b"NoColonHeader"])
+        with self.assertRaises(sa.RequestRefused):
+            sa._parse_header_map([b"Host: a", b"host: b"])
+        with self.assertRaises(sa.RequestRefused):
+            sa._parse_http_head(b"no-delim", "tok", 8401)
+        with self.assertRaises(sa.RequestRefused):
+            sa._parse_http_head(b"GET / HTTP/1.0\r\n\r\n", "tok", 8401)
+        with self.assertRaises(sa.RequestRefused):
+            sa._parse_http_head(b"GET /v1/models HTTP/1.1\r\nHost: wrong\r\n\r\n", "tok", 8401)
+        with self.assertRaises(sa.RequestRefused):
+            sa._parse_http_head(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nAuthorization: Basic x\r\n\r\n", "tok", 8401)
+        self.assertEqual(
+            sa._parse_http_head(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nAuthorization: Bearer tok\r\n\r\n", "tok", 8401),
+            ("models", b""),
+        )
+        with self.assertRaises(sa.RequestRefused):
+            sa._parse_http_head(b"GET /other HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nAuthorization: Bearer tok\r\n\r\n", "tok", 8401)
+        with patch.object(sa, "MAX_INTERACTIVE_BODY", 2), self.assertRaises(sa.RequestRefused):
+            sa._parse_http_head(
+                b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nAuthorization: Bearer tok\r\n\r\n1234",
+                "tok", 8401,
+            )
+
+        # _normalize_prior_item & parse_google_responses_request
+        with self.assertRaises(sa.RequestRefused):
+            sa._normalize_prior_item("bad")
+        self.assertIsNone(sa._normalize_prior_item({"type": "reasoning"}))
+        with self.assertRaises(sa.RequestRefused):
+            sa._normalize_prior_item({"type": "message", "role": "alien", "content": "x"})
+        with self.assertRaises(sa.RequestRefused):
+            sa._normalize_prior_item({"type": "unknown_item"})
+
+        head_ok = b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nAuthorization: Bearer tok\r\n\r\n"
+        self.assertEqual(
+            sa.parse_google_responses_request(
+                b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nAuthorization: Bearer tok\r\n\r\n",
+                expected_token="tok", allowed_models=frozenset({"m1"}), expected_port=8401,
+            ).route,
+            "models",
+        )
+        for bad_body in (
+            b"{bad",
+            b'{"model":"m1","extra_key":1}',
+            b'{"model":"bad","input":[{"role":"user","content":"hi"}]}',
+            b'{"model":"m1","input":[]}',
+            b'{"model":"m1","input":[{"type":"reasoning"}]}',
+        ):
+            with self.assertRaises(sa.RequestRefused):
+                sa.parse_google_responses_request(
+                    head_ok + bad_body, expected_token="tok", allowed_models=frozenset({"m1"}), expected_port=8401,
+                )
+
+        # _shorten_field & build_prompt_for_turn edge cases
+        items_short = [
+            {"kind": "function_call_output", "call_id": "1", "output": "x" * 200},
+            {"kind": "function_call_output", "call_id": "2", "output": "short"},
+            {"kind": "function_call_output", "call_id": "3", "output": "y" * 200},
+        ]
+        ov_left, did_short = sa._shorten_field(items_short, "function_call_output", "output", 50)
+        self.assertTrue(did_short)
+        self.assertLessEqual(ov_left, 0)
+        items_tiny = [{"kind": "function_call_output", "call_id": "1", "output": "hi"}]
+        self.assertEqual(sa._shorten_field(items_tiny, "function_call_output", "output", 50), (50, False))
+
+        parsed_fast = sa._ParsedGoogleRequest(route="responses", model="m1", newest_text="hi")
+        self.assertEqual(sa.build_prompt_for_turn(parsed_fast, reuse_session=True), sa._CURRENT_USER_PREFIX + "hi")
+
+        parsed_call_short = sa._ParsedGoogleRequest(
+            route="responses",
+            model="m1",
+            newest_text="now",
+            prior_items=({"kind": "function_call", "call_id": "c1", "name": "f", "arguments": "A" * 400_000},),
+        )
+        built_call = sa.build_prompt_for_turn(parsed_call_short, reuse_session=False)
+        self.assertIn("[OC_PRIOR_TOOL_OUTPUT_SHORTENED", built_call)
+
+        parsed_huge_msg = sa._ParsedGoogleRequest(
+            route="responses",
+            model="m1",
+            newest_text="now",
+            prior_items=({"kind": "message", "role": "user", "text": "B" * 400_000},),
+        )
+        with self.assertRaisesRegex(sa.RequestRefused, "384 KiB"):
+            sa.build_prompt_for_turn(parsed_huge_msg, reuse_session=False)
+
+        # _peer_is_alive, _extract_token_secret, _mint_inference_cert, _route_for_host_and_target
+        s_closed = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s_closed.close()
+        self.assertFalse(sa._peer_is_alive(s_closed))
+        self.assertFalse(sa._peer_is_alive(SimpleNamespace(fileno=lambda: (_ for _ in ()).throw(OSError("bad")))))
+        self.assertEqual(sa._extract_token_secret(b"{bad", "k"), b"")
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        root.chmod(0o700)
+        def fake_host(*args, **kwargs):
+            Path(args[-2]).write_bytes(b"CERT")
+            Path(args[-1]).write_bytes(b"KEY")
+        with patch.object(sa, "host", side_effect=fake_host):
+            c_path, k_path = sa._mint_inference_cert(root)
+        self.assertEqual(c_path.read_bytes(), b"CERT")
+        self.assertEqual(k_path.read_bytes(), b"KEY")
+
+        self.assertIs(sa._route_for_host_and_target("oauth2.googleapis.com", b"/token"), MetadataRoute.TOKEN)
+        self.assertIsNone(sa._route_for_host_and_target("unknown.example", b"/nope"))
+
+    def test_inference_forward_server_prefixed_stream_and_process_runner(self):
+        import ssl
+        import subprocess
+        from tempfile import TemporaryDirectory
+        from oc_google import session_adapter as sa
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.metadata_ingress import InferenceGateState, MetadataIngressError, MetadataRoute, TurnPermit
+        from oc_google.native_peer import NativePeerError
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        root.chmod(0o700)
+        sock_dir = root / "sock"
+        sock_dir.mkdir(mode=0o700)
+
+        # Generate a real ephemeral self-signed cert in temp dir via openssl so SSLContext loads cleanly
+        cert = root / "metadata.pem"
+        key = root / "metadata-key.pem"
+        subprocess.run(
+            [
+                "/usr/bin/openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-sha256", "-days", "1", "-subj", "/CN=localhost",
+                "-out", str(cert), "-keyout", str(key),
+            ],
+            check=True, capture_output=True, timeout=10,
+        )
+        cert.chmod(0o400)
+        key.chmod(0o600)
+
+        # _PrefixedStream
+        c1, c2 = socket.socketpair()
+        self.addCleanup(c1.close)
+        self.addCleanup(c2.close)
+        c2.sendall(b"WORLD")
+        ps = sa._PrefixedStream(c1, b"HELLO")
+        ps.settimeout(1.0)
+        self.assertEqual(ps.recv(3), b"HEL")
+        self.assertEqual(ps.recv(5), b"LO")
+        self.assertEqual(ps.recv(5), b"WORLD")
+
+        # _InferenceForwardServer unit & tunnel paths
+        gate = InferenceGateState(secret_canaries=(b"refresh-canary",))
+        srv = sa._InferenceForwardServer(sock_dir=sock_dir, cert=cert, key=key, gate=gate)
+        self.addCleanup(srv.close)
+
+        # _serve_lifeline with cgroup not ready -> closes peer cleanly
+        srv._cgroup_ready.clear()
+        with patch.object(srv._cgroup_ready, "wait", return_value=False):
+            lp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            lp.connect(str(srv.lifeline))
+            lp.settimeout(2.0)
+            self.assertEqual(lp.recv(16), b"")
+            lp.close()
+
+        # Bind cgroup, test lifeline reject (inactive peer) then accept (active peer)
+        srv.bind_cgroup(b"/fake/cgroup")
+        admit_calls = iter([
+            SimpleNamespace(active=lambda: False),
+            SimpleNamespace(active=lambda: True),
+        ])
+        @contextmanager
+        def fake_admit(*_a, **_kw):
+            yield next(admit_calls)
+
+        with patch.object(sa, "admit_native_peer", side_effect=fake_admit):
+            lp_bad = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            lp_bad.connect(str(srv.lifeline))
+            lp_bad.settimeout(2.0)
+            self.assertEqual(lp_bad.recv(16), b"")
+            lp_bad.close()
+
+            lp_ok = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(lp_ok.close)
+            lp_ok.connect(str(srv.lifeline))
+            srv._life_thread.join(timeout=2.0)
+            self.assertEqual(len(srv._life_peers), 1)
+
+        # _read_connect_host EOF, invalid, valid
+        a, b = socket.socketpair()
+        b.close()
+        with self.assertRaises(MetadataIngressError):
+            srv._read_connect_host(a)
+        a.close()
+
+        a, b = socket.socketpair()
+        b.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        with self.assertRaises(MetadataIngressError):
+            srv._read_connect_host(a)
+        a.close()
+        b.close()
+
+        a, b = socket.socketpair()
+        b.sendall(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n")
+        self.assertEqual(srv._read_connect_host(a), "oauth2.googleapis.com")
+        a.close()
+        b.close()
+
+        # _handle_tunnel edge branches: cgroup not ready, peer inactive, unknown host, full TLS wrap
+        a, b = socket.socketpair()
+        srv._tunnel_slots.acquire()
+        with patch.object(srv._cgroup_ready, "wait", return_value=False):
+            srv._handle_tunnel(a)
+        b.close()
+
+        a, b = socket.socketpair()
+        srv._tunnel_slots.acquire()
+        @contextmanager
+        def admit_inactive(*_a, **_kw):
+            yield SimpleNamespace(active=lambda: False)
+        with patch.object(sa, "admit_native_peer", side_effect=admit_inactive):
+            srv._handle_tunnel(a)
+        b.close()
+
+        a, b = socket.socketpair()
+        b.sendall(b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n")
+        srv._tunnel_slots.acquire()
+        @contextmanager
+        def admit_ok(*_a, **_kw):
+            yield SimpleNamespace(active=lambda: True)
+        with patch.object(sa, "admit_native_peer", side_effect=admit_ok):
+            srv._handle_tunnel(a)
+        b.close()
+
+        # Full TLS tunnel via _serve_metadata + semaphore saturation check
+        with patch.object(sa, "admit_native_peer", side_effect=admit_ok):
+            t_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            t_sock.connect(str(srv.connector))
+            t_sock.sendall(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n")
+            resp_200 = t_sock.recv(128)
+            self.assertIn(b"200 Connection established", resp_200)
+            cctx = ssl.create_default_context(cafile=str(cert))
+            cctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            cctx.check_hostname = False
+            cctx.verify_mode = ssl.CERT_NONE
+            with cctx.wrap_socket(t_sock, server_hostname="oauth2.googleapis.com") as tls_cli:
+                tls_cli.sendall(b"GET /bad HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n\r\n")
+                self.assertIn(b"403", tls_cli.recv(256))
+
+        # Semaphore full path in _serve_metadata. The tunnel above frees its slot in its own
+        # thread, so wait for every slot: with one free, the connection would be served instead.
+        acquired = [srv._tunnel_slots.acquire(timeout=5.0) for _ in range(8)]
+        try:
+            self.assertEqual(acquired, [True] * 8)
+            with patch.object(srv, "_handle_tunnel") as served:
+                sat = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.addCleanup(sat.close)
+                sat.connect(str(srv.connector))
+                sat.settimeout(2.0)
+                self.assertEqual(sat.recv(16), b"")
+            served.assert_not_called()
+        finally:
+            for got in acquired:
+                if got:
+                    srv._tunnel_slots.release()
+
+        # _peek_route EOF, non-POST, valid
+        a, b = socket.socketpair()
+        b.close()
+        self.assertEqual(srv._peek_route(a, "oauth2.googleapis.com"), (None, b""))
+        a.close()
+
+        # _handle_tls_request metadata admitted (TOKEN -> _observe_token_reply) and refused
+        class FakeStream:
+            def __init__(self, data: bytes):
+                self._buf = bytearray(data)
+                self.sent = bytearray()
+            def settimeout(self, _t):
+                pass
+            def recv(self, n):
+                out = bytes(self._buf[:n])
+                del self._buf[:n]
+                return out
+            def sendall(self, data):
+                self.sent.extend(data)
+
+        tok_req = b"POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\nContent-Length: 2\r\n\r\n{}"
+        fs_tok = FakeStream(tok_req)
+        with (
+            patch.object(sa, "read_inference_request", return_value=SimpleNamespace(authorization="", body=b"{}")),
+            patch.object(sa, "exchange", return_value=b'{"access_token":"tok-secret","expires_in":120}'),
+        ):
+            srv._handle_tls_request(fs_tok, "oauth2.googleapis.com")
+        self.assertIn(b"200 OK", bytes(fs_tok.sent))
+        self.assertIn(b"tok-secret", gate.canaries())
+
+        srv._observe_token_reply(b"{not-json")
+        fs_denied = FakeStream(tok_req)
+        with (
+            patch.object(sa, "read_inference_request", return_value=SimpleNamespace(authorization="", body=b"{}")),
+            patch.object(gate, "admit_metadata", return_value=False),
+        ):
+            srv._handle_tls_request(fs_denied, "oauth2.googleapis.com")
+        self.assertIn(b"403", bytes(fs_denied.sent))
+
+        # _handle_inference_call all branches (permit None, validation fail, deliver without claim_fn, exchange exc, fn call, 200 & 500)
+        req_obj = SimpleNamespace(authorization="Bearer x", body=b"{}")
+        fs_inf = FakeStream(b"")
+        srv.set_turn(None, None)
+        srv._handle_inference_call(fs_inf, req_obj)
+        self.assertIn(b"403", bytes(fs_inf.sent))
+
+        p_val = TurnPermit(expected_model="m1")
+        srv.set_turn(p_val, None)
+        fs_val = FakeStream(b"")
+        with patch.object(sa, "validate_inference_request_body", side_effect=MetadataIngressError("bad")):
+            srv._handle_inference_call(fs_val, req_obj)
+        self.assertTrue(p_val.refused_validation)
+
+        p_exc = TurnPermit(expected_model="m1")
+        srv.set_turn(p_exc, None)
+        fs_exc = FakeStream(b"")
+        with (
+            patch.object(sa, "validate_inference_request_body", return_value=(b"{}", 10)),
+            patch.object(sa, "exchange_inference_sse", side_effect=lambda **kw: (kw["deliver"](lambda: None), (_ for _ in ()).throw(RuntimeError("net")))[1]),
+        ):
+            srv._handle_inference_call(fs_exc, req_obj)
+        self.assertIsInstance(p_exc.claim_error, RuntimeError)
+
+        base_r = dict(raw_sse=b"data: {}\n\n", prompt_tokens=1, candidates_tokens=1, thoughts_tokens=0, total_tokens=2, finish_reason="STOP", complete_200_sse=True)
+        p_fn = TurnPermit(expected_model="m1")
+        srv.set_turn(p_fn, lambda wc, send: send())
+        fs_fn = FakeStream(b"")
+        with (
+            patch.object(sa, "validate_inference_request_body", return_value=(b"{}", 10)),
+            patch.object(sa, "exchange_inference_sse", side_effect=lambda **kw: (kw["deliver"](lambda: None), InferenceForwardReceipt(status=200, saw_function_call=True, **base_r))[1]),
+        ):
+            srv._handle_inference_call(fs_fn, req_obj)
+        self.assertIn(b"403", bytes(fs_fn.sent))
+
+        p_200 = TurnPermit(expected_model="m1")
+        srv.set_turn(p_200, None)
+        stream_host = MetadataRoute.STREAM_GENERATE_CONTENT.value[0]
+        stream_target = MetadataRoute.STREAM_GENERATE_CONTENT.value[2]
+        fs_200 = FakeStream(b"POST " + stream_target + b" HTTP/1.1\r\nHost: " + stream_host.encode("ascii") + b"\r\n\r\n")
+        with (
+            patch.object(sa, "read_inference_request", return_value=req_obj),
+            patch.object(sa, "validate_inference_request_body", return_value=(b"{}", 10)),
+            patch.object(sa, "exchange_inference_sse", return_value=InferenceForwardReceipt(status=200, saw_function_call=False, **base_r)),
+        ):
+            srv._handle_tls_request(fs_200, stream_host)
+        self.assertIn(b"text/event-stream", bytes(fs_200.sent))
+
+        # _serve_lifeline & _serve_metadata TimeoutError continue + clean _stop exit, plus OSError exit when closed
+        srv.close()
+        srv._stop.clear()
+        def timeout_then_stop():
+            srv._stop.set()
+            raise TimeoutError("poll timeout")
+        with patch.object(srv, "_life_listener", SimpleNamespace(accept=timeout_then_stop)):
+            srv._serve_lifeline()
+        srv._stop.clear()
+        with patch.object(srv, "_meta_listener", SimpleNamespace(accept=timeout_then_stop)):
+            srv._serve_metadata()
+        srv._stop.clear()
+        srv._serve_lifeline()
+        srv._serve_metadata()
+        srv._stop.set()
+
+        # _handle_tunnel: peer becomes inactive after TLS wrap (696->701) & TLS wrap OSError (698-699)
+        a, b = socket.socketpair()
+        b.sendall(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n")
+        b.close()
+        srv._tunnel_slots.acquire()
+        with patch.object(sa, "admit_native_peer", side_effect=admit_ok):
+            srv._handle_tunnel(a)  # wrap_socket hits EOF -> OSError caught at 698-699
+
+        a, b = socket.socketpair()
+        b.sendall(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n")
+        srv._tunnel_slots.acquire()
+        active_seq = iter([True, False])
+        @contextmanager
+        def admit_then_drop(*_a, **_kw):
+            yield SimpleNamespace(active=lambda: next(active_seq))
+        fake_tls_ctx = SimpleNamespace(wrap_socket=lambda conn, server_side=True: contextmanager(lambda: (yield conn))())
+        with (
+            patch.object(sa, "admit_native_peer", side_effect=admit_then_drop),
+            patch.dict(srv._contexts, {"oauth2.googleapis.com": fake_tls_ctx}),
+        ):
+            srv._handle_tunnel(a)
+        b.close()
+
+        # _handle_tls_request non-TOKEN metadata route (731->733) and _observe_token_reply normal TTL (745->exit)
+        lca_host = MetadataRoute.LOAD_CODE_ASSIST.value[0]
+        lca_target = MetadataRoute.LOAD_CODE_ASSIST.value[2]
+        fs_lca = FakeStream(b"POST " + lca_target + b" HTTP/1.1\r\nHost: " + lca_host.encode("ascii") + b"\r\n\r\n")
+        with (
+            patch.object(sa, "read_inference_request", return_value=SimpleNamespace(authorization="", body=b"{}")),
+            patch.object(gate, "admit_metadata", return_value=True),
+            patch.object(sa, "exchange", return_value=b'{"ok":true}'),
+        ):
+            srv._handle_tls_request(fs_lca, lca_host)
+        self.assertIn(b"200 OK", bytes(fs_lca.sent))
+        srv._observe_token_reply(b'{"access_token":"t2","expires_in":3600}')
+
+        # _safe_remove_runtime_root missing dir + real dir
+        sa._safe_remove_runtime_root(root / "does-not-exist")
+        rt_rm = root / "rt-to-remove"
+        rt_rm.mkdir(mode=0o700)
+        (rt_rm / "acp_token.json").write_bytes(b"{}")
+        sa._safe_remove_runtime_root(rt_rm)
+        self.assertFalse(rt_rm.exists())
+
+        # _LiveAgyProcessRunner init failure, success, new_session, run_turn, close idempotency
+        home_r = root / "home-r"
+        prof_r = root / "prof-r"
+        (prof_r / "antigravity-acp").mkdir(parents=True, mode=0o700)
+        (prof_r / "antigravity-acp" / "acp_token.json").write_bytes(b'{"refresh_token":"rt"}')
+        snap = sa.GoogleProfileSnapshot("personal", "g1", "a" * 64, ("gemini-2.5-pro",), prof_r, "b" * 64)
+
+        with (
+            patch.object(sa, "_account_home", return_value=home_r),
+            patch.object(sa, "ensure_verified_build", side_effect=RuntimeError("no build")),
+            self.assertRaisesRegex(RuntimeError, "no build"),
+        ):
+            sa._LiveAgyProcessRunner(snap)
+
+        fake_client = SimpleNamespace(
+            initialize=lambda deadline: None,
+            new_session=lambda deadline: "sid-1",
+            set_model=lambda sid, m, deadline: None,
+            prompt=lambda sid, txt, permit, deadline, cancel_event: (
+                setattr(permit, "receipt", InferenceForwardReceipt(status=200, saw_function_call=False, **base_r)),
+                sa.LiveAcpTurnResult(text="hi", receipt=permit.receipt),
+            )[1],
+        )
+        fake_svc = SimpleNamespace(control_group=lambda: b"/cg", process=SimpleNamespace())
+        @contextmanager
+        def fake_run_svc(_ns):
+            yield fake_svc
+
+        with (
+            patch.object(sa, "_account_home", return_value=home_r),
+            patch.object(sa, "scratch_parent", return_value=root),
+            patch.object(sa, "ensure_verified_build", return_value=SimpleNamespace(entrypoint=root / "par", digest="a" * 64)),
+            patch.object(sa, "_mint_inference_cert", return_value=(cert, key)),
+            patch.object(sa, "prepare_inference_namespace", return_value=SimpleNamespace()),
+            patch.object(sa, "_run_service", side_effect=fake_run_svc),
+            patch.object(sa, "LiveAcpClient", return_value=fake_client),
+        ):
+            runner = sa._LiveAgyProcessRunner(snap)
+            self.assertEqual(runner.new_session(deadline=time.monotonic() + 5), "sid-1")
+            got_receipts = []
+            res = runner.run_turn(
+                session_id="sid-1", model="gemini-2.5-pro", prompt_text="hi",
+                deadline=time.monotonic() + 5, cancel_event=threading.Event(),
+                claim_budget=None, on_receipt=got_receipts.append,
+            )
+            self.assertEqual(res.text, "hi")
+            self.assertEqual(len(got_receipts), 1)
+            runner.close()
+            runner.close()  # idempotent
+
+    def test_broker_connection_loader_and_adapter_edge_branches(self):
+        from tempfile import TemporaryDirectory
+        from oc_google import registration as _reg, session_adapter as sa
+        from oc_openai import session_relay
+        from oc_openai.session_broker import SessionPolicy, _SessionJob
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState, SelectionState
+        from oc_providers.launch_limits import BudgetExceededError, ProviderIntegrityError
+        from oc_providers.ordinary_holds import (
+            OrdinaryHoldActiveError,
+            OrdinaryHoldError,
+            OrdinaryHoldLockBusyError,
+            OrdinaryHoldStore,
+            PendingWriteDirSyncError,
+        )
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        root.chmod(0o700)
+        snap = sa.GoogleProfileSnapshot("personal", "g1", "a" * 64, ("gemini-2.5-pro",), root, "b" * 64)
+
+        # _default_status_check & _GoogleSlotConnection retry/busy/unavail/sticky-retired
+        with patch.object(sa.RegistrationJournal, "status", return_value=None):
+            self.assertIsNone(sa._default_status_check("personal"))
+
+        conn_busy = sa._GoogleSlotConnection(snap, status_checker=lambda _l: (_ for _ in ()).throw(_reg.RegistrationBusy("b")))
+        with patch.object(sa.time, "sleep"), self.assertRaises(sa.OpenAIConnectionError):
+            conn_busy.require_active(None)
+        with self.assertRaises(sa.OpenAIConnectionError):
+            conn_busy.require_active(None)  # sticky retired
+
+        conn_err = sa._GoogleSlotConnection(snap, status_checker=lambda _l: (_ for _ in ()).throw(_reg.RegistrationUnavailable("u")))
+        self.assertIsNone(conn_err._read_status_bounded())
+
+        # Broker edge paths
+        job = _SessionJob(root / "slot", "inc_" + "a" * 32)
+        (root / "slot").mkdir(mode=0o700)
+        job.prepare(config_payload=None)
+        job.activate()
+        store = OrdinaryHoldStore(root / "hold-state", "google", sandbox_root=root / "sb")
+        (root / "hold-state").mkdir(mode=0o700)
+        broker = sa.GoogleTextSessionBroker(
+            snapshot=snap,
+            runner_factory=lambda _s: SimpleNamespace(new_session=lambda deadline: "s1", close=lambda: None),
+            socket_path=job.provider_socket,
+            relay_proof=job.relay_proof,
+            worker_token="tok",
+            lease=job.lease,
+            connection=sa._GoogleSlotConnection(snap, status_checker=lambda _l: sa._SnapshotRegStatus("g1", _reg.Phase.COLD_RETIREMENT_OBSERVED, "a" * 64)),
+            binding=snap,
+            models=("gemini-2.5-pro",),
+            profile_label="personal",
+            expected_port=8401,
+            policy=SessionPolicy(
+                ordinary_hold_store=store,
+                account_key="b" * 64,
+                hold_on_ambiguity=False,
+            ),
+        )
+        self.addCleanup(broker.close)
+
+        # _check_active_peer_disconnect with cancel already set
+        ev_set = threading.Event()
+        ev_set.set()
+        s_a, s_b = socket.socketpair()
+        self.addCleanup(s_a.close)
+        self.addCleanup(s_b.close)
+        broker._active_turn_peer = (s_a, ev_set)
+        self.assertTrue(broker._check_active_peer_disconnect())
+        broker._active_turn_peer = None
+
+        # _watch_revocation exits immediately if _generic_revoked is True, and skips reg check when now < next_reg_check
+        broker._generic_revoked = True
+        broker._watch_revocation()
+        broker._generic_revoked = False
+        mono = iter([10.0, 10.01, 10.02])
+        waits = [0]
+        def stop_on_second_wait(_t):
+            waits[0] += 1
+            if waits[0] >= 2:
+                broker._stopped.set()
+        with (
+            patch.object(sa.time, "monotonic", side_effect=lambda: next(mono, 10.03)),
+            patch.object(broker._stopped, "wait", side_effect=stop_on_second_wait),
+            patch.object(broker, "_binding_or_profile_is_retired", return_value=False),
+        ):
+            broker._watch_revocation()
+        broker._stopped.clear()
+
+        # _acquire_turn_slot timeout and exception-before-decrement
+        with patch.object(broker, "_turn_lock", SimpleNamespace(acquire=lambda **_kw: False, release=lambda: None)), \
+                self.assertRaisesRegex(sa.RequestRefused, "Timed out"):
+            with broker._acquire_turn_slot():
+                pass
+        def fail_acquire(**_kw):
+            raise RuntimeError("boom")
+        with patch.object(broker, "_turn_lock", SimpleNamespace(acquire=fail_acquire, release=lambda: None)), \
+                self.assertRaisesRegex(RuntimeError, "boom"):
+            with broker._acquire_turn_slot():
+                pass
+        self.assertEqual(broker._waiter_count(), 0)
+
+        # _recheck_after_acquire closed + OpenAIConnectionError
+        broker._slot_closed = True
+        with self.assertRaisesRegex(sa.RequestRefused, "no longer active"):
+            broker._recheck_after_acquire(s_a)
+        broker._slot_closed = False
+        with (
+            patch.object(broker._connection, "require_active", side_effect=sa.OpenAIConnectionError("gone")),
+            patch.object(broker, "_trigger_revocation"),
+            self.assertRaisesRegex(sa.RequestRefused, "disconnected"),
+        ):
+            broker._recheck_after_acquire(s_a)
+
+        # _settle_google_durable_hold edges: no store, empty op_id, lock busy (hold + non-hold), OrdinaryHoldError
+        saved_store = broker._ordinary_hold_store
+        broker._ordinary_hold_store = None
+        broker._settle_google_durable_hold("m1", sa._LocalClaim(1, 1, 2, "op1"), "ok", None)
+        broker._ordinary_hold_store = saved_store
+        broker._settle_google_durable_hold("m1", sa._LocalClaim(1, 1, 2, ""), "ok", None)
+        with (
+            patch.object(store, "settle_pending_send", side_effect=OrdinaryHoldLockBusyError("busy")),
+            patch.object(broker, "_fail_closed_durable_settlement") as fc,
+        ):
+            broker._settle_google_durable_hold("m1", sa._LocalClaim(1, 1, 2, "op1"), "overage_hold", (1, 1))
+            fc.assert_called_once()
+        with patch.object(store, "settle_pending_send", side_effect=OrdinaryHoldLockBusyError("busy")):
+            broker._settle_google_durable_hold("m1", sa._LocalClaim(1, 1, 2, "op2"), "ok", (1, 1))
+            self.assertIn("op2", broker._pending_removals)
+        with (
+            patch.object(store, "settle_pending_send", side_effect=OrdinaryHoldError("err", "bad")),
+            patch.object(broker, "_fail_closed_durable_settlement") as fc2,
+        ):
+            broker._settle_google_durable_hold("m1", sa._LocalClaim(1, 1, 2, "op3"), "ok", (1, 1))
+            fc2.assert_called_once()
+
+        # _open_turn_session reuse, _claim_google_budget without store, _rollback_google_pending, _record_google_pending
+        broker._main_session_id = "existing-sid"
+        self.assertEqual(broker._open_turn_session(SimpleNamespace(), sa._ParsedGoogleRequest(route="responses"), True, 0.0), "existing-sid")
+        broker._ordinary_hold_store = None
+        c_nostore = broker._claim_google_budget({}, wc_in=5, op_id="op")
+        self.assertTrue(c_nostore.claim_id)
+        broker._ordinary_hold_store = saved_store
+
+        with (
+            patch.object(store, "remove_pending_send_locked", side_effect=OSError("rm fail")),
+            patch.object(broker, "_latch_in_memory_hold"),
+        ):
+            broker._rollback_google_pending({}, sa._LocalClaim(1, 1, 2, "op4"), object(), PendingWriteDirSyncError("sync"))
+            self.assertIn("op4", broker._pending_removals)
+        with patch.object(broker, "_budget", SimpleNamespace()), patch.object(broker, "_latch_in_memory_hold"):
+            broker._rollback_google_pending({}, sa._LocalClaim(1, 1, 2, ""), None, RuntimeError("e"))
+
+        with (
+            patch.object(store, "record_pending_send_locked", side_effect=OrdinaryHoldError("rec_err", "msg")),
+            patch.object(broker, "_rollback_google_pending"),
+            self.assertRaises(OrdinaryHoldActiveError),
+        ):
+            broker._record_google_pending("m1", {}, sa._LocalClaim(1, 1, 2, "op5"), object())
+
+        # _google_write_fence no-store + exceptions
+        broker._ordinary_hold_store = None
+        with broker._google_write_fence({"acct": None}):
+            pass
+        broker._ordinary_hold_store = saved_store
+        for exc_type in (OrdinaryHoldLockBusyError("b"), OrdinaryHoldActiveError("h", "m")):
+            with patch.object(store, "write_fence", side_effect=exc_type), self.assertRaises(type(exc_type)):
+                with broker._google_write_fence({"acct": None}):
+                    pass
+        with (
+            patch.object(store, "write_fence", side_effect=OrdinaryHoldError("code", "msg")),
+            patch.object(broker, "_latch_in_memory_hold"),
+            self.assertRaises(OrdinaryHoldActiveError),
+        ):
+            with broker._google_write_fence({"acct": None}):
+                pass
+
+        # _abort_ended_turn_claim & _claim_and_deliver_turn edges
+        with patch.object(store, "remove_pending_send_locked", side_effect=OSError("fail")):
+            broker._abort_ended_turn_claim({}, sa._LocalClaim(1, 1, 2, "op6"), object())
+            self.assertIn("op6", broker._pending_removals)
+        with patch.object(broker, "_budget", SimpleNamespace()):
+            broker._abort_ended_turn_claim({}, sa._LocalClaim(1, 1, 2, ""), None)
+
+        ended_turn = sa._GoogleTurnLifecycle()
+        ended_turn.ended = True
+        with self.assertRaisesRegex(sa.RequestRefused, "turn ended"):
+            broker._claim_and_deliver_turn(s_a, "m1", {}, ended_turn, 5)
+
+        t_mid = sa._GoogleTurnLifecycle()
+        @contextmanager
+        def end_inside_fence(_wctx):
+            t_mid.ended = True
+            yield
+        with (
+            patch.object(broker, "_recheck_after_acquire"),
+            patch.object(broker, "_google_write_fence", side_effect=end_inside_fence),
+            self.assertRaisesRegex(sa.RequestRefused, "turn ended"),
+        ):
+            broker._claim_and_deliver_turn(s_a, "m1", {}, t_mid, 5)
+
+        t_ok = sa._GoogleTurnLifecycle()
+        sent_flag = []
+        broker._ordinary_hold_store = None
+        with patch.object(broker, "_recheck_after_acquire"):
+            broker._claim_and_deliver_turn(s_a, "m1", {}, t_ok, 5, send=lambda: sent_flag.append(True))
+        self.assertEqual(sent_flag, [True])
+        broker._ordinary_hold_store = saved_store
+
+        # _execute_turn exception branches (OrdinaryHoldLockBusyError, OrdinaryHoldActiveError, coded BaseException)
+        parsed_turn = sa._ParsedGoogleRequest(route="responses", model="gemini-2.5-pro", newest_text="hi")
+        for exc_obj, expect_type in (
+            (OrdinaryHoldLockBusyError("busy"), OrdinaryHoldLockBusyError),
+            (OrdinaryHoldActiveError("held", "m"), OrdinaryHoldActiveError),
+            (sa._LocalBudgetError("code", "msg"), sa._LocalBudgetError),
+        ):
+            with (
+                patch.object(broker, "_recheck_after_acquire"),
+                patch.object(broker, "_ensure_runner", side_effect=exc_obj),
+                self.assertRaises(expect_type),
+            ):
+                broker._execute_turn(s_a, parsed_turn, threading.Event())
+        @contextmanager
+        def nondict_attempt(**_kw):
+            yield None
+        with (
+            patch.object(broker._budget, "attempt", side_effect=nondict_attempt),
+            patch.object(broker, "_recheck_after_acquire"),
+            patch.object(broker, "_ensure_runner", side_effect=OrdinaryHoldLockBusyError("busy")),
+            self.assertRaises(OrdinaryHoldLockBusyError),
+        ):
+            broker._execute_turn(s_a, parsed_turn, threading.Event())
+
+        # _format_peer_exception all branches
+        self.assertIn(b"recover-hold", broker._format_peer_exception(OrdinaryHoldActiveError("overage_hold", "m")))
+        self.assertIn(b"503", broker._format_peer_exception(OrdinaryHoldLockBusyError("busy")))
+        self.assertIn(b"400", broker._format_peer_exception(OrdinaryHoldError("err", "m")))
+        self.assertIn(b"400", broker._format_peer_exception(ProviderIntegrityError("pi", "bad")))
+        self.assertIn(
+            b"429",
+            broker._format_peer_exception(
+                BudgetExceededError("rate", http_status=429, scope_label="google/personal", used=10, limit=10, retry_after=5)
+            ),
+        )
+        self.assertIn(
+            b"400",
+            broker._format_peer_exception(
+                BudgetExceededError("cap", http_status=400, scope_label="google/personal", used=10, limit=10)
+            ),
+        )
+
+        # _handle_peer raw=None and GET /v1/models
+        p1, p2 = socket.socketpair()
+        self.addCleanup(p2.close)
+        with patch.object(broker, "_read_peer_request", return_value=None):
+            broker._handle_peer(p1)
+        p3, p4 = socket.socketpair()
+        self.addCleanup(p4.close)
+        models_req = b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nAuthorization: Bearer tok\r\n\r\n"
+        with patch.object(broker, "_read_peer_request", return_value=models_req):
+            broker._handle_peer(p3)
+        self.assertIn(b"gemini-2.5-pro", p4.recv(4096))
+
+        # _default_profile_loader skipping non-ready, busy, empty-models, and returning ready snapshot
+        inv = _reg.LabelInventory(valid=("a", "b", "c", "d"), unsafe_positions=(), resumable_disconnects=())
+        statuses = iter([
+            None,
+            _reg.RegistrationBusy("busy"),
+            _reg.RegistrationStatus("c", "r", "g", _reg.Phase.COLD_RETIREMENT_OBSERVED, sa.pinned_build_digest(), "b" * 64),
+            _reg.RegistrationStatus("d", "r2", "g2", _reg.Phase.COLD_RETIREMENT_OBSERVED, sa.pinned_build_digest(), "b" * 64),
+        ])
+        cats = iter([SimpleNamespace(models=()), SimpleNamespace(models=("gemini-2.5-pro",))])
+        def next_status(self_j):
+            val = next(statuses)
+            if isinstance(val, BaseException):
+                raise val
+            return val
+        with (
+            patch.object(sa.RegistrationJournal, "list_labels", return_value=inv),
+            patch.object(sa, "_account_home", return_value=root),
+            patch.object(sa.RegistrationJournal, "status", next_status),
+            patch.object(sa.RegistrationJournal, "read_historical_catalog", side_effect=lambda *a, **kw: next(cats)),
+        ):
+            loaded_profs = sa._default_profile_loader()
+            self.assertEqual(list(loaded_profs), ["d"])
+
+        # _active_clients & _build_slot_handle relay_args
+        self.assertFalse(sa._active_clients(broker))
+        spec_g = ProviderInstanceSpec(kind="google", label="personal", enabled=True, auth_mode="subscription")
+        pf_ready = InstancePreflight(spec=spec_g, readiness=ReadinessState.READY, models=("gemini-2.5-pro",), handle=snap)
+        handle = sa._build_slot_handle(pf_ready, 0, 8401, job, broker, sa._SlotReleaseGate())
+        with patch.object(sa, "_build_relay_args", return_value=["--arg"]):
+            self.assertEqual(handle.build_relay_args({}), ["--arg"])
+
+        # GoogleSessionAdapter edge paths
+        adapter_err = sa.GoogleSessionAdapter(
+            profile_loader=lambda: (_ for _ in ()).throw(_reg.RegistrationUnavailable("err")),
+            hold_state_dir=root / "hold-state",
+        )
+        self.assertIsNone(adapter_err.active_label())
+        self.assertEqual(adapter_err.selection_state().state, SelectionState.UNSET)
+        self.assertEqual(adapter_err.discover_instances(), ())
+        self.assertEqual(adapter_err.preflight_instance(spec_g).readiness, ReadinessState.NEEDS_VERIFY)
+
+        adapter_ok = sa.GoogleSessionAdapter(
+            profile_loader=lambda: {"personal": snap},
+            expected_build_digest=lambda: "a" * 64,
+            hold_state_dir=root / "hold-state",
+        )
+        self.assertEqual(adapter_ok.selection_state().state, SelectionState.SELECTED)
+        self.assertEqual(
+            adapter_ok.preflight_instance(ProviderInstanceSpec(kind="google", label="personal", enabled=False, auth_mode="subscription")).readiness,
+            ReadinessState.UNQUALIFIED,
+        )
+        self.assertEqual(
+            adapter_ok.preflight_instance(ProviderInstanceSpec(kind="google", label="other", enabled=True, auth_mode="subscription")).readiness,
+            ReadinessState.DISCONNECTED,
+        )
+        adapter_bad_dig = sa.GoogleSessionAdapter(
+            profile_loader=lambda: {"personal": snap},
+            expected_build_digest=lambda: "f" * 64,
+            hold_state_dir=root / "hold-state",
+        )
+        self.assertEqual(adapter_bad_dig.preflight_instance(spec_g).readiness, ReadinessState.NEEDS_VERIFY)
+
+        with patch.object(sa.OrdinaryHoldStore, "inspect_account", side_effect=OrdinaryHoldLockBusyError("busy")):
+            self.assertEqual(adapter_ok._inspect_ordinary_hold(spec_g, "b" * 64).readiness, ReadinessState.NEEDS_VERIFY)
+        with patch.object(
+            sa.OrdinaryHoldStore,
+            "inspect_account",
+            return_value=SimpleNamespace(held=True, recoverable=False, reason="hold_store_untrusted", digest="d", detail="x"),
+        ):
+            pf_untrusted = adapter_ok._inspect_ordinary_hold(spec_g, "b" * 64)
+            self.assertIn("inspect permissions", pf_untrusted.ordinary_hold.detail)
+
+        # _resolve_slot_hold, _open_slot_impl, open_discovery_slot
+        self.assertEqual(adapter_ok._resolve_slot_hold(snap, discovery_only=True, request_budget=None), (None, None))
+        with patch.object(sa.OrdinaryHoldStore, "inspect_account", side_effect=OrdinaryHoldLockBusyError("busy")), \
+                self.assertRaises(ProviderIntegrityError):
+            adapter_ok._resolve_slot_hold(snap, discovery_only=False, request_budget=sa._DefaultLaunchBudget())
+        with patch.object(
+            sa.OrdinaryHoldStore, "inspect_account", return_value=SimpleNamespace(held=True, reason="overage_hold"),
+        ), self.assertRaises(ProviderIntegrityError):
+            adapter_ok._resolve_slot_hold(snap, discovery_only=False, request_budget=sa._DefaultLaunchBudget())
+
+        with self.assertRaises(ProviderIntegrityError):
+            with adapter_ok.open_discovery_slot(
+                InstancePreflight(spec=spec_g, readiness=ReadinessState.DISCONNECTED),
+                slot_index=0, slot_root=root / "dslot", port=8401, worker_token="tok",
+                acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+            ):
+                pass
+
+        # open_discovery_slot + _snapshot_status returning None + broker is None on init error + release denied
+        with adapter_ok.open_discovery_slot(
+            pf_ready, slot_index=0, slot_root=root / "dslot-ok", port=8401, worker_token="tok",
+            acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+        ) as disc_handle:
+            self.assertEqual(disc_handle.port, 8401)
+            disc_handle.deny_lease_release()
+            with patch.object(adapter_ok, "_safe_load_profiles", return_value=({}, True)):
+                self.assertIsNone(disc_handle.broker._connection._status_checker("personal"))
+
+        with (
+            patch.object(sa, "GoogleTextSessionBroker", side_effect=RuntimeError("broker init boom")),
+            self.assertRaisesRegex(RuntimeError, "broker init boom"),
+        ):
+            with adapter_ok.open_discovery_slot(
+                pf_ready, slot_index=0, slot_root=root / "dslot-fail", port=8401, worker_token="tok",
+                acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+            ):
+                pass
+
+    def test_malformed_sse_forwarder_refusal_and_settlement_policy(self):
+        import secrets
+        import shutil
+        import struct
+        import oc_google.session_adapter as sa
+        from oc_google.live_acp_client import AcpUpstreamError, LiveAcpTurnResult, _verify_turn_receipt
+        from oc_google.metadata_destination import InferenceForwardReceipt, parse_inference_sse_receipt
+        from oc_google.metadata_ingress import InferenceGateState, TurnPermit
+        from oc_google.session_adapter import GoogleProfileSnapshot, GoogleTextSessionBroker, _InferenceForwardServer
+        from oc_openai import session_relay
+        from oc_openai.session_broker import SessionPolicy
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore
+
+        # 1. _verify_turn_receipt raises AcpUpstreamError (never AcpToolFaultError) on saw_malformed_frame.
+        p_bad = TurnPermit(expected_model="gemini-2.5-pro")
+        p_bad.receipt = parse_inference_sse_receipt(
+            200,
+            b'data: {"dup":1,"dup":2,"response":{"candidates":[{"content":{"role":"model","parts":['
+            b'{"functionCall":{"name":"mcp_oc_read","args":{}}}]}}]}}\r\n\r\n'
+            b'data: {"response":{"candidates":[{"finishReason":"STOP"}],'
+            b'"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4}}}\r\n\r\n',
+        )
+        self.assertTrue(p_bad.receipt.saw_malformed_frame)
+        self.assertFalse(p_bad.receipt.complete_200_sse)
+        with self.assertRaisesRegex(AcpUpstreamError, "malformed SSE frame"):
+            _verify_turn_receipt(p_bad)
+
+        # 2. _InferenceForwardServer refuses forwarding ANY raw_sse bytes on saw_malformed_frame or incomplete 200 SSE.
+        root = Path(tempfile.mkdtemp(prefix="oc-g-1br10-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        sock_dir = root / "sock"
+        sock_dir.mkdir(mode=0o700)
+        with patch.object(sa.ssl, "SSLContext"):
+            srv = _InferenceForwardServer(
+                sock_dir=sock_dir, cert=root / "c.pem", key=root / "k.pem", gate=InferenceGateState(),
+            )
+        self.addCleanup(srv.close)
+
+        class _BufStream:
+            def __init__(self):
+                self.sent = bytearray()
+
+            def sendall(self, data: bytes) -> None:
+                self.sent.extend(data)
+
+        req_obj = SimpleNamespace(authorization=b"Bearer tok", body=b"{}")
+        for label, receipt in (
+            ("malformed_with_stop", p_bad.receipt),
+            (
+                "incomplete_200",
+                InferenceForwardReceipt(
+                    status=200, raw_sse=b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}}\r\n\r\n',
+                    complete_200_sse=False, finish_reason=None,
+                    prompt_tokens=None, candidates_tokens=None, thoughts_tokens=None, total_tokens=None,
+                    saw_function_call=False, saw_malformed_frame=False,
+                ),
+            ),
+        ):
+            with self.subTest(forwarder_refuse=label):
+                permit = TurnPermit(expected_model="gemini-2.5-pro")
+                srv.set_turn(permit, lambda _wc, send: send())
+                stream = _BufStream()
+                with (
+                    patch.object(sa, "validate_inference_request_body", return_value=(b"{}", 10)),
+                    patch.object(
+                        sa, "exchange_inference_sse",
+                        side_effect=lambda **kw: (kw["deliver"](lambda: None), receipt)[1],
+                    ),
+                ):
+                    srv._handle_inference_call(stream, req_obj)
+                raw_out = bytes(stream.sent)
+                self.assertTrue(raw_out.startswith(b"HTTP/1.1 403 "))
+                self.assertNotIn(b"mcp_oc_read", raw_out)
+                self.assertNotIn(b"partial", raw_out)
+                self.assertIs(permit.receipt, receipt)
+
+        # 2b. _InferenceForwardServer forwards ONLY receipt.canonical_sse (never raw_sse) on clean HTTP 200 SSE.
+        p_canon = TurnPermit(expected_model="gemini-2.5-pro")
+        srv.set_turn(p_canon, lambda _wc, send: send())
+        canon_receipt = parse_inference_sse_receipt(
+            200,
+            b'data: {"Response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"n","args":{}}}]}}]}}\r\n\r\n'
+            b'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hi /home/app"}]},'
+            b'"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7},'
+            b'"traceId":"dropped-meta"}}\r\n\r\n',
+        )
+        stream_canon = _BufStream()
+        with (
+            patch.object(sa, "validate_inference_request_body", return_value=(b"{}", 10)),
+            patch.object(
+                sa, "exchange_inference_sse",
+                side_effect=lambda **kw: (kw["deliver"](lambda: None), canon_receipt)[1],
+            ),
+        ):
+            srv._handle_inference_call(stream_canon, req_obj)
+        out_canon = bytes(stream_canon.sent)
+        self.assertTrue(out_canon.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertIn(b"hi /home/app", out_canon)
+        self.assertNotIn(b"Response", out_canon)
+        self.assertNotIn(b"functionCall", out_canon)
+        self.assertNotIn(b"dropped-meta", out_canon)
+
+        # 3. End-to-end broker settlement & durable hold policy across all 3 malformed-frame cases.
+        def _run_broker_scenario(
+            *, receipts: list[InferenceForwardReceipt | None], hold_on_ambiguity: bool = False,
+            wc_in: int = 500, max_usage: int = 2_000_000,
+        ):
+            sdir = root / f"scen-{secrets.token_hex(4)}"
+            sdir.mkdir(mode=0o700)
+            hold_dir = sdir / "holds"
+            hold_dir.mkdir(mode=0o700)
+            store = OrdinaryHoldStore(hold_dir, "google", sandbox_root=sdir / "sandbox")
+            store.load_or_create_scope_key()
+            acct_key = "a" * 64
+            snap = GoogleProfileSnapshot(
+                label="personal", generation="g1", build_digest="b" * 64,
+                models=("gemini-2.5-pro",), profile_dir=sdir / "prof", account_hold_key=acct_key,
+            )
+            coord = LaunchBudgetCoordinator(max_total_requests=20, max_total_usage_tokens=max_usage)
+            budget = coord.budget_for("google:personal", "Google (personal)", max_requests=20, max_usage_tokens=max_usage)
+            idx = {"n": 0}
+            retired = {"n": 0}
+
+            class _Runner:
+                def new_session(self, *, deadline):
+                    del deadline
+                    return "sid-1"
+
+                def run_turn(self, *, session_id, model, prompt_text, deadline, cancel_event, claim_budget, on_receipt=None):
+                    del session_id, model, prompt_text, deadline, cancel_event
+                    claim_budget(wc_in)
+                    rec = receipts[idx["n"]]
+                    idx["n"] += 1
+                    if on_receipt is not None and rec is not None:
+                        on_receipt(rec)
+                    if rec is not None and (rec.saw_malformed_frame or not rec.complete_200_sse):
+                        raise AcpUpstreamError("Upstream response did not complete cleanly")
+                    return LiveAcpTurnResult(text="clean-ok", receipt=rec)
+
+                def close(self):
+                    retired["n"] += 1
+
+            conn = SimpleNamespace(require_active=lambda _b: None)
+            lease = SimpleNamespace(active=lambda: True, status=lambda: "active")
+            broker = GoogleTextSessionBroker(
+                socket_path=sdir / "broker.sock",
+                relay_proof=b"p" * 32,
+                worker_token="tok-1",
+                lease=lease,
+                connection=conn,
+                binding=SimpleNamespace(),
+                models=("gemini-2.5-pro",),
+                profile_label="personal",
+                snapshot=snap,
+                runner_factory=lambda _s: _Runner(),
+                expected_port=41000,
+                policy=SessionPolicy(
+                    request_budget=budget,
+                    ordinary_hold_store=store,
+                    account_key=acct_key,
+                    launch_id="c" * 32,
+                    hold_on_ambiguity=hold_on_ambiguity,
+                ),
+            )
+            self.addCleanup(broker.close)
+            broker.start()
+            responses: list[bytes] = []
+            for turn_i in range(len(receipts)):
+                body = json.dumps({
+                    "model": "gemini-2.5-pro", "stream": True,
+                    "input": [{"role": "user", "content": f"hello {turn_i}"}],
+                }).encode("utf-8")
+                req = (
+                    b"POST /v1/responses HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1:41000\r\n"
+                    b"Authorization: Bearer tok-1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                c_sock, s_sock = socket.socketpair()
+                t = threading.Thread(target=broker._handle_peer, args=(s_sock,), daemon=True)
+                t.start()
+                c_sock.sendall(session_relay.relay.PROOF_PREFIX + (b"p" * 32) + struct.pack("!I", len(req)) + req)
+                buf = bytearray()
+                while True:
+                    chunk = c_sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                c_sock.close()
+                t.join(timeout=5.0)
+                responses.append(bytes(buf))
+            return responses, budget, store, acct_key, broker, retired["n"]
+
+        # Case A: Malformed frame + clean STOP + valid usage -> settle actual spend, no lasting hold, next turn succeeds!
+        r_bad_known = InferenceForwardReceipt(
+            status=200, raw_sse=b"", complete_200_sse=False, finish_reason="STOP",
+            prompt_tokens=30, candidates_tokens=10, thoughts_tokens=5, total_tokens=45,
+            saw_function_call=False, saw_malformed_frame=True,
+        )
+        r_clean = InferenceForwardReceipt(
+            status=200, raw_sse=b"", complete_200_sse=True, finish_reason="STOP",
+            prompt_tokens=20, candidates_tokens=5, thoughts_tokens=0, total_tokens=25,
+            saw_function_call=False, saw_malformed_frame=False,
+        )
+        resps_a, bud_a, store_a, key_a, brk_a, ret_a = _run_broker_scenario(receipts=[r_bad_known, r_clean])
+        self.assertIn(b"google_turn_failed", resps_a[0])
+        self.assertIn(b"clean-ok", resps_a[1])
+        self.assertEqual(brk_a._consecutive_tool_faults, 0)
+        self.assertGreaterEqual(ret_a, 1)
+        self.assertEqual(bud_a._usage_used, 45 + 25)
+        self.assertFalse(store_a.inspect_account(key_a).held)
+
+        # Case A2: Malformed frame + clean STOP + overage usage still latches overage_hold!
+        r_bad_over = InferenceForwardReceipt(
+            status=200, raw_sse=b"", complete_200_sse=False, finish_reason="STOP",
+            prompt_tokens=999, candidates_tokens=10, thoughts_tokens=0, total_tokens=1009,
+            saw_function_call=False, saw_malformed_frame=True,
+        )
+        resps_over, _bud_o, store_o, key_o, _brk_o, _ret_o = _run_broker_scenario(receipts=[r_bad_over], wc_in=500)
+        self.assertIn(b"google_turn_failed", resps_over[0])
+        self.assertEqual(store_o.inspect_account(key_o).reason, "overage_hold")
+
+        # Case B: Malformed frame + clean STOP + NO usage -> charges worst case + increments missing-usage streak (3 -> hold).
+        r_bad_nousage = InferenceForwardReceipt(
+            status=200, raw_sse=b"", complete_200_sse=False, finish_reason="STOP",
+            prompt_tokens=None, candidates_tokens=None, thoughts_tokens=None, total_tokens=None,
+            saw_function_call=False, saw_malformed_frame=True,
+        )
+        resps_b, bud_b, store_b, key_b, _brk_b, _ret_b = _run_broker_scenario(
+            receipts=[r_bad_nousage, r_bad_nousage, r_bad_nousage], wc_in=500,
+        )
+        for resp in resps_b:
+            self.assertIn(b"google_turn_failed", resp)
+        self.assertEqual(bud_b._usage_used, 3 * (500 + sa._MAX_OUTPUT_TOKENS))
+        self.assertEqual(store_b.inspect_account(key_b).reason, "telemetry_missing_hold")
+
+        # Case C: Malformed frame WITHOUT finishReason (even with mid-stream usage!) -> uncertain_charged + hold_on_ambiguity!
+        r_bad_nostop = InferenceForwardReceipt(
+            status=200, raw_sse=b"", complete_200_sse=False, finish_reason=None,
+            prompt_tokens=30, candidates_tokens=10, thoughts_tokens=0, total_tokens=40,
+            saw_function_call=False, saw_malformed_frame=True,
+        )
+        resps_c, bud_c, store_c, key_c, _brk_c, _ret_c = _run_broker_scenario(
+            receipts=[r_bad_nostop], hold_on_ambiguity=True, wc_in=500,
+        )
+        self.assertIn(b"google_turn_failed", resps_c[0])
+        self.assertEqual(bud_c._usage_used, 500 + sa._MAX_OUTPUT_TOKENS)
+        self.assertEqual(store_c.inspect_account(key_c).reason, "ambiguous_send_hold")
+
+        # Case D (P2-1): Incomplete 200 SSE WITHOUT malformed frame (saw_malformed_frame=False, finish_reason=None)
+        # carrying partial mid-stream usageMetadata must NOT refund worst-case reservation -> uncertain_charged + hold!
+        r_inc_mid_usage = InferenceForwardReceipt(
+            status=200, raw_sse=b"", complete_200_sse=False, finish_reason=None,
+            prompt_tokens=30, candidates_tokens=10, thoughts_tokens=0, total_tokens=40,
+            saw_function_call=False, saw_malformed_frame=False,
+        )
+        resps_d, bud_d, store_d, key_d, _brk_d, _ret_d = _run_broker_scenario(
+            receipts=[r_inc_mid_usage], hold_on_ambiguity=True, wc_in=500,
+        )
+        self.assertIn(b"google_turn_failed", resps_d[0])
+        self.assertEqual(bud_d._usage_used, 500 + sa._MAX_OUTPUT_TOKENS)
+        self.assertEqual(store_d.inspect_account(key_d).reason, "ambiguous_send_hold")
 
 
 if __name__ == "__main__":

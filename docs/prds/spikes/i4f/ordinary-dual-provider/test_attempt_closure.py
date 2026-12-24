@@ -11,18 +11,24 @@ from pathlib import Path
 import socket
 import stat
 import subprocess
+import traceback
 from typing import Union, cast
 import unittest
 from unittest.mock import patch
 from uuid import UUID
 
+# The fixture establishes the repository and stock-envelope import paths.
 import check_fake_pair as stock_fixture
 import attempt_closure as closure
+import claude_single_frame as claude
+import test_prepared_provider_route as prepared_fixture
 from fake_pair_probe import CaptureInconclusive, PickerRefused, StockExit
+from fake_pair_wire import CapturedFrame
 from submit_witness import ClockScope
 
 
 SHA = "a" * 64
+_UNEXPECTED_IO = "unexpected I/O"
 TCP = closure.SocketClass("AF_INET", "SOCK_STREAM")
 CONTROL = closure.SocketClass("AF_UNIX", "SOCK_SEQPACKET")
 CHALLENGE = b"synthetic-challenge".ljust(32, b"-")
@@ -186,7 +192,7 @@ def calibration(fixture, *, with_syn=False):
     )
 
 
-def prepared(fixture):
+def prepared(fixture, *, ingress=None, one_flow=False, owner_close_ns=705):
     pins = fixture.pins().prepared
     stock = stock_actor(pins)
     relay, owner = actor("relay", 225, stock.netns), actor("owner", 226, "owner-netns")
@@ -204,20 +210,19 @@ def prepared(fixture):
                                             for op in ("send", "sendto", "sendmsg"))),
         replace(owner_policy, enabled=tuple(closure.Capability(op, CONTROL) for op in ("send", "sendto"))),
     )
-    ingress = fixture.ingress(stock_fixture.GOOGLE, WIRE)
+    if ingress is None:
+        ingress = fixture.ingress(stock_fixture.GOOGLE, WIRE)
     credentials = closure.PeerCredentials(relay.pid, relay.uid, 1000)
     control = closure.ControlPin(owner_control, relay_control, credentials, closure.Span(565, 601))
     pin = closure.CapturePin(relay, owner, ingress.binding, control)
     policy = fixture_policy(pins, "prepared", roles, capture=pin)
     epoch = policy.epoch
     first = fd(3, 101, stock.netns)
-    second = fd(4, 102, stock.netns)
     worker_alpha = replace(first, local=ALPHA, remote=CAPTURE)
-    worker_beta = replace(second, local=BETA, remote=CAPTURE)
     accepted = fd(11, 502, stock.netns, CAPTURE, ALPHA)
     received = replace(accepted, number=12)
     handoff = "relay-owner-handoff"
-    events = (
+    events = [
         event(epoch, 390, "create", stock, first),
         event(epoch, 505, "assign", stock, worker_alpha),
         event(epoch, 520, "accept", relay, accepted, origin=closure.FdOrigin(relay, listener.number)),
@@ -226,18 +231,25 @@ def prepared(fixture):
         event(epoch, 590, "close", relay, accepted),
         event(epoch, 592, closure._INSTALL, owner, received, origin=closure.FdOrigin(relay, accepted.number),
               handoff=handoff, invocation="proof-call", control=owner_control),
-        event(epoch, 705, "close", owner, received),
-        event(epoch, 850, "create", stock, second),
-        event(epoch, 905, "assign", stock, worker_beta),
+        event(epoch, owner_close_ns, "close", owner, received),
         event(epoch, 930, "close", stock, worker_alpha),
-        event(epoch, 940, "close", stock, worker_beta),
         event(epoch, 950, "close", relay, listener),
         event(epoch, 960, "close", relay, relay_control),
         event(epoch, 965, "close", owner, owner_control),
         event(epoch, LIFETIME.last, "retire", stock),
         event(epoch, 980, "retire", relay),
         event(epoch, 990, "retire", owner),
-    )
+    ]
+    attempts = [connect(epoch, stock, first, "a-call", 500, 515, CAPTURE)]
+    packets = [packet(epoch, stock, worker_alpha, "fixture-1", 510)]
+    if not one_flow:
+        second = fd(4, 102, stock.netns)
+        worker_beta = replace(second, local=BETA, remote=CAPTURE)
+        events.extend((event(epoch, 850, "create", stock, second), event(epoch, 905, "assign", stock, worker_beta),
+                       event(epoch, 940, "close", stock, worker_beta)))
+        attempts.append(connect(epoch, stock, second, "b-call", 900, 920, CAPTURE))
+        packets.append(packet(epoch, stock, worker_beta, "fixture-2", 910))
+    events.sort(key=lambda item: item.at)
     accepted_proof = closure.AcceptedFdReadbackV1(epoch, relay, accepted, 525, handoff, ingress.binding,
                                                  "fixture-1")
     owner_proof = closure.OwnerFdReadbackV1(epoch, owner, received, 595, handoff, ingress.binding, "fixture-1")
@@ -257,12 +269,10 @@ def prepared(fixture):
                                             sha256(PROOF).hexdigest())
     capture = closure.CaptureEvidenceV1(accepted_proof, owner_proof, frame_proof, ingress, transferred)
     batch = batch_for(
-        policy, attempts=(connect(epoch, stock, first, "a-call", 500, 515, CAPTURE),
-                          connect(epoch, stock, second, "b-call", 900, 920, CAPTURE)),
+        policy, attempts=tuple(attempts),
         writes=(write(epoch, stock, worker_alpha, "write-head", 530, 540, ingress.head),
                 write(epoch, stock, worker_alpha, "write-body", 550, 560, ingress.body), *control_writes),
-        events=events, packets=(packet(epoch, stock, worker_alpha, "fixture-1", 510),
-                                packet(epoch, stock, worker_beta, "fixture-2", 910)),
+        events=tuple(events), packets=tuple(packets),
         capture=capture,
     )
     return policy, batch
@@ -1058,14 +1068,14 @@ class AttemptClosureTests(unittest.TestCase):
         with ExitStack() as stack:
             for module, attribute in ((builtins, "open"), (os, "open"), (os, "read"), (os, "write"),
                                       (socket, "socket"), (subprocess, "Popen")):
-                stack.enter_context(patch.object(module, attribute, side_effect=AssertionError("unexpected I/O")))
+                stack.enter_context(patch.object(module, attribute, side_effect=AssertionError(_UNEXPECTED_IO)))
             result = closure.reconcile(self.policy, self.batch)
             self.assertEqual(result.writes.count, 5)
             self.refuses("peer", batch=replace(self.batch, peer=replace(self.batch.peer, bytes_seen=1)))
 
 
-def dynamic_prepared(fixture):
-    old_policy, old_batch = prepared(fixture)
+def dynamic_prepared(fixture, *, ingress=None, one_flow=False, owner_close_ns=705):
+    old_policy, old_batch = prepared(fixture, ingress=ingress, one_flow=one_flow, owner_close_ns=owner_close_ns)
     capture = old_policy.capture
     control = capture.control
     stock, relay, owner = old_policy.roles
@@ -1544,7 +1554,7 @@ class DynamicAttemptClosureTests(unittest.TestCase):
         with ExitStack() as stack:
             for module, attribute in ((builtins, "open"), (os, "open"), (os, "read"), (os, "write"),
                                       (socket, "socket"), (subprocess, "Popen")):
-                stack.enter_context(patch.object(module, attribute, side_effect=AssertionError("unexpected I/O")))
+                stack.enter_context(patch.object(module, attribute, side_effect=AssertionError(_UNEXPECTED_IO)))
             result = closure.reconcile_dynamic_prepared(self.policy, self.batch)
             self.assertEqual(result.attempts.count, 3)
 
@@ -1556,6 +1566,515 @@ class DynamicAttemptClosureTests(unittest.TestCase):
                 self.refuses("peer", batch=replace(self.batch, peer=changed))
         common = replace(self.batch.common, peer=replace(self.batch.common.peer, bytes_seen=1))
         self.refuses("peer", batch=replace(self.batch, common=common))
+
+
+class ClaudeSingleFrameTests(unittest.TestCase):
+    transfer_id = "relay-owner-handoff"
+    expected_port = stock_fixture.CAPTURE_PORT
+
+    def make_request(self, stock_source, mode, boot_ns, wire):
+        fixture = prepared_fixture.OrdinaryFirstWorkerRequestTests()
+        collected, held, selection, approval = fixture.make_case("claude", prepared_fixture.DiscoveryUiMode(mode))
+        generation = stock_source.pins().prepared
+        binding = replace(approval.binding, worker_incarnation=generation.worker_incarnation)
+        approval = replace(approval, binding=binding)
+        case = prepared_fixture._ComposerCase(collected, held, selection)
+        boot_id = str(stock_source.stock.scope.boot_id)
+        case.now = replace(case.now, nanoseconds=boot_ns, boot_id=boot_id)
+        case.pins = replace(case.pins, cutoff=replace(case.now, nanoseconds=boot_ns + 200))
+        composer = prepared_fixture.composer
+        case.opening = composer._Opening(composer._Observation(selection, case.pins, case.now))
+        case.arm()
+        case.replace_prompt(fixture.prompt.encode())
+        case.session.enter(case.owner, case.enter_event())
+        submission = case.session.take_submission(case.owner)
+        target = prepared_fixture.FirstWorkerTextTarget(
+            self.expected_port, "synthetic-bearer", sha256(fixture.instructions.encode()).hexdigest(), 512,
+        )
+        approved = prepared_fixture.ApprovedFirstWorkerTurn(
+            approval, selection, submission.row, submission.draft.digest, self.transfer_id, target,
+        )
+        raw = fixture.wire(fixture.request_body(), port=self.expected_port) if wire is None else wire
+        observed = prepared_fixture.ObservedFirstWorkerRequest(
+            approval.request_id, approval.event_id, binding, self.transfer_id, sha256(raw).hexdigest(),
+        )
+        return raw, submission, approved, observed
+
+    def make_frame(self, *, mode="full", disposition="peer_eof", boot_ns=10, later=False, wire=None,
+                   owner_close_ns=705):
+        stock_source = stock_fixture.ScriptedFullChecks()
+        stock_source.setUp()
+        raw, submission, approved, observed = self.make_request(stock_source, mode, boot_ns, wire)
+        head, delimiter, body = raw.partition(b"\r\n\r\n")
+        head += delimiter
+        ingress = stock_source.ingress(stock_fixture.GOOGLE, body, head=head)
+        handoff = replace(ingress.binding, scoped_id=approved.approval.binding.scoped_id)
+        policy, batch = dynamic_prepared(
+            stock_source, ingress=replace(ingress, binding=handoff), one_flow=True, owner_close_ns=owner_close_ns,
+        )
+        capture = batch.common.capture
+        stream = stock_fixture.UserStream(len(head), len(raw), sha256(body).hexdigest(), sha256(raw).hexdigest())
+        flow = stock_source.flow(ingress.flow_token, stock_source.alpha, 500, user=stream)
+        submit = stock_source.timing(
+            pending=() if later else (flow,), later=(flow,) if later else (),
+            exit_clock=batch.common.clocks.stock_exit.clock,
+        )
+        if later:
+            submit = replace(submit, receipt=stock_fixture.sample(470))
+        frontend = claude._Frontend(
+            policy.common.epoch, mode, stock_source.stock, sha256(b"launcher").hexdigest(),
+            sha256(b"image").hexdigest(), sha256(b"observed discovery configuration").hexdigest(),
+            approved.approval.binding.config_digest, sha256(f"{mode} pane".encode()).hexdigest(),
+        )
+        parent_source = producer(20, "parent-arm-observer")
+        stream_source = producer(21, "stream-end-observer")
+        parent = self.make_parent(frontend, parent_source, submission, approved, observed, handoff, submit.arm)
+        pins = claude.ClaudeSingleFramePins(
+            frontend, submission, approved, handoff, self.transfer_id, policy, parent_source, stream_source,
+            parent.scope.boot_id, parent.scope.resume_epoch, submit.observer, ingress.flow_token, capture.owner.actor,
+            capture.owner.descriptor, stock_source.alpha, "read",
+        )
+        boundary = self.make_boundary(policy, batch, pins, stream, disposition)
+        evidence = claude.ClaudeSingleFrameEvidence(
+            replace(frontend), claude._ClaudeCapturedBytes(head, body), observed, batch, submit, parent, boundary,
+        )
+        return pins, evidence
+
+    def make_parent(self, frontend, source, submission, approved, observed, handoff, arm):
+        moment = submission.submitted_at
+        scope = claude._ParentScope(
+            moment.boot_id, moment.resume_epoch, frontend.stock,
+        )
+        commit = claude._ParentCommit(
+            submission, approved, moment, observed.request_id, observed.event_id, observed.transfer_id, 11,
+        )
+        lower, upper = stock_fixture.sample(80), stock_fixture.sample(90)
+        checkpoints = (
+            claude._ParentCheckpoint("before_commit", 10, lower, frontend.epoch, source, scope, commit),
+            claude._ParentCheckpoint("after_commit", 12, upper, frontend.epoch, source, scope, commit),
+            claude._ParentCheckpoint("arm", 13, arm, frontend.epoch, source, scope, commit),
+        )
+        continuous = claude._ParentArmContinuity(
+            frontend.epoch, source, scope, replace(scope), closure.Span(76, 105), 10, 14, 4, 0, 0, 0, 0,
+            commit, checkpoints,
+        )
+        return claude._ParentBeforeArm(
+            frontend.epoch, source, scope, submission, approved, moment, observed.binding,
+            handoff, observed.request_id, observed.event_id, observed.transfer_id,
+            lower, upper, arm, 10, 12, 13, continuous,
+        )
+
+    def make_boundary(self, policy, batch, pins, stream, disposition):
+        owner = batch.common.capture.owner
+        owner_close = next(record for record in batch.common.inventory.events
+                           if record.action == "close" and record.actor == owner.actor
+                           and record.descriptor == owner.descriptor)
+        eof = disposition == "peer_eof"
+        span = closure.Span(701, 703) if eof else closure.Span(owner_close.at, owner_close.at)
+        ending = claude._Ending(
+            policy.common.epoch, 1, pins.stream_producer, owner.actor, owner.descriptor, pins.flow_token,
+            pins.transfer_id, span, disposition, pins.read_operation if eof else "close", 0,
+        )
+        roles = (closure.CoveredRole(owner.actor, (closure.Capability(pins.read_operation, TCP),
+                                                   closure.Capability("close", TCP))),)
+        coverage = closure.CoverageV1(
+            policy.common.epoch, pins.stream_producer, roles, policy.common.window, 1, 2, 1, 0, 0, 0, 0,
+        )
+        return claude.ClaudeFrameBoundary(
+            owner, stream, ending, coverage, owner_close.at, owner_close.sequence, stream.body_end, 0, 0, 0, 0,
+        )
+
+    def assert_refused(self, pins, evidence):
+        with self.assertRaisesRegex(claude.ClaudeSingleFrameRefused, "^claude_single_frame_refused$") as caught:
+            claude.verify_claude_single_frame(pins, evidence)
+        self.assertTrue(caught.exception.__suppress_context__)
+        return caught.exception
+
+    def test_full_eof_and_mini_owner_close_with_distinct_clock_domains(self):
+        cases = (
+            ("full", "peer_eof", 10, False, 705),
+            ("mini", "owner_close", 2_000_000_000_000_000_000, True, 976),
+        )
+        for mode, disposition, parent_time, later, owner_close in cases:
+            with self.subTest(mode=mode):
+                pins, evidence = self.make_frame(
+                    mode=mode, disposition=disposition, boot_ns=parent_time, later=later, owner_close_ns=owner_close,
+                )
+                result = closure._reconcile_dynamic_single_flow(pins.policy, evidence.batch)
+                with ExitStack() as stack:
+                    for module, attribute in ((builtins, "open"), (os, "open"), (os, "read"), (os, "write"),
+                                              (socket, "socket"), (subprocess, "Popen")):
+                        stack.enter_context(patch.object(module, attribute, side_effect=AssertionError(_UNEXPECTED_IO)))
+                    receipt = claude.verify_claude_single_frame(pins, evidence)
+                self.assertEqual((receipt.frontend, receipt.case, receipt.disposition),
+                                 (mode, pins.frontend.epoch.case, disposition))
+                self.assertEqual((receipt.tcp_flows, receipt.control_flows), (1, 1))
+                self.assertEqual(receipt.request_sha256, evidence.observed.request_sha256)
+                self.assertEqual(receipt.body_sha256, sha256(evidence.captured.body).hexdigest())
+                self.assertEqual((receipt.body_start, receipt.body_end),
+                                 (len(evidence.captured.head), len(evidence.captured.head + evidence.captured.body)))
+                self.assertEqual(receipt.closure_sha256, result.closure.metadata_sha256)
+                self.assertEqual((result.owner_closed_ns, result.owner_close_sequence),
+                                 (owner_close, evidence.boundary.owner_close_sequence))
+                self.assertNotEqual(result.owner_close_sequence, evidence.boundary.ending.sequence)
+
+    def test_legacy_and_private_dynamic_entries_keep_opposite_cardinality(self):
+        fixture = stock_fixture.ScriptedFullChecks()
+        fixture.setUp()
+        policy, batch = dynamic_prepared(fixture)
+        self.assertEqual(len(closure.reconcile_dynamic_prepared(policy, batch).ledger.attempts), 2)
+        with self.assertRaises(closure.ClosureRefused):
+            closure._reconcile_dynamic_single_flow(policy, batch)
+        pins, evidence = self.make_frame()
+        with self.assertRaises(closure.ClosureRefused):
+            closure.reconcile_dynamic_prepared(pins.policy, evidence.batch)
+
+    def test_frontend_and_first_request_identity_cannot_cross(self):
+        pins, evidence = self.make_frame(mode="mini")
+        for change in (
+            {"mode": "full"}, {"image_sha256": "9" * 64}, {"launcher_sha256": "9" * 64},
+            {"pane_receipt_sha256": None}, {"prepared_config_sha256": "9" * 64},
+            {"discovery_config_sha256": pins.approved.selection.context.display_digest},
+        ):
+            with self.subTest(frontend=tuple(change)):
+                self.assert_refused(pins, replace(evidence, frontend=replace(evidence.frontend, **change)))
+        wrong_mode = replace(evidence.frontend, mode="full")
+        self.assert_refused(replace(pins, frontend=wrong_mode), replace(evidence, frontend=wrong_mode))
+        observed = evidence.observed
+        binding = observed.binding
+        for change in (
+            {"request_id": "crossed-request"}, {"event_id": "crossed-event"}, {"transfer_id": "crossed-transfer"},
+            {"request_sha256": "9" * 64}, {"binding": replace(binding, placement_digest="9" * 64)},
+            {"binding": replace(binding, registration=replace(binding.registration, provider="google"))},
+            {"binding": replace(binding, registration=replace(binding.registration, label="other-profile"))},
+            {"binding": replace(binding, model="other-model")},
+        ):
+            with self.subTest(request=change):
+                self.assert_refused(pins, replace(evidence, observed=replace(observed, **change)))
+        target = replace(pins.approved.target, port=self.expected_port + 1)
+        with patch.object(claude, "verify_ordinary_first_request") as decode:
+            self.assert_refused(replace(pins, approved=replace(pins.approved, target=target)), evidence)
+            decode.assert_not_called()
+
+    def test_independently_matched_transport_does_not_excuse_request_grammar(self):
+        fixture = prepared_fixture.OrdinaryFirstWorkerRequestTests()
+        original = fixture.request_body()
+        changes = (
+            (original, {"token": b"changed-token"}), (original, {"route": b"POST /v1/chat/completions"}),
+            ({**original, "instructions": "changed instructions"}, {}),
+            ({**original, "max_output_tokens": 511}, {}), (fixture.request_body(fixture.prompt.strip()), {}),
+            ({**original, "tools": []}, {}), ({**original, "previous_response_id": "previous"}, {}),
+            (b"{", {}),
+        )
+        for index, (body, options) in enumerate(changes):
+            with self.subTest(case=index):
+                wire = fixture.wire(body, port=self.expected_port, **options)
+                pins, evidence = self.make_frame(wire=wire)
+                self.assert_refused(pins, evidence)
+
+    def test_frame_carriers_and_worker_writes_are_capped_before_decoding(self):
+        pins, evidence = self.make_frame()
+        head, body = evidence.captured.head, evidence.captured.body
+        shifted = replace(evidence.captured, head=head[:-1], body=head[-1:] + body)
+        self.assertEqual(shifted.head + shifted.body, head + body)
+        with patch.object(claude, "verify_ordinary_first_request") as decode, \
+                patch.object(closure, "_reconcile_dynamic") as reconcile:
+            for captured in (
+                replace(evidence.captured, head=head.replace(b"POST", b"HEAD")), replace(evidence.captured, body=b"{}"),
+                shifted, replace(evidence.captured, head=b"x" * (16 * 1024 - 3) + b"\r\n\r\n"),
+                replace(evidence.captured, body=b"x" * (32 * 1024 - len(head) + 1)),
+                replace(evidence.captured, body=bytearray(body)),
+            ):
+                self.assert_refused(pins, replace(evidence, captured=captured))
+            common = evidence.batch.common
+            first, second, *control = common.writes
+            too_long = replace(second, accepted=b"x" * (32 * 1024 - len(first.accepted) + 1))
+            for write_record in (too_long, replace(second, accepted=bytearray(second.accepted))):
+                changed = replace(common, writes=(first, write_record, *control))
+                self.assert_refused(pins, replace(evidence, batch=replace(evidence.batch, common=changed)))
+            decode.assert_not_called()
+            reconcile.assert_not_called()
+
+    def test_wire_limit_accepts_exact_size_and_checks_both_ingress_carriers(self):
+        fixture = prepared_fixture.OrdinaryFirstWorkerRequestTests()
+        raw = fixture.wire(fixture.request_body(), port=self.expected_port)
+        _, _, body = raw.partition(b"\r\n\r\n")
+        overhead = len(fixture.wire(b" " * (32 * 1024), port=self.expected_port)) - 32 * 1024
+        padding = b" " * (32 * 1024 - overhead - len(body))
+        exact = fixture.wire(body + padding, port=self.expected_port)
+        self.assertEqual(len(exact), 32 * 1024)
+        pins, evidence = self.make_frame(wire=exact)
+        self.assertEqual(claude.verify_claude_single_frame(pins, evidence).body_end, len(exact))
+
+        common = evidence.batch.common
+        capture = common.capture
+        for change in ({"head": b"x" * (16 * 1024 + 1)}, {"body": capture.ingress.body + b"x"},
+                       {"relay_closed": False}, {"authenticated": False}):
+            with self.subTest(ingress=tuple(change)), patch.object(claude, "verify_ordinary_first_request") as decode:
+                modified = replace(common, capture=replace(capture, ingress=replace(capture.ingress, **change)))
+                self.assert_refused(pins, replace(evidence, batch=replace(evidence.batch, common=modified)))
+                decode.assert_not_called()
+
+    def test_parent_witness_binds_original_objects_and_all_identities(self):
+        pins, evidence = self.make_frame()
+        parent = evidence.parent
+        self.assert_refused(pins, replace(evidence, parent=None))
+        self.assert_refused(pins, replace(evidence, parent=object.__new__(claude._ParentBeforeArm)))
+        self.assertEqual(replace(parent.submission), parent.submission)
+        self.assertEqual(replace(parent.approved), parent.approved)
+        for change in (
+            {"submission": replace(parent.submission)}, {"approved": replace(parent.approved)},
+            {"producer": replace(parent.producer, start=parent.producer.start + 1)},
+            {"request_id": "older-request"}, {"event_id": "older-event"}, {"transfer_id": "older-transfer"},
+            {"handoff": replace(parent.handoff, relay_incarnation="older-relay")},
+            {"binding": replace(parent.binding, config_digest="9" * 64)},
+            {"epoch": replace(parent.epoch, case="other-case")},
+            {"moment": replace(parent.moment, boot_id=str(UUID(int=9)))},
+            {"moment": replace(parent.moment, resume_epoch="different-resume")},
+            {"scope": replace(parent.scope, stock=replace(parent.scope.stock, terminal="crossed-terminal"))},
+        ):
+            with self.subTest(parent=tuple(change)):
+                self.assert_refused(pins, replace(evidence, parent=replace(parent, **change)))
+        stock = parent.scope.stock
+        for change in ({"boot_id": UUID(int=9)}, {"time_namespace": "crossed-clock"}, {"generation": UUID(int=9)}):
+            with self.subTest(clock=change):
+                crossed = replace(stock, scope=replace(stock.scope, **change))
+                scope = replace(parent.scope, stock=crossed)
+                self.assert_refused(pins, replace(evidence, parent=replace(parent, scope=scope)))
+
+    def test_parent_clock_bracket_rejects_missing_late_overlap_and_malformed_samples(self):
+        pins, evidence = self.make_frame()
+        parent = evidence.parent
+        lower, upper, arm = parent.lower, parent.upper, parent.arm
+        wide = replace(lower)
+        object.__setattr__(wide, "realtime_after_ns", lower.realtime_before_ns + 1_000_001)
+        for change in (
+            {"lower": None}, {"lower": upper}, {"lower": arm},
+            {"upper": replace(upper, monotonic_ns=lower.monotonic_ns)},
+            {"upper": replace(upper, realtime_before_ns=lower.realtime_after_ns,
+                              realtime_after_ns=lower.realtime_after_ns + 1)},
+            {"lower": wide}, {"arm": replace(arm, realtime_after_ns=arm.realtime_after_ns + 1)},
+            {"lower_seq": parent.upper_seq}, {"upper_seq": parent.arm_seq}, {"arm_seq": parent.continuity.next_seq},
+        ):
+            with self.subTest(clock=tuple(change)):
+                self.assert_refused(pins, replace(evidence, parent=replace(parent, **change)))
+
+    def test_parent_bracket_limits_each_clock_independently(self):
+        _, evidence = self.make_frame()
+        parent = evidence.parent
+        limit = claude.DELIVERY_DEADLINE_NS
+        arm = replace(parent.arm, monotonic_ns=parent.lower.monotonic_ns + limit)
+        claude._parent_times(replace(parent, arm=arm), arm)
+        arm = replace(arm, monotonic_ns=arm.monotonic_ns + 1)
+        past_monotonic_limit = replace(parent, arm=arm)
+        with self.assertRaises(claude.ClaudeSingleFrameRefused):
+            claude._parent_times(past_monotonic_limit, arm)
+        start = parent.arm.realtime_after_ns - limit
+        lower = replace(parent.lower, realtime_before_ns=start, realtime_after_ns=start + 1)
+        claude._parent_times(replace(parent, lower=lower), parent.arm)
+        lower = replace(lower, realtime_before_ns=start - 1)
+        past_realtime_limit = replace(parent, lower=lower)
+        with self.assertRaises(claude.ClaudeSingleFrameRefused):
+            claude._parent_times(past_realtime_limit, parent.arm)
+
+    def test_parent_continuity_independently_covers_bracket_and_no_loss(self):
+        pins, evidence = self.make_frame()
+        parent = evidence.parent
+        continuity = parent.continuity
+        for change in (
+            {"start": replace(continuity.start, resume_epoch="changed-resume")},
+            {"end": replace(continuity.end, stock=replace(continuity.end.stock, start=1))},
+            {"window": replace(continuity.window, first=parent.lower.monotonic_ns + 1)},
+            {"window": replace(continuity.window, last=parent.arm.monotonic_ns - 1)},
+            {"first_seq": continuity.first_seq + 1}, {"next_seq": continuity.next_seq + 1}, {"count": True},
+            {"lost": 1}, {"drop": 1}, {"refusal": 1}, {"residual": 1},
+        ):
+            with self.subTest(continuity=tuple(change)):
+                self.assert_refused(pins, replace(evidence, parent=replace(parent, continuity=replace(continuity, **change))))
+
+    def test_parent_bracket_requires_exact_producer_samples_and_roles(self):
+        pins, evidence = self.make_frame()
+        parent = evidence.parent
+        continuity = parent.continuity
+        before, after, arm = continuity.checkpoints
+        changed_lower = stock_fixture.sample(83)
+        self.assertTrue(changed_lower.precedes(parent.upper))
+        self.assert_refused(pins, replace(evidence, parent=replace(parent, lower=changed_lower)))
+
+        acknowledgement = replace(after, sample=stock_fixture.sample(86))
+        self.assertTrue(acknowledgement.sample.precedes(parent.upper))
+        # A timestamp that sorts before the summary's upper bound can still be an acknowledgement.
+        apparent_bracket = replace(parent, lower=acknowledgement.sample,
+                                   continuity=replace(continuity, checkpoints=(acknowledgement, after, arm)))
+        self.assert_refused(pins, replace(evidence, parent=apparent_bracket))
+        relabelled = replace(acknowledgement, role=before.role)
+        relabelled_receipt = replace(continuity, checkpoints=(relabelled, after, arm))
+        self.assert_refused(pins, replace(evidence, parent=replace(apparent_bracket, continuity=relabelled_receipt)))
+
+        for checkpoints in ((after, arm), (before, arm), (before, after), (after, before, arm), (before, after, arm, arm)):
+            with self.subTest(checkpoints=len(checkpoints)):
+                changed = replace(parent, continuity=replace(continuity, checkpoints=checkpoints))
+                self.assert_refused(pins, replace(evidence, parent=changed))
+        for change in (
+            {"role": None}, {"role": after.role}, {"sequence": before.sequence - 1},
+            {"sample": changed_lower}, {"epoch": replace(before.epoch, case="crossed-case")},
+            {"producer": replace(before.producer, start=before.producer.start + 1)},
+            {"scope": replace(before.scope, resume_epoch="crossed-resume")},
+            {"commit": replace(before.commit)},
+        ):
+            with self.subTest(checkpoint=tuple(change)):
+                changed = replace(continuity, checkpoints=(replace(before, **change), after, arm))
+                self.assert_refused(pins, replace(evidence, parent=replace(parent, continuity=changed)))
+
+    def test_parent_commit_is_original_and_strictly_between_checkpoints(self):
+        pins, evidence = self.make_frame()
+        parent = evidence.parent
+        continuity = parent.continuity
+        commit = continuity.commit
+        for change in (
+            {"submission": replace(commit.submission)}, {"approved": replace(commit.approved)},
+            {"moment": replace(commit.moment, nanoseconds=commit.moment.nanoseconds + 1)},
+            {"request_id": "older-request"}, {"event_id": "older-event"}, {"transfer_id": "older-transfer"},
+            {"sequence": parent.lower_seq}, {"sequence": parent.upper_seq},
+            {"sequence": continuity.first_seq - 1}, {"sequence": continuity.next_seq},
+        ):
+            with self.subTest(commit=change):
+                changed = replace(commit, **change)
+                checkpoints = tuple(replace(record, commit=changed) for record in continuity.checkpoints)
+                attestation = replace(continuity, commit=changed, checkpoints=checkpoints)
+                self.assert_refused(pins, replace(evidence, parent=replace(parent, continuity=attestation)))
+
+    def test_terminal_observation_binds_exact_stock_exit_owned_fd_and_close_anchor(self):
+        pins, evidence = self.make_frame(owner_close_ns=976)
+        boundary = evidence.boundary
+        ending = boundary.ending
+        for change in (
+            {"producer": replace(ending.producer, start=ending.producer.start + 1)},
+            {"descriptor": replace(ending.descriptor, number=ending.descriptor.number + 1)},
+            {"transfer_id": "crossed-transfer"}, {"flow_token": "crossed-flow"},
+            {"span": closure.Span(700, 700)}, {"span": closure.Span(975, 975)},
+            {"operation": "peek"}, {"result": -1}, {"result": False}, {"sequence": True},
+        ):
+            with self.subTest(ending=change):
+                self.assert_refused(pins, replace(evidence, boundary=replace(boundary, ending=replace(ending, **change))))
+        for change in (
+            {"owner": replace(boundary.owner, at=boundary.owner.at + 1)},
+            {"owner_closed_ns": boundary.owner_closed_ns - 1}, {"owner_close_sequence": ending.sequence},
+            {"earlier_eof": 1}, {"extra_endings": 1}, {"extra_frames": 1}, {"tail_bytes": 1},
+            {"seen_end": boundary.seen_end + 1},
+        ):
+            with self.subTest(boundary=tuple(change)):
+                self.assert_refused(pins, replace(evidence, boundary=replace(boundary, **change)))
+        altered_exit = replace(evidence.submit.exit, clock=stock_fixture.sample(974))
+        self.assert_refused(pins, replace(evidence, submit=replace(evidence.submit, exit=altered_exit)))
+
+    def test_owner_close_window_cannot_omit_eof_or_surplus_observation_coverage(self):
+        pins, evidence = self.make_frame(disposition="owner_close")
+        boundary = evidence.boundary
+        coverage = boundary.coverage
+        wrong_role = replace(coverage.roles[0], enabled=(closure.Capability("close", TCP),))
+        for change in (
+            {"roles": (wrong_role,)}, {"first_seq": 0}, {"next_seq": 3}, {"count": True},
+            {"window": replace(coverage.window, last=boundary.owner_closed_ns)}, {"lost": 1}, {"drop": 1},
+            {"refusal": 1}, {"residual": 1}, {"producer": pins.policy.common.inventory},
+        ):
+            with self.subTest(coverage=tuple(change)):
+                changed = replace(boundary, coverage=replace(coverage, **change))
+                self.assert_refused(pins, replace(evidence, boundary=changed))
+        self.assert_refused(pins, replace(evidence, boundary=replace(boundary, earlier_eof=1)))
+
+    def test_seen_end_refuses_untyped_value_before_comparison(self):
+        class EqualitySentinel:
+            def __eq__(self, other):
+                raise AssertionError("untyped stream offset was compared")
+
+        pins, evidence = self.make_frame()
+        boundary = replace(evidence.boundary, seen_end=EqualitySentinel())
+        self.assert_refused(pins, replace(evidence, boundary=boundary))
+
+    def test_extra_attempts_late_writes_and_crossed_streams_refuse(self):
+        pins, evidence = self.make_frame()
+        common = evidence.batch.common
+        stock_source = stock_fixture.ScriptedFullChecks()
+        stock_source.setUp()
+        _, second_flow = dynamic_prepared(stock_source, ingress=common.capture.ingress)
+        self.assert_refused(pins, replace(evidence, batch=second_flow))
+        first, second = second_flow.common.attempts
+        failed = replace(second, result=-1, errno=ECONNREFUSED)
+        changed = replace(evidence.batch, common=replace(common, attempts=(first, failed)))
+        self.assert_refused(pins, replace(evidence, batch=with_unix_attempt(changed, changed.connect)))
+        original = common.writes[1]
+        late = replace(original, site=replace(original.site, entry=closure.Span(890, 890),
+                                             exit=closure.Span(900, 900), invocation="late-write"))
+        changed_writes = sorted((common.writes[0], late, *common.writes[2:]), key=lambda write: write.site.entry.first)
+        changed = replace_stream(pins.policy.common, common, "writes", tuple(changed_writes))
+        self.assert_refused(pins, replace(evidence, batch=replace(evidence.batch, common=changed)))
+
+        initial, = evidence.submit.pending
+        for change in (
+            {"body_start": initial.first_user.body_start + 1}, {"body_end": initial.first_user.body_end + 1},
+            {"stream_sha256": "9" * 64}, {"body_sha256": "9" * 64},
+        ):
+            with self.subTest(stream=tuple(change)):
+                wrong = replace(initial, first_user=replace(initial.first_user, **change))
+                self.assert_refused(pins, replace(evidence, submit=replace(evidence.submit, pending=(wrong,))))
+        retry = replace(evidence.submit, later=(initial,))
+        self.assert_refused(pins, replace(evidence, submit=retry))
+        self.assert_refused(pins, replace(evidence, submit=replace(evidence.submit, continuous=False)))
+
+    def test_direct_and_nested_representations_and_causes_redact(self):
+        pins, evidence = self.make_frame()
+        header, body, parent, internal = "SECRET_HEADER", "SECRET_BODY", "SECRET_PARENT", "SECRET_VALIDATOR"
+        captured = claude._ClaudeCapturedBytes(header.encode(), body.encode())
+        hidden_commit = replace(evidence.parent.continuity.commit, request_id=parent)
+        checkpoint = replace(evidence.parent.continuity.checkpoints[0], commit=hidden_commit)
+        hidden = replace(evidence.parent, request_id=parent)
+        outer = replace(evidence, captured=captured, parent=hidden)
+        receipt = claude.verify_claude_single_frame(pins, evidence)
+        records = (
+            (captured, "_ClaudeCapturedBytes(<redacted>)"),
+            (hidden, "_ParentBeforeArm(<redacted>)"),
+            (hidden.scope, "_ParentScope(<redacted>)"),
+            (hidden.continuity, "_ParentArmContinuity(<redacted>)"),
+            (hidden_commit, "_ParentCommit(<redacted>)"),
+            (checkpoint, "_ParentCheckpoint(<redacted>)"),
+            (pins.frontend, "_Frontend(<redacted>)"),
+            (pins, "ClaudeSingleFramePins(<redacted>)"),
+            (outer, "ClaudeSingleFrameEvidence(<redacted>)"),
+            (outer.boundary, "ClaudeFrameBoundary(<redacted>)"),
+            (outer.boundary.ending, "_Ending(<redacted>)"),
+            (receipt, "_Receipt(<redacted>)"),
+        )
+        for value, expected in records:
+            self.assertEqual(repr(value), expected)
+            self.assertEqual(str(value), expected)
+            kind = type(value)
+            original_name = kind.__name__
+            try:
+                kind.__name__ = "SECRET_RENAMED_CLASS"
+                self.assertEqual(repr(value), expected)
+                self.assertEqual(str(value), expected)
+            finally:
+                kind.__name__ = original_name
+        values = tuple(value for value, _ in records)
+        iterable = [values, CapturedFrame(header.encode(), body.encode())]
+        with patch.object(claude, "verify_ordinary_first_request", side_effect=ValueError(internal)):
+            with self.assertRaises(claude.ClaudeSingleFrameRefused) as caught:
+                claude.verify_claude_single_frame(pins, evidence)
+            exc = caught.exception
+            iterable.extend((exc, str(exc), traceback.format_exception(exc)))
+        combined = repr(iterable)
+        for marker in (header, body, parent, internal):
+            self.assertNotIn(marker, combined)
+
+        class ReprSentinel:
+            def __repr__(self):
+                raise AssertionError("untyped input was formatted")
+
+        self.assert_refused(pins, replace(evidence, captured=ReprSentinel()))
+        with (patch.object(claude, "verify_ordinary_first_request", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            claude.verify_claude_single_frame(pins, evidence)
 
 
 if __name__ == "__main__":

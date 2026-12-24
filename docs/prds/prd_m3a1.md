@@ -33,10 +33,9 @@ In scope:
 
 Out of scope at this phase:
 
-- Moving existing Chromium launches into the app: the embedded `Browser` tab, the PiP Browser
-  Wall and the CDP arbiter ([Gap M3.4](prd_m3.md#concrete-gaps-and-checkboxes)). The shell keeps
-  a labelled, hidden-by-default slot for them so adding them later does not reflow the
-  information architecture.
+- Implementing embedded Chromium, the PiP Browser Wall and the CDP arbiter
+  ([Gap M3.4](prd_m3.md#concrete-gaps-and-checkboxes)). The design supplement places
+  Browser destinations in the canonical mockup.
 - M3.1 projection, daemon authentication and Tauri bridge implementation (other reservations).
 
 ## Users and primary jobs
@@ -62,9 +61,20 @@ these jobs in priority order:
 - [ ] Use a persistent left sidebar tree (`Project → Sandbox → Thread`, Scratch / Ad-hoc group,
       pinned `-o`) with keyboard tree navigation (WAI-ARIA tree pattern, type-ahead) and a
       collapsible narrow mode. Show per-sandbox status and attention counts in the tree.
-- [ ] Give the workspace header a fixed, host-owned layout for the Approval Inbox count, Human
-      Inbox count, Health Ribbon and Quota Bar. Layout changes, orchestrator overlays and
-      `oc-ui@1` surfaces can never move, cover or restyle it ([I1](prd_i1.md#dashboard)).
+- [ ] Keep the Approval Inbox count, Human Inbox count and Health ribbon in the host-owned
+      header. Keep the provider quota meters and paid fallback in a dedicated Account usage
+      bottom strip. Layout changes, orchestrator overlays and `oc-ui@1` surfaces can never
+      move, cover or restyle either region ([I1](prd_i1.md#dashboard)).
+- [ ] Put Metrics immediately after Browser in the current-view selector. Provide Overview,
+      System-1 and Workflow surfaces under the existing read permissions and provenance rules.
+      Keep the design-only Surface catalog separate from operational metrics and from actual
+      run-bound surfaces; follow [N2 §5](prd_n2.md) for calibration data and tuning authority.
+- [ ] When the latest valid snapshot contains no Health notices, keep a compact line in
+      the header, for example **No health notices 21:58 UTC**. Use the same snapshot time
+      and zone as Fleet overview, even on Workflow definitions. Opening another view does
+      not advance the timestamp. Replace the line with notices when present. Distinguish
+      stale or unavailable data from a confirmed empty result.
+      Align the Health label and its timestamp on the same baseline, including the empty state.
 - [ ] Make the default landing screen a dense **Fleet overview**: a sortable table of sandboxes
       with status, attention, model and variant, last meaningful activity, health signal and
       active grants. Prefer tables and lists over card grids. Filters, sort and selected tab
@@ -72,7 +82,13 @@ these jobs in priority order:
       project, sandbox, branch and other private identifiers out of URLs and history.
 - [ ] Open the sandbox detail as tabs: Threads, Diff & Checkpoints, Terminals, and later
       Browser. Keep tab state above the panels so switching tabs cannot discard typed input.
-- [ ] Use a right-hand drawer for diffs and Human Inbox items, so the thread stays visible.
+- [ ] Use one contextual pane for inspection, evidence, lease approval or an inbox item, so the
+      thread stays visible. The latest explicit selection replaces unrelated pane content across
+      tabs, projects, threads, artifacts and mobile layouts. Preserve drafts by their exact target,
+      the genuine origin and focus; selection is never approval, cancellation or release of a
+      persistent hold. Dismissing a detour restores its latest opener; selecting another primary
+      destination moves focus there. Remask secrets before leaving their scope. Follow
+      [N3's return rules](prd_n3.md#navigation-and-review-outcomes).
 
 ### Trusted Chrome visual language (anti-spoofing)
 
@@ -85,7 +101,7 @@ host chrome.
       its source.
 - [ ] Render provenance badges (`[Operator]`, `[Orchestrator -o]`, `[Peer: <addr>]`,
       `[TUI Input · In-Sandbox]` amber, `[Sandbox-Local / Unverified]` warning) and the
-      `[Deterministic Workflow]` / `[Orchestrator Overlay]` pills as distinct, host-rendered
+      `[Host-generated]` / `[Orchestrator-authored]` pills as distinct, host-rendered
       components with text, not colour alone.
 - [ ] Bound every untrusted content region (thread bodies, overlay Markdown, tool output) in a
       visibly distinct container that cannot extend over chrome, use the reserved glyphs, or
@@ -163,6 +179,29 @@ host chrome.
       into the JS-only field with `autocomplete="off"` and no native form submission.
       Show static expiry guidance on the unauthenticated page. Only the CLI may display
       a live bootstrap-code countdown.
+- [ ] Verify [Timing Adjustable (WCAG 2.2, SC 2.2.1)](https://www.w3.org/TR/WCAG22/#timing-adjustable)
+      on the implemented dashboard. The supplement audit of `6a40a74` found no failures
+      and left this criterion open. The prototype depicts expiry without enforcing it.
+      - Assess each approval decision window, run lease, bootstrap code, and idle and
+        absolute session timeout separately. Record which deadlines limit user action
+        and which govern only background execution. Include any other user-facing timers.
+      - For each applicable limit, let the operator disable it or adjust it up to at least
+        ten times the default before encountering it, or give an accessible advance warning
+        with at least 20 seconds to extend by a simple keyboard action. Allow at least ten
+        extensions when using that option. Document any exception per limit with evidence
+        of an unavoidable real-time event, an essential deadline whose extension would
+        invalidate the activity, or a duration **longer than 20 hours**.
+      - Retain the [M3 authentication rules](prd_m3.md#3-shared-sveltekit-frontend-loopback-web-auth-and-tauri-v2-uds-bridge)
+        and [session cleanup](prd_m3a.md). Keep the single-use 60-second code and the
+        CLI-only countdown. Record any unresolved conflict with a fixed deadline here.
+        Extra review time must never extend execution authority, revive an expired lease
+        or make a stale proposal eligible. Require a fresh authorized decision for renewal.
+      - Test with real enforcement and a controllable service clock in Chromium and
+        WebKitGTK. Record the limit, selected approach, warning and response times, focus
+        and announcements, adjustment or extension outcomes, and expiry and recovery.
+        Check refusal, reconnect and concurrent windows. Verify expired decisions stay
+        blocked and old session state stays cleared after sign-in. Attach the results to
+        the implemented-build audit before closing this item.
 - [ ] Throttle live-region announcements for streaming threads and the Health Ribbon so
       screen readers are not flooded. Give the operator a "pause announcements" control.
 - [ ] Run an automated and manual WCAG 2.2 AA audit on each finalist design and on the
@@ -171,8 +210,8 @@ host chrome.
         failures with 2.2.1 still open. The scoped re-audit of `f1902bc` reported the same
         totals. The selected `26d81cf` realigns the shared fleet table footer. The operator
         waived its re-audit. Findings and follow-ups are in the
-        [reference design](spikes/m/dashboard-design/README.md). Open: confirm 2.2.1 (backend time
-        limits), and audit the implemented build.
+        [reference design](spikes/m/dashboard-design/README.md). The timing checks above
+        remain part of the implemented-build audit.
 
 ## Design system deliverables
 
@@ -201,10 +240,42 @@ Added on 2026-11-28. The [locked design](spikes/m/dashboard-design/DESIGN.md) co
 The operator treats that design as a UX mockup: the target for look and feel, not an
 implementation guide. The build matches it and follows the
 [style guide](prd_m3a3.md#style-guide) for how.
-The screens below are missing. They extend the locked system: its tokens, trust vocabulary, tiers
-and components stay as they are. This is a Wave 0 item in the
+The screens below extend the locked design system. Keep the tokens, trust vocabulary,
+security tiers, and anti-spoofing components fixed. Apply the approved shell and navigation
+changes in the council brief. This is a Wave 0 item in the
 [delivery order](prd_m.md#delivery-order).
 
+The operator approved a [supplement reference](spikes/m/dashboard-design/supplement/README.md)
+at design commit `6a40a74`, pending the lock steps. The locked design stays authoritative until a
+replacement is authorized. The items below stay open until they are verified against it.
+
+- [ ] Apply the [operator interaction checks](spikes/m/dashboard-design/brief/WORKFLOW_DESIGN_COUNCIL.md#interaction-checks)
+      across the same dashboard. Include the [planning wizard](prd_n4.md), a revision after
+      feedback, scoped project and sandbox creation and the return to each initiating control.
+      Use synthetic examples for later capabilities. Keep delivery and formal audit gates open.
+- [ ] Reconcile Request changes into the actual PRD in the same planning conversation. Show the
+      revised PRD against its original base, preserve unrelated manual edits, retire stale
+      proposals across windows and require fresh review. Free-text feedback remains conversation
+      history, not proof that the PRD changed. Unsupported requests remain visible for manual
+      reconciliation or clarification before resubmission.
+- [ ] Use the Extensions expandable-summary pattern for Definitions, Projects and secret
+      folders: the whole summary toggles one accessible disclosure, with controls inside it
+      independently operable. Start collection rows collapsed; keep secondary help and evidence
+      light. A project's own hammer opens that project expanded and focused in Settings.
+      Primary Settings tabs have no repeated Settings breadcrumbs. Project planning overrides
+      belong under Projects; Global instructions and the default remain under Planning.
+- [ ] Link Root and project orchestrator names directly to their conversations. For removable
+      entries, show an inline target-naming confirmation with Cancel at the original pointer
+      position and focused first; support Escape and announce the outcome. Root remains pinned.
+- [ ] Show PR identity, exact head and checks, distinct human reviewers and an attributed QA
+      recommendation. Separate the review choice from its one Submit review action, place file
+      and line comments beside the diff and return changed heads to verification. Keep review,
+      permission requests, human escalation and separately approved merge rights distinct;
+      display grants in a permissions table ([N4](prd_n4.md)).
+- [ ] Keep **Busy fleet** in Scenarios as a required example in every revision. Exercise
+      populated Health notices, provider meters and competing attention reasons in this
+      scenario. Also verify the timestamped empty Health state in the crew journey. Keep
+      design version and comparison details in the review records.
 - [ ] **Workflow list.** Available workflows and active runs, with owner, status and the run
       lease state. The locked "Workflows" page is a specimen sheet of the eight `oc-ui@1`
       surfaces. It stays as the catalog and does not stand in for this.
@@ -220,13 +291,16 @@ and components stay as they are. This is a Wave 0 item in the
 - [ ] **Settings.** Effective values with their source, provider instances and their state, and
       the form editor for non-secret settings, if the
       [configuration editing decision](prd_j.md#later-configuration-and-editor) chooses it.
-- [ ] **Browser view.** The observe-only view of a sandbox's browser: the confined frame, the
-      sanitised address, and the connection badge while internal HTTPS is not in place
+- [ ] **Browser views.** Show live observation and saved captures in sandbox context, with
+      the confined live frame, sanitised address, and connection badge reflecting observed TLS
       ([M3 §5](prd_m3.md#5-unified-embedded-sandbox-browser-views-opt-in-zero-separate-chrome-windows)).
-      It is a Wave 2 gate in the [delivery order](prd_m.md#wave-2-widen).
+      Show saved captures across sandboxes in a workspace Browser destination. The canonical
+      mockup includes both entry points. The live viewer is a Wave 2 gate in the
+      [delivery order](prd_m.md#wave-2-widen).
 - [ ] **Secret entry.** The operator-only surface for entering a secret, with the slot it fills,
       who asked, and the set or not-set state afterwards. It uses the security frame and is
-      hidden from the agent bridge.
+      hidden from the agent bridge. Verify the separate [operator reveal view](prd_l3.md#secret-scope-and-planning-defaults)
+      with a fictional specimen, including remasking after changing context.
 - [ ] In the workflow and change-review screens, show authored and agent-originated text
       (names, descriptions, templates, log lines, proposed values) in the untrusted container
       with a source label, and keep host-derived effect and approval labels visibly distinct
@@ -236,12 +310,18 @@ and components stay as they are. This is a Wave 0 item in the
 - [x] **Process for the supplement.** Decided by the operator on 2026-11-28: a council round
       for the workflow screens, and one design for the rest. Time estimates are rough.
   - **Workflow list, workflow definition and workflow run: a full council round.** Independent
-    attempts where the design is least settled. Every attempt extends the locked system and may
-    not change its tokens, trust vocabulary, tiers or components, which guards against drift.
+    attempts where the design is least settled. Every attempt preserves the locked tokens,
+    trust vocabulary, tiers and anti-spoofing components while applying the approved navigation
+    changes.
     These three screens are the ones Wave 1 needs, so this round runs first. ~4–6 days.
-  - **Change review, settings, secret entry and the browser view: one design extending the
-    locked system**, with operator review and an audit. Their layout mostly follows from
+  - **Change review, settings, secret entry and the browser view: one detailed design extending
+    the locked system**, with operator review and an audit. Their layout mostly follows from
     existing components. They are needed in Waves 2 and 3. ~2–4 days.
+  - Each Wave 0 council attempt produces one canonical dashboard shell for the intended product.
+    Place later destinations in this shell and demonstrate the Extensions detour. Track detailed
+    design and implementation separately. Follow the
+    [council brief](spikes/m/dashboard-design/brief/WORKFLOW_DESIGN_COUNCIL.md) for the comparison
+    against the locked baseline and the required interactions.
   - Considered and not chosen: one design for every screen, a council round for every screen,
     and designing the screens directly as Storybook stories.
 

@@ -2,7 +2,7 @@
 
 [Index](README.md) · children: [external secret isolation](prd_l1.md)
 ([common egress relay and credential broker](prd_l1a.md)),
-[grouped CLI and tests](prd_l2.md) · related:
+[grouped CLI and tests](prd_l2.md), [layered settings and skill sets](prd_l3.md) · related:
 [Postgres host access](prd_a.md), [per-instance networking](prd_d.md),
 [local HTTPS](prd_e.md), [host tools](prd_f.md), [orchestrator](prd_i.md),
 [orchestrator UI and profiles](prd_i1.md), [SSH onboarding](prd_i2a.md),
@@ -27,6 +27,8 @@ granting generic host filesystem, shell, Podman, or SSH access.
 
 ## Coordination with active workstreams and open PRD choices
 
+- [ ] **Layered settings and named skill sets** ([L3](prd_l3.md)): extend this PRD's trusted
+  configuration and approval contracts across workstation, provider, workflow and sandbox scopes.
 - [ ] **Shared typed settings:** use the same declared setting paths for trusted TOML, environment,
   CLI and settings-editor inputs. Review component-owned nested declarations and authorized default
   overrides using [I4d](prd_i4d.md#one-configuration-model) as the first model-provider use case.
