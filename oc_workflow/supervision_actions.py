@@ -16,6 +16,7 @@ from oc_workflow.canonical import (
     canonical_json_bytes,
     canonical_json_str,
     domain_sha256,
+    sanitise_authored_text,
     validate_opaque_id,
 )
 from oc_workflow.errors import WorkflowPolicyError, WorkflowSchemaError
@@ -49,10 +50,6 @@ _ONE_HOUR_US = 3_600 * 1_000_000
 _DAY_US = 86_400 * 1_000_000
 _UNTRUSTED_TAG_OPEN_RE = re.compile(r"<\s*oc-untrusted-data", re.IGNORECASE)
 _UNTRUSTED_TAG_CLOSE_RE = re.compile(r"</\s*oc-untrusted-data", re.IGNORECASE)
-_CONTROL_AND_BIDI_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u061c\u180e"
-    r"\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]"
-)
 _COUNTED_EVENT_STATUSES = ("reserved", "sent", "uncertain")
 
 
@@ -83,13 +80,17 @@ def frame_untrusted_excerpt(
     max_bytes: int,
     nonce_factory: Callable[[], str] | None = None,
 ) -> str:
-    """Strip control/bidi chars, neutralize opening+closing tags, clamp UTF-8 bytes, and nonce-frame."""
-    cleaned = _CONTROL_AND_BIDI_RE.sub("", raw_excerpt)
+    """Strip forbidden chars, neutralize opening+closing tags, clamp UTF-8 bytes, and nonce-frame."""
+    cleaned = sanitise_authored_text(raw_excerpt, allow_newlines=True, replacement="")
     neutralized = _UNTRUSTED_TAG_CLOSE_RE.sub("[/oc-untrusted-data", cleaned)
     neutralized = _UNTRUSTED_TAG_OPEN_RE.sub("[oc-untrusted-data", neutralized)
     encoded = neutralized.encode("utf-8")
     if len(encoded) > max_bytes:
-        neutralized = encoded[:max_bytes].decode("utf-8", errors="ignore")
+        neutralized = sanitise_authored_text(
+            encoded[:max_bytes].decode("utf-8", errors="ignore"),
+            allow_newlines=True,
+            replacement="",
+        )
     gen = nonce_factory or (lambda: secrets.token_hex(16))
     nonce = gen()
     while nonce in neutralized:

@@ -28,6 +28,7 @@ from oc_address import (  # noqa: E402
     AddressError,
     TargetAddr,
     has_forbidden_control_or_bidi,
+    has_forbidden_free_text,
     parse_canonical_addr,
 )
 from oc_coord_contract import (  # noqa: E402
@@ -520,7 +521,7 @@ class BrowserNavState:
             or not self.path_redacted.startswith("/")
             or any(ch in self.path_redacted for ch in ("?", "#"))
             or _has_space_or_backslash(self.path_redacted)
-            or has_forbidden_control_or_bidi(self.path_redacted)
+            or has_forbidden_free_text(self.path_redacted)
             or len(self.path_redacted.encode(_UTF8)) > MAX_PATH_BYTES
         ):
             raise CoordValidationError("invalid_path_redacted")
@@ -530,8 +531,7 @@ class BrowserNavState:
     def _validate_title(self) -> None:
         if (
             not isinstance(self.page_title_clean, str)
-            or has_forbidden_control_or_bidi(self.page_title_clean)
-            or any(ch in self.page_title_clean for ch in ("\u2028", "\u2029"))
+            or has_forbidden_free_text(self.page_title_clean)
             or len(self.page_title_clean.encode(_UTF8)) > MAX_TITLE_BYTES
         ):
             raise CoordValidationError("invalid_page_title_clean")

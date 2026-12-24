@@ -1809,10 +1809,90 @@ class InboxHelperTests(unittest.TestCase):
 
     def test_notes_refuse_control_zero_width_and_oversize_text(self):
         self.assertFalse(inbox._safe_str_equal(1, "1"))
-        self.assertTrue(inbox._is_forbidden_note_char("\x01"))
-        self.assertTrue(inbox._is_forbidden_note_char("\u200b"))
+        self.assertTrue(canonical.has_forbidden_text("\x01"))
+        self.assertTrue(canonical.has_forbidden_text("\u200b"))
+        self.assertTrue(canonical.has_forbidden_text("\U000e0100"))
+        self.assertTrue(canonical.has_forbidden_text("\u2800"))
         self.resolve_error(inbox.ERR_INVALID_NOTE, inbox.validate_resolution_note, 1)
+        self.resolve_error(inbox.ERR_INVALID_NOTE, inbox.validate_resolution_note, "bad\U000e0100note")
+        self.resolve_error(inbox.ERR_INVALID_NOTE, inbox.validate_resolution_note, "bad\u2800note")
+        self.resolve_error(inbox.ERR_INVALID_NOTE, inbox.validate_resolution_note, "a\u200db")
+        self.resolve_error(inbox.ERR_INVALID_NOTE, inbox.validate_resolution_note, "\U0001f3f3\ufe0f\u200da")
+        self.assertEqual(
+            inbox.validate_resolution_note("  \U0001f3f3\ufe0f\u200d\U0001f308 می\u200cخواهم  "),
+            "  \U0001f3f3\ufe0f\u200d\U0001f308 می\u200cخواهم  ",
+        )
         self.resolve_error(inbox.ERR_INVALID_NOTE, inbox.validate_resolution_note, "\u00e9" * 1500)
+
+    def test_canonical_unicode_policy_sanitise_tracking_and_idempotency(self):
+        # Verify contextual joiners, closed 8-base FE0F+200D, and replacement/strip idempotency.
+        valid = (
+            "می\u200cخواهم",
+            "\U0001f468\u200d\U0001f469\u200d\U0001f467",
+            "\u26a0\ufe0f ok",
+            "\u2764\ufe0f",
+            "\U0001f3f3\ufe0f\u200d\U0001f308",
+            "\U0001f469\u200d\u2764\ufe0f\u200d\U0001f468",
+            "ok\u0600\u06dd\u070f\u0890\u08e2\U000110bd\U000110cdok",
+        )
+        for sample in valid:
+            self.assertIsNone(canonical.first_forbidden_codepoint(sample))
+            self.assertFalse(canonical.has_forbidden_text(sample))
+            self.assertEqual(canonical.sanitise_authored_text(sample), sample)
+            self.assertEqual(canonical.sanitise_authored_text(sample, replacement=""), sample)
+            self.assertEqual(canonical.check_no_control_or_bidi(sample), sample)
+
+        # CRLF normalization in multiline mode only.
+        self.assertEqual(
+            canonical.sanitise_authored_text("a\r\nb\rc\td", allow_newlines=True),
+            "a\nb\ufffdc\td",
+        )
+        self.assertEqual(
+            canonical.sanitise_authored_text("a\r\nb\td", allow_newlines=False),
+            "a\ufffd\ufffdb\ufffdd",
+        )
+        self.assertEqual(
+            canonical.sanitise_authored_text("a\r\nb\rc\td", allow_newlines=True, replacement=""),
+            "a\nbc\td",
+        )
+
+        # Adversarial inputs: rejected joiners, failed 8-base tail, newly added ranges, idempotency.
+        adversarial = (
+            ("a\u200db", "a\ufffdb", "ab"),
+            ("a\ufe0fb", "a\ufffdb", "ab"),
+            ("\u26a0\ufe0f\u200d\U0001f308", "\u26a0\ufffd\ufffd\U0001f308", "\u26a0\U0001f308"),
+            ("\U0001f3f3\ufe0f\u200da", "\U0001f3f3\ufffd\ufffda", "\U0001f3f3a"),
+            ("\U0001f3f3\ufe0f\u200d", "\U0001f3f3\ufffd\ufffd", "\U0001f3f3"),
+            ("\U0001f3f3\ufe0e\u200d\U0001f308", "\U0001f3f3\ufffd\ufffd\U0001f308", "\U0001f3f3\U0001f308"),
+            ("\U0001f3f3\ufe0f\u200c\U0001f308", "\U0001f3f3\ufffd\ufffd\U0001f308", "\U0001f3f3\U0001f308"),
+            ("keep\ufe0e\ufe0f", "keep\ufffd\ufffd", "keep"),
+            ("\u0645\u200c\u200b\u062e", "\u0645\ufffd\ufffd\u062e", "\u0645\u062e"),
+            ("\U0001f468\ufe0f\u200b\u200d\U0001f469", "\U0001f468\ufe0f\ufffd\ufffd\U0001f469", "\U0001f468\ufe0f\U0001f469"),
+            ("x\U000e0100\u2800\ufdd0\U00013430\u180b\U0010ffffy", "x\ufffd\ufffd\ufffd\ufffd\ufffd\ufffdy", "xy"),
+        )
+        for raw, expected_rep, expected_strip in adversarial:
+            self.assertTrue(canonical.has_forbidden_text(raw), repr(raw))
+            rep1 = canonical.sanitise_authored_text(raw, replacement="\ufffd")
+            self.assertEqual(rep1, expected_rep, repr(raw))
+            self.assertEqual(canonical.sanitise_authored_text(rep1, replacement="\ufffd"), rep1)
+            self.assertFalse(canonical.has_forbidden_text(rep1), repr(rep1))
+            strip1 = canonical.sanitise_authored_text(raw, replacement="")
+            self.assertEqual(strip1, expected_strip, repr(raw))
+            self.assertEqual(canonical.sanitise_authored_text(strip1, replacement=""), strip1)
+            self.assertFalse(canonical.has_forbidden_text(strip1), repr(strip1))
+
+        # Tracked filtering preserves slice bounds for in-bounds and past-end indices.
+        cleaned, lo, hi = canonical.filter_authored_text_tracked(
+            "\U000e0100ab\u2800cd\U0001f3f3\ufe0f\u200d\U0001f308", 1, 6
+        )
+        self.assertEqual(cleaned, "abcd\U0001f3f3\ufe0f\u200d\U0001f308")
+        self.assertEqual(cleaned[lo:hi], "abcd")
+        cleaned2, lo2, hi2 = canonical.filter_authored_text_tracked("a\u2800b", 99, 100)
+        self.assertEqual((cleaned2, lo2, hi2), ("ab", 2, 2))
+        cleaned3, lo3, hi3 = inbox._scrub_multiline_tracked("\x1b[31mhi\U000e0100\x1b[0m", 0, 99)
+        self.assertEqual((cleaned3, lo3, hi3), ("hi", 0, 2))
+        self.assertEqual(inbox._scrub_multiline_text("\x1b[31m\U000e0100\U0001f3f3\ufe0f\u200d\U0001f308"), "\U0001f3f3\ufe0f\u200d\U0001f308")
+        self.assertEqual(inbox._scrub_single_line_text("a\n\U000e0100b\u2800c"), "a bc")
 
     def test_both_escape_strippers_agree_in_every_state(self):
         for text in ESCAPE_CORPUS:
@@ -2093,6 +2173,99 @@ class InboxResolveGuardTests(unittest.TestCase):
                       _resolve(_decision_pins()), live_rev=1)
         self.rejected("decision_lane_seq_mismatch", decision, actions, {**item, "content_digest": content},
                       _resolve(_decision_pins(displayed_content_digest=content)), live_rev=1)
+        # Pre-upgrade stored decision rows with forbidden Unicode or corrupt JSON reject approve/request_changes
+        # while still allowing reject without modifying stored bytes or digests.
+        bad_title = "Decision \U000e0100"
+        bad_actions_json = json.dumps([{"action_id": "approve"}, {"action_id": "reject"}])
+        bad_content = canonical.compute_content_digest(bad_title, "S", "{}", bad_actions_json)
+        bad_actions = _Conn((("actions_json", [{"actions_json": bad_actions_json}]),))
+        bad_item = {**item, "title": bad_title, "content_digest": bad_content}
+        bad_pins = _decision_pins(displayed_content_digest=bad_content, expected_lane_seq=2)
+        self.rejected("decision_forbidden_unicode_reject_only", decision, bad_actions, bad_item,
+                      _resolve(bad_pins, action="approve"), live_rev=1)
+        self.assertEqual(
+            decision(bad_actions, bad_item, _resolve(bad_pins, action="reject"), live_rev=1),
+            bad_content,
+        )
+        # Corrupt evidence_json or actions_json on open decision row also refuses approve.
+        corrupt_ev_content = canonical.compute_content_digest("T", "S", "{bad", bad_actions_json)
+        corrupt_ev_item = {**item, "evidence_json": "{bad", "content_digest": corrupt_ev_content}
+        self.rejected(
+            "decision_forbidden_unicode_reject_only",
+            decision,
+            bad_actions,
+            corrupt_ev_item,
+            _resolve(_decision_pins(displayed_content_digest=corrupt_ev_content, expected_lane_seq=2)),
+            live_rev=1,
+        )
+        # Deeply nested JSON and dict keys / list values checked by _json_value_has_forbidden_text.
+        deep = "ok"
+        for _ in range(inbox._MAX_EVIDENCE_SANITIZE_DEPTH + 1):
+            deep = {"k": deep}
+        self.assertTrue(inbox._json_value_has_forbidden_text(deep))
+        self.assertTrue(inbox._json_value_has_forbidden_text({"bad\U000e0100key": "ok"}))
+        self.assertTrue(inbox._json_value_has_forbidden_text([["ok", "bad\u2800val"]]))
+        self.assertFalse(inbox._json_value_has_forbidden_text({"ok": [1, True, None, "clean"]}))
+        # Decision projection replaces stored reject actions with synthetic label-free reject
+        # when stored row has forbidden Unicode (preventing stored label leakage), scrubs source_label,
+        # and drops unsafe actions on open advisories.
+        bad_label_actions_json = json.dumps([
+            {"action_id": "approve", "label": "Approve"},
+            {"action_id": "reject", "label": "Reject\U000e0100\u202e"},
+        ])
+        bad_label_actions = _Conn((("actions_json", [{"actions_json": bad_label_actions_json}]),))
+        dec_row = {
+            "item_id": INBOX_ITEM, "item_revision": 1, "status": "open", "kind": "decision",
+            "title": bad_title, "summary_md": "S", "evidence_json": "{}", "severity": "high",
+            "priority_rank": 10, "owner_scope": "run:r", "source_kind": "workflow",
+            "source_id": "w", "source_label": "src\U000e0100\u202elabel", "lane_paused": 1, "workflow_run_id": "r",
+            "lane_key": "main", "step_id": "s1", "expected_lane_seq": 2,
+            "content_digest": bad_content, "snooze_until_us": None,
+            "created_at_us": 1, "updated_at_us": 1,
+        }
+        proj_dec = inbox._project_decision_or_advisory_row(
+            bad_label_actions, dec_row, wire_status="open", gate_kind="decision"
+        )
+        self.assertEqual(proj_dec["actions"], [{"action_id": "reject", "kind": "reject", "label": None}])
+        self.assertEqual(proj_dec["source_label"], "srclabel")
+        self.assertEqual(proj_dec["content_digest"], bad_content)
+        # Decision row with no reject action emits empty actions list; open advisory with forbidden actions emits [].
+        only_approve = _Conn((("actions_json", [{"actions_json": json.dumps([{"action_id": "approve"}])}]),))
+        proj_no_reject = inbox._project_decision_or_advisory_row(
+            only_approve, dec_row, wire_status="open", gate_kind="decision"
+        )
+        self.assertEqual(proj_no_reject["actions"], [])
+        proj_adv_bad = inbox._project_decision_or_advisory_row(
+            bad_label_actions, {**dec_row, "kind": "advisory"}, wire_status="open", gate_kind=None
+        )
+        self.assertEqual(proj_adv_bad["actions"], [])
+        # Cross-page artifact ZWJ split leaves no dangling joiner on either page slice.
+        p0_bytes = ("ok" + "\U0001f468\u200d").encode("utf-8")
+        p1_bytes = ("\U0001f469" + "end").encode("utf-8")
+        page0 = inbox._sanitize_artifact_page_text((p0_bytes, p1_bytes), 0)
+        page1 = inbox._sanitize_artifact_page_text((p0_bytes, p1_bytes), 1)
+        self.assertFalse(canonical.has_forbidden_text(page0, allow_newlines=True), repr(page0))
+        self.assertFalse(canonical.has_forbidden_text(page1, allow_newlines=True), repr(page1))
+        self.assertEqual(page0, "ok\U0001f468")
+        self.assertEqual(page1, "\U0001f469end")
+        # Supervision excerpt framers enforce the shared Unicode policy before and after byte truncation.
+        from oc_workflow import supervision_actions, supervision_policy
+
+        framed_p = supervision_policy.sanitize_and_nonce_frame_excerpt(
+            "a" * 10 + "\U000e0100\u2800" + "\U0001f468\u200d\U0001f469", max_bytes=17
+        )
+        self.assertFalse(canonical.has_forbidden_text(framed_p, allow_newlines=True))
+        self.assertNotIn("\U000e0100", framed_p)
+        self.assertNotIn("\u200d", framed_p)
+        framed_a = supervision_actions.frame_untrusted_excerpt(
+            "a" * 10 + "\U000e0100\u2800" + "\U0001f3f3\ufe0f\u200d\U0001f308",
+            source="test",
+            max_bytes=20,
+            nonce_factory=lambda: "0" * 32,
+        )
+        self.assertFalse(canonical.has_forbidden_text(framed_a, allow_newlines=True))
+        self.assertNotIn("\U000e0100", framed_a)
+        self.assertNotIn("\u200d", framed_a)
         review = inbox._check_code_review_click_binding_in_tx
         self.rejected("invalid_code_review_binding", review, target, _resolve(_review_pins()), live_rev=1)
         classified = SimpleNamespace(classification=SimpleNamespace(recomputed_content_digest="c", recomputed_pin_v2=None),
