@@ -5137,6 +5137,12 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         b_hf1.bind_account_key(acct_hfail)
         b_hf2.bind_account_key(acct_hfail)
         revoked_hf = threading.Event()
+        held_at_report: list[tuple[bool, str | None]] = []
+
+        def _report_hf() -> None:
+            seen = store.inspect_account(acct_hfail)
+            held_at_report.append((seen.held, seen.reason))
+            revoked_hf.set()
 
         def _ov_stream_once(call_idx, _body, before_send, _kwargs):
             before_send()
@@ -5149,7 +5155,7 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
             socket_path=root / "hf.sock", relay_proof=proof, worker_token=token, lease=_DummyLeaseL1(),
             connection=_FakeBrokerConnectionL1(_ov_stream_once), binding=object(), models=("gpt-5.4",),
             profile_label="work", usage_dir=state_dir, policy=SessionPolicy(
-                exposure_dir=state_dir, request_budget=b_hf1, on_revoke=revoked_hf.set,
+                exposure_dir=state_dir, request_budget=b_hf1, on_revoke=_report_hf,
                 ordinary_hold_store=store, account_key=acct_hfail,
             ),
         )
@@ -5157,12 +5163,14 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         try:
             with patch.object(store, "settle_pending_send", side_effect=OrdinaryHoldError("hold_write_failed", "ENOSPC")):
                 _send_uds_http_l1(root / "hf.sock", proof, _http_post_responses_l1(token))
-            self.assertTrue(revoked_hf.is_set())
-            self.assertEqual(b_hf2._held_reason, "overage_hold")
-            # Dead live lock + unsettled pending-send.json force fail-closed crash hold on next inspect!
+            # Dead live lock + unsettled pending-send.json force fail-closed crash hold on next inspect,
+            # as soon as the client's connection has ended and before the revocation is reported!
             insp_hf = store.inspect_account(acct_hfail)
             self.assertTrue(insp_hf.held)
             self.assertEqual(insp_hf.reason, "unsettled_crash_hold")
+            self.assertEqual(b_hf2._held_reason, "overage_hold")
+            self.assertTrue(revoked_hf.wait(timeout=5.0))
+            self.assertEqual(held_at_report, [(True, "unsettled_crash_hold")])
         finally:
             broker_hf.close()
 

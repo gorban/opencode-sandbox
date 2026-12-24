@@ -4060,6 +4060,17 @@ class GoogleSessionAdapterCoverageTests(unittest.TestCase):
             ):
                 pass
 
+        # A hold that cannot be saved: the live lock goes first, so that another start sees the unsettled send.
+        order: list[str] = []
+        live_lock = SimpleNamespace(active=True, release_without_unlink=lambda: order.append("live lock"))
+        with (
+            patch.object(broker, "_live_lock", live_lock),
+            patch.object(broker, "_retire_runner", side_effect=lambda: order.append("runner")),
+        ):
+            broker._fail_closed_durable_settlement("hold_store_untrusted")
+        self.assertEqual(order, ["live lock", "runner"])
+        self.assertTrue(broker._revoked.is_set())
+
     def test_malformed_sse_forwarder_refusal_and_settlement_policy(self):
         import secrets
         import shutil

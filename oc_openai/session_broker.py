@@ -839,9 +839,11 @@ class SessionBroker:
 
     def _fail_closed_durable_settlement(self, reason: str) -> None:
         self._latch_in_memory_hold(reason)
+        # Release first: while the lock is held, another start takes the unsettled send for a running one.
+        live_lock = self._live_lock
+        if live_lock is not None:
+            live_lock.release_without_unlink()
         self._trigger_revocation(exposure=False)
-        if self._live_lock is not None:
-            self._live_lock.release_without_unlink()
 
     def _drain_pending_removals(self, *, wait: float = 0.5) -> None:
         if self._ordinary_hold_store is None or not self._account_key:
