@@ -7,7 +7,12 @@ name: oc-sandbox dashboard
 # workflow-pin are lines of the file they would protect. The control is dashboard-trusted.yml, a
 # pull_request_target job that runs the judges of the base commit over the head's git objects and
 # cannot be edited away by the pull request it judges. Review of the diff protects edits to this file.
-# Judges run from the BASE checkout against the head's git objects. Code from the head runs only after
+# Judges run from the BASE checkout (HEAD^1 of the merge commit, verified on main's first-parent history
+# with the event base an ancestor of or equal to it) against the head's git objects. An older-but-valid
+# first parent can miss a rule main merged a minute ago (though it is never older than the event base);
+# this is acceptable here because dashboard.yml is advisory and dashboard-trusted.yml (the trusted
+# control, meant to become a required check) judges against main when its run starts, and the merger
+# verifies it ran green against current main. Code from the head runs only after
 # every judge, and package code runs only in containers with no network.
 # gate.py holds this file to tools/dashboard/dashboard.yml.template (SHAs masked).
 
@@ -30,8 +35,11 @@ jobs:
       contents: read
     env:
       GIT_CONFIG_NOSYSTEM: '1'
+      GIT_ATTR_NOSYSTEM: '1'
+      GIT_NO_REPLACE_OBJECTS: '1'
       HEAD: ${{ github.sha }}
-      BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
     steps:
       - name: Check out the merge commit into head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,15 +48,16 @@ jobs:
           path: head
           fetch-depth: 2
           persist-credentials: false
-      - name: Check out the base commit into base
+      - name: Check out main into base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: refs/heads/main
           path: base
+          fetch-depth: 0
           persist-credentials: false
-      - name: Assert the merge commit and its first parent
+      - name: Assert the merge commit and check out its first-parent base
         run: |
-          [[ "$(git -C head rev-parse --verify HEAD)" == "$HEAD" && "$(git -C head rev-parse --verify HEAD^1)" == "$BASE" && "$(git -C base rev-parse --verify HEAD)" == "$BASE" ]] || { printf 'The merge commit or its first parent is not the expected one (the base moved): push again, or close and reopen the pull request\n'; exit 1; }
+          BASE="$(/usr/bin/python3 -I -B base/tools/dashboard/gate.py check-base --head-repo head --base-repo base --head "$HEAD" --event-base "$EVENT_BASE" --pr-head "$PR_HEAD")" && [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git -C base -c core.hooksPath=/dev/null -c core.fsmonitor=false checkout --detach --quiet "$BASE" && [[ "$(git -C base rev-parse --verify HEAD)" == "$BASE" ]]
       - name: Judge agent-config from base
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
         run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py agent-config --repo head --rev "$HEAD"
@@ -85,25 +94,25 @@ jobs:
           /usr/bin/python3 -I -B head/tools/dashboard/gate.py register --repo head --rev "$HEAD"
       - name: Judge svelte-docs from base
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
-        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py svelte-docs --repo head --base-rev "$BASE" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY"
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py svelte-docs --repo head --base-rev "$(git -C base rev-parse --verify HEAD)" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY"
       - name: Judge svelte-docs from head in the bootstrap pull request
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') == '' }}
         run: |
           if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi
-          /usr/bin/python3 -I -B head/tools/dashboard/gate.py svelte-docs --repo head --base-rev "$BASE" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY"
+          /usr/bin/python3 -I -B head/tools/dashboard/gate.py svelte-docs --repo head --base-rev "$(git -C base rev-parse --verify HEAD)" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY"
       - name: Judge plan from base
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
-        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py plan --repo head --base-rev "$BASE" --rev "$HEAD"
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py plan --repo head --base-rev "$(git -C base rev-parse --verify HEAD)" --rev "$HEAD"
       - name: Judge plan from head in the bootstrap pull request
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') == '' }}
         run: |
           if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi
-          /usr/bin/python3 -I -B head/tools/dashboard/gate.py plan --repo head --base-rev "$BASE" --rev "$HEAD"
+          /usr/bin/python3 -I -B head/tools/dashboard/gate.py plan --repo head --base-rev "$(git -C base rev-parse --verify HEAD)" --rev "$HEAD"
       - name: Record the plan in the summary and in a private file
         run: |
           src=base
           if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then src=head; fi
-          /usr/bin/python3 -I -B "$src/tools/dashboard/gate.py" plan --repo head --base-rev "$BASE" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY" --output "$RUNNER_TEMP/plan.env"
+          /usr/bin/python3 -I -B "$src/tools/dashboard/gate.py" plan --repo head --base-rev "$(git -C base rev-parse --verify HEAD)" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY" --output "$RUNNER_TEMP/plan.env"
       - name: Copy the lock review inputs out of the git objects
         run: |
           dir="$RUNNER_TEMP/lock-files"
@@ -112,13 +121,13 @@ jobs:
             if git -C head cat-file -e "$HEAD:apps/dashboard/$name" 2>/dev/null; then
               git -C head cat-file blob "$HEAD:apps/dashboard/$name" > "$dir/head/$name"
             fi
-            if git -C base cat-file -e "$BASE:apps/dashboard/$name" 2>/dev/null; then
-              git -C base cat-file blob "$BASE:apps/dashboard/$name" > "$dir/base/$name"
+            if git -C base cat-file -e "HEAD:apps/dashboard/$name" 2>/dev/null; then
+              git -C base cat-file blob "HEAD:apps/dashboard/$name" > "$dir/base/$name"
             fi
           done
           git -C head cat-file blob "$HEAD:tools/dashboard/review-policy.json" > "$dir/head/review-policy.json"
-          if git -C base cat-file -e "$BASE:tools/dashboard/review-policy.json" 2>/dev/null; then
-            git -C base cat-file blob "$BASE:tools/dashboard/review-policy.json" > "$dir/base/review-policy.json"
+          if git -C base cat-file -e "HEAD:tools/dashboard/review-policy.json" 2>/dev/null; then
+            git -C base cat-file blob "HEAD:tools/dashboard/review-policy.json" > "$dir/base/review-policy.json"
           fi
       - name: Review the lock offline with the base reviewer
         run: |
@@ -156,8 +165,8 @@ jobs:
           fi
           script_changed=no
           policy_changed=no
-          if [ "$(git -C head rev-parse "$HEAD:tools/dashboard/lock_review.py")" != "$(git -C base rev-parse "$BASE:tools/dashboard/lock_review.py" 2>/dev/null || printf none)" ]; then script_changed=yes; fi
-          if [ "$(git -C head rev-parse "$HEAD:tools/dashboard/review-policy.json")" != "$(git -C base rev-parse "$BASE:tools/dashboard/review-policy.json" 2>/dev/null || printf none)" ]; then policy_changed=yes; fi
+          if [ "$(git -C head rev-parse "$HEAD:tools/dashboard/lock_review.py")" != "$(git -C base rev-parse "HEAD:tools/dashboard/lock_review.py" 2>/dev/null || printf none)" ]; then script_changed=yes; fi
+          if [ "$(git -C head rev-parse "$HEAD:tools/dashboard/review-policy.json")" != "$(git -C base rev-parse "HEAD:tools/dashboard/review-policy.json" 2>/dev/null || printf none)" ]; then policy_changed=yes; fi
           if [ "$script_changed" = no ] && [ "$policy_changed" = no ]; then
             printf 'Reviewer and policy unchanged\n'
             exit 0
@@ -171,9 +180,10 @@ jobs:
           fi
       - name: Validate the toolchain pins from the head
         run: |
+          base_rev="$(git -C base rev-parse --verify HEAD)"
           cd head
           flag=''
-          if git diff --raw --quiet --no-ext-diff --no-textconv "$BASE" "$HEAD" -- tools/dashboard apps/dashboard; then
+          if git diff --raw --quiet --no-ext-diff --no-textconv "$base_rev" "$HEAD" -- tools/dashboard apps/dashboard; then
             printf 'This pull request touches neither tools/dashboard nor apps/dashboard: a moved tools/ci pin is a notice\n'
             flag='--ci-pin-notice'
           fi
@@ -192,8 +202,11 @@ jobs:
       contents: read
     env:
       GIT_CONFIG_NOSYSTEM: '1'
+      GIT_ATTR_NOSYSTEM: '1'
+      GIT_NO_REPLACE_OBJECTS: '1'
       HEAD: ${{ github.sha }}
-      BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
     steps:
       - name: Check out the merge commit into head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -202,21 +215,22 @@ jobs:
           path: head
           fetch-depth: 2
           persist-credentials: false
-      - name: Check out the base commit into base
+      - name: Check out main into base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: refs/heads/main
           path: base
+          fetch-depth: 0
           persist-credentials: false
       - name: Report each toolchain change separately
         run: |
-          [[ "$(git -C head rev-parse --verify HEAD)" == "$HEAD" && "$(git -C head rev-parse --verify HEAD^1)" == "$BASE" ]] || { printf 'The merge commit or its first parent is not the expected one (the base moved): push again, or close and reopen the pull request\n'; exit 1; }
+          BASE="$(/usr/bin/python3 -I -B base/tools/dashboard/gate.py check-base --head-repo head --base-repo base --head "$HEAD" --event-base "$EVENT_BASE" --pr-head "$PR_HEAD")" && [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git -C base -c core.hooksPath=/dev/null -c core.fsmonitor=false checkout --detach --quiet "$BASE" && [[ "$(git -C base rev-parse --verify HEAD)" == "$BASE" ]]
           status=0
           if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
-            /usr/bin/python3 -I -B base/tools/dashboard/gate.py plan --toolchain-changed --repo head --base-rev "$BASE" --rev "$HEAD" || status=$?
+            /usr/bin/python3 -I -B base/tools/dashboard/gate.py plan --toolchain-changed --repo head --base-rev "$(git -C base rev-parse --verify HEAD)" --rev "$HEAD" || status=$?
           else
             printf 'Base has no dashboard.yml, so this is the bootstrap pull request and head gate.py judges itself\n'
-            /usr/bin/python3 -I -B head/tools/dashboard/gate.py plan --toolchain-changed --repo head --base-rev "$BASE" --rev "$HEAD" || status=$?
+            /usr/bin/python3 -I -B head/tools/dashboard/gate.py plan --toolchain-changed --repo head --base-rev "$(git -C base rev-parse --verify HEAD)" --rev "$HEAD" || status=$?
           fi
           if [ "$status" -ne 0 ]; then
             printf 'A toolchain change was found: the judgments of the checks job are advisory until a person has read the toolchain diff\n'
@@ -225,9 +239,8 @@ jobs:
 
   policy-changed:
     # Not required, and not listed in the aggregator. A red mark means the review policy was widened (a licence,
-    # a registry key or an exception): a person reads the policy diff before this merges. Its one run line is the
-    # whole job (gate.py holds it to that), so it carries no merge-commit assertion of its own: the gate job it
-    # needs asserted the same two checkouts of the same event.
+    # a registry key or an exception): a person reads the policy diff before this merges. It resolves the same
+    # verified first-parent base checkout before running the policy-changed judge from base.
     needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -235,8 +248,11 @@ jobs:
       contents: read
     env:
       GIT_CONFIG_NOSYSTEM: '1'
+      GIT_ATTR_NOSYSTEM: '1'
+      GIT_NO_REPLACE_OBJECTS: '1'
       HEAD: ${{ github.sha }}
-      BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
     steps:
       - name: Check out the merge commit into head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -245,15 +261,19 @@ jobs:
           path: head
           fetch-depth: 2
           persist-credentials: false
-      - name: Check out the base commit into base
+      - name: Check out main into base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: refs/heads/main
           path: base
+          fetch-depth: 0
           persist-credentials: false
+      - name: Assert the merge commit and check out its first-parent base
+        run: |
+          BASE="$(/usr/bin/python3 -I -B base/tools/dashboard/gate.py check-base --head-repo head --base-repo base --head "$HEAD" --event-base "$EVENT_BASE" --pr-head "$PR_HEAD")" && [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git -C base -c core.hooksPath=/dev/null -c core.fsmonitor=false checkout --detach --quiet "$BASE" && [[ "$(git -C base rev-parse --verify HEAD)" == "$BASE" ]]
       - name: Report a widened review policy
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
-        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py policy-changed --repo head --base-rev "$BASE" --rev "$HEAD"
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py policy-changed --repo head --base-rev "$(git -C base rev-parse --verify HEAD)" --rev "$HEAD"
 
   checks:
     # needs gate for ordering only. The plan is recomputed from base on this runner, and nothing in
@@ -265,8 +285,11 @@ jobs:
       contents: read
     env:
       GIT_CONFIG_NOSYSTEM: '1'
+      GIT_ATTR_NOSYSTEM: '1'
+      GIT_NO_REPLACE_OBJECTS: '1'
       HEAD: ${{ github.sha }}
-      BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
     steps:
       - name: Check out the merge commit into head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -275,24 +298,27 @@ jobs:
           path: head
           fetch-depth: 2
           persist-credentials: false
-      - name: Check out the base commit into base
+      - name: Check out main into base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: refs/heads/main
           path: base
+          fetch-depth: 0
           persist-credentials: false
+      - name: Assert the merge commit and check out its first-parent base
+        run: |
+          BASE="$(/usr/bin/python3 -I -B base/tools/dashboard/gate.py check-base --head-repo head --base-repo base --head "$HEAD" --event-base "$EVENT_BASE" --pr-head "$PR_HEAD")" && [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git -C base -c core.hooksPath=/dev/null -c core.fsmonitor=false checkout --detach --quiet "$BASE" && [[ "$(git -C base rev-parse --verify HEAD)" == "$BASE" ]]
       - name: Judge plan from base
         if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}
-        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py plan --repo head --base-rev "$BASE" --rev "$HEAD"
-      - name: Assert the merge commit and write the plan to a private file
+        run: /usr/bin/python3 -I -B base/tools/dashboard/gate.py plan --repo head --base-rev "$(git -C base rev-parse --verify HEAD)" --rev "$HEAD"
+      - name: Write the plan to a private file
         run: |
-          [[ "$(git -C head rev-parse --verify HEAD)" == "$HEAD" && "$(git -C head rev-parse --verify HEAD^1)" == "$BASE" && "$(git -C base rev-parse --verify HEAD)" == "$BASE" ]] || { printf 'The merge commit or its first parent is not the expected one (the base moved): push again, or close and reopen the pull request\n'; exit 1; }
           src=base
           if ! git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then
             printf 'Base has no dashboard.yml, so this is the bootstrap pull request and head gate.py computes the plan\n'
             src=head
           fi
-          /usr/bin/python3 -I -B "$src/tools/dashboard/gate.py" plan --repo head --base-rev "$BASE" --rev "$HEAD" --output "$RUNNER_TEMP/plan.env"
+          /usr/bin/python3 -I -B "$src/tools/dashboard/gate.py" plan --repo head --base-rev "$(git -C base rev-parse --verify HEAD)" --rev "$HEAD" --output "$RUNNER_TEMP/plan.env"
       - name: Build the userspace image
         run: |
           src=head
