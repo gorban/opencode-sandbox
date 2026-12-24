@@ -451,11 +451,31 @@ class CoverageTest(unittest.TestCase):
                 publish.publish(opts, root, (None, None), b'config')
 
     def test_requires_bounded_framing(self):
-        with self.assertRaises(PublishError):
-            self.decode('x' * coverage.REPORT_LIMIT)
+        self.assertEqual(coverage.REPORT_LIMIT, 8_000_000)
+        oversized = coverage.REPORT_HEADER + (b'x' * coverage.REPORT_LIMIT)
+        expected_size = len(oversized)
+        with self.assertRaisesRegex(
+            PublishError,
+            rf'^Coverage output exceeds the report limit, {expected_size} of {coverage.REPORT_LIMIT} bytes$',
+        ):
+            coverage.parse_report(oversized)
         unframed = self.body.encode()
-        with self.assertRaises(PublishError):
+        with self.assertRaisesRegex(PublishError, r'^Coverage output has missing framing$'):
             coverage.canonical_report(unframed, self.source, ({PATH}, set()), {PATH})
+        # A valid report just below the 8_000_000 limit passes both parse_report and merge_reports.
+        prefix = coverage.REPORT_HEADER + b'<coverage><sources><source>'
+        suffix = (
+            b'</source></sources><packages><package><classes>'
+            b'<class filename="a.py"><lines><line number="1" hits="1"/></lines></class>'
+            b'</classes></package></packages></coverage>'
+        )
+        pad_len = coverage.REPORT_LIMIT - 1 - len(prefix) - len(suffix)
+        near_limit = prefix + (b'a' * pad_len) + suffix
+        self.assertEqual(len(near_limit), coverage.REPORT_LIMIT - 1)
+        parsed = coverage.parse_report(near_limit)
+        self.assertEqual(parsed.tag, 'coverage')
+        merged = coverage.merge_reports([near_limit], [lambda _: True])
+        self.assertLessEqual(len(merged), coverage.REPORT_LIMIT)
 
     def test_attended_publisher_stops_if_the_analyzed_tree_has_scanner_properties(self):
         opts = SimpleNamespace(head=HEAD, base=BASE, pr=None, publisher=HEAD, prepare_only=True)
@@ -985,8 +1005,9 @@ class SandboxTest(unittest.TestCase):
                 coverage.merge_reports([report('a.py'), bad], [anything] * 2)
         with self.assertRaisesRegex(PublishError, 'exactly the measured files'):
             coverage.merge_reports([coverage.REPORT_HEADER + b'<coverage><packages/></coverage>', report('a.py')], [anything] * 2)
-        with patch.object(coverage, 'REPORT_LIMIT', len(report('a.py'))), \
-                self.assertRaisesRegex(PublishError, 'exceeds the report limit'):
+        limit = len(report('a.py'))
+        with patch.object(coverage, 'REPORT_LIMIT', limit), \
+                self.assertRaisesRegex(PublishError, rf'^Coverage output exceeds the report limit, \d+ of {limit} bytes$'):
             coverage.merge_reports([report('a.py'), report('b.py')], [anything] * 2)
 
     def test_merge_discards_report_indentation_before_enforcing_the_combined_limit(self):
