@@ -1480,6 +1480,123 @@ class TestOperatorAuthBudgetAndCursor(unittest.TestCase):
         with self.assertRaises(CoordValidationError):
             serialize_json_bytes(inf_obj)
 
+    def test_nav_and_title_enforce_expanded_unicode_policy(self) -> None:
+        from oc_address import has_forbidden_free_text
+        from oc_browser_contract import MAX_PATH_BYTES
+        from oc_browser_validate import parse_and_classify_url, scrub_page_title
+
+        res = scrub_page_title(
+            "Doc \U000e0100\u2800\ufdd0 a\u200db \U0001f3f3\ufe0f\u200da "
+            "\U0001f3f3\ufe0f\u200d\U0001f308 می\u200cخواهم"
+        )
+        self.assertTrue(res.scrubbed)
+        self.assertFalse(res.truncated)
+        self.assertEqual(
+            res.text,
+            "Doc ab \U0001f3f3a \U0001f3f3\ufe0f\u200d\U0001f308 می\u200cخواهم",
+        )
+        nav_cls = NavClassification(
+            origin_trust=ORIGIN_TRUST_EXTERNAL,
+            tls_state=TLS_STATE_EXTERNAL_VERIFIED,
+            userinfo_redacted=False,
+            query_redacted=False,
+            fragment_redacted=False,
+            path_truncated=False,
+            title_scrubbed=False,
+            title_truncated=False,
+        )
+        skey = SurfaceKey(_SB_FEAT_A, _INC_1, _SURF_MAIN, 1)
+        test_origin = "https://example.test"
+
+        # Truncating a valid ZWJ or FE0F+200D title at MAX_TITLE_BYTES must not leave a dangling joiner.
+        for raw_t in (
+            "a" * (MAX_TITLE_BYTES - 7) + "\U0001f468\u200d\U0001f469",
+            "a" * (MAX_TITLE_BYTES - 10) + "\U0001f3f3\ufe0f\u200d\U0001f308",
+        ):
+            capped = scrub_page_title(raw_t)
+            self.assertTrue(capped.truncated)
+            self.assertTrue(capped.scrubbed)
+            self.assertFalse(has_forbidden_free_text(capped.text), repr(capped.text[-12:]))
+            BrowserNavState(
+                surface_key=skey,
+                nav_generation=1,
+                origin=test_origin,
+                path_redacted="/ok",
+                scheme="https",
+                tls_verified=True,
+                page_title_clean=capped.text,
+                committed_at=1.0,
+                classification=nav_cls,
+            )
+
+        # parse_and_classify_url must reject the same free-text forbidden chars as BrowserNavState
+        # and strip dangling joiners when truncating paths at MAX_PATH_BYTES.
+        for bad_seg in ("x\U000e0100y", "x\u2800y", "a\u200db", "\U0001f3f3\ufe0f\u200da"):
+            with self.assertRaises(CoordValidationError):
+                parse_and_classify_url(
+                    f"{test_origin}/{bad_seg}",
+                    sandbox_instance_name="feat-a",
+                    tls_verified=True,
+                    tls_state_evidence="external_ca",
+                )
+        long_zwj_url = f"{test_origin}/{'a' * (MAX_PATH_BYTES - 8)}\U0001f468\u200d\U0001f469"
+        parsed = parse_and_classify_url(
+            long_zwj_url,
+            sandbox_instance_name="feat-a",
+            tls_verified=True,
+            tls_state_evidence="external_ca",
+        )
+        self.assertTrue(parsed.path_truncated)
+        self.assertFalse(has_forbidden_free_text(parsed.path_redacted), repr(parsed.path_redacted[-12:]))
+        BrowserNavState(
+            surface_key=skey,
+            nav_generation=1,
+            origin=parsed.origin,
+            path_redacted=parsed.path_redacted,
+            scheme=parsed.scheme,
+            tls_verified=parsed.effective_tls_verified,
+            page_title_clean="ok",
+            committed_at=1.0,
+            classification=nav_cls,
+        )
+        valid_nav = BrowserNavState(
+            surface_key=skey,
+            nav_generation=1,
+            origin=test_origin,
+            path_redacted="/\U0001f3f3\ufe0f\u200d\U0001f308",
+            scheme="https",
+            tls_verified=True,
+            page_title_clean="\U0001f3f3\ufe0f\u200d\U0001f308 می\u200cخواهم",
+            committed_at=1.0,
+            classification=nav_cls,
+        )
+        self.assertEqual(valid_nav.page_title_clean, "\U0001f3f3\ufe0f\u200d\U0001f308 می\u200cخواهم")
+        for bad in ("x\U000e0100y", "x\u2800y", "a\u200db", "\U0001f3f3\ufe0f\u200da"):
+            with self.assertRaises(CoordValidationError):
+                BrowserNavState(
+                    surface_key=skey,
+                    nav_generation=1,
+                    origin=test_origin,
+                    path_redacted=f"/{bad}",
+                    scheme="https",
+                    tls_verified=True,
+                    page_title_clean="ok",
+                    committed_at=1.0,
+                    classification=nav_cls,
+                )
+            with self.assertRaises(CoordValidationError):
+                BrowserNavState(
+                    surface_key=skey,
+                    nav_generation=1,
+                    origin=test_origin,
+                    path_redacted="/ok",
+                    scheme="https",
+                    tls_verified=True,
+                    page_title_clean=bad,
+                    committed_at=1.0,
+                    classification=nav_cls,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
