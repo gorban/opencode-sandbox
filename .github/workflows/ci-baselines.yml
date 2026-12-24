@@ -54,6 +54,10 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        # codeql-action v4.39.7 hardcodes a 3s timeout per 128 MiB overlay cache segment;
+        # override it to 1 min via @actions/cache for this step only.
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
         with:
           languages: ${{ matrix.language }}
           build-mode: none
