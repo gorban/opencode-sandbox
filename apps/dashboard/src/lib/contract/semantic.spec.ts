@@ -37,6 +37,9 @@ import {
   isEncodedPart,
   inRangeTable,
   isAddr,
+  parseAddr,
+  RESERVED_INSTANCE_NAMES,
+  RESERVED_WORKER_NAMES,
   isGitOid,
   isHostUrl,
   isOperatorIdent,
@@ -94,10 +97,10 @@ const violation = (rule: string, path: string, code = 'FRAME_INVALID'): O => ({ 
 const ok = { ok: true };
 
 describe('Addr (4.1, host question 8; the grammar of oc_address.py parse_canonical_addr)', () => {
-  const accepted = ['a', '0', 'a1', 'crew-impl', 'synthetic-sandbox-1', 'a--b', 'a'.repeat(24), 'local', 'peer', 'fleet-a / crew-impl', `${'r'.repeat(32)} / x`, '@peer-1', '@peer', `@${'a'.repeat(24)}`];
+  const accepted = ['a', '0', 'a1', 'crew-impl', 'synthetic-sandbox-1', 'a--b', 'a'.repeat(24), 'local', 'peer', 'fleet-a / crew-impl', `${'r'.repeat(32)} / x`, '@peer-1', '@peer', `@${'a'.repeat(24)}`, 'workstation'];
   const rejected = [
     '', 'A', '-a', 'a-', '--', 'a_b', 'a b', ' a', 'a ', 'a/b', 'a /b', 'a/ b', 'a / b / c', 'a / ', ' / a', '/ a', 'x /  y', 'a.b',
-    'a'.repeat(25), `${'r'.repeat(33)} / x`, 'local / a', 'peer / a', 'r / home', 'home', 'agent', 'chromium', 'chrome', 'postgres', 'pg', 'dind',
+    'a'.repeat(25), `${'r'.repeat(33)} / x`, 'local / a', 'peer / a', 'workstation / a', 'r / home', 'home', 'agent', 'chromium', 'chrome', 'postgres', 'pg', 'dind',
     '@', '@home', '@a/b', '@a b', '@ a', '@@a', '@a-', `@${'a'.repeat(25)}`, '\uff41', 'a\u0661', 'a\u202eb', 'a\u200bb', 'a\n', 'a\r\n', '\u{1f332}'
   ];
   it('accepts the canonical forms', () => {
@@ -105,6 +108,21 @@ describe('Addr (4.1, host question 8; the grammar of oc_address.py parse_canonic
   });
   it('rejects every other form: case, edge hyphens, length, reserved names, separators, non-ASCII, bidi, invisible and control characters', () => {
     for (const text of rejected) expect(isAddr(text), JSON.stringify(text)).toBe(false);
+  });
+  it('splits an address into its parts, and nothing else', () => {
+    expect(parseAddr('crew-impl')).toEqual({ kind: 'local', name: 'crew-impl' });
+    expect(parseAddr('fleet-a / crew-impl')).toEqual({ kind: 'remote', host: 'fleet-a', name: 'crew-impl' });
+    expect(parseAddr('@peer-1')).toEqual({ kind: 'peer', name: 'peer-1' });
+    for (const text of rejected) expect(parseAddr(text), JSON.stringify(text)).toBeNull();
+  });
+  it('reserves the same names as the host', () => {
+    const host = readFileSync(new URL('../../../../../docs/prds/spikes/m/oc_address.py', import.meta.url), 'utf8');
+    const names = (list: string): string[] => {
+      const found = new RegExp(`^${list}: frozenset\\[str\\] = frozenset\\(\\s*\\{([^}]+)\\}\\s*\\)$`, 'm').exec(host);
+      return [...found![1]!.matchAll(/"([^"]+)"/g)].map(([, name]) => name!).sort();
+    };
+    expect([...RESERVED_INSTANCE_NAMES].sort()).toEqual(names('RESERVED_INSTANCE_NAMES'));
+    expect([...RESERVED_WORKER_NAMES].sort()).toEqual(names('RESERVED_WORKER_NAMES'));
   });
 });
 

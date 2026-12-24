@@ -355,7 +355,7 @@ describe('the corpus is the corpus that was reviewed (dropping or renaming a cas
   const PINNED: Record<string, { count: number; sha256: string }> = {
     'parse.json': { count: 150, sha256: '752902c821b7cd3061807b52eaef5d7af51940ea6e87dae7db589061f1902f10' },
     'schema.json': { count: 81, sha256: '11015f74b81419ebd458dae12237794d742eabe503f1bb00939ed5a142af09b3' },
-    'semantic.json': { count: 570, sha256: '654ba9e02b7e84d591347d4c74f2b7de60a97e506f85e8c1e18ef323bfb0c23e' }
+    'semantic.json': { count: 571, sha256: 'a2d167785b6185974e12e535041a296a8dafe847b8547dc2e058653659146f0d' }
   };
   it('has the pinned number of cases and the pinned ids in each file', () => {
     for (const { name, doc } of files) {
