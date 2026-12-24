@@ -5969,6 +5969,44 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
             brk._execute_turn(pa, sa._ParsedGoogleRequest(route="responses", model="m1", newest_text="hi"), threading.Event())
         self.assertEqual(spawned, [])
 
+    def test_partition_step_function_calls_updates_whole_thought_signatures(self):
+        import queue as _q
+        from oc_google import session_adapter as sa
+        from oc_google.metadata_destination import InferenceForwardReceipt
+
+        # InferenceForwardReceipt always defaults thought_signatures to an empty tuple (never None or bare str).
+        default_rec = InferenceForwardReceipt(200, b"", True, "STOP", 10, 5, 0, 15, False)
+        self.assertEqual(default_rec.thought_signatures, ())
+        self.assertIs(type(default_rec.thought_signatures), tuple)
+
+        drv = SimpleNamespace(arm_step_permissions=lambda _p, _r: None)
+        runner = SimpleNamespace(arm_mcp_step_calls=lambda _c: None)
+        ot = sa._OpenTurn(
+            runner=runner,
+            session_id="s1",
+            model="m1",
+            session_binding=("a",),
+            instructions_sha256="0" * 64,
+            tools_fingerprint="1" * 64,
+            active_tools=(),
+            prior_items=(),
+            turn_items_log=[],
+            driver=drv,
+            pending_call=None,
+            event_queue=_q.Queue(),
+        )
+        # Empty tuple leaves observed_thought_signatures empty.
+        self.assertTrue(sa._partition_step_function_calls(ot, default_rec, renew_fn=lambda: True))
+        self.assertEqual(ot.observed_thought_signatures, set())
+
+        # Tuple of whole signatures is merged as whole strings (never split into characters).
+        rec_sigs = InferenceForwardReceipt(
+            200, b"", True, "STOP", 10, 5, 0, 15, False,
+            thought_signatures=("sig-alpha", "sig-beta"),
+        )
+        self.assertTrue(sa._partition_step_function_calls(ot, rec_sigs, renew_fn=lambda: True))
+        self.assertEqual(ot.observed_thought_signatures, {"sig-alpha", "sig-beta"})
+
     def test_pr1c3_r3_canary_queue_race_and_hold_canary_regressions(self):
         import queue
         from oc_google import session_adapter as sa

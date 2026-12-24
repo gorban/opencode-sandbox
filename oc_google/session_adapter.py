@@ -1896,8 +1896,7 @@ def _partition_step_function_calls(
     *,
     renew_fn: Callable[[], bool],
 ) -> bool:
-    for sig in receipt.thought_signatures:
-        ot.observed_thought_signatures.add(sig)
+    ot.observed_thought_signatures.update(receipt.thought_signatures)
     active_names = {t.name for t in ot.active_tools}
     pending_perms: Counter[tuple[str, str]] = Counter()
     pending_mcp: Counter[tuple[str, str]] = Counter()
