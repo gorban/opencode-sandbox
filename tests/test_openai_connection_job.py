@@ -51,7 +51,7 @@ _OTHER_BOOT = "0200edee-dfa1-4f4a-9aa7-d2d0fb91cd71"
 
 class WorkerLeaseTests(unittest.TestCase):
     def setUp(self):
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-i4a-retire-", dir=home)))
         self.connection = Connection(self.state, browser=FixtureBrowser(),
                                      verifier=FixtureVerifier(), transport=FixtureTransport(),

@@ -638,7 +638,7 @@ max_usage_tokens_per_instance = 50000000
 class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
     def _make_state(self):
         import pwd
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         td = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         td.chmod(0o700)
         state = td / "openai"

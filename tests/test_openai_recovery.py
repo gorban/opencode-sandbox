@@ -256,7 +256,7 @@ class RecoveryProofTests(unittest.TestCase):
         self.assertFalse(self.receipt.exists())
 
     def test_expiry_or_foreground_loss_after_reservation_denies_first_byte(self):
-        home = pwd.getpwuid(os.getuid()).pw_dir
+        home = str(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True))
         connection_dir = self.enterContext(tempfile.TemporaryDirectory(dir=home))
         connection = Connection(Path(connection_dir))
         proposal = self.slot("4")

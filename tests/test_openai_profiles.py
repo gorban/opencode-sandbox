@@ -15,7 +15,7 @@ from oc_openai.profiles import ProfileError, Profiles, RegistryView
 
 class ProfilesTests(unittest.TestCase):
     def setUp(self):
-        home = pwd.getpwuid(os.getuid()).pw_dir
+        home = str(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True))
         scratch = self.enterContext(TemporaryDirectory(dir=home))
         self.root = Path(scratch) / "openai"
         self.profiles = Profiles(self.root)
