@@ -4,6 +4,8 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Json } from './digests';
 
+export { expandText } from './expand';
+
 export const FIXTURES_DIR = dirname(fileURLToPath(import.meta.url));
 export const FIXTURE_MARKER = 'OC-FIXTURE-DO-NOT-SHIP-6c1d';
 
@@ -71,14 +73,6 @@ export function pointer(root: Json, ptr: string): Json | undefined {
     }
   }
   return node;
-}
-
-/**
- * A catalogue string that is too long to write out: `{unit, count}` repeats a unit, and an optional
- * `suffix` follows it (G7, H15, H16, H22 and the auth rejects).
- */
-export function expandText(spec: { unit: string; count: number; suffix?: string }): string {
-  return spec.unit.repeat(spec.count) + (spec.suffix ?? '');
 }
 
 /** Wall-clock `HH:MM` of an epoch-millisecond time in a zone, as the design fixture prints it. */
