@@ -308,12 +308,17 @@ class LiveAcpClient:
                 raise LiveAcpError("Standalone Google ACP stdin closed")
             written += count
 
-    def _send_request(self, method: str, params: dict, deadline: float, cancel_event=None) -> int:
-        req_id = self._allocate_id()
-        payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+    def allocate_request_id(self) -> int:
+        return self._allocate_id()
+
+    def _send_request(
+        self, method: str, params: dict, deadline: float, cancel_event=None, *, req_id: int | None = None,
+    ) -> int:
+        rid = self._allocate_id() if req_id is None else req_id
+        payload = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
         packet = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
         self._write_all(packet, deadline, cancel_event)
-        return req_id
+        return rid
 
     def _read_frame(self, deadline: float, cancel_event=None) -> dict:
         while b"\n" not in self._buffer:
@@ -408,11 +413,13 @@ class LiveAcpClient:
     def send_cancel(self, session_id: str, *, deadline: float) -> None:
         self._send_notification("session/cancel", {_KEY_SESSION_ID: session_id}, deadline)
 
-    def start_prompt(self, session_id: str, prompt_text: str, *, deadline: float, cancel_event=None) -> int:
+    def start_prompt(
+        self, session_id: str, prompt_text: str, *, deadline: float, cancel_event=None, req_id: int | None = None,
+    ) -> int:
         safe_text = _SURROGATE_RE.sub("\ufffd", prompt_text)
         prefixed = safe_text if safe_text.startswith(_CURRENT_USER_PREFIX) else _CURRENT_USER_PREFIX + safe_text
         params = {_KEY_SESSION_ID: session_id, "prompt": [{"type": "text", "text": prefixed}]}
-        return self._send_request("session/prompt", params, deadline, cancel_event)
+        return self._send_request("session/prompt", params, deadline, cancel_event, req_id=req_id)
 
     def set_model(self, session_id: str, model: str, *, deadline: float) -> None:
         params = {"sessionId": session_id, "configId": "model", "value": model}
