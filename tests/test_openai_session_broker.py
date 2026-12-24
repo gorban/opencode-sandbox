@@ -5849,7 +5849,7 @@ class ManagedOpencodeConfigHardeningUnitTests(unittest.TestCase):
         self.assertTrue(restore.is_file() and not restore.is_symlink())
         self.assertEqual(stat.S_IMODE(xdg_dir.lstat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(oc_dir.lstat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(restore.lstat().st_mode), 0o444)
+        self.assertEqual(stat.S_IMODE(restore.lstat().st_mode), 0o400)
         self.assertIn("unset XDG_CONFIG_HOME", restore.read_text(encoding="ascii"))
 
         shutil.rmtree(job_root)
@@ -5930,25 +5930,23 @@ class ManagedOpencodeConfigHardeningUnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             session_broker._build_agent_args(spec, cfg_path, broad_xdg)
 
-        # Tampered restore-xdg.sh content (even at 0444) and wrong mode (0000 / 0644) refused
+        # Tampered restore-xdg.sh content (even at 0400) and wrong mode (0444 / 0644 / 0000) refused
         tamper_root = self.root / "tamper"
         tamper_root.mkdir(mode=0o700)
         tamper_xdg = session_broker._prepare_session_opencode_xdg(tamper_root)
         restore = tamper_xdg / "restore-xdg.sh"
         restore.chmod(0o600)
         restore.write_bytes(b"echo pwned\n")
-        restore.chmod(0o444)
+        restore.chmod(0o400)
         with self.assertRaises(ValueError):
             session_broker._build_agent_args(spec, cfg_path, tamper_xdg)
         restore.chmod(0o600)
         restore.write_bytes(session_broker._OPENCODE_XDG_RESTORE_SCRIPT)
-        restore.chmod(0o644)
-        with self.assertRaises(ValueError):
-            session_broker._build_agent_args(spec, cfg_path, tamper_xdg)
-        restore.chmod(0o000)
-        with self.assertRaises(ValueError):
-            session_broker._build_agent_args(spec, cfg_path, tamper_xdg)
-        restore.chmod(0o444)
+        for bad_mode in (0o444, 0o644, 0o000):
+            restore.chmod(bad_mode)
+            with self.assertRaises(ValueError):
+                session_broker._build_agent_args(spec, cfg_path, tamper_xdg)
+        restore.chmod(0o400)
 
         # Colon, control chars, and '..' segments in xdg_dir path refused
         colon_root = self.root / "a:b"

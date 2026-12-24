@@ -2719,7 +2719,7 @@ def _read_checked_restore_script(xdg_fd: int) -> bool:
             not stat.S_ISREG(fst.st_mode)
             or fst.st_uid != os.geteuid()
             or fst.st_nlink != 1
-            or stat.S_IMODE(fst.st_mode) != 0o444
+            or stat.S_IMODE(fst.st_mode) != 0o400
         ):
             return False
         data = stream.read(len(_OPENCODE_XDG_RESTORE_SCRIPT) + 1)
@@ -2749,7 +2749,7 @@ def _prepare_session_opencode_xdg(root: Path) -> Path:
             dir_fd=xdg_fd,
         )
         try:
-            os.fchmod(fd, 0o444)
+            os.fchmod(fd, 0o400)
         finally:
             os.close(fd)
     finally:
