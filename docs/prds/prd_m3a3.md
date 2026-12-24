@@ -278,7 +278,8 @@ Who may start, and when:
       the repository root and in `apps/dashboard/`. It stays in the project, so a later change
       cannot slip past it.
   - Allowed in `apps/dashboard/`: `AGENTS.md`, `.claude/CLAUDE.md`, `.claude/skills/`,
-    `.claude/agents/` and `.mcp.json`. Allowed at the root: `AGENTS.md`.
+    `.claude/agents/` and `.mcp.json`. Allowed at the root: `AGENTS.md`, and a `CLAUDE.md` that
+    is exactly the one line `@AGENTS.md`.
   - Anything else that configures an agent fails the check in either place. That includes
     `opencode.json`, `opencode.jsonc`, `.opencode/`, `.pi/`, `.cursor/`, `.gemini/`,
     `GEMINI.md`, `.vscode/mcp.json`, `.github/agents/`, `.github/skills/`, a root `.mcp.json`,
