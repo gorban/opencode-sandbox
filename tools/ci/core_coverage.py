@@ -68,6 +68,9 @@ PACKAGES = {
         'test_claude_text_fixture.py',
         'test_claude_native_holder.py',
         'test_claude_offline_upstream.py',
+        'test_claude_t2c_multi_provider_e2e.py',
+        'test_claude_t2c_egress_bridge.py',
+        'test_claude_t2c_profiles_and_cli.py',
     ),
     'oc_providers': (
         'test_provider_catalog.py',
@@ -163,6 +166,13 @@ PACKAGES = {
         'test_oc_egress_host_view.py',
         'test_oc_egress_relay.py',
         'test_oc_egress_seccomp_launcher.py',
+    ),
+    'oc_remote': (
+        'test_remote_ssh.py',
+        'test_remote_bundle_preflight.py',
+        'test_remote_worker.py',
+        'test_remote_transfer.py',
+        'test_remote_session.py',
     ),
     'tools': (
         'test_ci_module_edges.py',
