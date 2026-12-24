@@ -547,7 +547,9 @@ class ManagedSessionHardeningTests(unittest.TestCase):
     def test_agent_and_relay_arguments_carry_the_hardening(self):
         expected = ["--security-opt", f"seccomp={self.hardening['seccomp']}", "--ulimit", "core=0",
                     "--label", f"oc.hardening={self.hardening['hardening']}"]
-        agent = self.broker._build_agent_args(self.spec, Path("/config.json"))
+        with tempfile.TemporaryDirectory() as td:
+            xdg_dir = self.broker._prepare_session_opencode_xdg(Path(td))
+            agent = self.broker._build_agent_args(self.spec, Path("/config.json"), xdg_dir)
         self.assertTrue(any(agent[i:i + 6] == expected for i in range(len(agent))))
         job = type("Job", (), {"source_dir": Path("/s"), "provider_socket": Path("/p/provider.sock"),
                                "grant": Path("/g"), "proof_file": Path("/q/relay"), "incarnation": "inc",
@@ -637,7 +639,15 @@ class ManagedSessionHardeningTests(unittest.TestCase):
         good = {"HostConfig": {"SecurityOpt": ["no-new-privileges", f"label=level:{self.spec['level']}",
                                                f"seccomp={self.spec['seccomp']}"],
                                "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
-                "Config": {"Labels": {"oc.hardening": self.spec["hardening"]}}}
+                "Mounts": [{"Type": "bind", "Destination": "/etc/opencode-xdg", "RW": False}],
+                "Config": {
+                    "Labels": {"oc.hardening": self.spec["hardening"]},
+                    "Env": [
+                        "XDG_CONFIG_HOME=/etc/opencode-xdg",
+                        "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+                        "ENV=/etc/opencode-xdg/restore-xdg.sh",
+                    ],
+                }}
         from unittest.mock import patch
         with patch.object(self.broker, "inspected", return_value=good):
             self.broker._verify_agent_hardening("c" * 64, self.spec)
