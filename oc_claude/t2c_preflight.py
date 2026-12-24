@@ -294,7 +294,7 @@ def _inspect_rel_candidate(
     return _classify_candidate_bytes(raw, fstatus, label=label, predicate=predicate, allow_jsonc=allow_jsonc)
 
 
-def _has_user_symlink_component(path: Path, *, uid: int) -> bool:
+def _has_user_symlink_component(path: Path) -> bool:
     cur = path
     while True:
         try:
@@ -318,7 +318,7 @@ def _inspect_explicit_dir_candidate(
     try:
         rel = parent.relative_to(home_dir)
     except ValueError:
-        if _has_user_symlink_component(parent, uid=uid):
+        if _has_user_symlink_component(parent):
             return f"untrusted_cred_candidate:{label}"
         raw, status = _open_regular_nofollow(
             parent, filename, uid=uid, max_bytes=MAX_CRED_CANDIDATE_BYTES, require_0600=False,

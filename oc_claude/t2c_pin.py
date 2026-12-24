@@ -13,7 +13,7 @@ from .t2c_launch import PINNED_SDK_VERSION, T2cRefusal
 
 
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
-_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:[a-zA-Z0-9._-]{0,32})?\Z", re.ASCII)
+_VERSION_RE = re.compile(r"\d+\.\d+\.\d+[a-zA-Z0-9._-]{0,32}\Z", re.ASCII)
 _MAX_TREE_FILES = 4096
 _MAX_FILE_BYTES = 256 * 1024 * 1024
 _READ_CHUNK = 65_536

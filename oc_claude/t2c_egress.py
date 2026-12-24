@@ -25,7 +25,7 @@ TOOL_IMAGE_OMITTED_MESSAGE = "Image omitted: images are not supported with Claud
 
 _UNSUPPORTED_MEDIA_BLOCK_TYPES = frozenset({"image", "document"})
 _TOKEN_SHAPE_RE = re.compile(
-    r"(?:sk-ant-[a-z0-9]{2,8}-[A-Za-z0-9_-]{8,}|bearer\s+sk-ant-[A-Za-z0-9_-]{8,})",
+    r"(?:sk-ant-[a-z0-9]{2,8}-[a-z0-9_-]{8,}|bearer\s+sk-ant-[a-z0-9_-]{8,})",
     re.ASCII | re.IGNORECASE,
 )
 _TOKEN_TAIL_LEN = 96

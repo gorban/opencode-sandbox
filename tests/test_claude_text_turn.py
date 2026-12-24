@@ -2654,7 +2654,7 @@ class TestClaudeT2cPreflight(unittest.TestCase):
             )
             self.assertIn("untrusted_cred_candidate:extra_claude_config_0_credentials_json", outside_findings)
             with patch.object(pre.os, "lstat", side_effect=PermissionError("no")):
-                self.assertTrue(pre._has_user_symlink_component(outside_base / "missing", uid=os.getuid()))
+                self.assertTrue(pre._has_user_symlink_component(outside_base / "missing"))
             # Wrong uid on intermediate directory also refused
             sym_home2 = Path(tmp) / "sym_home2"
             (sym_home2 / ".claude").mkdir(parents=True, mode=0o700)
@@ -2748,3 +2748,59 @@ class TestClaudeT2cPreflight(unittest.TestCase):
             os.symlink(decoy, ws / "sym")
             self.assertIn("untrusted_cred_candidate:cwd_1", pre.scan_competing_credentials(home_dir=ws, rel_cwd="sym/leaf"))
             self.assertIn("untrusted_cred_candidate:cwd_1", pre.scan_competing_credentials(home_dir=ws, rel_cwd="a/b", expected_uid=os.getuid() + 1))
+
+    def test_token_shape_and_version_regex_equivalence_tables(self) -> None:
+        from oc_claude import t2c_egress as egress
+        from oc_claude import t2c_pin as pin
+
+        token_cases: tuple[tuple[str, bool], ...] = (
+            ("sk-ant-ab-12345678", True),
+            ("sk-ant-12345678-AbCdEf_-", True),
+            ("SK-ANT-API03-ABCDEFGH", True),
+            ("Sk-AnT-a1B2-zZ09_-ab", True),
+            ("sk-ant-a-12345678", False),
+            ("sk-ant-123456789-12345678", False),
+            ("sk-ant-ab-1234567", False),
+            ("bearer sk-ant-12345678", True),
+            ("BEARER\tSK-ANT-AbCdEf12", True),
+            ("BeArEr\rsk-ant-abcdefgh", True),
+            ("bearer\nsk-ant-abcdefgh", True),
+            ("bearer\fsk-ant-abcdefgh", True),
+            ("bearer sk-ant-1234567", False),
+            ("bearer\u00a0sk-ant-12345678", False),
+            ("bearer\u2000sk-ant-12345678", False),
+            ("sk-ant-ab-1234567\u00a0", False),
+            ("sk-ant-ab-1234567\r", False),
+            ("sk-ant-ab-1234567\n", False),
+            ("sk-ant-ab-1234567\f", False),
+            ("prefix sk-ant-api03-ABCDEF12\rsuffix", True),
+            ("prefix sk-ant-api03-abcdef12\nsuffix", True),
+            ("prefix sk-ant-api03-abcdef12\fsuffix", True),
+        )
+        for sample, expected in token_cases:
+            self.assertEqual(bool(egress._TOKEN_SHAPE_RE.search(sample)), expected, msg=repr(sample))
+
+        version_cases: tuple[tuple[str, bool], ...] = (
+            ("1.2.3", True),
+            ("0.0.0", True),
+            ("1.2.3a", True),
+            ("2.1.10-RC1_Alpha.9", True),
+            ("2.1.10-beta.1", True),
+            ("1.2.3" + ("aA0._-" * 5 + "xy"), True),
+            ("1.2.3" + ("a" * 32), True),
+            ("1.2.3" + ("A" * 33), False),
+            ("1.2.3" + ("a" * 33), False),
+            ("1.2", False),
+            ("1.2.3\r", False),
+            ("1.2.3\n", False),
+            ("1.2.3\f", False),
+            ("1.2.3 a", False),
+            ("1.2.3\ta", False),
+            ("1.2.3\u00a0", False),
+            ("1.2.3\u2000", False),
+            ("1.2.3\u00a0a", False),
+            ("1.2.3\u2000a", False),
+            ("1.2.3+build", False),
+        )
+        for sample, expected in version_cases:
+            self.assertEqual(bool(pin._VERSION_RE.match(sample)), expected, msg=repr(sample))
