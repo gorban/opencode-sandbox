@@ -137,8 +137,9 @@ class RemoteConfigTests(unittest.TestCase):
         gw_dir.chmod(0o700)
 
         # Direct /tmp immediate parent refused (sticky root dir allowed only as non-immediate ancestor)
-        tmp_direct = Path(tempfile.mktemp(prefix="oc-rssh-direct-", dir="/tmp"))
-        tmp_direct.write_text("x", encoding="utf-8")
+        direct_fd, direct_name = tempfile.mkstemp(prefix="oc-rssh-direct-", dir="/tmp")
+        os.close(direct_fd)
+        tmp_direct = Path(direct_name)
         self._stack.callback(tmp_direct.unlink, True)
         with self.assertRaises(RemoteConfigError):
             walk_trusted_path(tmp_direct, forbid_under=self.sb_dir)
