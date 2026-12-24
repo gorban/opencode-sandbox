@@ -5,6 +5,7 @@
     /usr/bin/python3 -I -B tools/dashboard/box.py image build|verify userspace|browsers
     /usr/bin/python3 -I -B tools/dashboard/box.py run package|browsers -- /opt/node/bin/node|npm ARGS...
     /usr/bin/python3 -I -B tools/dashboard/box.py canary
+    /usr/bin/python3 -I -B tools/dashboard/box.py generator-cache
     /usr/bin/python3 -I -B tools/dashboard/box.py refresh-docs ...
     /usr/bin/python3 -I -B tools/dashboard/box.py clean-scratch [--hours N]
 
@@ -55,15 +56,19 @@ CONF_SHA256 = 'd323a0707a56a7ea1963b951f06ec4bbcfc2e9af93920538a5b5acb9e6343ae0'
 BUILD_CONF_SHA256 = '991b157e0fa61b16ceafffd5085173c440503fee1feb3a20c8301e78497a4ca6'
 PRELOAD_SHA256 = '7f5b641b29fa5318294baa22311513e5f55cc892b981f26936fffc34c5c8ab2a'
 EGRESS_SHIM_SHA256 = '12cfc3020a3d932dd9ab39f6feb393aa6322a9e9d16b546336412aa1d9b8e470'
+GENERATOR_FETCH_SHA256 = 'c622ccb63cb8c812cc8b34112544503292f72647c29a95f7e0b98bbdf0685587'
 RELAY_EGRESS_MOUNT_TARGET = '/run/egress'
 EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
+GENERATOR_FETCH_MOUNT_TARGET = '/opt/gen-fetch'
+GENERATOR_FETCH_ENTRY = GENERATOR_FETCH_MOUNT_TARGET + '/fetch.mjs'
 RELAY_NAME_PREFIX = 'oc-dashboard-relay-'
 SHIM_NAME_PREFIX = 'oc-dashboard-shim-'
 NETWORK_PREFIX = '--network='
 WORK_MOUNT = '/work'
 NPM_NO_WORKSPACES = '--workspaces=false'
 IGNORE_SCRIPTS_FLAG = '--ignore-scripts'
+STEP_GENERATOR_CACHE = 'generator-cache'
 STEP_REFRESH_INSTALL = 'refresh-install'
 STEP_CANARY_RELAY = 'canary-relay'
 SCRATCH_EGRESS_KIND = 'scratch-egress'
@@ -4489,6 +4494,18 @@ STEPS = {
     # Wave 0 npm resolve/frozen-install over the confined registries-only egress relay (--network=none)
     'resolve': Step('resolve', 'userspace', 'none', timeout=RESOLVE_TIMEOUT, workdir=WORK_MOUNT, egress_step='resolve',
                     slots=(NODE_SLOT, Slot(WORK_MOUNT, ('rw,Z',), 'scratch'), EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
+    # Confined acquisition of the two pinned generator tarballs + full packuments into private scratch (--network=none)
+    STEP_GENERATOR_CACHE: Step(
+        STEP_GENERATOR_CACHE, 'userspace', 'none', timeout=RESOLVE_TIMEOUT, workdir=WORK_MOUNT,
+        egress_step=STEP_GENERATOR_CACHE,
+        slots=(
+            NODE_SLOT,
+            Slot(WORK_MOUNT, ('rw,Z',), 'scratch'),
+            Slot(GENERATOR_FETCH_MOUNT_TARGET, ('ro,Z',), 'scratch'),
+            EGRESS_SOCK_SLOT,
+            EGRESS_SHIM_SLOT,
+        ),
+    ),
     # Appendix C.2: docs refresh install (over confined registries-only relay) and offline sync box
     STEP_REFRESH_INSTALL: Step(STEP_REFRESH_INSTALL, 'userspace', 'none', timeout=REFRESH_INSTALL_TIMEOUT,
                                egress_step=STEP_REFRESH_INSTALL,
@@ -4798,6 +4815,12 @@ def _resolve_command_ok(command):
     return inner == (NPM_BIN, 'audit', 'signatures', NPM_NO_WORKSPACES)
 
 
+def _generator_cache_command_ok(command):
+    """Closed grammar of `generator-cache`: pinned shim wrapping the pinned Node fetcher for the two generator archives."""
+    inner = _unwrap_egress_shim(command)
+    return inner == (NODE_BIN, GENERATOR_FETCH_ENTRY)
+
+
 def _refresh_install_command_ok(command):
     """Closed grammar of `refresh-install`: pinned shim wrapping the exact pnpm frozen-lockfile install."""
     inner = _unwrap_egress_shim(command)
@@ -4822,27 +4845,8 @@ def check_command(step, command):
     command = tuple(command)
     if not command or not command[0].startswith('/'):
         refuse('refused: the in-box command must be an absolute path')
-    if step == 'mcp':
-        ok = command == (NODE_BIN, PRELOAD_IMPORT, SERVER_JS)
-    elif step == 'mcp-cli':
-        ok = _mcp_cli_command_ok(command)
-    elif step in ('package', 'browsers'):
-        ok = command[0] in (NODE_BIN, NPM_BIN)
-    elif step == 'generate':
-        ok = command[0] == NODE_BIN and len(command) > 1 and command[1] == '/opt/gen/launch.mjs'
-    elif step == 'resolve':
-        ok = _resolve_command_ok(command)
-    elif step == STEP_REFRESH_INSTALL:
-        ok = _refresh_install_command_ok(command)
-    elif step == 'refresh-sync':
-        ok = command == (NODE_BIN, WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts')
-    elif step == 'canary-none':
-        ok = command == ('/bin/bash', '-c', CANARY_SCRIPT)           # the one script of the canary, as it is: nothing else
-    elif step == STEP_CANARY_RELAY:
-        ok = _canary_relay_command_ok(command)
-    else:
-        ok = False
-    if not ok:
+    checker = _COMMAND_CHECKS.get(step)
+    if checker is None or not checker(command):
         refuse(f'refused: the command is not of the shape the {step} step allows')
 
 
@@ -4862,6 +4866,21 @@ def _mcp_cli_command_ok(command):
     if rest[:1] == ['--svelte-version'] and len(rest) > 1 and SVELTE_VERSION.fullmatch(rest[1]):
         rest = rest[2:]
     return len(rest) == 2 and rest[0] == '--' and bool(CLI_FILE.fullmatch(rest[1]))
+
+
+_COMMAND_CHECKS = types.MappingProxyType({
+    'mcp': lambda cmd: cmd == (NODE_BIN, PRELOAD_IMPORT, SERVER_JS),
+    'mcp-cli': _mcp_cli_command_ok,
+    'package': lambda cmd: cmd[0] in (NODE_BIN, NPM_BIN),
+    'browsers': lambda cmd: cmd[0] in (NODE_BIN, NPM_BIN),
+    'generate': lambda cmd: cmd[0] == NODE_BIN and len(cmd) > 1 and cmd[1] == '/opt/gen/launch.mjs',
+    'resolve': _resolve_command_ok,
+    STEP_GENERATOR_CACHE: _generator_cache_command_ok,
+    STEP_REFRESH_INSTALL: _refresh_install_command_ok,
+    'refresh-sync': lambda cmd: cmd == (NODE_BIN, WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts'),
+    'canary-none': lambda cmd: cmd == ('/bin/bash', '-c', CANARY_SCRIPT),
+    STEP_CANARY_RELAY: _canary_relay_command_ok,
+})
 
 
 def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=None, session=None, engine='podman',
@@ -6976,23 +6995,26 @@ def run_box(spec, *, timeout, session, extra_env=(), egress_security=None, **con
         scope = SignalScope() if threading.current_thread() is threading.main_thread() else None
         try:
             if scope is None:
-                return run_command(start_command(spec), timeout=timeout)
-            with scope:
-                command = start_command(spec)
-                proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
-                             start_new_session=True)
-                scope.child = proc
-                try:
-                    out, err = proc.communicate(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    kill_group(proc)
-                    out, err = proc.communicate()
-                    return 124, out or b'', err or b''
-                if scope.received:
-                    return scope.status(), out, err
-                return proc.returncode, out, err
+                result = run_command(start_command(spec), timeout=timeout)
+            else:
+                with scope:
+                    command = start_command(spec)
+                    proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
+                                 start_new_session=True)
+                    scope.child = proc
+                    try:
+                        out, err = proc.communicate(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        kill_group(proc)
+                        out, err = proc.communicate()
+                        result = (124, out or b'', err or b'')
+                    else:
+                        result = (scope.status() if scope.received else proc.returncode, out, err)
         finally:
-            remove_named(spec.name, deadline=time.monotonic() + 15)
+            removed = remove_named(spec.name, deadline=time.monotonic() + 15)
+        if not removed:
+            refuse(f'refused: box container {spec.name} teardown was not confirmed')
+    return result
 
 
 # --------------------------------------------------------------------------------------------------- mcp-cli
@@ -7499,6 +7521,31 @@ def find_app_repo():
     refuse_in_sandbox(REPO_ROOT, pathlib.Path(__file__).resolve(), os.getcwd())
 
 
+def cmd_generator_cache(argv):
+    if argv:
+        usage('usage: generator-cache')
+    find_app_repo()
+    toolchain = import_lane('toolchain')
+    egress = import_lane('egress')
+    try:
+        persistent = pathlib.Path(os.path.realpath(str(toolchain.persistent_dir())))
+        node_root = pathlib.Path(os.path.realpath(str(toolchain.node_dir())))
+    except toolchain.CheckError as exc:
+        refuse(f'refused: {exc}')
+    image_id = verified_image('userspace')
+    try:
+        receipt = egress.acquire_generator_cache(
+            sys.modules[__name__],
+            image_id,
+            node_root,
+            egress.GeneratorCacheAcquireOptions(persistent=persistent),
+        )
+    except (OSError, ValueError, toolchain.CheckError) as exc:
+        refuse(f'refused: {exc}')
+    sys.stdout.write(f'generator-cache: ok pair_digest={receipt.pair_digest} dir={receipt.cache_dir}\n')
+    return 0
+
+
 def cmd_refresh_docs(argv):
     find_app_repo()
     svelte_docs = import_lane('svelte_docs')
@@ -7523,27 +7570,32 @@ def cmd_clean_scratch(args, stdout=None):
     return 0
 
 
+def _dispatch_command(command, rest):
+    if command == 'mcp':
+        return cmd_mcp(rest)
+    if command == 'mcp-cli':
+        return cmd_mcp_cli(rest)
+    if command == 'image':
+        return cmd_image(rest)
+    if command == 'run':
+        return cmd_run(rest)
+    if command == 'canary':
+        return cmd_canary(rest)
+    if command == STEP_GENERATOR_CACHE:
+        return cmd_generator_cache(rest)
+    if command == 'refresh-docs':
+        return cmd_refresh_docs(rest)
+    if command == 'clean-scratch':
+        return cmd_clean_scratch(rest)
+    usage(f'unknown command {ascii(command)}')
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         if not argv:
-            usage('usage: box.py mcp | mcp-cli ... | image build|verify KIND | run package|browsers -- CMD | canary | refresh-docs ... | clean-scratch')
-        command, rest = argv[0], argv[1:]
-        if command == 'mcp':
-            return cmd_mcp(rest)
-        if command == 'mcp-cli':
-            return cmd_mcp_cli(rest)
-        if command == 'image':
-            return cmd_image(rest)
-        if command == 'run':
-            return cmd_run(rest)
-        if command == 'canary':
-            return cmd_canary(rest)
-        if command == 'refresh-docs':
-            return cmd_refresh_docs(rest)
-        if command == 'clean-scratch':
-            return cmd_clean_scratch(rest)
-        usage(f'unknown command {ascii(command)}')
+            usage('usage: box.py mcp | mcp-cli ... | image build|verify KIND | run package|browsers -- CMD | canary | generator-cache | refresh-docs ... | clean-scratch')
+        return _dispatch_command(argv[0], argv[1:])
     except BoxError as exc:
         sys.stderr.write(f'box.py: {exc}\n')
         sys.stderr.flush()

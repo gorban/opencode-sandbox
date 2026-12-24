@@ -1,6 +1,6 @@
 """Confined Placement 4-D oc_egress relay orchestration for dashboard boxes and image builds.
 
-Every networked dashboard workload (`resolve`, `refresh-install`, `canary-relay`, and `image build`)
+Every networked dashboard workload (`generator-cache`, `resolve`, `refresh-install`, `canary-relay`, and `image build`)
 runs with `--network=none` (or `--network=ns:<shim>` for `podman build`, where the shim container
 itself has `--network=none`) and reaches the outside world exclusively through a per-session
 confined `oc_egress` L7 `registries-only` relay container.
@@ -14,14 +14,21 @@ session's scratch directory.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import dataclasses
+import datetime
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import pathlib
+import re
+import secrets
 import shutil
 import stat
+import sys
 import threading
 import time
 import types
@@ -59,6 +66,11 @@ EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
 EGRESS_SHIM_SOURCE = REPO_ROOT / 'tools' / 'dashboard' / 'egress-shim.mjs'
 EGRESS_SHIM_SHA256 = '12cfc3020a3d932dd9ab39f6feb393aa6322a9e9d16b546336412aa1d9b8e470'
+GENERATOR_FETCH_MOUNT_TARGET = '/opt/gen-fetch'
+GENERATOR_FETCH_ENTRY = GENERATOR_FETCH_MOUNT_TARGET + '/fetch.mjs'
+GENERATOR_FETCH_SOURCE = REPO_ROOT / 'tools' / 'dashboard' / 'generator-fetch.mjs'
+GENERATOR_FETCH_SHA256 = 'c622ccb63cb8c812cc8b34112544503292f72647c29a95f7e0b98bbdf0685587'
+REVIEW_POLICY_PATH = REPO_ROOT / 'tools' / 'dashboard' / 'review-policy.json'
 RELAY_SOCK_IN_CONTAINER = RELAY_EGRESS_MOUNT_TARGET + '/relay.sock'
 CTRL_SOCK_IN_CONTAINER = RELAY_CTRL_MOUNT_TARGET + '/hostview.sock'
 NONCE_FILE_IN_CONTAINER = RELAY_NONCE_MOUNT_TARGET + '/control.nonce'
@@ -113,10 +125,40 @@ OC_EGRESS_FILES = (
     'tun_bridge.py',
 )
 
+GENERATOR_CACHE_DIRNAME = 'generator-cache'
+GENERATOR_CACHE_EVIDENCE_FILENAME = 'generator-cache-evidence.json'
+GENERATOR_CACHE_LOCK_FILENAME = '.generator-cache.lock'
+GENERATOR_TARBALL_CAP = 4 * 1024 * 1024
+GENERATOR_POLICY_CAP = 1024 * 1024
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_HEX32_RE = re.compile(r'^[0-9a-f]{32}$', re.ASCII)
+_HEX64_RE = re.compile(r'^[0-9a-f]{64}$', re.ASCII)
+_FORBIDDEN_LIFECYCLE_SCRIPTS = frozenset((
+    'preinstall',
+    'install',
+    'postinstall',
+    'prepare',
+    'preprepare',
+    'postprepare',
+))
+_PACKUMENT_FILENAMES = types.MappingProxyType({
+    'sv': 'sv-packument.json',
+    '@sveltejs/sv-utils': 'sv-utils-packument.json',
+})
+_GENERATOR_CACHE_RECOVERY_HINT = (
+    f'inspect and remove the damaged {GENERATOR_CACHE_DIRNAME} directory before re-running acquisition'
+)
+
 # Decision 12: closed per-step registries-only allowlists (never widened by env or data files).
 DASHBOARD_ALLOWLISTS = types.MappingProxyType({
     'resolve': StepAllowlist(
         'resolve',
+        frozenset({NPM_REGISTRY_HOST}),
+        frozenset({443}),
+    ),
+    GENERATOR_CACHE_DIRNAME: StepAllowlist(
+        GENERATOR_CACHE_DIRNAME,
         frozenset({NPM_REGISTRY_HOST}),
         frozenset({443}),
     ),
@@ -564,6 +606,9 @@ class _Teardown:
         return result
 
 
+CTRL_THREAD_JOIN_TIMEOUT_S = 2.0
+
+
 class RelaySession:
     """Context manager owning one confined Placement 4-D relay container and host-view IPC thread."""
 
@@ -600,6 +645,7 @@ class RelaySession:
         self.shim_cid = ''
         self.sandbox_key = ''
         self.host_canary_ip = ''
+        self.teardown_confirmed = False
         self._backend = None
         self._ctrl_client: HostViewControlClient | None = None
         self._ctrl_thread: threading.Thread | None = None
@@ -734,23 +780,7 @@ class RelaySession:
             raise
         return self
 
-    def close(self) -> None:
-        """Shielded teardown: revoke streams, close IPC, clear netns, remove containers, and clean scratch."""
-        teardown = _Teardown()
-        if self._ctrl_client is not None:
-            client, self._ctrl_client = self._ctrl_client, None
-            teardown.run(client.revoke)
-            teardown.run(client.close)
-        if self._ctrl_thread is not None:
-            thread, self._ctrl_thread = self._ctrl_thread, None
-            teardown.run(lambda: thread.join(timeout=2.0))
-        if self._backend is not None:
-            backend, self._backend = self._backend, None
-            teardown.run(backend.close)
-        if self.sandbox_key:
-            key, self.sandbox_key = self.sandbox_key, ''
-            teardown.run(lambda: self._box.clear_build_netns(key))
-        deadline = time.monotonic() + 15.0
+    def _remove_containers(self, teardown: _Teardown, deadline: float) -> bool:
         shim_removed = True
         if self.with_build_shim:
             shim_target = self.shim_cid or self.shim_name
@@ -761,12 +791,887 @@ class RelaySession:
         relay_removed = bool(teardown.run(
             lambda: self._box.remove_named(relay_target, deadline=deadline)
         ))
-        if self.dirs is not None and shim_removed and relay_removed:
-            dirs_root, self.dirs = self.dirs.root, None
-            teardown.run(lambda: shutil.rmtree(dirs_root, ignore_errors=True))
+        return shim_removed and relay_removed
+
+    def _join_control_thread(self, teardown: _Teardown) -> bool:
+        if self._ctrl_thread is None:
+            return True
+        thread = self._ctrl_thread
+        teardown.run(lambda: thread.join(timeout=CTRL_THREAD_JOIN_TIMEOUT_S))
+        if thread.is_alive():
+            return False
+        self._ctrl_thread = None
+        return True
+
+    def close(self) -> bool:
+        """Shielded teardown: revoke streams, close IPC, join control thread, remove containers, clean scratch."""
+        teardown = _Teardown()
+        if self._ctrl_client is not None:
+            client, self._ctrl_client = self._ctrl_client, None
+            teardown.run(client.revoke)
+            teardown.run(client.close)
+        if self._backend is not None:
+            backend, self._backend = self._backend, None
+            teardown.run(backend.close)
+        thread_stopped = self._join_control_thread(teardown)
+        if self.sandbox_key:
+            key, self.sandbox_key = self.sandbox_key, ''
+            teardown.run(lambda: self._box.clear_build_netns(key))
+        containers_removed = self._remove_containers(teardown, time.monotonic() + 15.0)
+        dirs_removed = True
+        if self.dirs is not None and containers_removed and thread_stopped:
+            dirs_root = self.dirs.root
+            teardown.run(lambda: _remove_scratch_subdir(dirs_root, strict=True))
+            dirs_removed = not os.path.lexists(dirs_root)
+            if dirs_removed:
+                self.dirs = None
+        self.teardown_confirmed = bool(thread_stopped and containers_removed and dirs_removed)
         if teardown.first_stop is not None:
             raise teardown.first_stop
+        return self.teardown_confirmed
 
-    def __exit__(self, *_exc) -> bool:
-        self.close()
+    def __exit__(self, exc_type, *_exc) -> bool:
+        confirmed = self.close()
+        if exc_type is None and not confirmed:
+            self._box.refuse('refused: egress relay container teardown was not confirmed')
         return False
+
+
+@dataclasses.dataclass(frozen=True)
+class GeneratorTarballSpec:
+    """Immutable pin for one generator archive sourced directly from `tools/dashboard/generate.py`."""
+
+    name: str
+    version: str
+    leaf_name: str
+    packument_name: str
+    size: int
+    sha256: str
+    sri: str
+    url: str
+
+
+def _load_generator_tarball_specs() -> tuple[GeneratorTarballSpec, ...]:
+    from tools.dashboard import generate as _generate
+
+    specs: list[GeneratorTarballSpec] = []
+    for raw in _generate.TARBALLS:
+        name = str(raw['name'])
+        packument_name = _PACKUMENT_FILENAMES.get(name)
+        if packument_name is None:
+            raise ValueError(f'unexpected generator tarball pin: {name!r}')
+        specs.append(GeneratorTarballSpec(
+            name=name,
+            version=str(raw['version']),
+            leaf_name=str(raw['file']),
+            packument_name=packument_name,
+            size=int(raw['size']),
+            sha256=str(raw['sha256']),
+            sri=str(raw['sri']),
+            url=str(raw['url']),
+        ))
+    return tuple(specs)
+
+
+GENERATOR_TARBALL_SPECS = _load_generator_tarball_specs()
+
+
+@dataclasses.dataclass(frozen=True)
+class VerifiedPackumentLeaf:
+    """Verified metadata extracted from one registry full packument."""
+
+    published_at: str
+    verified_keyids: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class PackumentVerificationSummary:
+    """Aggregated cryptographic signature, age, and script checks across all generator packuments."""
+
+    policy_sha256: str
+    min_age_days: int
+    cutoff_utc: str
+    leaves: types.MappingProxyType
+
+
+@dataclasses.dataclass(frozen=True)
+class GeneratorCacheReceipt:
+    """Content-addressed evidence receipt emitted alongside `<persistent>/generator-cache`."""
+
+    cache_dir: pathlib.Path
+    evidence_path: pathlib.Path
+    pair_digest: str
+    session_id: str
+    audit_digest: str
+    acquired_at: str
+    policy_sha256: str
+    min_age_days: int
+    cutoff_utc: str
+    entries: tuple[dict[str, object], ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class GeneratorCachePublishOptions:
+    """Validated publication metadata and hooks for `publish_generator_cache`."""
+
+    session_id: str
+    audit_digest: str = ''
+    acquired_at: str | None = None
+    refuse_in_sandbox: object = None
+    specs: tuple[GeneratorTarballSpec, ...] = GENERATOR_TARBALL_SPECS
+    signal_mask: object = None
+
+
+@dataclasses.dataclass(frozen=True)
+class GeneratorCacheAcquireOptions:
+    """Optional session, persistent-root, timeout, policy, clock, and pin overrides."""
+
+    persistent: pathlib.Path | None = None
+    session: object = None
+    timeout: int = 300
+    specs: tuple[GeneratorTarballSpec, ...] = GENERATOR_TARBALL_SPECS
+    audit_digest: str = ''
+    policy_path: pathlib.Path = REVIEW_POLICY_PATH
+    now_utc: datetime.datetime | None = None
+    fetch_source: pathlib.Path = GENERATOR_FETCH_SOURCE
+    fetch_sha256: str = GENERATOR_FETCH_SHA256
+
+
+def generator_cache_command(box_mod) -> tuple[str, ...]:
+    """Closed in-box command for the `generator-cache` step (`--network=none` over pinned egress shim)."""
+    return (
+        box_mod.NODE_BIN,
+        box_mod.EGRESS_SHIM_ENTRY,
+        '--',
+        box_mod.NODE_BIN,
+        box_mod.GENERATOR_FETCH_ENTRY,
+    )
+
+
+def stage_generator_fetch(
+    target_dir: pathlib.Path,
+    *,
+    source: pathlib.Path = GENERATOR_FETCH_SOURCE,
+    expected_sha256: str = GENERATOR_FETCH_SHA256,
+) -> pathlib.Path:
+    """Verify `generator-fetch.mjs` against its SHA-256 pin and write `target_dir/fetch.mjs`."""
+    data = _read_regular_bytes(source, 256 * 1024)
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != expected_sha256:
+        raise ValueError(f'generator-fetch.mjs hash mismatch: expected {expected_sha256}, got {digest}')
+    dest = target_dir / 'fetch.mjs'
+    _write_private_file(dest, data, 0o644)
+    return dest
+
+
+def _sri_sha512(data: bytes) -> str:
+    return 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode(ASCII_ENCODING)
+
+
+def generator_cache_pair_digest(specs: tuple[GeneratorTarballSpec, ...] = GENERATOR_TARBALL_SPECS) -> str:
+    """Deterministic SHA-256 over the sorted canonical `(leaf_name, byte_length, sha256_hex)` manifest."""
+    manifest = '\n'.join(
+        f'{spec.leaf_name}\t{spec.size}\t{spec.sha256}'
+        for spec in sorted(specs, key=lambda item: item.leaf_name)
+    ) + '\n'
+    return hashlib.sha256(manifest.encode(ASCII_ENCODING)).hexdigest()
+
+
+def _load_concurrent_interpreters():
+    import concurrent.interpreters as _interpreters
+
+    return _interpreters
+
+
+def _require_main_interpreter_context() -> None:
+    """Require CPython 3.14+ main interpreter so process-wide signal custody cannot run in a subinterpreter."""
+    if sys.platform != 'linux' or sys.implementation.name != 'cpython':
+        raise ValueError('generator cache custody requires Linux CPython')
+    try:
+        interpreters = _load_concurrent_interpreters()
+    except ImportError as exc:
+        raise ValueError('generator cache signal custody requires Python 3.14+ concurrent.interpreters') from exc
+    if interpreters.get_current() != interpreters.get_main():
+        raise ValueError('generator cache custody requires the main Python interpreter')
+
+
+def _wait_for_sole_task(timeout_s: float = 2.0) -> None:
+    """Wait briefly for detached teardown threads to exit so the main thread is the sole native task."""
+    pid_str = str(os.getpid())
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if os.listdir('/proc/self/task') == [pid_str]:
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError('generator cache custody requires the main thread to be the sole native task')
+        time.sleep(0.02)
+
+
+def _require_private_dir(fd: int, label: str) -> os.stat_result:
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        raise ValueError(f'{label} must be an owner-only mode-0700 directory')
+    return st
+
+
+def _open_private_root_dir(persistent_root: pathlib.Path) -> int:
+    if not persistent_root.is_absolute() or '\0' in os.fspath(persistent_root):
+        raise ValueError('dashboard persistent directory must be an absolute path')
+    fd = os.open(os.fspath(persistent_root), _DIR_OPEN_FLAGS)
+    try:
+        _require_private_dir(fd, 'dashboard persistent directory')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _check_sandbox_paths(persistent_root: pathlib.Path, refuse_in_sandbox) -> None:
+    if refuse_in_sandbox is None:
+        return
+    for target in (
+        persistent_root,
+        persistent_root / GENERATOR_CACHE_DIRNAME,
+        persistent_root / GENERATOR_CACHE_EVIDENCE_FILENAME,
+    ):
+        refuse_in_sandbox(os.fspath(target))
+
+
+def _resolve_validated_persistent_root(box_mod, requested: pathlib.Path | None) -> pathlib.Path:
+    from tools.dashboard import toolchain
+
+    default_root = pathlib.Path(box_mod.default_persistent())
+    validated = toolchain.persistent_dir()
+    norm_validated = os.path.normpath(os.fspath(validated))
+    if os.path.normpath(os.fspath(default_root)) != norm_validated:
+        raise ValueError('dashboard persistent directory disagrees with the validated account root')
+    real_validated = os.path.realpath(norm_validated)
+    if requested is not None and os.path.normpath(os.fspath(requested)) not in (norm_validated, real_validated):
+        raise ValueError('requested persistent root disagrees with the validated account root')
+    return pathlib.Path(real_validated)
+
+
+def _read_bounded_stream(fd: int, limit: int) -> bytes:
+    data = bytearray()
+    with os.fdopen(fd, 'rb', 0, closefd=False) as stream:
+        while len(data) < limit:
+            chunk = stream.read(limit - len(data))
+            if chunk is None:
+                raise BlockingIOError('read would block')
+            if not chunk:
+                break
+            data.extend(chunk)
+    return bytes(data)
+
+
+def _read_bounded_regular_at(
+    dir_fd: int,
+    filename: str,
+    cap: int,
+    *,
+    exact_mode: int | None = None,
+) -> tuple[os.stat_result, bytes]:
+    fd = os.open(filename, _FILE_OPEN_FLAGS, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise ValueError(f'{filename} must be an owner-only single-link regular file')
+        if exact_mode is not None and stat.S_IMODE(st.st_mode) != exact_mode:
+            raise ValueError(f'{filename} must have mode {exact_mode:04o}')
+        if st.st_size > cap:
+            raise ValueError(f'{filename} exceeds {cap} byte cap')
+        data = _read_bounded_stream(fd, cap + 1)
+    finally:
+        os.close(fd)
+    if len(data) > cap:
+        raise ValueError(f'{filename} exceeded {cap} byte cap while reading')
+    return st, data
+
+
+def _read_verified_tarball_at(
+    dir_fd: int,
+    spec: GeneratorTarballSpec,
+    *,
+    exact_mode: int | None = None,
+) -> bytes:
+    st, data = _read_bounded_regular_at(dir_fd, spec.leaf_name, GENERATOR_TARBALL_CAP, exact_mode=exact_mode)
+    if st.st_size != spec.size or len(data) != spec.size:
+        raise ValueError(f'{spec.leaf_name} size {len(data)} does not match pin {spec.size}')
+    if _sri_sha512(data) != spec.sri:
+        raise ValueError(f'{spec.leaf_name} sha512 integrity differs from pin')
+    if hashlib.sha256(data).hexdigest() != spec.sha256:
+        raise ValueError(f'{spec.leaf_name} sha256 digest differs from pin')
+    return data
+
+
+def verify_generator_scratch(
+    scratch_dir: pathlib.Path,
+    specs: tuple[GeneratorTarballSpec, ...] = GENERATOR_TARBALL_SPECS,
+) -> tuple[dict[str, bytes], dict[str, bytes]]:
+    """Enforce closed 4-file scratch census and verify both tarballs + bounded packuments before publication."""
+    from tools.dashboard import lock_review
+
+    dir_fd = os.open(os.fspath(scratch_dir), _DIR_OPEN_FLAGS)
+    try:
+        _require_private_dir(dir_fd, 'generator acquisition scratch')
+        expected_names = {spec.leaf_name for spec in specs} | {spec.packument_name for spec in specs}
+        actual_names = set(os.listdir(dir_fd))
+        if actual_names != expected_names:
+            raise ValueError('generator acquisition scratch contains unexpected or missing entries')
+        tarballs = {spec.leaf_name: _read_verified_tarball_at(dir_fd, spec) for spec in specs}
+        packuments = {
+            spec.leaf_name: _read_bounded_regular_at(dir_fd, spec.packument_name, lock_review.PACKUMENT_LIMIT)[1]
+            for spec in specs
+        }
+        return tarballs, packuments
+    finally:
+        os.close(dir_fd)
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f'non-standard JSON constant {token!r}')
+
+
+def _no_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f'duplicate JSON key {key!r}')
+        out[key] = value
+    return out
+
+
+def _load_strict_json_object(raw: bytes, label: str) -> dict[str, object]:
+    try:
+        text = raw.decode(UTF8_ENCODING)
+        obj = json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_no_duplicate_json_keys)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f'{label}: invalid strict JSON: {exc}') from exc
+    if type(obj) is not dict:
+        raise ValueError(f'{label}: top-level JSON value must be an object')
+    return obj
+
+
+def _load_review_policy(policy_path: pathlib.Path, today: datetime.date):
+    from tools.dashboard import lock_review
+
+    raw = _read_regular_bytes(policy_path, GENERATOR_POLICY_CAP)
+    policy_sha256 = hashlib.sha256(raw).hexdigest()
+    rep = lock_review.Report()
+    policy = lock_review.load_policy(raw, today, rep)
+    if not policy.ok or rep.findings or not policy.keys:
+        raise ValueError('committed review-policy.json failed validation or has no registry keys')
+    return policy, policy_sha256
+
+
+def _require_exact_dict(value: object, label: str) -> dict[str, object]:
+    if type(value) is not dict:
+        raise ValueError(f'{label} must be a JSON object')
+    return value
+
+
+def _check_packument_scripts_and_bundles(vdoc: dict[str, object], label: str, lock_review_mod) -> None:
+    if lock_review_mod.has_install_script(vdoc):
+        raise ValueError(f'{label}: install script present in version document')
+    if 'scripts' in vdoc and vdoc['scripts'] is not None:
+        scripts = _require_exact_dict(vdoc['scripts'], f'{label}: scripts')
+        forbidden = sorted(key for key in scripts if key in _FORBIDDEN_LIFECYCLE_SCRIPTS)
+        if forbidden:
+            raise ValueError(f'{label}: forbidden lifecycle script(s): {", ".join(forbidden)}')
+    if vdoc.get('bundleDependencies') or vdoc.get('bundledDependencies'):
+        raise ValueError(f'{label}: bundled dependencies are forbidden')
+
+
+def _verify_packument_age(
+    pack: dict[str, object],
+    spec: GeneratorTarballSpec,
+    now_utc: datetime.datetime,
+    cutoff_utc: datetime.datetime,
+    lock_review_mod,
+) -> tuple[datetime.datetime, str]:
+    label = f'{spec.name}@{spec.version}'
+    time_map = _require_exact_dict(pack.get('time'), f'{label}: time')
+    raw_time = time_map.get(spec.version)
+    if type(raw_time) is not str:
+        raise ValueError(f'{label}: missing publish timestamp in packument')
+    published = lock_review_mod.parse_registry_time(raw_time)
+    if published is None:
+        raise ValueError(f'{label}: unparseable publish timestamp {raw_time!r}')
+    if published > now_utc:
+        raise ValueError(f'{label}: publish timestamp {raw_time} is in the future')
+    if published > cutoff_utc:
+        raise ValueError(f'{label}: package is younger than {lock_review_mod.MIN_AGE_DAYS} days ({raw_time})')
+    return published, raw_time
+
+
+def _verify_single_signature(
+    item: object,
+    policy,
+    published: datetime.datetime,
+    message: bytes,
+    label: str,
+    lock_review_mod,
+) -> str:
+    entry = _require_exact_dict(item, f'{label}: dist.signatures entry')
+    keyid = entry.get('keyid')
+    sig_b64 = entry.get('sig')
+    if type(keyid) is not str or type(sig_b64) is not str:
+        raise ValueError(f'{label}: signature entry must have string keyid and sig')
+    known = policy.keys.get(keyid)
+    if known is None:
+        raise ValueError(f'{label}: unknown registry signing keyid {keyid!r}')
+    if known['expires']:
+        exp = lock_review_mod.parse_registry_time(known['expires'])
+        if exp is None or published > exp:
+            raise ValueError(f'{label}: registry signing key {keyid} expired before publication')
+    try:
+        raw_sig = base64.b64decode(sig_b64, validate=True)
+    except ValueError as exc:
+        raise ValueError(f'{label}: invalid base64 signature for {keyid}') from exc
+    if not lock_review_mod.ecdsa_verify(known['point'], message, raw_sig):
+        raise ValueError(f'{label}: ECDSA signature by {keyid} failed verification')
+    return keyid
+
+
+def _verify_one_packument(
+    raw: bytes,
+    spec: GeneratorTarballSpec,
+    policy,
+    now_utc: datetime.datetime,
+    cutoff_utc: datetime.datetime,
+    lock_review_mod,
+) -> VerifiedPackumentLeaf:
+    label = f'{spec.name}@{spec.version}'
+    pack = _load_strict_json_object(raw, label)
+    if pack.get('name') != spec.name:
+        raise ValueError(f'{label}: packument name {pack.get("name")!r} disagrees with pin')
+    versions = _require_exact_dict(pack.get('versions'), f'{label}: versions')
+    vdoc = _require_exact_dict(versions.get(spec.version), f'{label}: version document')
+    dist = _require_exact_dict(vdoc.get('dist'), f'{label}: dist')
+    if dist.get('tarball') != spec.url:
+        raise ValueError(f'{label}: dist.tarball differs from pin')
+    if dist.get('integrity') != spec.sri:
+        raise ValueError(f'{label}: dist.integrity differs from pin')
+    _check_packument_scripts_and_bundles(vdoc, label, lock_review_mod)
+    published, raw_time = _verify_packument_age(pack, spec, now_utc, cutoff_utc, lock_review_mod)
+    sigs = dist.get('signatures')
+    if type(sigs) is not list or not sigs:
+        raise ValueError(f'{label}: missing dist.signatures')
+    message = f'{spec.name}@{spec.version}:{spec.sri}'.encode(UTF8_ENCODING)
+    verified_keyids = tuple(
+        _verify_single_signature(item, policy, published, message, label, lock_review_mod)
+        for item in sigs
+    )
+    return VerifiedPackumentLeaf(published_at=raw_time, verified_keyids=verified_keyids)
+
+
+def _resolve_utc_clock(now_utc: datetime.datetime | None) -> datetime.datetime:
+    clock = datetime.datetime.now(datetime.timezone.utc) if now_utc is None else now_utc
+    if clock.tzinfo is None or clock.utcoffset() != datetime.timedelta(0):
+        raise ValueError('now_utc must be a timezone-aware UTC datetime')
+    return clock
+
+
+def verify_generator_packuments(
+    packument_bytes: dict[str, bytes],
+    *,
+    policy_path: pathlib.Path = REVIEW_POLICY_PATH,
+    now_utc: datetime.datetime | None = None,
+    specs: tuple[GeneratorTarballSpec, ...] = GENERATOR_TARBALL_SPECS,
+) -> PackumentVerificationSummary:
+    """Verify npm registry ECDSA P-256 signatures, >=7d age, integrity match, and no scripts on both packuments."""
+    from tools.dashboard import lock_review
+
+    expected = {spec.leaf_name for spec in specs}
+    if set(packument_bytes) != expected:
+        raise ValueError('packument inputs must match the exact pinned generator set')
+    clock = _resolve_utc_clock(now_utc)
+    policy, policy_sha256 = _load_review_policy(policy_path, clock.date())
+    cutoff = clock - datetime.timedelta(days=lock_review.MIN_AGE_DAYS)
+    verified = {
+        spec.leaf_name: _verify_one_packument(packument_bytes[spec.leaf_name], spec, policy, clock, cutoff, lock_review)
+        for spec in specs
+    }
+    return PackumentVerificationSummary(
+        policy_sha256=policy_sha256,
+        min_age_days=lock_review.MIN_AGE_DAYS,
+        cutoff_utc=cutoff.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        leaves=types.MappingProxyType(verified),
+    )
+
+
+def _write_private_file_at(dir_fd: int, filename: str, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
+    try:
+        try:
+            with os.fdopen(fd, 'wb', closefd=False) as stream:
+                os.fchmod(fd, 0o600)
+                stream.write(data)
+                stream.flush()
+                os.fsync(fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(filename, dir_fd=dir_fd)
+            raise
+    finally:
+        os.close(fd)
+
+
+def _cleanup_stage_dir(
+    root_fd: int,
+    stage_name: str,
+    stage_fd: int,
+    leaf_names: tuple[str, ...],
+) -> None:
+    """Unlink owned staged leaf names explicitly (Btrfs-safe) and remove stage directory."""
+    for name in leaf_names:
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=stage_fd)
+    with contextlib.suppress(OSError):
+        os.rmdir(stage_name, dir_fd=root_fd)
+
+
+def _verify_existing_cache_dir(cache_fd: int, specs: tuple[GeneratorTarballSpec, ...]) -> None:
+    """Validate an existing same-pin `generator-cache/` without mutating it; refuse repair of invalid state."""
+    try:
+        _require_private_dir(cache_fd, GENERATOR_CACHE_DIRNAME)
+        expected_leaves = {spec.leaf_name for spec in specs}
+        if set(os.listdir(cache_fd)) != expected_leaves:
+            raise ValueError(f'existing {GENERATOR_CACHE_DIRNAME} is incomplete or contains unexpected entries')
+        for spec in specs:
+            _read_verified_tarball_at(cache_fd, spec, exact_mode=0o600)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'{exc}; {_GENERATOR_CACHE_RECOVERY_HINT}') from exc
+
+
+def _publish_new_cache_dir(
+    root_fd: int,
+    verified_payloads: dict[str, bytes],
+    specs: tuple[GeneratorTarballSpec, ...],
+) -> None:
+    """Stage both verified mode-0600 leaves in a private sibling directory and publish atomically via os.rename."""
+    stage_name = f'.{GENERATOR_CACHE_DIRNAME}.stage.{os.getpid()}.{secrets.token_hex(8)}'
+    leaf_names = tuple(spec.leaf_name for spec in specs)
+    os.mkdir(stage_name, 0o700, dir_fd=root_fd)
+    try:
+        stage_fd = os.open(stage_name, _DIR_OPEN_FLAGS, dir_fd=root_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.rmdir(stage_name, dir_fd=root_fd)
+        raise
+    published = False
+    try:
+        _require_private_dir(stage_fd, 'generator cache staging directory')
+        for spec in specs:
+            _write_private_file_at(stage_fd, spec.leaf_name, verified_payloads[spec.leaf_name])
+        os.fsync(stage_fd)
+        os.rename(stage_name, GENERATOR_CACHE_DIRNAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        published = True
+        os.fsync(root_fd)
+    finally:
+        if not published:
+            _cleanup_stage_dir(root_fd, stage_name, stage_fd, leaf_names)
+        os.close(stage_fd)
+
+
+def _publish_or_verify_cache_dir(
+    root_fd: int,
+    verified_payloads: dict[str, bytes],
+    specs: tuple[GeneratorTarballSpec, ...],
+) -> None:
+    """Publish absent `generator-cache` atomically, or validate an existing valid same-pin cache in place."""
+    try:
+        cache_fd = os.open(GENERATOR_CACHE_DIRNAME, _DIR_OPEN_FLAGS, dir_fd=root_fd)
+    except FileNotFoundError:
+        _publish_new_cache_dir(root_fd, verified_payloads, specs)
+        return
+    try:
+        _verify_existing_cache_dir(cache_fd, specs)
+    finally:
+        os.close(cache_fd)
+
+
+def _write_generator_evidence(root_fd: int, receipt: GeneratorCacheReceipt) -> None:
+    body = {
+        'schema_version': 2,
+        'pair_digest': receipt.pair_digest,
+        'session_id': receipt.session_id,
+        'audit_digest': receipt.audit_digest,
+        'acquired_at': receipt.acquired_at,
+        'policy_sha256': receipt.policy_sha256,
+        'min_age_days': receipt.min_age_days,
+        'cutoff_utc': receipt.cutoff_utc,
+        'entries': receipt.entries,
+    }
+    encoded = (json.dumps(body, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + '\n').encode(UTF8_ENCODING)
+    tmp_name = f'.{GENERATOR_CACHE_EVIDENCE_FILENAME}.tmp.{os.getpid()}.{secrets.token_hex(8)}'
+    _write_private_file_at(root_fd, tmp_name, encoded)
+    try:
+        os.replace(tmp_name, GENERATOR_CACHE_EVIDENCE_FILENAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        os.fsync(root_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=root_fd)
+        raise
+
+
+def _validate_publish_inputs(
+    verified_payloads: dict[str, bytes],
+    packument_summary: PackumentVerificationSummary,
+    options: GeneratorCachePublishOptions,
+) -> None:
+    if not _HEX32_RE.fullmatch(options.session_id):
+        raise ValueError('session_id must be a 32-hex session identifier')
+    if options.audit_digest and not _HEX64_RE.fullmatch(options.audit_digest):
+        raise ValueError('audit_digest must be empty or a 64-hex SHA-256 digest')
+    if not _HEX64_RE.fullmatch(packument_summary.policy_sha256):
+        raise ValueError('packument_summary.policy_sha256 must be a 64-hex SHA-256 digest')
+    expected = {spec.leaf_name for spec in options.specs}
+    if set(verified_payloads) != expected:
+        raise ValueError('verified generator cache payloads must match the exact pinned leaf set')
+    if set(packument_summary.leaves) != expected:
+        raise ValueError('packument verification summary must cover the exact pinned leaf set')
+    for spec in options.specs:
+        data = verified_payloads[spec.leaf_name]
+        if len(data) != spec.size or _sri_sha512(data) != spec.sri or hashlib.sha256(data).hexdigest() != spec.sha256:
+            raise ValueError(f'{spec.leaf_name} payload does not match pin')
+        meta = packument_summary.leaves[spec.leaf_name]
+        if not meta.published_at or not meta.verified_keyids:
+            raise ValueError(f'{spec.leaf_name} packument summary missing published_at or verified_keyids')
+
+
+@contextlib.contextmanager
+def _generator_cache_lock(root_fd: int):
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    lock_fd = os.open(GENERATOR_CACHE_LOCK_FILENAME, flags, 0o600, dir_fd=root_fd)
+    try:
+        st = os.fstat(lock_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise ValueError('generator cache lock must be an owner-only single-link regular file')
+        os.fchmod(lock_fd, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise ValueError('another generator-cache acquisition is already in progress') from exc
+            raise
+        cur = os.stat(GENERATOR_CACHE_LOCK_FILENAME, dir_fd=root_fd, follow_symlinks=False)
+        if (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino):
+            raise ValueError('generator cache lock path changed during acquisition')
+        yield lock_fd
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def publish_generator_cache(
+    persistent_root: pathlib.Path,
+    verified_payloads: dict[str, bytes],
+    packument_summary: PackumentVerificationSummary,
+    options: GeneratorCachePublishOptions,
+) -> GeneratorCacheReceipt:
+    """Atomically publish verified generator tarballs into `<persistent>/generator-cache` + evidence receipt."""
+    _require_main_interpreter_context()
+    _validate_publish_inputs(verified_payloads, packument_summary, options)
+    _check_sandbox_paths(persistent_root, options.refuse_in_sandbox)
+    if options.signal_mask is None:
+        from tools.dashboard import box as _box_mod
+        mask_cm = _box_mod.generator_cache_signal_mask
+    else:
+        mask_cm = options.signal_mask
+    acquired_at = (
+        datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        if options.acquired_at is None
+        else options.acquired_at
+    )
+    entries = tuple(
+        {
+            'name': spec.name,
+            'version': spec.version,
+            'url': spec.url,
+            'leaf_name': spec.leaf_name,
+            'size': spec.size,
+            'sha256': spec.sha256,
+            'sri': spec.sri,
+            'published_at': packument_summary.leaves[spec.leaf_name].published_at,
+            'verified_keyids': list(packument_summary.leaves[spec.leaf_name].verified_keyids),
+        }
+        for spec in options.specs
+    )
+    receipt = GeneratorCacheReceipt(
+        cache_dir=persistent_root / GENERATOR_CACHE_DIRNAME,
+        evidence_path=persistent_root / GENERATOR_CACHE_EVIDENCE_FILENAME,
+        pair_digest=generator_cache_pair_digest(options.specs),
+        session_id=options.session_id,
+        audit_digest=options.audit_digest,
+        acquired_at=acquired_at,
+        policy_sha256=packument_summary.policy_sha256,
+        min_age_days=packument_summary.min_age_days,
+        cutoff_utc=packument_summary.cutoff_utc,
+        entries=entries,
+    )
+    with mask_cm():
+        root_fd = _open_private_root_dir(persistent_root)
+        try:
+            with _generator_cache_lock(root_fd):
+                _publish_or_verify_cache_dir(root_fd, verified_payloads, options.specs)
+                _write_generator_evidence(root_fd, receipt)
+        finally:
+            os.close(root_fd)
+    return receipt
+
+
+def _create_private_scratch_subdir(session_scratch: str, prefix: str) -> pathlib.Path:
+    base = pathlib.Path(session_scratch)
+    target = base / f'{prefix}-{secrets.token_hex(8)}'
+    os.mkdir(target, 0o700)
+    os.chmod(target, 0o700)
+    return target
+
+
+def _open_dir_restoring_private_mode(path_or_name, *, dir_fd: int | None = None) -> int:
+    path_flags = _DIR_OPEN_FLAGS | os.O_PATH
+    pfd = os.open(path_or_name, path_flags) if dir_fd is None else os.open(path_or_name, path_flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(pfd)
+        if st.st_uid == os.getuid() and (stat.S_IMODE(st.st_mode) & 0o700) != 0o700:
+            os.chmod(f'/proc/self/fd/{pfd}', stat.S_IMODE(st.st_mode) | 0o700)
+    finally:
+        os.close(pfd)
+    return os.open(path_or_name, _DIR_OPEN_FLAGS) if dir_fd is None else os.open(path_or_name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+
+
+def _open_dir_frame(path_or_name, *, dir_fd: int | None = None):
+    fd = _open_dir_restoring_private_mode(path_or_name, dir_fd=dir_fd)
+    try:
+        return fd, iter(os.listdir(fd))
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _chmod_tree_dirs_private(root_dir: pathlib.Path, *, strict: bool = False) -> None:
+    try:
+        frames = [_open_dir_frame(os.fspath(root_dir))]
+    except OSError:
+        if strict:
+            raise
+        return
+    try:
+        while frames:
+            dfd, entries = frames[-1]
+            entry = next(entries, None)
+            if entry is None:
+                frames.pop()
+                os.close(dfd)
+                continue
+            try:
+                st = os.stat(entry, dir_fd=dfd, follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    frames.append(_open_dir_frame(entry, dir_fd=dfd))
+            except OSError:
+                if strict:
+                    raise
+    finally:
+        while frames:
+            leftover_fd, _ = frames.pop()
+            os.close(leftover_fd)
+
+
+def _remove_scratch_subdir(out_dir: pathlib.Path, *, strict: bool = False) -> None:
+    _chmod_tree_dirs_private(out_dir, strict=strict)
+    if strict:
+        shutil.rmtree(out_dir, ignore_errors=False)
+        if os.path.lexists(out_dir):
+            raise OSError(f'failed to remove scratch directory {out_dir}')
+        return
+    shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def acquire_generator_cache(
+    box_mod,
+    image_id: str,
+    node_root: pathlib.Path,
+    options: GeneratorCacheAcquireOptions | None = None,
+) -> GeneratorCacheReceipt:
+    """Acquire both pinned generator tarballs + packuments through the confined relay and publish atomically."""
+    _require_main_interpreter_context()
+    opts = GeneratorCacheAcquireOptions() if options is None else options
+    persistent_root = _resolve_validated_persistent_root(box_mod, opts.persistent)
+    _check_sandbox_paths(persistent_root, box_mod.refuse_in_sandbox)
+    root_fd = _open_private_root_dir(persistent_root)
+    os.close(root_fd)
+    preflight_clock = _resolve_utc_clock(opts.now_utc)
+    _load_review_policy(opts.policy_path, preflight_clock.date())
+    owns_session = opts.session is None
+    active_session = None
+    session_to_finish = None
+    out_dir: pathlib.Path | None = None
+    fetch_dir: pathlib.Path | None = None
+    try:
+        with box_mod.generator_cache_signal_mask():
+            active_session = box_mod.Session.start(persistent_root) if owns_session else opts.session
+            if owns_session:
+                session_to_finish = active_session
+            if not owns_session and os.path.normpath(os.fspath(active_session.base)) != os.path.normpath(os.fspath(persistent_root)):
+                box_mod.refuse('refused: supplied session base does not match persistent root')
+            scratch_base = box_mod.new_scratch(active_session)
+            out_dir = _create_private_scratch_subdir(scratch_base, 'gen-cache')
+            fetch_dir = _create_private_scratch_subdir(scratch_base, 'gen-fetch')
+            stage_generator_fetch(fetch_dir, source=opts.fetch_source, expected_sha256=opts.fetch_sha256)
+        mounts = (
+            box_mod.Mount(os.fspath(node_root), box_mod.NODE_DESTINATION, 'ro,z'),
+            box_mod.Mount(os.fspath(out_dir), box_mod.WORK_MOUNT, 'rw,Z'),
+            box_mod.Mount(os.fspath(fetch_dir), box_mod.GENERATOR_FETCH_MOUNT_TARGET, 'ro,Z'),
+        )
+        spec = box_mod.RunSpec(
+            box_mod.STEP_GENERATOR_CACHE,
+            image_id,
+            generator_cache_command(box_mod),
+            mounts=mounts,
+        )
+        status, _, err = box_mod.run_box(
+            spec,
+            timeout=opts.timeout,
+            persistent=persistent_root,
+            session=active_session,
+            node_root=node_root,
+        )
+        if status != 0:
+            box_mod.refuse(f'refused: generator-cache acquisition box exited {status}: {_decode_stderr(err or b"")}')
+        payloads, raw_packuments = verify_generator_scratch(out_dir, specs=opts.specs)
+        summary = verify_generator_packuments(
+            raw_packuments,
+            policy_path=opts.policy_path,
+            now_utc=opts.now_utc,
+            specs=opts.specs,
+        )
+        scratch_out, out_dir = out_dir, None
+        _remove_scratch_subdir(scratch_out, strict=True)
+        scratch_fetch, fetch_dir = fetch_dir, None
+        _remove_scratch_subdir(scratch_fetch, strict=True)
+        if session_to_finish is not None:
+            owned, session_to_finish = session_to_finish, None
+            if not owned.finish():
+                box_mod.refuse('refused: generator-cache session container teardown was not confirmed')
+        _wait_for_sole_task()
+        publish_opts = GeneratorCachePublishOptions(
+            session_id=active_session.id,
+            audit_digest=opts.audit_digest,
+            refuse_in_sandbox=box_mod.refuse_in_sandbox,
+            specs=opts.specs,
+            signal_mask=box_mod.generator_cache_signal_mask,
+        )
+        return publish_generator_cache(persistent_root, payloads, summary, publish_opts)
+    finally:
+        teardown = _Teardown()
+        if out_dir is not None:
+            teardown.run(lambda: _remove_scratch_subdir(out_dir, strict=False))
+        if fetch_dir is not None:
+            teardown.run(lambda: _remove_scratch_subdir(fetch_dir, strict=False))
+        if session_to_finish is not None:
+            teardown.run(session_to_finish.finish)
+        if teardown.first_stop is not None:
+            raise teardown.first_stop
