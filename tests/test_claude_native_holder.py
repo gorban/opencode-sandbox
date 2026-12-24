@@ -421,3 +421,28 @@ class NativeDispatchTests(unittest.TestCase):
                 self.send(grant, holder=dead)
             self.assertFalse((self.directory / GRANT / "possibly-sent").exists())
             self.no_write()
+
+
+class StageReadyTests(unittest.TestCase):
+    def test_stage_ready_treats_proc_exit_races_as_not_ready(self):
+        fixture = holder_fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            process = Path(directory)
+            (process / "fd").mkdir()
+            (process / "fd/3").touch()
+            with patch.object(fixture.os, "readlink", return_value="/state"):
+                self.assertTrue(fixture.stage_ready(process))
+            with patch.object(fixture.os, "readlink", return_value="/"):
+                self.assertFalse(fixture.stage_ready(process))
+            for error in (
+                FileNotFoundError(errno.ENOENT, "No such file or directory"),
+                PermissionError(errno.EACCES, "Permission denied"),
+                ProcessLookupError(errno.ESRCH, "No such process"),
+            ):
+                with self.subTest(phase="readlink", error=type(error).__name__):
+                    with patch.object(fixture.os, "readlink", side_effect=error):
+                        self.assertFalse(fixture.stage_ready(process))
+                with self.subTest(phase="fd_exists", error=type(error).__name__):
+                    with patch.object(fixture.os, "readlink", return_value="/state"), \
+                            patch.object(Path, "exists", side_effect=error):
+                        self.assertFalse(fixture.stage_ready(process))

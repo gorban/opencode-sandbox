@@ -143,7 +143,7 @@ def process_evidence(process, leaf, fd_ids, *, checkpoint):
 def stage_ready(process):
     try:
         return os.readlink(process / "cwd") == "/state" and (process / "fd/3").exists()
-    except (FileNotFoundError, PermissionError):
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
         return False
 
 
