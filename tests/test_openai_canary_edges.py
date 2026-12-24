@@ -78,7 +78,7 @@ CREATE_FLAGS = frozenset({
     '--log-driver=none', '--restart=no', '--pids-limit=192', '--ipc=private', '--pid=private', '--cgroupns=private',
 })
 WORKER_PROBE = ('test ! -e /fixture && test ! -e /sandbox && test ! -e /run/host && test ! -e /run/user'
-                ' && test ! -e /var/run/docker.sock && test ! -e "$1"')
+                ' && test ! -e /var/run/docker.sock && test ! -e "$1" && test ! -e "$2"')
 RELAY_PROBE = 'test -S /fixture/provider.sock && test -r /fixture/proof'
 
 
@@ -208,7 +208,9 @@ class _CanaryHost:
             return canary_runtime.EXPECTED_OPENCODE_VERSION + b'\n'
         if command[0] == canary_runtime.CONTAINER_SHELL:
             # Pin each probe exactly: a shortened chain would stop checking what the worker can see.
-            self.test.assertIn(command[1:], (('-ec', WORKER_PROBE, 'canary', str(Path(pwd.getpwuid(os.getuid()).pw_dir))),
+            raw_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+            resolved_home = raw_home.resolve(strict=True)
+            self.test.assertIn(command[1:], (('-ec', WORKER_PROBE, 'canary', str(raw_home), str(resolved_home)),
                                              ('-ec', RELAY_PROBE)))
             return b''
         raise AssertionError(command)
@@ -323,6 +325,40 @@ class HostCommandTests(unittest.TestCase):
         self.assertEqual(capture.call_args.kwargs['timeout'], 8)
         self.assertEqual(set(capture.call_args.kwargs['env']), {'PATH', 'HOME', 'LC_ALL', 'XDG_RUNTIME_DIR',
                                                                  'DBUS_SESSION_BUS_ADDRESS'})
+
+    def test_host_and_worker_probe_resolve_linked_home_and_check_both_spellings(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            real_home = root / 'var-home' / 'u'
+            real_home.mkdir(parents=True, mode=0o700)
+            sym_parent = root / 'home'
+            sym_parent.symlink_to(root / 'var-home')
+            sym_home = sym_parent / 'u'
+            account = types.SimpleNamespace(pw_dir=str(sym_home))
+            with patch.object(canary_runtime.pwd, 'getpwuid', return_value=account), \
+                    patch.object(canary_runtime, '_bounded_capture', return_value=_done(b'x')) as capture:
+                canary_runtime.host('cat', 'x')
+            self.assertIn(f'HOME={real_home}', capture.call_args.args[0])
+            self.assertEqual(capture.call_args.kwargs['env']['HOME'], str(real_home))
+            with patch.object(canary_runtime.pwd, 'getpwuid', return_value=account):
+                _CanaryHost(self)
+                placement, cut = _placement(self)
+                self.addCleanup(cut)
+                worker_dir = root / 'worker'
+                relay_dir = root / 'relay'
+                worker_dir.mkdir(mode=0o700)
+                relay_dir.mkdir(mode=0o700)
+                worker = placement.create_and_start(
+                    'worker', canary_runtime.OPEN_CODE, 'none', worker_dir,
+                    '/etc/opencode', {}, (), canary_runtime.CONTAINER_SHELL, '-c', 'exec sleep 90',
+                )
+                relay = placement.create_and_start(
+                    'relay', canary_runtime.RELAY, f'container:{worker}', relay_dir,
+                    '/fixture', {}, (), canary_runtime.RELAY_PYTHON, '-IB', '/fixture/relay.py',
+                )
+                placement.verify_pair()
+                self.assertEqual(placement.ids, {'worker': worker, 'relay': relay})
+                placement.close()
 
     def test_host_failures_are_reported_without_detail(self):
         for error in (OSError('detail'), subprocess.TimeoutExpired('x', 1)):

@@ -144,9 +144,15 @@ def _read_pipe_fd(fd, stream, buf, pipes, poller, total, limit):
     return total
 
 
+def _account_home_paths(uid: int) -> tuple[Path, Path]:
+    raw = Path(pwd.getpwuid(uid).pw_dir)
+    return raw, raw.resolve(strict=True)
+
+
 def host(program, *args, timeout=15, check=True, lifeline=None):
     uid = os.getuid()
-    home = pwd.getpwuid(uid).pw_dir
+    _, resolved_home = _account_home_paths(uid)
+    home = str(resolved_home)
     bus = f"/run/user/{uid}/bus"
     env = {
         "PATH": "/usr/bin:/bin",
@@ -441,12 +447,12 @@ class CanaryPlacement:
         version = podman("exec", worker, "/usr/local/bin/opencode", "--version", lifeline=self.lifeline).stdout.strip()
         if version != EXPECTED_OPENCODE_VERSION:
             raise RuntimeFailure("unexpected OpenCode version in pinned image")
-        home = pwd.getpwuid(os.getuid()).pw_dir
+        raw_home, resolved_home = _account_home_paths(os.getuid())
         podman(
             "exec", worker, CONTAINER_SHELL, "-ec",
             'test ! -e /fixture && test ! -e /sandbox && test ! -e /run/host && test ! -e /run/user'
-            ' && test ! -e /var/run/docker.sock && test ! -e "$1"',
-            "canary", home, lifeline=self.lifeline,
+            ' && test ! -e /var/run/docker.sock && test ! -e "$1" && test ! -e "$2"',
+            "canary", str(raw_home), str(resolved_home), lifeline=self.lifeline,
         )
         podman("exec", relay, CONTAINER_SHELL, "-ec", "test -S /fixture/provider.sock && test -r /fixture/proof",
                lifeline=self.lifeline)

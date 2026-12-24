@@ -97,7 +97,7 @@ def limited_operation_wait(seconds: float) -> float:
 
 
 def account_home() -> Path:
-    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
 
 
 def host_command(program: str, *args: str, timeout: int = 12) -> subprocess.CompletedProcess:

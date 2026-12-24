@@ -480,6 +480,31 @@ class ClaudeProofEdgeTests(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(Failure, message):
                 self.seed_with(**kwargs)
 
+    def test_seed_resolves_linked_home_before_opening_fixture(self):
+        real_home = (self.root / "var-home" / "u").resolve()
+        binary = real_home / ".cache/oc-sandbox/fixtures/opencode-2.3.0"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        content = b"opencode-linked"
+        binary.write_bytes(content)
+        sym_parent = self.root / "home"
+        sym_parent.symlink_to(self.root / "var-home")
+        sym_home = sym_parent / "u"
+        target = self.root / "seed-linked"
+        target.mkdir()
+        opened = []
+        real_open = os.open
+
+        def record_open(path, *args, **kwargs):
+            opened.append(Path(path))
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(claude.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(sym_home))), \
+                patch.object(claude, "OPENCODE_SHA256", hashlib.sha256(content).hexdigest()), \
+                patch.object(claude.os, "open", side_effect=record_open):
+            claude.seed(target)
+        self.assertEqual(opened, [binary])
+        self.assertEqual((target / "program" / "opencode").read_bytes(), content)
+
     def test_retire_kills_only_live_children_and_activation_needs_a_clean_discovery(self):
         broker = Broker(self.root, _LIFE, {}, {})
         broker.children.add(unittest.mock.Mock(poll=lambda: 0))
@@ -922,6 +947,36 @@ class RuntimeEdgeTests(unittest.TestCase):
         self.failure("unexpected net namespace placement", placement.verify_pair, worker, relay_id)
         placement.close()
         self.assertEqual(self.host.containers, {})
+
+    def test_host_and_verify_pair_resolve_linked_home_and_refuse_both_spellings(self):
+        real_home = (self.root / "var-home" / "u").resolve()
+        real_home.mkdir(parents=True, mode=0o700)
+        sym_parent = self.root / "home"
+        sym_parent.symlink_to(self.root / "var-home")
+        sym_home = sym_parent / "u"
+        account = SimpleNamespace(pw_dir=str(sym_home))
+        seen = []
+
+        def spy_capture(command, **kwargs):
+            seen.append((command, kwargs.get("env")))
+            return self.host(command, **kwargs)
+
+        with patch.object(runtime.pwd, "getpwuid", return_value=account), \
+                patch.object(runtime, "capture", side_effect=spy_capture):
+            runtime.host("id", "-ru")
+            placement, source = self.placement()
+            worker = placement.create("open-code", runtime.OPEN_CODE, "none", source, "/etc/x", {}, (), "/bin/sh")
+            relay_id = placement.create("relay", runtime.RELAY, f"container:{worker}", source, "/fixture", {}, (),
+                                        runtime.RELAY_PYTHON)
+            placement.verify_pair(worker, relay_id)
+            placement.close()
+        first_cmd, first_env = seen[0]
+        self.assertIn(f"HOME={real_home}", first_cmd)
+        self.assertEqual(first_env["HOME"], str(real_home))
+        probes = [cmd for cmd, _ in seen if "test ! -e /var/run/docker.sock" in " ".join(cmd)]
+        self.assertEqual(len(probes), 1)
+        self.assertIn('test ! -e "$1" && test ! -e "$2"', " ".join(probes[0]))
+        self.assertEqual(probes[0][-3:], ["fixture", str(sym_home), str(real_home)])
 
     def test_cleanup_finds_containers_by_label_and_ignores_strangers(self):
         placement, _source = self.placement()

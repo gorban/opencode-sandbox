@@ -349,6 +349,26 @@ class NativeServiceHostTest(unittest.TestCase):
         self.assertEqual(command[-2:], ["/usr/bin/systemd-run", "--user"])
         self.assertTrue(popen.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"].startswith("unix:path=/run/host/"))
 
+    def test_spawn_resolves_linked_account_home_once(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            real_home = root / "var-home" / "u"
+            real_home.mkdir(parents=True, mode=0o700)
+            sym_parent = root / "home"
+            sym_parent.symlink_to(root / "var-home")
+            sym_home = sym_parent / "u"
+            account = Mock(pw_dir=str(sym_home))
+            with patch.object(native_service.pwd, "getpwuid", return_value=account), \
+                    patch.object(native_service.subprocess, "Popen") as popen:
+                native_service._spawn(Mock(argv=("/usr/bin/systemd-run", "--user")))
+                self.assertIn(f"HOME={real_home}", popen.call_args.args[0])
+                self.assertEqual(popen.call_args.kwargs["env"]["HOME"], str(real_home))
+                with patch.object(native_service, "get_host_mode", return_value="local"):
+                    native_service._spawn(Mock(argv=("/usr/bin/systemd-run", "--user")))
+                self.assertEqual(popen.call_args.args[0][:2], ["/usr/bin/env", "-i"])
+                self.assertIn(f"HOME={real_home}", popen.call_args.args[0])
+                self.assertEqual(popen.call_args.kwargs["env"]["HOME"], str(real_home))
+
     def test_pin_waits_for_the_unit_then_proves_the_same_live_process(self):
         original = NativeInvocation(self.unit, "e" * 32, self.group, os.getpid())
         service = Mock()
