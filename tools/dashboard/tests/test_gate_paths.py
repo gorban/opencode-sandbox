@@ -172,6 +172,31 @@ class PathRules(unittest.TestCase):
         variant = path.replace('k1-placement', 'K1-placement')
         self.assertIn('AC-PATH-SPELLING', paths_only({variant: data}).ids())
 
+    def test_hosted_egress_observation_workflow_is_optional_and_pinned_to_reviewed_bytes(self):
+        path = '.github/workflows/hosted-egress-observation.yml'
+        data = b'name: Fixed hosted egress observation fixture\n'
+        digest = hashlib.sha256(data).hexdigest()
+        with mock.patch.object(gate, 'HOSTED_EGRESS_OBSERVATION_WORKFLOW_SHA256', digest):
+            self.assertEqual(agent({}).findings, [])
+            self.assertEqual(agent({path: data}).findings, [])
+            for candidate, reason in (
+                (data + b'\n', 'differs from its reviewed bytes'),
+                (('100755', data), 'must be an ordinary nonexecutable file'),
+                (('120000', data), 'must be an ordinary nonexecutable file'),
+                (b'x' * 65_537, 'over 65536 bytes'),
+            ):
+                with self.subTest(candidate_type=type(candidate), reason=reason):
+                    rep = agent({path: candidate})
+                    self.assertTrue(any(rule == 'AC-WORKFLOW' and leaf == path and reason in message
+                                        for rule, leaf, message in rep.findings), rep.findings)
+        # The judge's installed pin controls admission even if the head declares its own pin.
+        head_gate = f'HOSTED_EGRESS_OBSERVATION_WORKFLOW_SHA256 = {digest!r}\n'
+        rep = agent({path: data, 'tools/dashboard/gate.py': head_gate})
+        self.assertIn(('AC-WORKFLOW', path, 'Hosted egress observation workflow differs from its reviewed bytes'),
+                      rep.findings)
+        variant = path.replace('hosted-egress', 'Hosted-egress')
+        self.assertIn('AC-PATH-SPELLING', paths_only({variant: data}).ids())
+
 
     @neg('AC-INSTR-MD')
     def test_instruction_markdown(self):

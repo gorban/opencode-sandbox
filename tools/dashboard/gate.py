@@ -180,6 +180,9 @@ GITHUB_FILES = ('.github/VULNERABILITY_REPORT.yml', '.github/dependabot.yml', '.
 K1_OBSERVATION_WORKFLOW = '.github/workflows/k1-placement-observation.yml'
 K1_OBSERVATION_WORKFLOW_SHA256 = '27a9a3e565b98f9ba8ab2c1f228fcc8cb4cdf17aa8135244dacfcef63bccaa85'
 K1_OBSERVATION_WORKFLOW_NEXT_SHA256 = 'e4f12608487970c9c99f7ea4bd1211e2bd313d1f7a605ef392df7b41b9807004'
+# Temporary read-only hosted-egress and runner-sizing observer.
+HOSTED_EGRESS_OBSERVATION_WORKFLOW = '.github/workflows/hosted-egress-observation.yml'
+HOSTED_EGRESS_OBSERVATION_WORKFLOW_SHA256 = '58accfe2494334ca62412ec3779f53a0317c0535b0176f880b99017bc0438833'
 
 # Renovate reads the first of its documented configuration file names that exists and stops (docs.renovatebot.com, "Configuration
 # Options", "Configuration file names"; `lib/config/app-strings.ts`, `configFilePatterns`): `renovate.json`, `renovate.jsonc`,
@@ -765,6 +768,7 @@ def allowed_dot_files():
     out = set(positive_files()) | set(BENIGN_DOT_FILES) | set(GITHUB_FILES)
     out |= {'.github/workflows/' + w for w in WORKFLOWS_ALLOWED}
     out.add(K1_OBSERVATION_WORKFLOW)
+    out.add(HOSTED_EGRESS_OBSERVATION_WORKFLOW)
     return out
 
 
@@ -1279,6 +1283,7 @@ def _mcp_server_problems(obj):
 def check_exact_content(tree, rep):
     _check_sonar_properties(tree, rep)
     _check_k1_observation_workflow(tree, rep)
+    _check_hosted_egress_observation_workflow(tree, rep)
     npmrc = tree.get(APP_NPMRC)
     if npmrc is not None and npmrc.is_blob():
         check_npmrc(tree, npmrc, rep, R_NPMRC)
@@ -1287,17 +1292,36 @@ def check_exact_content(tree, rep):
     _check_mcp_json(tree, rep)
 
 
-def _check_k1_observation_workflow(tree, rep):
-    entry = tree.get(K1_OBSERVATION_WORKFLOW)
+def _check_pinned_observation_workflow(tree, rep, path, digests, label):
+    entry = tree.get(path)
     if entry is None:
         return
     if entry.mode != '100644':
-        rep.fail(R_WORKFLOW, entry.path, 'K1 observation workflow must be an ordinary nonexecutable file')
+        rep.fail(R_WORKFLOW, entry.path, f'{label} must be an ordinary nonexecutable file')
         return
     data = _read(tree, entry, 65_536, rep, R_WORKFLOW)
-    if data is not None and hashlib.sha256(data).hexdigest() not in (
-            K1_OBSERVATION_WORKFLOW_SHA256, K1_OBSERVATION_WORKFLOW_NEXT_SHA256):
-        rep.fail(R_WORKFLOW, entry.path, 'K1 observation workflow differs from its reviewed bytes')
+    if data is not None and hashlib.sha256(data).hexdigest() not in digests:
+        rep.fail(R_WORKFLOW, entry.path, f'{label} differs from its reviewed bytes')
+
+
+def _check_k1_observation_workflow(tree, rep):
+    _check_pinned_observation_workflow(
+        tree,
+        rep,
+        K1_OBSERVATION_WORKFLOW,
+        (K1_OBSERVATION_WORKFLOW_SHA256, K1_OBSERVATION_WORKFLOW_NEXT_SHA256),
+        'K1 observation workflow',
+    )
+
+
+def _check_hosted_egress_observation_workflow(tree, rep):
+    _check_pinned_observation_workflow(
+        tree,
+        rep,
+        HOSTED_EGRESS_OBSERVATION_WORKFLOW,
+        (HOSTED_EGRESS_OBSERVATION_WORKFLOW_SHA256,),
+        'Hosted egress observation workflow',
+    )
 
 
 def _check_sonar_properties(tree, rep):
