@@ -497,6 +497,8 @@ PYTHON_FILES = (
     'oc_openai/shell_cleanup_owner.py',
     'oc_openai/worker.py',
     'oc_remote/__init__.py',
+    'oc_remote/config.py',
+    'oc_remote/ssh.py',
     'oc_workflow/__init__.py',
     'oc_workflow/builtin_pipeline.py',
     'oc_workflow/builtin_supervisor.py',
