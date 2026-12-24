@@ -444,3 +444,124 @@ class InferenceProxyRuntimeCoverageTests(unittest.TestCase):
                 self.assertRaises(SystemExit) as exited:
             exec(code, {"__name__": "__main__", "__file__": native_proxy.__file__})
         self.assertEqual(exited.exception.code, 1)
+
+    def test_mcp_loopback_relay_stop_aware_pump_and_lifeline_port_handoff(self):
+        from threading import Semaphore, Thread
+
+        # 1. _pump exits immediately when stop_event is set.
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        stop_now = Event()
+        stop_now.set()
+        native_proxy._pump(a, b, time.monotonic() + 5.0, stop_event=stop_now)
+
+        # 2. _serve_mcp_loopback covers TimeoutError, OSError, slot saturation, and clean per-conn relay/cancel.
+        stop_to = Event()
+        ln_to = Mock()
+        ln_to.accept.side_effect = lambda: (stop_to.set(), (_ for _ in ()).throw(TimeoutError()))[1]
+        native_proxy._serve_mcp_loopback(ln_to, stop_to)
+
+        ln_err = Mock()
+        ln_err.accept.side_effect = OSError("closed")
+        native_proxy._serve_mcp_loopback(ln_err, Event())
+
+        # Concurrency slot saturation closes incoming socket cleanly without spawning a thread.
+        stop_sat = Event()
+        sat_sock = Mock()
+        ln_sat = Mock()
+        ln_sat.accept.side_effect = lambda: (stop_sat.set(), (sat_sock, ("127.0.0.1", 12345)))[1]
+        with patch.object(native_proxy, "_MAX_MCP_CONCURRENT", 0):
+            native_proxy._serve_mcp_loopback(ln_sat, stop_sat)
+        sat_sock.close.assert_called_once()
+
+        # _relay_mcp_one handles connect OSError cleanly (does not raise) and releases slot.
+        sem = Semaphore(1)
+        sem.acquire()
+        c1, c2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        self.addCleanup(c2.close)
+        with patch.object(native_proxy, "_MCP_CONNECTOR", "/nonexistent/mcp.sock"):
+            native_proxy._relay_mcp_one(c1, Event(), sem)
+        self.assertTrue(sem.acquire(blocking=False))
+
+        # Successful MCP relay forwards bytes and tolerates client abort cleanly.
+        with tempfile.TemporaryDirectory(prefix="oc-np-mcp-") as td:
+            mcp_path = Path(td) / "mcp.sock"
+            mcp_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+            self.addCleanup(mcp_srv.close)
+            mcp_srv.bind(str(mcp_path))
+            mcp_srv.listen(4)
+            seen = []
+
+            def _mcp_echo():
+                peer, _ = mcp_srv.accept()
+                with peer:
+                    data = peer.recv(64)
+                    seen.append(data)
+                    peer.sendall(b"MCP_OK")
+
+            mt = Thread(target=_mcp_echo, daemon=True)
+            mt.start()
+            with native_proxy.open_loopback_proxy(backlog=4) as mcp_ln:
+                mport = mcp_ln.getsockname()[1]
+                mstop = Event()
+                with patch.object(native_proxy, "_MCP_CONNECTOR", str(mcp_path)), \
+                        patch.object(native_proxy, "_MAX_MCP_CONNECTIONS", 1):
+                    st = Thread(target=native_proxy._serve_mcp_loopback, args=(mcp_ln, mstop), daemon=True)
+                    st.start()
+                    with socket.create_connection(("127.0.0.1", mport), timeout=2.0) as cli:
+                        cli.sendall(b"HI_MCP")
+                        cli.shutdown(socket.SHUT_WR)
+                        reply = cli.recv(64)
+                    st.join(timeout=2.0)
+            mt.join(timeout=2.0)
+            self.assertEqual(seen, [b"HI_MCP"])
+            self.assertEqual(reply, b"MCP_OK")
+
+        # 3. _start_optional_mcp_relay failure on lifeline send raises NativeProxyError and closes listener.
+        with tempfile.TemporaryDirectory(prefix="oc-np-handoff-") as td:
+            mcp_file = Path(td) / "mcp.sock"
+            mcp_file.write_bytes(b"")
+            bad_life = Mock()
+            bad_life.sendall.side_effect = OSError("broken pipe")
+            with patch.object(native_proxy, "_MCP_CONNECTOR", str(mcp_file)), \
+                    self.assertRaisesRegex(NativeProxyError, "MCP port handoff failed"):
+                native_proxy._start_optional_mcp_relay(bad_life, Event())
+
+        # 4. _run_inference with mounted mcp.sock hands off ephemeral port on lifeline and sets NO_PROXY/no_proxy.
+        with tempfile.TemporaryDirectory(prefix="oc-np-runmcp-") as td:
+            life_path = Path(td) / "lifeline.sock"
+            mcp_path = Path(td) / "mcp.sock"
+            mcp_path.write_bytes(b"")
+            life_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+            self.addCleanup(life_srv.close)
+            life_srv.bind(str(life_path))
+            life_srv.listen(2)
+            handed_port = []
+            held = []
+
+            def _read_port():
+                conn, _ = life_srv.accept()
+                held.append(conn)
+                handed_port.append(conn.recv(32))
+
+            tl = Thread(target=_read_port, daemon=True)
+            tl.start()
+            fake_proc = Mock()
+            fake_proc.poll.return_value = 0
+            fake_proc.returncode = 0
+            with patch.object(native_proxy, "verify_namespace_isolation"), \
+                    patch.object(native_proxy, "_LIFELINE", str(life_path)), \
+                    patch.object(native_proxy, "_MCP_CONNECTOR", str(mcp_path)), \
+                    patch.object(native_proxy.subprocess, "Popen", return_value=fake_proc) as popen:
+                rc = native_proxy._run_inference()
+            tl.join(timeout=2.0)
+            for c in held:
+                c.close()
+            self.assertEqual(rc, 0)
+            self.assertTrue(handed_port and handed_port[0].endswith(b"\n"))
+            port_num = int(handed_port[0].decode("ascii").strip())
+            self.assertTrue(1024 <= port_num <= 65535)
+            env = popen.call_args.kwargs["env"]
+            self.assertEqual(env["NO_PROXY"], "127.0.0.1,localhost")
+            self.assertEqual(env["no_proxy"], "127.0.0.1,localhost")

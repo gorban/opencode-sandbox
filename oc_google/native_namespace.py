@@ -273,7 +273,9 @@ def _prepare_inference_work_tree(root: Path) -> tuple[Path, Path, Path]:
     return config, work, transport
 
 
-def _validate_inference_inputs(root, build, acp_state_dir, settings_file, token_file, connector, lifeline, ca) -> None:
+def _validate_inference_inputs(
+    root, build, acp_state_dir, settings_file, token_file, connector, lifeline, ca, *, mcp_connector=None,
+) -> None:
     native_dir = build.entrypoint.parent
     ninfo = native_dir.lstat()
     native_ok = (
@@ -284,6 +286,7 @@ def _validate_inference_inputs(root, build, acp_state_dir, settings_file, token_
         and ninfo.st_uid == os.geteuid()
         and stat.S_IMODE(ninfo.st_mode) in (0o500, 0o700)
     )
+    mcp_ok = mcp_connector is None or _private_socket(mcp_connector, "mcp.sock")
     if (
         not os.getuid()
         or not root.is_absolute()
@@ -294,6 +297,7 @@ def _validate_inference_inputs(root, build, acp_state_dir, settings_file, token_
         or not _ro_file_ok(token_file)
         or not _private_socket(connector, "metadata.sock")
         or not _private_socket(lifeline, "lifeline.sock")
+        or not mcp_ok
         or not _ro_file_ok(ca)
         or ca.parent != root
     ):
@@ -318,11 +322,15 @@ def prepare_inference_namespace(
     connector: Path,
     lifeline: Path,
     ca: Path,
+    mcp_connector: Path | None = None,
     unit: str | None = None,
 ) -> NativeNamespace:
     """Build the hardened read-only inference namespace with Unix-socket lifeline and 12h cap."""
     try:
-        _validate_inference_inputs(root, build, acp_state_dir, settings_file, token_file, connector, lifeline, ca)
+        _validate_inference_inputs(
+            root, build, acp_state_dir, settings_file, token_file, connector, lifeline, ca,
+            mcp_connector=mcp_connector,
+        )
         config, work, transport = _prepare_inference_work_tree(root)
         public_ca = transport / "metadata-ca.pem"
         with public_ca.open("xb") as output:
@@ -338,6 +346,11 @@ def prepare_inference_namespace(
     description = "oc-sandbox ACP " + secrets.token_hex(16)
     cert = "/run/oc-transport/metadata-ca.pem"
     acp_dir = _WORK + "/gemini/antigravity-acp"
+    mcp_mounts = (
+        ("--ro-bind", str(mcp_connector), "/run/oc-transport/mcp.sock")
+        if mcp_connector is not None
+        else ()
+    )
     return NativeNamespace(unit, description, (
         "/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect", f"--unit={unit}",
         f"--description={description}",
@@ -357,6 +370,7 @@ def prepare_inference_namespace(
         "--ro-bind", str(token_file), acp_dir + "/acp_token.json",
         "--ro-bind", str(connector), "/run/oc-transport/metadata.sock",
         "--ro-bind", str(lifeline), "/run/oc-transport/lifeline.sock",
+        *mcp_mounts,
         "--ro-bind", str(public_ca), cert,
         "--ro-bind", str(proxy_shim), "/run/oc-transport/metadata-proxy.py",
         "--setenv", "SSL_CERT_FILE", cert, "--setenv", "REQUESTS_CA_BUNDLE", cert,
