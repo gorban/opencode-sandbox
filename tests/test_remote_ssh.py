@@ -1027,5 +1027,39 @@ class RemoteSshTransportTests(unittest.TestCase):
                 walk_trusted_path(leaf, forbid_under=self.sb_dir)
 
 
+    def test_auth_sock_regex_equivalence_table(self) -> None:
+        from oc_remote import ssh as ssh_mod
+
+        cases: tuple[tuple[str, str | None], ...] = (
+            ("SSH_AUTH_SOCK=/tmp/a;", "/tmp/a"),
+            ("SSH_AUTH_SOCK=a;", "a"),
+            ("SSH_AUTH_SOCK=/Tmp/Agent.SOCK; export SSH_AUTH_SOCK;", "/Tmp/Agent.SOCK"),
+            ("SSH_AUTH_SOCK=/tmp/agent.sock'\n", "/tmp/agent.sock"),
+            ('SSH_AUTH_SOCK="/tmp/agent.sock"', None),
+            ('SSH_AUTH_SOCK=/tmp/agent.sock"', "/tmp/agent.sock"),
+            ("SSH_AUTH_SOCK=/tmp/agent.sock ", "/tmp/agent.sock"),
+            ("SSH_AUTH_SOCK=/tmp/agent.sock\t", "/tmp/agent.sock"),
+            ("SSH_AUTH_SOCK=/tmp/agent.sock\r", "/tmp/agent.sock"),
+            ("SSH_AUTH_SOCK=/tmp/agent.sock\n", "/tmp/agent.sock"),
+            ("SSH_AUTH_SOCK=/tmp/agent.sock\f", "/tmp/agent.sock"),
+            ("SSH_AUTH_SOCK=/tmp/agent.sock\u00a0", "/tmp/agent.sock"),
+            ("SSH_AUTH_SOCK=/tmp/agent.sock\u2000", "/tmp/agent.sock"),
+            ("SSH_AUTH_SOCK=/tmp/a\r/b;", "/tmp/a"),
+            ("SSH_AUTH_SOCK=/tmp/a\n/b;", "/tmp/a"),
+            ("SSH_AUTH_SOCK=/tmp/a\f/b;", "/tmp/a"),
+            ("SSH_AUTH_SOCK=/tmp/a\u00a0/b;", "/tmp/a"),
+            ("SSH_AUTH_SOCK=/tmp/a\u2000/b;", "/tmp/a"),
+            ("SSH_AUTH_SOCK=/tmp/no-delimiter", None),
+            ("SSH_AUTH_SOCK=;", None),
+            ("SSH_AUTH_SOCK=\r", None),
+            ("SSH_AUTH_SOCK=\n", None),
+            ("SSH_AUTH_SOCK=\f", None),
+            ("SSH_AUTH_SOCK=\u00a0", None),
+            ("ssh_auth_sock=/tmp/lower;", None),
+        )
+        for sample, expected in cases:
+            m = ssh_mod._AUTH_SOCK_RE.search(sample)
+            self.assertEqual(m.group(1) if m else None, expected, msg=repr(sample))
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,7 +34,7 @@ _MAX_REMOTE_SOCK_BYTES = 95
 _MAX_PTY_CAPTURE_BYTES = 65_536
 _BUNDLE_HASH_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
 _SESSION_ID_RE = re.compile(r"^[0-9a-f]{32}\Z", re.ASCII)
-_AUTH_SOCK_RE = re.compile(r"SSH_AUTH_SOCK=([^\s;'\"\r\n]+)[\s;'\"\r\n]")
+_AUTH_SOCK_RE = re.compile(r"SSH_AUTH_SOCK=([^\s;'\"]+)[\s;'\"]")
 _EXPIRED_PATTERNS = (
     "not logged in",
     "please login",
