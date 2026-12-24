@@ -102,6 +102,9 @@ Re-verify at Gate 1.
   [Storybook for SvelteKit](https://storybook.js.org/docs/get-started/frameworks/sveltekit) ·
   [Vitest addon](https://storybook.js.org/docs/writing-tests/integrations/vitest-addon) ·
   [storybook add-on](https://svelte.dev/docs/cli/storybook)
+  A separate lab ran 8 stories as tests in two engines with Storybook 11.0.7 and SvelteKit 3.4.0,
+  and 151 more without SvelteKit. It is input, not the qualification:
+  [lab evidence](spikes/m/frontend-foundation/STORYBOOK_LAB_EVIDENCE.md).
 - **`ai-tools` add-on.** It writes agent configuration into the project: the Svelte MCP server,
   skills, sub-agents and instruction files, including an `AGENTS.md` and Claude settings. Its
   recommended mode is a plugin that "keeps itself up to date". The MCP server offers
