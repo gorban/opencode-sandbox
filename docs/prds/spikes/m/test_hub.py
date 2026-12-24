@@ -1428,6 +1428,26 @@ class TestCoordHub(unittest.TestCase):
         with self.assertRaises(CoordPolicyError):
             spool.read_artifact(_INC_A1, ref)
 
+    def test_sanitize_reason_detail_enforces_expanded_unicode_policy(self) -> None:
+        from oc_hub import _sanitize_reason_detail
+
+        raw = "fail \U000e0100\u2800\ufdd0 a\u200db \U0001f3f3\ufe0f\u200da \U0001f3f3\ufe0f\u200d\U0001f308 می\u200cخواهم"
+        cleaned = _sanitize_reason_detail(raw)
+        self.assertEqual(
+            cleaned,
+            "fail ab \U0001f3f3a \U0001f3f3\ufe0f\u200d\U0001f308 می\u200cخواهم",
+        )
+        self.assertEqual(_sanitize_reason_detail(cleaned), cleaned)
+        # Byte truncation mid-ZWJ must strip the dangling joiner and preserve the reason instead of falling back.
+        from oc_coord_contract import MAX_REASON_BYTES
+
+        truncated_reason = _sanitize_reason_detail(
+            "a" * (MAX_REASON_BYTES - 7) + "\U0001f468\u200d\U0001f469",
+            fallback="FALLBACK",
+        )
+        self.assertNotEqual(truncated_reason, "FALLBACK")
+        self.assertEqual(truncated_reason, "a" * (MAX_REASON_BYTES - 7) + "\U0001f468")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -69,24 +69,37 @@ WAVE1_RUN_PARAMETER_KEYS = frozenset(
     {"instance_name", "repo_id", "base_commit_sha", "task_title", "task_brief_md"}
 )
 
-# Contract §2.2 sanitise forbidden ranges (excluding joiners U+200C, U+200D, U+FE0E, U+FE0F)
-_FORBIDDEN_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = (
-    (0x007F, 0x009F),  # DEL + C1 controls
-    (0x00AD, 0x00AD),  # soft hyphen
-    (0x061C, 0x061C),  # Arabic letter mark
-    (0x115F, 0x1160),  # Hangul fillers
-    (0x180E, 0x180E),  # Mongolian vowel separator
-    (0x200B, 0x200B),  # zero-width space (joiners 200C/200D allowed)
-    (0x200E, 0x200F),  # LRM / RLM
-    (0x2028, 0x202E),  # line/para separators + BiDi embeddings/overrides
-    (0x2060, 0x2064),  # word joiner + invisible math operators
-    (0x2066, 0x2069),  # BiDi isolates
-    (0x3164, 0x3164),  # Hangul filler
-    (0xD800, 0xDFFF),  # lone surrogates
-    (0xFE00, 0xFE0D),  # variation selectors 1..14 (FE0E/FE0F allowed)
-    (0xFEFF, 0xFEFF),  # BOM / ZWNBSP
-    (0xFFA0, 0xFFA0),  # halfwidth Hangul filler
-    (0xE0001, 0xE007F),  # tag block
+# Contract §2.2 sanitise forbidden ranges (excluding contextual joiners U+200C, U+200D, U+FE0E, U+FE0F)
+_FORBIDDEN_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = tuple(
+    sorted(
+        (
+            (0x007F, 0x009F),  # DEL + C1 controls
+            (0x00AD, 0x00AD),  # soft hyphen
+            (0x034F, 0x034F),  # combining grapheme joiner
+            (0x061C, 0x061C),  # Arabic letter mark
+            (0x115F, 0x1160),  # Hangul fillers
+            (0x17B4, 0x17B5),  # Khmer vowel inherent Aq/Aa
+            (0x180B, 0x180F),  # Mongolian FVS 1..4 + vowel separator
+            (0x200B, 0x200B),  # zero-width space (200C/200D contextual)
+            (0x200E, 0x200F),  # LRM / RLM
+            (0x2028, 0x202E),  # line/para separators + BiDi embeddings/overrides
+            (0x2060, 0x206F),  # word joiner, invisible ops, U+2065, BiDi isolates, deprecated format
+            (0x2800, 0x2800),  # Braille pattern blank
+            (0x3164, 0x3164),  # Hangul filler
+            (0xD800, 0xDFFF),  # lone surrogates
+            (0xFDD0, 0xFDEF),  # BMP noncharacters
+            (0xFE00, 0xFE0D),  # variation selectors 1..14 (FE0E/FE0F contextual)
+            (0xFEFF, 0xFEFF),  # BOM / ZWNBSP
+            (0xFFA0, 0xFFA0),  # halfwidth Hangul filler
+            (0xFFF0, 0xFFFB),  # specials / interlinear annotation controls
+            (0x13430, 0x1343F),  # Egyptian hieroglyph format controls
+            (0x1BCA0, 0x1BCA3),  # shorthand format controls
+            (0x1D173, 0x1D17A),  # musical symbol format controls
+            (0xE0000, 0xE0FFF),  # plane 14 default-ignorables (tags + IVS + unassigned)
+            # Plane 0..16 noncharacters (U+nFFFE..U+nFFFF)
+            *(((plane << 16) | 0xFFFE, (plane << 16) | 0xFFFF) for plane in range(17)),
+        )
+    )
 )
 
 # Contract §1.3 explicit blank whitespace set (never language .strip())
@@ -104,19 +117,135 @@ CONTRACT_BLANK_CODEPOINTS: frozenset[int] = frozenset(
     }
 )
 
+_ZWJ_JOINERS: frozenset[int] = frozenset({0x200C, 0x200D})
+_VS_SELECTORS: frozenset[int] = frozenset({0xFE0E, 0xFE0F})
+_CONTEXTUAL_JOINERS: frozenset[int] = _ZWJ_JOINERS | _VS_SELECTORS
+# Closed Unicode 17 RGI emoji bases permitted directly before the exact pair U+FE0F + U+200D.
+_EMOJI_ZWJ_VS16_BASES: frozenset[int] = frozenset(
+    {0x26D3, 0x26F9, 0x2764, 0x1F3CB, 0x1F3CC, 0x1F3F3, 0x1F441, 0x1F575}
+)
+_REPLACEMENT_CODEPOINT = 0xFFFD
+
 
 def is_contract_blank(text: str) -> bool:
     """Return True iff text is empty or consists solely of contract §1.3 blank code points."""
     return len(text) == 0 or all(ord(ch) in CONTRACT_BLANK_CODEPOINTS for ch in text)
 
 
-def _is_forbidden_control_or_bidi(ch: str, *, allow_newlines: bool) -> bool:
-    code = ord(ch)
+def _is_forbidden_codepoint(code: int, *, allow_newlines: bool) -> bool:
     if code < 0x20:
-        if allow_newlines and code in (0x09, 0x0A):
-            return False
-        return True
+        return not (allow_newlines and code in (0x09, 0x0A))
     return any(lo <= code <= hi for lo, hi in _FORBIDDEN_CODEPOINT_RANGES)
+
+
+def _is_disallowed_joiner_neighbor(code: int, *, allow_newlines: bool) -> bool:
+    return (
+        code <= 0x7F
+        or code == _REPLACEMENT_CODEPOINT
+        or code in CONTRACT_BLANK_CODEPOINTS
+        or code in _CONTEXTUAL_JOINERS
+        or _is_forbidden_codepoint(code, allow_newlines=allow_newlines)
+    )
+
+
+def _is_allowed_emoji_vs16_zwj_pair(
+    codes: Sequence[int], idx: int, *, allow_newlines: bool
+) -> bool:
+    return (
+        idx > 0
+        and idx + 2 < len(codes)
+        and codes[idx] == 0xFE0F
+        and codes[idx + 1] == 0x200D
+        and codes[idx - 1] in _EMOJI_ZWJ_VS16_BASES
+        and not _is_disallowed_joiner_neighbor(codes[idx + 2], allow_newlines=allow_newlines)
+    )
+
+
+def _is_contextual_codepoint_allowed(
+    codes: Sequence[int], idx: int, *, allow_newlines: bool
+) -> bool:
+    code = codes[idx]
+    if code in _ZWJ_JOINERS:
+        if idx > 0 and _is_allowed_emoji_vs16_zwj_pair(
+            codes, idx - 1, allow_newlines=allow_newlines
+        ):
+            return True
+        return (
+            idx > 0
+            and idx + 1 < len(codes)
+            and not _is_disallowed_joiner_neighbor(codes[idx - 1], allow_newlines=allow_newlines)
+            and not _is_disallowed_joiner_neighbor(codes[idx + 1], allow_newlines=allow_newlines)
+        )
+    if _is_allowed_emoji_vs16_zwj_pair(codes, idx, allow_newlines=allow_newlines):
+        return True
+    if idx == 0 or _is_disallowed_joiner_neighbor(codes[idx - 1], allow_newlines=allow_newlines):
+        return False
+    return idx + 1 >= len(codes) or codes[idx + 1] not in _CONTEXTUAL_JOINERS
+
+
+def _is_forbidden_at(codes: Sequence[int], idx: int, *, allow_newlines: bool) -> bool:
+    code = codes[idx]
+    if _is_forbidden_codepoint(code, allow_newlines=allow_newlines):
+        return True
+    if code in _CONTEXTUAL_JOINERS:
+        return not _is_contextual_codepoint_allowed(codes, idx, allow_newlines=allow_newlines)
+    return False
+
+
+def first_forbidden_codepoint(text: str, *, allow_newlines: bool = False) -> int | None:
+    """Return the first disallowed code point in text (including contextual joiners), or None."""
+    codes = [ord(ch) for ch in text]
+    for idx, code in enumerate(codes):
+        if _is_forbidden_at(codes, idx, allow_newlines=allow_newlines):
+            return code
+    return None
+
+
+def has_forbidden_text(text: str, *, allow_newlines: bool = False) -> bool:
+    """Return True if text violates the shared invisible/control/joiner policy."""
+    return first_forbidden_codepoint(text, allow_newlines=allow_newlines) is not None
+
+
+def sanitise_authored_text(
+    text: str,
+    *,
+    allow_newlines: bool = False,
+    replacement: str = "\ufffd",
+) -> str:
+    """Idempotently replace or strip disallowed code points and misplaced joiners/selectors."""
+    source = text.replace("\r\n", "\n") if allow_newlines else text
+    codes = [ord(ch) for ch in source]
+    return "".join(
+        replacement if _is_forbidden_at(codes, idx, allow_newlines=allow_newlines) else ch
+        for idx, ch in enumerate(source)
+    )
+
+
+def filter_authored_text_tracked(
+    text: str,
+    page_start: int,
+    page_end: int,
+    *,
+    allow_newlines: bool = True,
+) -> tuple[str, int, int]:
+    """Strip disallowed code points while tracking [page_start, page_end) slice bounds."""
+    codes = [ord(ch) for ch in text]
+    out: list[str] = []
+    new_start: int | None = None
+    new_end: int | None = None
+    for idx, ch in enumerate(text):
+        if idx == page_start:
+            new_start = len(out)
+        if idx == page_end:
+            new_end = len(out)
+        if not _is_forbidden_at(codes, idx, allow_newlines=allow_newlines):
+            out.append(ch)
+    final_len = len(out)
+    return (
+        "".join(out),
+        final_len if new_start is None else new_start,
+        final_len if new_end is None else new_end,
+    )
 
 
 def check_no_control_or_bidi(
@@ -125,15 +254,15 @@ def check_no_control_or_bidi(
     label: str = "text",
     allow_newlines: bool = False,
 ) -> str:
-    """Reject non-strings, surrogates, NUL, BiDi controls, and disallowed control chars."""
+    """Reject non-strings, surrogates, NUL, BiDi controls, invisibles, and misplaced joiners."""
     if not isinstance(text, str) or type(text) is not str:
         raise WorkflowSchemaError("INVALID_TEXT_TYPE", f"{label} must be str")
-    for ch in text:
-        if _is_forbidden_control_or_bidi(ch, allow_newlines=allow_newlines):
-            raise WorkflowSchemaError(
-                "FORBIDDEN_CONTROL_OR_BIDI",
-                f"{label} contains forbidden codepoint U+{ord(ch):04X}",
-            )
+    bad = first_forbidden_codepoint(text, allow_newlines=allow_newlines)
+    if bad is not None:
+        raise WorkflowSchemaError(
+            "FORBIDDEN_CONTROL_OR_BIDI",
+            f"{label} contains forbidden codepoint U+{bad:04X}",
+        )
     return text
 
 
