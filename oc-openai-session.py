@@ -111,10 +111,30 @@ def _admission_parent() -> int:
     return parent
 
 
+def _disable_core_dumps() -> None:
+    """No core dump of this credential-holding process, and no memory access from its own or a
+    nested user namespace. A process owning that namespace (the host user, for a container) keeps it.
+    Note: non-dumpable also prevents other processes from opening this process's /proc/PID/fd, which
+    oc_google/registration.py:307 (ColdReplica.mount_source) and oc_google/native_service.py:326
+    (open_enrollment_service) rely on; this supervisor only reaches Google's inference path
+    (prepare_inference_namespace + _run_service), which does not use /proc/PID/fd."""
+    import ctypes
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(4, 0, 0, 0, 0) != 0 or libc.prctl(3, 0, 0, 0, 0) != 0:  # PR_SET/GET_DUMPABLE
+        raise OSError(ctypes.get_errno(), "could not mark the process non-dumpable")
+
+
 def main() -> int:
     if not sys.flags.isolated or not sys.flags.dont_write_bytecode or sys.argv[1:] != ["--admission"]:
         print("oc-sandbox: isolated workstation supervisor invocation required.", file=sys.stderr)
         return 2
+    try:
+        _disable_core_dumps()
+    except (OSError, ValueError):
+        print("oc-sandbox: could not disable core dumps.", file=sys.stderr)
+        return 1
     try:
         parent = _admission_parent()
         _load_package("oc_providers")

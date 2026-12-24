@@ -332,6 +332,28 @@ class SessionEntryPointTest(unittest.TestCase):
             load.assert_not_called()
             admission.run_admission_session.assert_not_called()
 
+    def test_main_refuses_when_core_dumps_cannot_be_disabled(self):
+        import ctypes
+        import resource
+
+        for responses in ([-1], [0, 1]):
+            with self.subTest(responses=responses):
+                stderr = StringIO()
+                parent = Mock()
+                calls = []
+                it = iter(responses)
+                libc = SimpleNamespace(prctl=lambda *a: (calls.append(a), next(it))[1])
+                self.namespace.update(
+                    sys=SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission'], stderr=stderr),
+                    _admission_parent=parent,
+                )
+                with patch.object(resource, 'setrlimit') as setrlimit, \
+                        patch.object(ctypes, 'CDLL', return_value=libc):
+                    self.assertEqual(self.namespace['main'](), 1)
+                setrlimit.assert_called_once_with(resource.RLIMIT_CORE, (0, 0))
+                self.assertIn('could not disable core dumps', stderr.getvalue())
+                parent.assert_not_called()
+
     def test_script_entry_refuses_an_unqualified_invocation(self):
         stderr = StringIO()
         with patch.object(sys, 'argv', [str(SESSION)]), redirect_stderr(stderr), \

@@ -21,6 +21,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
+
 from oc_openai import responses, session_broker
 from oc_openai.connection import Connection, ConnectionError
 from oc_openai.exposure import ExposureError
@@ -877,6 +880,7 @@ class SessionBrokerTests(unittest.TestCase):
             "pg_secret": "",
             "dind": f"{pod}-dind" if with_dind else "",
             "dind_run": f"{pod}-dind-run" if with_dind else "",
+            **hardening_spec(),
         }
 
     def test_validate_spec_and_verify_pod_reject_malformed_inputs(self):
@@ -998,6 +1002,13 @@ class SessionBrokerTests(unittest.TestCase):
                     "Labels": {"oc.sandbox": "1", "oc.instance": "default", "oc.ports": ""},
                     "InfraConfig": {"PortBindings": {}},
                 }
+            if args[:2] == ("container", "inspect") and args[2] == agent_id:
+                return {
+                    "HostConfig": {"SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}",
+                                                   f"seccomp={spec['seccomp']}"],
+                                   "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
+                    "Config": {"Labels": {"oc.hardening": spec["hardening"]}},
+                }
             if args[:2] == ("container", "inspect") and args[2] == relay_id:
                 root = created_roots[-1]
                 return {
@@ -1014,7 +1025,8 @@ class SessionBrokerTests(unittest.TestCase):
                         "IpcMode": "private",
                         "PidMode": "private",
                         "CgroupMode": "private",
-                        "SecurityOpt": ["no-new-privileges"],
+                        "SecurityOpt": ["no-new-privileges", f"seccomp={spec['seccomp']}"],
+                        "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
                     },
                     "Mounts": [
                         {"Destination": "/source", "Type": "bind", "Source": str(root / "source"),
@@ -2582,7 +2594,8 @@ class SessionBrokerTests(unittest.TestCase):
                     "HostConfig": {
                         "ReadonlyRootfs": True, "Privileged": False,
                         "IpcMode": "private", "PidMode": "private", "CgroupMode": "private",
-                        "SecurityOpt": ["no-new-privileges"],
+                        "SecurityOpt": ["no-new-privileges", f"seccomp={spec['seccomp']}"],
+                        "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
                     },
                     "Mounts": [
                         {"Destination": "/source", "Type": "bind", "Source": str(job1.source_dir),
@@ -2614,6 +2627,7 @@ class SessionBrokerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "collided with sibling container"):
                 session_broker._verify_relay_isolation(
                     relay1_id, spec["relay_image"], pod_id, spec["level"], job1, [relay0_id],
+                    seccomp=spec["seccomp"],
                 )
 
         # 2. Partial startup rollback: slot 0 succeeds, slot 1 fails -> relay 0 verified-removed & slot 0 exited.

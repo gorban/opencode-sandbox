@@ -3079,7 +3079,16 @@ case "\$1 \${2:-}" in
     printf '%s\n' "$T/stub-seccomp.json" ;;
   "container inspect")
     if [[ "\$*" == *State.Status* ]]; then echo "running"
-    elif [[ "\$*" == *oc.hardening* ]]; then echo "|openai"
+    elif [[ "\$*" == *oc.hardening* ]]; then
+      /usr/bin/python3 -I -c 'import glob, json, os, sys
+matches = sorted(glob.glob(os.path.join(os.path.realpath(sys.argv[1]), "seccomp-*.json")))
+if len(matches) != 1:
+    sys.exit(f"stub-exec-podman expected 1 stored seccomp profile, found {len(matches)}: {matches}")
+p = matches[0]
+h = os.path.basename(p)[len("seccomp-"):-len(".json")]
+print(f"seccomp-{h}-core0")
+print(json.dumps(["no-new-privileges", "label=level:s0:c1,c2", f"seccomp={p}"]))
+print(json.dumps([{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]))' "$T/dhome/.local/share/oc-sandbox"
     fi ;;
   "pod inspect")
     if [[ "\$*" == *oc.addr* ]]; then printf '%s\n' "\${STUB_EXEC_ADDR:-}"
@@ -3096,12 +3105,14 @@ mkdir -p "$T/ebin"
 cp "$T/stub-exec-podman" "$T/ebin/podman"
 for c in systemctl pkexec sudo semodule; do ln -sf "$T/stub/$c" "$T/ebin/$c"; done
 : > "$T/exec-pm.log"
+rm -f "$T/dhome/.local/share/oc-sandbox"/seccomp-*.json
 exec_rc=0
 exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
 check "-x refuses legacy v1 pod without oc.addr" [ "$exec_rc" -ne 0 ]
 check "-x explains missing v2 loopback configuration" grep -q 'missing or invalid v2 loopback configuration' <<<"$exec_out"
 check "-x stops unverified pod before refusing" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
 : > "$T/exec-pm.log"
+rm -f "$T/dhome/.local/share/oc-sandbox"/seccomp-*.json
 exec_rc=0
 exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
   STUB_EXEC_ADDR="127.0.1.2" \
@@ -3111,6 +3122,7 @@ exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhom
 check "-x refuses inconsistent oc.podcfg addr mismatch" [ "$exec_rc" -ne 0 ]
 check "-x stops pod on inconsistent oc.podcfg" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
 : > "$T/exec-pm.log"
+rm -f "$T/dhome/.local/share/oc-sandbox"/seccomp-*.json
 exec_rc=0
 exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
   STUB_EXEC_ADDR="127.0.1.2" \
@@ -3122,6 +3134,7 @@ check "-x refuses pod with published DevTools port 9222" [ "$exec_rc" -ne 0 ]
 check "-x reports unsafe published port bindings" grep -q 'unsafe published port bindings' <<<"$exec_out"
 check "-x stops pod with published DevTools port 9222" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
 : > "$T/exec-pm.log"
+rm -f "$T/dhome/.local/share/oc-sandbox"/seccomp-*.json
 exec_rc=0
 exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
   STUB_EXEC_ADDR="127.0.1.2" \
@@ -3132,6 +3145,7 @@ exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhom
 check "-x refuses leading-zero PortBindings key 08080/tcp" [ "$exec_rc" -ne 0 ]
 check "-x stops pod on leading-zero PortBindings key" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
 : > "$T/exec-pm.log"
+rm -f "$T/dhome/.local/share/oc-sandbox"/seccomp-*.json
 exec_rc=0
 exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
   STUB_EXEC_ADDR="127.0.1.2" \
