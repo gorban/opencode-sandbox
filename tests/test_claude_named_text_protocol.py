@@ -4,6 +4,7 @@ from hashlib import sha256
 from http.client import HTTPResponse
 import io
 import json
+import time
 import unittest
 
 from e2e import claude_named_text_child as child
@@ -634,6 +635,26 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         self.assertEqual(t2c_proto.map_upstream_error_type({"type": "rate_limit_error", "message": "secret"}), "rate_limit_error")
         self.assertEqual(t2c_proto.map_upstream_error_type({"type": "unknown"}), "api_error")
         self.assertEqual(t2c_proto.map_upstream_error_type("raw"), "api_error")
+
+    def test_private_path_needs_a_random_part_and_is_judged_in_linear_time(self):
+        def refused(path):
+            try:
+                t2c_proto.HolderPrivatePaths(private_paths=(path,))
+            except t2c_launch.T2cRefusal as refusal:
+                self.assertEqual(refusal.code, "non_random_private_path")
+                return True
+            return False
+
+        for path in ("/x/0123456789012345", "/x/abcdefabcdefabcd", "/x/ghijklmnopqrstu7", "/x/GHIJKLMNOPQRSTUV-7"):
+            with self.subTest(random=path):
+                self.assertFalse(refused(path))
+        for path in ("/x/abcdefabcdefabc", "/x/ghijklmnopqrstuv", "/x/7-ghijklmnopqrstuv", "/x/ghijklmnopqrstuv\n7",
+                     "/x/ghijklmnopqrstuv/7", "/x/ghijklmnopqrstuv\u0667", "/x/ABCDEFABCDEFABCD"):
+            with self.subTest(not_random=path):
+                self.assertTrue(refused(path))
+        started = time.process_time()
+        self.assertTrue(refused("/" + "g-" * 20000))
+        self.assertLess(time.process_time() - started, 2.0)
 
     def test_initialize_request_primary_side_call_probe_and_refusals(self):
         prim = t2c_proto.validate_initialize_request(_t2c_primary_init(with_mcp=True), tools_enabled=True)

@@ -36,7 +36,7 @@ _ENV_CONFIG_DIR = "CLAUDE_CONFIG_DIR"
 VALID_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z", re.ASCII)
 _OPAQUE_MODEL_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}\Z", re.ASCII)
-_DECIMAL_INT_RE = re.compile(r"[1-9][0-9]{0,8}\Z", re.ASCII)
+_DECIMAL_INT_RE = re.compile(r"[1-9]\d{0,8}\Z", re.ASCII)
 
 FORBIDDEN_WORKSPACE_PREFIXES: tuple[str, ...] = tuple(
     "/" + name for name in (
@@ -263,7 +263,7 @@ def _validate_flag_values(values: Mapping[str, str]) -> None:
             raise T2cRefusal("tampered_launch_flag", field=flag)
     if _FLAG_SETTINGS in values:
         parsed = _strict_parse_settings_json(values[_FLAG_SETTINGS])
-        if type(parsed) is not dict or set(parsed) != {"disableAllHooks"} or parsed["disableAllHooks"] is not True:
+        if not isinstance(parsed, dict) or set(parsed) != {"disableAllHooks"} or parsed["disableAllHooks"] is not True:
             raise T2cRefusal("tampered_settings_flag", field=_FLAG_SETTINGS)
 
 

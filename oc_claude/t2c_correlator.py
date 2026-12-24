@@ -292,30 +292,30 @@ class ReplyCorrelator:
     def cancel_all_in_flight(self, *, now: float) -> None:
         """Move all active tool/hook entries into tombstones when `interrupt` cancels an in-flight turn."""
         self._evict_expired(now)
-        for req_id in list(self._active):
-            entry = self._active[req_id]
-            if entry.kind in (_SUB_MCP_MSG, _SUB_HOOK_CB):
-                self._active.pop(req_id)
-                self._record_tombstone(entry, now=now)
+        cancelled = [entry for entry in self._active.values() if entry.kind in (_SUB_MCP_MSG, _SUB_HOOK_CB)]
+        for entry in cancelled:
+            self._active.pop(entry.request_id)
+            self._record_tombstone(entry, now=now)
 
     def _cancel_tools_call_by_jsonrpc_id(self, target_id: int | str | None, *, now: float) -> None:
-        for req_id, entry in list(self._active.items()):
-            if (
-                entry.kind == _SUB_MCP_MSG
-                and entry.mcp_method == _KEY_TOOLS_CALL
-                and type(entry.jsonrpc_id) is type(target_id)
-                and entry.jsonrpc_id == target_id
-            ):
-                self._active.pop(req_id)
-                self._record_tombstone(entry, now=now)
-                return
-        raise T2cRefusal(
-            "cancel_unmatched_tools_call",
-            direction=_DIR_H2S,
-            message_type="control_request",
-            subtype=_KEY_NOTIF_CANCEL,
-            refusal_class="upstream",
+        matches = (
+            entry for entry in self._active.values()
+            if entry.kind == _SUB_MCP_MSG
+            and entry.mcp_method == _KEY_TOOLS_CALL
+            and type(entry.jsonrpc_id) is type(target_id)
+            and entry.jsonrpc_id == target_id
         )
+        found = next(matches, None)
+        if found is None:
+            raise T2cRefusal(
+                "cancel_unmatched_tools_call",
+                direction=_DIR_H2S,
+                message_type="control_request",
+                subtype=_KEY_NOTIF_CANCEL,
+                refusal_class="upstream",
+            )
+        self._active.pop(found.request_id)
+        self._record_tombstone(found, now=now)
 
     def _record_tombstone(self, entry: PendingRequest, *, now: float) -> None:
         if len(self._tombstones) >= MAX_CANCELLED_TOMBSTONES:

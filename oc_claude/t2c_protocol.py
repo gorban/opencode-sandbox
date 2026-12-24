@@ -1,7 +1,6 @@
 """Closed 23-row T2c NDJSON protocol codec, content caps, exact private-path tripwire (I6/I12), and I11 errors."""
 
 import base64
-import binascii
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
@@ -141,7 +140,11 @@ _KNOWN_MODEL_USAGE_NUM_KEYS = frozenset({
 })
 _KNOWN_CONTEXT_USAGE_NUM_KEYS = frozenset({"totalTokens", "maxTokens", "rawMaxTokens", "percentage"})
 _PENDING_CTRL_KEYS = ("pending_permission_requests", "pending_user_dialog_requests")
-_RANDOM_SEG_RE = re.compile(r"(?:[0-9a-f]{16,}|(?=.*[0-9])(?=.*[A-Za-z])[A-Za-z0-9]{16,})", re.ASCII)
+_PATH_SEPARATOR_RE = re.compile(r"[/\n]")
+_HEX_RUN_RE = re.compile(r"[0-9a-f]{16}")
+_ALNUM_RUN_RE = re.compile(r"[A-Za-z0-9]{16}")
+_DIGIT_RE = re.compile(r"\d", re.ASCII)
+_LETTER_RE = re.compile(r"[A-Za-z]")
 _SAFE_DROP_NAME_RE = re.compile(r"[^A-Za-z0-9_.:-]", re.ASCII)
 MAX_DROP_LOG_ENTRIES = 64
 MAX_DROP_NAME_LEN = 40
@@ -172,10 +175,20 @@ def _refuse(
     )
 
 
+def _is_random_segment(seg: str) -> bool:
+    """True for 16 hex digits in a row, or 16 letters and digits in a row with both kinds from there on."""
+    if _HEX_RUN_RE.search(seg) is not None:
+        return True
+    run = _ALNUM_RUN_RE.search(seg)
+    if run is None:
+        return False
+    return _DIGIT_RE.search(seg, run.start()) is not None and _LETTER_RE.search(seg, run.start()) is not None
+
+
 def _has_random_path_segment(path: str) -> bool:
     if not path.startswith("/"):
         return False
-    return any(_RANDOM_SEG_RE.search(seg) is not None for seg in path.split("/") if seg)
+    return any(_is_random_segment(seg) for seg in _PATH_SEPARATOR_RE.split(path))
 
 
 def _normalize_path_tuple(raw_paths: Sequence[object]) -> tuple[str, ...]:
@@ -390,7 +403,7 @@ def _validate_base64_media(
         _refuse("media_size_exceeded", message_type=message_type, field=field)
     try:
         decoded = base64.b64decode(raw_b64, validate=True)
-    except (binascii.Error, ValueError):
+    except ValueError:
         _refuse("malformed_base64_media", message_type=message_type, field=field)
     if not decoded or len(decoded) > max_decoded_bytes:
         _refuse("media_size_exceeded", message_type=message_type, field=field)
