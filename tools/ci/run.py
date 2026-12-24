@@ -214,6 +214,9 @@ SUITES = (
     discover('Synthetic named Claude text fixture', 'test_claude_text_fixture.py'),
     discover('Claude offline native holder invariants', 'test_claude_native_holder.py'),
     discover('Claude offline upstream admission', 'test_claude_offline_upstream.py'),
+    discover('Claude multi-provider end-to-end integration', 'test_claude_t2c_multi_provider_e2e.py'),
+    discover('Claude egress bridge integration', 'test_claude_t2c_egress_bridge.py'),
+    discover('Claude profiles and CLI wiring', 'test_claude_t2c_profiles_and_cli.py'),
     discover('OpenAI zero-tool canary', 'test_openai_canary.py'),
     discover('OpenAI interactive shell e2e harness', 'test_openai_shell_e2e_harness.py'),
     discover('Interactive sandbox offline end-to-end', 'test_interactive_sandbox_e2e_offline.py'),
@@ -304,6 +307,11 @@ SUITES = (
     discover('Host tools direct certutil NSS trust management', 'test_nss_trust.py'),
     discover('Per-instance loopback address and netfilter verification', 'test_oc_net.py'),
     discover('Loopback DNS responder and split-DNS routing', 'test_oc_dns.py'),
+    discover('Remote sandbox SSH transport', 'test_remote_ssh.py'),
+    discover('Remote sandbox bundle preflight', 'test_remote_bundle_preflight.py'),
+    discover('Remote sandbox worker lifecycle', 'test_remote_worker.py'),
+    discover('Remote sandbox artifact transfer', 'test_remote_transfer.py'),
+    discover('Remote sandbox session wiring', 'test_remote_session.py'),
 )
 
 SHELL_FILES = (
@@ -480,6 +488,7 @@ PYTHON_FILES = (
     'oc_openai/session_relay.py',
     'oc_openai/shell_cleanup_owner.py',
     'oc_openai/worker.py',
+    'oc_remote/__init__.py',
     'oc_workflow/__init__.py',
     'oc_workflow/builtin_pipeline.py',
     'oc_workflow/builtin_supervisor.py',
@@ -564,6 +573,9 @@ PYTHON_FILES = (
     'tests/test_claude_picker_fixture.py',
     'tests/test_claude_text_fixture.py',
     'tests/test_claude_text_turn.py',
+    'tests/test_claude_t2c_egress_bridge.py',
+    'tests/test_claude_t2c_multi_provider_e2e.py',
+    'tests/test_claude_t2c_profiles_and_cli.py',
     'tests/test_exposure_accounting.py',
     'tests/test_controller_core.py',
     'tests/google_picker_fixture.py',
@@ -658,6 +670,11 @@ PYTHON_FILES = (
     'tests/test_provider_profile_sets.py',
     'tests/test_relay_launch_identity.py',
     'tests/test_relay_launch_observation.py',
+    'tests/test_remote_bundle_preflight.py',
+    'tests/test_remote_session.py',
+    'tests/test_remote_ssh.py',
+    'tests/test_remote_transfer.py',
+    'tests/test_remote_worker.py',
     'tests/test_sonar_ci.py',
     'tests/test_sonar_publisher.py',
     'tests/test_standing_approval.py',
@@ -1109,7 +1126,8 @@ def validate_scope():
     declared = set(SHELL_FILES + PYTHON_FILES)
     scopes = ((ROOT, ''), (ROOT / 'tests', '**/'), (ROOT / 'tools', ''), (ROOT / 'tools/ci', '**/'),
               (ROOT / 'oc_claude', '**/'), (ROOT / 'oc_egress', '**/'), (ROOT / 'oc_google', '**/'),
-              (ROOT / 'oc_openai', '**/'), (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_workflow', '**/'))
+              (ROOT / 'oc_openai', '**/'), (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_remote', '**/'),
+              (ROOT / 'oc_workflow', '**/'))
     for directory, prefix in scopes:
         for pattern in ('*.sh', '*.py'):
             for path in sorted(directory.glob(prefix + pattern)):

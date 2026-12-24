@@ -823,6 +823,8 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('tools/oc_dns.py'))
         self.assertTrue(core_coverage.within('oc_openai/session_broker.py'))
         self.assertTrue(core_coverage.within('oc_egress/policy.py'))
+        self.assertIn('oc_remote/*', core_coverage.INCLUDE)
+        self.assertTrue(core_coverage.within('oc_remote/ssh.py'))
         self.assertFalse(core_coverage.within('examples/oc_openai/session_broker.py'))
 
     def test_every_root_script_is_measured_by_a_portable_suite(self):
@@ -1630,6 +1632,9 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_text_fixture.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_native_holder.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_offline_upstream.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_t2c_multi_provider_e2e.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_t2c_egress_bridge.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_t2c_profiles_and_cli.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_canary.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_shell_e2e_harness.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests',
@@ -1679,6 +1684,11 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_nss_trust.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_net.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_dns.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_ssh.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_bundle_preflight.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_worker.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_transfer.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_remote_session.py'),
         ]
         seen = []
         roots = set()
@@ -2862,7 +2872,7 @@ class QualityTests(unittest.TestCase):
             archive.mkdir(parents=True)
             (archive / 'probe.py').touch()
             ci.validate_scope()
-            for name in ('new.sh', 'tests/fixtures/new.py', 'tools/new.py', 'tools/ci/new.py', 'oc_openai/new.py', 'oc_workflow/new.py'):
+            for name in ('new.sh', 'tests/fixtures/new.py', 'tools/new.py', 'tools/ci/new.py', 'oc_openai/new.py', 'oc_remote/new.py', 'oc_workflow/new.py'):
                 with self.subTest(name=name):
                     path = ci.ROOT / name
                     path.parent.mkdir(parents=True, exist_ok=True)
