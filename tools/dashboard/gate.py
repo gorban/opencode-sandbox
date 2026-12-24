@@ -1967,20 +1967,31 @@ def _is_lock_name(base):
 # A tsconfig or jsconfig below the app root (the generated root tsconfig.json is the one allowed): `paths` can redirect an import.
 APP_NESTED_CONFIG_RE = re.compile(r'(?:ts|js)config(?:\.[^/]*)?\.json')
 APP_EXTRA_MANIFEST_NAMES = ('package.yaml', 'package.json5', 'bunfig.toml', 'deno.json', 'deno.jsonc')
+# Build, coverage, and test-output folders omitted from the dashboard file check: never tracked at any depth under apps/dashboard.
+APP_WRITTEN_FOLDERS = (
+    '.svelte-kit',
+    'build',
+    'coverage',
+    'node_modules',
+    'playwright-report',
+    'storybook-static',
+    'test-results',
+)
 
 
 def app_dependency_problem(path):
-    """Why a path under apps/dashboard may not be committed there, or None. A `node_modules` path component (compared after the folding of the
-    other path rules: NFKC, case folding, trailing dots and spaces dropped) at any depth is a committed copy of a package that a bare import
-    resolves to before the app's own install, outside the lockfile, the lock review and tree-inventory; a manifest name below the app root
-    (package.json, the lockfile names, .npmrc and the others _is_manifest_name knows) declares a package or a
-    lifecycle script that the install may run. The app's own root package.json is the one manifest."""
+    """Why a path under apps/dashboard may not be committed there, or None. A `node_modules` or generated build/test-output folder component
+    (compared after the folding of the other path rules: NFKC, case folding, trailing dots and spaces dropped) at any depth is refused;
+    a manifest name below the app root (package.json, the lockfile names, .npmrc and the others _is_manifest_name knows) declares a package
+    or a lifecycle script that the install may run. The app's own root package.json is the one manifest."""
     comps = [norm_component(c) for c in path.split('/')]
     if comps[:2] != APP.split('/') or len(comps) < 3:
         return None
     below = comps[2:]
     if 'node_modules' in below:
         return 'a node_modules path component: a committed copy of a package, outside the lockfile and the lock review'
+    if any(component in APP_WRITTEN_FOLDERS for component in below):
+        return 'a generated dashboard build or test-output folder: never committed because CI leaves it out of the file check'
     if len(below) > 1 and APP_NESTED_CONFIG_RE.fullmatch(below[-1]):
         return 'a nested tsconfig or jsconfig: its paths setting can redirect an import to a file the lock does not cover'
     if below[-1] in APP_EXTRA_MANIFEST_NAMES:
