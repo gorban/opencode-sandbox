@@ -389,23 +389,42 @@ _METERED_AUTO_RESUME_WARNING = (
     "observe_only supervisor and may resume paid LLM calls up to remaining spend caps "
     "and lease TTL."
 )
-_DISPLAY_FORBIDDEN_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = (
-    (0x007F, 0x009F),
-    (0x00AD, 0x00AD),
-    (0x061C, 0x061C),
-    (0x115F, 0x1160),
-    (0x180E, 0x180E),
-    (0x200B, 0x200B),
-    (0x200E, 0x200F),
-    (0x2028, 0x202E),
-    (0x2060, 0x2064),
-    (0x2066, 0x2069),
-    (0x3164, 0x3164),
-    (0xD800, 0xDFFF),
-    (0xFE00, 0xFE0D),
-    (0xFEFF, 0xFEFF),
-    (0xFFA0, 0xFFA0),
-    (0xE0001, 0xE007F),
+_DISPLAY_FORBIDDEN_SINGLETONS: tuple[int, ...] = (
+    0x00AD, 0x034F, 0x061C, 0x200B, 0x2800, 0x3164, 0xFEFF, 0xFFA0,
+)
+_DISPLAY_FORBIDDEN_INTERVALS: tuple[tuple[int, int], ...] = (
+    (0x007F, 0x009F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+    (0x200E, 0x200F), (0x2028, 0x202E), (0x2060, 0x206F), (0xD800, 0xDFFF),
+    (0xFDD0, 0xFDEF), (0xFE00, 0xFE0D), (0xFFF0, 0xFFFB), (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+)
+_DISPLAY_FORBIDDEN_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = tuple(
+    sorted(
+        (
+            *((cp, cp) for cp in _DISPLAY_FORBIDDEN_SINGLETONS),
+            *_DISPLAY_FORBIDDEN_INTERVALS,
+            *(((plane << 16) | 0xFFFE, (plane << 16) | 0xFFFF) for plane in range(17)),
+        )
+    )
+)
+_DISPLAY_BLANK_CODEPOINTS: frozenset[int] = frozenset(
+    {
+        0x0009,
+        0x000A,
+        0x0020,
+        0x00A0,
+        0x1680,
+        *range(0x2000, 0x200B),
+        0x202F,
+        0x205F,
+        0x3000,
+    }
+)
+_DISPLAY_ZWJ_JOINERS: frozenset[int] = frozenset({0x200C, 0x200D})
+_DISPLAY_VS_SELECTORS: frozenset[int] = frozenset({0xFE0E, 0xFE0F})
+_DISPLAY_CONTEXTUAL_JOINERS: frozenset[int] = _DISPLAY_ZWJ_JOINERS | _DISPLAY_VS_SELECTORS
+_DISPLAY_EMOJI_ZWJ_VS16_BASES: frozenset[int] = frozenset(
+    {0x26D3, 0x26F9, 0x2764, 0x1F3CB, 0x1F3CC, 0x1F3F3, 0x1F441, 0x1F575}
 )
 _UINT16 = r"(?:0|[1-9]\d{0,15})"
 _DISPLAY_LIMITS_RE = re.compile(
@@ -635,12 +654,56 @@ def _validate_supervision_target_scope(scope: Any) -> None:
         raise InvalidRequest()
 
 
-def _has_forbidden_display_char(text: str) -> bool:
-    for ch in text:
-        code = ord(ch)
-        if code < 0x20 and code != 0x0A:
+def _is_forbidden_display_codepoint(code: int) -> bool:
+    if code < 0x20:
+        return code != 0x0A
+    return any(lo <= code <= hi for lo, hi in _DISPLAY_FORBIDDEN_CODEPOINT_RANGES)
+
+
+def _is_disallowed_display_neighbor(code: int) -> bool:
+    return (
+        code <= 0x7F
+        or code == 0xFFFD
+        or code in _DISPLAY_BLANK_CODEPOINTS
+        or code in _DISPLAY_CONTEXTUAL_JOINERS
+        or _is_forbidden_display_codepoint(code)
+    )
+
+
+def _is_allowed_display_emoji_pair(codes: list[int], idx: int) -> bool:
+    return (
+        idx > 0
+        and idx + 2 < len(codes)
+        and codes[idx] == 0xFE0F
+        and codes[idx + 1] == 0x200D
+        and codes[idx - 1] in _DISPLAY_EMOJI_ZWJ_VS16_BASES
+        and not _is_disallowed_display_neighbor(codes[idx + 2])
+    )
+
+
+def _is_display_contextual_allowed(codes: list[int], idx: int) -> bool:
+    if codes[idx] in _DISPLAY_ZWJ_JOINERS:
+        if idx > 0 and _is_allowed_display_emoji_pair(codes, idx - 1):
             return True
-        if any(lo <= code <= hi for lo, hi in _DISPLAY_FORBIDDEN_CODEPOINT_RANGES):
+        return (
+            idx > 0
+            and idx + 1 < len(codes)
+            and not _is_disallowed_display_neighbor(codes[idx - 1])
+            and not _is_disallowed_display_neighbor(codes[idx + 1])
+        )
+    if _is_allowed_display_emoji_pair(codes, idx):
+        return True
+    if idx == 0 or _is_disallowed_display_neighbor(codes[idx - 1]):
+        return False
+    return idx + 1 >= len(codes) or codes[idx + 1] not in _DISPLAY_CONTEXTUAL_JOINERS
+
+
+def _has_forbidden_display_char(text: str) -> bool:
+    codes = [ord(ch) for ch in text]
+    for idx, code in enumerate(codes):
+        if _is_forbidden_display_codepoint(code):
+            return True
+        if code in _DISPLAY_CONTEXTUAL_JOINERS and not _is_display_contextual_allowed(codes, idx):
             return True
     return False
 

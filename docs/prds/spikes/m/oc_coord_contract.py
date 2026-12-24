@@ -19,7 +19,8 @@ from oc_address import (
     AddressError,
     TargetAddr,
     check_no_control_or_bidi,
-    has_forbidden_control_or_bidi,
+    check_no_forbidden_free_text,
+    has_forbidden_free_text,
     parse_canonical_addr,
     validate_msg_kind,
     validate_thread_id,
@@ -190,8 +191,8 @@ def format_workflow_provenance_badge(workflow_id: object) -> str:
 
 
 def validate_reason_text(reason: object, label: str = "reason") -> str:
-    """Validate a bounded control/bidi-free operational reason string."""
-    text = check_no_control_or_bidi(reason, label)
+    """Validate a bounded invisible/control/bidi-free operational reason string."""
+    text = check_no_forbidden_free_text(reason, label, allow_newlines=False)
     if len(text.encode("utf-8")) > MAX_REASON_BYTES:
         raise CoordValidationError(f"{label} exceeds {MAX_REASON_BYTES} bytes")
     return text
@@ -243,7 +244,7 @@ def sha256_canonical_body(text: str, *, max_bytes: int = MAX_FRAMED_BODY_BYTES) 
 
 def validate_sandbox_rel_path(path: object) -> str:
     """Validate a sandbox-relative file path reported by untrusted WorkerTransport events."""
-    text = check_no_control_or_bidi(path, "sandbox file path")
+    text = check_no_forbidden_free_text(path, "sandbox file path", allow_newlines=False)
     if not text or len(text) > 512:
         raise CoordValidationError("sandbox file path must be 1..512 chars")
     if text.startswith("/") or "\\" in text or ":" in text:
@@ -600,10 +601,10 @@ class RevocationStatus:
 
 
 def validate_task_brief(brief: object) -> str:
-    """Require a non-blank, bounded, control/bidi-free task brief (prd_i1)."""
+    """Require a non-blank, bounded, invisible/control/bidi-free task brief (prd_i1)."""
     if not isinstance(brief, str):
         raise CoordValidationError("task_brief must be a non-empty string")
-    if "\x00" in brief or has_forbidden_control_or_bidi(brief.replace("\n", " ").replace("\t", " ")):
+    if "\x00" in brief or has_forbidden_free_text(brief, allow_newlines=True):
         raise CoordValidationError("task_brief contains forbidden control or bidi characters")
     stripped = brief.strip()
     if not stripped:
