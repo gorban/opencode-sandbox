@@ -1088,28 +1088,53 @@ class PrWorkflowTests(unittest.TestCase):
 
     def test_parallel_quality_concurrency_and_required_gate(self):
         self.assertEqual(self.top['permissions'], ['{}'])
+        on_text = '\n'.join(self.top['on'])
+        self.assertIn('pull_request:', on_text)
+        self.assertIn('push:', on_text)
         self.assertEqual(stripped(self.top['concurrency']), [
             'group: ci-pr-${{ github.event.pull_request.number || github.run_id }}',
             "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
         ])
-        self.assertEqual(set(self.jobs), {'tests', 'quality', 'required'})
+        self.assertEqual(set(self.jobs), {'invariants', 'tests', 'quality', 'dashboard-tool-tests', 'required'})
+        invariants_job = workflow_blocks(self.jobs['invariants'], 4)
         tests_job = workflow_blocks(self.jobs['tests'], 4)
         quality_job = workflow_blocks(self.jobs['quality'], 4)
+        dashboard_job = workflow_blocks(self.jobs['dashboard-tool-tests'], 4)
         required_job = workflow_blocks(self.jobs['required'], 4)
+        self.assertNotIn('needs', invariants_job)
         self.assertNotIn('needs', quality_job)
+        self.assertEqual(stripped(invariants_job['permissions']), ['contents: read'])
         self.assertEqual(stripped(tests_job['permissions']), ['contents: read'])
         self.assertEqual(stripped(quality_job['permissions']), ['contents: read'])
+        self.assertEqual(stripped(dashboard_job['permissions']), ['contents: read'])
+        self.assertEqual(dashboard_job['if'], ["${{ github.event_name == 'push' }}"])
         self.assertEqual(required_job['permissions'], ['{}'])
         self.assertEqual(required_job['name'], ['oc-sandbox / required'])
-        self.assertEqual(required_job['needs'], ['[tests, quality]'])
+        self.assertEqual(required_job['needs'], ['[invariants, tests, quality, dashboard-tool-tests]'])
         self.assertEqual(required_job['if'], ['${{ always() }}'])
+        invariants_text = '\n'.join(self.jobs['invariants'])
         tests_text = '\n'.join(self.jobs['tests'])
         quality_text = '\n'.join(self.jobs['quality'])
+        dashboard_text = '\n'.join(self.jobs['dashboard-tool-tests'])
         required_text = '\n'.join(self.jobs['required'])
+        self.assertIn('exec python3 -B tools/ci/run.py invariants', invariants_text)
         self.assertIn('exec python3 -B tools/ci/run.py tests --jobs auto', tests_text)
-        self.assertIn('[[ "$checked_sha" == "$GITHUB_SHA" ]]', tests_text)
-        self.assertIn('[[ "$checked_sha" == "$GITHUB_SHA" ]]', quality_text)
-        self.assertIn('[[ "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success ]]', required_text)
+        self.assertEqual(stripped(dashboard_job['env']), ["GIT_CONFIG_NOSYSTEM: '1'"])
+        dashboard_cmd = '/usr/bin/python3 -I -B -m unittest discover -s tools/dashboard/tests -t .'
+        self.assertIn(dashboard_cmd, dashboard_text)
+        dashboard_wf = (ci.ROOT / '.github/workflows/dashboard.yml').read_text()
+        dashboard_wf_jobs = workflow_blocks(workflow_blocks(dashboard_wf.splitlines(), 0)['jobs'], 2)
+        dashboard_gate_job = workflow_blocks(dashboard_wf_jobs['gate'], 4)
+        self.assertIn("GIT_CONFIG_NOSYSTEM: '1'", stripped(dashboard_gate_job['env']))
+        self.assertIn(dashboard_cmd, '\n'.join(dashboard_wf_jobs['gate']))
+        for text in (invariants_text, tests_text, quality_text, dashboard_text):
+            self.assertIn('[[ "$checked_sha" == "$GITHUB_SHA" ]]', text)
+        self.assertIn(
+            '[[ "$INVARIANTS_RESULT" == success && "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success ]]',
+            required_text,
+        )
+        self.assertIn('[[ "$DASHBOARD_TESTS_RESULT" == success ]]', required_text)
+        self.assertIn('[[ "$DASHBOARD_TESTS_RESULT" == skipped ]]', required_text)
 
     def test_least_privilege_pinned_actions_and_no_run_interpolation(self):
         uses = re.findall(r'uses: (\S+)(.*)', self.text)
@@ -1119,7 +1144,7 @@ class PrWorkflowTests(unittest.TestCase):
                 self.assertRegex(action, r'^[\w./-]+@[0-9a-f]{40}$')
                 self.assertRegex(comment, r'^ # v\d+\.\d+\.\d+$')
         checkouts = self.text.count('uses: actions/checkout@')
-        self.assertEqual(checkouts, 2)
+        self.assertEqual(checkouts, 4)
         self.assertEqual(self.text.count('persist-credentials: false'), checkouts)
         self.assertEqual(self.text.count('ref: ${{ github.sha }}'), checkouts)
         self.assertNotIn('secrets.', self.text)
@@ -1858,10 +1883,14 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual((suite_args.phase, suite_args.jobs, suite_args.suite), ('tests', None, 0))
         quality_args = ci.parse_args(['quality'])
         self.assertEqual((quality_args.phase, quality_args.jobs, quality_args.suite), ('quality', None, None))
+        inv_args = ci.parse_args(['invariants'])
+        self.assertEqual((inv_args.phase, inv_args.jobs, inv_args.suite), ('invariants', None, None))
         bad_argvs = (
             ['tests', '--jobs', 'nope'], ['tests', '--jobs', '0'], ['tests', '--jobs', str(ci.MAX_WORKERS + 1)],
             ['tests', '--suite', 'nope'], ['tests', '--suite', '-1'], ['tests', '--suite', str(len(ci.SUITES))],
-            ['quality', '--jobs', '2'], ['quality', '--suite', '0'], ['tests', '--suite', '0', '--jobs', '2'],
+            ['quality', '--jobs', '2'], ['quality', '--suite', '0'],
+            ['invariants', '--jobs', '2'], ['invariants', '--suite', '0'],
+            ['tests', '--suite', '0', '--jobs', '2'],
         )
         for argv in bad_argvs:
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
@@ -1877,6 +1906,10 @@ class ParallelTests(unittest.TestCase):
                 patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
             self.assertEqual(ci.main(), 0)
             quality_fn.assert_called_once()
+        with patch.object(sys, 'argv', ['ci', 'invariants']), patch.object(ci, 'invariants') as inv_fn, \
+                patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
+            self.assertEqual(ci.main(), 0)
+            inv_fn.assert_called_once()
         with patch.object(sys, 'argv', ['ci', 'tests', '--suite', '0']), \
                 patch.object(ci, 'single_suite') as single_fn, \
                 patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
@@ -1887,6 +1920,59 @@ class ParallelTests(unittest.TestCase):
                 patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
             self.assertEqual(ci.main(), 0)
             self.assertEqual(tests_fn.call_args.kwargs, {'jobs': 2})
+
+    def test_invariants_phase_and_timing_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / 'summary.md'
+            entries = [('Fast suite', 'tests/a.py', 0.5), ('Slow suite', 'tests/b.py', 3.25)]
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}, clear=False), \
+                    redirect_stdout(io.StringIO()) as out:
+                ci.write_timing_summary('Portable test suites', entries, 4.0, jobs=2)
+            self.assertIn('TIMING total 4.00s (2 suites): Slow suite=3.25s, Fast suite=0.50s', out.getvalue())
+            body = summary.read_text(encoding='utf-8')
+            self.assertIn('### Portable test suites (4.00s, jobs=2)', body)
+            self.assertLess(body.index('Slow suite'), body.index('Fast suite'))
+
+            symlink = Path(tmp) / 'link.md'
+            symlink.symlink_to(summary)
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(symlink)}, clear=False), \
+                    redirect_stdout(io.StringIO()):
+                with self.assertRaises(OSError):
+                    ci.write_timing_summary('Portable test suites', entries, 1.0)
+
+            fifo = Path(tmp) / 'summary.fifo'
+            os.mkfifo(fifo)
+            fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(fifo)}, clear=False), \
+                        redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(ci.CheckError, 'not a regular file'):
+                        ci.write_timing_summary('Portable test suites', entries, 1.0)
+            finally:
+                os.close(fd)
+
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}, clear=False), \
+                    redirect_stdout(io.StringIO()):
+                ci.write_timing_summary('Repository-wide invariants', [('Inv', 'tests/test_ci.py', 1.2)], 1.2)
+            self.assertIn('### Repository-wide invariants (1.20s)', summary.read_text(encoding='utf-8'))
+
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': ''}, clear=False), \
+                    redirect_stdout(io.StringIO()) as out_no_file:
+                ci.write_timing_summary('Repository-wide invariants', [('Inv', 'tests/test_ci.py', 1.2)], 1.2)
+            self.assertIn('TIMING total 1.20s (1 suites): Inv=1.20s', out_no_file.getvalue())
+
+        expected_ran = f'Ran {len(ci.INVARIANT_TESTS)} tests in 0.12s\nOK\n'
+        with patch.object(ci, 'require_tools'), patch.object(ci, 'run', return_value=expected_ran) as run_fn, \
+                patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': ''}, clear=False), \
+                redirect_stdout(io.StringIO()) as out_inv:
+            ci.invariants(Supervisor())
+        self.assertEqual(run_fn.call_args.args[0], ('python3', '-B', '-m', 'unittest', *ci.INVARIANT_TESTS))
+        self.assertIn('TIMING total', out_inv.getvalue())
+
+        for bad_output in ('', 'Ran 1 test in 0.01s\nOK\n'):
+            with patch.object(ci, 'require_tools'), patch.object(ci, 'run', return_value=bad_output):
+                with self.assertRaisesRegex(ci.CheckError, 'Invariants expected'):
+                    ci.invariants(Supervisor())
 
     def test_single_suite_and_dispatch_order_and_serial_marker(self):
         relay = [suite for suite in ci.SUITES if suite.path == 'tests/test_google_text_relay.py']
