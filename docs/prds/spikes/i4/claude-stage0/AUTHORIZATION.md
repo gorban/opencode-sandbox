@@ -827,6 +827,7 @@ results. Two steps follow.
    malformed image and PDF with valid magic bytes are refused by the converter, a converter process that is
    killed refuses the frame instead of falling through, and the converter has no network and no
    credentials (a fixture probe from inside it fails).
+   **Open item (current Stage 0 / text-only status):** converter not built, media refused — `image` and `document` blocks are refused fail-closed in `user` frames (readable message, zero strikes, conversation continues without the media) and omitted in tool results (`"Image omitted: images are not supported with Claude yet."`) until a dedicated isolated converter PR completes its own Gate 1 review.
 
 ### Status of these caps and the table
 

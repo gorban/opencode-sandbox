@@ -534,5 +534,449 @@ class OfflineUpstreamTests(unittest.TestCase):
                 self.assertEqual(sink, [b"ok"] if accepted else [])
 
 
+def _make_tls_client_hello(sni: str) -> bytes:
+    """Build a minimal valid TLS 1.3 ClientHello handshake payload (starting with 0x01) for SNI testing."""
+    host_b = sni.encode("ascii")
+    sni_entry = b"\x00" + len(host_b).to_bytes(2, "big") + host_b
+    sni_list = len(sni_entry).to_bytes(2, "big") + sni_entry
+    sni_ext = b"\x00\x00" + len(sni_list).to_bytes(2, "big") + sni_list
+    exts = len(sni_ext).to_bytes(2, "big") + sni_ext
+    body = b"\x03\x03" + (b"\x11" * 32) + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + exts
+    return b"\x01" + len(body).to_bytes(3, "big") + body
+
+
+class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
+    def test_egress_allowlist_strict_host_sni_and_shared_env_validator(self):
+        from oc_claude import t2c_egress, t2c_launch
+
+        self.assertEqual(t2c_egress.ANTHROPIC_ALLOWED_HOSTS, frozenset({"api.anthropic.com"}))
+        self.assertEqual(str(t2c_egress.validate_egress_target("api.anthropic.com", 443, "160.79.104.10")), "160.79.104.10")
+        self.assertEqual(str(t2c_egress.validate_egress_target("API.ANTHROPIC.COM.", 443, "160.79.104.10")), "160.79.104.10")
+
+        for args in (
+            (123, 443, "160.79.104.10"),
+            ("api.anthropic.com", True, "160.79.104.10"),
+            ("api.anthropic.com", 443, 999),
+            ("", 443, "160.79.104.10"),
+            (" api.anthropic.com", 443, "160.79.104.10"),
+            ("api.anthropic.com\n", 443, "160.79.104.10"),
+            ("api.anthropic.com..", 443, "160.79.104.10"),
+            (".api.anthropic.com", 443, "160.79.104.10"),
+            ("claude.ai", 443, "160.79.104.10"),
+            ("platform.claude.com", 443, "160.79.104.10"),
+            ("evil.example", 443, "160.79.104.10"),
+            ("api.anthropic.com", 80, "160.79.104.10"),
+            ("api.anthropic.com", 443, "not-an-ip"),
+            ("api.anthropic.com", 443, "127.0.0.1"),
+            ("api.anthropic.com", 443, "10.0.0.1"),
+            ("api.anthropic.com", 443, "169.254.169.254"),
+        ):
+            with self.subTest(args=args), self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_egress.validate_egress_target(*args)  # type: ignore[arg-type]
+
+        ch_ok = _make_tls_client_hello("api.anthropic.com")
+        self.assertEqual(t2c_egress.validate_client_hello_for_anthropic(ch_ok, expected_host="api.anthropic.com"), "api.anthropic.com")
+        for bad_ch, exp_host in (
+            ("not-bytes", "api.anthropic.com"),
+            (ch_ok, 123),
+            (ch_ok, "claude.ai"),
+            (ch_ok, " api.anthropic.com "),
+            (b"\x01\x00\x00\x01\x00", "api.anthropic.com"),
+            (_make_tls_client_hello("api.anthropic.com."), "api.anthropic.com"),
+            (_make_tls_client_hello("other.example"), "api.anthropic.com"),
+        ):
+            with self.subTest(exp_host=exp_host), self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_egress.validate_client_hello_for_anthropic(bad_ch, expected_host=exp_host)  # type: ignore[arg-type]
+        with patch.object(t2c_egress, "parse_client_hello_sni", return_value=("api.anthropic.com.", None)):
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_dot:
+                t2c_egress.validate_client_hello_for_anthropic(ch_ok, expected_host="api.anthropic.com")
+            self.assertEqual(ctx_dot.exception.code, "invalid_egress_host")
+
+        # Shared env validator from t2c_namespace
+        t2c_egress.assert_holder_env_no_proxy_or_override({"LANG": "C.UTF-8", "ENABLE_TOOL_SEARCH": "false"})
+        for bad_env in (
+            {"https_proxy": "http://127.0.0.1:8080"},
+            {"http_proxy": "http://127.0.0.1:8080"},
+            {"no_proxy": "*"},
+            {"HTTPS_PROXY": "http://127.0.0.1:8080"},
+            {"NODE_TLS_REJECT_UNAUTHORIZED": "0"},
+            {"NODE_OPTIONS": "--require=/tmp/x.js"},
+            {"REQUESTS_CA_BUNDLE": "/tmp/ca.pem"},
+            {"CURL_CA_BUNDLE": "/tmp/ca.pem"},
+            {"LD_LIBRARY_PATH": "/tmp"},
+            {"CLAUDE_CODE_USE_BEDROCK": "1"},
+            {"ANTHROPIC_BEDROCK_BASE_URL": "https://evil.example"},
+            {"ANTHROPIC_BASE_URL": "https://evil.example"},
+            {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-fake"},
+        ):
+            with self.subTest(bad_env=bad_env), self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_egress.assert_holder_env_no_proxy_or_override(bad_env)
+
+    def test_token_shape_tripwire_encoded_canaries_and_offline_canary_suite(self):
+        import base64
+        from urllib.parse import quote as url_quote
+        from oc_claude import t2c_egress, t2c_launch
+
+        canary = "SYNTH_CANARY_a+b/c=012345"
+        tw = t2c_egress.TokenShapeTripwire(canaries=(canary, "short", 123))  # type: ignore[arg-type]
+        tw.check_text("clean text", message_type="assistant", field="text")
+        tw.check_tree({"k": ["ok", ("tuple_ok", 1)]}, message_type="assistant", field="text")
+        tw.reset_stream()
+
+        for leak_shape in (
+            "sk-ant-oat01-SYNTHETIC0123456789",
+            "sk-ant-oat02-SYNTHETIC0123456789",
+            "sk-ant-admin01-SYNTHETIC0123456789",
+            "bearer sk-ant-SYNTHETIC0123456789",
+            "Bearer sk-ant-SYNTHETIC0123456789",
+        ):
+            with self.subTest(leak_shape=leak_shape), self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                tw.check_text(leak_shape, message_type="assistant", field="text")
+            self.assertEqual(ctx.exception.code, "credential_shape_leaked")
+
+        raw = canary.encode("utf-8")
+        encoded_variants = (
+            canary,
+            base64.b64encode(raw).decode("ascii"),
+            base64.b64encode(raw).decode("ascii").rstrip("="),
+            base64.urlsafe_b64encode(raw).decode("ascii").rstrip("="),
+            url_quote(canary, safe=""),
+        )
+        for variant in encoded_variants:
+            tw.reset_stream()
+            mid = len(variant) // 2
+            tw.check_text(variant[:mid], message_type="stream_event", field="text", streaming=True)
+            with self.subTest(variant=variant), self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                tw.check_text(variant[mid:], message_type="stream_event", field="text", streaming=True)
+            self.assertEqual(ctx.exception.code, "session_canary_leaked")
+
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_tup:
+            tw.check_tree({"nested": (canary,)}, message_type="assistant", field="text")
+        self.assertEqual(ctx_tup.exception.code, "session_canary_leaked")
+
+        suite = t2c_egress.run_offline_canary_suite(
+            holder_session="11111111-1111-4111-8111-111111111111",
+            session_alias="22222222-2222-4222-8222-222222222222",
+            opaque_model="oc-claude-0123456789abcdef",
+            real_model="claude-sonnet-4-6",
+        )
+        self.assertEqual(len(suite), 4)
+        self.assertTrue(all(r.passed for r in suite))
+
+    def test_text_only_media_guard_user_refusal_and_tool_result_omission(self):
+        from oc_claude import t2c_correlator, t2c_egress, t2c_holder, t2c_launch, t2c_protocol
+
+        self.assertFalse(t2c_egress.has_unsupported_user_media({"type": "user", "message": "not-dict"}))
+        self.assertFalse(t2c_egress.has_unsupported_user_media({"type": "user", "message": {"role": "user", "content": "str"}}))
+        self.assertFalse(t2c_egress.has_unsupported_user_media({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}}))
+        self.assertTrue(t2c_egress.has_unsupported_user_media({"type": "user", "message": {"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": "https://evil"}}]}}))
+        self.assertTrue(t2c_egress.has_unsupported_user_media({"type": "user", "message": {"role": "user", "content": [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}]}}))
+
+        # Non-matching control_response shapes pass through omit_tool_result_media unchanged
+        for unchanged in (
+            {"type": "control_response", "response": {"subtype": "error", "request_id": "r1", "error": "x"}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": "bad"}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedMCPToolOutput": [{"type": "text", "text": "ok"}]}}}},
+        ):
+            self.assertIs(t2c_egress.omit_tool_result_media(unchanged), unchanged)
+
+        # Live ClaudeT2cHolder session: user image/PDF rejected with readable sentence, zero strikes, zero claims, conversation continues!
+        holder_sid = "11111111-1111-4111-8111-111111111111"
+        alias_sid = "22222222-2222-4222-8222-222222222222"
+        sys_uuid = "33333333-3333-4333-8333-333333333333"
+        user_uuid1 = "44444444-4444-4444-8444-444444444444"
+        user_uuid2 = "55555555-5555-4555-8555-555555555555"
+        opaque = "oc-claude-0123456789abcdef"
+        real_model = "claude-sonnet-4-6"
+        strikes = t2c_correlator.JobStrikeTracker()
+        claims: list[str] = []
+        cfg = t2c_holder.HolderConfig(
+            holder_session_id=holder_sid, session_alias=alias_sid,
+            initial_opaque_model=opaque, initial_real_model=real_model,
+            allowed_opaque_models={opaque: real_model},
+            projected_models=({"value": opaque, "displayName": "Sonnet", "description": "Sonnet"},),
+            pinned_claude_version="2.1.257", derived_cwd="/sandbox/work",
+            tools_enabled=True, exit_after_normal_result=False,
+        )
+        now = [100.0]
+        holder = t2c_holder.ClaudeT2cHolder(cfg, strike_tracker=strikes, clock=lambda: now[0], on_turn_claim=claims.append)
+        c_out: list[bytes] = []
+        s_out: list[bytes] = []
+        holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "init1",
+                "request": {
+                    "subtype": "initialize", "appendSystemPrompt": "hi", "systemPromptSnapshot": False, "skills": [],
+                    "sdkMcpServers": ["opencode"],
+                    "sdkMcpServerManifests": {
+                        "opencode": {
+                            "initializeResult": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode", "version": "1.0.0"}},
+                            "toolsListResult": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                        }
+                    },
+                    "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                },
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "init1", "response": {
+                    "commands": [], "agents": [], "account": {"apiProvider": "firstParty", "tokenSource": "oauth"},
+                    "claude_code_version": "2.1.257",
+                }},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tl1",
+                "request": {"subtype": "mcp_message", "server_name": "opencode", "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "tl1", "response": {"mcp_response": {
+                    "jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                }}},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "system", "subtype": "init", "uuid": sys_uuid, "session_id": holder_sid,
+                "cwd": "/host", "tools": ["mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected"}],
+                "model": real_model, "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                "apiKeySource": "none", "claude_code_version": "2.1.257",
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+
+        # User sends image (and corrupt/URL PDF) -> readable message back to sandbox, ZERO bytes to child, ZERO strikes, ZERO claims!
+        c_before = len(c_out)
+        for bad_block in (
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "not-even-valid-png"}},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
+        ):
+            keep = holder.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "user", "uuid": user_uuid1, "parent_tool_use_id": None, "client_composed": True,
+                    "message": {"role": "user", "content": [{"type": "text", "text": "describe"}, bad_block]},
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+            self.assertTrue(keep)
+            err_frame = json.loads(s_out[-1])
+            self.assertTrue(err_frame["is_error"])
+            self.assertEqual(err_frame["result"], t2c_egress.USER_MEDIA_UNSUPPORTED_MESSAGE)
+        self.assertEqual(len(c_out), c_before)
+        self.assertEqual(claims, [])
+        self.assertEqual(strikes.strikes, 0)
+
+        # Same conversation continues cleanly with a text-only user message!
+        self.assertTrue(holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "user", "uuid": user_uuid2, "parent_tool_use_id": None, "client_composed": True,
+                "message": {"role": "user", "content": [{"type": "text", "text": "text only now"}]},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        ))
+        self.assertEqual(claims, ["user"])
+
+        # Tool result containing an image -> image replaced with fixed text, rest preserved, zero strike, turn continues!
+        holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tc_img",
+                "request": {"subtype": "mcp_message", "server_name": "opencode",
+                            "message": {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                        "params": {"name": "read", "arguments": {"path": "/sandbox/pic.png"},
+                                                   "_meta": {"claudecode/toolUseId": "tu1", "progressToken": 2}}}},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertTrue(holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "tc_img", "response": {"mcp_response": {
+                    "jsonrpc": "2.0", "id": 2, "result": {
+                        "content": [
+                            {"type": "text", "text": "file summary"},
+                            {"type": "image", "data": "CORRUPT_RAW_BYTES", "mimeType": "image/png"},
+                        ],
+                        "isError": False,
+                    },
+                }}},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        ))
+        fwd_tc = json.loads(c_out[-1])
+        self.assertEqual(
+            fwd_tc["response"]["response"]["mcp_response"]["result"]["content"],
+            [
+                {"type": "text", "text": "file summary"},
+                {"type": "text", "text": t2c_egress.TOOL_IMAGE_OMITTED_MESSAGE},
+            ],
+        )
+
+        # PostToolUse updatedMCPToolOutput containing image/document -> replaced with fixed text, rest preserved!
+        holder._correlator.register_holder_hook_callback(
+            request_id="hk_post_img", callback_id="h1", hook_event="PostToolUse", tool_use_id="tu1", now=now[0],
+        )
+        self.assertTrue(holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "hk_post_img", "response": {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "updatedMCPToolOutput": [
+                            {"type": "text", "text": "kept text"},
+                            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "RAW"}},
+                        ],
+                    },
+                }},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        ))
+        fwd_hk = json.loads(c_out[-1])
+        self.assertEqual(
+            fwd_hk["response"]["response"]["hookSpecificOutput"]["updatedMCPToolOutput"],
+            [
+                {"type": "text", "text": "kept text"},
+                {"type": "text", "text": t2c_egress.TOOL_IMAGE_OMITTED_MESSAGE},
+            ],
+        )
+        self.assertEqual(strikes.strikes, 0)
+
+        # non-ASCII host (e.g. Kelvin sign U+212A) rejected in _normalize_egress_host
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_nonascii:
+            t2c_egress.validate_egress_target("api.anthropic.\u212aom", 443, "160.79.104.10")
+        self.assertEqual(ctx_nonascii.exception.code, "invalid_egress_host")
+
+        # Combined egress host checks:
+        # (1) Envelope validated FIRST (idle or active): evil_extra_key / wrong role / bogus priority / audio + image -> sandbox strike!
+        for bad_frame in (
+            {
+                "type": "user", "uuid": user_uuid1, "parent_tool_use_id": None, "client_composed": True,
+                "evil_extra_key": 123,
+                "message": {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "x"}}]},
+            },
+            {
+                "type": "user", "uuid": user_uuid1, "parent_tool_use_id": None, "client_composed": True,
+                "priority": "BOGUS_PRIORITY",
+                "message": {"role": "assistant", "content": [{"type": "image"}]},
+            },
+            {
+                "type": "user", "uuid": user_uuid1, "parent_tool_use_id": None, "client_composed": True,
+                "message": {"role": "user", "content": [{"type": "image"}, {"type": "audio", "data": "AAA"}]},
+            },
+        ):
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_env:
+                holder.process_sandbox_line(t2c_protocol.encode_t2c_line(bad_frame), write_child=c_out.append, write_sandbox=s_out.append)
+            self.assertEqual(ctx_env.exception.refusal_class, "sandbox")
+
+        # (2) Active turn + non-next user with image -> user_while_turn_active sandbox strike (zero synthetic result)!
+        s_before_active = len(s_out)
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_act:
+            holder.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "user", "uuid": user_uuid2, "parent_tool_use_id": None, "client_composed": True,
+                    "message": {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "x"}}]},
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+        self.assertEqual(ctx_act.exception.code, "user_while_turn_active")
+        self.assertEqual(ctx_act.exception.refusal_class, "sandbox")
+        self.assertEqual(len(s_out), s_before_active)
+
+        # (3) Active turn + priority="next" with image INSIDE tool-step window (both with text and image-only):
+        #     media replaced with fixed text, forwarded to child, ZERO synthetic result, ZERO strike, ZERO new claim;
+        #     9th next -> too_many_priority_next_frames strike!
+        holder._tool_step_window = True
+        s_before_next = len(s_out)
+        claims_before_next = len(claims)
+        for next_content, expected_blocks in (
+            (
+                [{"type": "text", "text": "steer"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "RAW"}}],
+                [{"type": "text", "text": "steer"}, {"type": "text", "text": t2c_egress.TOOL_IMAGE_OMITTED_MESSAGE}],
+            ),
+            (
+                [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}],
+                [{"type": "text", "text": t2c_egress.TOOL_IMAGE_OMITTED_MESSAGE}],
+            ),
+        ):
+            self.assertTrue(holder.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "user", "uuid": user_uuid2, "parent_tool_use_id": None, "client_composed": True, "priority": "next",
+                    "message": {"role": "user", "content": next_content},
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            ))
+            fwd_next = json.loads(c_out[-1])
+            self.assertEqual(fwd_next["message"]["content"], expected_blocks)
+        self.assertEqual(len(s_out), s_before_next)
+        self.assertEqual(len(claims), claims_before_next)
+        # 6 more nexts (total 8 allowed), then 9th with image -> strike!
+        for _ in range(6):
+            self.assertTrue(holder.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "user", "uuid": user_uuid2, "parent_tool_use_id": None, "client_composed": True, "priority": "next",
+                    "message": {"role": "user", "content": [{"type": "image"}]},
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            ))
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_9th:
+            holder.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "user", "uuid": user_uuid2, "parent_tool_use_id": None, "client_composed": True, "priority": "next",
+                    "message": {"role": "user", "content": [{"type": "image"}]},
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+        self.assertEqual(ctx_9th.exception.code, "too_many_priority_next_frames")
+
+        # Exactly ONE result arrives for the running turn when child finishes!
+        s_turn_start = len(s_out)
+        self.assertTrue(holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "result", "subtype": "success", "is_error": False, "result": "done",
+                "session_id": holder_sid, "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 5},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        ))
+        results_seen = [json.loads(line) for line in s_out[s_turn_start:] if json.loads(line).get("type") == "result"]
+        self.assertEqual(len(results_seen), 1)
+        self.assertFalse(results_seen[0]["is_error"])
+
+        # (4) Active turn AFTER interrupt (before its result): next with image -> priority_next_while_answering, not forwarded, zero strike, clean exit!
+        self.assertTrue(holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "user", "uuid": user_uuid2, "parent_tool_use_id": None, "client_composed": True,
+                "message": {"role": "user", "content": [{"type": "text", "text": "turn 2"}]},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        ))
+        holder._tool_step_window = True
+        self.assertTrue(holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "int1", "request": {"subtype": "interrupt"}}),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        ))
+        c_before_post_int = len(c_out)
+        keep_post_int = holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "user", "uuid": user_uuid2, "parent_tool_use_id": None, "client_composed": True, "priority": "next",
+                "message": {"role": "user", "content": [{"type": "image"}]},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertFalse(keep_post_int)
+        self.assertEqual(len(c_out), c_before_post_int)
+        self.assertEqual(holder._outcome.exit_reason, "priority_next_while_answering")
+        self.assertEqual(strikes.strikes, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

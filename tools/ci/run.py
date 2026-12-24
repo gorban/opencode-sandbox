@@ -356,6 +356,7 @@ PYTHON_FILES = (
     'oc_claude/session_adapter.py',
     'oc_claude/t2c_accounting.py',
     'oc_claude/t2c_correlator.py',
+    'oc_claude/t2c_egress.py',
     'oc_claude/t2c_holder.py',
     'oc_claude/t2c_launch.py',
     'oc_claude/t2c_namespace.py',

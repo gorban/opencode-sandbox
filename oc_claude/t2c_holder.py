@@ -8,6 +8,7 @@ import subprocess
 import time
 
 from .t2c_correlator import DEFAULT_TOOL_CALL_TIMEOUT_S, JobStrikeTracker, KeepAliveTracker, ReplyCorrelator
+from .t2c_egress import USER_MEDIA_UNSUPPORTED_MESSAGE, omit_tool_result_media, strip_user_media_blocks
 from .t2c_launch import T2cRefusal, VALID_EFFORT_LEVELS
 from .t2c_namespace import T2cNamespacePlan
 from .t2c_protocol import (
@@ -414,25 +415,44 @@ class ClaudeT2cHolder:
         write_child(encode_t2c_line(canonical))
         return True
 
+    def _handle_active_turn_user(
+        self, clean: Mapping[str, object], *, is_next: bool, now: float,
+        write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None],
+    ) -> bool:
+        if is_next and (self._tool_step_window or self._correlator.has_active_tools_call(now=now)):
+            if self._tool_step_next_count >= MAX_PRIORITY_NEXT_PER_TOOL_STEP:
+                raise T2cRefusal("too_many_priority_next_frames", direction=_DIR_S2H, message_type=_TYPE_USER)
+            self._tool_step_next_count += 1
+            write_child(encode_t2c_line(clean))
+            return True
+        if is_next:
+            self._outcome.exit_reason = "priority_next_while_answering"
+            write_sandbox(_typed_error_frame("priority_next_while_answering", STILL_ANSWERING_MESSAGE))
+            return False
+        raise T2cRefusal("user_while_turn_active", direction=_DIR_S2H, message_type=_TYPE_USER)
+
     def _handle_sandbox_user(
         self, frame: Mapping[str, object], *, now: float,
         write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None],
     ) -> bool:
-        clean = validate_user_frame(frame)
+        stripped, had_media = strip_user_media_blocks(frame)
+        clean = validate_user_frame(stripped)
         self._post_interrupt_deadline = None
         is_next = clean.get("priority") == "next"
         if self._turn_claim_open:
-            if is_next and (self._tool_step_window or self._correlator.has_active_tools_call(now=now)):
-                if self._tool_step_next_count >= MAX_PRIORITY_NEXT_PER_TOOL_STEP:
-                    raise T2cRefusal("too_many_priority_next_frames", direction=_DIR_S2H, message_type=_TYPE_USER)
-                self._tool_step_next_count += 1
-                write_child(encode_t2c_line(clean))
-                return True
-            if is_next:
-                self._outcome.exit_reason = "priority_next_while_answering"
-                write_sandbox(_typed_error_frame("priority_next_while_answering", STILL_ANSWERING_MESSAGE))
-                return False
-            raise T2cRefusal("user_while_turn_active", direction=_DIR_S2H, message_type=_TYPE_USER)
+            return self._handle_active_turn_user(
+                clean, is_next=is_next, now=now, write_child=write_child, write_sandbox=write_sandbox,
+            )
+        if had_media:
+            write_sandbox(encode_t2c_line({
+                _KEY_TYPE: _TYPE_RESULT,
+                _KEY_SUBTYPE: "error_during_execution",
+                "is_error": True,
+                _TYPE_RESULT: USER_MEDIA_UNSUPPORTED_MESSAGE,
+                "errors": ["invalid_request_error"],
+                "session_id": self._cfg.session_alias,
+            }))
+            return True
         self._budget.reset_turn()
         if self._on_turn_claim is not None:
             self._on_turn_claim("user")
@@ -444,7 +464,8 @@ class ClaudeT2cHolder:
         self, frame: Mapping[str, object], *, now: float,
         write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None],
     ) -> bool:
-        correlated = self._correlator.correlate_sandbox_response(frame, now=now)
+        sanitized = omit_tool_result_media(frame)
+        correlated = self._correlator.correlate_sandbox_response(sanitized, now=now)
         if correlated.action == "drop_late_cancelled":
             self._outcome.dropped_late_receipts.append(correlated.receipt_code)
             return True

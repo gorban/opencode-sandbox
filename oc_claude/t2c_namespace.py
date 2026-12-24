@@ -239,7 +239,8 @@ def _validate_passwd_home(passwd_home: str, *, uid: int) -> None:
     validate_holder_mount_disjoint(passwd_home, (*_PASSWD_HOME_FORBIDDEN_MOUNTS, f"/run/user/{uid}"))
 
 
-def _validate_holder_env_for_bwrap(holder_env: Mapping[str, str]) -> None:
+def validate_holder_env_for_bwrap(holder_env: Mapping[str, str]) -> None:
+    """Single shared I1a/I8 holder environment validator used by both namespace and egress checks."""
     for key, val in holder_env.items():
         if (
             type(key) is not str or type(val) is not str or not key or "=" in key
@@ -252,6 +253,9 @@ def _validate_holder_env_for_bwrap(holder_env: Mapping[str, str]) -> None:
             or key.startswith(_FORBIDDEN_HOLDER_ENV_PREFIXES)
         ):
             raise T2cRefusal("forbidden_holder_env", direction=_DIR_HOST, message_type=_MSG_NS, field=key, refusal_class="upstream")
+
+
+_validate_holder_env_for_bwrap = validate_holder_env_for_bwrap
 
 
 def _validate_namespace_inputs(
