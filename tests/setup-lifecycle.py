@@ -947,7 +947,7 @@ sys.exit(int(os.environ['RC']))
     def test_signal_is_forwarded_and_no_restart(self):
         with tempfile.TemporaryDirectory() as td:
             d=Path(td); exe=d/'opencode'; marker=d/'child'
-            exe.write_text('#!/usr/bin/python3\nimport os,pathlib,time\npathlib.Path(os.environ["MARKER"]).write_text(str(os.getpid()))\ntime.sleep(120)\n'); exe.chmod(0o755)
+            exe.write_text('#!/usr/bin/python3\nimport os,pathlib,time\nm=pathlib.Path(os.environ["MARKER"]); t=m.with_name(m.name+".tmp"); t.write_text(str(os.getpid())); os.replace(t,m)\ntime.sleep(120)\n'); exe.chmod(0o755)
             env={**os.environ,'HOME':td,'PATH':'/usr/bin:/bin','MARKER':str(marker)}
             p=subprocess.Popen(self._wrapper_cmd(exe),env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
             try:
