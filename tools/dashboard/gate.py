@@ -5974,7 +5974,7 @@ SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
 SONAR_CODE_PINS = {
     'tools/ci/core_coverage.py': (
         ('2c9b4ca9acce749d1908e9168d2a0c67ff8824147a7e0117b07fb7a463943f70', '100644'),
-        ('3f8125bc398c96175415744e062fff0dcfb81f13b8b333023b84126a5b9ef809', '100644'),
+        ('5add583450211fae25c0b5103f324086ad9a644c0bf705e786ea5c294736b20b', '100644'),
     ),
     'tools/ci/sonar-project.properties': (('b9f2c1930bb0d7a6ace6ce4689b1211c7a4b2627c1a745b90d4f397dfa6e8217', '100644'), None),
     'tools/ci/sonar_c.py': (('739cd128412daa40cc0f71ee896a1bfbad9e70e5d537b28e58f3ab9f692e6c6b', '100644'), None),
