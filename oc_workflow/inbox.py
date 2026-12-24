@@ -28,8 +28,12 @@ from oc_workflow.canonical import (
     compute_repinned_v2_if_valid_in_tx,
     compute_review_pin_v2_sha256,
     domain_sha256,
+    filter_authored_text_tracked,
+    first_forbidden_codepoint,
+    has_forbidden_text,
     map_allowed_resolver_role,
     require_strict_int,
+    sanitise_authored_text,
     validate_daemon_incarnation,
     validate_hex_sha256,
     validate_opaque_id,
@@ -239,16 +243,6 @@ _C1_INTRODUCERS: Mapping[int, int] = {
     0x9E: _ST_STR,
     0x9F: _ST_STR,
 }
-_ZERO_WIDTH_CODEPOINTS = frozenset({0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF})
-_BIDI_RANGES = (
-    (0x061C, 0x061C),
-    (0x200E, 0x200F),
-    (0x202A, 0x202E),
-    (0x2066, 0x2069),
-)
-_BIDI_CODEPOINTS: frozenset[int] = frozenset(
-    code for lo, hi in _BIDI_RANGES for code in range(lo, hi + 1)
-)
 
 _KEY_NORM_RE = re.compile(r"[^a-z\d]+")
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
@@ -683,17 +677,6 @@ def compute_projected_anomaly_digest(
     return domain_sha256(ANOMALY_LEAF_DIGEST_DOMAIN, payload)
 
 
-def _is_forbidden_note_char(ch: str) -> bool:
-    code = ord(ch)
-    if 0xD800 <= code <= 0xDFFF or code == 0 or code == 0x7F or 0x80 <= code <= 0x9F:
-        return True
-    if code < 0x20 and ch not in ("\n", "\t"):
-        return True
-    if code in _ZERO_WIDTH_CODEPOINTS:
-        return True
-    return any(lo <= code <= hi for lo, hi in _BIDI_RANGES)
-
-
 def validate_resolution_note(raw: object) -> str | None:
     """Fail-closed validation of operator resolution note (<= 2048 UTF-8 bytes, no truncation)."""
     if raw is None:
@@ -706,12 +689,12 @@ def validate_resolution_note(raw: object) -> str | None:
             ERR_INVALID_NOTE,
             f"resolution note exceeds {MAX_RESOLUTION_NOTE_BYTES} UTF-8 bytes",
         )
-    for ch in normalized:
-        if _is_forbidden_note_char(ch):
-            raise InboxResolveError(
-                ERR_INVALID_NOTE,
-                f"resolution note contains forbidden codepoint U+{ord(ch):04X}",
-            )
+    bad = first_forbidden_codepoint(normalized, allow_newlines=True)
+    if bad is not None:
+        raise InboxResolveError(
+            ERR_INVALID_NOTE,
+            f"resolution note contains forbidden codepoint U+{bad:04X}",
+        )
     if len(normalized.encode(_UTF8)) > MAX_RESOLUTION_NOTE_BYTES:
         raise InboxResolveError(
             ERR_INVALID_NOTE,
@@ -794,19 +777,6 @@ def _advance_escape_stack(stack: list[int], code: int) -> bool:
     return _step_string_escape(stack, state, code)
 
 
-def _is_forbidden_codepoint(code: int, *, allow_multiline: bool) -> bool:
-    if (
-        code in _BIDI_CODEPOINTS
-        or code in _ZERO_WIDTH_CODEPOINTS
-        or 0x7F <= code <= 0x9F
-        or 0xD800 <= code <= 0xDFFF
-    ):
-        return True
-    if code < 0x20:
-        return not (allow_multiline and code in (0x09, 0x0A))
-    return False
-
-
 def _strip_escape_sequences(text: str) -> str:
     """Linear-time stack FSM stripping 7-bit/8-bit, nested, padded, and split escapes."""
     out: list[str] = []
@@ -826,13 +796,14 @@ def _strip_escape_sequences(text: str) -> str:
 
 
 def _scrub_multiline_text(text: str) -> str:
-    """Stage-1 scrub preserving \\n and \\t while stripping escapes/control/C1/BiDi/ZW/surrogates."""
-    no_esc = _strip_escape_sequences(text).replace("\r\n", "\n")
-    return "".join(ch for ch in no_esc if not _is_forbidden_codepoint(ord(ch), allow_multiline=True))
+    """Stage-1 scrub stripping escapes then applying the shared multiline Unicode policy."""
+    return sanitise_authored_text(
+        _strip_escape_sequences(text), allow_newlines=True, replacement=""
+    )
 
 
 def _scrub_single_line_text(text: str) -> str:
-    """Stage-1 single-line scrub collapsing whitespace and stripping all control/C1/BiDi/ZW."""
+    """Stage-1 single-line scrub collapsing whitespace then applying the shared Unicode policy."""
     no_esc = _strip_escape_sequences(text)
     collapsed = (
         no_esc.replace("\r\n", " ")
@@ -840,9 +811,7 @@ def _scrub_single_line_text(text: str) -> str:
         .replace("\n", " ")
         .replace("\t", " ")
     )
-    return "".join(
-        ch for ch in collapsed if not _is_forbidden_codepoint(ord(ch), allow_multiline=False)
-    )
+    return sanitise_authored_text(collapsed, allow_newlines=False, replacement="")
 
 
 def _redact_sensitive_text(text: str) -> str:
@@ -890,7 +859,7 @@ def _sanitize_evidence_mapping(mapping: Mapping[Any, Any], depth: int) -> dict[s
     return out
 
 
-def _step_scrub_char(stack: list[int], out: list[str], ch: str) -> None:
+def _step_strip_escape(stack: list[int], out: list[str], ch: str) -> None:
     code = ord(ch)
     while stack:
         if _advance_escape_stack(stack, code):
@@ -898,27 +867,28 @@ def _step_scrub_char(stack: list[int], out: list[str], ch: str) -> None:
     intro = _C1_INTRODUCERS.get(code)
     if intro is not None:
         stack.append(intro)
-    elif not _is_forbidden_codepoint(code, allow_multiline=True):
+    else:
         out.append(ch)
 
 
 def _scrub_multiline_tracked(text: str, page_start: int, page_end: int) -> tuple[str, int, int]:
     """Stage-1 scrub across full diff while tracking [page_start, page_end) slice bounds."""
-    out: list[str] = []
+    mid: list[str] = []
     stack: list[int] = []
-    new_start: int | None = None
-    new_end: int | None = None
+    mid_start: int | None = None
+    mid_end: int | None = None
     for idx, ch in enumerate(text):
         if idx == page_start:
-            new_start = len(out)
+            mid_start = len(mid)
         if idx == page_end:
-            new_end = len(out)
-        _step_scrub_char(stack, out, ch)
-    final_len = len(out)
-    return (
-        "".join(out),
-        final_len if new_start is None else new_start,
-        final_len if new_end is None else new_end,
+            mid_end = len(mid)
+        _step_strip_escape(stack, mid, ch)
+    mid_len = len(mid)
+    return filter_authored_text_tracked(
+        "".join(mid),
+        mid_len if mid_start is None else mid_start,
+        mid_len if mid_end is None else mid_end,
+        allow_newlines=True,
     )
 
 
@@ -995,7 +965,7 @@ def _sanitize_artifact_page_text(pages: Sequence[bytes], cursor: int) -> str:
     current = scrubbed
     for pattern, repl_fn in _REDACT_RULES:
         current, lo, hi = _apply_redact_rule_tracked(current, lo, hi, pattern, repl_fn)
-    return current[lo:hi]
+    return sanitise_authored_text(current[lo:hi], allow_newlines=True, replacement="")
 
 
 class EvidenceCoverageLedger:
@@ -1376,6 +1346,36 @@ def classify_pin_state(
     )
 
 
+def _json_value_has_forbidden_text(value: Any, *, depth: int = 0) -> bool:
+    """Return True if any string key or value in parsed JSON violates the Unicode policy."""
+    if depth >= _MAX_EVIDENCE_SANITIZE_DEPTH:
+        return True
+    if type(value) is str:
+        return has_forbidden_text(value, allow_newlines=True)
+    if isinstance(value, Mapping):
+        return any(
+            (type(k) is str and has_forbidden_text(k, allow_newlines=False))
+            or _json_value_has_forbidden_text(v, depth=depth + 1)
+            for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_json_value_has_forbidden_text(elem, depth=depth + 1) for elem in value)
+    return False
+
+
+def _stored_row_has_forbidden_text(
+    row: Mapping[str, Any], parsed_evidence: Any, parsed_actions: Any
+) -> bool:
+    """Detect forbidden invisible/control/joiner chars in stored open approval row fields."""
+    return (
+        has_forbidden_text(str(row["title"]), allow_newlines=False)
+        or has_forbidden_text(str(row["summary_md"]), allow_newlines=True)
+        or has_forbidden_text(str(row.get("source_label", "")), allow_newlines=False)
+        or _json_value_has_forbidden_text(parsed_evidence)
+        or _json_value_has_forbidden_text(parsed_actions)
+    )
+
+
 def _classify_pin_v2_against_run(
     item_row: Mapping[str, Any],
     *,
@@ -1386,7 +1386,9 @@ def _classify_pin_v2_against_run(
     spec_digest: Any,
     plan_digest: Any,
 ) -> PinClassification:
-    if not _validate_stored_pin_inputs(item_row):
+    if not _validate_stored_pin_inputs(item_row) or _stored_row_has_forbidden_text(
+        item_row, parsed_evidence, parsed_actions
+    ):
         return _anomaly_classification(
             "malformed_pin_input",
             recomputed_content=recomputed_content,
@@ -1602,10 +1604,11 @@ def _derive_reject_action_from_plan_body(
     return []
 
 
-def _project_sanitized_presentation(row: Mapping[str, Any]) -> tuple[str, str]:
+def _project_sanitized_presentation(row: Mapping[str, Any]) -> tuple[str, str, str]:
     title = _redact_sensitive_text(_scrub_single_line_text(str(row["title"])))
     summary_md = _redact_sensitive_text(_scrub_multiline_text(str(row["summary_md"])))
-    return title, summary_md
+    source_label = _redact_sensitive_text(_scrub_single_line_text(str(row["source_label"])))
+    return title, summary_md, source_label
 
 
 def _project_closed_code_review_row(
@@ -1614,7 +1617,7 @@ def _project_closed_code_review_row(
     wire_status: str,
     gate_kind: str,
 ) -> dict[str, Any]:
-    title, summary_md = _project_sanitized_presentation(row)
+    title, summary_md, source_label = _project_sanitized_presentation(row)
     return {
         "item_id": str(row["item_id"]),
         "item_revision": int(row["item_revision"]),
@@ -1628,7 +1631,7 @@ def _project_closed_code_review_row(
         "owner_scope": str(row["owner_scope"]),
         "source_kind": str(row["source_kind"]),
         "source_id": str(row["source_id"]),
-        "source_label": str(row["source_label"]),
+        "source_label": source_label,
         "lane_paused": bool(row["lane_paused"]),
         "title": title,
         "summary_md": summary_md,
@@ -1652,7 +1655,7 @@ def _project_anomaly_code_review_row(
     wire_status: str,
     schema_mode: Literal["wave1c", "wave1b"] = "wave1c",
 ) -> dict[str, Any]:
-    title, summary_md = _project_sanitized_presentation(row)
+    title, summary_md, source_label = _project_sanitized_presentation(row)
     actions = derive_anomaly_actions(
         conn, row, workflow_plan_digest=cls.workflow_plan_digest, schema_mode=schema_mode
     )
@@ -1666,7 +1669,7 @@ def _project_anomaly_code_review_row(
         title=title,
         summary_md=summary_md,
         severity=str(row["severity"]),
-        source_label=str(row["source_label"]),
+        source_label=source_label,
         created_at_us=created_at_us,
         updated_at_us=updated_at_us,
         actions=actions,
@@ -1684,7 +1687,7 @@ def _project_anomaly_code_review_row(
         "owner_scope": str(row["owner_scope"]),
         "source_kind": str(row["source_kind"]),
         "source_id": str(row["source_id"]),
-        "source_label": str(row["source_label"]),
+        "source_label": source_label,
         "lane_paused": bool(row["lane_paused"]),
         "title": title,
         "summary_md": summary_md,
@@ -1711,7 +1714,7 @@ def _project_normal_code_review_row(
     *,
     wire_status: str,
 ) -> dict[str, Any]:
-    title, summary_md = _project_sanitized_presentation(row)
+    title, summary_md, source_label = _project_sanitized_presentation(row)
     evidence_obj = cls.evidence_obj if cls.evidence_obj is not None else {}
     actions_list = cls.actions_list if cls.actions_list is not None else []
     content_too_large = bool(evidence_obj.get("content_too_large", False))
@@ -1733,7 +1736,7 @@ def _project_normal_code_review_row(
         "owner_scope": str(row["owner_scope"]),
         "source_kind": str(row["source_kind"]),
         "source_id": str(row["source_id"]),
-        "source_label": str(row["source_label"]),
+        "source_label": source_label,
         "lane_paused": bool(row["lane_paused"]),
         "workflow_run_id": row["workflow_run_id"],
         "lane_key": row["lane_key"],
@@ -1767,6 +1770,32 @@ def _project_normal_code_review_row(
     }
 
 
+def _project_open_decision_or_advisory_actions(
+    conn: sqlite3.Connection,
+    row: Mapping[str, Any],
+    *,
+    gate_kind: str | None,
+    parsed_evidence: dict[str, Any] | None,
+    evidence_obj: dict[str, Any],
+) -> list[Any]:
+    if str(row["status"]) != "open":
+        return []
+    act_row = conn.execute(_SQL_SELECT_ACTIONS_JSON, (str(row["item_id"]),)).fetchone()
+    parsed = _safe_parse_json_list(act_row["actions_json"]) if act_row is not None else None
+    actions_list: list[Any] = parsed if parsed is not None else []
+    if gate_kind == "decision" and (
+        parsed_evidence is None
+        or _stored_row_has_forbidden_text(row, evidence_obj, actions_list)
+    ):
+        has_reject = any(
+            isinstance(a, Mapping) and a.get("action_id") == "reject" for a in actions_list
+        )
+        return [{"action_id": "reject", "kind": "reject", "label": None}] if has_reject else []
+    if gate_kind is None and _json_value_has_forbidden_text(actions_list):
+        return []
+    return actions_list
+
+
 def _project_decision_or_advisory_row(
     conn: sqlite3.Connection,
     row: Mapping[str, Any],
@@ -1776,16 +1805,16 @@ def _project_decision_or_advisory_row(
 ) -> dict[str, Any] | None:
     if gate_kind == "decision" and _decision_row_has_pins(row):
         return None
-    title, summary_md = _project_sanitized_presentation(row)
+    title, summary_md, source_label = _project_sanitized_presentation(row)
     parsed_evidence = _safe_parse_json_object(row.get("evidence_json"))
     evidence_obj = parsed_evidence if parsed_evidence is not None else {}
-    actions_list: list[Any] = []
-    if str(row["status"]) == "open":
-        act_row = conn.execute(_SQL_SELECT_ACTIONS_JSON, (str(row["item_id"]),)).fetchone()
-        if act_row is not None:
-            parsed = _safe_parse_json_list(act_row["actions_json"])
-            if parsed is not None:
-                actions_list = parsed
+    actions_list = _project_open_decision_or_advisory_actions(
+        conn,
+        row,
+        gate_kind=gate_kind,
+        parsed_evidence=parsed_evidence,
+        evidence_obj=evidence_obj,
+    )
     return {
         "item_id": str(row["item_id"]),
         "item_revision": int(row["item_revision"]),
@@ -1798,7 +1827,7 @@ def _project_decision_or_advisory_row(
         "owner_scope": str(row["owner_scope"]),
         "source_kind": str(row["source_kind"]),
         "source_id": str(row["source_id"]),
-        "source_label": str(row["source_label"]),
+        "source_label": source_label,
         "lane_paused": bool(row["lane_paused"]),
         "workflow_run_id": row["workflow_run_id"],
         "lane_key": row["lane_key"],
@@ -2286,7 +2315,7 @@ def _check_anomaly_click_binding_in_tx(
     if cls is None or not isinstance(cmd.pins, AnomalyPinAssertion):
         raise _ResolveReject(ERR_TARGET_CHANGED, "invalid_anomaly_binding")
     item = target.item
-    title, summary_md = _project_sanitized_presentation(item)
+    title, summary_md, source_label = _project_sanitized_presentation(item)
     actions = derive_anomaly_actions(
         conn, item, workflow_plan_digest=cls.workflow_plan_digest, schema_mode=target.schema_mode
     )
@@ -2298,7 +2327,7 @@ def _check_anomaly_click_binding_in_tx(
         title=title,
         summary_md=summary_md,
         severity=str(item["severity"]),
-        source_label=str(item["source_label"]),
+        source_label=source_label,
         created_at_us=int(item["created_at_us"]),
         updated_at_us=int(item["updated_at_us"]),
         actions=actions,
@@ -2339,6 +2368,16 @@ def _check_decision_click_binding_in_tx(
         or int(item[_COL_EXPECTED_LANE_SEQ]) != cmd.pins.expected_lane_seq
     ):
         raise _ResolveReject(ERR_STEP_SUPERSEDED, "decision_lane_seq_mismatch")
+    parsed_evidence = _safe_parse_json_object(item.get("evidence_json"))
+    parsed_actions = _safe_parse_json_list(str(act_row["actions_json"]))
+    if cmd.action_id != "reject" and (
+        parsed_evidence is None
+        or parsed_actions is None
+        or _stored_row_has_forbidden_text(item, parsed_evidence, parsed_actions)
+    ):
+        raise _ResolveReject(
+            ERR_INVALID_ACTION_FOR_REVISION, "decision_forbidden_unicode_reject_only"
+        )
     return recomputed_content
 
 

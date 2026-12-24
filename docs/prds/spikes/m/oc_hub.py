@@ -33,8 +33,8 @@ for _import_dir in (_SPIKE_M_DIR, _SPIKE_L_DIR, _REPO_ROOT):
 
 from oc_address import (  # noqa: E402
     AddressError,
-    has_forbidden_control_or_bidi,
     parse_local_target,
+    sanitise_free_text,
     validate_msg_kind,
     validate_thread_id,
 )
@@ -162,17 +162,15 @@ def _sanitize_reason_detail(raw: object, fallback: str = _DEFAULT_REFUSAL_REASON
     """Sanitize and UTF-8 byte-truncate an untrusted transport detail to <= MAX_REASON_BYTES."""
     if not isinstance(raw, str):
         return fallback
-    cleaned_chars = [
-        " " if ch in ("\r", "\n", "\t") else ch
-        for ch in raw
-        if ch in ("\r", "\n", "\t") or not has_forbidden_control_or_bidi(ch)
-    ]
-    compact = " ".join("".join(cleaned_chars).split())
+    spaced = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cleaned = sanitise_free_text(spaced, allow_newlines=False, replacement="")
+    compact = " ".join(cleaned.split())
     if not compact:
         return fallback
     encoded = compact.encode("utf-8")
     if len(encoded) > MAX_REASON_BYTES:
-        compact = encoded[:MAX_REASON_BYTES].decode("utf-8", errors="ignore").strip()
+        compact = encoded[:MAX_REASON_BYTES].decode("utf-8", errors="ignore")
+        compact = " ".join(sanitise_free_text(compact, allow_newlines=False, replacement="").split())
     if not compact:
         return fallback
     try:

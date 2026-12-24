@@ -637,6 +637,39 @@ class TestAddressAndContract(unittest.TestCase):
                 hub.close()
                 reg.close()
 
+    def test_free_text_validators_enforce_expanded_unicode_policy(self) -> None:
+        from oc_address import (
+            has_forbidden_control_or_bidi,
+            has_forbidden_free_text,
+            sanitise_free_text,
+        )
+        from oc_coord_contract import validate_reason_text
+
+        # Narrow identifier reject list stays narrow while free-text enforces expanded invisibles + joiners.
+        self.assertFalse(has_forbidden_control_or_bidi("\U000e0100"))
+        self.assertTrue(has_forbidden_free_text("\U000e0100"))
+        self.assertTrue(has_forbidden_free_text("\u2800"))
+        self.assertTrue(has_forbidden_free_text("\ufdd0"))
+        self.assertTrue(has_forbidden_free_text("a\u200db"))
+        self.assertTrue(has_forbidden_free_text("\U0001f3f3\ufe0f\u200da"))
+        self.assertFalse(has_forbidden_free_text("\U0001f3f3\ufe0f\u200d\U0001f308 می\u200cخواهم"))
+
+        for bad in ("x\U000e0100y", "x\u2800y", "x\ufdd0y", "a\u200db", "\U0001f3f3\ufe0f\u200da"):
+            with self.assertRaises(AddressError):
+                validate_reason_text(bad)
+            with self.assertRaises(AddressError):
+                validate_sandbox_rel_path(f"dir/{bad}")
+            with self.assertRaises(CoordValidationError):
+                validate_task_brief(bad)
+
+        good = "\U0001f3f3\ufe0f\u200d\U0001f308 می\u200cخواهم \u26a0\ufe0f"
+        self.assertEqual(validate_reason_text(good), good)
+        self.assertEqual(validate_task_brief(good), good)
+        self.assertEqual(validate_sandbox_rel_path(f"notes/{good}.md"), f"notes/{good}.md")
+        cleaned = sanitise_free_text("ok\U000e0100\u2800a\u200db \U0001f3f3\ufe0f\u200d\U0001f308", replacement="")
+        self.assertEqual(cleaned, "okab \U0001f3f3\ufe0f\u200d\U0001f308")
+        self.assertEqual(sanitise_free_text(cleaned, replacement=""), cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

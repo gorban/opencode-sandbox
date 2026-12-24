@@ -19,7 +19,7 @@ import threading
 import time
 from typing import IO, Literal, Protocol
 
-from oc_workflow.canonical import require_strict_int
+from oc_workflow.canonical import require_strict_int, sanitise_authored_text
 from oc_workflow.errors import (
     ERR_EMPTY_DIFF_NO_CHANGES,
     ERR_LANE_CONTAINER_CGROUP_NOT_QUIESCED,
@@ -266,13 +266,6 @@ _C1_INTRODUCERS: Mapping[int, int] = {
     0x9E: _ST_STR,
     0x9F: _ST_STR,
 }
-_ZERO_WIDTH_CODEPOINTS = frozenset({0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF})
-_BIDI_RANGES: tuple[tuple[int, int], ...] = (
-    (0x061C, 0x061C),
-    (0x200E, 0x200F),
-    (0x202A, 0x202E),
-    (0x2066, 0x2069),
-)
 _MCS_LEVEL_RE = re.compile(r"^s\d+(?::c\d+(?:[.,]c\d+)*)?\Z", re.ASCII)
 
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -2360,28 +2353,18 @@ def _strip_escape_sequences(text: str) -> str:
     return "".join(out)
 
 
-def _is_forbidden_output_char(ch: str) -> bool:
-    code = ord(ch)
-    if code == 0x7F or 0x80 <= code <= 0x9F or 0xD800 <= code <= 0xDFFF:
-        return True
-    if code < 0x20 and ch not in ("\n", "\t"):
-        return True
-    if code in _ZERO_WIDTH_CODEPOINTS:
-        return True
-    return any(lo <= code <= hi for lo, hi in _BIDI_RANGES)
-
-
 def _scrub_and_bound_output(stdout_b: bytes, stderr_b: bytes) -> str:
     combined = stdout_b + (b"\n" + stderr_b if stdout_b and stderr_b else stderr_b)
     text = combined.decode(_UTF8, errors="replace")
     stripped = _strip_escape_sequences(text)
-    cleaned = "".join(ch for ch in stripped if not _is_forbidden_output_char(ch))
+    cleaned = sanitise_authored_text(stripped, allow_newlines=True, replacement="")
     encoded = cleaned.encode(_UTF8)
     if len(encoded) <= MAX_VERIFY_OUTPUT_BYTES:
         return cleaned
     # cleaned is valid UTF-8, so the only invalid bytes after the cut are an incomplete final
-    # character, which "ignore" drops.
-    return encoded[:MAX_VERIFY_OUTPUT_BYTES].decode(_UTF8, errors="ignore")
+    # character, which "ignore" drops; re-sanitise so truncation cannot leave a dangling joiner.
+    truncated = encoded[:MAX_VERIFY_OUTPUT_BYTES].decode(_UTF8, errors="ignore")
+    return sanitise_authored_text(truncated, allow_newlines=True, replacement="")
 
 
 def _default_verify_runner(argv: tuple[str, ...], cwd: Path, timeout_s: int) -> tuple[int, bytes, bytes]:

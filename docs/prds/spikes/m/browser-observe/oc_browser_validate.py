@@ -15,7 +15,11 @@ import re
 import struct
 import zlib
 
-from oc_address import has_forbidden_control_or_bidi
+from oc_address import (
+    has_forbidden_control_or_bidi,
+    has_forbidden_free_text,
+    sanitise_free_text,
+)
 from oc_coord_contract import CoordValidationError
 
 from oc_browser_contract import (
@@ -384,7 +388,12 @@ def parse_and_classify_url(
         authority, reject_userinfo=reject_userinfo
     )
     ascii_host, host_kind, port = _parse_strict_host_port(hostport, scheme=scheme)
-    path_redacted, path_truncated = truncate_utf8_clean(raw_path or "/", MAX_PATH_BYTES)
+    raw_path = raw_path or "/"
+    if has_forbidden_free_text(raw_path, allow_newlines=False):
+        raise CoordValidationError(_ERR_URL_FORBIDDEN_CHARS)
+    path_redacted, path_truncated = truncate_utf8_clean(raw_path, MAX_PATH_BYTES)
+    if path_truncated:
+        path_redacted = sanitise_free_text(path_redacted, allow_newlines=False, replacement="")
     origin = _format_origin(scheme, ascii_host, host_kind, port)
     if len(f"{origin}{path_redacted}".encode(_UTF8)) > MAX_DISPLAY_URL_BYTES:
         raise CoordValidationError("display_url_exceeds_limit")
@@ -608,19 +617,20 @@ def _strip_terminal_escapes(text: str) -> tuple[str, bool]:
 
 
 def _filter_single_line_chars(text: str) -> tuple[str, bool]:
-    chars: list[str] = []
+    spaced_chars: list[str] = []
     scrubbed = False
     for ch in text:
         if ch.isspace():
             if ch != " ":
                 scrubbed = True
-            chars.append(" ")
+            spaced_chars.append(" ")
             continue
-        if has_forbidden_control_or_bidi(ch):
-            scrubbed = True
-            continue
-        chars.append(ch)
-    collapsed = " ".join("".join(chars).split())
+        spaced_chars.append(ch)
+    spaced = "".join(spaced_chars)
+    filtered = sanitise_free_text(spaced, allow_newlines=False, replacement="")
+    if filtered != spaced:
+        scrubbed = True
+    collapsed = " ".join(filtered.split())
     return collapsed, scrubbed
 
 
@@ -633,6 +643,11 @@ def scrub_page_title(raw_title: object, *, max_bytes: int = MAX_TITLE_BYTES) -> 
     no_esc, esc_scrubbed = _strip_terminal_escapes(prefix)
     cleaned, char_scrubbed = _filter_single_line_chars(no_esc)
     capped, cap_truncated = truncate_utf8_clean(cleaned, max_bytes)
+    if cap_truncated:
+        final = sanitise_free_text(capped, allow_newlines=False, replacement="")
+        if final != capped:
+            char_scrubbed = True
+        capped = final
     return ScrubbedTitle(
         text=capped,
         scrubbed=esc_scrubbed or char_scrubbed or truncated,
