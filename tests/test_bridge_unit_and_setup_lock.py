@@ -58,12 +58,21 @@ class BridgeRecordTest(unittest.TestCase):
 
         self.namespace['os'] = SimpleNamespace(path=SimpleNamespace(realpath=realpath), stat=self.drop_in_stat)
 
-    def check_unit(self, name, phase, raw):
+    def check_unit(self, name, phase, raw, *, units=None, caller_units=None,
+                   runner=None, caller_runner=None, sandbox=None, stage=None, caller_stage=None):
         output = StringIO()
         with redirect_stdout(output):
-            self.namespace['check_unit'](raw, name, str(self.units), str(self.units),
-                                         str(self.runner), str(self.sandbox), str(self.stage),
-                                         str(self.caller_stage), phase)
+            self.namespace['check_unit'](
+                raw, name,
+                str(self.units if units is None else units),
+                str(self.units if caller_units is None else caller_units),
+                str(self.runner if runner is None else runner),
+                str(self.runner if caller_runner is None else caller_runner),
+                str(self.sandbox if sandbox is None else sandbox),
+                str(self.stage if stage is None else stage),
+                str(self.caller_stage if caller_stage is None else caller_stage),
+                phase,
+            )
         return output.getvalue()
 
     def properties(self, name, **overrides):
@@ -122,6 +131,77 @@ class BridgeRecordTest(unittest.TestCase):
             self.drop_in_stat.return_value = SimpleNamespace(st_mode=mode, st_uid=owner)
             with self.subTest(mode=mode, owner=owner), self.assertRaisesRegex(ValueError, 'did not verify'):
                 self.check_unit('oc-bridge.service', 'existing', valid)
+
+    def test_service_accepts_linked_home_runner_and_rejects_foreign_or_sandbox_aliases(self):
+        real_home = self.root / 'var-home' / 'u'
+        sym_parent = self.root / 'home'
+        sym_parent.symlink_to(self.root / 'var-home')
+        sym_home = sym_parent / 'u'
+        real_units = real_home / '.config' / 'systemd' / 'user'
+        caller_units = sym_home / '.config' / 'systemd' / 'user'
+        real_bin = real_home / '.local' / 'bin'
+        real_stage = real_home / '.local' / 'share' / 'oc-sandbox' / 'bridge-stage'
+        real_sandbox = real_home / 'opencode-sandbox'
+        for directory in (real_units, real_bin, real_stage, real_sandbox):
+            directory.mkdir(parents=True)
+        real_runner = real_bin / 'oc-bridge'
+        real_runner.write_text('#!/usr/bin/python3\n', encoding='ascii')
+        caller_runner = sym_home / '.local' / 'bin' / 'oc-bridge'
+        caller_sandbox = sym_home / 'opencode-sandbox'
+
+        def make_service(exec_start, sandbox_env=real_sandbox):
+            return self.properties(
+                'oc-bridge.service',
+                FragmentPath=caller_units / 'oc-bridge.service',
+                TriggeredBy='oc-bridge.timer',
+                Type='oneshot',
+                ExecStart=exec_start,
+                Environment=shlex.join([f'OC_SB={sandbox_env}', f'OC_BRIDGE_STAGE={real_stage}']),
+            )
+
+        for observed_runner, sandbox_env in (
+            (caller_runner, real_sandbox),
+            (real_runner, real_sandbox),
+            (caller_runner, caller_sandbox),
+        ):
+            with self.subTest(observed_runner=observed_runner, sandbox_env=sandbox_env):
+                self.assertEqual(
+                    self.check_unit(
+                        'oc-bridge.service', 'replacement',
+                        make_service(command(str(observed_runner)), sandbox_env=sandbox_env),
+                        units=real_units, caller_units=caller_units,
+                        runner=real_runner, caller_runner=caller_runner,
+                        sandbox=caller_sandbox, stage=real_stage, caller_stage=real_stage,
+                    ),
+                    'LoadState=loaded\nActiveState=inactive\nJob=\n',
+                )
+
+        sandbox_link = real_sandbox / 'oc-bridge'
+        sandbox_link.symlink_to(real_runner)
+        other_dir = self.root / 'other-bin'
+        other_dir.mkdir()
+        same_name_other_dir = other_dir / 'oc-bridge'
+        same_name_other_dir.write_text('#!/usr/bin/python3\n', encoding='ascii')
+        foreign_runner = self.root / 'foreign' / 'other-runner'
+
+        mismatched_argv = (
+            '{ path=' + shlex.quote(str(caller_runner))
+            + ' ; argv[]=' + shlex.join([str(sandbox_link)]) + ' ; ignore_errors=no ; }'
+        )
+        for label, bad_exec in (
+            ('foreign runner', command(str(foreign_runner))),
+            ('same filename in another folder', command(str(same_name_other_dir))),
+            ('symlink inside sandbox to real runner (real path)', command(str(sandbox_link))),
+            ('symlink inside sandbox to real runner (linked home)', command(str(caller_sandbox / 'oc-bridge'))),
+            ('valid path with sandbox-linked argv[0]', mismatched_argv),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, 'did not verify'):
+                self.check_unit(
+                    'oc-bridge.service', 'existing', make_service(bad_exec),
+                    units=real_units, caller_units=caller_units,
+                    runner=real_runner, caller_runner=caller_runner,
+                    sandbox=caller_sandbox, stage=real_stage, caller_stage=real_stage,
+                )
 
     def test_timer_and_path_accept_existing_or_quiescent_valid_records(self):
         timer, legacy = 'oc-bridge.timer', 'oc-bridge.path'

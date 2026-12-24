@@ -33,6 +33,7 @@ ADDR_LOCK_PID=""
 ADDR_LOCK_OWNER_PID=""
 ADDR_LOCK_OWNER_START=""
 BIN="$HOME/.local/bin"
+BIN_SOURCE=$BIN
 UNITS="$HOME/.config/systemd/user"
 UNITS_SOURCE=$UNITS
 AGENT_IMG=oc-agent
@@ -2044,7 +2045,7 @@ bridge_unit_state() {
   fi
   helper=$(trusted_file "$SCRIPT_DIR/oc-bridge-unit.py") || return 1
   sc show --all --property="$fields" "$unit" |
-    host_python "$helper" unit "$unit" "$HOST_UNITS" "$UNITS_SOURCE" "$BIN/oc-bridge" "$SB" \
+    host_python "$helper" unit "$unit" "$HOST_UNITS" "$UNITS_SOURCE" "$BIN/oc-bridge" "$BIN_SOURCE/oc-bridge" "$SB" \
       "$HOST_BRIDGE_STAGE" "$BRIDGE_STAGE" "$phase"
 }
 stop_bridge() {
@@ -2767,7 +2768,7 @@ host_python -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null \
 bridge_service_file() {
   # The separate timer paces the bounded request batches.
   printf '[Unit]\nDescription=Restricted host bridge for the OpenCode sandbox\nStartLimitIntervalSec=0\n[Service]\nType=oneshot\n'
-  unit_env OC_SB "$SB"; unit_env OC_BRIDGE_STAGE "$HOST_BRIDGE_STAGE"
+  unit_env OC_SB "$sb_real"; unit_env OC_BRIDGE_STAGE "$HOST_BRIDGE_STAGE"
   unit_env OC_BRIDGE_SELINUX_LEVEL "$LEVEL"
   unit_env OC_CODE_BIN "$CODE_BIN"; unit_env OC_BCOMPARE_BIN "$BC_BIN"
   printf 'ExecStart=%%h/.local/bin/oc-bridge\n'
