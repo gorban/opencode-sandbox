@@ -3391,7 +3391,7 @@ with os.fdopen(3) as requests:
         py_stub_dir.mkdir(mode=0o700)
         py_wrapper = py_stub_dir / "python3"
         py_wrapper.write_text(
-            "#!/usr/bin/python3 -I\n"
+            "#!/usr/bin/python3 -IB\n"
             "import os, pwd, sys, types\n"
             "fake_dir = os.environ['SYNTHETIC_ACCT_HOME']\n"
             "orig_getpwuid = pwd.getpwuid\n"
@@ -3405,7 +3405,8 @@ with os.fdopen(3) as requests:
             encoding="utf-8",
         )
         py_wrapper.chmod(0o755)
-        patched_fn = fn_src.replace("/usr/bin/python3 -I -", f"{py_wrapper} -")
+        patched_fn = fn_src.replace("/usr/bin/python3 -IB -", f"{py_wrapper} -")
+        self.assertNotEqual(patched_fn, fn_src)
 
         def _run_detect(caller_home: Path, synthetic_acct: Path) -> subprocess.CompletedProcess:
             cmd = f"set -euo pipefail\ndie() {{ echo \"$*\" >&2; exit 2; }}\nPROVIDER_SET=0 UI_MODE_SET=0\n{patched_fn}\nif detect_managed_mode; then echo MANAGED; else echo LEGACY; fi\n"

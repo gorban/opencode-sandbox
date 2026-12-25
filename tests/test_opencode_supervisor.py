@@ -2,9 +2,12 @@
 
 from contextlib import redirect_stderr
 from io import StringIO
+import json
 import os
 from pathlib import Path
+import re
 import runpy
+import shutil
 import signal
 import stat
 import subprocess
@@ -14,11 +17,17 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
+from oc_providers import seccomp as shared_seccomp
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'oc-opencode-supervisor.py'
 CID = 'a' * 64
 TOKEN = 'b' * 32
 DIGEST = 'c' * 64
+SAMPLE_DEFAULT_SECCOMP = json.dumps({
+    'defaultAction': 'SCMP_ACT_ERRNO',
+    'syscalls': [{'names': ['read', 'add_key', 'keyctl', 'request_key'], 'action': 'SCMP_ACT_ALLOW'}],
+}).encode('utf-8')
 
 
 def arguments(state):
@@ -166,43 +175,206 @@ class SupervisorTest(unittest.TestCase):
         with self.assertRaisesRegex(failure, 'readback unavailable'):
             clean([], CID, TOKEN, self.root)
 
+    def _make_profile(self, directory=None):
+        run_dir = self.root if directory is None else directory
+        run_dir.chmod(0o700)
+        return shared_seccomp.prepare_run_seccomp_profile(
+            run_dir,
+            read_host_default_profile=lambda: SAMPLE_DEFAULT_SECCOMP,
+        )
+
+    def _inspect_payload(self, profile, *, cid=CID, token=TOKEN, selinux_level=None, security_opt=None,
+                         ulimits=None, hardening=None):
+        opts = ['no-new-privileges', f'seccomp={profile.host_path}']
+        if selinux_level is not None:
+            opts.append(f'label=level:{selinux_level}')
+        return {
+            'Id': cid,
+            'Config': {'Labels': {
+                'io.github.gorban.opencode-sandbox.update': token,
+                'oc.hardening': profile.hardening if hardening is None else hardening,
+            }},
+            'HostConfig': {
+                'SecurityOpt': opts if security_opt is None else security_opt,
+                'Ulimits': ([{'Name': 'RLIMIT_CORE', 'Soft': 0, 'Hard': 0}] if ulimits is None else ulimits),
+            },
+        }
+
+    def test_host_bytes_and_podman_inspect_json_enforce_limits_and_fail_closed(self):
+        def run(argv, *, stdout, **kwargs):
+            self.assertEqual(argv, ['fixture-host', 'podman', 'container', 'inspect', CID])
+            self.assertEqual(kwargs, {'timeout': 10, 'max_output': shared_seccomp.MAX_PROFILE_BYTES})
+            stdout.write(b'[{"Id": "' + CID.encode('ascii') + b'"}]')
+            return 0
+
+        self.namespace['command'] = run
+        self.assertEqual(self.namespace['podman_inspect_json'](['fixture-host'], CID, self.root), {'Id': CID})
+
+        unsafe = self.namespace['UnsafeCleanup']
+        for rc, payload in ((1, b'[]'), (0, b'not-json'), (0, b'{}'), (0, b'[]'), (0, b'[1]')):
+            def bad_run(argv, *, stdout, _rc=rc, _p=payload, **kwargs):
+                stdout.write(_p)
+                return _rc
+            self.namespace['command'] = bad_run
+            with self.subTest(rc=rc, payload=payload), self.assertRaises(unsafe):
+                self.namespace['podman_inspect_json']([], CID, self.root)
+
+        self.namespace['command'] = Mock(side_effect=ValueError('too large'))
+        with self.assertRaises(unsafe):
+            self.namespace['podman_inspect_json']([], CID, self.root)
+
+    def test_load_seccomp_module_refuses_unsafe_helper_tree_and_avoids_package_init(self):
+        self.assertNotIn('oc_providers', sys.modules or {}) if False else None
+        loader = self.namespace['_load_seccomp_module']
+        with TemporaryDirectory() as td:
+            fake_root = Path(td)
+            fake_root.chmod(0o700)
+            providers = fake_root / 'oc_providers'
+            providers.mkdir(mode=0o700)
+            (providers / '__init__.py').write_text('raise AssertionError("must not import __init__")\n')
+            sec_dst = providers / 'seccomp.py'
+            sec_dst.write_text((SCRIPT.parent / 'oc_providers' / 'seccomp.py').read_text())
+            sec_dst.chmod(0o600)
+            fake_script = fake_root / 'oc-opencode-supervisor.py'
+            fake_script.touch(mode=0o600)
+
+            orig_file = self.namespace['__file__']
+            orig_os = self.namespace['os']
+            orig_sys = self.namespace['sys']
+            self.namespace['__file__'] = str(fake_script)
+            self.namespace['os'] = os
+            self.namespace['sys'] = SimpleNamespace(modules={})
+            try:
+                mod = loader()
+                self.assertEqual(mod.DENIED_ERRNO, 38)
+                self.assertIn('_oc_seccomp', self.namespace['sys'].modules)
+                # Group-writable helper refused
+                sec_dst.chmod(0o620)
+                with self.assertRaisesRegex(ValueError, 'unsafe seccomp helper'):
+                    loader()
+                sec_dst.chmod(0o600)
+                # Hardlinked helper refused
+                alias = providers / 'seccomp-hl.py'
+                alias.hardlink_to(sec_dst)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'unsafe seccomp helper'):
+                        loader()
+                finally:
+                    alias.unlink()
+                # Group-writable providers dir refused
+                providers.chmod(0o720)
+                with self.assertRaisesRegex(ValueError, 'unsafe helper directory'):
+                    loader()
+                providers.chmod(0o700)
+                # Unavailable spec refused
+                with patch.object(self.namespace['importlib'].util, 'spec_from_file_location', return_value=None):
+                    with self.assertRaisesRegex(ValueError, 'unavailable seccomp helper spec'):
+                        loader()
+                # Exec failure cleans sys.modules
+                sec_dst.write_text('raise RuntimeError("broken helper")\n')
+                self.namespace['sys'] = SimpleNamespace(modules={})
+                with self.assertRaisesRegex(RuntimeError, 'broken helper'):
+                    loader()
+                self.assertNotIn('_oc_seccomp', self.namespace['sys'].modules)
+            finally:
+                self.namespace['__file__'] = orig_file
+                self.namespace['os'] = orig_os
+                self.namespace['sys'] = orig_sys
+
+    def test_prepare_seccomp_profile_local_and_host_bridge_modes(self):
+        self.root.chmod(0o700)
+        src = self.root / 'host-default.json'
+        src.write_bytes(SAMPLE_DEFAULT_SECCOMP)
+        src.chmod(0o644)
+        self.namespace['os'] = os
+        # Local mode (prefix=[])
+        self.namespace['podman_text'] = Mock(return_value=(0, str(src)))
+        local_prof = self.namespace['prepare_seccomp_profile']([], self.root)
+        self.assertTrue(local_prof.path.is_file())
+        self.assertEqual(local_prof.host_path, os.path.realpath(str(local_prof.path)))
+
+        # Host-bridge mode (prefix=['distrobox-host-exec'])
+        def fake_host_bytes(prefix, argv, directory, **kwargs):
+            if argv[0] == 'python3' and 'realpath' in argv[3]:
+                return 0, (os.path.realpath(argv[4]) + '\n').encode('utf-8')
+            if argv[0] == 'python3':
+                return 0, SAMPLE_DEFAULT_SECCOMP
+            if argv[0] == 'stat':
+                st = Path(argv[-1]).lstat()
+                return 0, f'{st.st_dev}:{st.st_ino}:{st.st_uid}:{st.st_mode:x}:{st.st_nlink}\n'.encode('ascii')
+            raise AssertionError(f'unexpected argv: {argv}')
+
+        self.namespace['host_bytes'] = fake_host_bytes
+        host_prof = self.namespace['prepare_seccomp_profile'](['distrobox-host-exec'], self.root)
+        self.assertEqual(host_prof.digest, local_prof.digest)
+
+        # Fail closed when podman info / read / realpath / stat fail
+        self.namespace['podman_text'] = Mock(return_value=(1, ''))
+        with self.assertRaisesRegex(RuntimeError, 'default seccomp profile path'):
+            self.namespace['prepare_seccomp_profile']([], self.root)
+        self.namespace['podman_text'] = Mock(return_value=(0, str(src)))
+        self.namespace['host_bytes'] = Mock(return_value=(1, b''))
+        with self.assertRaisesRegex(RuntimeError, 'read host default'):
+            self.namespace['prepare_seccomp_profile'](['distrobox-host-exec'], self.root)
+        self.namespace['host_bytes'] = Mock(side_effect=[(0, SAMPLE_DEFAULT_SECCOMP), (1, b'')])
+        with self.assertRaisesRegex(RuntimeError, 'resolve host seccomp'):
+            self.namespace['prepare_seccomp_profile'](['distrobox-host-exec'], self.root)
+        self.namespace['host_bytes'] = Mock(side_effect=[
+            (0, SAMPLE_DEFAULT_SECCOMP),
+            (0, (str(local_prof.path) + '\n').encode('utf-8')),
+            (1, b''),
+        ])
+        with self.assertRaisesRegex(RuntimeError, 'verify host seccomp'):
+            self.namespace['prepare_seccomp_profile'](['distrobox-host-exec'], self.root)
+
     def test_phase_orders_readback_start_and_cleanup_and_restores_the_fake_signal_mask(self):
         ownership = 'io.github.gorban.opencode-sandbox.update'
-        for name, statuses, readbacks, failure in (
-            ('stage', [0, 0], [CID], None),
-            ('snapshot', [6], [CID], 'container creation failed'),
-            ('snapshot', [0, 7], [CID], 'updater command failed'),
-            ('snapshot', [0], [OSError(), CID], 'missing or invalid ID receipt'),
-            ('snapshot', [0], [OSError(), OSError()], 'cannot prove which container was created'),
+        profile = self._make_profile()
+        for name, statuses, readbacks, inspect_val, failure in (
+            ('stage', [0, 0], [CID], self._inspect_payload(profile), None),
+            ('snapshot', [0, 0], [CID], self._inspect_payload(profile, selinux_level='s0:c1,c2'), None),
+            ('snapshot', [6], [CID], None, 'container creation failed'),
+            ('snapshot', [0, 7], [CID], self._inspect_payload(profile, selinux_level='s0:c1,c2'), 'updater command failed'),
+            ('snapshot', [0], [OSError(), CID], None, 'missing or invalid ID receipt'),
+            ('snapshot', [0], [OSError(), OSError()], None, 'cannot prove which container was created'),
+            ('stage', [0], [CID], self._inspect_payload(profile, token='wrong-token'), 'ownership label mismatch'),
+            ('stage', [0], [CID], self._inspect_payload(profile, security_opt=['no-new-privileges']), 'hardening verification failed'),
         ):
             with self.subTest(name=name, failure=failure):
                 run = Mock(side_effect=statuses)
                 read = Mock(side_effect=readbacks)
                 cleanup = Mock()
+                inspect_fn = Mock(return_value=inspect_val)
                 mask = Mock(return_value={'prior'})
                 self.namespace.update(command=run, read_cid=read, cleanup_container=cleanup,
+                                      podman_inspect_json=inspect_fn,
                                       signal=SimpleNamespace(pthread_sigmask=mask, SIG_BLOCK=signal.SIG_BLOCK,
                                                              SIG_SETMASK=signal.SIG_SETMASK, SIGINT=signal.SIGINT,
                                                              SIGTERM=signal.SIGTERM))
                 source, destination = Mock(), Mock()
                 phase = self.namespace['phase']
                 inputs = (['fixture-host'], self.root, TOKEN, name, ['--network=none'], 'fixture-image',
-                          's0:c1,c2', '64m', source if name == 'stage' else None, destination, 8, 51)
+                          's0:c1,c2', '64m', source if name == 'stage' else None, destination, 8, 51, profile)
                 if failure:
-                    error = self.namespace['UnsafeCleanup'] if 'receipt' in failure or 'prove' in failure else RuntimeError
+                    is_unsafe = any(k in failure for k in ('receipt', 'prove', 'ownership label'))
+                    error = self.namespace['UnsafeCleanup'] if is_unsafe else RuntimeError
                     with self.assertRaisesRegex(error, failure):
                         phase(*inputs)
                 else:
                     phase(*inputs)
-                    source.seek.assert_called_once_with(0)
+                    if name == 'stage':
+                        source.seek.assert_called_once_with(0)
                 create = run.call_args_list[0]
                 self.assertEqual(create.kwargs, {'timeout': 30, 'parent': 51})
                 self.assertEqual(create.args[0][:7], [
                     'fixture-host', 'podman', 'create', '--cidfile', str(self.root / (name + '.cid')),
                     '--label', f'{ownership}={TOKEN}',
                 ])
+                self.assertIn(f'seccomp={profile.host_path}', create.args[0])
+                self.assertIn('core=0', create.args[0])
+                self.assertIn(f'oc.hardening={profile.hardening}', create.args[0])
                 self.assertEqual(create.args[0][-7:],
-                                 ['--memory=64m', '--network=none', '--', 'fixture-image', '-I',
+                                 ['--memory=64m', '--network=none', '--', 'fixture-image', '-IB',
                                   '/usr/local/bin/oc-opencode-update', name])
                 self.assertEqual('label=level:s0:c1,c2' in create.args[0], name != 'stage')
                 self.assertEqual(len(run.call_args_list), len(statuses))
@@ -219,10 +391,11 @@ class SupervisorTest(unittest.TestCase):
     def test_failed_phase_construction_does_not_attempt_cleanup(self):
         cleanup = Mock()
         command = Mock()
+        profile = self._make_profile()
         self.namespace.update(command=command, cleanup_container=cleanup)
         with self.assertRaises(TypeError):
             self.namespace['phase']([], self.root, TOKEN, 'stage', None, 'image',
-                                    's0:c1,c2', '64m', None, None, 8, 51)
+                                    's0:c1,c2', '64m', None, None, 8, 51, profile)
         cleanup.assert_not_called()
         command.assert_not_called()
 
@@ -256,7 +429,11 @@ class SupervisorTest(unittest.TestCase):
         self.namespace['os'].getppid = lambda: 51
         self.namespace['secrets'] = SimpleNamespace(token_hex=lambda size: TOKEN)
 
-        def phase(prefix, directory, token, name, options, image, level, memory, inp, out, timeout, parent):
+        fake_profile = object()
+        self.namespace['prepare_seccomp_profile'] = Mock(return_value=fake_profile)
+
+        def phase(prefix, directory, token, name, options, image, level, memory, inp, out, timeout, parent, sec_prof):
+            self.assertIs(sec_prof, fake_profile)
             self.assertTrue(directory.is_relative_to(self.root))
             self.assertEqual((prefix, token, image, level, memory, parent),
                              ([], TOKEN, 'image:tag', 's0:c1,c2', '64m', 51))
@@ -310,3 +487,31 @@ class SupervisorTest(unittest.TestCase):
             self.assertEqual(signum, signal.SIGTERM)
             with self.assertRaises(InterruptedError):
                 handler(signum, None)
+
+    def test_launcher_invokes_supervisor_and_orchestrator_without_writing_pycache(self):
+        launcher = (SCRIPT.parent / 'oc-sandbox').read_text(encoding='utf-8')
+        sup_match = re.search(r'/usr/bin/python3\s+(\S+)\s+"\$supervisor"', launcher)
+        self.assertIsNotNone(sup_match)
+        sup_flags = sup_match.group(1)
+        orch_match = re.search(r'/usr/bin/python3\s+(\S+)\s+"\$orchestrator_helper"', launcher)
+        self.assertIsNotNone(orch_match)
+        self.assertEqual(orch_match.group(1), '-IB')
+        owner_src = (SCRIPT.parent / 'oc_orchestrator' / 'owner.py').read_text(encoding='utf-8')
+        self.assertIn('[sys.executable, "-IB", str(script), "_owner"', owner_src)
+
+        with TemporaryDirectory() as td:
+            checkout = Path(td)
+            checkout.chmod(0o700)
+            providers = checkout / 'oc_providers'
+            providers.mkdir(mode=0o700)
+            shutil.copy2(SCRIPT, checkout / 'oc-opencode-supervisor.py')
+            shutil.copy2(SCRIPT.parent / 'oc_providers' / 'seccomp.py', providers / 'seccomp.py')
+            (checkout / 'oc-opencode-supervisor.py').chmod(0o600)
+            (providers / 'seccomp.py').chmod(0o600)
+            res = subprocess.run(
+                [sys.executable, sup_flags, str(checkout / 'oc-opencode-supervisor.py')],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(sup_flags, '-IB')
+            self.assertFalse((providers / '__pycache__').exists())

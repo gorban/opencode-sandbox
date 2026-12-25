@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shlex
 import shutil
 import signal
 import stat
@@ -2635,8 +2636,23 @@ class GoogleCliEntryInProcessTests(unittest.TestCase):
 
         cache = nested / "__pycache__"
         cache.mkdir(mode=0o700)
-        with self.assertRaisesRegex(ValueError, "cache directory"):
+        with self.assertRaisesRegex(cli_entry.UnverifiedCacheError, "cache directory") as raised:
             cli_entry.verify_package(pkg)
+        self.assertEqual(raised.exception.cache_dir, cache)
+
+        err_buf = StringIO()
+        with patch.object(cli_entry, "load_cli", side_effect=cli_entry.UnverifiedCacheError(cache)):
+            rc = cli_entry.run(["local", "status"], stdout=StringIO(), stderr=err_buf)
+        self.assertEqual(rc, 1)
+        self.assertIn(f"rm -r -- {shlex.quote(str(cache))}", err_buf.getvalue())
+        self.assertNotIn("rm -rf", err_buf.getvalue())
+        self.assertTrue(cache.is_dir())
+
+        err_fb = StringIO()
+        with patch.object(cli_entry, "load_cli", side_effect=cli_entry.UnverifiedCacheError(Path("/bad\x9b/__pycache__"))):
+            rc_fb = cli_entry.run(["local", "status"], stdout=StringIO(), stderr=err_fb)
+        self.assertEqual(rc_fb, 1)
+        self.assertIn("trusted workstation command unavailable", err_fb.getvalue())
         cache.rmdir()
 
         non_py = nested / "notes.txt"

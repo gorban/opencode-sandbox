@@ -61,7 +61,7 @@ def _wait_for_proof(command, *, root, env):
 def _capture_sources(root, driver):
     """Capture candidate data without importing or executing it."""
     files = [driver, root / "oc-openai.py"]
-    for directory in (root / "oc_openai", root / "oc_openai/managed"):
+    for directory in (root / "oc_openai", root / "oc_openai/managed", root / "oc_providers"):
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
             raise ValueError("untrusted proof package directory")

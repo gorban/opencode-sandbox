@@ -461,6 +461,7 @@ PYTHON_FILES = (
     'oc_providers/registry.py',
     'oc_providers/relay_launch_identity.py',
     'oc_providers/relay_launch_observation.py',
+    'oc_providers/seccomp.py',
     'oc_providers/standing_approval.py',
     'oc_providers/standing_policy.py',
     'oc_providers/standing_policy_fs.py',

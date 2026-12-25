@@ -84,7 +84,8 @@ class OpenAIProofHarnessTests(unittest.TestCase):
 
     def test_recovery_requires_digest_then_uses_a_source_only_snapshot(self):
         helpers = runpy.run_path(str(HARNESS.with_name("openai_driver.py")))
-        digest, _ = harness._capture_sources(ROOT, HARNESS.with_name("openai_driver.py"))
+        digest, captured = harness._capture_sources(ROOT, HARNESS.with_name("openai_driver.py"))
+        self.assertIn(Path("oc_providers/seccomp.py"), captured)
         with patch.object(harness, "_wait_for_proof") as launch:
             with self.assertRaisesRegex(ValueError, "does not match reviewed source"):
                 harness._run_driver(ROOT, ROOT, recovery_source="0" * 64)
@@ -108,6 +109,7 @@ class OpenAIProofHarnessTests(unittest.TestCase):
             marker = root / "driver-executed"
             (root / "oc-openai.py").touch()
             (root / "oc_openai/managed").mkdir(parents=True)
+            (root / "oc_providers").mkdir()
             driver = root / "tests/e2e/live/openai_driver.py"
             driver.parent.mkdir(parents=True)
             driver.write_text(

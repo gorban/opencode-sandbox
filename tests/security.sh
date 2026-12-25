@@ -359,8 +359,8 @@ cat > "$T/host-python-audit.py" <<'PYCODE'
 import re, sys
 
 INTERPRETER = "/usr/bin/python3"
-# Only these spellings count as isolated. A grouped option such as -cI is not: -c takes the rest.
-ISOLATED = r"(?:-I|-IB)"
+# Only -IB counts as isolated without writing bytecode into the checkout.
+ISOLATED = r"-IB"
 DISPATCH = '"$HOST_DISPATCH"'
 BINDING = "readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec"
 DISPATCH_PATH = "PATH=/usr/bin:/bin"
@@ -531,21 +531,27 @@ audit_fixture() {  # name, expected status; the fixture text is on stdin
 }
 audit_fixture accepted-forms 0 <<'EOF'
 readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec
-/usr/bin/python3 -I -c 'pass'
+/usr/bin/python3 -IB -c 'pass'
 exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /usr/bin/python3 -IB "$helper" "$@"
 host_python() {
   if (( ${#H[@]} )); then
-    PATH=/usr/bin:/bin "$HOST_DISPATCH" /usr/bin/python3 -I "$@"
+    PATH=/usr/bin:/bin "$HOST_DISPATCH" /usr/bin/python3 -IB "$@"
   else
-    /usr/bin/python3 -I "$@"
+    /usr/bin/python3 -IB "$@"
   fi
 }
-value=$(/usr/bin/python3 -I -c 'pass')
+value=$(/usr/bin/python3 -IB -c 'pass')
 safe_run --entrypoint python3 "$AGENT_IMG" \
-  -I -c "$PROGRAM"
-ENTRYPOINT ["python3", "-I", "/usr/local/bin/tool"]
+  -IB -c "$PROGRAM"
+ENTRYPOINT ["python3", "-IB", "/usr/local/bin/tool"]
 RUN apk add --no-cache git python3 py3-pip
 FROM docker.io/library/python:3.12-alpine
+EOF
+audit_fixture inline-missing-no-bytecode 1 <<'EOF'
+/usr/bin/python3 -I -c 'pass'
+EOF
+audit_fixture script-missing-no-bytecode 1 <<'EOF'
+/usr/bin/python3 -I "$helper"
 EOF
 audit_fixture inline-through-path 1 <<'EOF'
 python3 -I -c 'pass'
@@ -652,14 +658,14 @@ check "bridge probe uses the system interpreter, not PATH" \
   bash -c '[[ $1 == 0 && ! -e $2 && ! -e $3 ]]' _ "$rc" "$T/probe-canary" "$T/probe-dispatched"
 rc=$(host_python_rc distrobox probe)
 check "bridge probe reaches the host through HOST_DISPATCH with a fixed search path" \
-  bash -c '[[ $1 == 0 && ! -e $2 && $(cat "$3" 2>/dev/null) == "/usr/bin:/bin|/usr/bin/python3 -I -c "* ]]' \
+  bash -c '[[ $1 == 0 && ! -e $2 && $(cat "$3" 2>/dev/null) == "/usr/bin:/bin|/usr/bin/python3 -IB -c "* ]]' \
   _ "$rc" "$T/probe-canary" "$T/probe-dispatched"
 rc=$(host_python_rc local state)
 check "host-state validation uses the system interpreter, not PATH" \
   bash -c '[[ $1 == 0 && ! -e $2 && ! -e $3 ]]' _ "$rc" "$T/probe-canary" "$T/probe-dispatched"
 rc=$(host_python_rc distrobox state)
 check "host-state validation reaches the host through HOST_DISPATCH with a fixed search path" \
-  bash -c '[[ $1 == 0 && ! -e $2 && $(cat "$3" 2>/dev/null) == "/usr/bin:/bin|/usr/bin/python3 -I - host "* ]]' \
+  bash -c '[[ $1 == 0 && ! -e $2 && $(cat "$3" 2>/dev/null) == "/usr/bin:/bin|/usr/bin/python3 -IB - host "* ]]' \
   _ "$rc" "$T/probe-canary" "$T/probe-dispatched"
 check "HOST_DISPATCH is the installed distrobox dispatcher" \
   grep -qx 'readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec' "$SCRIPT"

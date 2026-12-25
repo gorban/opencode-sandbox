@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shlex
 import signal
 import socket
 import struct
@@ -669,7 +670,7 @@ class TestDnsServersAndSelfCheck(unittest.TestCase):
                 euid=uid,
                 cgroup=f"0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/oc-dns.service",
                 exe=real_py,
-                cmdline=[oc_dns.PYTHON_BIN, "-I", str(bin_p)],
+                cmdline=[oc_dns.PYTHON_BIN, "-IB", str(bin_p)],
             )
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(sock_path))
@@ -705,12 +706,12 @@ class TestDnsServersAndSelfCheck(unittest.TestCase):
                 with self.assertRaises(oc_dns.RouteTransactionError):
                     oc_dns._verify_selfcheck_responder_proc(1, cfg)
                 bad_proc = root / "bad_proc"
-                _make_fake_proc(bad_proc, self_pid, euid=uid, cgroup="0::/bad.service", exe=real_py, cmdline=[oc_dns.PYTHON_BIN, "-I", str(bin_p)])
+                _make_fake_proc(bad_proc, self_pid, euid=uid, cgroup="0::/bad.service", exe=real_py, cmdline=[oc_dns.PYTHON_BIN, "-IB", str(bin_p)])
                 bad_cfg1 = oc_dns.UserVerifyConfig(uid, home, sb, run_root, bad_proc)
                 with self.assertRaises(oc_dns.RouteTransactionError):
                     oc_dns._verify_selfcheck_responder_proc(self_pid, bad_cfg1)
                 bad_proc2 = root / "bad_proc2"
-                _make_fake_proc(bad_proc2, self_pid, euid=uid, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe="/bin/sh", cmdline=[oc_dns.PYTHON_BIN, "-I", str(bin_p)])
+                _make_fake_proc(bad_proc2, self_pid, euid=uid, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe="/bin/sh", cmdline=[oc_dns.PYTHON_BIN, "-IB", str(bin_p)])
                 bad_cfg2 = oc_dns.UserVerifyConfig(uid, home, sb, run_root, bad_proc2)
                 with self.assertRaises(oc_dns.RouteTransactionError):
                     oc_dns._verify_selfcheck_responder_proc(self_pid, bad_cfg2)
@@ -1607,7 +1608,7 @@ class TestDnsRouteHelper(unittest.TestCase):
 
             # verify_responder_pid (fresh + cache hit + all failure paths)
             rproc = root / "rproc"
-            _make_fake_proc(rproc, pid, euid=uid, cgroup=f"0::/user@{uid}.service/app.slice/oc-dns.service", exe=real_py, cmdline=[oc_dns_route.PYTHON_BIN, "-I", str(script)])
+            _make_fake_proc(rproc, pid, euid=uid, cgroup=f"0::/user@{uid}.service/app.slice/oc-dns.service", exe=real_py, cmdline=[oc_dns_route.PYTHON_BIN, "-IB", str(script)])
             cfg = oc_dns_route.RouteConfig(owner_uid=uid, proc_root=rproc, owner_home=home)
             c1 = oc_dns_route.verify_responder_pid(pid, uid, cfg)
             c2 = oc_dns_route.verify_responder_pid(pid, uid, cfg, cache=c1)
@@ -1621,12 +1622,12 @@ class TestDnsRouteHelper(unittest.TestCase):
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
                 oc_dns_route.verify_responder_pid(pid, uid, cfg, python_exe_uid=99999)
             rproc_euid = root / "rproc_euid"
-            _make_fake_proc(rproc_euid, pid, euid=uid + 1, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe=real_py, cmdline=[oc_dns_route.PYTHON_BIN, "-I", str(script)])
+            _make_fake_proc(rproc_euid, pid, euid=uid + 1, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe=real_py, cmdline=[oc_dns_route.PYTHON_BIN, "-IB", str(script)])
             cfg_euid = oc_dns_route.RouteConfig(owner_uid=uid, proc_root=rproc_euid, owner_home=home)
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
                 oc_dns_route.verify_responder_pid(pid, uid, cfg_euid)
             rproc_cg = root / "rproc_cg"
-            _make_fake_proc(rproc_cg, pid, euid=uid, cgroup="0::/bad.service", exe=real_py, cmdline=[oc_dns_route.PYTHON_BIN, "-I", str(script)])
+            _make_fake_proc(rproc_cg, pid, euid=uid, cgroup="0::/bad.service", exe=real_py, cmdline=[oc_dns_route.PYTHON_BIN, "-IB", str(script)])
             cfg_cg = oc_dns_route.RouteConfig(owner_uid=uid, proc_root=rproc_cg, owner_home=home)
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
                 oc_dns_route.verify_responder_pid(pid, uid, cfg_cg)
@@ -1723,7 +1724,7 @@ class TestDnsRouteHelper(unittest.TestCase):
             sock_path = sub / "oc-dns.sock"
             proc_root = root / "proc"
             real_py = os.path.realpath(oc_dns_route.PYTHON_BIN)
-            _make_fake_proc(proc_root, pid, euid=uid, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe=real_py, cmdline=[oc_dns_route.PYTHON_BIN, "-I", str(script)])
+            _make_fake_proc(proc_root, pid, euid=uid, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe=real_py, cmdline=[oc_dns_route.PYTHON_BIN, "-IB", str(script)])
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(sock_path))
             os.chmod(sock_path, 0o600)
@@ -1836,7 +1837,7 @@ class TestDnsRouteHelper(unittest.TestCase):
                     (svc_proc / str(pid) / "cgroup").write_text(f"0::/user@{uid}.service/oc-dns.service\n")
                     (svc_proc / str(pid) / "exe").unlink()
                     os.symlink(real_py, svc_proc / str(pid) / "exe")
-                    (svc_proc / str(pid) / "cmdline").write_bytes(f"{oc_dns_route.PYTHON_BIN}\x00-I\x00{script}\x00".encode())
+                    (svc_proc / str(pid) / "cmdline").write_bytes(f"{oc_dns_route.PYTHON_BIN}\x00-IB\x00{script}\x00".encode())
                     return res
 
                 with mock.patch.object(oc_dns_route, "verify_user_manager", side_effect=_vum_and_switch):
@@ -2450,7 +2451,7 @@ class TestDnsHardeningRegressions(unittest.TestCase):
                 euid=uid,
                 cgroup=f"0::/user@{uid}.service/app.slice/oc-dns.service",
                 exe=str(real_py),
-                cmdline=[oc_dns.PYTHON_BIN, "-I", str(alias_script)],
+                cmdline=[oc_dns.PYTHON_BIN, "-IB", str(alias_script)],
             )
             orig_lstat = os.lstat
 
@@ -2494,7 +2495,7 @@ class TestDnsHardeningRegressions(unittest.TestCase):
                 oc_dns_route.verify_responder_pid(pid, uid, cfg_rt_bad)
             # Non-existent script path in cmdline[2] rejected cleanly in both modules
             (ostree_proc / str(pid) / "cmdline").write_bytes(
-                b"\x00".join(p.encode("utf-8") for p in (oc_dns.PYTHON_BIN, "-I", str(root / "missing" / "oc-dns")))
+                b"\x00".join(p.encode("utf-8") for p in (oc_dns.PYTHON_BIN, "-IB", str(root / "missing" / "oc-dns")))
                 + b"\x00"
             )
             with self.assertRaises(oc_dns.RouteTransactionError):
@@ -2505,7 +2506,7 @@ class TestDnsHardeningRegressions(unittest.TestCase):
             other_script = var_user / ".local" / "bin" / "other"
             other_script.write_bytes(b"#!/bin/sh\n")
             (ostree_proc / str(pid) / "cmdline").write_bytes(
-                b"\x00".join(p.encode("utf-8") for p in (oc_dns.PYTHON_BIN, "-I", str(other_script))) + b"\x00"
+                b"\x00".join(p.encode("utf-8") for p in (oc_dns.PYTHON_BIN, "-IB", str(other_script))) + b"\x00"
             )
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
                 oc_dns_route.verify_responder_pid(pid, uid, cfg_rt_bad)
@@ -2668,7 +2669,7 @@ class TestDnsHardeningRegressions(unittest.TestCase):
             "owned_hashes": {"nm_conf": [], "helper": [], "unit": []},
         }).encode("utf-8")
         proc_apply = subprocess.run(
-            [sys.executable, "-I", script, oc_dns._CMD_PRIV_APPLY],
+            [sys.executable, "-IB", script, oc_dns._CMD_PRIV_APPLY],
             input=evil_apply_json,
             capture_output=True,
             timeout=10,
@@ -2681,7 +2682,7 @@ class TestDnsHardeningRegressions(unittest.TestCase):
             "removals": [{"path": "/etc/shadow", "owned_hashes": ["a" * 64]}]
         }).encode("utf-8")
         proc_td = subprocess.run(
-            [sys.executable, "-I", script, oc_dns._CMD_PRIV_TEARDOWN],
+            [sys.executable, "-IB", script, oc_dns._CMD_PRIV_TEARDOWN],
             input=evil_td_json,
             capture_output=True,
             timeout=10,
@@ -3739,6 +3740,104 @@ class TestDnsHardeningRegressions(unittest.TestCase):
             self.assertFalse(oc_dns.reconcile_failed_transaction(rec_p, bak_d, update_pend, sb, runner=oserr_runner))
             self.assertTrue(rec_p.is_file())
             self.assertTrue((bak_d / "helper").is_file())
+
+    def test_rendered_user_service_unit_execstart_passes_both_responder_verifiers(self) -> None:
+        """ExecStart parsed from render_user_service_unit() must pass both oc_dns and oc_dns_route checks."""
+        unit_text = oc_dns.render_user_service_unit()
+        exec_lines = [
+            line.removeprefix("ExecStart=")
+            for line in unit_text.splitlines()
+            if line.startswith("ExecStart=")
+        ]
+        self.assertEqual(len(exec_lines), 1, unit_text)
+
+        uid = os.getuid()
+        real_py = os.path.realpath(oc_dns.PYTHON_BIN)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            sb = home / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            src = Path(oc_dns.__file__).resolve()
+            oc_dns.install_user_units(home, sb, src)
+
+            rendered_cmdline = shlex.split(exec_lines[0].replace("%h", str(home)))
+            pid = os.getpid()
+            proc_root = root / "proc"
+            _make_fake_proc(
+                proc_root,
+                pid,
+                euid=uid,
+                cgroup=f"0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/oc-dns.service",
+                exe=real_py,
+                cmdline=rendered_cmdline,
+            )
+            dns_cfg = oc_dns.UserVerifyConfig(uid, home, sb, root / "run", proc_root)
+            with self.subTest(verifier="oc_dns"):
+                oc_dns._verify_selfcheck_responder_proc(pid, dns_cfg)
+
+            route_cfg = oc_dns_route.RouteConfig(owner_uid=uid, proc_root=proc_root, owner_home=home)
+            with self.subTest(verifier="oc_dns_route"):
+                cached = oc_dns_route.verify_responder_pid(pid, uid, route_cfg)
+                os.close(cached.pidfd)
+
+            bin_p = home / ".local" / "bin" / "oc-dns"
+            # Exact legacy [PYTHON_BIN, "-I", <expected script>] is still refused, with a restart hint.
+            (proc_root / str(pid) / "cmdline").write_bytes(
+                b"\x00".join(p.encode("utf-8") for p in (oc_dns.PYTHON_BIN, "-I", str(bin_p))) + b"\x00"
+            )
+            with self.subTest(legacy_hint="oc_dns"):
+                with self.assertRaises(oc_dns.RouteTransactionError) as dns_exc:
+                    oc_dns._verify_selfcheck_responder_proc(pid, dns_cfg)
+                self.assertIn("systemctl --user restart oc-dns.service", str(dns_exc.exception))
+            with self.subTest(legacy_hint="oc_dns_route"):
+                with self.assertRaises(oc_dns_route.UpstreamAuthError) as rt_exc:
+                    oc_dns_route.verify_responder_pid(pid, uid, route_cfg)
+                self.assertIn("systemctl --user restart oc-dns.service", str(rt_exc.exception))
+
+            # Wrong script even with "-I", or any non-exact flag/arg shape, is refused WITHOUT restart hint.
+            other_script = home / ".local" / "bin" / "other-dns"
+            other_script.write_bytes(b"#!/usr/bin/env python3\n")
+            other_script.chmod(0o755)
+            for bad_cmdline in (
+                [oc_dns.PYTHON_BIN, "-I", str(other_script)],
+                ["/usr/bin/env", "-IB", str(bin_p)],
+                [oc_dns.PYTHON_BIN, "-B", str(bin_p)],
+                [oc_dns.PYTHON_BIN, "-IBx", str(bin_p)],
+                [oc_dns.PYTHON_BIN, "-I", "-B", str(bin_p)],
+                [oc_dns.PYTHON_BIN, "-IB", str(bin_p), "--extra"],
+            ):
+                with self.subTest(bad_cmdline=bad_cmdline):
+                    (proc_root / str(pid) / "cmdline").write_bytes(
+                        b"\x00".join(p.encode("utf-8") for p in bad_cmdline) + b"\x00"
+                    )
+                    with self.assertRaises(oc_dns.RouteTransactionError) as dns_bad:
+                        oc_dns._verify_selfcheck_responder_proc(pid, dns_cfg)
+                    self.assertNotIn("systemctl --user restart", str(dns_bad.exception))
+                    with self.assertRaises(oc_dns_route.UpstreamAuthError) as rt_bad:
+                        oc_dns_route.verify_responder_pid(pid, uid, route_cfg)
+                    self.assertNotIn("systemctl --user restart", str(rt_bad.exception))
+
+    def test_run_elevated_python_passes_IB_flag(self) -> None:
+        """Privileged oc_dns helper runs as root must pass -IB so root never writes __pycache__."""
+        seen: list[list[str]] = []
+
+        def capture(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            del kwargs
+            seen.append(list(argv))
+            return _cp()
+
+        script = Path(oc_dns.__file__).resolve()
+        oc_dns._run_elevated_python("apply", {"ok": True}, runner=capture, elevator=[oc_dns.PKEXEC_BIN], script_path=script)
+        oc_dns._run_elevated_python("teardown", {"ok": True}, runner=capture, elevator=[oc_dns.SUDO_BIN], script_path=script)
+        self.assertEqual(
+            seen,
+            [
+                [oc_dns.PKEXEC_BIN, oc_dns.PYTHON_BIN, "-IB", str(script), oc_dns._CMD_PRIV_APPLY],
+                [oc_dns.SUDO_BIN, oc_dns.PYTHON_BIN, "-IB", str(script), oc_dns._CMD_PRIV_TEARDOWN],
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -14,6 +14,14 @@ import subprocess
 import tempfile
 import time
 
+from oc_providers.seccomp import (
+    HOST_READ_DEFAULT_PROFILE_PY,
+    PreparedSeccompProfile,
+    SeccompProfileError,
+    container_hardening_args,
+    prepare_run_seccomp_profile,
+    verify_container_hardening,
+)
 from .relay import Lease, PROOF_SIZE, grant_record, take_fence
 
 
@@ -217,6 +225,36 @@ def check_scratch_location(path: Path) -> None:
         raise JobRuntimeError("Run directory is within sandbox or production state")
 
 
+def prepare_seccomp_profile(root: Path) -> PreparedSeccompProfile:
+    try:
+        source_path = podman(
+            "info", "--format", "{{.Host.Security.SECCOMPProfilePath}}",
+        ).stdout.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise JobRuntimeError("Invalid host default seccomp profile path") from None
+    if not source_path.startswith("/"):
+        raise JobRuntimeError("Invalid host default seccomp profile path")
+
+    def read_default() -> bytes:
+        return host_output("python3", "-IB", "-c", HOST_READ_DEFAULT_PROFILE_PY, source_path)
+
+    def resolve_host(local_path: Path) -> str:
+        return host_output("realpath", "--", str(local_path)).decode("utf-8").strip()
+
+    def read_host_identity(host_path: str) -> str:
+        return host_output("stat", "-c", "%d:%i:%u:%f:%h", "--", host_path).decode("ascii").strip()
+
+    try:
+        return prepare_run_seccomp_profile(
+            root,
+            read_host_default_profile=read_default,
+            resolve_host_path=resolve_host,
+            read_host_file_identity=read_host_identity,
+        )
+    except (OSError, SeccompProfileError, UnicodeDecodeError):
+        raise JobRuntimeError("Unsafe managed seccomp profile") from None
+
+
 def check_host() -> None:
     try:
         source = host_output("cat", str(SELINUX_ENFORCE))
@@ -354,6 +392,7 @@ class Job:
         self.held_fence: int | None = None
         self.lifetime: int | None = None
         self.workspace_fd: int | None = None
+        self.seccomp_profile: PreparedSeccompProfile | None = None
 
     def _receipt_bytes(self) -> bytes:
         payload = {
@@ -437,6 +476,7 @@ class Job:
             destination = self.root / "source" / filename
             shutil.copyfile(Path(__file__).with_name(filename), destination)
             destination.chmod(0o600)
+        self.seccomp_profile = prepare_seccomp_profile(self.root)
         self._write_receipt()
 
     def _check_bridge(self, info: os.stat_result) -> None:
@@ -456,11 +496,18 @@ class Job:
         command: list[str],
         workdir: str,
     ) -> None:
+        if self.seccomp_profile is None:
+            raise JobRuntimeError("Missing managed seccomp profile")
+        try:
+            hardening = container_hardening_args(self.seccomp_profile)
+        except (OSError, SeccompProfileError):
+            raise JobRuntimeError("Unsafe managed seccomp profile") from None
         memory = f"{MEMORY_LIMITS[role]}b"
         args = ["create", "--pull=never", "--network", mode,
                 "--name", self.names[role], "--label", f"{LABEL}={self.run_label}",
                 "--label", f"{ROLE_LABEL}={role}", "--http-proxy=false",
                 "--user=0:0", "--cap-drop=all", "--security-opt=no-new-privileges",
+                *hardening,
                 "--read-only", "--read-only-tmpfs=false", "--image-volume=ignore",
                 "--log-driver=none", "--restart=no", "--pids-limit=192", "--ipc=private",
                 "--pid=private",
@@ -521,6 +568,12 @@ class Job:
         host = details["HostConfig"]
         network = details["NetworkSettings"]
         config = details["Config"]
+        try:
+            if self.seccomp_profile is None:
+                raise SeccompProfileError("missing profile")
+            verify_container_hardening(details, self.seccomp_profile, expected_selinux_level=None)
+        except (OSError, SeccompProfileError):
+            raise JobRuntimeError(f"Unexpected {role} isolation settings") from None
         if (
             details.get("Image", "").removeprefix(SHA256_PREFIX) != self.images[role]
             or host.get("NetworkMode") != mode
@@ -543,7 +596,6 @@ class Job:
             or host.get("Devices")
             or host.get("CapAdd")
             or details.get("EffectiveCaps")
-            or host.get("SecurityOpt") != ["no-new-privileges"]
             or host.get("Memory") != MEMORY_LIMITS[role]
             or host.get("MemorySwap") != MEMORY_LIMITS[role]
             or host.get("CgroupMode") != "private"

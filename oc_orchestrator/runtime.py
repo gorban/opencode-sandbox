@@ -13,6 +13,14 @@ import subprocess
 import tempfile
 import time
 
+from oc_providers.seccomp import (
+    HOST_READ_DEFAULT_PROFILE_PY,
+    SeccompProfileError,
+    container_hardening_args,
+    prepare_run_seccomp_profile,
+    read_checked_source_file,
+    verify_container_hardening,
+)
 from .capture import CaptureError, capture
 from .protocol import MODEL, PORT, PROMPT, RecordingFake, bad_constant, unique
 
@@ -145,12 +153,45 @@ def config():
                    "input": ["text"], "output": ["text"]}, "limit": {"context": 65536, "output": 2048}}}}}}
 
 
+def prepare_seccomp_profile(root):
+    try:
+        source_path = podman("info", "--format", "{{.Host.Security.SECCOMPProfilePath}}").stdout.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise Failure("invalid host default seccomp profile path") from None
+    if not source_path.startswith("/"):
+        raise Failure("invalid host default seccomp profile path")
+
+    def read_default():
+        if _HOST_MODE == "local":
+            return read_checked_source_file(Path(source_path))
+        return host("python3", "-IB", "-c", HOST_READ_DEFAULT_PROFILE_PY, source_path).stdout
+
+    def resolve_host(local_path):
+        if _HOST_MODE == "local":
+            return os.path.realpath(str(local_path))
+        return host("realpath", "--", str(local_path)).stdout.decode("utf-8").strip()
+
+    def read_host_identity(host_path):
+        return host("stat", "-c", "%d:%i:%u:%f:%h", "--", host_path).stdout.decode("ascii").strip()
+
+    try:
+        return prepare_run_seccomp_profile(
+            root,
+            read_host_default_profile=read_default,
+            resolve_host_path=resolve_host,
+            read_host_file_identity=(None if _HOST_MODE == "local" else read_host_identity),
+        )
+    except (OSError, SeccompProfileError, UnicodeDecodeError):
+        raise Failure("unsafe seccomp profile") from None
+
+
 class Placement:
     """Verify the pinned container settings and remove only this launch's resources."""
 
-    def __init__(self, root, lifeline):
+    def __init__(self, root, lifeline, seccomp_profile=None):
         self.root = root
         self.lifeline = lifeline
+        self.seccomp_profile = seccomp_profile
         self.label = secrets.token_hex(16)
         self.names = {role: f"oc-orch-{self.label}-{role}" for role in ("open-code", "relay")}
         self.ids = {}
@@ -158,6 +199,12 @@ class Placement:
 
     def create(self, role, image, network, source, target, env, tmpfs, executable, *args):
         self.lifeline.check()
+        if self.seccomp_profile is None:
+            raise Failure("missing seccomp profile")
+        try:
+            hardening = container_hardening_args(self.seccomp_profile)
+        except (OSError, SeccompProfileError):
+            raise Failure("unsafe seccomp profile") from None
         image_data = inspect("image", image)
         inherited = environment(image_data["Config"].get("Env") or [])
         if image_data["Id"].removeprefix("sha256:") != image or inherited.keys() - ALLOWED_IMAGE_ENV[image]:
@@ -165,7 +212,7 @@ class Placement:
         memory = "1g" if image == OPEN_CODE else "128m"
         command = ["create", "--rm", "--pull=never", "--network", network, "--name", self.names[role],
                    "--label", f"{LABEL}={self.label}", "--http-proxy=false", "--user=0:0", "--cap-drop=all",
-                   "--security-opt=no-new-privileges", "--read-only", "--read-only-tmpfs=false",
+                   "--security-opt=no-new-privileges", *hardening, "--read-only", "--read-only-tmpfs=false",
                    "--image-volume=ignore", "--log-driver=none", "--restart=no", "--pids-limit=192",
                    "--ipc=private", "--pid=private", "--cgroupns=private", "--memory", memory,
                    "--memory-swap", memory, "--entrypoint", executable,
@@ -180,7 +227,8 @@ class Placement:
             raise Failure("missing immutable container ID")
         self.ids[role] = identifier
         data = self.identity(identifier, role)
-        self.verify(data, image, network, source, target, inherited | env | {"container": "podman"}, tmpfs)
+        self.verify(data, image, network, source, target, inherited | env | {"container": "podman"}, tmpfs,
+                    self.seccomp_profile)
         self.lifeline.check()
         podman("start", identifier)
         self.lifeline.check()
@@ -194,7 +242,7 @@ class Placement:
         return data
 
     @staticmethod
-    def verify(data, image, network, source, target, env, tmpfs):
+    def verify(data, image, network, source, target, env, tmpfs, seccomp_profile):
         host_config = data["HostConfig"]
         networks = data["NetworkSettings"]
         settings = data["Config"]
@@ -202,11 +250,14 @@ class Placement:
         isolation = {"IpcMode": "private", "PidMode": "private", "CgroupMode": "private",
                      "NetworkMode": network, "ReadonlyRootfs": True, "AutoRemove": True, "PidsLimit": 192,
                      "Memory": memory, "MemorySwap": memory}
+        try:
+            verify_container_hardening(data, seccomp_profile, expected_selinux_level=None)
+        except (OSError, SeccompProfileError):
+            raise Failure("container settings did not match the restricted placement") from None
         if (any(host_config.get(key) != value for key, value in isolation.items())
                 or any(host_config.get(key) for key in ("PortBindings", "PublishAllPorts", "Privileged", "CapAdd", "Devices"))
                 or data.get("EffectiveCaps") or networks.get("Ports") or settings.get("ExposedPorts")
                 or set(networks.get("Networks") or {}) != {"none"} or settings.get("User") != "0:0"
-                or host_config.get("SecurityOpt") != ["no-new-privileges"]
                 or data["Image"].removeprefix("sha256:") != image
                 or environment(settings["Env"]) != env
                 or set(host_config.get("Tmpfs") or {}) != set(tmpfs)):
@@ -366,6 +417,7 @@ def placed_broker(lifeline, *, before_delivery=None):
     try:
         lifeline.check()
         check_private_directory(root)
+        placement.seccomp_profile = prepare_seccomp_profile(root)
         worker_files, relay_files, proof = seeds(root)
         with (RecordingFake(relay_files / "provider.sock", proof, authorized=lifeline.active,
                             before_delivery=before_delivery) as broker,

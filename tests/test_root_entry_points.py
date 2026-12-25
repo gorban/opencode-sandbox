@@ -1,14 +1,19 @@
 """Exercise the host bootstrap scripts without launching providers or using host channels."""
 
+import ast
 from contextlib import redirect_stderr, redirect_stdout
 import fcntl
 import importlib.util
 from io import BytesIO, StringIO
 import os
 from pathlib import Path
+import re
 import runpy
+import shlex
+import shutil
 import signal
 import stat
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
@@ -29,6 +34,206 @@ def script_globals(path):
 
 def isolated_flags(**changes):
     return SimpleNamespace(**{'isolated': 1, 'dont_write_bytecode': 1, **changes})
+
+
+_PYTHON_LITERALS = frozenset(('python3', '/usr/bin/python3', '/usr/local/bin/python3'))
+_DIRECT_EXEC_SHEBANG_FILES = frozenset((
+    'oc-bridge.py',
+    'oc_google/native_browser.py',
+    'oc_orchestrator/claude_fixture.py',
+))
+_ALLOWED_PYTHON_WITHOUT_B = {
+    ('oc_openai/managed/runtime.py', 'direct', ('-c', 'Name:PROBE_NATIVE')): (
+        'inline stdlib readiness probe inside read-only relay container (no checkout mount)'
+    ),
+    ('oc_openai/managed/runtime.py', 'direct', ('-c', "import socket; assert socket.if_nameindex() == [(1, 'lo')]")): (
+        'inline stdlib loopback-only probe inside read-only relay container (no checkout mount)'
+    ),
+    ('oc_openai/session_broker.py', 'direct', ('-c', 'Name:probe')): (
+        'inline stdlib TCP readiness probe inside read-only relay container (no checkout mount)'
+    ),
+    ('oc_workflow/probe.py', 'direct', ('-I', '-m', 'pytest', '-q', '--maxfail=5')): (
+        'workspace pytest run inside ephemeral container tmpfs (no host checkout mount)'
+    ),
+    ('oc_workflow/probe.py', 'entrypoint', ('-I', '-c', 'Name:probe_script')): (
+        'inline read-only workspace probe inside ephemeral container (no host checkout mount)'
+    ),
+    ('oc_workflow/statechart_v2.py', 'entrypoint', ('-I', '-', '/in/cfg/manifest.json')): (
+        'stdin helper script inside ephemeral merge container (no host checkout mount)'
+    ),
+    ('tools/ci/core_coverage.py', 'direct', ('-Im', 'venv', 'Call:str')): (
+        'stdlib venv creation in disposable CI scratch directory'
+    ),
+}
+_PY_CMD_RE = re.compile(r'(?:^|[\s(|;&`])(?:/usr/bin/|/usr/local/bin/)?python3\s+([^\n;|`&]+)')
+
+
+def _has_no_bytecode_flag(tokens):
+    return any(
+        t == '-B' or (t.startswith('-') and not t.startswith('--') and 'B' in t[1:])
+        for t in tokens
+    )
+
+
+def _leading_shell_flags(arg_text):
+    flags = []
+    for tok in arg_text.split()[:4]:
+        if not tok.startswith('-') or tok == '--':
+            break
+        flags.append(tok)
+        if tok in ('-c', '-m', '-'):
+            break
+    return flags
+
+
+def _scan_shell_and_workflow_files(files):
+    bad = []
+    for sf in files:
+        if not sf.is_file():
+            continue
+        for lineno, line in enumerate(sf.read_text(encoding='utf-8').splitlines(), 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            for match in _PY_CMD_RE.finditer(stripped):
+                if not _has_no_bytecode_flag(_leading_shell_flags(match.group(1))):
+                    bad.append(f'{sf.relative_to(ROOT)}:{lineno}: {stripped[:120]}')
+    return bad
+
+
+def _scan_direct_shebangs(prod_files):
+    bad = []
+    for py_file in prod_files:
+        rel = str(py_file.relative_to(ROOT))
+        first_line = py_file.read_text(encoding='utf-8').splitlines()[:1]
+        if not first_line or not first_line[0].startswith('#!'):
+            continue
+        shebang = first_line[0]
+        is_exec = bool(py_file.stat().st_mode & 0o111)
+        if not (rel in _DIRECT_EXEC_SHEBANG_FILES or is_exec
+                or '-S python3' in shebang or '/usr/bin/python3' in shebang):
+            continue
+        tokens = shlex.split(shebang[2:])
+        py_idx = next((i for i, t in enumerate(tokens) if Path(t).name == 'python3'), None)
+        if py_idx is None or not _has_no_bytecode_flag(tokens[py_idx + 1:]):
+            bad.append(f'{rel}:1: {shebang}')
+    return bad
+
+
+def _is_python_value_node(val):
+    if isinstance(val, ast.Constant) and isinstance(val.value, str):
+        return val.value in _PYTHON_LITERALS
+    return (
+        isinstance(val, ast.Attribute)
+        and val.attr == 'executable'
+        and isinstance(val.value, ast.Name)
+        and val.value.id == 'sys'
+    )
+
+
+def _collect_py_names(tree):
+    names = {'python_bin'}
+    assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)]
+    for node in assigns:
+        if _is_python_value_node(node.value):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+    for node in assigns:
+        if isinstance(node.value, ast.Name) and node.value.id in names:
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+    return names
+
+
+def _leading_ast_flags(elts):
+    flags = []
+    for elem in elts[:5]:
+        if not (isinstance(elem, ast.Constant) and isinstance(elem.value, str) and elem.value.startswith('-')):
+            break
+        flags.append(elem.value)
+        if elem.value in ('-c', '-m', '-', '-Im'):
+            break
+    return flags
+
+
+def _ast_arg_token(elem):
+    if isinstance(elem, ast.Constant) and isinstance(elem.value, str):
+        return elem.value
+    if isinstance(elem, ast.Name):
+        return f'Name:{elem.id}'
+    if isinstance(elem, ast.Call) and isinstance(elem.func, ast.Name):
+        return f'Call:{elem.func.id}'
+    return type(elem).__name__
+
+
+def _arg_shape(elts, flag_count):
+    limit = max(flag_count + 1, 3) if flag_count else 2
+    if flag_count >= 2 and elts[flag_count - 1].value == '-m':
+        limit = max(limit, flag_count + 3)
+    return tuple(_ast_arg_token(elem) for elem in elts[:limit])
+
+
+def _check_entrypoint_launch(rel, elt, tail, seen_allowed):
+    sep_idx = next(
+        (i for i, elem in enumerate(tail) if isinstance(elem, ast.Constant) and elem.value == '--'),
+        None,
+    )
+    cmd_start = (sep_idx + 2) if sep_idx is not None else 1
+    if cmd_start >= len(tail):
+        return None
+    cmd_tail = tail[cmd_start:]
+    flags = _leading_ast_flags(cmd_tail)
+    if _has_no_bytecode_flag(flags):
+        return None
+    key = (rel, 'entrypoint', _arg_shape(cmd_tail, len(flags)))
+    if key in _ALLOWED_PYTHON_WITHOUT_B:
+        seen_allowed[key] = seen_allowed.get(key, 0) + 1
+        return None
+    return f'{rel}:{elt.lineno}: entrypoint shape={key[2]}'
+
+
+def _check_direct_launch(rel, node, seq, idx, elt, seen_allowed):
+    after = seq[idx + 1:]
+    if not after:
+        return None
+    flags = _leading_ast_flags(after)
+    first_after = after[0]
+    prev = seq[idx - 1] if idx > 0 else None
+    is_wrapped = isinstance(node, (ast.List, ast.Tuple)) and (
+        idx == 0 or (isinstance(prev, ast.Constant) and prev.value in ('unshare', '--', 'exec'))
+    )
+    script_without_flags = not flags and (
+        (isinstance(first_after, ast.Constant) and isinstance(first_after.value, str)
+         and first_after.value.endswith('.py'))
+        or (is_wrapped and isinstance(first_after, (ast.Call, ast.Name, ast.JoinedStr, ast.BinOp, ast.Subscript)))
+    )
+    if (not flags and not script_without_flags) or _has_no_bytecode_flag(flags):
+        return None
+    key = (rel, 'direct', _arg_shape(after, len(flags)))
+    if key in _ALLOWED_PYTHON_WITHOUT_B:
+        seen_allowed[key] = seen_allowed.get(key, 0) + 1
+        return None
+    return f'{rel}:{elt.lineno}: shape={key[2]}'
+
+
+def _scan_ast_python_launches(py_file, seen_allowed):
+    rel = str(py_file.relative_to(ROOT))
+    tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
+    py_names = _collect_py_names(tree)
+    bad = []
+    for node in ast.walk(tree):
+        seq = node.elts if isinstance(node, (ast.List, ast.Tuple)) else (node.args if isinstance(node, ast.Call) else None)
+        if not seq or len(seq) < 2:
+            continue
+        for idx, elt in enumerate(seq):
+            if not (_is_python_value_node(elt) or (isinstance(elt, ast.Name) and elt.id in py_names)):
+                continue
+            prev = seq[idx - 1] if idx > 0 else None
+            if isinstance(prev, ast.Constant) and prev.value == '--entrypoint':
+                finding = _check_entrypoint_launch(rel, elt, seq[idx + 1:], seen_allowed)
+            else:
+                finding = _check_direct_launch(rel, node, seq, idx, elt, seen_allowed)
+            if finding:
+                bad.append(finding)
+    return bad
 
 
 class BootstrapFilesTest(unittest.TestCase):
@@ -86,12 +291,192 @@ class BootstrapFilesTest(unittest.TestCase):
         module.chmod(0o600)
         cached = nested / '__pycache__'
         cached.mkdir()
-        with self.assertRaisesRegex(ValueError, 'cache directory'):
-            session(self.root)
+        for verify in (cli, session):
+            with self.subTest(verify=verify.__name__), self.assertRaisesRegex(ValueError, 'cache directory'):
+                verify(self.root)
         cached.rmdir()
+        # A symlink named __pycache__ is refused as a non-source entry, never as an UnverifiedCacheError
+        target_dir = self.root / 'real-dir'
+        target_dir.mkdir(mode=0o700)
+        (nested / '__pycache__').symlink_to(target_dir)
+        for path, fn_name in ((OPENAI, 'verify_package'), (SESSION, '_verify_package')):
+            ns = script_globals(path)
+            with self.assertRaisesRegex(ValueError, 'non-source file') as raised:
+                ns[fn_name](self.root)
+            self.assertNotIsInstance(raised.exception, ns['UnverifiedCacheError'])
+        (nested / '__pycache__').unlink()
+        target_dir.rmdir()
         (nested / 'data.txt').touch()
-        with self.assertRaisesRegex(ValueError, 'non-source file'):
-            session(self.root)
+        for verify in (cli, session):
+            with self.subTest(verify=verify.__name__), self.assertRaisesRegex(ValueError, 'non-source file'):
+                verify(self.root)
+
+    def test_cache_refusal_messages_are_clear_quoted_and_reject_unsafe_paths(self):
+        with TemporaryDirectory(prefix='oc cache dir ') as td:
+            spaced = Path(td) / 'oc_providers' / '__pycache__'
+            spaced.mkdir(parents=True, mode=0o700)
+            for script_path, prefix, fn_name, call_args in (
+                (OPENAI, 'oc-sandbox openai', '_cache_refusal_message', None),
+                (SESSION, 'oc-sandbox', '_format_cache_refusal', None),
+            ):
+                ns = script_globals(script_path)
+                msg = ns[fn_name](spaced)
+                self.assertIsNotNone(msg)
+                self.assertIn(f'{prefix}: refusing to start', msg)
+                self.assertIn(f'rm -r -- {shlex.quote(str(spaced))}', msg)
+                self.assertNotIn('rm -rf', msg)
+                for bad in (
+                    Path('relative/__pycache__'),
+                    Path(f'{td}/not-cache'),
+                    Path(f'{td}/../__pycache__'),
+                    Path(f'{td}/bad\x1bname/__pycache__'),
+                    Path(f'{td}/bad\x9bname/__pycache__'),
+                ):
+                    self.assertIsNone(ns[fn_name](bad))
+
+            # main() in oc-openai.py prints the clear 3-line refusal (and fallback on bad path) without deleting
+            openai_ns = script_globals(OPENAI)
+            err = StringIO()
+            openai_ns.update(
+                sys=SimpleNamespace(argv=[str(OPENAI), 'status'], stdin=StringIO(), stdout=StringIO(), stderr=err),
+                load_cli=Mock(side_effect=openai_ns['UnverifiedCacheError'](spaced)),
+            )
+            self.assertEqual(openai_ns['main'](), 1)
+            self.assertIn(f'rm -r -- {shlex.quote(str(spaced))}', err.getvalue())
+            self.assertTrue(spaced.is_dir())
+
+            err_fb = StringIO()
+            openai_ns.update(
+                sys=SimpleNamespace(argv=[str(OPENAI), 'status'], stdin=StringIO(), stdout=StringIO(), stderr=err_fb),
+                load_cli=Mock(side_effect=openai_ns['UnverifiedCacheError'](Path('/bad\x9b/__pycache__'))),
+            )
+            self.assertEqual(openai_ns['main'](), 1)
+            self.assertIn('trusted workstation command unavailable', err_fb.getvalue())
+
+            # main() in oc-openai-session.py prints the clear 3-line refusal (and fallback) without deleting
+            sess_ns = script_globals(SESSION)
+            err_s = StringIO()
+            sess_ns.update(
+                sys=SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission'],
+                                    stdin=StringIO(), stdout=StringIO(), stderr=err_s),
+                _disable_core_dumps=Mock(),
+                _admission_parent=Mock(return_value=1),
+                _load_package=Mock(side_effect=sess_ns['UnverifiedCacheError'](spaced)),
+            )
+            self.assertEqual(sess_ns['main'](), 1)
+            self.assertIn(f'rm -r -- {shlex.quote(str(spaced))}', err_s.getvalue())
+            self.assertTrue(spaced.is_dir())
+
+            err_sfb = StringIO()
+            sess_ns.update(
+                sys=SimpleNamespace(flags=isolated_flags(), argv=[str(SESSION), '--admission'],
+                                    stdin=StringIO(), stdout=StringIO(), stderr=err_sfb),
+                _load_package=Mock(side_effect=sess_ns['UnverifiedCacheError'](Path('/bad\n/__pycache__'))),
+            )
+            self.assertEqual(sess_ns['main'](), 1)
+            self.assertIn('trusted workstation supervisor unavailable', err_sfb.getvalue())
+
+    def test_tools_oc_net_refuses_tools_pycache_and_runs_cleanly_under_IB(self):
+        with TemporaryDirectory(prefix='oc-net-cache ') as td:
+            checkout = Path(td)
+            checkout.chmod(0o700)
+            tools_dir = checkout / 'tools'
+            tools_dir.mkdir(mode=0o700)
+            for name in ('__init__.py', 'oc_net.py', 'host_tools.py'):
+                src = ROOT / 'tools' / name
+                if src.exists():
+                    shutil.copy2(src, tools_dir / name)
+            # Clean run under -IB imports tools.host_tools and creates zero __pycache__
+            clean = subprocess.run(
+                [sys.executable, '-IB', str(tools_dir / 'oc_net.py'), 'hostname', 'dev'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            self.assertEqual(clean.stdout.strip(), 'dev.oc-sandbox.internal')
+            self.assertFalse((tools_dir / '__pycache__').exists())
+
+            # Regular tools/__pycache__ dir -> clear 3-line stderr refusal, empty stdout, not deleted
+            cache = tools_dir / '__pycache__'
+            cache.mkdir(mode=0o700)
+            refused = subprocess.run(
+                [sys.executable, '-IB', str(tools_dir / 'oc_net.py'), '--help'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(refused.returncode, 1)
+            self.assertEqual(refused.stdout, '')
+            self.assertIn(f'rm -r -- {shlex.quote(str(cache))}', refused.stderr)
+            self.assertTrue(cache.is_dir())
+            cache.rmdir()
+
+            # Symlink tools/__pycache__ -> generic refusal with NO rm -r hint
+            target = checkout / 'target'
+            target.mkdir(mode=0o700)
+            cache.symlink_to(target)
+            sym_ref = subprocess.run(
+                [sys.executable, '-IB', str(tools_dir / 'oc_net.py'), '--help'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(sym_ref.returncode, 1)
+            self.assertEqual(sym_ref.stdout, '')
+            self.assertNotIn('rm -r', sym_ref.stderr)
+
+    def test_all_checkout_python_launches_disable_bytecode_writing(self):
+        # 1. Run the exact host-python-audit.py from tests/security.sh (which requires -IB) against oc-sandbox.
+        sec_sh = (ROOT / 'tests' / 'security.sh').read_text(encoding='utf-8')
+        start = sec_sh.index('cat > "$T/host-python-audit.py" <<\'PYCODE\'\n')
+        start = sec_sh.index('\n', start) + 1
+        end = sec_sh.index('\nPYCODE\n', start)
+        audit_code = sec_sh[start:end]
+        self.assertIn('ISOLATED = r"-IB"', audit_code)
+        res = subprocess.run(
+            [sys.executable, '-IB', '-c', audit_code, str(ROOT / 'oc-sandbox')],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # 2. Check systemd ExecStart/ExecStopPost, desktop-entry wrapper, workflows, and directly-started shebangs.
+        dns_src = (ROOT / 'tools' / 'oc_dns.py').read_text(encoding='utf-8')
+        self.assertNotRegex(dns_src, r'Exec(?:Start|StopPost)=\{PYTHON_BIN\} -I ')
+        self.assertIn('ExecStart={PYTHON_BIN} -IB %h/.local/bin/oc-dns', dns_src)
+        self.assertIn('ExecStart={PYTHON_BIN} -IB {helper_path} run', dns_src)
+        self.assertIn('ExecStopPost={PYTHON_BIN} -IB {helper_path} cleanup', dns_src)
+
+        bridge_src = (ROOT / 'oc-bridge.py').read_text(encoding='utf-8')
+        self.assertNotIn('sys.executable, "-I",', bridge_src)
+        self.assertIn('sys.executable, "-IB", os.path.realpath(__file__)', bridge_src)
+
+        # Shell wrappers, desktop entry, and GitHub workflow Python lines must pass -B / -IB / -I -B.
+        shell_and_workflow_files = [
+            ROOT / 'tools' / 'desktop-entry' / 'oc-sandbox',
+            *(sorted((ROOT / '.github' / 'workflows').glob('*.yml'))
+              if (ROOT / '.github' / 'workflows').is_dir() else []),
+            *(sorted((ROOT / 'tools' / 'dashboard').glob('*.yml.template*'))
+              if (ROOT / 'tools' / 'dashboard').is_dir() else []),
+        ]
+        bad_shell = _scan_shell_and_workflow_files(shell_and_workflow_files)
+
+        # 3. Walk ALL production Python files: check shebangs of directly-started files AND every
+        #    list/tuple/call argument sequence launching Python (including wrapped commands such as
+        #    podman unshare, pkexec, --entrypoint python3, and variable-referenced Python paths).
+        prod_files = sorted({
+            *ROOT.glob('oc-*.py'),
+            *(p for p in (ROOT / 'oc_bridge_merge.py', ROOT / 'oc_controller.py') if p.is_file()),
+            *(p for pkg in ('oc_claude', 'oc_egress', 'oc_google', 'oc_openai',
+                            'oc_orchestrator', 'oc_providers', 'oc_remote', 'oc_workflow')
+              if (ROOT / pkg).is_dir() for p in (ROOT / pkg).rglob('*.py')),
+            *(p for p in (ROOT / 'tools').rglob('*.py') if 'tests' not in p.parts),
+        })
+        bad_shebangs = _scan_direct_shebangs(prod_files)
+        seen_allowed = {}
+        bad_launches = [hit for py_file in prod_files for hit in _scan_ast_python_launches(py_file, seen_allowed)]
+        all_missing = [*bad_shell, *bad_shebangs, *bad_launches]
+        self.assertEqual(all_missing, [], f'Python launches missing -B: {all_missing}')
+        expected_counts = {key: 1 for key in _ALLOWED_PYTHON_WITHOUT_B}
+        self.assertEqual(
+            seen_allowed,
+            expected_counts,
+            f'Allowlist must match each listed start exactly once: seen={seen_allowed}',
+        )
 
     def test_loaders_install_only_a_module_with_a_usable_spec(self):
         name = 'scratch_package'
@@ -397,6 +782,7 @@ class OrchestrateEntryPointTest(unittest.TestCase):
     def test_check_sources_refuses_bad_types_ownership_and_permissions(self):
         names = ('__init__.py', 'capture.py', 'owner.py', 'protocol.py', 'relay.py', 'runtime.py',
                  'claude.py', 'claude_fixture.py', 'claude_launch.py', 'claude_protocol.py')
+        provider_names = ('__init__.py', 'contracts.py', 'seccomp.py')
         with TemporaryDirectory() as scratch:
             source = Path(scratch) / ORCHESTRATE.name
             source.touch(mode=0o600)
@@ -404,6 +790,10 @@ class OrchestrateEntryPointTest(unittest.TestCase):
             package.mkdir(mode=0o700)
             for name in names:
                 (package / name).touch(mode=0o600)
+            providers = source.parent / 'oc_providers'
+            providers.mkdir(mode=0o700)
+            for name in provider_names:
+                (providers / name).touch(mode=0o600)
             self.namespace['SOURCE'] = source
             check = self.namespace['check_sources']
             self.assertIsNone(check())
@@ -411,11 +801,20 @@ class OrchestrateEntryPointTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unsafe offline launcher source'):
                 check()
             source.chmod(0o600)
+            # Hardlinked source file is refused (st_nlink != 1)
+            seccomp_src = providers / 'seccomp.py'
+            alias = source.parent / 'seccomp-hardlink.py'
+            alias.hardlink_to(seccomp_src)
+            try:
+                with self.assertRaisesRegex(ValueError, 'unsafe offline launcher source'):
+                    check()
+            finally:
+                alias.unlink()
             lstat = Path.lstat
 
             def other_owner(path):
                 if path == package / names[-1]:
-                    return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=os.geteuid() + 1)
+                    return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=os.geteuid() + 1, st_nlink=1)
                 return lstat(path)
 
             with patch.object(Path, 'lstat', other_owner), self.assertRaisesRegex(ValueError, 'unsafe'):
@@ -424,6 +823,21 @@ class OrchestrateEntryPointTest(unittest.TestCase):
             (package / names[-1]).mkdir()
             with self.assertRaisesRegex(ValueError, 'unsafe offline launcher source'):
                 check()
+
+    def test_orchestrate_check_sources_covers_oc_providers_init_imports(self):
+        init_src = (ROOT / 'oc_providers' / '__init__.py').read_text(encoding='utf-8')
+        tree = ast.parse(init_src)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                imported.add(f'{node.module}.py')
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name)
+        orch_src = ORCHESTRATE.read_text(encoding='utf-8')
+        self.assertIn('"seccomp.py"', orch_src)
+        for mod_file in imported:
+            self.assertIn(f'"{mod_file}"', orch_src)
 
     def test_import_stops_when_a_source_cannot_be_read(self):
         lstat = Path.lstat

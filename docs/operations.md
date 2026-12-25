@@ -175,6 +175,10 @@ oc-sandbox -l                               # what is running
 - **"started under another seccomp profile or core limit; rerun with -p" (or `-D`):** the Postgres or
   docker-in-docker sidecar was started by an earlier `oc-sandbox`, or before a Podman update changed
   its default seccomp profile. Rerun once with `-p` or `-D` to recreate it; its data volume is kept.
+- **"refusing to start because an unverified Python bytecode cache exists":** after updating from an
+  earlier `oc-sandbox`, the first start can ask you to remove `tools/__pycache__` once because older
+  runs created bytecode caches while current runs pass `-IB` and refuse unverified `.pyc` files. Remove
+  only the reported directory with the printed `rm -r -- ...` command and retry.
 - **Restarting from scratch:** `oc-sandbox -d -a -y && oc-sandbox -p` deletes volumes whose ownership
   it can verify and starts the default instance with [configured Postgres](services.md#postgres-configuration-required-for--p).
   See [Uninstall](#uninstall) to resolve any legacy volumes left behind.

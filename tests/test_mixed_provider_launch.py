@@ -1175,7 +1175,7 @@ esac
         # so the test is independent of host developer state under real ~/.config/oc-sandbox.
         py_stub = self.root / "acct_py"
         py_stub.write_text(
-            "#!/usr/bin/python3 -I\n"
+            "#!/usr/bin/python3 -IB\n"
             "import os, pwd, sys, types\n"
             "fake = os.environ['HOME']\n"
             "orig = pwd.getpwuid\n"
@@ -1186,9 +1186,11 @@ esac
             encoding="utf-8",
         )
         py_stub.chmod(0o755)
-        patched_src = script.read_text(encoding="utf-8").replace(
-            '/usr/bin/python3 -I - "$HOME"', f'{py_stub} - "$HOME"', 1,
+        orig_src = script.read_text(encoding="utf-8")
+        patched_src = orig_src.replace(
+            '/usr/bin/python3 -IB - "$HOME"', f'{py_stub} - "$HOME"', 1,
         )
+        self.assertNotEqual(patched_src, orig_src)
         script.write_text(patched_src, encoding="utf-8")
         script.chmod(0o755)
         env["OC_OPENCODE_VERSION"] = "keep"

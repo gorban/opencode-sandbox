@@ -16,7 +16,7 @@ RECOVERY = "--recover-proof-live"
 def snapshot_digest(root):
     # Only these project modules are reachable through the workstation bootstrap.
     files = [DRIVER, Path("oc-openai.py")]
-    for relative in (Path("oc_openai"), Path("oc_openai/managed")):
+    for relative in (Path("oc_openai"), Path("oc_openai/managed"), Path("oc_providers")):
         directory = root / relative
         info = directory.lstat()
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid())

@@ -131,7 +131,7 @@ To regenerate `tools/mise.lock` after an intentional pin update (requires networ
 
 ```bash
 mise --cd tools lock
-python3 -I tools/lockcmp.py --strict tools/mise.lock <previous-lock>
+python3 -IB tools/lockcmp.py --strict tools/mise.lock <previous-lock>
 bash tests/host-tools-mise.sh
 ```
 
