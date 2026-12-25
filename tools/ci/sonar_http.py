@@ -19,8 +19,10 @@ WHEEL_ROOT_X86_64 = (
     'coverage-7.11.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl'
 )
 CE_URL = re.compile(
-    r'https://sonarcloud\.io/api/ce/component\?component=gorban_opencode-sandbox&'
-    r'(?:branch=main|pullRequest=[1-9][0-9]{0,9})', re.ASCII)
+    r'https://sonarcloud\.io/api/ce/(?:'
+    r'component\?component=gorban_opencode-sandbox&(?:branch=main|pullRequest=[1-9]\d{0,9})'
+    r'|task\?id=[A-Za-z0-9_-]{10,90})', re.ASCII)
+CE_PATHS = frozenset({'/api/ce/component', '/api/ce/task'})
 CE_TOKEN = re.compile(r'[A-Za-z0-9_-]{25,128}', re.ASCII)
 CE_FRAME = re.compile(rb'[A-Za-z0-9_-]{25,128}\n', re.ASCII)
 
@@ -61,7 +63,7 @@ def ce_origin(url, parsed, credential):
     try:
         ce_url(url)
         if (parsed.scheme != 'https' or parsed.netloc != SONAR
-                or parsed.path != '/api/ce/component' or parsed.fragment
+                or parsed.path not in CE_PATHS or parsed.fragment
                 or parsed.query != url.partition('?')[2]):
             raise ValueError('Unexpected CE request target')
         ce_credential(credential)
