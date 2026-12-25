@@ -6146,7 +6146,7 @@ SONAR_CODE_PINS = {
     'tools/ci/sonar_checkout.py': (('eaa5497d26702e10fa2045496207a0b27a407979c06f19ae96a31bbe35608264', '100644'), None),
     'tools/ci/sonar_ci.py': (('61b8bc73a8fe7825f16a1a5f48c3c172d5e18678378df588e798fffbf3befb08', '100644'), None),
     'tools/ci/sonar_cloud.py': (('8cb72a6a54ec3c28546fa3e2a5f5c6878af510188532ae10c2f4612f1e8f7be7', '100644'), None),
-    'tools/ci/sonar_coverage.py': (('e649e0d292423a462f5fc22d01a03c473753a2de74a66d00234319f17beb76bc', '100644'), None),
+    'tools/ci/sonar_coverage.py': (('e649e0d292423a462f5fc22d01a03c473753a2de74a66d00234319f17beb76bc', '100644'), ('0e1b53151307caadd00702d3176663bb7dc786bd8ea3ccaab30f1a95999bfebc', '100644')),
     'tools/ci/sonar_exec.py': (('7567bdd066185c1337d150746269974ad5f4f5eddfec2b2e01cdd8bc562702c1', '100644'), None),
     'tools/ci/sonar_go.py': (('20f90f24c0176a17c49fc5624b81609c16268e8e94526d8875a1ad73f809e99a', '100644'), None),
     'tools/ci/sonar_http.py': (('18ea9f9493ff6224625d2d5796f609a2e8d7f789b23cbaa3ecae173dd408921e', '100644'), None),
