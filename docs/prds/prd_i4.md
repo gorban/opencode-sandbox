@@ -30,73 +30,45 @@ the order of implementation and tests. Later adapter: [Amazon Bedrock](prd_i4e.m
       [LiteLLM ChatGPT provider](https://docs.litellm.ai/docs/providers/chatgpt), and
       [LiteLLM Codex forwarding](https://docs.litellm.ai/docs/tutorials/openai_codex_byok).
 
-## Feasibility spike — host-only Claude subscription routing
+## Host-only Claude subscription routing
 
-- [ ] **Question** — can remote OpenCode keep its own tools and conversation state on a worker
-      while a trusted host runs supported Claude authentication and model calls? Keep the
-      provider session on the host and follow the authorization scope of the integration.
-- [ ] **Stage 0: authorization** — confirm with provider documentation or the provider that the
-      exact topology, client, account entitlement, authentication and billing are permitted before
-      any live subscription test. Treat the existing OpenCode integration as evidence for its own
-      design only. Use mocks or the API-key baseline while authorization is unclear. If the proposed
-      subscription route is unsupported, record it as blocked and keep it disabled. See
-      [Anthropic authentication guidance](https://code.claude.com/docs/en/legal-and-compliance).
-      Finding (read 2026-12-01, [authorization analysis](spikes/i4/claude-stage0/AUTHORIZATION.md)):
-      no source read confirms or denies any topology analysed there. The current design, a native
-      Claude Code holder as a tool-less backend under OpenCode's own loop, is unclear, at elevated
-      risk and not confirmed, so keep it disabled and run no live test of it until Anthropic confirms
-      the exact topology in writing. Stock OpenCode's Claude Agent provider, where unmodified `claude`
-      keeps its own loop with its tools off and OpenCode's tools offered over MCP, is unclear and
-      leans permitted. It ran live once in this repository ([I4b](prd_i4b.md#local-opencode-acceptance)).
-      Placed on the host behind a sandbox shim, with the holder invariants and closed protocol table in
-      the analysis, it carries OpenCode's tools with no host execution and no credential in the
-      sandbox. It is the recommended primary route, with no live test until the written confirmation
-      arrives. An API key is permitted and carries OpenCode's own loop and tools. It is the technical
-      fallback and needs M1's pre-dispatch reservation rules. Stage 0 stays open and is unchanged.
-- [ ] (decision needed) **Primary Claude route** — host-held stock Claude Agent provider with a
-      sandbox shim and hardened holder (recommended, about 37–54 days excluding I3a: it also needs the
-      closed protocol, media re-encoder, usage bounds, credential non-disclosure gate and the open I4b
-      holder items; uses the subscription; no live test
-      before written confirmation; the first qualification is text-only with OpenCode's tools off, behind
-      one switch for a later, separately authorized tools step per I4f milestone 3), or the API-key route only (5–7 days after M1.1, M1.3 and I3a
-      land, about 13–21 days if M1.1 and M1.3 must also be built, excluding I3a; pay per token), or
-      defer Claude.
-- [ ] (decision needed) **Ask Anthropic in writing** — the user sends the draft questions in the
-      analysis, which name the text-only and tools-on profiles separately (no engineering, open-ended wait), or does not send them, in which case the
-      subscription route stays disabled unless the next item is chosen.
-- [ ] (decision needed) **Amend Stage 0 for T2c** — allow a recorded operator acceptance to stand in for
-      written confirmation, for the stock-provider topology only. The analysis specifies the record
-      (topology, binary and SDK versions, account lineage, sources read, expiry, revocation). Not
-      the I4d billing approval, which does not authorize a provider topology. Without this change,
-      Stage 0 stands as written.
-- [ ] (decision needed) **API-fallback monthly cap and billing mode** — set once the primary route
-      is chosen, before any live paid test.
-- [ ] **Baseline** — OpenCode's built-in Claude Agent provider invokes the user's installed
-      Claude Code through the Agent SDK. Its maintainer reports permission for that
-      integration, whose specification requires both components on the same machine and
-      describes a Claude process per conversation. LiteLLM's Claude subscription setup
-      forwards client OAuth, with login and refresh at Claude Code. Neither establishes
-      host-only auth for the proposed split. See the [OpenCode PR](https://github.com/anomalyco/opencode/pull/58782),
-      [provider spec](https://github.com/Tarquinen/opencode/blob/claude-agent-provider/specs/v2/claude-agent-provider.md),
-      [Anthropic guidance](https://code.claude.com/docs/en/agent-sdk/overview) and
-      [LiteLLM Claude setup](https://docs.litellm.ai/docs/tutorials/claude_code_max_subscription).
-- [ ] **Compare** — OpenCode and Claude Code on the trusted host with remote tool execution
-      (closest to the documented integration, retains controller RAM use), or a thin
-      host-side native Claude/SDK bridge with remote OpenCode (closer to the target, needs
-      technical proof and provider confirmation for the new integration). Include the
-      API-key gateway as a baseline and fallback.
-- [ ] **Host execution boundary** — run either host client in an OS sandbox that exposes only
-      its own provider session, the required provider connection and the authenticated remote-tool
-      adapter. Deny model access to local files and shell, unrelated host credentials, inherited
-      sockets and arbitrary network destinations. Disable built-in local tools and untrusted config,
-      hooks and plugins. Allow only registered remote tools scoped to the correct job. Verify with
-      mocks that local actions and cross-job requests fail before enabling any live route.
-- [ ] **Exit criteria** — verify no provider login or token reaches the worker and no model action
-      can invoke local host tools. Demonstrate streaming, tool-call round trips, per-session
-      isolation, cancellation, refresh and provider-limit behavior on authorized paths. Measure
-      host memory per active and idle session and proxy latency. Record supported and blocked
-      paths and recommend proceed, revise or defer. Estimate 3–5 engineering days for the spike,
-      excluding any wait for provider confirmation.
+The planned Claude route runs the unmodified `claude` binary on the user's host, signed in with
+the user's subscription. OpenCode's tools are offered over MCP (`mcp__opencode__*`) and execute
+only inside the sandbox; no Claude credentials enter the sandbox or a remote computer. See the
+[host-holder design](spikes/i4/claude-host-holder/DESIGN.md) for the T2c placement (b) process
+structure, holder invariants `I1`–`I12`, closed protocol table, content caps, media re-encoder,
+usage bounds, and launch preconditions `L1`–`L3`.
+
+- [ ] **Native sign-in and readiness** — complete the attended host sign-in and fresh-process
+      readiness check in [I4b](prd_i4b.md) using the unmodified `claude` binary and a dedicated
+      host profile, with zero credentials inside the sandbox or on any remote computer.
+- [ ] **Open host-holder protections** — implement, wire, and verify the remaining holder
+      protections in [the host-holder design](spikes/i4/claude-host-holder/DESIGN.md): fixed
+      launch and environment constants (`I1`, `I1a`), verbatim prompts and exact whole-tree binary
+      pin (`I2`), no-persistence session ownership (`I3`), closed protocol and reply correlation
+      (`I4`), closed content blocks and numeric caps (`I5`), identity redaction (`I6`), durable
+      usage bounds and concurrency limits (`I7`), egress isolation (`I8`), custody (`I9`), channel
+      binding and derived working directory (`I10`), stderr/exit/error boundary (`I11`),
+      credential non-disclosure gate and canary test (`I12`), and launch preconditions (`L1`–`L3`).
+- [ ] **Host execution boundary** — run the host holder in an OS sandbox that exposes only its own
+      provider session, the required provider connection, and the authenticated sandbox-tool relay.
+      Deny model access to local files and shell, unrelated host credentials, inherited sockets,
+      and arbitrary network destinations. Disable built-in local tools and untrusted config, hooks,
+      and plugins. Verify with mocks that local actions and cross-job requests fail before opening
+      the live route.
+- [ ] **First live qualification (text-only)** — once sign-in and the open protections clear
+      review, run the first live subscription qualification in text-only profile (`tools=off`,
+      OpenCode's tools off) and reconcile any subscription-only frames and egress allowlist entries
+      fail-closed per [the host-holder design](spikes/i4/claude-host-holder/DESIGN.md#text-only-profile-and-the-tools-switch).
+- [ ] **Tools step and exit criteria** — after text-only qualification clears, enable the `tools=on`
+      profile with OpenCode MCP tools executing only inside the sandbox and the isolated media
+      re-encoder. Verify no provider login or token reaches the worker and no model action can
+      invoke local host tools. Demonstrate streaming, tool-call round trips, per-session
+      isolation, cancellation, refresh, and provider-limit behavior; measure host memory per active
+      and idle session, catch-up re-send cost, and proxy latency.
+
+Reference baseline: [OpenCode PR 58782](https://github.com/anomalyco/opencode/pull/58782) and
+[Claude Agent provider spec](https://github.com/Tarquinen/opencode/blob/claude-agent-provider/specs/v2/claude-agent-provider.md).
 
 ## Open choice
 

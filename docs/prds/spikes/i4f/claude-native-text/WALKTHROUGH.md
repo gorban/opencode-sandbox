@@ -40,12 +40,10 @@ owns registration and provider connections. Do not ship a private SDK protocol
 inferred from the old fixture.
 
 - Native Claude.ai login happens in an attended, trusted workstation terminal
-  using the dedicated profile. Anthropic distinguishes an end user signing into
-  unmodified Claude Code from a third-party application routing requests on behalf
-  of Free, Pro, Max, or Ultra users, or handling their Claude.ai credentials.
-  Documentation for the former and the local I4b acceptance do not establish the
-  exact split relay's Stage 0 qualification. Record this as an open authorization
-  condition for live use. [Anthropic guidance](https://code.claude.com/docs/en/legal-and-compliance)
+  using the dedicated profile. The planned route runs unmodified Claude Code on
+  the user's host, signed in with the user's subscription, with OpenCode's tools
+  offered over MCP and executed only inside the sandbox per
+  [the host-holder design](../../i4/claude-host-holder/DESIGN.md).
 - `--bare` excludes subscription OAuth. Evaluate `--safe-mode` on the exact
   pinned version with measured settings, `--tools ""`, strict empty MCP, no
   permission prompts, no Chrome, no session persistence, and fixed model and
@@ -75,9 +73,7 @@ inferred from the old fixture.
   and inference baseline. Trusted co-location of stock OpenCode and native
   Claude Code with a reviewed remote tool boundary is closer to the I4
   predecessor, with more host runtime and a different placement from this
-  worker picker. A Claude API-key gateway offers documented per-request
-  control and separate paid billing. It requires its own route, approval, and
-  review. Keep every alternative independently selected and accounted for.
+  worker picker.
 
 ## Holder custody and billing
 
@@ -332,8 +328,8 @@ close worker socket, retire route and verify cleanup; never retry a spent grant
    pinning. Then do separate explicit opt-in live Full and Mini checks on
    the actual public launch with a disposable worker and sealed receipt
    expectations. Existing I4f/I4fa requirements cover explicit CLI opt-in,
-   exact source/version, teardown and separate live authorization. Record
-   resolved Stage 0 and technical evidence before access to live registration.
+   exact source/version, teardown and separate live authorization. Record the
+   required technical evidence before access to live registration.
 5. In a later independent stock-tools walkthrough, admit one scoped worker
    tool request to write known synthetic bytes and one bound continuation.
    Keep built-in native host tools and arbitrary MCP disabled. Specify

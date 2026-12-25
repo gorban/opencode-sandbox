@@ -302,8 +302,8 @@ independent recovery evidence and block reuse while retirement or settlement is 
   picker proposal, and a sibling using its own valid token. Claimed Mini support needs
   its own measured envelope. Google joins live only after I4c qualification.
 - Review real enrollment, holder profile/credential lifecycle, effective egress and
-  policy, real attempt evidence and recovery, the source/image manifest, and exact
-  provider authorization separately. Live I4f order is a separately opted-in orchestrator
+  policy, real attempt evidence and recovery, and the source/image manifest
+  separately. Live I4f order is a separately opted-in orchestrator
   canary followed by the corresponding managed sandbox canary. Each authorizes a fixed
   prompt and reviewed route by direct opt-in. Ordinary launches use the standing receipt.
   Final Human review remains open.
@@ -340,8 +340,7 @@ live activation.
 [Settings reference](https://code.claude.com/docs/en/settings-reference#disableallhooks)
 [Model fallback](https://code.claude.com/docs/en/model-config#fallback-model-chains)
 
-Anthropic's published terms distinguish native own-account sign-in and third-party
-subscription routing. I4 Stage 0 still requires coverage for this exact routing
-topology, entitlement and billing before a real prompt. The synthetic adapter has no
-provider account, live service or terms dependency.
-[Authentication and credential use](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+The synthetic adapter has no provider account or live service dependency. Live
+Claude subscription routing follows the host-held Claude Code design in
+[DESIGN.md](../../i4/claude-host-holder/DESIGN.md) once its technical
+preconditions are met.

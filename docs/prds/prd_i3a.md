@@ -107,10 +107,10 @@ sign-in lifecycle, and SSH onboarding remain with the [Outside-in integrations](
 ## Isolation qualification and live-route gates
 
 The isolation checks below use synthetic credentials. Before testing with live credentials, the
-route owner records the applicable [I4 provider authorization](prd_i4.md#gateway) for the exact
-provider, client, topology, authentication flow, endpoint, entitlement, and billing. Apply the
-[Claude Stage 0 requirement](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing)
-when relevant. Before enabling a live route, the owner records adapter and placement qualification
+route owner records the applicable [I4 route requirements](prd_i4.md#gateway) for the exact
+provider, client, topology, authentication flow, endpoint, entitlement, and billing, including the
+[host-only Claude subscription technical preconditions](prd_i4.md#host-only-claude-subscription-routing)
+for Claude. Before enabling a live route, the owner records adapter and placement qualification
 and maintainer acceptance. For model routes, include [M1 verification](prd_m1.md#failure-recovery-and-verification-tests)
 of provider-side tool restrictions and paid-fallback controls. Keep a route disabled while any
 applicable gate is open.

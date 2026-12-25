@@ -23,8 +23,8 @@ and reuse from the intended workstation placement remain open.
   [offline probe](spikes/i4f/claude-live-route/stock_status_schema.py) reports only
   a redacted schema verdict. Observing the exact native status in an isolated profile
   remains part of the open fresh-process check above.
-- [ ] Record native sign-in evidence and keep subscription routing subject to
-  [I4 Stage 0](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing).
+- [ ] Record native sign-in evidence and keep live subscription routing subject to the technical
+  preconditions in [I4](prd_i4.md#host-only-claude-subscription-routing).
   Keep fresh sign-in and credential isolation qualification separate from worker acceptance.
 
 ### Local OpenCode acceptance
@@ -56,5 +56,4 @@ open.
       ordinary Full and Mini managed launch. See the
       [native text walkthrough](spikes/i4f/claude-native-text/WALKTHROUGH.md).
 
-[Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference) ·
-[Claude Code authentication and compliance](https://code.claude.com/docs/en/legal-and-compliance)
+[Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
