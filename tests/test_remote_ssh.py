@@ -968,14 +968,55 @@ class RemoteSshTransportTests(unittest.TestCase):
         with mock.patch("os.read", side_effect=BlockingIOError()):
             self.assertFalse(ssh_mod._read_stream_step(99, bytearray(), limit=10, label="stdout"))
 
-        # Regression: TimeoutExpired on proc.wait wrapped in SshTransportError
+        # Regression: TimeoutExpired on proc.wait wrapped in SshTransportError (both cleanup orders)
         fake_exit_early = _write_script(self.root / "fake-ssh-early", f"#!{sys.executable}\nimport sys; sys.exit(0)\n")
         client_bp = HardenedSshClient(self.profile, "10.0.0.9", agent, home=self.root, ssh_bin=str(fake_exit_early))
         with mock.patch("os.write", side_effect=BrokenPipeError()):
             self.assertEqual(client_bp.run_exec(stdin_bytes=b"abc").returncode, 0)
-        with mock.patch.object(subprocess.Popen, "wait", side_effect=subprocess.TimeoutExpired(cmd="ssh", timeout=2.0)):
+
+        real_wait = subprocess.Popen.wait
+        real_poll = subprocess.Popen.poll
+
+        def _timeout_first_wait_only():
+            wait_calls = [0]
+
+            def _wait(proc_self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+                wait_calls[0] += 1
+                if wait_calls[0] == 1:
+                    raise subprocess.TimeoutExpired(cmd="ssh", timeout=2.0 if timeout is None else timeout)
+                return real_wait(proc_self, timeout=timeout)
+
+            return wait_calls, _wait
+
+        # Order 1: child has already exited before terminate_process_group() polls it (early return).
+        def _poll_after_reap(proc_self: subprocess.Popen[bytes]) -> int | None:
+            real_wait(proc_self, timeout=5.0)
+            return real_poll(proc_self)
+
+        calls_exited, wait_exited = _timeout_first_wait_only()
+        kills_before_exited = len(self._kill_log)
+        with (
+            mock.patch.object(subprocess.Popen, "wait", autospec=True, side_effect=wait_exited),
+            mock.patch.object(subprocess.Popen, "poll", autospec=True, side_effect=_poll_after_reap),
+        ):
             with self.assertRaises(SshTransportError):
                 client_bp.run_exec(stdin_bytes=b"")
+        self.assertEqual(calls_exited[0], 1)
+        self.assertEqual(len(self._kill_log), kills_before_exited)
+
+        # Order 2: child closes streams and stays running so terminate_process_group() signals and reaps it.
+        fake_linger = _write_script(
+            self.root / "fake-ssh-linger",
+            f"#!{sys.executable}\nimport os, time\nfor fd in (0, 1, 2):\n    os.close(fd)\ntime.sleep(30)\n",
+        )
+        client_linger = HardenedSshClient(self.profile, "10.0.0.9", agent, home=self.root, ssh_bin=str(fake_linger))
+        calls_running, wait_running = _timeout_first_wait_only()
+        kills_before_running = len(self._kill_log)
+        with mock.patch.object(subprocess.Popen, "wait", autospec=True, side_effect=wait_running):
+            with self.assertRaises(SshTransportError):
+                client_linger.run_exec(stdin_bytes=b"")
+        self.assertGreaterEqual(calls_running[0], 2)
+        self.assertGreater(len(self._kill_log), kills_before_running)
 
     def test_ancestor_dir_sticky_65534_policy(self) -> None:
         sticky_65534 = os.stat_result((stat.S_IFDIR | 0o1777, 0, 0, 1, 65534, 65534, 0, 0, 0, 0))
