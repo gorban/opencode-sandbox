@@ -115,7 +115,7 @@ REAL = real_ci()
 SONAR_CI = 'tools/ci/sonar_ci.py'
 
 
-STAGED_CODE_PATHS = frozenset({'tools/ci/sonar_coverage.py'})
+STAGED_CODE_PATHS = frozenset()
 
 
 def require_pin_row(test, path, row, transitioning, staged_paths=()):

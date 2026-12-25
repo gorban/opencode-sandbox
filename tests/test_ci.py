@@ -925,6 +925,18 @@ class CoverageTests(unittest.TestCase):
                 root, scratch = measure.call_args.args
                 self.assertEqual((root, scratch), (ci.ROOT, Path(directory) / 'coverage-check'))
                 self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
+        with patch.object(check.coverage, 'REPORT_LIMIT', 100):
+            self.assertEqual(check.report_limit_notices(check.coverage.Coverage(b'x' * 80, {}, b'y' * 80)), [])
+            self.assertEqual(check.report_limit_notices(check.coverage.Coverage(b'x' * 80, {}, None)), [])
+            near = check.coverage.Coverage(b'x' * 81, {'oc_controller.py': full}, b'y' * 85)
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {'RUNNER_TEMP': directory}), \
+                    patch.object(check, 'measure', return_value=near), \
+                    redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(check.main(), 0)
+                text = out.getvalue()
+                self.assertIn('::notice::Python coverage report uses 81 of 100 bytes (81% of REPORT_LIMIT)', text)
+                self.assertIn('::notice::Generic coverage report uses 85 of 100 bytes (85% of REPORT_LIMIT)', text)
 
     def test_coverage_check_measures_with_the_consumers_harness_and_checks(self):
         from tools.ci import coverage_check as check
