@@ -1925,3 +1925,882 @@ class HostGrantEdgeTests(unittest.TestCase):
         self.pipe_send(grant, child, pidfd)
         child.stdin.close()
         self.assertEqual(child.stdout.read(), b"one physical prompt\n")
+
+
+class TestClaudeT2cAccounting(unittest.TestCase):
+    def test_messages_usage_extraction_and_parallel_reservation_math(self):
+        from oc_claude import t2c_accounting as acct, t2c_launch
+        from oc_providers.launch_limits import MIN_USAGE_TOKENS_LIMIT
+
+        self.assertIn("recover-hold work", acct.format_hold_message("work", "ambiguous_send_hold"))
+        self.assertIn("queue is full", acct.format_spawn_busy_message("spawn_queue_full"))
+        self.assertIn("30s", acct.format_spawn_busy_message("spawn_queue_timeout"))
+        self.assertIn("rate limit", acct.format_spawn_busy_message("spawn_hourly_cap_reached"))
+        self.assertIn("remain saved", acct.MID_TOOL_ROUND_LIMIT_MESSAGE)
+
+        self.assertEqual(
+            acct.extract_claude_usage_pair({
+                "usage": {"input_tokens": 100, "output_tokens": 25, "cache_creation_input_tokens": 50, "cache_read_input_tokens": 10},
+            }),
+            (160, 25),
+        )
+        self.assertEqual(
+            acct.extract_claude_usage_pair({"message": {"usage": {"input_tokens": 10, "output_tokens": 5}}}),
+            (10, 5),
+        )
+        for bad in (
+            {},
+            {"message": "not-dict"},
+            {"usage": {"input_tokens": True, "output_tokens": 1}},
+            {"usage": {"input_tokens": 1, "output_tokens": -1}},
+            {"usage": {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": "bad"}},
+        ):
+            self.assertIsNone(acct.extract_claude_usage_pair(bad))
+
+        w_in, w_out, w_units = acct.compute_claude_call_reservation(requested_max_output=None, model_max_output=64_000)
+        self.assertEqual((w_in, w_out, w_units), (200_000, 32_768, 232_768))
+        # Consequence (1): 4 parallel conversations fit cleanly inside MIN_USAGE_TOKENS_LIMIT (1_050_000)
+        self.assertLess(4 * w_units, MIN_USAGE_TOKENS_LIMIT)
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            acct.compute_claude_call_reservation(context_window=0)
+
+    def test_durable_rolling_ledger_windows_rollback_and_corruption(self):
+        from oc_claude import t2c_accounting as acct, t2c_launch
+
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            acct.DurableRollingLedger(Path("/tmp"), cap_5h=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            acct_dir = Path(tmp) / "claude-work"
+            now = [1_700_000_000]
+            ledger = acct.DurableRollingLedger(acct_dir, cap_5h=1_000, cap_7d=1_500, wall_clock=lambda: now[0])
+            self.assertEqual(ledger.check_headroom(500), (0, 0))
+            self.assertEqual(ledger.record_tokens(0), (0, 0))
+            self.assertEqual(ledger.record_tokens(700), (700, 700))
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                ledger.check_headroom(400)
+            self.assertEqual(ctx.exception.code, "rolling_5h_cap_reached")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                ledger.record_tokens(-5)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                ledger.record_tokens(True)  # type: ignore[arg-type]
+            # negative reserved_tokens rejected on check_headroom & reserve
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                ledger.check_headroom(-10)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                ledger.reserve("", 10)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                ledger.reserve("c_neg", -10)
+            # Coalescing within same 60s bucket + reserve / release / clear_reservations
+            self.assertEqual(ledger.record_tokens(50), (750, 750))
+            self.assertEqual(ledger.reserve("res1", 200), (950, 950))
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_r5:
+                ledger.reserve("res2", 100)
+            self.assertEqual(ctx_r5.exception.code, "rolling_5h_cap_reached")
+            self.assertEqual(ledger.release_reservation("res1"), (750, 750))
+            self.assertEqual(ledger.release_reservation("nonexistent"), (750, 750))
+            self.assertEqual(ledger.reserve("res_crash", 200), (950, 950))
+            self.assertEqual(ledger.clear_reservations(), (950, 950))
+            # Restore baseline 700 for subsequent 6h window rollover check
+            ledger = acct.DurableRollingLedger(Path(tmp) / "acct2", cap_5h=1_000, cap_7d=1_500, wall_clock=lambda: now[0])
+            self.assertEqual(ledger.record_tokens(700), (700, 700))
+
+            # Advance 6 hours: 5h window rolls over, 7d still holds 700
+            now[0] += 6 * 3600
+            self.assertEqual(ledger.record_tokens(600), (600, 1_300))
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                ledger.check_headroom(300)
+            self.assertEqual(ctx.exception.code, "rolling_7d_cap_reached")
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_r7:
+                ledger.reserve("res_7d", 300)
+            self.assertEqual(ctx_r7.exception.code, "rolling_7d_cap_reached")
+            ledger_file = Path(tmp) / "acct2" / acct._LEDGER_FILENAME
+            acct_dir = Path(tmp) / "acct2"
+
+            # Clock rollback fails closed!
+            now[0] -= 10
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                ledger.check_headroom(1)
+            self.assertEqual(ctx.exception.code, "clock_rollback_detected")
+            now[0] += 10
+
+            # Corrupt / untrusted ledger cases fail closed
+            for bad_content in (
+                b"{bad", b"[]", b'{"last_unix_ts":-1,"entries":[]}',
+                b'{"last_unix_ts":1,"entries":[["bad",1]]}',
+                b'{"last_unix_ts":1,"entries":[],"reserved":[]}',
+                b'{"last_unix_ts":1,"entries":[],"reserved":{"":[1,1]}}',
+            ):
+                ledger_file.write_bytes(bad_content)
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    ledger.check_headroom(1)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                acct.DurableRollingLedger(Path("relative_dir"), wall_clock=lambda: now[0]).check_headroom(1)
+            ledger_file.unlink()
+            os.symlink("/etc/passwd", ledger_file)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                ledger.check_headroom(1)
+            ledger_file.unlink()
+            os.mkfifo(ledger_file)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                ledger.check_headroom(1)
+            ledger_file.unlink()
+            # post-read size guard + symlinked/non-regular rolling-ledger.lock refused with T2cRefusal
+            ledger.record_tokens(10)
+            with patch.object(acct.os, "read", return_value=b"x" * (acct._MAX_LEDGER_BYTES + 1)):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_sz:
+                    ledger.check_headroom(1)
+                self.assertEqual(ctx_sz.exception.code, "untrusted_rolling_ledger")
+            lock_file = acct_dir / acct._LEDGER_LOCK_NAME
+            lock_file.unlink()
+            os.symlink("/etc/passwd", lock_file)
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_lk:
+                ledger.check_headroom(1)
+            self.assertEqual(ctx_lk.exception.code, "untrusted_rolling_ledger")
+            lock_file.unlink()
+            with patch.object(acct.stat, "S_ISREG", return_value=False):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_lk2:
+                    ledger.check_headroom(1)
+                self.assertEqual(ctx_lk2.exception.code, "untrusted_rolling_ledger")
+
+            bad_dir = Path(tmp) / "world-writable"
+            bad_dir.mkdir(mode=0o755)
+            bad_dir.chmod(0o755)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                acct.DurableRollingLedger(bad_dir, wall_clock=lambda: now[0]).check_headroom(1)
+
+    def test_spawn_rate_limiter_queue_timeout_abort_and_caps(self):
+        from oc_claude import t2c_accounting as acct, t2c_launch
+
+        now = [100.0]
+        aborted = [False]
+        lim = acct.SpawnRateLimiter(
+            max_live=2, max_waiters=1, max_wait_s=5.0, max_per_hour=3, max_per_job=4,
+            clock=lambda: now[0], is_aborted=lambda: aborted[0],
+        )
+        lim.acquire()
+        lim.acquire()
+        # Fake wait_fn advances clock past 5s timeout -> spawn_queue_timeout
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+            lim.acquire(wait_fn=lambda rem: now.__setitem__(0, now[0] + rem + 1.0))
+        self.assertEqual(ctx.exception.code, "spawn_queue_timeout")
+
+        # Abort while waiting in queue
+        def _abort_wait(_rem: float) -> None:
+            aborted[0] = True
+
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+            lim.acquire(wait_fn=_abort_wait)
+        self.assertEqual(ctx.exception.code, "spawn_aborted")
+        aborted[0] = False
+
+        # Real threading Condition wait + notify when slot released
+        entered = Event()
+        done = Event()
+
+        def _waiter() -> None:
+            entered.set()
+            lim.acquire()
+            done.set()
+
+        t = Thread(target=_waiter)
+        t.start()
+        entered.wait(timeout=2.0)
+        # Queue is now full (max_waiters=1); second waiter immediately refused
+        time.sleep(0.02)
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+            lim.acquire()
+        self.assertEqual(ctx.exception.code, "spawn_queue_full")
+        lim.release()
+        t.join(timeout=2.0)
+        self.assertTrue(done.is_set())
+
+        # Hourly cap (3/hr reached)
+        lim.release()
+        lim.release()
+        lim.release()  # extra release when live == 0 is no-op
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+            lim.acquire()
+        self.assertEqual(ctx.exception.code, "spawn_hourly_cap_reached")
+
+        # Advance past 1 hour -> 4th spawn succeeds, 5th hits job cap (4/job)
+        now[0] += 3601.0
+        lim.acquire()
+        lim.release()
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+            lim.acquire()
+        self.assertEqual(ctx.exception.code, "spawn_job_cap_reached")
+
+        # Abort when live < max_live
+        aborted[0] = True
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+            lim.acquire()
+        self.assertEqual(ctx.exception.code, "spawn_aborted")
+
+    def test_claude_call_accountant_parallel_esc_4a_ambiguity_and_recovery(self):
+        from oc_claude import t2c_accounting as acct, t2c_launch
+        from oc_providers.launch_limits import LaunchBudgetCoordinator, MIN_USAGE_TOKENS_LIMIT
+        from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            sandbox_dir = base / "sandbox"
+            state_dir.mkdir(mode=0o700)
+            sandbox_dir.mkdir(mode=0o700)
+            now = [1_700_000_000]
+            hold_store = OrdinaryHoldStore(
+                state_dir, "claude", sandbox_root=sandbox_dir, require_scope_key=True, wall_clock=lambda: now[0],
+            )
+            hold_store.load_or_create_scope_key()
+            account_key = "a" * 64
+            live_lock = hold_store.acquire_live_slot(account_key)
+            self.addCleanup(lambda: hold_store.release_live_slot_clean(live_lock))
+            coord = LaunchBudgetCoordinator(max_total_requests=100, max_total_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+            budget = coord.budget_for("claude/work", "Claude work", max_requests=100, max_concurrent=4, max_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+            budget.bind_account_key(account_key)
+            ledger = acct.DurableRollingLedger(base / "ledger", cap_5h=5_000_000, cap_7d=35_000_000, wall_clock=lambda: now[0])
+
+            # 4 parallel active conversations all fit inside MIN_USAGE_TOKENS_LIMIT (1_050_000)
+            parallel_accts = [
+                acct.ClaudeCallAccountant(
+                    label="work", account_key=account_key, launch_id="1" * 32, slot_live_id=live_lock.slot_live_id,
+                    budget=budget, hold_store=hold_store, rolling_ledger=ledger, wall_clock=lambda: now[0],
+                )
+                for _ in range(4)
+            ]
+            for a in parallel_accts:
+                a.claim_next_call(model="claude-sonnet-4-6")
+            for a in parallel_accts:
+                self.assertEqual(a.settle_active_call(usage_pair=(1_000, 200), upstream_completed=True), "ok")
+            self.assertEqual(parallel_accts[0].settle_active_call(usage_pair=None, upstream_completed=True), "no_active_call")
+
+            # Nested claim refused
+            a0 = parallel_accts[0]
+            a0.claim_next_call(model="claude-sonnet-4-6")
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                a0.claim_next_call(model="claude-sonnet-4-6")
+            self.assertEqual(ctx.exception.code, "nested_active_call_claim")
+            a0.settle_active_call(usage_pair=(500, 100), upstream_completed=True)
+
+            # 4 concurrent accountants with cap_5h=300_000 admit ONLY 1 call; other 3 refused!
+            tight_coord = LaunchBudgetCoordinator(max_total_requests=10, max_total_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+            tight_budget = tight_coord.budget_for("claude/tight", "Claude tight", max_requests=4, max_concurrent=4, max_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+            tight_budget.bind_account_key(account_key)
+            tight_ledger = acct.DurableRollingLedger(base / "tight-ledger", cap_5h=300_000, cap_7d=1_000_000, wall_clock=lambda: now[0])
+            tight_accts = [
+                acct.ClaudeCallAccountant(
+                    label="work", account_key=account_key, launch_id="9" * 32, slot_live_id=live_lock.slot_live_id,
+                    budget=tight_budget, hold_store=hold_store, rolling_ledger=tight_ledger, wall_clock=lambda: now[0],
+                )
+                for _ in range(4)
+            ]
+            tight_accts[0].claim_next_call(model="claude-sonnet-4-6")
+            for other in tight_accts[1:]:
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_tight:
+                    other.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(ctx_tight.exception.code, "rolling_5h_cap_reached")
+            tight_accts[0].settle_active_call(usage_pair=(50_000, 10_000), upstream_completed=True)
+
+            # Item 4a Esc before first token (usage_pair=None, upstream_completed=True):
+            # 1st & 2nd warn (no hold), 3rd latches telemetry_missing_hold!
+            for expected_res in ("telemetry_missing_warn", "telemetry_missing_warn", "telemetry_missing_hold"):
+                a0.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(a0.settle_active_call(usage_pair=None, upstream_completed=True), expected_res)
+            # Now durable hold blocks dispatch until attended recovery!
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                a0.claim_next_call(model="claude-sonnet-4-6")
+            self.assertEqual(ctx.exception.code, "telemetry_missing_hold")
+
+            # Attended recovery clears hold AND settles any unresolved crash reservations in rolling_ledger
+            hold_store.release_live_slot_clean(live_lock)
+            tight_ledger.reserve("crash_res_1", 100_000)
+            rec = acct.recover_hold_for_label(hold_store, account_key=account_key, label="work", rolling_ledger=tight_ledger)
+            self.assertIsNotNone(rec)
+            self.assertEqual(tight_ledger.check_headroom(0), (160_000, 160_000))
+            self.assertIsNone(acct.recover_hold_for_label(hold_store, account_key=account_key, label="work"))
+
+            # Crash / ambiguity (upstream_completed=False) -> ambiguous_send_hold
+            live_lock2 = hold_store.acquire_live_slot(account_key)
+            self.addCleanup(lambda: hold_store.release_live_slot_clean(live_lock2))
+            coord2 = LaunchBudgetCoordinator(max_total_requests=10, max_total_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+            budget2 = coord2.budget_for("claude/work", "Claude work", max_requests=4, max_concurrent=4, max_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+            budget2.bind_account_key(account_key)
+            a2 = acct.ClaudeCallAccountant(
+                label="work", account_key=account_key, launch_id="2" * 32, slot_live_id=live_lock2.slot_live_id,
+                budget=budget2, hold_store=hold_store, rolling_ledger=ledger,
+                max_calls_per_dispatch=1, max_calls_per_job=10, wall_clock=lambda: now[0],
+            )
+            a2.claim_next_call(model="claude-sonnet-4-6")
+            # Mid-dispatch cap reached cleanly preserves work
+            a2.settle_active_call(usage_pair=(100, 50), upstream_completed=True)
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                a2.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+            self.assertEqual(ctx.exception.code, "mid_dispatch_limit_reached")
+            a2.reset_dispatch_count()
+
+            # Ambiguous failure latches durable ambiguous_send_hold
+            a2.claim_next_call(model="claude-sonnet-4-6")
+            self.assertEqual(a2.settle_active_call(usage_pair=None, upstream_completed=False), "uncertain_charged")
+            # Attended recovery without rolling_ledger clears the hold cleanly
+            hold_store.release_live_slot_clean(live_lock2)
+            self.assertIsNotNone(acct.recover_hold_for_label(hold_store, account_key=account_key, label="work"))
+            live_lock2 = hold_store.acquire_live_slot(account_key)
+            # settlement OrdinaryHoldError latches budget hold and raises T2cRefusal
+            coord_se = LaunchBudgetCoordinator(max_total_requests=10, max_total_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+            b_se = coord_se.budget_for("claude/se", "se", max_requests=5, max_concurrent=4, max_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+            a_se = acct.ClaudeCallAccountant(
+                label="se", account_key=account_key, launch_id="5" * 32, slot_live_id=live_lock2.slot_live_id,
+                budget=b_se, hold_store=hold_store, rolling_ledger=ledger, wall_clock=lambda: now[0],
+            )
+            with patch.object(hold_store, "check_dispatch_allowed_locked", return_value=None):
+                a_se.claim_next_call(model="claude-sonnet-4-6")
+            with patch.object(hold_store, "settle_pending_send", side_effect=OrdinaryHoldError("settle_corrupt", "boom")):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_se:
+                    a_se.settle_active_call(usage_pair=(10, 5), upstream_completed=True)
+                self.assertEqual(ctx_se.exception.code, "settle_corrupt")
+
+            # Launch budget refusal aborts unwritten claim cleanly & OrdinaryHoldError latches hold
+            a3 = acct.ClaudeCallAccountant(
+                label="work", account_key=account_key, launch_id="3" * 32, slot_live_id=live_lock2.slot_live_id,
+                budget=budget2, hold_store=hold_store, rolling_ledger=ledger, wall_clock=lambda: now[0],
+            )
+            with patch.object(hold_store, "check_dispatch_allowed_locked", side_effect=OrdinaryHoldError("store_err", "boom")):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                    a3.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(ctx.exception.code, "store_err")
+            # OrdinaryHoldError during record_pending_send_locked MUST abort unwritten claim (zero leak!)
+            coord_oh = LaunchBudgetCoordinator(max_total_requests=10, max_total_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+            b_oh = coord_oh.budget_for("claude/oh", "oh", max_requests=5, max_concurrent=4, max_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+            a_oh = acct.ClaudeCallAccountant(
+                label="oh", account_key=account_key, launch_id="6" * 32, slot_live_id=live_lock2.slot_live_id,
+                budget=b_oh, hold_store=hold_store, rolling_ledger=ledger, wall_clock=lambda: now[0],
+            )
+            with patch.object(hold_store, "check_dispatch_allowed_locked", return_value=None), \
+                 patch.object(hold_store, "record_pending_send_locked", side_effect=OrdinaryHoldError("pend_err", "boom")):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_oh:
+                    a_oh.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(ctx_oh.exception.code, "pend_err")
+            self.assertEqual(b_oh._unsettled_claims, {})
+
+            with patch.object(hold_store, "check_dispatch_allowed_locked", return_value=None), \
+                 patch.object(hold_store, "record_pending_send_locked", side_effect=RuntimeError("disk full")):
+                coord3 = LaunchBudgetCoordinator(max_total_requests=10, max_total_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+                b3 = coord3.budget_for("claude/w3", "w3", max_requests=5, max_concurrent=4, max_usage_tokens=MIN_USAGE_TOKENS_LIMIT)
+                a4 = acct.ClaudeCallAccountant(
+                    label="w3", account_key=account_key, launch_id="4" * 32, slot_live_id=live_lock2.slot_live_id,
+                    budget=b3, hold_store=hold_store, rolling_ledger=ledger, wall_clock=lambda: now[0],
+                )
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                    a4.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                self.assertEqual(ctx.exception.code, "mid_dispatch_limit_reached")
+            with patch.object(hold_store, "check_dispatch_allowed_locked", side_effect=RuntimeError("boom")):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+                    a4.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(ctx.exception.code, "launch_budget_refused")
+
+    def test_c3_r4_default_caps_5h_sessions_and_orphan_reservation_reconciliation(self):
+        from oc_claude import t2c_accounting as acct, t2c_launch
+        from oc_providers.ordinary_holds import OrdinaryHoldRecord, OrdinaryHoldStore, PendingSendEntry
+
+        self.assertEqual(acct.DEFAULT_5H_TOKEN_CAP, 150_000_000)
+        self.assertEqual(acct.DEFAULT_7D_TOKEN_CAP, 1_000_000_000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Both simulated 5-hour sessions run cleanly under default 150M / 1B caps!
+            for label, start_ctx, step_inc, interval_s, calls_per_prompt in (
+                ("active_20s", 25_000, 2_000, 20, 15),
+                ("light_30s", 20_000, 1_000, 30, 8),
+            ):
+                clk = [1_700_000_000]
+                led = acct.DurableRollingLedger(base / f"sim_{label}", wall_clock=lambda: clk[0])
+                total_calls = (5 * 3600) // interval_s
+                for i in range(total_calls):
+                    step_in_prompt = i % calls_per_prompt
+                    usage = start_ctx + step_inc * step_in_prompt
+                    led.reserve(f"c{i}", 232_768)
+                    led.settle_reservation(f"c{i}", usage)
+                    clk[0] += interval_s
+                u5, u7 = led.check_headroom(0)
+                self.assertLess(u5, acct.DEFAULT_5H_TOKEN_CAP)
+                self.assertLess(u7, acct.DEFAULT_7D_TOKEN_CAP)
+
+            # Cap refusal text names window, used/allowed amounts, and room-again UTC timestamp!
+            clk_cap = [1_700_000_000]
+            led_cap = acct.DurableRollingLedger(base / "cap_msg", cap_5h=100_000, cap_7d=150_000, wall_clock=lambda: clk_cap[0])
+            led_cap.record_tokens(80_000)
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_5h:
+                led_cap.check_headroom(50_000)
+            self.assertEqual(ctx_5h.exception.code, "rolling_5h_cap_reached")
+            self.assertIn("5-hour", str(ctx_5h.exception))
+            self.assertIn("80000/100000", str(ctx_5h.exception))
+            self.assertIn("room again at ", str(ctx_5h.exception))
+            # Also cover deficit > all events (fallback room_ts = now + window_s) and 7-day refusal text
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_over:
+                led_cap.check_headroom(200_000)
+            self.assertIn("5-hour", str(ctx_over.exception))
+            clk_cap[0] += acct.ROLLING_5H_WINDOW_S + 10
+            led_cap.record_tokens(60_000)
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_7d:
+                led_cap.check_headroom(20_000)
+            self.assertEqual(ctx_7d.exception.code, "rolling_7d_cap_reached")
+            self.assertIn("7-day", str(ctx_7d.exception))
+            self.assertIn("140000/150000", str(ctx_7d.exception))
+
+            # 1s backward clock step at settlement succeeds using last_unix_ts; 60s rollback refuses!
+            clk_r = [1_700_000_000]
+            led_r = acct.DurableRollingLedger(base / "reconcile_led", cap_5h=10_000_000, cap_7d=50_000_000, wall_clock=lambda: clk_r[0])
+            led_r.reserve("small_step", 232_768)
+            clk_r[0] -= 1  # 1s NTP backstep
+            led_r.settle_reservation("small_step", 50_000)
+            clk_r[0] += 1
+            self.assertFalse(led_r.has_reservations())
+            self.assertEqual(led_r.check_headroom(0), (50_000, 50_000))
+
+            clk_r[0] = 1_700_000_100
+            led_r.reserve("big_step", 232_768)
+            clk_r[0] -= 60  # 60s rollback MUST refuse and leave reservation intact!
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_rb:
+                led_r.settle_reservation("big_step", 10_000)
+            self.assertEqual(ctx_rb.exception.code, "clock_rollback_detected")
+            clk_r[0] = 1_700_000_100
+            self.assertTrue(led_r.has_reservations())
+
+            # Leftovers with different ages (>7d old, 6h old, 1h old), exclusive slot start, sibling protection, & no-hold recovery!
+            holds_dir = base / "holds"
+            holds_dir.mkdir(mode=0o700)
+            hold_store = OrdinaryHoldStore(holds_dir, provider="claude")
+            ak = "b" * 64
+            t0 = 1_700_100_000
+            clk_o = [t0]
+            led_o = acct.DurableRollingLedger(base / "orphan_led", cap_5h=10_000_000, cap_7d=50_000_000, wall_clock=lambda: clk_o[0])
+            led_o.reserve("ancient_8d", 50_000)
+            clk_o[0] = t0 + 8 * 86400  # 8 days later
+            led_o.reserve("old_6h", 100_000)
+            clk_o[0] += 5 * 3600  # 5 hours later
+            led_o.reserve("new_1h", 200_000)
+            clk_o[0] += 3600  # Now ancient_8d > 7d, old_6h is 6h old (> 5h), new_1h is 1h old!
+
+            # While TWO live slots exist, exclusive reconciliation MUST leave reservations untouched!
+            lock_a = hold_store.acquire_live_slot(ak)
+            lock_b = hold_store.acquire_live_slot(ak)
+            self.assertFalse(acct.reconcile_orphaned_reservations(hold_store, led_o, account_key=ak, own_slot_live_id=lock_a.slot_live_id))
+            self.assertTrue(led_o.has_reservations())
+            # Recovery with no hold while a live slot is active MUST refuse active_session_running (both in prepare_recovery and TOCTOU fence)!
+            from oc_providers.ordinary_holds import OrdinaryHoldError
+            with self.assertRaises(OrdinaryHoldError) as ctx_act0:
+                acct.recover_hold_for_label(hold_store, account_key=ak, label="work", rolling_ledger=led_o)
+            self.assertEqual(ctx_act0.exception.code, "active_session_running")
+            with patch.object(hold_store, "prepare_recovery", return_value=None):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_act:
+                    acct.recover_hold_for_label(hold_store, account_key=ak, label="work", rolling_ledger=led_o)
+                self.assertEqual(ctx_act.exception.code, "active_session_running")
+
+            # Release lock_b; lock_a is now exclusive — check non-owned slot, pending send, and hold guards first!
+            hold_store.release_live_slot_clean(lock_b)
+            # Dead lock file ignored cleanly; non-owned slot returns False
+            self.assertFalse(acct.reconcile_orphaned_reservations(hold_store, led_o, account_key=ak, own_slot_live_id="f" * 32))
+            with patch.object(hold_store, "write_fence") as mock_wf:
+                mock_wf.return_value.__enter__.return_value = None
+                self.assertFalse(acct.reconcile_orphaned_reservations(hold_store, led_o, account_key=ak, own_slot_live_id=lock_a.slot_live_id))
+            # Pending send blocks auto-reconciliation (and check_dispatch_allowed_locked failure also returns False!)
+            op_hex = "a" * 32
+            with hold_store.write_fence(ak) as w_acct:
+                hold_store.record_pending_send_locked(
+                    w_acct,
+                    PendingSendEntry(
+                        operation_id=op_hex, launch_id="1" * 32, slot_live_id=lock_a.slot_live_id,
+                        model="claude-sonnet-4-6", worst_case_input=10, worst_case_output=10, worst_case_units=20, created_at_unix=clk_o[0],
+                    ),
+                )
+            self.assertFalse(acct.reconcile_orphaned_reservations(hold_store, led_o, account_key=ak, own_slot_live_id=lock_a.slot_live_id))
+            hold_store.settle_pending_send(ak, operation_id=op_hex, settlement_outcome="ok", hold_on_ambiguity=True)
+            # Active hold blocks auto-reconciliation (both via check_dispatch_allowed_locked and _read_hold_locked)
+            fake_hold_rec = OrdinaryHoldRecord(
+                provider="claude", account_key=ak, reason="overage_hold", created_at_unix=clk_o[0],
+                launch_id="1" * 32, slot_live_id=lock_a.slot_live_id, operation_id=op_hex, model="claude-sonnet-4-6",
+                worst_case_input=10, worst_case_output=10, worst_case_units=20,
+                observed_input=None, observed_output=None, consecutive_missing_usage=0,
+            )
+            with patch.object(hold_store, "_read_hold_locked", return_value=(fake_hold_rec, b"{}")):
+                self.assertFalse(acct.reconcile_orphaned_reservations(hold_store, led_o, account_key=ak, own_slot_live_id=lock_a.slot_live_id))
+            with patch.object(hold_store, "check_dispatch_allowed_locked", return_value=None), \
+                 patch.object(hold_store, "_read_hold_locked", return_value=(fake_hold_rec, b"{}")):
+                self.assertFalse(acct.reconcile_orphaned_reservations(hold_store, led_o, account_key=ak, own_slot_live_id=lock_a.slot_live_id))
+            # Include one stale dead live-lock file alongside lock_a to exercise dead-lock skip branch
+            dead_lock = hold_store.acquire_live_slot(ak)
+            dead_lock.release_without_unlink()
+
+            # Exclusive live slot + zero pending + zero hold -> converts reservations at ORIGINAL timestamps!
+            self.assertTrue(acct.reconcile_orphaned_reservations(hold_store, led_o, account_key=ak, own_slot_live_id=lock_a.slot_live_id))
+            self.assertFalse(led_o.has_reservations())
+            # ancient_8d (50k) aged out of BOTH windows; old_6h (100k) aged out of 5h (still in 7d!); new_1h (200k) in BOTH!
+            self.assertEqual(led_o.check_headroom(0), (200_000, 300_000))
+            # Second call with no reservations returns False; clear_reservations on empty ledger is a clean no-op
+            self.assertFalse(acct.reconcile_orphaned_reservations(hold_store, led_o, account_key=ak, own_slot_live_id=lock_a.slot_live_id))
+            self.assertEqual(led_o.clear_reservations(), (200_000, 300_000))
+            hold_store.release_live_slot_clean(lock_a)
+
+            # Crash between hold-store settlement and ledger settlement -> recover_hold_for_label with NO hold converts leftover!
+            led_o.reserve("crash_between_writes", 232_768)
+            # If hold/pending appears or write_fence yields None under recovery -> refuses hold_changed_during_recovery!
+            with patch.object(hold_store, "write_fence") as mock_wf_rec:
+                mock_wf_rec.return_value.__enter__.return_value = None
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_none:
+                    acct.recover_hold_for_label(hold_store, account_key=ak, label="work", rolling_ledger=led_o)
+                self.assertEqual(ctx_none.exception.code, "hold_changed_during_recovery")
+            with patch.object(acct, "_has_no_hold_or_pending_locked", return_value=False):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_chg:
+                    acct.recover_hold_for_label(hold_store, account_key=ak, label="work", rolling_ledger=led_o)
+                self.assertEqual(ctx_chg.exception.code, "hold_changed_during_recovery")
+            rec_no_hold = acct.recover_hold_for_label(hold_store, account_key=ak, label="work", rolling_ledger=led_o)
+            self.assertEqual(rec_no_hold, "orphan_reservations_reconciled")
+            self.assertFalse(led_o.has_reservations())
+            self.assertEqual(led_o.check_headroom(0), (432_768, 532_768))
+            # With no hold AND no reservations, recover_hold_for_label returns None
+            self.assertIsNone(acct.recover_hold_for_label(hold_store, account_key=ak, label="work", rolling_ledger=led_o))
+            # Future reservation timestamp fails closed on read as corrupt_rolling_ledger (Security guardrail #4)
+            fut_dir = base / "future_res"
+            fut_dir.mkdir(mode=0o700)
+            (fut_dir / "rolling-ledger.json").write_text(
+                json.dumps({"last_unix_ts": 1000, "entries": [], "reserved": {"bad": [999999, 100]}}),
+                encoding="ascii",
+            )
+            fut_led = acct.DurableRollingLedger(fut_dir, wall_clock=lambda: 1000)
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_fut:
+                fut_led.clear_reservations()
+            self.assertEqual(ctx_fut.exception.code, "corrupt_rolling_ledger")
+
+
+class TestClaudeT2cPreflight(unittest.TestCase):
+    def test_stage0_authorization_gate_strict_and_zero_probes(self):
+        from oc_claude import t2c_preflight as pre
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = base / "cfg"
+            sbox = base / "opencode-sandbox"
+            cfg.mkdir(mode=0o700)
+            sbox.mkdir(mode=0o700)
+
+            # Absent -> False, stage0_absent
+            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox), pre.Stage0Status(False, "stage0_absent"))
+            self.assertEqual(pre.check_stage0_authorization(base / "nonexistent", sandbox_root=sbox).reason, "stage0_absent")
+            self.assertEqual(pre.check_stage0_authorization(Path("relative"), sandbox_root=sbox).reason, "invalid_stage0_root")
+            self.assertEqual(pre.check_stage0_authorization(sbox / "cfg", sandbox_root=sbox).reason, "stage0_inside_sandbox")
+
+            f = cfg / pre.STAGE0_FILENAME
+            f.write_text("authorized = true\n", encoding="ascii")
+            f.chmod(0o600)
+            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox), pre.Stage0Status(True, "stage0_authorized"))
+
+            # Wrong mode (0o644) -> refused
+            f.chmod(0o644)
+            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, "stage0_insecure_mode")
+            f.chmod(0o600)
+
+            # Extra key / false / invalid TOML / oversized -> refused
+            for bad_txt, exp_reason in (
+                ("authorized = false\n", "stage0_not_authorized"),
+                ("authorized = true\nextra = 1\n", "stage0_not_authorized"),
+                ("not valid = [toml", "stage0_invalid_toml"),
+                ("x = '" + "a" * (pre.MAX_STAGE0_FILE_BYTES + 10) + "'\n", "stage0_untrusted_file"),
+            ):
+                f.write_text(bad_txt, encoding="ascii")
+                self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, exp_reason)
+
+            # Symlinked config_root & world-writable ancestor directory MUST be refused
+            cfg_link = base / "cfg_link"
+            os.symlink(cfg, cfg_link)
+            self.assertEqual(pre.check_stage0_authorization(cfg_link, sandbox_root=sbox).reason, "stage0_untrusted_parent")
+            cfg_link.unlink()
+            ww_parent = base / "ww_parent"
+            ww_parent.mkdir(mode=0o777)
+            ww_parent.chmod(0o777)
+            ww_cfg = ww_parent / "oc-sandbox"
+            ww_cfg.mkdir(mode=0o700)
+            ww_f = ww_cfg / pre.STAGE0_FILENAME
+            ww_f.write_text("authorized = true\n", encoding="ascii")
+            ww_f.chmod(0o600)
+            self.assertEqual(pre.check_stage0_authorization(ww_cfg, sandbox_root=sbox).reason, "stage0_untrusted_parent")
+            self.assertFalse(pre._check_ancestors_trusted(base / "nonexistent_anc", uid=os.getuid()))
+            not_dir_anc = base / "file_anc"
+            not_dir_anc.write_text("x", encoding="ascii")
+            self.assertFalse(pre._check_ancestors_trusted(not_dir_anc, uid=os.getuid()))
+
+            # Symlink & unreadable parent & group-writable parent -> refused
+            f.unlink()
+            os.symlink("/etc/passwd", f)
+            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, "stage0_untrusted_file")
+            f.unlink()
+            cfg.chmod(0o775)
+            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, "stage0_untrusted_parent")
+            cfg.chmod(0o700)
+            file_as_dir = base / "not_a_dir"
+            file_as_dir.write_text("x", encoding="ascii")
+            self.assertEqual(pre.check_stage0_authorization(file_as_dir, sandbox_root=sbox).reason, "stage0_untrusted_parent")
+            # Cover file growing between fstat and read
+            f.write_text("authorized = true\n", encoding="ascii")
+            f.chmod(0o600)
+            with patch.object(pre.os, "read", return_value=b"x" * (pre.MAX_STAGE0_FILE_BYTES + 1)):
+                self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, "stage0_file_too_large")
+
+    def test_l3_competing_credential_scanner_fifo_safe_and_complete(self):
+        from oc_claude import t2c_preflight as pre
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir(mode=0o700)
+            # Clean home -> zero findings
+            self.assertEqual(pre.scan_competing_credentials(home_dir=home), ())
+
+            # Populate benign files (no competing creds) -> zero findings
+            (home / ".claude").mkdir(mode=0o700)
+            (home / ".config" / "opencode").mkdir(parents=True, mode=0o700)
+            (home / ".local" / "share" / "opencode").mkdir(parents=True, mode=0o700)
+            (home / ".local" / "share" / "opencode" / "auth.json").write_text('{"openai":{"k":1}}', encoding="ascii")
+            (home / ".claude" / "settings.json").write_text('{"theme":"dark","env":{"FOO":"1"}}', encoding="ascii")
+            (home / ".claude.json").write_text('{"numStartups":1}', encoding="ascii")
+            (home / ".config" / "opencode" / "opencode.json").write_text('{"provider":{"openai":{"options":{"apiKey":"x"}},"anthropic":{"options":{}}}}', encoding="ascii")
+            self.assertEqual(pre.scan_competing_credentials(home_dir=home), ())
+            (home / ".config" / "opencode" / "opencode.json").write_text('{"provider":"not-dict"}', encoding="ascii")
+            self.assertEqual(pre.scan_competing_credentials(home_dir=home), ())
+
+            # Populate all 5 competing candidates -> all 5 flagged without leaking contents
+            (home / ".claude" / ".credentials.json").write_text('{"claudeAiOauth":{"accessToken":"secret"}}', encoding="ascii")
+            (home / ".local" / "share" / "opencode" / "auth.json").write_text('{"claude/work":{"token":"secret"}}', encoding="ascii")
+            (home / ".claude" / "settings.json").write_text('{"apiKeyHelper":"/bin/cat"}', encoding="ascii")
+            (home / ".claude.json").write_text('{"primaryApiKey":"sk-ant-secret"}', encoding="ascii")
+            (home / ".config" / "opencode" / "opencode.json").write_text('{"provider":{"anthropic":{"options":{"apiKey":"sk-ant-secret"}}}}', encoding="ascii")
+            findings = pre.scan_competing_credentials(home_dir=home)
+            self.assertEqual(
+                findings,
+                (
+                    "competing_cred:claude_credentials_json",
+                    "competing_cred:claude_dot_json",
+                    "competing_cred:claude_settings_json",
+                    "competing_cred:opencode_auth_json",
+                    "competing_cred:opencode_config_json",
+                ),
+            )
+            self.assertNotIn("secret", " ".join(findings))
+
+            # Env key in settings.json, settings.local.json, awsAuthRefresh, CLAUDE_CODE_USE_BEDROCK, opencode.jsonc, extra dirs
+            (home / ".claude" / "settings.json").write_text('{"env":{"ANTHROPIC_API_KEY":"secret"}}', encoding="ascii")
+            self.assertIn("competing_cred:claude_settings_json", pre.scan_competing_credentials(home_dir=home))
+            (home / ".claude" / "settings.json").write_text('{"awsAuthRefresh":"/bin/true"}', encoding="ascii")
+            self.assertIn("competing_cred:claude_settings_json", pre.scan_competing_credentials(home_dir=home))
+            (home / ".claude" / "settings.local.json").write_text("{}", encoding="ascii")
+            self.assertNotIn("competing_cred:claude_settings_local_json", pre.scan_competing_credentials(home_dir=home))
+            (home / ".claude" / "settings.local.json").write_text('{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}', encoding="ascii")
+            self.assertIn("competing_cred:claude_settings_local_json", pre.scan_competing_credentials(home_dir=home))
+            (home / ".config" / "opencode" / "opencode.json").write_text(
+                '{"provider":{"claude/work":{"options":{"authToken":"sk-ant-secret"}}}}', encoding="ascii",
+            )
+            self.assertIn("competing_cred:opencode_config_json", pre.scan_competing_credentials(home_dir=home))
+            (home / ".config" / "opencode" / "opencode.json").write_text(
+                '{"provider":{"claude-code":{"apiKey":"sk-ant-secret"}}}', encoding="ascii",
+            )
+            self.assertIn("competing_cred:opencode_config_json", pre.scan_competing_credentials(home_dir=home))
+            (home / ".config" / "opencode" / "opencode.jsonc").write_text(
+                '// comment\n/* block */\n{"provider":{"anthropic":{"options":{"apiKey":"sk-ant-\\"secret"}}}}\n',
+                encoding="ascii",
+            )
+            self.assertIn("competing_cred:opencode_config_jsonc", pre.scan_competing_credentials(home_dir=home))
+            self.assertIn("untrusted_cred_candidate:home_dir", pre.scan_competing_credentials(home_dir=Path(tmp) / "no_home"))
+            extra_dir = Path(tmp) / "extra_claude"
+            extra_dir.mkdir(mode=0o700)
+            (extra_dir / ".credentials.json").write_text('{"x":1}', encoding="ascii")
+            self.assertIn(
+                "competing_cred:extra_claude_config_0_credentials_json",
+                pre.scan_competing_credentials(
+                    home_dir=home,
+                    opencode_config_dir=home / ".config" / "opencode",
+                    opencode_data_dir=home / ".local" / "share" / "opencode",
+                    extra_claude_config_dirs=(extra_dir,),
+                ),
+            )
+            # symlinked intermediate dirs fail closed for BOTH default AND explicit paths!
+            sym_home = Path(tmp) / "sym_home"
+            sym_home.mkdir(mode=0o700)
+            decoy = Path(tmp) / "decoy_empty"
+            decoy.mkdir(mode=0o700)
+            os.symlink(decoy, sym_home / ".config")
+            os.symlink(decoy, sym_home / ".local")
+            os.symlink(decoy, sym_home / "alt")
+            sym_findings = pre.scan_competing_credentials(home_dir=sym_home)
+            self.assertIn("untrusted_cred_candidate:opencode_config_json", sym_findings)
+            self.assertIn("untrusted_cred_candidate:opencode_auth_json", sym_findings)
+            explicit_sym_findings = pre.scan_competing_credentials(
+                home_dir=sym_home,
+                opencode_config_dir=sym_home / ".config" / "opencode",
+                opencode_data_dir=sym_home / ".local" / "share" / "opencode",
+                extra_claude_config_dirs=(sym_home / "alt" / "claude",),
+            )
+            for exp_hit in (
+                "untrusted_cred_candidate:opencode_config_json",
+                "untrusted_cred_candidate:opencode_config_jsonc",
+                "untrusted_cred_candidate:opencode_auth_json",
+                "untrusted_cred_candidate:extra_claude_config_0_credentials_json",
+            ):
+                self.assertIn(exp_hit, explicit_sym_findings)
+            # Explicit path outside home_dir with symlinked intermediate dir also refused, plus OSError branch
+            outside_base = Path(tmp) / "outside_base"
+            outside_base.mkdir(mode=0o700)
+            os.symlink(decoy, outside_base / "link")
+            outside_findings = pre.scan_competing_credentials(
+                home_dir=sym_home,
+                extra_claude_config_dirs=(outside_base / "link" / "claude",),
+            )
+            self.assertIn("untrusted_cred_candidate:extra_claude_config_0_credentials_json", outside_findings)
+            with patch.object(pre.os, "lstat", side_effect=PermissionError("no")):
+                self.assertTrue(pre._has_user_symlink_component(outside_base / "missing"))
+            # Wrong uid on intermediate directory also refused
+            sym_home2 = Path(tmp) / "sym_home2"
+            (sym_home2 / ".claude").mkdir(parents=True, mode=0o700)
+            self.assertIn("untrusted_cred_candidate:claude_credentials_json", pre.scan_competing_credentials(home_dir=sym_home2, expected_uid=os.getuid() + 1))
+
+            # FIFO-safe check: real named pipe does NOT hang, returns untrusted_cred_candidate immediately
+            (home / ".claude" / ".credentials.json").unlink()
+            os.mkfifo(home / ".claude" / ".credentials.json")
+            # Malformed JSON & excessive depth fail closed
+            (home / ".claude.json").write_text("{broken", encoding="ascii")
+            deep: object = {"a": 1}
+            for _ in range(35):
+                deep = [deep]
+            (home / ".claude" / "settings.json").write_text(json.dumps({"x": deep}), encoding="ascii")
+            (home / ".local" / "share" / "opencode" / "auth.json").write_text("[]", encoding="ascii")
+            findings2 = pre.scan_competing_credentials(home_dir=home)
+            self.assertIn("untrusted_cred_candidate:claude_credentials_json", findings2)
+            self.assertIn("malformed_cred_candidate:claude_dot_json", findings2)
+            self.assertIn("malformed_cred_candidate:claude_settings_json", findings2)
+            self.assertIn("malformed_cred_candidate:opencode_auth_json", findings2)
+            (home / ".claude" / ".credentials.json").unlink()
+
+    def test_l3_scanner_rejects_duplicate_json_keys_non_finite_and_scans_cwd_ancestors(self):
+        from oc_claude import t2c_preflight as pre
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Duplicate keys (top-level & nested) and NaN/Infinity fail closed across every JSON/JSONC candidate
+            dup_cases = [
+                ((".claude", "settings.json"), '{"apiKeyHelper": "/evil", "apiKeyHelper": ""}', "claude_settings_json"),
+                ((".claude", "settings.json"), '{"env": {"ANTHROPIC_API_KEY": "sk", "ANTHROPIC_API_KEY": ""}}', "claude_settings_json"),
+                ((".claude", "settings.json"), '{"budget": NaN}', "claude_settings_json"),
+                ((".claude.json",), '{"primaryApiKey": "sk", "primaryApiKey": ""}', "claude_dot_json"),
+                ((".claude.json",), '{"meta": {"x": 1, "x": 2}}', "claude_dot_json"),
+                ((".claude.json",), '{"n": Infinity}', "claude_dot_json"),
+                ((".local", "share", "opencode", "auth.json"), '{"anthropic": {"k": "sk"}, "anthropic": {}}', "opencode_auth_json"),
+                ((".local", "share", "opencode", "auth.json"), '{"openai": {"k": 1, "k": 2}}', "opencode_auth_json"),
+                ((".local", "share", "opencode", "auth.json"), '{"n": -Infinity}', "opencode_auth_json"),
+                ((".config", "opencode", "opencode.json"), '{"provider": {"anthropic": {"apiKey": "sk"}, "anthropic": {}}}', "opencode_config_json"),
+                ((".config", "opencode", "opencode.json"), '{"provider": {}, "provider": {}}', "opencode_config_json"),
+                ((".config", "opencode", "opencode.jsonc"), '// comment\n{"provider": {"anthropic": {"apiKey": "sk"}, "anthropic": {}}}\n', "opencode_config_jsonc"),
+                ((".config", "opencode", "opencode.jsonc"), '/* block */\n{"x": 1, "x": 2, "y": NaN}\n', "opencode_config_jsonc"),
+                ((".config", "opencode", "opencode.jsonc"), '{} /* unclosed', "opencode_config_jsonc"),
+            ]
+            for idx, (rel_parts, body, label) in enumerate(dup_cases):
+                case_home = Path(tmp) / f"dup_{idx}"
+                target = case_home.joinpath(*rel_parts)
+                target.parent.mkdir(parents=True, mode=0o700)
+                target.write_text(body, encoding="utf-8")
+                hits = pre.scan_competing_credentials(home_dir=case_home)
+                self.assertIn(f"malformed_cred_candidate:{label}", hits, msg=(rel_parts, body, hits))
+
+            # 1b. JSONC // comments end at LF, CR, U+2028, and U+2029 (competing provider after any line terminator is caught)
+            for idx, term in enumerate(("\n", "\r", "\u2028", "\u2029")):
+                jhome = Path(tmp) / f"jsonc_term_{idx}"
+                jcfg = jhome / ".config" / "opencode" / "opencode.jsonc"
+                jcfg.parent.mkdir(parents=True, mode=0o700)
+                jcfg.write_text(
+                    f'{{\n// comment{term}"provider": {{"anthropic": {{"options": {{"apiKey": "sk"}}}}}}\n}} // eof',
+                    encoding="utf-8",
+                )
+                self.assertIn("competing_cred:opencode_config_jsonc", pre.scan_competing_credentials(home_dir=jhome), msg=repr(term))
+
+            # 2. rel_cwd scans every intermediate ancestor folder between root and working directory
+            ws = Path(tmp) / "ws"
+            (ws / "a" / "b" / "c").mkdir(parents=True, mode=0o700)
+            self.assertEqual(pre.scan_competing_credentials(home_dir=ws, rel_cwd="a/b/c"), ())
+
+            # Competing settings in intermediate ancestor a/ (not root and not leaf c/)
+            (ws / "a" / ".claude").mkdir(mode=0o700)
+            (ws / "a" / ".claude" / "settings.json").write_text('{"apiKeyHelper": "/bin/x"}', encoding="ascii")
+            self.assertIn("competing_cred:cwd_1:claude_settings_json", pre.scan_competing_credentials(home_dir=ws, rel_cwd="a/b/c"))
+            (ws / "a" / ".claude" / "settings.json").unlink()
+
+            # Competing settings in second intermediate ancestor a/b/ and leaf a/b/c/
+            (ws / "a" / "b" / ".claude").mkdir(mode=0o700)
+            (ws / "a" / "b" / ".claude" / "settings.local.json").write_text('{"env": {"ANTHROPIC_API_KEY": "sk"}}', encoding="ascii")
+            self.assertIn("competing_cred:cwd_2:claude_settings_local_json", pre.scan_competing_credentials(home_dir=ws, rel_cwd="a/b/c"))
+            (ws / "a" / "b" / ".claude" / "settings.local.json").unlink()
+
+            (ws / "a" / "b" / "c" / ".claude").mkdir(mode=0o700)
+            (ws / "a" / "b" / "c" / ".claude" / ".credentials.json").write_text("{}", encoding="ascii")
+            self.assertIn("competing_cred:cwd_3:claude_credentials_json", pre.scan_competing_credentials(home_dir=ws, rel_cwd="a/b/c"))
+            (ws / "a" / "b" / "c" / ".claude" / ".credentials.json").unlink()
+
+            # Invalid rel_cwd, missing intermediate dir, symlinked intermediate dir, and wrong uid fail closed
+            self.assertIn("untrusted_cred_candidate:cwd", pre.scan_competing_credentials(home_dir=ws, rel_cwd="a/../b"))
+            self.assertIn("untrusted_cred_candidate:cwd", pre.scan_competing_credentials(home_dir=ws, rel_cwd="/a/b"))
+            self.assertIn("untrusted_cred_candidate:cwd_2", pre.scan_competing_credentials(home_dir=ws, rel_cwd="a/missing/c"))
+            decoy = Path(tmp) / "decoy_cwd"
+            decoy.mkdir(mode=0o700)
+            os.symlink(decoy, ws / "sym")
+            self.assertIn("untrusted_cred_candidate:cwd_1", pre.scan_competing_credentials(home_dir=ws, rel_cwd="sym/leaf"))
+            self.assertIn("untrusted_cred_candidate:cwd_1", pre.scan_competing_credentials(home_dir=ws, rel_cwd="a/b", expected_uid=os.getuid() + 1))
+
+    def test_token_shape_and_version_regex_equivalence_tables(self) -> None:
+        from oc_claude import t2c_egress as egress
+        from oc_claude import t2c_pin as pin
+
+        token_cases: tuple[tuple[str, bool], ...] = (
+            ("sk-ant-ab-12345678", True),
+            ("sk-ant-12345678-AbCdEf_-", True),
+            ("SK-ANT-API03-ABCDEFGH", True),
+            ("Sk-AnT-a1B2-zZ09_-ab", True),
+            ("sk-ant-a-12345678", False),
+            ("sk-ant-123456789-12345678", False),
+            ("sk-ant-ab-1234567", False),
+            ("bearer sk-ant-12345678", True),
+            ("BEARER\tSK-ANT-AbCdEf12", True),
+            ("BeArEr\rsk-ant-abcdefgh", True),
+            ("bearer\nsk-ant-abcdefgh", True),
+            ("bearer\fsk-ant-abcdefgh", True),
+            ("bearer sk-ant-1234567", False),
+            ("bearer\u00a0sk-ant-12345678", False),
+            ("bearer\u2000sk-ant-12345678", False),
+            ("sk-ant-ab-1234567\u00a0", False),
+            ("sk-ant-ab-1234567\r", False),
+            ("sk-ant-ab-1234567\n", False),
+            ("sk-ant-ab-1234567\f", False),
+            ("prefix sk-ant-api03-ABCDEF12\rsuffix", True),
+            ("prefix sk-ant-api03-abcdef12\nsuffix", True),
+            ("prefix sk-ant-api03-abcdef12\fsuffix", True),
+        )
+        for sample, expected in token_cases:
+            self.assertEqual(bool(egress._TOKEN_SHAPE_RE.search(sample)), expected, msg=repr(sample))
+
+        version_cases: tuple[tuple[str, bool], ...] = (
+            ("1.2.3", True),
+            ("0.0.0", True),
+            ("1.2.3a", True),
+            ("2.1.10-RC1_Alpha.9", True),
+            ("2.1.10-beta.1", True),
+            ("1.2.3" + ("aA0._-" * 5 + "xy"), True),
+            ("1.2.3" + ("a" * 32), True),
+            ("1.2.3" + ("A" * 33), False),
+            ("1.2.3" + ("a" * 33), False),
+            ("1.2", False),
+            ("1.2.3\r", False),
+            ("1.2.3\n", False),
+            ("1.2.3\f", False),
+            ("1.2.3 a", False),
+            ("1.2.3\ta", False),
+            ("1.2.3\u00a0", False),
+            ("1.2.3\u2000", False),
+            ("1.2.3\u00a0a", False),
+            ("1.2.3\u2000a", False),
+            ("1.2.3+build", False),
+        )
+        for sample, expected in version_cases:
+            self.assertEqual(bool(pin._VERSION_RE.match(sample)), expected, msg=repr(sample))
