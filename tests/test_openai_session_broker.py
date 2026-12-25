@@ -119,6 +119,19 @@ def _send_via_relay(sock_path: Path, lease: relay_mod.Lease, proof: bytes, raw_r
         t.join(3)
 
 
+def _wait_broker_idle(broker: SessionBroker, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        with broker._lock:
+            threads = list(broker._clients.values())
+        if not threads:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError("broker client handler threads did not exit in time")
+        threads[0].join(timeout=remaining)
+
+
 class BrokerRefusalTests(unittest.TestCase):
     """Exercise the broker with local in-memory state and application write sentinels."""
 
@@ -1804,6 +1817,7 @@ class SessionBrokerTests(unittest.TestCase):
         ).encode("ascii") + body
         with patch.object(session_broker, "encode_chunk", side_effect=revoke_after_first_tool_frame):
             raw = _send_via_relay(sock_mb, self.lease, self.proof, req)
+            _wait_broker_idle(broker)
         self.assertNotIn(b"call_SECOND_WITHHELD", raw)
         self.assertNotIn(b"response.completed", raw)
         self.assertFalse(raw.endswith(b"0\r\n\r\n"))
@@ -5060,7 +5074,7 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
             before_send()
             yield {"type": "response.created", "response": {"id": f"s{call_idx}", "status": "in_progress"}}
             in_stream.set()
-            release_stream.wait(timeout=3.0)
+            release_stream.wait(timeout=10.0)
 
         b_sn = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
         broker_sn = SessionBroker(
@@ -5077,11 +5091,11 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
             daemon=True,
         )
         t_cli.start()
-        self.assertTrue(in_stream.wait(timeout=3.0))
+        self.assertTrue(in_stream.wait(timeout=10.0))
         # Close broker while handler is still blocked in stream!
         broker_sn.close()
         release_stream.set()
-        t_cli.join(timeout=3.0)
+        t_cli.join(timeout=10.0)
         self.assertFalse(store.inspect_account(acct_norm).held)
 
         #    (b) slow handler that ALREADY observed overage in projector.usage before stalling ->
@@ -5101,7 +5115,7 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
                 },
             }
             ov_observed.set()
-            ov_release.wait(timeout=3.0)
+            ov_release.wait(timeout=10.0)
 
         b_so = LaunchBudgetCoordinator().budget_for("openai--work", "openai/work", max_requests=5, max_concurrent=2)
         broker_so = SessionBroker(
@@ -5118,11 +5132,10 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
             daemon=True,
         )
         t_ov.start()
-        self.assertTrue(ov_observed.wait(timeout=3.0))
-        time.sleep(0.05)
+        self.assertTrue(ov_observed.wait(timeout=10.0))
         broker_so.close()
         ov_release.set()
-        t_ov.join(timeout=3.0)
+        t_ov.join(timeout=10.0)
         insp_so = store.inspect_account(acct_ov)
         self.assertTrue(insp_so.held)
         self.assertEqual(insp_so.reason, "overage_hold")
@@ -5163,13 +5176,14 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         try:
             with patch.object(store, "settle_pending_send", side_effect=OrdinaryHoldError("hold_write_failed", "ENOSPC")):
                 _send_uds_http_l1(root / "hf.sock", proof, _http_post_responses_l1(token))
-            # Dead live lock + unsettled pending-send.json force fail-closed crash hold on next inspect,
-            # as soon as the client's connection has ended and before the revocation is reported!
-            insp_hf = store.inspect_account(acct_hfail)
+                # Dead live lock + unsettled pending-send.json force fail-closed crash hold on next inspect,
+                # as soon as the client's connection has ended and before the revocation is reported!
+                insp_hf = store.inspect_account(acct_hfail)
+                self.assertTrue(revoked_hf.wait(timeout=10.0))
+                _wait_broker_idle(broker_hf)
             self.assertTrue(insp_hf.held)
             self.assertEqual(insp_hf.reason, "unsettled_crash_hold")
             self.assertEqual(b_hf2._held_reason, "overage_hold")
-            self.assertTrue(revoked_hf.wait(timeout=5.0))
             self.assertEqual(held_at_report, [(True, "unsettled_crash_hold")])
         finally:
             broker_hf.close()
@@ -5199,11 +5213,13 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         try:
             with patch.object(store, "settle_pending_send", side_effect=OrdinaryHoldLockBusyError("ordinary_hold_lock_busy", "busy")):
                 r_b1 = _send_uds_http_l1(root / "busy.sock", proof, _http_post_responses_l1(token))
+                _wait_broker_idle(broker_busy)
             self.assertIn(b"HTTP/1.1 200 OK", r_b1)
             self.assertFalse(revoked_busy.is_set())
             self.assertTrue(bool(broker_busy._pending_removals))
             # Next turn succeeds and drains _pending_removals cleanly!
             r_b2 = _send_uds_http_l1(root / "busy.sock", proof, _http_post_responses_l1(token))
+            _wait_broker_idle(broker_busy)
             self.assertIn(b"HTTP/1.1 200 OK", r_b2)
             self.assertFalse(broker_busy._pending_removals)
         finally:
@@ -5232,6 +5248,7 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         try:
             with patch.object(store, "record_pending_send_locked", side_effect=PendingWriteDirSyncError("hold_write_failed", "dir fsync failed")):
                 r_ds = _send_uds_http_l1(root / "ds.sock", proof, _http_post_responses_l1(token))
+                _wait_broker_idle(broker_ds)
             self.assertIn(b"HTTP/1.1 400 Bad Request", r_ds)
             self.assertIn(b"hold_write_failed", r_ds)
             self.assertEqual(upstream_after_before[0], 0)
@@ -5747,6 +5764,7 @@ class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
         try:
             with patch("os.replace", side_effect=OSError(28, "No space left on device")):
                 raw_enospc = _send_uds_http_l1(root / "benospc.sock", proof, _http_post_responses_l1("tok-e"))
+                _wait_broker_idle(b_enospc)
             self.assertIn(b"HTTP/1.1 400 Bad Request", raw_enospc)
             self.assertIn(b"hold_store_io_error", raw_enospc)
             self.assertEqual(bud_enospc._held_reason, "hold_store_io_error")
