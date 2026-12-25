@@ -5,6 +5,7 @@ in private scratch directories.
 """
 
 import contextlib
+import ctypes
 from dataclasses import replace
 from hashlib import sha256
 import gc
@@ -12,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import resource
 import runpy
 import select
 import signal
@@ -371,8 +373,14 @@ class SessionRelayTests(unittest.TestCase):
 class SessionRelayEntryTests(unittest.TestCase):
     """The relay runs as a script in the pod; its argument checks run here against a stand-in relay module."""
 
-    def run_main(self, argv, proof=b'p' * 32):
+    def run_main(self, argv, proof=b'p' * 32, dumpable_result=0):
         scratch = Path(self.enterContext(TemporaryDirectory()))
+        # The entry marks its process non-dumpable with no core limit; keep that off this test process.
+        prctl_calls = []
+        libc = types.SimpleNamespace(prctl=lambda *args: prctl_calls.append(args) or dumpable_result)
+        self.enterContext(patch.object(resource, 'setrlimit'))
+        self.enterContext(patch.object(ctypes, 'CDLL', lambda *args, **kwargs: libc))
+        self.prctl_calls = prctl_calls
         (scratch / 'proof').write_bytes(proof)
         served = []
         stand_in = types.SimpleNamespace(
@@ -384,6 +392,13 @@ class SessionRelayEntryTests(unittest.TestCase):
                 patch.object(os, 'umask', lambda mask: served.append(mask)):
             runpy.run_path(session_relay.__file__, run_name='__main__')
         return served
+
+    def test_the_relay_refuses_to_run_dumpable(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.run_main(['inc', '1', '2', '8401'], dumpable_result=-1)
+        self.assertEqual(caught.exception.code, 'Relay could not disable core dumps')
+        self.assertEqual(self.prctl_calls, [(4, 0, 0, 0, 0)])
+        resource.setrlimit.assert_called_once_with(resource.RLIMIT_CORE, (0, 0))
 
     def test_only_exact_arguments_and_a_full_proof_start_the_relay(self):
         cases = (
@@ -2564,6 +2579,8 @@ class SessionRelayHalfCloseIdempotencyTests(unittest.TestCase):
                 lambda: called.append(True),
             )
         )
+        self.assertFalse(session_relay._forward_other_rdhup([(5, select.POLLIN)], None, poll, None))
+        self.assertFalse(session_relay._forward_other_rdhup([(5, select.POLLIN)], 7, poll, None))
         self.assertEqual(called, [])
         poll.modify.assert_not_called()
 

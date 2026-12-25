@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import fcntl
+import hashlib
 import hmac
 import inspect
 import json
@@ -119,6 +120,8 @@ USAGE_LOG_NAME = "session_usage.jsonl"
 _INSTANCE_NAME = re.compile(r"(?:default|[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\Z")
 _LEVEL_RE = re.compile(r"s0:c(\d+),c(\d+)\Z", re.ASCII)
 _MEM_RE = re.compile(r"[1-9]\d{0,5}[kmgKMG]?\Z", re.ASCII)
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+_PROFILE_NAME_RE = re.compile(r"seccomp-([0-9a-f]{32})\.json\Z", re.ASCII)
 _REL_SEG_RE = re.compile(r"[A-Za-z0-9._@+-]+\Z")
 _TERM_RE = re.compile(r"[A-Za-z0-9._+-]{1,64}\Z")
 _ATTACH_REAP_SECONDS = 2
@@ -142,6 +145,7 @@ _BASE_SPEC_KEYS = frozenset({
     "instance", "pod", "agent", "relay", "relay_image", "agent_image",
     "agent_mem", "level", "sandbox", "cwd", "home_vol", "chromium",
     "postgres", "pg_secret", "dind", "dind_run",
+    "seccomp", "seccomp_digest", "hardening",
 })
 _OPTIONAL_SPEC_KEYS = frozenset({"provider_filter", "cli_ui_mode"})
 _SPEC_KEYS = _BASE_SPEC_KEYS | _OPTIONAL_SPEC_KEYS
@@ -835,9 +839,11 @@ class SessionBroker:
 
     def _fail_closed_durable_settlement(self, reason: str) -> None:
         self._latch_in_memory_hold(reason)
+        # Release first: while the lock is held, another start takes the unsettled send for a running one.
+        live_lock = self._live_lock
+        if live_lock is not None:
+            live_lock.release_without_unlink()
         self._trigger_revocation(exposure=False)
-        if self._live_lock is not None:
-            self._live_lock.release_without_unlink()
 
     def _drain_pending_removals(self, *, wait: float = 0.5) -> None:
         if self._ordinary_hold_store is None or not self._account_key:
@@ -1405,6 +1411,7 @@ class _SessionJob:
         self.proof_file = root / "proof" / "relay"
         self.source_dir = root / "source"
         self.opencode_config = root / "opencode" / "opencode.json"
+        self.opencode_xdg = root / "opencode-xdg"
         self.relay_proof = secrets.token_bytes(relay_mod.PROOF_SIZE)
         self.lease: relay_mod.Lease | None = None
         self._lifetime_fd: int | None = None
@@ -1445,6 +1452,7 @@ class _SessionJob:
             cfg_bytes = (json.dumps(config_payload, indent=2, ensure_ascii=True) + "\n").encode("ascii")
             atomic_write(self.opencode_config, cfg_bytes)
             self.opencode_config.chmod(0o444)
+            _prepare_session_opencode_xdg(self.root)
         deadline_ns = time.monotonic_ns() + SESSION_TTL_NS
         active = relay_mod.grant_record(self.incarnation, self.generation, True)
         self.lease = relay_mod.Lease(self.grant, active, deadline_ns)
@@ -1906,12 +1914,25 @@ def _verify_sibling_mcs(other_containers: list[str], relay_mcs: set[int]) -> Non
             raise RuntimeError(f"Relay MCS collided with sibling container {name}")
 
 
-def _valid_relay_security_opt(sec_opt: object, expected_level: str) -> bool:
+def _valid_relay_security_opt(sec_opt: object, expected_level: str, seccomp: str) -> bool:
     if not isinstance(sec_opt, list) or type(sec_opt) is not list or not all(type(item) is str for item in sec_opt):
         return False
-    if sec_opt == ["no-new-privileges"]:
+    profile = f"seccomp={seccomp}"
+    if len(sec_opt) == 2 and set(sec_opt) == {"no-new-privileges", profile}:
         return True
-    return len(sec_opt) == 2 and set(sec_opt) == {"no-new-privileges", f"label=level:{expected_level}"}
+    return len(sec_opt) == 3 and set(sec_opt) == {"no-new-privileges", f"label=level:{expected_level}", profile}
+
+
+def _valid_core_limit(ulimits: object) -> bool:
+    """Podman reports the applied --ulimit core=0 as a single RLIMIT_CORE entry of 0/0."""
+    if not isinstance(ulimits, list):
+        return False
+    cores = [item for item in ulimits if isinstance(item, dict) and item.get("Name") == "RLIMIT_CORE"]
+    return (
+        len(cores) == 1
+        and type(cores[0].get("Soft")) is int and cores[0].get("Soft") == 0
+        and type(cores[0].get("Hard")) is int and cores[0].get("Hard") == 0
+    )
 
 
 def _random_relay_mcs_level(forbidden_level: str) -> str:
@@ -1925,7 +1946,7 @@ def _random_relay_mcs_level(forbidden_level: str) -> str:
             return f"s0:c{low},c{high}"
 
 
-def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effective_caps: bool) -> bool:
+def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effective_caps: bool, seccomp: str) -> bool:
     host = details["HostConfig"]
     config = details["Config"]
     caps_ok = (not details.get("EffectiveCaps")) if require_effective_caps else True
@@ -1937,7 +1958,8 @@ def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effecti
         and host.get("CgroupMode") == "private"
         and config.get("User") == "0:0"
         and caps_ok
-        and _valid_relay_security_opt(host.get("SecurityOpt"), relay_level)
+        and _valid_relay_security_opt(host.get("SecurityOpt"), relay_level, seccomp)
+        and _valid_core_limit(host.get("Ulimits"))
     )
 
 
@@ -1948,6 +1970,7 @@ def _verify_relay_static_config(
     agent_level: str,
     *,
     require_effective_caps: bool,
+    seccomp: str,
     expected_id: str | None = None,
 ) -> set[int]:
     relay_mcs = _mcs_pair(details.get("ProcessLabel") or "")
@@ -1963,7 +1986,9 @@ def _verify_relay_static_config(
         or not labels_ok
         or details.get("Pod") != pod_id
         or not image_ok
-        or not _verify_relay_host_flags(details, relay_level, require_effective_caps=require_effective_caps)
+        or not _verify_relay_host_flags(
+            details, relay_level, require_effective_caps=require_effective_caps, seccomp=seccomp,
+        )
     ):
         raise RuntimeError("Relay container failed isolation verification")
     agent_match = _LEVEL_RE.fullmatch(agent_level)
@@ -1980,13 +2005,14 @@ def _verify_relay_prestart(
     job: _SessionJob | RelayMountPaths,
     other_containers: list[str],
     *,
+    seccomp: str,
     expected_id: str | None = None,
 ) -> None:
     """Verify relay config, mounts, and non-colliding MCS against agent and siblings BEFORE start."""
     details = inspected("container", "inspect", relay_id)
     relay_mcs = _verify_relay_static_config(
         details, relay_image, pod_id, agent_level,
-        require_effective_caps=False, expected_id=expected_id,
+        require_effective_caps=False, seccomp=seccomp, expected_id=expected_id,
     )
     _verify_relay_mounts(details, job)
     _verify_sibling_mcs(other_containers, relay_mcs)
@@ -2000,13 +2026,14 @@ def _verify_relay_isolation(
     job: _SessionJob | RelayMountPaths,
     other_containers: list[str],
     *,
+    seccomp: str,
     prepared: bool = False,
     ready_path: Path | None = None,
 ) -> bytes:
     details = inspected("container", "inspect", relay_id)
     relay_mcs = _verify_relay_static_config(
         details, relay_image, pod_id, agent_level,
-        require_effective_caps=True, expected_id=relay_id if prepared else None,
+        require_effective_caps=True, seccomp=seccomp, expected_id=relay_id if prepared else None,
     )
     if prepared:
         resolved_ready = ready_path if ready_path is not None else getattr(job, "ready_path", None)
@@ -2397,9 +2424,59 @@ def _validate_spec(spec: dict) -> dict:
             or not IMAGE_ID.fullmatch(spec["agent_image"])
             or not _MEM_RE.fullmatch(spec["agent_mem"])
             or not _valid_sandbox_path(spec["sandbox"])
-            or not _valid_relpath(spec["cwd"])):
+            or not _valid_relpath(spec["cwd"])
+            or not _valid_hardening(spec)):
         raise ValueError("Malformed launch spec field")
     return _validate_spec_options(spec)
+
+
+def _valid_hardening(spec: dict) -> bool:
+    """The launcher's derived profile: its stored path, full digest and the label naming both."""
+    path, digest = spec["seccomp"], spec["seccomp_digest"]
+    name = _PROFILE_NAME_RE.fullmatch(os.path.basename(path))
+    return (
+        _SHA256_RE.fullmatch(digest) is not None
+        and name is not None and name.group(1) == digest[:32]
+        and os.path.isabs(path) and os.path.normpath(path) == path and "\n" not in path
+        and spec["hardening"] == f"seccomp-{digest[:32]}-core0"
+    )
+
+
+def _hardening_args(spec: dict) -> list[str]:
+    return [
+        "--security-opt", f"seccomp={spec['seccomp']}", "--ulimit", "core=0",
+        "--label", f"oc.hardening={spec['hardening']}",
+    ]
+
+
+def _check_seccomp_profile(spec: dict) -> None:
+    """Refuse unless the stored profile is still the launcher's: checked just before each create."""
+    try:
+        fd = os.open(spec["seccomp"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"The sandbox seccomp profile is missing or not visible from this environment: {spec['seccomp']}"
+        ) from None
+    except OSError:
+        raise RuntimeError("The sandbox seccomp profile is unreadable or unsafe") from None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or info.st_mode & 0o022):
+            raise RuntimeError("The sandbox seccomp profile changed")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            body = source.read()
+    finally:
+        os.close(fd)
+    if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), spec["seccomp_digest"]):
+        raise RuntimeError("The sandbox seccomp profile changed")
+
+
+def _require_hardening(args: list[str], spec: dict) -> None:
+    hardening = _hardening_args(spec)
+    if not any(args[i:i + len(hardening)] == hardening for i in range(len(args))):
+        raise RuntimeError("Container arguments lack the sandbox hardening")
+    _check_seccomp_profile(spec)
 
 
 def _remove_stopped_owned_container(container_id: str) -> None:
@@ -2476,6 +2553,7 @@ def _remove_verified_predecessor(details, cid, instance, name, expected_pod):
 
 
 def _prepared_create_args(args: list[str], spec: dict) -> tuple[list[str], str | None]:
+    _require_hardening(args, spec)
     if "_prepared_pod" not in spec:
         return args, None
     marker = secrets.token_hex(16)
@@ -2601,7 +2679,7 @@ def _build_relay_args(
         *role_labels,
         "--http-proxy=false", "--image-volume=ignore", *log_args, "--restart=no",
         "--user=0:0", "--ipc=private", "--pid=private", "--cgroupns=private",
-        "--cap-drop=ALL", "--security-opt=no-new-privileges", *mcs_args,
+        "--cap-drop=ALL", "--security-opt=no-new-privileges", *mcs_args, *_hardening_args(spec),
         "--read-only", "--pids-limit=64", "--memory=128m", "--memory-swap=128m",
         "-v", f"{job.source_dir}:/source:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.provider_socket.parent}:/provider:ro,Z,nosuid,nodev,noexec",
@@ -2613,9 +2691,117 @@ def _build_relay_args(
     ]
 
 
+_OPENCODE_XDG_MOUNT = "/etc/opencode-xdg"
+_OPENCODE_XDG_RESTORE_NAME = "restore-xdg.sh"
+_OPENCODE_XDG_RESTORE_SCRIPT = (
+    f'if [ "${{XDG_CONFIG_HOME:-}}" = "{_OPENCODE_XDG_MOUNT}" ]; then unset XDG_CONFIG_HOME; fi\n'
+).encode("ascii")
+
+
+def _ensure_private_dir_fd(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            raise ValueError("Invalid opencode XDG directory owner")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _read_checked_restore_script(xdg_fd: int) -> bool:
+    fd = os.open(
+        _OPENCODE_XDG_RESTORE_NAME,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        dir_fd=xdg_fd,
+    )
+    with os.fdopen(fd, "rb") as stream:
+        fst = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.geteuid()
+            or fst.st_nlink != 1
+            or stat.S_IMODE(fst.st_mode) != 0o400
+        ):
+            return False
+        data = stream.read(len(_OPENCODE_XDG_RESTORE_SCRIPT) + 1)
+    return data == _OPENCODE_XDG_RESTORE_SCRIPT
+
+
+def _prepare_session_opencode_xdg(root: Path) -> Path:
+    """Create host-owned XDG_CONFIG_HOME mount with empty opencode/ and child-shell restore hook.
+
+    Host directories stay 0700 so shutil.rmtree(root) succeeds cleanly on teardown;
+    container enforcement relies on the kernel :ro,Z,nosuid,nodev,noexec bind mount.
+    """
+    _ensure_private_dir_fd(root)
+    xdg_dir = root / "opencode-xdg"
+    xdg_dir.mkdir(mode=0o700, exist_ok=True)
+    _ensure_private_dir_fd(xdg_dir)
+    oc_dir = xdg_dir / "opencode"
+    oc_dir.mkdir(mode=0o700, exist_ok=True)
+    _ensure_private_dir_fd(oc_dir)
+    restore_path = xdg_dir / _OPENCODE_XDG_RESTORE_NAME
+    atomic_write(restore_path, _OPENCODE_XDG_RESTORE_SCRIPT)
+    xdg_fd = os.open(xdg_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fd = os.open(
+            _OPENCODE_XDG_RESTORE_NAME,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=xdg_fd,
+        )
+        try:
+            os.fchmod(fd, 0o400)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(xdg_fd)
+    return _validate_opencode_xdg_dir(xdg_dir)
+
+
+def _validate_opencode_xdg_dir(xdg_dir: Path) -> Path:
+    if (
+        not isinstance(xdg_dir, Path)
+        or not xdg_dir.is_absolute()
+        or ".." in xdg_dir.parts
+        or any(ch in str(xdg_dir) for ch in (":", "\n", "\r", "\x00"))
+    ):
+        raise ValueError("Invalid opencode XDG config directory")
+    try:
+        xdg_fd = os.open(xdg_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            xdg_st = os.fstat(xdg_fd)
+            xdg_entries = set(os.listdir(xdg_fd))
+            oc_fd = os.open("opencode", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=xdg_fd)
+            try:
+                oc_st = os.fstat(oc_fd)
+                oc_nonempty = bool(os.listdir(oc_fd))
+            finally:
+                os.close(oc_fd)
+            restore_ok = _read_checked_restore_script(xdg_fd)
+        finally:
+            os.close(xdg_fd)
+    except OSError as exc:
+        raise ValueError("Missing opencode XDG config directory") from exc
+    uid = os.geteuid()
+    valid = (
+        xdg_st.st_uid == uid
+        and oc_st.st_uid == uid
+        and stat.S_IMODE(xdg_st.st_mode) == 0o700
+        and stat.S_IMODE(oc_st.st_mode) == 0o700
+        and xdg_entries == {"opencode", _OPENCODE_XDG_RESTORE_NAME}
+        and not oc_nonempty
+        and restore_ok
+    )
+    if not valid:
+        raise ValueError("Invalid opencode XDG config directory layout")
+    return xdg_dir
+
+
 def _build_agent_args(
     spec: dict,
     config_source: _SessionJob | Path,
+    xdg_dir: Path,
     *,
     ui_mode: str = "full",
     provider_label: str = "managed",
@@ -2623,6 +2809,8 @@ def _build_agent_args(
     if ui_mode not in ("full", "mini"):
         raise ValueError("Invalid ui_mode")
     config_path = config_source.opencode_config if isinstance(config_source, _SessionJob) else Path(config_source)
+    validated_xdg = _validate_opencode_xdg_dir(xdg_dir)
+    restore_target = f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}"
     args = [
         "create", "-it", "--rm", "--pull=never", "--name", spec["agent"],
         "--pod", spec.get("_prepared_pod", spec["pod"]),
@@ -2631,11 +2819,12 @@ def _build_agent_args(
         "--label", f"oc.ui_mode={ui_mode}",
         "--http-proxy=false", "--image-volume=ignore", "--restart=no",
         "--cap-drop=ALL", "--security-opt=no-new-privileges",
-        "--security-opt", f"label=level:{spec['level']}",
+        "--security-opt", f"label=level:{spec['level']}", *_hardening_args(spec),
         "--pids-limit=512", "--memory", spec["agent_mem"],
         "-v", f"{spec['sandbox']}:/sandbox",
         "-v", f"{spec['home_vol']}:/root:Z",
         "-v", f"{config_path}:/etc/opencode/opencode.json:ro,Z,nosuid,nodev,noexec",
+        "-v", f"{validated_xdg}:{_OPENCODE_XDG_MOUNT}:ro,Z,nosuid,nodev,noexec",
         "-w", f"/sandbox/{spec['cwd']}",
         "-e", f"OC_INSTANCE={spec['instance']}",
         "-e", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -2645,6 +2834,9 @@ def _build_agent_args(
         "-e", "OPENCODE_DISABLE_FREE_MODELS=true",
         "-e", "OPENCODE_DISABLE_AUTOUPDATE=true",
         "-e", "OPENCODE_DISABLE_CLAUDE_CODE=true",
+        "-e", f"XDG_CONFIG_HOME={_OPENCODE_XDG_MOUNT}",
+        "-e", f"BASH_ENV={restore_target}",
+        "-e", f"ENV={restore_target}",
     ]
     if spec["pg_secret"]:
         args.extend([
@@ -3467,6 +3659,7 @@ def _write_session_opencode_config(root: Path, config_payload: dict) -> Path:
     cfg_bytes = (json.dumps(config_payload, indent=2, ensure_ascii=True) + "\n").encode("ascii")
     atomic_write(cfg_path, cfg_bytes)
     cfg_path.chmod(0o444)
+    _prepare_session_opencode_xdg(root)
     return cfg_path
 
 
@@ -3526,6 +3719,7 @@ def _start_slot_relay_deferred(
         spec["level"],
         relay_paths,
         other_containers,
+        seccomp=spec["seccomp"],
         expected_id=relay_id if receipt is not None else None,
     )
     _start_verified_relay(relay_id, receipt)
@@ -3536,6 +3730,7 @@ def _start_slot_relay_deferred(
         spec["level"],
         relay_paths,
         other_containers,
+        seccomp=spec["seccomp"],
         prepared=receipt is not None,
         ready_path=handle.job.ready_path if receipt is not None else None,
     )
@@ -3915,6 +4110,7 @@ def _start_session_agent(
     spec: dict,
     plan,
     config_path: Path,
+    xdg_dir: Path,
     coordinator: _SessionSlotCoordinator,
     proof_options,
 ) -> str:
@@ -3927,7 +4123,7 @@ def _start_session_agent(
     receipt = None
     try:
         args, marker = _prepared_create_args(
-            _build_agent_args(spec, config_path, ui_mode=plan.ui_mode, provider_label=provider_label), spec,
+            _build_agent_args(spec, config_path, xdg_dir, ui_mode=plan.ui_mode, provider_label=provider_label), spec,
         )
         agent_id = podman(*args).stdout.decode("ascii").strip()
         if not IMAGE_ID.fullmatch(agent_id):
@@ -3942,8 +4138,56 @@ def _start_session_agent(
             coordinator._record_error(RuntimeError("Podman worker create outcome is unverified"))
         raise
     coordinator.record_container(agent_id)
+    _verify_agent_hardening(agent_id, spec)
     _notify_slot_finish(proof_options, "agent", agent_id)
     return agent_id
+
+
+def _valid_agent_xdg_confinement(details: dict, config: dict) -> bool:
+    mounts = details.get("Mounts")
+    env = config.get("Env")
+    if (
+        not isinstance(mounts, list)
+        or not isinstance(env, list)
+        or not all(isinstance(entry, str) for entry in env)
+    ):
+        return False
+    restore_target = f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}"
+    expected_env = {
+        f"XDG_CONFIG_HOME={_OPENCODE_XDG_MOUNT}",
+        f"BASH_ENV={restore_target}",
+        f"ENV={restore_target}",
+    }
+    xdg_env = [
+        entry for entry in env
+        if entry.startswith(("XDG_CONFIG_HOME=", "BASH_ENV=", "ENV=", "OPENCODE_CONFIG_DIR="))
+    ]
+    xdg_mounts = [
+        m for m in mounts
+        if isinstance(m, dict) and m.get("Destination") == _OPENCODE_XDG_MOUNT
+    ]
+    return (
+        len(xdg_mounts) == 1
+        and xdg_mounts[0].get("Type") == "bind"
+        and xdg_mounts[0].get("RW") is False
+        and len(xdg_env) == len(expected_env)
+        and set(xdg_env) == expected_env
+    )
+
+
+def _verify_agent_hardening(agent_id: str, spec: dict) -> None:
+    """The created agent must carry the applied profile, core limit, label, and XDG confinement."""
+    details = inspected("container", "inspect", agent_id)
+    host = details.get("HostConfig") if type(details.get("HostConfig")) is dict else {}
+    config = details.get("Config") if type(details.get("Config")) is dict else {}
+    options = host.get("SecurityOpt")
+    labels = config.get("Labels")
+    expected = {"no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"}
+    if (not isinstance(options, list) or len(options) != len(expected) or set(options) != expected
+            or not _valid_core_limit(host.get("Ulimits"))
+            or type(labels) is not dict or labels.get("oc.hardening") != spec["hardening"]
+            or not _valid_agent_xdg_confinement(details, config)):
+        raise RuntimeError("Agent container failed hardening verification")
 
 
 def _all_proof_slots_lease_confirmed(
@@ -4147,7 +4391,7 @@ def _run_multi_slot_session(
         checkpoint()
         if stop_event.is_set() or not coordinator.any_active():
             raise ConnectionError("connection_retired")
-        agent_id = _start_session_agent(spec, plan, config_path, coordinator, proof_options)
+        agent_id = _start_session_agent(spec, plan, config_path, root / "opencode-xdg", coordinator, proof_options)
 
         rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, ui_mode=plan.ui_mode)
     finally:

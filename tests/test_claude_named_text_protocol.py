@@ -1162,7 +1162,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             expected_holder_session=_T2C_UUID_B, session_alias=_T2C_UUID_A, derived_cwd="/sandbox/proj",
         )
         self.assertEqual(sub_post, "hook_callback")
-        self.assertEqual(clean_post["request"]["input"]["tool_response"]["content"][0]["text"], "PDF read")
+        self.assertNotIn("tool_response", clean_post["request"]["input"])
 
         mcp_req = {
             "type": "control_request", "request_id": "mc1",
@@ -1205,7 +1205,6 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             {**pre_hook_req, "request": {**pre_hook_req["request"], "input": {**pre_hook_req["request"]["input"], "session_id": _T2C_UUID_A}}},
             {**pre_hook_req, "request": {**pre_hook_req["request"], "input": {**pre_hook_req["request"]["input"], "tool_name": "Bash"}}},
             {**pre_hook_req, "request": {**pre_hook_req["request"], "input": {**pre_hook_req["request"]["input"], "tool_use_id": "other"}}},
-            {**post_hook_req, "request": {**post_hook_req["request"], "input": {**post_hook_req["request"]["input"], "tool_response": 123}}},
             {**mcp_req, "request": {**mcp_req["request"], "server_name": "evil"}},
             {**mcp_req, "request": {**mcp_req["request"], "message": {"jsonrpc": "2.0", "id": 1, "method": "resources/read"}}},
             {**mcp_req, "request": {**mcp_req["request"], "message": {"jsonrpc": "2.0", "id": True, "method": "ping"}}},
@@ -1231,12 +1230,6 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             with self.assertRaises(t2c_launch.T2cRefusal):
                 t2c_proto.validate_holder_control_request(
                     mcp_req, allowed_tools=frozenset({"read"}), registered_hook_ids={},
-                    expected_holder_session=_T2C_UUID_B, session_alias=_T2C_UUID_A, derived_cwd="/sandbox/proj",
-                )
-        with mock.patch.object(t2c_proto, "MAX_STREAM_FRAME_BYTES", 10):
-            with self.assertRaises(t2c_launch.T2cRefusal):
-                t2c_proto.validate_holder_control_request(
-                    post_hook_req, allowed_tools=frozenset({"read"}), registered_hook_ids={"hook_1": "PostToolUse"},
                     expected_holder_session=_T2C_UUID_B, session_alias=_T2C_UUID_A, derived_cwd="/sandbox/proj",
                 )
         # P2-3: hook_callback refuses empty/non-UUID holder context
@@ -1575,7 +1568,6 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             for leak_ctrl in (
                 {"type": "control_request", "request_id": "mc_leak", "request": {"subtype": "mcp_message", "server_name": "opencode", "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write", "arguments": {"content": p}}}}},
                 {"type": "control_request", "request_id": "hk_leak1", "request": {"subtype": "hook_callback", "callback_id": "hook_0", "tool_use_id": "tu1", "input": {"session_id": _T2C_UUID_B, "cwd": "/x", "hook_event_name": "PreToolUse", "tool_name": "mcp__opencode__write", "tool_input": {"path": p}, "tool_use_id": "tu1"}}},
-                {"type": "control_request", "request_id": "hk_leak2", "request": {"subtype": "hook_callback", "callback_id": "hook_1", "tool_use_id": "tu1", "input": {"session_id": _T2C_UUID_B, "cwd": "/x", "hook_event_name": "PostToolUse", "tool_name": "mcp__opencode__write", "tool_input": {"path": "/sandbox/a"}, "tool_response": {"text": p}, "tool_use_id": "tu1"}}},
             ):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
                     t2c_proto.validate_holder_control_request(
@@ -1811,7 +1803,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             recorded_post, allowed_tools=tools, registered_hook_ids=hooks,
             expected_holder_session=holder_sid, session_alias=alias_sid, derived_cwd="/sandbox/work", tripwire=tw,
         )
-        self.assertEqual(out_post["request"]["input"]["tool_response"]["content"][0]["text"], "PDF read successfully")
+        self.assertNotIn("tool_response", out_post["request"]["input"])
 
 
 class TestClaudeT2cCorrelator(unittest.TestCase):

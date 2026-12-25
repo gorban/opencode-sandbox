@@ -85,6 +85,7 @@ TOOLS_TOOLCHAIN_PY = 'tools/dashboard/toolchain.py'
 TOOLS_MISE_TOML = 'tools/dashboard/mise.toml'
 TOOLS_MISE_LOCK = 'tools/dashboard/mise.lock'
 NEXT_SUFFIX = '.next'
+STAGED_SUFFIX = '.staged'
 HOW_MODE_CHANGED = 'mode changed'
 MSG_BLOB_TOO_LARGE = 'blob too large: '
 MSG_NOT_UTF8 = 'not valid UTF-8'
@@ -4318,9 +4319,12 @@ def workflow_structure(doc, text, rep, where=WORKFLOW_PATH, use_next=None):
         return
     _uses_checks(doc, rep, where, R_WF_USES, R_WF_CHECKOUT)
     _job_shape_problems(jobs, rep, where)
-    _needs_problems(jobs, rep, where)
-    _check_judge_order(_steps(jobs['gate']), rep, where, use_next)
-    _check_checks_job(jobs['checks'], rep, where)
+    resolved_base = _is_resolved_base_workflow(jobs)
+    if resolved_base:
+        _check_resolved_base_jobs(jobs, rep, where)
+    _needs_problems(jobs, rep, where, resolved_base=resolved_base)
+    _check_judge_order(_steps(jobs['gate']), rep, where, use_next, resolved_base=resolved_base)
+    _check_checks_job(jobs['checks'], rep, where, resolved_base=resolved_base)
     _workspace_problems(jobs, rep, where)
 
 
@@ -4358,7 +4362,7 @@ def _job_shape(job_id, job, rep, where):
         rep.fail(R_WF_JOBS, where, 'job %s must run on %s exactly' % (ascii(job_id), HOSTED_RUNNER))
 
 
-def _needs_problems(jobs, rep, where):
+def _needs_problems(jobs, rep, where, *, resolved_base=False):
     """The `needs` of required, toolchain-changed and policy-changed, and the aggregator's name, condition and result lines."""
     required = jobs['required']
     if required.get('name') != 'oc-sandbox dashboard / required':
@@ -4373,8 +4377,9 @@ def _needs_problems(jobs, rep, where):
         rep.fail(R_WF_NEEDS, where, 'toolchain-changed must need only gate')
     pc_needs = jobs['policy-changed'].get('needs')
     pc_lines = [l for st in _steps(jobs['policy-changed']) for l in significant_lines(_run(st))]
-    if (pc_needs if isinstance(pc_needs, list) else [pc_needs]) != ['gate'] or pc_lines != [POLICY_CHANGED_LINE]:
-        rep.fail(R_WF_NEEDS, where, 'policy-changed must need only gate and run exactly the one policy-changed line')
+    want_pc = [RESOLVE_BASE_LINE, POLICY_CHANGED_LINE_V2] if resolved_base else [POLICY_CHANGED_LINE]
+    if (pc_needs if isinstance(pc_needs, list) else [pc_needs]) != ['gate'] or pc_lines != want_pc:
+        rep.fail(R_WF_NEEDS, where, 'policy-changed must need only gate and run exactly the expected policy-changed lines')
 
 
 def _workspace_problems(jobs, rep, where):
@@ -4423,19 +4428,72 @@ def judge_line(prefix, name):
     return '/usr/bin/python3 -I -B %s/tools/dashboard/gate.py %s%s' % (prefix, name, args)
 
 
+BASE_REV_EXPR = '"$(git -C base rev-parse --verify HEAD)"'
+RESOLVE_BASE_LINE = (
+    'BASE="$(/usr/bin/python3 -I -B base/tools/dashboard/gate.py check-base '
+    '--head-repo head --base-repo base --head "$HEAD" --event-base "$EVENT_BASE" --pr-head "$PR_HEAD")" '
+    '&& [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] '
+    '&& git -C base -c core.hooksPath=/dev/null -c core.fsmonitor=false checkout --detach --quiet "$BASE" '
+    '&& [[ "$(git -C base rev-parse --verify HEAD)" == "$BASE" ]]'
+)
+RESOLVED_BASE_ENV = {
+    'GIT_CONFIG_NOSYSTEM': '1',
+    'GIT_ATTR_NOSYSTEM': '1',
+    'GIT_NO_REPLACE_OBJECTS': '1',
+    'HEAD': GITHUB_SHA_EXPR,
+    'EVENT_BASE': '${{ github.event.pull_request.base.sha }}',
+    'PR_HEAD': '${{ github.event.pull_request.head.sha }}',
+}
+RESOLVED_MAIN_REF = 'refs/heads/main'
+
+
+def judge_line_v2(prefix, name):
+    return judge_line(prefix, name).replace('--base-rev "$BASE"', '--base-rev ' + BASE_REV_EXPR)
+
+
 JUDGE_LINES = {judge_line('base', n): n for n in ALL_JUDGES}
+RESOLVED_JUDGE_LINES = {judge_line_v2('base', n): n for n in ALL_JUDGES}
 POLICY_CHANGED_LINE = '/usr/bin/python3 -I -B base/tools/dashboard/gate.py policy-changed --repo head --base-rev "$BASE" --rev "$HEAD"'
+POLICY_CHANGED_LINE_V2 = '/usr/bin/python3 -I -B base/tools/dashboard/gate.py policy-changed --repo head --base-rev ' + BASE_REV_EXPR + ' --rev "$HEAD"'
 
 
-def bootstrap_judge_line(name):
+def bootstrap_judge_line(name, *, resolved_base=False):
     """The head-run line of a judge in the bootstrap pull request. workflow-pin takes --no-tag-lookup there: the step holds no token, and the
     one lookup (api.github.com, for the checkout pin) is refused to unauthenticated callers on shared runner addresses; the authenticated base
     step keeps the lookup. No other judge makes a network call."""
-    return judge_line('head', name) + (' --no-tag-lookup' if name == 'workflow-pin' else '')
+    fn = judge_line_v2 if resolved_base else judge_line
+    return fn('head', name) + (' --no-tag-lookup' if name == 'workflow-pin' else '')
 
 
 BOOTSTRAP_HEAD_LINES = {bootstrap_judge_line(n) for n in JUDGES}
+RESOLVED_BOOTSTRAP_HEAD_LINES = {bootstrap_judge_line(n, resolved_base=True) for n in JUDGES}
 BOOTSTRAP_GUARD_LINE = 'if git -C base cat-file -e HEAD:.github/workflows/dashboard.yml; then exit 1; fi'
+
+
+def _is_resolved_base_workflow(jobs):
+    first = next((s for s in _steps(jobs['gate']) if _run(s)), None)
+    return first is not None and significant_lines(_run(first)) == [RESOLVE_BASE_LINE]
+
+
+def _check_resolved_base_job(job_id, job, rep, where):
+    if job.get('env') != RESOLVED_BASE_ENV:
+        rep.fail(R_WF_MERGE_SHA, where, 'job %s env must define HEAD, EVENT_BASE and PR_HEAD without BASE' % job_id)
+    checkouts = [s.get('with') or {} for s in _steps(job) if 'uses' in s]
+    by_path = {c.get('path'): c for c in checkouts if isinstance(c, dict)}
+    head_co, base_co = by_path.get('head') or {}, by_path.get('base') or {}
+    if head_co.get('ref') != GITHUB_SHA_EXPR or head_co.get('fetch-depth') != 2:
+        rep.fail(R_WF_CHECKOUT, where, 'job %s head checkout must use github.sha with fetch-depth 2' % job_id)
+    if base_co.get('ref') != RESOLVED_MAIN_REF or base_co.get('fetch-depth') != 0:
+        rep.fail(R_WF_CHECKOUT, where, 'job %s base checkout must use refs/heads/main with fetch-depth 0' % job_id)
+
+
+def _check_resolved_base_jobs(jobs, rep, where):
+    for job_id in ('gate', 'toolchain-changed', 'policy-changed', 'checks'):
+        _check_resolved_base_job(job_id, jobs[job_id], rep, where)
+    tc_first = next((s for s in _steps(jobs['toolchain-changed']) if _run(s)), None)
+    tc_lines = significant_lines(_run(tc_first)) if tc_first is not None else []
+    if not tc_lines or tc_lines[0] != RESOLVE_BASE_LINE:
+        rep.fail(R_WF_MERGE_SHA, where, 'toolchain-changed must start with the check-base step')
 
 
 def significant_lines(script):
@@ -4447,23 +4505,25 @@ def significant_lines(script):
     return out
 
 
-def judge_of(line):
+def judge_of(line, *, resolved_base=False):
     """The judge name when the logical line is exactly a base-run judge reading head's objects, else None."""
-    return JUDGE_LINES.get(line)
+    return (RESOLVED_JUDGE_LINES if resolved_base else JUDGE_LINES).get(line)
 
 
-def classify_gate_line(line):
-    if judge_of(line):
+def classify_gate_line(line, *, resolved_base=False):
+    if judge_of(line, resolved_base=resolved_base):
         return 'judge'
-    if re.fullmatch(r'set -[euo]+(?: pipefail)?', line) or line == BOOTSTRAP_GUARD_LINE or line == MERGE_ASSERT_LINE:
+    assert_line = RESOLVE_BASE_LINE if resolved_base else MERGE_ASSERT_LINE
+    if re.fullmatch(r'set -[euo]+(?: pipefail)?', line) or line == BOOTSTRAP_GUARD_LINE or line == assert_line:
         return 'neutral'
     return 'head'
 
 
-def _gate_line_kind(k, line, lines, step, rep, where):
+def _gate_line_kind(k, line, lines, step, rep, where, *, resolved_base=False):
     """judge, neutral or head for one line of a step of the gate job; a bootstrap head judge line must follow the guard and carry no token."""
-    if line not in BOOTSTRAP_HEAD_LINES:
-        return classify_gate_line(line)
+    boot = RESOLVED_BOOTSTRAP_HEAD_LINES if resolved_base else BOOTSTRAP_HEAD_LINES
+    if line not in boot:
+        return classify_gate_line(line, resolved_base=resolved_base)
     guarded = k > 0 and lines[k - 1] == BOOTSTRAP_GUARD_LINE
     if not guarded:
         rep.fail(R_WF_BOOTSTRAP, where, 'a head gate.py judge line must follow the exact fail-closed guard line immediately')
@@ -4472,33 +4532,35 @@ def _gate_line_kind(k, line, lines, step, rep, where):
     return 'neutral' if guarded else 'head'
 
 
-def _judge_order_step(i, step, rep, where, state):
+def _judge_order_step(i, step, rep, where, state, *, resolved_base=False):
     """One step of the gate job: where the first run step, the first head code and each base judge are."""
     run = _run(step)
     lines = significant_lines(run)
-    kinds = [_gate_line_kind(k, line, lines, step, rep, where) for k, line in enumerate(lines)]
+    boot = RESOLVED_BOOTSTRAP_HEAD_LINES if resolved_base else BOOTSTRAP_HEAD_LINES
+    kinds = [_gate_line_kind(k, line, lines, step, rep, where, resolved_base=resolved_base) for k, line in enumerate(lines)]
     if run and state['first_run'] is None:
         state['first_run'] = i
     if ('working-directory' in step or 'shell' in step or 'head' in kinds) and state['first_head'] is None:
         state['first_head'] = i
     for line in lines:
-        name = judge_of(line)
+        name = judge_of(line, resolved_base=resolved_base)
         if name:
             state['judge_steps'][name].append(i)
             state['seen'].append(name)
-    if re.search(r'head/tools/dashboard/gate\.py', run) and not any(l in BOOTSTRAP_HEAD_LINES for l in lines):
+    if re.search(r'head/tools/dashboard/gate\.py', run) and not any(l in boot for l in lines):
         rep.fail(R_WF_BOOTSTRAP, where, 'head gate.py appears outside an exact bootstrap judge line')
 
 
-def _check_judge_order(steps, rep, where, use_next=None):
+def _check_judge_order(steps, rep, where, use_next=None, *, resolved_base=False):
     if use_next is None:
-        use_next = where.endswith(NEXT_SUFFIX)
+        use_next = where.endswith(NEXT_SUFFIX) or where.endswith(NEXT_SUFFIX + STAGED_SUFFIX)
     expected = NEXT_JUDGES if use_next else JUDGES
     state = {'first_head': None, 'first_run': None, 'judge_steps': {name: [] for name in ALL_JUDGES}, 'seen': []}
     for i, step in enumerate(steps):
-        _judge_order_step(i, step, rep, where, state)
+        _judge_order_step(i, step, rep, where, state, resolved_base=resolved_base)
     first_head, first_run, judge_steps = state['first_head'], state['first_run'], state['judge_steps']
-    if first_run is None or significant_lines(_run(steps[first_run])) != [MERGE_ASSERT_LINE]:
+    want_assert = RESOLVE_BASE_LINE if resolved_base else MERGE_ASSERT_LINE
+    if first_run is None or significant_lines(_run(steps[first_run])) != [want_assert]:
         rep.fail(R_WF_MERGE_SHA, where, 'the first run step of gate must be exactly the merge-commit assertion')
     for name in expected:
         idx = judge_steps[name]
@@ -4510,12 +4572,22 @@ def _check_judge_order(steps, rep, where, use_next=None):
         rep.fail(R_WF_JUDGE, where, 'the base judges must each run once in the exact transitional sequence for this workflow path')
 
 
-def _check_checks_job(job, rep, where):
+def _check_checks_opening(run_steps, rep, where, resolved_base):
+    first_lines = significant_lines(_run(run_steps[0])) if run_steps else []
+    if not resolved_base:
+        if len(first_lines) != 1 or judge_of(first_lines[0]) != 'plan':
+            rep.fail(R_WF_PLAN, where, 'the first run step of checks must be exactly the plan judge from base')
+        return
+    if first_lines != [RESOLVE_BASE_LINE]:
+        rep.fail(R_WF_MERGE_SHA, where, 'the first run step of checks must be exactly the check-base step')
+    plan_lines = significant_lines(_run(run_steps[1])) if len(run_steps) > 1 else []
+    if len(plan_lines) != 1 or judge_of(plan_lines[0], resolved_base=True) != 'plan':
+        rep.fail(R_WF_PLAN, where, 'the second run step of checks must be exactly the plan judge from base')
+
+
+def _check_checks_job(job, rep, where, *, resolved_base=False):
     steps = _steps(job)
-    first_run = next((s for s in steps if _run(s)), None)
-    lines = significant_lines(_run(first_run)) if first_run is not None else []
-    if len(lines) != 1 or judge_of(lines[0]) != 'plan':
-        rep.fail(R_WF_PLAN, where, 'the first run step of checks must be exactly the plan judge from base')
+    _check_checks_opening([s for s in steps if _run(s)], rep, where, resolved_base)
     if re.search(r'needs\.gate|steps\.[A-Za-z0-9_-]+\.outputs', json.dumps(job)):
         rep.fail(R_WF_PLAN, where, 'checks reads an output of the gate job or of a step')
     first_pkg = _first_package_step(steps, rep, where)
@@ -4786,27 +4858,63 @@ def read_template(path):
 
 
 class Templates:
-    """The base branch's accepted templates for one workflow: the current one and an optional next one,
-    so a template change and the workflow change that follows it are two PRs, neither red in between."""
+    """The base branch's accepted templates for one workflow: the current one, an optional next one,
+    and optional staged replacements so an ordinary-only change can land in two PRs while .next is occupied."""
 
-    def __init__(self, current, nxt=None, current_path=None, next_path=None):
+    def __init__(self, current, nxt=None, current_path=None, next_path=None, *, staged=None, next_staged=None):
         self.current, self.next = current, nxt
         self.current_path, self.next_path = current_path, next_path
+        self.staged, self.next_staged = staged, next_staged
+        self.staged_path = (current_path + STAGED_SUFFIX) if current_path is not None else None
+        self.next_staged_path = (next_path + STAGED_SUFFIX) if next_path is not None else None
 
     def accepted(self):
-        return [t for t in (self.current, self.next) if t is not None]
+        valid_staged = self.staged is not None and (self.next is None) == (self.next_staged is None)
+        extra = (self.staged, self.next_staged) if valid_staged else ()
+        return [t for t in (self.current, self.next, *extra) if t is not None]
+
+
+def _read_optional_text(head, path):
+    entry = head.get(path) if path is not None else None
+    return head.read(entry, MAX_BLOB).decode('utf-8', 'replace') if entry is not None else None
+
+
+def _staged_rollout_state(live, current, nxt, staged, nxt_staged, templates):
+    has_next = templates.next is not None
+    if templates.staged is not None or templates.next_staged is not None:
+        if templates.staged is None or has_next != (templates.next_staged is not None):
+            return 'invalid'
+        return _promote_staged_state(live, current, nxt, staged, nxt_staged, templates, has_next)
+    if staged is None or live != templates.current or current != templates.current or nxt != templates.next or staged == templates.current:
+        return 'invalid'
+    if not has_next:
+        return 'old' if nxt_staged is None else 'invalid'
+    return 'next-staged' if nxt_staged is not None and nxt_staged != templates.next else 'invalid'
+
+
+def _promote_staged_state(live, current, nxt, staged, nxt_staged, templates, has_next):
+    state_tuple = (live, current, nxt, staged, nxt_staged)
+    unchanged = (templates.current, templates.current, templates.next, templates.staged, templates.next_staged)
+    promoted = (templates.staged, templates.staged, templates.next_staged, None, None)
+    if state_tuple == unchanged:
+        return 'next-staged' if has_next else 'old'
+    if state_tuple == promoted:
+        return 'next-staged' if templates.next_staged is not None else 'old'
+    return 'invalid'
 
 
 def _workflow_rollout_state(head, templates, workflow_path):
     """One reviewed rollout state for a workflow family, `invalid`, or None when template paths are not being checked."""
     if templates.current_path is None:
         return None
-    live_entry = head.get(workflow_path)
-    current_entry = head.get(templates.current_path)
-    next_entry = head.get(templates.next_path) if templates.next_path is not None else None
-    live = mask_workflow(head.read(live_entry, MAX_BLOB).decode('utf-8', 'replace'))[0] if live_entry is not None else None
-    current = head.read(current_entry, MAX_BLOB).decode('utf-8', 'replace') if current_entry is not None else None
-    nxt = head.read(next_entry, MAX_BLOB).decode('utf-8', 'replace') if next_entry is not None else None
+    live_text = _read_optional_text(head, workflow_path)
+    live = mask_workflow(live_text)[0] if live_text is not None else None
+    current = _read_optional_text(head, templates.current_path)
+    nxt = _read_optional_text(head, templates.next_path)
+    staged = _read_optional_text(head, templates.staged_path)
+    nxt_staged = _read_optional_text(head, templates.next_staged_path)
+    if templates.staged is not None or templates.next_staged is not None or staged is not None or nxt_staged is not None:
+        return _staged_rollout_state(live, current, nxt, staged, nxt_staged, templates)
     if templates.next is None:
         if live == current == templates.current and nxt is None:
             return 'old'
@@ -4846,7 +4954,12 @@ def check_pinned_workflow(head, rep, templates, workflow_path, template_rule, st
         if head.get(workflow_path) is not None:
             raise CannotCheck('no workflow template to compare %s with' % workflow_path)
         return
-    for tpath, base_text in ((templates.current_path, templates.current), (templates.next_path, templates.next)):
+    for tpath, base_text in (
+        (templates.current_path, templates.current),
+        (templates.next_path, templates.next),
+        (templates.staged_path, templates.staged),
+        (templates.next_staged_path, templates.next_staged),
+    ):
         if base_text is not None:                  # the accepted templates of base are held to the same bytes as the workflow
             _check_chars(base_text, rep, chars_rule, tpath or workflow_path + '.template')
     entry = head.get(workflow_path)
@@ -4873,7 +4986,8 @@ def _check_workflow_text(raw, rep, templates, workflow_path, template_rule, stru
     for pin in pins:
         if pin != CHECKOUT_PIN:
             rep.fail(uses_rule, workflow_path, 'the checkout pin must be the one constant pair of gate.py (actions/checkout, its SHA and tag)')
-    use_next = templates.next is not None and masked == templates.next
+    use_next = (templates.next is not None and masked == templates.next) or (
+        templates.next_staged is not None and masked == templates.next_staged)
     _judge_text(text, rep, workflow_path, lambda doc, body, report, where: structure(doc, body, report, where, use_next), parse_rule)
     if not skip_tags and pins and all(pin == CHECKOUT_PIN for pin in pins):
         check_pin_tags([CHECKOUT_PIN], rep, token, fetch, where=workflow_path)     # one lookup, only for a pin that passed
@@ -4881,16 +4995,20 @@ def _check_workflow_text(raw, rep, templates, workflow_path, template_rule, stru
 
 def _head_template_use_next(tpath, htext, templates, rep, template_rule):
     """Select the closed workflow shape for one changed template copy."""
-    if tpath == templates.next_path or (templates.next is not None and htext == templates.next):
+    if tpath in (templates.next_path, templates.next_staged_path):
         return True
-    if htext == templates.current:
+    if tpath == templates.staged_path:
+        return False
+    if templates.next is not None and htext == templates.next:
+        return True
+    if htext == templates.current or (templates.staged is not None and htext == templates.staged):
         return False
     rep.fail(template_rule, tpath, 'a changed current template must equal the protected accepted current or next bytes')
     return False
 
 
 def _check_head_template(head, rep, templates, tpath, base_text, template_rule, structure, parse_rule, chars_rule):
-    """Validate one head template copy, including a newly staged `.next` copy."""
+    """Validate one head template copy, including a newly staged `.next` or `.staged` copy."""
     if tpath is None:
         return
     he = head.get(tpath)
@@ -4910,7 +5028,12 @@ def _check_head_template(head, rep, templates, tpath, base_text, template_rule, 
 
 def _check_head_templates(head, rep, templates, template_rule, structure, parse_rule, chars_rule):
     """Head's own copies of the templates, each delegated to the closed per-template validator."""
-    for tpath, base_text in ((templates.current_path, templates.current), (templates.next_path, templates.next)):
+    for tpath, base_text in (
+        (templates.current_path, templates.current),
+        (templates.next_path, templates.next),
+        (templates.staged_path, templates.staged),
+        (templates.next_staged_path, templates.next_staged),
+    ):
         _check_head_template(head, rep, templates, tpath, base_text, template_rule, structure, parse_rule, chars_rule)
 
 
@@ -6023,7 +6146,7 @@ SONAR_CODE_PINS = {
     'tools/ci/sonar_checkout.py': (('eaa5497d26702e10fa2045496207a0b27a407979c06f19ae96a31bbe35608264', '100644'), None),
     'tools/ci/sonar_ci.py': (('61b8bc73a8fe7825f16a1a5f48c3c172d5e18678378df588e798fffbf3befb08', '100644'), None),
     'tools/ci/sonar_cloud.py': (('8cb72a6a54ec3c28546fa3e2a5f5c6878af510188532ae10c2f4612f1e8f7be7', '100644'), None),
-    'tools/ci/sonar_coverage.py': (('e649e0d292423a462f5fc22d01a03c473753a2de74a66d00234319f17beb76bc', '100644'), None),
+    'tools/ci/sonar_coverage.py': (('0e1b53151307caadd00702d3176663bb7dc786bd8ea3ccaab30f1a95999bfebc', '100644'), None),
     'tools/ci/sonar_exec.py': (('7567bdd066185c1337d150746269974ad5f4f5eddfec2b2e01cdd8bc562702c1', '100644'), None),
     'tools/ci/sonar_go.py': (('20f90f24c0176a17c49fc5624b81609c16268e8e94526d8875a1ad73f809e99a', '100644'), None),
     'tools/ci/sonar_http.py': (('18ea9f9493ff6224625d2d5796f609a2e8d7f789b23cbaa3ecae173dd408921e', '100644'), None),
@@ -6856,16 +6979,168 @@ def open_tree(args, which='head'):
     return GitTree(repo, rev)
 
 
+_SHA40_RE = re.compile(r'[0-9a-f]{40}\Z')
+_CHECK_BASE_CURE = 'push again, or close and reopen the pull request'
+
+
+def _require_sha40(value, label):
+    if not isinstance(value, str) or not _SHA40_RE.fullmatch(value):
+        raise ValueError('%s must be a 40-hex lowercase commit SHA' % label)
+    return value
+
+
+def _parse_batch_commits(raw):
+    out = []
+    pos = 0
+    total = len(raw)
+    while pos < total:
+        nl = raw.index(b'\n', pos)
+        header = raw[pos:nl].decode('ascii', 'replace')
+        pos = nl + 1
+        if header.endswith(' missing'):
+            out.append(None)
+            continue
+        oid, obj_type, size_s = header.split(' ')
+        size = int(size_s)
+        body = raw[pos:pos + size]
+        pos += size + 1
+        if obj_type != 'commit' or not _SHA40_RE.fullmatch(oid):
+            raise ValueError('expected commit object, got %s %s' % (obj_type, oid))
+        hdr = body.split(b'\n\n', 1)[0].decode('ascii', 'replace')
+        parents = [line[7:] for line in hdr.split('\n') if line.startswith('parent ')]
+        if any(not _SHA40_RE.fullmatch(p) for p in parents):
+            raise ValueError('malformed parent OID in commit %s' % oid)
+        out.append((oid, parents))
+    return out
+
+
+def _scan_first_parent_batch(entries, target, step):
+    prev_p1 = None
+    for entry in entries:
+        if entry is None:
+            return None, None, step
+        oid, parents = entry
+        if prev_p1 is not None and oid != prev_p1:
+            raise ValueError('first-parent chain discontinuity at %s' % oid)
+        if oid == target:
+            return step, None, step
+        step += 1
+        prev_p1 = parents[0] if parents else None
+        if prev_p1 is None:
+            return None, None, step
+    return None, prev_p1, step
+
+
+def _first_parent_distance(base_git, main_tip, target):
+    """Return 0-based first-parent distance from main_tip to target, or None when target is not on main's first-parent history."""
+    cur = main_tip
+    step = 0
+    while cur is not None and step < 200000:
+        specs = ''.join('%s~%d\n' % (cur, i) for i in range(128)).encode('ascii')
+        entries = _parse_batch_commits(base_git.run(GIT_CAT_FILE, '--batch', input_bytes=specs).stdout)
+        if not entries or entries[0] is None or entries[0][0] != cur:
+            raise ValueError('cannot read main first-parent history from %s' % cur)
+        found, cur, step = _scan_first_parent_batch(entries, target, step)
+        if found is not None:
+            return found
+    return None
+
+
+def _rev_tree_oid(git_obj, rev):
+    return git_obj.run('rev-parse', '--verify', '--quiet', '--end-of-options', '%s^{tree}' % rev).stdout.decode().strip()
+
+
+def _commit_has_blob(git_obj, rev, path):
+    spec = ('%s:%s\n' % (rev, path)).encode('ascii')
+    line = git_obj.run(GIT_CAT_FILE, '--batch-check', input_bytes=spec).stdout.decode('ascii', 'replace').strip()
+    parts = line.split(' ')
+    return len(parts) == 3 and parts[1] == 'blob'
+
+
+def _require_no_bootstrap_downgrade(base_git, main_tip, p1):
+    if _commit_has_blob(base_git, main_tip, WORKFLOW_PATH) and not (
+        _commit_has_blob(base_git, p1, WORKFLOW_PATH) and _commit_has_blob(base_git, p1, TOOLS_GATE_PY)
+    ):
+        raise ValueError('merge first parent (%s) lacks %s or %s while main has it' % (p1, WORKFLOW_PATH, TOOLS_GATE_PY))
+
+
+def resolve_merge_base(head_repo, base_repo, head_sha, event_base, pr_head):
+    """Verify merge commit HEAD^1 on main's first-parent history with event_base <= HEAD^1; return (p1, main_tip, behind)."""
+    head_sha = _require_sha40(head_sha, '--head')
+    event_base = _require_sha40(event_base, '--event-base')
+    pr_head = _require_sha40(pr_head, '--pr-head')
+    head_git = Git(head_repo)
+    base_git = Git(base_repo)
+
+    actual_head = head_git.run('rev-parse', '--verify', '--quiet', '--end-of-options', 'HEAD^{commit}').stdout.decode().strip()
+    if actual_head != head_sha:
+        raise ValueError('head checkout HEAD (%s) does not match --head (%s)' % (actual_head, head_sha))
+
+    commits = _parse_batch_commits(head_git.run(GIT_CAT_FILE, '--batch', input_bytes=(head_sha + '\n').encode('ascii')).stdout)
+    if len(commits) != 1 or commits[0] is None:
+        raise ValueError('cannot read merge commit %s in head repo' % head_sha)
+    _, parents = commits[0]
+    if len(parents) != 2:
+        raise ValueError('merge commit must have exactly two parents (found %d)' % len(parents))
+    p1, p2 = parents
+    if p1 == p2 or p2 != pr_head:
+        raise ValueError('merge commit second parent (%s) does not match PR head (%s)' % (p2, pr_head))
+
+    main_tip = base_git.run('rev-parse', '--verify', '--quiet', '--end-of-options', 'HEAD^{commit}').stdout.decode().strip()
+    if not _SHA40_RE.fullmatch(main_tip):
+        raise ValueError('base checkout HEAD is not a commit')
+    behind = _first_parent_distance(base_git, main_tip, p1)
+    if behind is None:
+        raise ValueError('merge commit first parent (%s) is not on main first-parent history' % p1)
+
+    mb = base_git.run('merge-base', event_base, p1, check=False)
+    if mb.returncode != 0 or mb.stdout.decode().strip() != event_base:
+        raise ValueError('event base (%s) is not an ancestor of merge first parent (%s)' % (event_base, p1))
+
+    _require_no_bootstrap_downgrade(base_git, main_tip, p1)
+
+    head_tree = _rev_tree_oid(head_git, p1)
+    base_tree = _rev_tree_oid(base_git, p1)
+    if head_tree != base_tree:
+        raise ValueError('first parent tree in head disagrees with main')
+    return p1, main_tip, behind
+
+
+def _command_check_base(args):
+    if not args.head_repo or not args.base_repo or not args.head or not args.event_base or not args.pr_head:
+        sys.stderr.write('check-base requires --head-repo, --base-repo, --head, --event-base, and --pr-head\n')
+        return 2
+    try:
+        p1, main_tip, behind = resolve_merge_base(args.head_repo, args.base_repo, args.head, args.event_base, args.pr_head)
+    except (ValueError, CannotCheck) as exc:
+        sys.stderr.write('Merge base refused: %s (%s)\n' % (scrub(exc), _CHECK_BASE_CURE))
+        return 1
+    if behind == 0:
+        sys.stderr.write('Verified merge commit %s: base=%s (matches main tip; event_base=%s)\n' % (
+            args.head[:12], p1[:12], args.event_base[:12]))
+    else:
+        sys.stderr.write(
+            'Verified merge commit %s: base=%s (%d commit(s) behind main tip %s, event_base=%s); '
+            'advisory dashboard.yml uses %s while dashboard-trusted.yml judges against main at run start\n' % (
+                args.head[:12], p1[:12], behind, main_tip[:12], args.event_base[:12], p1[:12]))
+    sys.stdout.write(p1 + '\n')
+    return 0
+
+
 def load_templates(current_arg, next_arg, relative):
     current_path = current_arg or str(REPO_ROOT / relative)
     next_path = next_arg or current_path + NEXT_SUFFIX
-    return Templates(read_template(current_path), read_template(next_path), relative, relative + NEXT_SUFFIX)
+    staged = read_template(current_path + STAGED_SUFFIX) if current_arg is None else None
+    next_staged = read_template(next_path + STAGED_SUFFIX) if current_arg is None and next_arg is None else None
+    return Templates(read_template(current_path), read_template(next_path), relative, relative + NEXT_SUFFIX,
+                     staged=staged, next_staged=next_staged)
 
 
 def build_parser():
     p = argparse.ArgumentParser(prog='gate.py', description=__doc__.split('\n')[0])
     p.add_argument('command', choices=['agent-config', 'exact-pins', 'workflow-pin', 'register', CMD_CACHE_RECORD, 'svelte-docs',
-                                       'tree-inventory', 'plan', 'workflow-template', 'lock-review', 'policy-changed', 'sonar-pins'])
+                                       'tree-inventory', 'plan', 'workflow-template', 'lock-review', 'policy-changed', 'sonar-pins',
+                                       'check-base'])
     p.add_argument('--repo', help='repository whose git objects are read (default: the repository of this script)')
     p.add_argument('--rev', help='revision whose committed content is judged (default: the index)')
     p.add_argument('--dir', help='judge a directory instead of git objects')
@@ -6886,6 +7161,11 @@ def build_parser():
     p.add_argument('--manifest-out', help='tree-inventory: write the tree hash manifest here')
     p.add_argument('--source', help='workflow-template: the workflow file to mask')
     p.add_argument('--out', help='workflow-template: where to write the template')
+    p.add_argument('--head-repo', help='check-base: path to the head checkout')
+    p.add_argument('--base-repo', help='check-base: path to the main base checkout')
+    p.add_argument('--head', help='check-base: expected merge commit SHA')
+    p.add_argument('--event-base', help='check-base: event pull_request.base.sha')
+    p.add_argument('--pr-head', help='check-base: event pull_request.head.sha')
     return p
 
 
@@ -6898,7 +7178,7 @@ def _append(path, text):
 
 
 PATH_ARGUMENTS = ('repo', 'dir', 'base_dir', 'root', 'lock', 'manifest_out', 'summary', 'output', 'source', 'out',
-                  'template', 'template_next', 'trusted_template', 'trusted_template_next')
+                  'template', 'template_next', 'trusted_template', 'trusted_template_next', 'head_repo', 'base_repo')
 
 
 def absolute_arguments(args):
@@ -7043,6 +7323,8 @@ def _run_command(args, rep, trees):
     if cmd == 'workflow-template':
         _command_workflow_template(args)
         return 0
+    if cmd == 'check-base':
+        return _command_check_base(args)
     if cmd == 'tree-inventory':
         _command_tree_inventory(args, rep)
         return None

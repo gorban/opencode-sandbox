@@ -109,6 +109,55 @@ flowchart LR
       See [Render one-off jobs](https://render.com/docs/one-off-jobs) and
       [GitHub Actions workflows](https://docs.github.com/en/rest/actions/workflows).
 
+## First remote sandbox slice (SSH)
+
+Approved scope: opt-in `--remote` (default `~/.config/oc-sandbox/remote-ssh.env`) and
+`--remote=<NAME>` (`~/.config/oc-sandbox/remote-ssh.<NAME>.env`) launches against a single
+named Linux host running rootless Podman with SELinux enforcing, using the same multi-provider
+picker and in-sandbox tools as a local launch while keeping all provider credentials, OAuth
+tokens, `agy` ACP state, budgets, holds, exposure ledgers and canary scanners strictly on the
+workstation. Without `--remote`, the local launch path stays unchanged; with `--remote`,
+failures fail closed with no fallback to local.
+
+Approved slice limits:
+- SSH transport only (Tailcat and Tailscale follow later); direct Linux rootless-Podman hosts
+  only (`OC_SSH_PODMAN_MACHINE` refused in this slice).
+- Unsupported local options (`-p`, `-D`, `-P`, `-W`, `--mini`, `-d -a`, `-n`, `-k`, `-K`) and
+  remote Chromium are excluded and refused clearly rather than ignored.
+- Remote `podman inspect` / `getfattr` verification catches misconfiguration and drift on an
+  honest remote host, not a compromised remote host OS. While a session runs, a compromised
+  remote host can use open reverse-forwarded provider sockets, single-launch proofs and the
+  remote workspace; workstation credentials, budgets, holds, canary scanners and unilateral
+  slot revocation (`< 100ms` on exit/RST, `<= 45s` on silent drop) remain enforced on the
+  workstation.
+- Interactive terminal attach (`ssh -tt` with `EscapeChar=none` and `EnableEscapeCommandline=no`)
+  shares the same terminal-emulator escape-sequence surface as local `podman exec -it`; confined
+  terminal rendering follows later. Remote pods use rootless `pasta` with empty host
+  `PortBindings` and no `systemd-resolved` mutation; remote LAN/metadata egress filtering
+  follows later.
+- Re-attach (`-x`) opens a shell only with zero provider tunnels; resuming inference requires a
+  fresh launch. Teardown (`-d`) preserves the remote workspace unless `--purge-workspace` is set.
+
+Implementation parts:
+- [ ] Hardened remote SSH profile loader (`remote-ssh.env` / `remote-ssh.<NAME>.env`), active
+      `known_hosts` pin checks, DNS pinning, Keeper PTY agent lifecycle and hardened OpenSSH
+      command builders (`oc_remote/config.py`, `oc_remote/ssh.py`).
+- [ ] Single-source shared Containerfile templates (omitting host-bridge helpers and Chromium
+      remotely), 1:1 `MANIFEST.sha256` remote runner bundle, `0600` remote image ledger and
+      SELinux/Podman/StreamLocal preflight (`oc_remote/templates.py`, `oc_remote/bundle.py`,
+      `oc_remote/preflight.py`).
+- [ ] Long-lived remote session supervisor (`oc_remote/worker.py`) with unprivileged
+      `setsockcreatecon` MCS-scoped Unix-socket bridging, `/grant/lifetime` `LOCK_EX` lease
+      custody, pre/post-start relay and agent inspection and `-l`/`-x`/`-d` handlers.
+- [ ] Disposable local Fedora SELinux-enforcing QEMU/KVM VM acceptance harness proving real
+      OpenSSH reverse Unix-socket forwarding, real rootless Podman relays and live tunnel-cut
+      fail-closed revocation before exposing `--remote`.
+- [ ] Workstation multi-provider remote session supervisor (`oc_remote/session.py`), tunnel
+      watchdog, local per-instance locking and `--remote` / `--remote=<NAME>` CLI wiring.
+- [ ] Hardened outbound workspace push (`O_NOFOLLOW` + `dir_fd`, fresh `0700` remote dir) and
+      explicit untrusted return (`pull-patch` and `pull-files` via hardened throwaway `:ro`
+      containers matching the agent MCS level without `:Z`) plus operator documentation.
+
 ## Open choices
 
 - [ ] (decision needed) **Transport** — SSH first (recommended, mature, reachable endpoint

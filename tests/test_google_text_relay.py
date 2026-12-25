@@ -7,9 +7,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from unittest.mock import patch
 
 from oc_google import google_relay_entry as entry
@@ -23,6 +27,7 @@ def _spec():
         "chromium": "oc-chromium", "home_vol": "oc-openai-home", "postgres": "", "pg_secret": "",
         "dind": "", "dind_run": "", "relay_image": "a" * 64, "agent_image": "b" * 64,
         "agent_mem": "1g", "sandbox": "/sandbox", "cwd": "work", "level": "s0:c10,c20",
+        **hardening_spec(),
     }
 
 
@@ -150,12 +155,21 @@ class EntryTests(unittest.TestCase):
 
 class ConstructionTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="oc-google-relay-", dir="/tmp")
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        # Private per-test parent isolates every fixture from concurrent activity in /tmp.
+        sandbox = tempfile.TemporaryDirectory(prefix="oc-google-suite-", dir="/tmp")
+        self.addCleanup(sandbox.cleanup)
+        self._sandbox = Path(sandbox.name)
+        self._sandbox.chmod(0o700)
+        self.root = Path(tempfile.mkdtemp(prefix="oc-google-relay-", dir=self._sandbox))
+        self.root.chmod(0o700)
         self.job = _SessionJob(self.root, "inc_" + "1" * 32)
         self.job.prepare()
         self.checkout = Path(__file__).resolve().parent.parent
+
+    def _temp_dir(self, prefix):
+        temporary = tempfile.TemporaryDirectory(prefix=prefix, dir=self._sandbox)
+        self.addCleanup(temporary.cleanup)
+        return Path(temporary.name)
 
     def _construct(self, **changes):
         values = {"slot_index": 1, "port": 8401, "provider_label": "google/personal",
@@ -163,8 +177,9 @@ class ConstructionTests(unittest.TestCase):
         values.update(changes)
         return text_relay.construct_unprepared_relay(_spec(), self.job, **values)
 
-    def _copy_checkout(self):
-        temporary = tempfile.TemporaryDirectory(prefix="oc-google-checkout-", dir="/tmp")
+    def _copy_checkout(self, *, parent=None):
+        target_parent = self._sandbox if parent is None else parent
+        temporary = tempfile.TemporaryDirectory(prefix="oc-google-checkout-", dir=target_parent)
         self.addCleanup(temporary.cleanup)
         checkout = Path(temporary.name)
         for relative in ("oc_openai/managed/relay.py", "oc_openai/session_relay.py",
@@ -321,7 +336,7 @@ class ConstructionTests(unittest.TestCase):
     def test_interrupt_after_control_path_pin_closes_every_descriptor(self):
         for interrupt in (KeyboardInterrupt, SystemExit):
             with self.subTest(interrupt=interrupt.__name__):
-                temporary = tempfile.TemporaryDirectory(prefix="oc-google-control-interrupt-", dir="/tmp")
+                temporary = tempfile.TemporaryDirectory(prefix="oc-google-control-interrupt-", dir=self._sandbox)
                 self.addCleanup(temporary.cleanup)
                 job = _SessionJob(Path(temporary.name), "inc_" + "8" * 32)
                 job.prepare()
@@ -473,7 +488,7 @@ class ConstructionTests(unittest.TestCase):
         for interrupt in (KeyboardInterrupt(), SystemExit()):
             with self.subTest(interrupt=type(interrupt).__name__):
                 temporary = tempfile.TemporaryDirectory(
-                    prefix="oc-google-result-interrupt-", dir="/tmp",
+                    prefix="oc-google-result-interrupt-", dir=self._sandbox,
                 )
                 self.addCleanup(temporary.cleanup)
                 job = _SessionJob(Path(temporary.name), "inc_" + "c" * 32)
@@ -503,7 +518,7 @@ class ConstructionTests(unittest.TestCase):
                 self.assertEqual(set(os.listdir("/proc/self/fd")), before)
 
     def test_unrelated_caller_exception_does_not_suppress_local_cleanup_failure(self):
-        directory = tempfile.TemporaryDirectory(prefix="oc-google-unrelated-primary-", dir="/tmp")
+        directory = tempfile.TemporaryDirectory(prefix="oc-google-unrelated-primary-", dir=self._sandbox)
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         (root / "source").write_bytes(b"source")
@@ -628,7 +643,7 @@ class ConstructionTests(unittest.TestCase):
         for interrupt in (KeyboardInterrupt(), SystemExit()):
             with self.subTest(interrupt=type(interrupt).__name__):
                 temporary = tempfile.TemporaryDirectory(
-                    prefix="oc-google-marker-primary-", dir="/tmp",
+                    prefix="oc-google-marker-primary-", dir=self._sandbox,
                 )
                 self.addCleanup(temporary.cleanup)
                 job = _SessionJob(Path(temporary.name), "inc_" + "a" * 32)
@@ -656,7 +671,7 @@ class ConstructionTests(unittest.TestCase):
         for interrupt in (KeyboardInterrupt(), SystemExit()):
             with self.subTest(interrupt=type(interrupt).__name__):
                 temporary = tempfile.TemporaryDirectory(
-                    prefix="oc-google-recovery-primary-", dir="/tmp",
+                    prefix="oc-google-recovery-primary-", dir=self._sandbox,
                 )
                 self.addCleanup(temporary.cleanup)
                 job = _SessionJob(Path(temporary.name), "inc_" + "b" * 32)
@@ -681,7 +696,7 @@ class ConstructionTests(unittest.TestCase):
             for interrupt in (KeyboardInterrupt(), SystemExit()):
                 with self.subTest(operation=operation, interrupt=type(interrupt).__name__):
                     directory = tempfile.TemporaryDirectory(
-                        prefix="oc-google-file-primary-", dir="/tmp",
+                        prefix="oc-google-file-primary-", dir=self._sandbox,
                     )
                     self.addCleanup(directory.cleanup)
                     root = Path(directory.name)
@@ -753,7 +768,7 @@ class ConstructionTests(unittest.TestCase):
             for defect in ("mode", "bytes", "hardlink"):
                 with self.subTest(name=name, defect=defect):
                     temporary = tempfile.TemporaryDirectory(
-                        prefix="oc-google-preflight-source-", dir="/tmp",
+                        prefix="oc-google-preflight-source-", dir=self._sandbox,
                     )
                     self.addCleanup(temporary.cleanup)
                     root = Path(temporary.name)
@@ -769,7 +784,7 @@ class ConstructionTests(unittest.TestCase):
                         target.chmod(0o444)
                     else:
                         holder = tempfile.TemporaryDirectory(
-                            prefix="oc-google-preflight-hardlink-", dir="/tmp",
+                            prefix="oc-google-preflight-hardlink-", dir=self._sandbox,
                         )
                         self.addCleanup(holder.cleanup)
                         os.link(target, Path(holder.name) / name)
@@ -822,7 +837,7 @@ class ConstructionTests(unittest.TestCase):
             self._construct(checkout_root=checkout)
 
         staged = self.job.source_dir / "relay.py"
-        holder = tempfile.TemporaryDirectory(prefix="oc-google-hardlink-holder-", dir="/tmp")
+        holder = tempfile.TemporaryDirectory(prefix="oc-google-hardlink-holder-", dir=self._sandbox)
         self.addCleanup(holder.cleanup)
         os.link(staged, Path(holder.name) / "outside-source-hardlink")
         with patch.object(text_relay, "_read_file", wraps=text_relay._read_file) as read, \
@@ -837,7 +852,7 @@ class ConstructionTests(unittest.TestCase):
         )
         self.assertIn(text_relay.ENTRY, result)
 
-        temporary = tempfile.TemporaryDirectory(prefix="oc-google-default-mismatch-", dir="/tmp")
+        temporary = tempfile.TemporaryDirectory(prefix="oc-google-default-mismatch-", dir=self._sandbox)
         self.addCleanup(temporary.cleanup)
         job = _SessionJob(Path(temporary.name), "inc_" + "6" * 32)
         job.prepare()
@@ -861,7 +876,7 @@ class ConstructionTests(unittest.TestCase):
         with patch.object(text_relay.relay_mod, "_random_relay_mcs_level", return_value="s0:c10,c500"):
             self._construct()
 
-        temporary = tempfile.TemporaryDirectory(prefix="oc-google-mcs-collision-", dir="/tmp")
+        temporary = tempfile.TemporaryDirectory(prefix="oc-google-mcs-collision-", dir=self._sandbox)
         self.addCleanup(temporary.cleanup)
         job = _SessionJob(Path(temporary.name), "inc_" + "7" * 32)
         job.prepare()
@@ -1094,7 +1109,7 @@ class ConstructionTests(unittest.TestCase):
 
     def test_post_ready_control_path_replacement_fails_closed(self):
         original = text_relay.relay_mod._build_relay_args
-        holder = tempfile.TemporaryDirectory(prefix="oc-google-control-holder-", dir="/tmp")
+        holder = tempfile.TemporaryDirectory(prefix="oc-google-control-holder-", dir=self._sandbox)
         self.addCleanup(holder.cleanup)
 
         def replace(*args, **kwargs):
@@ -1114,7 +1129,7 @@ class ConstructionTests(unittest.TestCase):
     def test_post_ready_checkout_directory_replacement_fails_closed(self):
         original = text_relay.relay_mod._build_relay_args
         checkout = self._copy_checkout()
-        holder = tempfile.TemporaryDirectory(prefix="oc-google-source-holder-", dir="/tmp")
+        holder = tempfile.TemporaryDirectory(prefix="oc-google-source-holder-", dir=self._sandbox)
         self.addCleanup(holder.cleanup)
 
         def replace(*args, **kwargs):
@@ -1134,7 +1149,7 @@ class ConstructionTests(unittest.TestCase):
         for scene in ("privileged", "prepared"):
             with self.subTest(scene=scene):
                 spec = _spec()
-                temporary = tempfile.TemporaryDirectory(prefix="oc-google-builder-", dir="/tmp")
+                temporary = tempfile.TemporaryDirectory(prefix="oc-google-builder-", dir=self._sandbox)
                 self.addCleanup(temporary.cleanup)
                 job = _SessionJob(Path(temporary.name), "inc_" + "3" * 32)
                 job.prepare()
@@ -1162,7 +1177,7 @@ class ConstructionTests(unittest.TestCase):
         )
         for scene in scenes:
             with self.subTest(scene=scene):
-                temporary = tempfile.TemporaryDirectory(prefix="oc-google-authority-", dir="/tmp")
+                temporary = tempfile.TemporaryDirectory(prefix="oc-google-authority-", dir=self._sandbox)
                 self.addCleanup(temporary.cleanup)
                 job = _SessionJob(Path(temporary.name), "inc_" + "4" * 32)
                 job.prepare()
@@ -1225,7 +1240,7 @@ class ConstructionTests(unittest.TestCase):
     def test_umask_does_not_weaken_source_or_marker_modes(self):
         for mask in (0, 0o777):
             with self.subTest(mask=oct(mask)):
-                temporary = tempfile.TemporaryDirectory(prefix="oc-google-umask-", dir="/tmp")
+                temporary = tempfile.TemporaryDirectory(prefix="oc-google-umask-", dir=self._sandbox)
                 self.addCleanup(temporary.cleanup)
                 job = _SessionJob(Path(temporary.name), "inc_" + "2" * 32)
                 job.prepare()
@@ -1398,6 +1413,7 @@ class RelayConstructionRaceTests(unittest.TestCase):
     """Faults injected into one construction step refuse the whole relay."""
 
     setUp = ConstructionTests.setUp
+    _temp_dir = ConstructionTests._temp_dir
     _construct = ConstructionTests._construct
     _copy_checkout = ConstructionTests._copy_checkout
 
@@ -1562,6 +1578,182 @@ class RelayConstructionRaceTests(unittest.TestCase):
                 self.setUp()
                 with patch.object(text_relay, "_verify_source_artifact", side_effect=tamper(case)):
                     self.refused(message)
+
+
+    def test_sibling_folders_next_to_job_root_checkout_and_sources_do_not_refuse_construction(self):
+        original = text_relay.relay_mod._build_relay_args
+        cases = ("job_parent", "checkout_parent", "checkout_root", "source_pycache")
+        for idx, case in enumerate(cases):
+            with self.subTest(case=case):
+                job_parent = self._temp_dir(f"oc-google-jp-{idx}-")
+                job_parent.chmod(0o700)
+                job_root = job_parent / "job"
+                job_root.mkdir(mode=0o700)
+                job = _SessionJob(job_root, f"inc_{idx:032x}")
+                job.prepare()
+                checkout_parent = self._temp_dir(f"oc-google-cp-{idx}-")
+                checkout_parent.chmod(0o700)
+                checkout = self._copy_checkout(parent=checkout_parent)
+
+                def create_neighbor(*args, _case=case, _jp=job_parent, _cp=checkout_parent, _co=checkout, **kwargs):
+                    result = original(*args, **kwargs)
+                    if _case == "job_parent":
+                        (_jp / "sibling-job").mkdir()
+                    elif _case == "checkout_parent":
+                        (_cp / "sibling-checkout").mkdir()
+                    elif _case == "checkout_root":
+                        (_co / "sibling-in-checkout").mkdir()
+                    else:
+                        (_co / "oc_openai/__pycache__").mkdir()
+                        (_co / "oc_google/__pycache__").mkdir()
+                    return result
+
+                with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=create_neighbor):
+                    argv = text_relay.construct_unprepared_relay(
+                        _spec(), job, slot_index=1, port=8401,
+                        provider_label="google/personal", checkout_root=checkout,
+                    )
+                self.assertIn(text_relay.ENTRY, argv)
+                record = json.loads((job_root / "google-relay-control/google-relay.ready").read_text())
+                for key in ("job_parent", "checkout", "checkout_parent"):
+                    self.assertNotIn("nlink", record[key])
+                for key in ("job_root", "source", "provider", "grant", "proof", "control"):
+                    self.assertIn("nlink", record[key])
+                for member in record["members"]:
+                    self.assertEqual(member["nlink"], 1)
+
+    def test_pycache_created_in_source_parent_during_read_does_not_refuse_source_path(self):
+        checkout = self._copy_checkout()
+        pinned = text_relay._pin(checkout, private=False)
+        self.addCleanup(pinned.close)
+        real_read = text_relay._read_file
+
+        def create_pycache(parent_fd, name, **kwargs):
+            (checkout / "oc_openai/__pycache__").mkdir(exist_ok=True)
+            return real_read(parent_fd, name, **kwargs)
+
+        with patch.object(text_relay, "_read_file", side_effect=create_pycache):
+            loaded = text_relay._source_path(pinned, "oc_openai/session_relay.py")
+        self.assertEqual(loaded.name, "session_relay.py")
+        self.assertEqual(loaded.identity.nlink, 1)
+
+    def test_folder_swaps_are_still_refused_for_every_changed_directory_check(self):
+        original = text_relay.relay_mod._build_relay_args
+
+        # 1. Swapping job_root's parent folder at the lexical path is still refused
+        job_parent_holder = self._temp_dir("oc-google-swap-jp-")
+        job_parent_holder.chmod(0o700)
+        job_parent = job_parent_holder / "parent"
+        job_parent.mkdir(mode=0o700)
+        job_root = job_parent / "job"
+        job_root.mkdir(mode=0o700)
+        job = _SessionJob(job_root, "inc_" + "e" * 32)
+        job.prepare()
+        checkout = self._copy_checkout()
+
+        def swap_job_parent(*args, **kwargs):
+            result = original(*args, **kwargs)
+            moved = job_parent_holder / "parent-old"
+            job_parent.rename(moved)
+            job_parent.mkdir(mode=0o700)
+            (job_parent / "job").mkdir(mode=0o700)
+            return result
+
+        with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=swap_job_parent), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "pinned directory changed"):
+            text_relay.construct_unprepared_relay(
+                _spec(), job, slot_index=1, port=8401,
+                provider_label="google/personal", checkout_root=checkout,
+            )
+
+        # 2. Swapping checkout's parent folder at the lexical path is still refused
+        cp_holder = self._temp_dir("oc-google-swap-cp-")
+        cp_holder.chmod(0o700)
+        checkout_parent = cp_holder / "parent"
+        checkout_parent.mkdir(mode=0o700)
+        checkout2 = self._copy_checkout(parent=checkout_parent)
+        job2_root = self._temp_dir("oc-google-swap-job2-")
+        job2_root.chmod(0o700)
+        job2 = _SessionJob(job2_root, "inc_" + "f" * 32)
+        job2.prepare()
+
+        def swap_checkout_parent(*args, **kwargs):
+            result = original(*args, **kwargs)
+            moved = cp_holder / "parent-old"
+            checkout_parent.rename(moved)
+            checkout_parent.mkdir(mode=0o700)
+            shutil.copytree(moved / checkout2.name, checkout_parent / checkout2.name)
+            return result
+
+        with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=swap_checkout_parent), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "pinned directory changed"):
+            text_relay.construct_unprepared_relay(
+                _spec(), job2, slot_index=1, port=8401,
+                provider_label="google/personal", checkout_root=checkout2,
+            )
+
+        # 3. Swapping checkout root itself (same parent, identical files) is still refused
+        checkout3 = self._copy_checkout()
+        job3_root = self._temp_dir("oc-google-swap-job3-")
+        job3_root.chmod(0o700)
+        job3 = _SessionJob(job3_root, "inc_" + "0" * 31 + "1")
+        job3.prepare()
+        swap_holder = self._temp_dir("oc-google-swap-co-")
+
+        def swap_checkout_root(*args, **kwargs):
+            result = original(*args, **kwargs)
+            moved = swap_holder / "checkout-old"
+            checkout3.rename(moved)
+            shutil.copytree(moved, checkout3)
+            return result
+
+        with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=swap_checkout_root), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "pinned directory changed"):
+            text_relay.construct_unprepared_relay(
+                _spec(), job3, slot_index=1, port=8401,
+                provider_label="google/personal", checkout_root=checkout3,
+            )
+
+        # 4. Swapping source parent directory (checkout/oc_openai) with identical bytes is still refused
+        checkout4 = self._copy_checkout()
+        job4_root = self._temp_dir("oc-google-swap-job4-")
+        job4_root.chmod(0o700)
+        job4 = _SessionJob(job4_root, "inc_" + "0" * 31 + "2")
+        job4.prepare()
+        src_swap_holder = self._temp_dir("oc-google-swap-src-")
+
+        def swap_source_parent(*args, **kwargs):
+            result = original(*args, **kwargs)
+            moved = src_swap_holder / "oc_openai-old"
+            (checkout4 / "oc_openai").rename(moved)
+            shutil.copytree(moved, checkout4 / "oc_openai")
+            return result
+
+        with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=swap_source_parent), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "checkout source changed"):
+            text_relay.construct_unprepared_relay(
+                _spec(), job4, slot_index=1, port=8401,
+                provider_label="google/personal", checkout_root=checkout4,
+            )
+
+        # 5. Held directory mode tamper is still caught by _Custody.verify()
+        checkout5 = self._copy_checkout()
+        job5_root = self._temp_dir("oc-google-swap-job5-")
+        job5_root.chmod(0o700)
+        job5 = _SessionJob(job5_root, "inc_" + "0" * 31 + "3")
+        job5.prepare()
+
+        def chmod_held_source_parent(*args, **kwargs):
+            result = original(*args, **kwargs)
+            (checkout5 / "oc_openai").chmod(0o750)
+            return result
+
+        with patch.object(text_relay.relay_mod, "_build_relay_args", side_effect=chmod_held_source_parent), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "retained source changed"):
+            text_relay.construct_unprepared_relay(
+                _spec(), job5, slot_index=1, port=8401,
+                provider_label="google/personal", checkout_root=checkout5,
+            )
 
 
 if __name__ == "__main__":

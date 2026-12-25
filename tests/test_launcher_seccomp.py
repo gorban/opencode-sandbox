@@ -280,52 +280,115 @@ class RunningAgentReuseTests(unittest.TestCase):
 
     CURRENT = "seccomp-0123456789abcdef0123456789abcdef-core0"
 
-    def run_check(self, label, provider="", raw=None):
+    PROFILE = "/state/seccomp-0123456789abcdef0123456789abcdef.json"
+    OPTIONS = ["no-new-privileges", "label=level:s0:c1,c2", f"seccomp={PROFILE}"]
+    LIMITS = [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}, {"Name": "RLIMIT_NOFILE", "Soft": 1, "Hard": 2}]
+
+    def run_check(self, label, options=None, limits=None, raw=None, provider=""):
         source = LAUNCHER.read_text()
         match = re.search(r"^running_agent_current\(\) \{.*?^\}$", source, re.MULTILINE | re.DOTALL)
+        body = match.group(0)
+        py_setup = f"RUNNING_AGENT_PY='{embedded('RUNNING_AGENT_PY')}'\n" if "RUNNING_AGENT_PY" in body else ""
+        output = raw if raw is not None else "\n".join(
+            (label, json.dumps(self.OPTIONS if options is None else options),
+             json.dumps(self.LIMITS if limits is None else limits)))
         script = f"""set -euo pipefail
-pm() {{ if [[ -n ${{FAKE_RAW+x}} ]]; then printf '%s\\n' "$FAKE_RAW"; else printf '%s|%s\\n' "$FAKE_LABEL" "$FAKE_PROVIDER"; fi; }}
-ensure_seccomp() {{ SECCOMP=/stub.json HARDENING={self.CURRENT}; }}
+pm() {{
+  if [[ -n ${{FAKE_RAW_SET:-}} ]]; then
+    printf '%s\\n' "$FAKE_OUTPUT"
+  elif [[ "$*" == *oc.provider* ]]; then
+    printf '%s|%s\\n' "$FAKE_LABEL" "$FAKE_PROVIDER"
+  else
+    printf '%s\\n' "$FAKE_OUTPUT"
+  fi
+}}
+ensure_seccomp() {{ SECCOMP={self.PROFILE} HARDENING={self.CURRENT}; }}
 die() {{ echo "$*" >&2; exit 2; }}
 ILABEL=default AGENT=oc-agent INST=
-{match.group(0)}
+{py_setup}{body}
 running_agent_current
 echo reused
 """
-        return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False,
-                              env={"PATH": os.environ["PATH"], "FAKE_LABEL": label, "FAKE_PROVIDER": provider,
-                                   **({} if raw is None else {"FAKE_RAW": raw})})
+        env = {"PATH": os.environ["PATH"], "FAKE_OUTPUT": output, "FAKE_LABEL": label, "FAKE_PROVIDER": provider}
+        if raw is not None:
+            env["FAKE_RAW_SET"] = "1"
+        return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False, env=env)
 
-    def test_malformed_inspect_output_is_refused(self):
-        # Without the separator, or with a second line, the output is not trusted as either label.
-        for raw in (self.CURRENT, f"{self.CURRENT}|\nx|openai", f"x|openai\n{self.CURRENT}|"):
-            with self.subTest(raw=raw):
-                result = self.run_check("", raw=raw)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn("could not inspect the running agent", result.stderr)
-                self.assertNotIn("reused", result.stdout)
-
-    def test_a_managed_provider_agent_is_reused_as_before(self):
-        # The provider broker starts these without a hardening label; -x and relaunch still reach them.
-        for label in ("", "<no value>"):
-            with self.subTest(label=label):
-                result = self.run_check(label, provider="openai")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), "reused")
+    def assert_refused(self, result, message="another seccomp profile or core limit; exit it"):
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn("reused", result.stdout)
 
     def test_an_agent_from_another_profile_or_before_the_label_is_refused(self):
-        for label, provider in (("", ""), ("<no value>", "<no value>"),
-                                ("seccomp-ffffffffffffffffffffffffffffffff-core0", "")):
+        # A managed provider agent is no exception: the broker creates it with the label.
+        for label, provider in (("", "openai"), ("", ""), ("<no value>", ""),
+                                ("seccomp-ffffffffffffffffffffffffffffffff-core0", ""),
+                                (f"{self.CURRENT}|openai", "")):
             with self.subTest(label=label, provider=provider):
-                result = self.run_check(label, provider)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn("another seccomp profile or core limit; exit it", result.stderr)
-                self.assertNotIn("reused", result.stdout)
+                self.assert_refused(self.run_check(label, provider=provider))
+
+    def test_the_applied_options_and_core_limit_must_match(self):
+        profile = f"seccomp={self.PROFILE}"
+        for options in (
+            ["no-new-privileges", "label=level:s0:c1,c2"],
+            ["no-new-privileges", "label=level:s0:c1,c2", "seccomp=/elsewhere/seccomp.json"],
+            ["no-new-privileges", "label=level:s0:c1,c2", profile, "seccomp=unconfined"],
+            ["no-new-privileges", "label=disable", profile],
+            ["no-new-privileges", "label=level:s0:c1,c2", "label=level:s0:c3,c4", profile],
+            ["label=level:s0:c1,c2", profile],
+        ):
+            with self.subTest(options=options):
+                self.assert_refused(self.run_check(self.CURRENT, options=options))
+        for limits in ([], [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": -1}],
+                       [{"Name": "RLIMIT_CORE", "Soft": False, "Hard": 0}],
+                       [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": False}],
+                       [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}, {"Name": "RLIMIT_CORE", "Soft": 4, "Hard": 4}]):
+            with self.subTest(limits=limits):
+                self.assert_refused(self.run_check(self.CURRENT, limits=limits))
+
+    def test_unreadable_inspect_output_is_refused(self):
+        for raw in ("", self.CURRENT, f"{self.CURRENT}\n[]",
+                    f"{self.CURRENT}\nnull\n[]", f"{self.CURRENT}\n[]\nnull",
+                    f"{self.CURRENT}\nnot-json\n[]", f"{self.CURRENT}\n{{}}\n[]"):
+            with self.subTest(raw=raw):
+                self.assert_refused(self.run_check(self.CURRENT, raw=raw), "could not inspect the running agent")
+
+    def test_no_label_other_than_the_hardening_label_is_read(self):
+        body = re.search(r"^running_agent_current\(\) \{.*?^\}$", LAUNCHER.read_text(), re.MULTILINE | re.DOTALL)
+        self.assertNotIn("oc.provider", body.group(0))
+
+    def test_only_the_exact_stored_spelling_is_accepted(self):
+        # No link is followed at check time: a leaf or parent link, another spelling of the same
+        # file, a relative value and "unconfined" are all refused, wherever the launcher runs.
+        with tempfile.TemporaryDirectory() as scratch:
+            real = Path(scratch) / "var-home" / "state"
+            real.mkdir(parents=True)
+            (real / "seccomp-p.json").write_text("{}")
+            (Path(scratch) / "home").symlink_to(real.parent)
+            (Path(scratch) / "leaf.json").symlink_to(real / "seccomp-p.json")
+            (Path(scratch) / "unconfined").symlink_to(real / "seccomp-p.json")
+            profile = str(real / "seccomp-p.json")
+            for applied, accepted in ((profile, True),
+                                      (str(Path(scratch) / "home" / "state" / "seccomp-p.json"), False),
+                                      (str(Path(scratch) / "leaf.json"), False), ("unconfined", False),
+                                      ("var-home/state/seccomp-p.json", False), (profile + "/", False)):
+                with self.subTest(applied=applied):
+                    output = "\n".join((self.CURRENT, json.dumps(["no-new-privileges", f"seccomp={applied}"]),
+                                         json.dumps(self.LIMITS)))
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-c", embedded("RUNNING_AGENT_PY"), *output.split("\n"),
+                         self.CURRENT, profile], capture_output=True, check=False, cwd=scratch)
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
     def test_an_agent_from_the_current_profile_is_reused(self):
-        result = self.run_check(self.CURRENT)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "reused")
+        extra_field_limits = [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0, "Extra": "ignored"}]
+        for options, limits in ((self.OPTIONS, self.LIMITS),
+                                (["no-new-privileges", f"seccomp={self.PROFILE}"], self.LIMITS),
+                                (self.OPTIONS, extra_field_limits)):
+            with self.subTest(options=options, limits=limits):
+                result = self.run_check(self.CURRENT, options=options, limits=limits)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "reused")
 
     def test_the_agent_carries_the_label_and_both_reuse_paths_check_it(self):
         source = LAUNCHER.read_text()
@@ -377,6 +440,58 @@ ensure_seccomp
             return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False,
                                   timeout=60)
 
+    def test_the_profile_is_named_through_the_resolved_state_directory(self):
+        source = LAUNCHER.read_text()
+        start = source.index('SECCOMP="" SECCOMP_DIGEST=""')
+        ensure = source[start:source.index("\n}\n", start) + 3]
+        programs = "\n".join(
+            "{}='{}'".format(name, embedded(name)) for name in ("SECCOMP_PY", "SECCOMP_CHECK_PY", "SECCOMP_WRITE_PY")
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "real-state").mkdir(mode=0o700)
+            (root / "state").symlink_to(root / "real-state")
+            (root / "default.json").write_text(json.dumps(default_profile()))
+            script = f"""set -euo pipefail
+STATE={root}/state
+pm() {{ printf '%s\\n' {root}/default.json; }}
+host_python() {{ {sys.executable} -I "$@"; }}
+{programs}
+{ensure}
+ensure_seccomp
+printf '%s\\n' "$SECCOMP"
+"""
+            result = subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(os.path.dirname(result.stdout.strip()), str((root / "real-state").resolve()))
+
+    def test_the_profile_is_written_through_host_python_with_stdin(self):
+        source = LAUNCHER.read_text()
+        start = source.index('SECCOMP="" SECCOMP_DIGEST=""')
+        ensure = source[start:source.index("\n}\n", start) + 3]
+        self.assertIn('printf \'%s\' "$SECCOMP_BODY" | host_python -c "$SECCOMP_WRITE_PY" "$SECCOMP"', ensure)
+        self.assertNotIn("/usr/bin/python3", ensure)
+        programs = "\n".join(
+            "{}='{}'".format(name, embedded(name)) for name in ("SECCOMP_PY", "SECCOMP_CHECK_PY", "SECCOMP_WRITE_PY")
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "state").mkdir(mode=0o700)
+            (root / "default.json").write_text(json.dumps(default_profile()))
+            log = root / "host_python.log"
+            script = f"""set -euo pipefail
+STATE={root}/state
+pm() {{ printf '%s\\n' {root}/default.json; }}
+host_python() {{ printf '%s\\n' "$2" >> {log}; {sys.executable} -I "$@"; }}
+{programs}
+{ensure}
+ensure_seccomp
+[[ -s $SECCOMP ]] && echo ok
+"""
+            result = subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(result.stdout.strip(), "ok", result.stderr)
+            self.assertIn("sys.stdin.buffer.read()", log.read_text())
+
     def test_a_changed_profile_is_replaced_before_the_next_start(self):
         for between in ('printf "{}" > "$SECCOMP"', 'rm -f "$SECCOMP"', 'rm -f "$SECCOMP"; mkfifo "$SECCOMP"',
                         'rm -f "$SECCOMP"; ln -s /dev/null "$SECCOMP"',
@@ -384,6 +499,252 @@ ensure_seccomp
             with self.subTest(between=between):
                 result = self.run_twice(between)
                 self.assertEqual(result.stdout.strip(), "restored", result.stderr)
+
+
+class ManagedSessionHardeningTests(unittest.TestCase):
+    """The provider broker's agent and relays carry the same profile, core limit and label."""
+
+    def setUp(self):
+        sys.path.insert(0, str(LAUNCHER.parent))
+        self.addCleanup(sys.path.remove, str(LAUNCHER.parent))
+        sys.path.insert(0, str(LAUNCHER.parent / "tests"))
+        self.addCleanup(sys.path.remove, str(LAUNCHER.parent / "tests"))
+        from oc_openai import session_broker
+        from fixtures.seccomp_profile import hardening_spec
+        self.broker = session_broker
+        self.hardening = hardening_spec()
+        self.spec = {
+            "instance": "default", "pod": "oc", "agent": "oc-agent", "relay": "oc-openai-relay",
+            "relay_image": "a" * 64, "agent_image": "b" * 64, "agent_mem": "4g", "level": "s0:c10,c20",
+            "sandbox": "/home/user/opencode-sandbox", "cwd": "construct", "home_vol": "oc-openai-home",
+            "chromium": "oc-chromium", "postgres": "", "pg_secret": "", "dind": "", "dind_run": "",
+            **self.hardening,
+        }
+
+    def test_the_launch_spec_requires_a_consistent_profile(self):
+        unhardened = {key: value for key, value in self.spec.items()
+                      if key not in ("seccomp", "seccomp_digest", "hardening")}
+        with self.assertRaises(ValueError):
+            self.broker._validate_spec(unhardened)
+        digest = self.hardening["seccomp_digest"]
+        other = "f" * 64
+        directory = os.path.dirname(self.hardening["seccomp"])
+        for changes in ({"seccomp": None}, {"seccomp_digest": None}, {"hardening": None},
+                        {"seccomp_digest": other},
+                        {"hardening": f"seccomp-{other[:32]}-core0"},
+                        {"hardening": f"seccomp-{digest[:32]}-core1"},
+                        {"seccomp": f"relative/seccomp-{digest[:32]}.json"},
+                        {"seccomp": f"{directory}/../x/seccomp-{digest[:32]}.json"},
+                        {"seccomp": f"{directory}/seccomp-{other[:32]}.json"},
+                        {"seccomp": f"{directory}/profile.json"}):
+            with self.subTest(changes=changes):
+                spec = {**self.spec, **changes}
+                spec = {key: value for key, value in spec.items() if value is not None}
+                with self.assertRaises(ValueError):
+                    self.broker._validate_spec(spec)
+        self.assertEqual(self.broker._validate_spec(self.spec)["seccomp"], self.hardening["seccomp"])
+
+    def test_agent_and_relay_arguments_carry_the_hardening(self):
+        expected = ["--security-opt", f"seccomp={self.hardening['seccomp']}", "--ulimit", "core=0",
+                    "--label", f"oc.hardening={self.hardening['hardening']}"]
+        with tempfile.TemporaryDirectory() as td:
+            xdg_dir = self.broker._prepare_session_opencode_xdg(Path(td))
+            agent = self.broker._build_agent_args(self.spec, Path("/config.json"), xdg_dir)
+        self.assertTrue(any(agent[i:i + 6] == expected for i in range(len(agent))))
+        job = type("Job", (), {"source_dir": Path("/s"), "provider_socket": Path("/p/provider.sock"),
+                               "grant": Path("/g"), "proof_file": Path("/q/relay"), "incarnation": "inc",
+                               "generation": 1, "lease": type("L", (), {"deadline_ns": 1})(),
+                               "revoke": lambda self: None, "activate": lambda self: None})()
+        for slot in (None, 0):
+            with self.subTest(slot=slot):
+                relay = self.broker._build_relay_args(self.spec, job, slot_index=slot, port=8401, provider_label="p")
+                self.assertTrue(any(relay[i:i + 6] == expected for i in range(len(relay))))
+        from oc_google import session_adapter as google_session_adapter, text_relay
+        preflight = type("Preflight", (), {
+            "spec": type("Spec", (), {"qualified_name": "google/test", "scoped_id": "google--test"})(),
+        })()
+        broker_stub = type("Broker", (), {
+            "close": lambda self: None, "_revoked": type("E", (), {"is_set": lambda self: False})(),
+        })()
+        release_stub = type("Release", (), {
+            "mark_relay_created": lambda self, *a, **kw: None,
+            "confirm_relay_removed": lambda self, *a, **kw: None,
+            "authorize_release": lambda self, *a, **kw: None,
+            "deny_release": lambda self, *a, **kw: None,
+            "bind_authority": lambda self, *a, **kw: None,
+            "is_release_confirmed": lambda self, *a, **kw: False,
+        })()
+        google_slot = google_session_adapter._build_slot_handle(preflight, 0, 8401, job, broker_stub, release_stub)
+        google_slot_args = google_slot.build_relay_args(self.spec)
+        self.assertTrue(any(google_slot_args[i:i + 6] == expected for i in range(len(google_slot_args))))
+        google_relay = self.broker._build_relay_args(self.spec, job, slot_index=0, port=8401, provider_label="google")
+        text_relay._validate_builder_args(google_relay, self.spec, job, 0, 8401, "google")
+        idx = next(i for i in range(len(google_relay)) if google_relay[i:i + 6] == expected)
+        stripped = google_relay[:idx] + google_relay[idx + 6:]
+        with self.assertRaises(text_relay.GoogleRelayConstructionError):
+            text_relay._validate_builder_args(stripped, self.spec, job, 0, 8401, "google")
+
+    def test_create_refuses_missing_hardening_or_a_changed_profile(self):
+        with self.assertRaisesRegex(RuntimeError, "lack the sandbox hardening"):
+            self.broker._prepared_create_args(["create", "image"], self.spec)
+        args = ["create", *self.broker._hardening_args(self.spec), "image"]
+        self.assertEqual(self.broker._prepared_create_args(args, self.spec), (args, None))
+        with tempfile.TemporaryDirectory() as scratch:
+            name = os.path.basename(self.spec["seccomp"])
+            path = Path(scratch) / name
+            cases = (
+                ("missing", "missing or not visible"),
+                ("symlink", "unreadable or unsafe"),
+                ("unreadable", "unreadable or unsafe"),
+                ("changed", "profile changed"),
+                ("fifo", "profile changed"),
+                ("group-writable", "profile changed"),
+                ("hard-link", "profile changed"),
+                ("directory", "profile changed"),
+            )
+            for damage, expected_error in cases:
+                with self.subTest(damage=damage):
+                    for leftover in Path(scratch).iterdir():
+                        if leftover.is_dir() and not leftover.is_symlink():
+                            leftover.rmdir()
+                        else:
+                            if not leftover.is_symlink():
+                                leftover.chmod(0o600)
+                            leftover.unlink()
+                    if damage == "changed":
+                        path.write_bytes(b"{}")
+                    elif damage == "symlink":
+                        path.symlink_to(self.spec["seccomp"])
+                    elif damage == "fifo":
+                        os.mkfifo(path)
+                    elif damage == "directory":
+                        path.mkdir()
+                    elif damage == "unreadable":
+                        path.write_bytes(Path(self.spec["seccomp"]).read_bytes())
+                        path.chmod(0o000)
+                    elif damage != "missing":
+                        path.write_bytes(Path(self.spec["seccomp"]).read_bytes())
+                        path.chmod(0o664 if damage == "group-writable" else 0o644)
+                        if damage == "hard-link":
+                            os.link(path, Path(scratch) / "second")
+                    spec = {**self.spec, "seccomp": str(path)}
+                    before = len(os.listdir("/proc/self/fd"))
+                    with self.assertRaisesRegex(RuntimeError, expected_error):
+                        self.broker._prepared_create_args(["create", *self.broker._hardening_args(spec)], spec)
+                    self.assertEqual(len(os.listdir("/proc/self/fd")), before, "descriptor leaked")
+                    if damage == "unreadable":
+                        path.chmod(0o600)
+
+    def test_the_created_agent_must_report_the_applied_hardening(self):
+        good = {"HostConfig": {"SecurityOpt": ["no-new-privileges", f"label=level:{self.spec['level']}",
+                                               f"seccomp={self.spec['seccomp']}"],
+                               "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
+                "Mounts": [{"Type": "bind", "Destination": "/etc/opencode-xdg", "RW": False}],
+                "Config": {
+                    "Labels": {"oc.hardening": self.spec["hardening"]},
+                    "Env": [
+                        "XDG_CONFIG_HOME=/etc/opencode-xdg",
+                        "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+                        "ENV=/etc/opencode-xdg/restore-xdg.sh",
+                    ],
+                }}
+        from unittest.mock import patch
+        with patch.object(self.broker, "inspected", return_value=good):
+            self.broker._verify_agent_hardening("c" * 64, self.spec)
+        bad = (
+            {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": ["no-new-privileges"]}},
+            {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": ["no-new-privileges", "seccomp=unconfined"]}},
+            {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": [
+                *good["HostConfig"]["SecurityOpt"], "seccomp=unconfined"]}},
+            {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": [
+                "label=disable", f"seccomp={self.spec['seccomp']}", "no-new-privileges"]}},
+            {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": [
+                f"label=level:{self.spec['level']}", f"seccomp={self.spec['seccomp']}"]}},
+            {**good, "HostConfig": {**good["HostConfig"], "SecurityOpt": [
+                *good["HostConfig"]["SecurityOpt"], "no-new-privileges"]}},
+            {**good, "HostConfig": {**good["HostConfig"], "Ulimits": []}},
+            {**good, "HostConfig": {**good["HostConfig"], "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": -1}]}},
+            {**good, "HostConfig": {**good["HostConfig"], "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": False, "Hard": 0}]}},
+            {**good, "HostConfig": {**good["HostConfig"], "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": False}]}},
+            {**good, "Config": {"Labels": {}}},
+            {},
+        )
+        for details in bad:
+            with self.subTest(details=details), patch.object(self.broker, "inspected", return_value=details):
+                with self.assertRaisesRegex(RuntimeError, "hardening verification"):
+                    self.broker._verify_agent_hardening("c" * 64, self.spec)
+
+    def test_the_launcher_hands_the_checked_profile_to_the_broker(self):
+        source = LAUNCHER.read_text()
+        block = source[source.index('  ensure_seccomp || die "refusing to start the provider session'):]
+        block = block[:block.index("printf '%s\\n' \"$session_spec\"")]
+        self.assertIn('"provider_filter", "cli_ui_mode", "seccomp", "seccomp_digest", "hardening")', block)
+        self.assertIn('"$PROVIDER" "$CLI_UI_MODE" "$SECCOMP" "$SECCOMP_DIGEST" "$HARDENING")', block)
+
+    def test_credential_processes_disable_core_dumps(self):
+        for relative in ("oc-openai-session.py", "oc_openai/session_relay.py"):
+            with self.subTest(source=relative):
+                source = (LAUNCHER.parent / relative).read_text()
+                match = re.search(r"^def _disable_core_dumps\(\) -> None:.*?(?=^\S)", source,
+                                  re.MULTILINE | re.DOTALL)
+                self.assertIsNotNone(match, f"{relative} does not define _disable_core_dumps")
+                program = match.group(0) + (
+                    "\n_disable_core_dumps()\nimport ctypes, resource\n"
+                    "print(ctypes.CDLL(None).prctl(3, 0, 0, 0, 0), resource.getrlimit(resource.RLIMIT_CORE))\n")
+                result = run_python(program)
+                self.assertEqual(result.stdout.strip(), "0 (0, 0)", result.stderr)
+        session = (LAUNCHER.parent / "oc-openai-session.py").read_text()
+        self.assertIn("    try:\n        _disable_core_dumps()\n    except (OSError, ValueError):\n"
+                      '        print("oc-sandbox: could not disable core dumps.", file=sys.stderr)\n'
+                      "        return 1\n", session)
+        relay = (LAUNCHER.parent / "oc_openai/session_relay.py").read_text()
+        main = relay[relay.index('if __name__ == "__main__":'):]
+        self.assertLess(main.index("_disable_core_dumps()"), main.index("relay.PROOF.open"))
+
+    def test_supervisor_refuses_to_start_if_core_dumps_cannot_be_disabled(self):
+        program = (
+            "import ctypes, importlib.util, resource, sys, types\n"
+            "spec = importlib.util.spec_from_file_location('oc_openai_session', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "calls = []\n"
+            "libc = types.SimpleNamespace(prctl=lambda *a: calls.append(a) or -1)\n"
+            "ctypes.CDLL = lambda *a, **kw: libc\n"
+            "resource.setrlimit = lambda *a, **kw: calls.append(('rlimit', a))\n"
+            "sys.argv = [sys.argv[1], '--admission']\n"
+            "rc = mod.main()\n"
+            "assert ('rlimit', (resource.RLIMIT_CORE, (0, 0))) in calls, calls\n"
+            "assert (4, 0, 0, 0, 0) in calls, calls\n"
+            "sys.exit(rc)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-IB", "-c", program, str(LAUNCHER.parent / "oc-openai-session.py")],
+            capture_output=True, text=True, check=False, timeout=20,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("could not disable core dumps", result.stderr)
+
+    def test_the_session_agent_and_relays_are_checked_after_creation(self):
+        import inspect
+        start = inspect.getsource(self.broker._start_session_agent)
+        self.assertLess(start.index("coordinator.record_container(agent_id)"),
+                        start.index("_verify_agent_hardening(agent_id, spec)"))
+        details = {"HostConfig": {"ReadonlyRootfs": True, "Privileged": False, "IpcMode": "private",
+                                  "PidMode": "private", "CgroupMode": "private",
+                                  "SecurityOpt": ["no-new-privileges", f"seccomp={self.spec['seccomp']}"],
+                                  "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
+                   "Config": {"User": "0:0"}, "EffectiveCaps": []}
+        flags = self.broker._verify_relay_host_flags
+        self.assertTrue(flags(details, "s0:c1,c2", require_effective_caps=True, seccomp=self.spec["seccomp"]))
+        for sec_opt in (["no-new-privileges"], ["no-new-privileges", "seccomp=unconfined"],
+                        ["no-new-privileges", f"seccomp={self.spec['seccomp']}", "seccomp=unconfined"]):
+            with self.subTest(sec_opt=sec_opt):
+                changed = {**details, "HostConfig": {**details["HostConfig"], "SecurityOpt": sec_opt}}
+                self.assertFalse(flags(changed, "s0:c1,c2", require_effective_caps=True, seccomp=self.spec["seccomp"]))
+        for ulimits in ([], [{"Name": "RLIMIT_CORE", "Soft": 4096, "Hard": 4096}], None):
+            with self.subTest(ulimits=ulimits):
+                changed = {**details, "HostConfig": {**details["HostConfig"], "Ulimits": ulimits}}
+                self.assertFalse(flags(changed, "s0:c1,c2", require_effective_caps=True, seccomp=self.spec["seccomp"]))
 
 
 if __name__ == "__main__":

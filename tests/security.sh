@@ -2067,6 +2067,42 @@ check 'failed enablement does not fall back to a direct start' \
   ! grep -qx 'systemctl --user start oc-bridge.timer' "$T/stub.log"
 unlink "$DSTATE/bridge-stage/retained/save.txt"
 rmdir "$DSTATE/bridge-stage/retained"
+sym_real_root="$T/var-home"
+sym_real_home="$sym_real_root/u"
+mkdir -m 700 -p "$sym_real_home"
+ln -s "$sym_real_root" "$T/sym-home"
+sym_home="$T/sym-home/u"
+out=$(bridge_install_fixture HOME="$sym_home" STUB_PODS_ABSENT=1)
+check 'bridge install succeeds when HOME sits behind a symlink' \
+  grep -qx 'systemctl --user enable --now oc-bridge.timer' "$T/stub.log"
+check 'bridge install under symlink HOME writes canonical OC_BRIDGE_STAGE' \
+  grep -qxF "Environment=\"OC_BRIDGE_STAGE=$sym_real_home/.local/share/oc-sandbox/bridge-stage\"" \
+    "$sym_real_home/.config/systemd/user/oc-bridge.service"
+check 'bridge install under symlink HOME writes canonical OC_SB' \
+  grep -qxF "Environment=\"OC_SB=$sym_real_home/opencode-sandbox\"" \
+    "$sym_real_home/.config/systemd/user/oc-bridge.service"
+fixture_show=$(HOME="$sym_home" /usr/bin/bash "$REPO/tests/bridge-manager-fixture.sh" \
+  --user show --all --property=Id oc-bridge.service)
+check 'bridge fixture reports resolved OC_BRIDGE_STAGE from unit file' \
+  grep -qF "OC_BRIDGE_STAGE=\"$sym_real_home/.local/share/oc-sandbox/bridge-stage\"" <<<"$fixture_show"
+check 'bridge fixture expands %h runner with caller HOME spelling' \
+  grep -qF "path=$sym_home/.local/bin/oc-bridge ; argv[]=$sym_home/.local/bin/oc-bridge" <<<"$fixture_show"
+out=$(bridge_install_fixture HOME="$sym_home" STUB_PODS_ABSENT=1)
+check 'repeated bridge install succeeds with existing unit under symlink HOME' \
+  grep -qx 'systemctl --user enable --now oc-bridge.timer' "$T/stub.log"
+out=$(bridge_install_fixture HOME="$sym_real_home" STUB_PODS_ABSENT=1)
+check 'bridge install succeeds on canonical HOME relaunch after symlink HOME install' \
+  grep -qx 'systemctl --user enable --now oc-bridge.timer' "$T/stub.log"
+mkdir -m 700 -p "$T/other-bin" "$T/foreign"
+cp "$sym_real_home/.local/bin/oc-bridge" "$T/other-bin/oc-bridge"
+ln -s "$sym_real_home/.local/bin/oc-bridge" "$sym_real_home/opencode-sandbox/oc-bridge"
+for bad_runner in "$T/foreign/other-runner" "$T/other-bin/oc-bridge" \
+                  "$sym_home/opencode-sandbox/oc-bridge" "$sym_real_home/opencode-sandbox/oc-bridge"; do
+  out=$(bridge_install_fixture HOME="$sym_home" STUB_PODS_ABSENT=1 STUB_BRIDGE_RUNNER="$bad_runner")
+  check "bridge refuses unexpected runner ($bad_runner)" grep -q 'could not quiesce' <<<"$out"
+  check "unexpected runner is refused before any stop ($bad_runner)" ! grep -q '^systemctl --user stop ' "$T/stub.log"
+done
+unlink "$sym_real_home/opencode-sandbox/oc-bridge"
 for fault in STUB_LIST_PODS_FAIL STUB_POD_REMOVE_FAIL STUB_POD_REMAINS STUB_BRIDGE_STAYS_ACTIVE; do
   mkdir -p "$DSB/.bridge" "$DSTATE/build"
   : > "$DSB/.bridge/keep"
@@ -3043,7 +3079,16 @@ case "\$1 \${2:-}" in
     printf '%s\n' "$T/stub-seccomp.json" ;;
   "container inspect")
     if [[ "\$*" == *State.Status* ]]; then echo "running"
-    elif [[ "\$*" == *oc.hardening* ]]; then echo "|openai"
+    elif [[ "\$*" == *oc.hardening* ]]; then
+      /usr/bin/python3 -I -c 'import glob, json, os, sys
+matches = sorted(glob.glob(os.path.join(os.path.realpath(sys.argv[1]), "seccomp-*.json")))
+if len(matches) != 1:
+    sys.exit(f"stub-exec-podman expected 1 stored seccomp profile, found {len(matches)}: {matches}")
+p = matches[0]
+h = os.path.basename(p)[len("seccomp-"):-len(".json")]
+print(f"seccomp-{h}-core0")
+print(json.dumps(["no-new-privileges", "label=level:s0:c1,c2", f"seccomp={p}"]))
+print(json.dumps([{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]))' "$T/dhome/.local/share/oc-sandbox"
     fi ;;
   "pod inspect")
     if [[ "\$*" == *oc.addr* ]]; then printf '%s\n' "\${STUB_EXEC_ADDR:-}"
@@ -3060,12 +3105,14 @@ mkdir -p "$T/ebin"
 cp "$T/stub-exec-podman" "$T/ebin/podman"
 for c in systemctl pkexec sudo semodule; do ln -sf "$T/stub/$c" "$T/ebin/$c"; done
 : > "$T/exec-pm.log"
+rm -f "$T/dhome/.local/share/oc-sandbox"/seccomp-*.json
 exec_rc=0
 exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
 check "-x refuses legacy v1 pod without oc.addr" [ "$exec_rc" -ne 0 ]
 check "-x explains missing v2 loopback configuration" grep -q 'missing or invalid v2 loopback configuration' <<<"$exec_out"
 check "-x stops unverified pod before refusing" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
 : > "$T/exec-pm.log"
+rm -f "$T/dhome/.local/share/oc-sandbox"/seccomp-*.json
 exec_rc=0
 exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
   STUB_EXEC_ADDR="127.0.1.2" \
@@ -3075,6 +3122,7 @@ exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhom
 check "-x refuses inconsistent oc.podcfg addr mismatch" [ "$exec_rc" -ne 0 ]
 check "-x stops pod on inconsistent oc.podcfg" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
 : > "$T/exec-pm.log"
+rm -f "$T/dhome/.local/share/oc-sandbox"/seccomp-*.json
 exec_rc=0
 exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
   STUB_EXEC_ADDR="127.0.1.2" \
@@ -3086,6 +3134,7 @@ check "-x refuses pod with published DevTools port 9222" [ "$exec_rc" -ne 0 ]
 check "-x reports unsafe published port bindings" grep -q 'unsafe published port bindings' <<<"$exec_out"
 check "-x stops pod with published DevTools port 9222" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
 : > "$T/exec-pm.log"
+rm -f "$T/dhome/.local/share/oc-sandbox"/seccomp-*.json
 exec_rc=0
 exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
   STUB_EXEC_ADDR="127.0.1.2" \
@@ -3096,6 +3145,7 @@ exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhom
 check "-x refuses leading-zero PortBindings key 08080/tcp" [ "$exec_rc" -ne 0 ]
 check "-x stops pod on leading-zero PortBindings key" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
 : > "$T/exec-pm.log"
+rm -f "$T/dhome/.local/share/oc-sandbox"/seccomp-*.json
 exec_rc=0
 exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
   STUB_EXEC_ADDR="127.0.1.2" \

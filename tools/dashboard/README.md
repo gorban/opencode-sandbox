@@ -640,9 +640,17 @@ resolve, install and signature audit, in containers that execute no package code
 - `gate`: asserts the merge commit, runs the six judges from base (`lock-review` is the trusted job's), reviews the lock
   (`lock_review.py`, offline on every pull request with base's lock, stamp, `package.json` and policy passed as the
   base files; online when `plan` says the dependencies changed; head's copy of the reviewer also when the reviewer or the
-  policy changed), then runs the head's `toolchain.py validate` and the dashboard unit tests. When the first step
-  reports that the merge commit or its first parent is not the expected one (the base moved), push again or close
-  and reopen the pull request: a re-run uses the same merge commit and fails the same way.
+  policy changed), then runs the head's `toolchain.py validate` and the dashboard unit tests. The first step
+  (`gate.py check-base`) checks out `refs/heads/main` with full history, verifies that `HEAD` is a two-parent
+  merge commit whose first parent is on `main`'s own first-parent history, whose second parent equals the PR head,
+  and of which the event's `base.sha` is an ancestor or equal, and detaches `base/` to that verified first parent.
+  When `main` moved after GitHub built the merge commit, an older-but-valid first parent means advisory
+  `dashboard.yml` runs that commit's `gate.py` and plan (so it may miss a rule `main` merged a minute ago, though
+  it is never older than the event's `base.sha`); this is acceptable because `dashboard-trusted.yml`
+  (`pull_request_target`) is the trusted control, meant to become a required check, which judges against `main`
+  when its run starts (and the merger verifies it ran green against current `main`). When `check-base` refuses a
+  merge commit, push again or close and reopen the pull request: a re-run uses the same merge commit and fails the
+  same way.
 - Bootstrap case: when the base has no `dashboard.yml` (the pull request that introduces it) each judge has a twin step
   that runs the head's `gate.py` instead, guarded by the exact line `if git -C base cat-file -e
   HEAD:.github/workflows/dashboard.yml; then exit 1; fi`, so the twin cannot run once the base has the workflow. The

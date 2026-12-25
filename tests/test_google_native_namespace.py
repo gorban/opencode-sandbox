@@ -494,3 +494,49 @@ class InferenceNamespaceValidationCoverageTests(InferenceNamespaceTest):
                     sub.chmod(0o700)
         self.assertEqual(ns.unit, explicit_unit)
         self.assertIn(f"--unit={explicit_unit}", ns.argv)
+
+    def test_prepare_inference_namespace_supports_optional_private_mcp_socket_and_rejects_untrusted(self):
+        from oc_google.native_namespace import prepare_inference_namespace
+
+        # Reject a non-socket file passed as mcp_connector.
+        bad_mcp = self.sock_dir / "mcp.sock"
+        bad_mcp.write_bytes(b"not-a-socket")
+        with self.assertRaisesRegex(NativeNamespaceError, "Invalid private Google inference mounts"):
+            prepare_inference_namespace(
+                self.root,
+                self.build,
+                acp_state_dir=self.acp_state,
+                settings_file=self.settings,
+                token_file=self.token,
+                connector=self.connector,
+                lifeline=self.lifeline,
+                ca=self.ca,
+                mcp_connector=bad_mcp,
+            )
+        bad_mcp.unlink()
+
+        # Valid private Unix socket mcp.sock is mounted RO at /run/oc-transport/mcp.sock.
+        mcp_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(mcp_sock.close)
+        mcp_path = self.sock_dir / "mcp.sock"
+        mcp_sock.bind(str(mcp_path))
+        ns = prepare_inference_namespace(
+            self.root,
+            self.build,
+            acp_state_dir=self.acp_state,
+            settings_file=self.settings,
+            token_file=self.token,
+            connector=self.connector,
+            lifeline=self.lifeline,
+            ca=self.ca,
+            mcp_connector=mcp_path,
+        )
+        def _restore_perms():
+            for sub in (self.root / "work", self.root / "work" / "empty", self.root / "work" / "home",
+                        self.root / "work" / "gemini", self.root / "work" / "gemini" / "antigravity-acp"):
+                if sub.exists():
+                    sub.chmod(0o700)
+        self.addCleanup(_restore_perms)
+        argv = list(ns.argv)
+        ro_pairs = [(argv[i + 1], argv[i + 2]) for i in range(len(argv) - 2) if argv[i] == "--ro-bind"]
+        self.assertIn((str(mcp_path), "/run/oc-transport/mcp.sock"), ro_pairs)

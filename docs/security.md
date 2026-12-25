@@ -8,7 +8,8 @@ default. The containers share your host kernel. A microVM runtime such as libkru
 (`--runtime=krun`) can provide stronger isolation and would require a separate setup.
 
 - **Seccomp:** the containers the `oc-sandbox` script starts itself (the agent,
-  Chromium, Postgres, the Docker sidecar and short-lived helpers) use a seccomp profile derived
+  Chromium, Postgres, the Docker sidecar and short-lived helpers), and the agent and relays of a
+  managed provider session, use a seccomp profile derived
   from Podman's own default (the path `podman info` reports) without the kernel keyring calls
   `keyctl`, `add_key` and `request_key`. The launcher refuses to start containers if the host's
   default profile has keys it does not recognise, or has no default profile it can read, so check
@@ -22,8 +23,13 @@ default. The containers share your host kernel. A microVM runtime such as libkru
   default) honours the limit and stores no core image, but it still writes the process's command
   line and environment to the journal. Another collector may keep the whole image. The agent's
   environment holds any provider API key you export (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …),
-  and any process may hold credentials in memory. Where that matters, use a collector that
-  honours the limit and keep the journal private, or turn host crash collection off.
+  and any process may hold credentials in memory. The provider session supervisor and its relays
+  also mark themselves non-dumpable, so the kernel produces no core dump for them at all, and a
+  process of your user in the same or a nested user namespace (anything inside the sandbox
+  containers) cannot read or trace their memory. A process of your user on the host itself keeps
+  that access to the relays, because your user owns the containers' user namespace. For the other
+  containers, where it matters, use a collector that honours the limit and keep the journal
+  private, or turn host crash collection off.
 - **Shared files:** every agent mounts all of `~/opencode-sandbox` and shares one SELinux
   level and the `oc-home` volume. Each pod has its own network namespace and volumes for
   Chromium, Postgres and the Docker sidecar.
@@ -114,3 +120,24 @@ default. The containers share your host kernel. A microVM runtime such as libkru
   `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`. Use scoped keys with spend
   limits. The script and Postgres config remain outside the mounted directory; `-p` gives the agent its
   per-instance Postgres passfile through a separate Podman secret.
+- **Managed OpenCode config confinement:** managed launches mount a host-prepared read-only directory at
+  `/etc/opencode-xdg` (containing an empty `opencode/` subdirectory) as `XDG_CONFIG_HOME` for OpenCode,
+  alongside read-only `/etc/opencode/opencode.json`, `OPENCODE_CONFIG_PROJECT_DISABLE=true`, and
+  `OPENCODE_DISABLE_CLAUDE_CODE=true`. Post-create verification confirms the read-only `/etc/opencode-xdg`
+  bind mount and confinement environment variables before the container starts. This ensures the model
+  picker, configured providers, and policies come from the host at every launch and prevents OpenCode from
+  merging `/root/.config/opencode/{opencode.json,tui.json}`, reading `/root/.opencode/` or
+  `/root/.claude/`, or executing `/root/.config/opencode/plugins/*.js` at startup. Child shells spawned by
+  OpenCode restore normal `/root/.config` via `BASH_ENV`/`ENV` (and `oc-sandbox -x` restores it for managed
+  agents) so `git`, `gh`, and other CLI tools keep using `/root/.config`.
+  - **What is not a host boundary:** sandbox code can still read the local worker token, call the relay, or
+    persist across sessions through other writable files in `/root` (such as `.gitconfig`, `.npmrc`, shell
+    files, stored tool approvals in `/root/.local/share/opencode/opencode.db`, compatibility markdown
+    skills under `/root/.agents/skills/` which OpenCode v2.3.0 still discovers for the skill tool without
+    changing managed providers, policies, settings, or executing plugins, or `/root/.cache/opencode/bin/rg`
+    if system `rg` were absent from `PATH`). Running `opencode` manually from an interactive shell inside
+    the container reads `/root/.config/opencode/` again.
+  - **User settings ignored in managed mode:** user-global OpenCode settings, themes, `tui.json`, custom
+    commands, agents, skills, and plugins under `/root/.config/opencode/` are ignored. Session history and
+    favorites/recents under `/root/.local/{share,state}/opencode/` remain available. Non-managed launches
+    are unchanged.

@@ -1041,9 +1041,21 @@ def _is_strict_rpc_id(value: object) -> bool:
     return type(value) in (int, str)
 
 
+MAX_MCP_META_KEYS = 16
+MAX_MCP_META_BYTES = 4096
+_KEY_META = "_meta"
+
+
+def _validate_and_drop_mcp_meta(meta: object, *, method: str) -> None:
+    if not isinstance(meta, dict) or type(meta) is not dict or len(meta) > MAX_MCP_META_KEYS or len(encode_t2c_line(meta)) > MAX_MCP_META_BYTES:
+        _refuse("invalid_mcp_meta", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=method, refusal_class=_REFUSAL_UPSTREAM)
+
+
 def _validate_mcp_tools_call_params(params: object, allowed_tools: frozenset[str]) -> dict[str, object]:
-    if not isinstance(params, dict) or not ({"name"} <= set(params) <= {"name", "arguments"}):
+    if not isinstance(params, dict) or not ({"name"} <= set(params) <= {"name", "arguments", _KEY_META}):
         _refuse("invalid_mcp_tools_call_params", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_KEY_TOOLS_CALL, refusal_class=_REFUSAL_UPSTREAM)
+    if _KEY_META in params:
+        _validate_and_drop_mcp_meta(params[_KEY_META], method=_KEY_TOOLS_CALL)
     name, args = params["name"], params.get("arguments", {})
     if type(name) is not str or name not in allowed_tools or type(args) is not dict:
         _refuse("unregistered_mcp_tool_call", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_KEY_TOOLS_CALL, refusal_class=_REFUSAL_UPSTREAM)
@@ -1057,11 +1069,16 @@ def _validate_holder_mcp_params(method: str, msg: Mapping[str, object], allowed_
     if method == _KEY_NOTIF_CANCEL:
         return _validate_mcp_cancel_params(params)
     if method == _SUB_INITIALIZE:
-        if type(params) is not dict or not set(params).issubset(_ALLOWED_MCP_INIT_PARAM_KEYS):
+        if type(params) is not dict or not set(params).issubset(_ALLOWED_MCP_INIT_PARAM_KEYS | {_KEY_META}):
             _refuse("invalid_mcp_params", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=method, refusal_class=_REFUSAL_UPSTREAM)
-        return dict(params)
-    if params is not None and (type(params) is not dict or params):
-        _refuse("invalid_mcp_params", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=method, refusal_class=_REFUSAL_UPSTREAM)
+        if _KEY_META in params:
+            _validate_and_drop_mcp_meta(params[_KEY_META], method=method)
+        return {k: v for k, v in params.items() if k != _KEY_META}
+    if params is not None:
+        if type(params) is not dict or not set(params).issubset({_KEY_META}):
+            _refuse("invalid_mcp_params", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=method, refusal_class=_REFUSAL_UPSTREAM)
+        if _KEY_META in params:
+            _validate_and_drop_mcp_meta(params[_KEY_META], method=method)
     return {}
 
 
@@ -1164,14 +1181,6 @@ def _validate_holder_hook_callback(
         _KEY_SESSION_ID: session_alias, "cwd": derived_cwd, "hook_event_name": event_name,
         "tool_name": tool_name, "tool_input": tool_input, "tool_use_id": tool_use_id,
     }
-    if event_name == _KEY_POST_TOOL and "tool_response" in inp:
-        tool_resp = inp["tool_response"]
-        if type(tool_resp) not in (dict, list, str):
-            _refuse("invalid_hook_tool_response", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_SUB_HOOK_CB, refusal_class=_REFUSAL_UPSTREAM)
-        if len(encode_t2c_line({"v": tool_resp})) > MAX_STREAM_FRAME_BYTES:
-            _refuse("hook_tool_response_too_large", direction=_DIR_H2S, message_type=_TYPE_CTRL_REQ, subtype=_SUB_HOOK_CB, refusal_class=_REFUSAL_UPSTREAM)
-        tripwire.check_tree(tool_resp, message_type=_TYPE_CTRL_REQ, field="tool_response")
-        clean_input["tool_response"] = tool_resp
     return {
         _KEY_TYPE: _TYPE_CTRL_REQ, _KEY_REQUEST_ID: req_id,
         _KEY_REQUEST: {_KEY_SUBTYPE: _SUB_HOOK_CB, "callback_id": cb_id, "input": clean_input, "tool_use_id": tool_use_id},

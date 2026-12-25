@@ -455,6 +455,61 @@ def interruption_cleanup(distro, *, smoke_timeout=False):
             else: os.environ['CONTAINER_ID']=old_container
 
 
+def descendants_proc_races():
+    m = load()
+    mypid = os.getpid()
+    child_pid = mypid + 100001
+    grand_pid = mypid + 100002
+    gone_esrch = mypid + 100003
+    gone_enoent = mypid + 100004
+    fake_entries = []
+
+    class FakeStat:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def read_text(self):
+            if self.pid == gone_esrch:
+                raise ProcessLookupError(3, 'No such process')
+            if self.pid == gone_enoent:
+                raise FileNotFoundError(2, 'No such file or directory')
+            if self.pid == child_pid:
+                fields = ['S', str(mypid)] + ['0'] * 17 + ['12345']
+                return f'{self.pid} (child) ' + ' '.join(fields) + '\n'
+            if self.pid == grand_pid:
+                fields = ['S', str(child_pid)] + ['0'] * 17 + ['67890']
+                return f'{self.pid} (grand) ' + ' '.join(fields) + '\n'
+            return f'{self.pid} (other) S 1 ' + ' '.join(['0'] * 18) + '\n'
+
+    class FakeProcEntry:
+        def __init__(self, name):
+            self.name = name
+
+        def __truediv__(self, leaf):
+            assert leaf == 'stat'
+            return FakeStat(int(self.name))
+
+    class FakeProcRoot:
+        def __init__(self, path):
+            assert path == '/proc'
+
+        def iterdir(self):
+            return iter(fake_entries)
+
+    fake_entries.extend(
+        FakeProcEntry(name)
+        for name in ('self', 'uptime', str(gone_esrch), str(gone_enoent), str(child_pid), str(grand_pid))
+    )
+    old_path = m.Path
+    try:
+        m.Path = FakeProcRoot
+        found = m.descendants()
+    finally:
+        m.Path = old_path
+    assert found == {child_pid: 12345, grand_pid: 67890}, found
+    print('descendants skips ProcessLookupError and FileNotFoundError cleanly')
+
+
 if '--child' in sys.argv:
     i=sys.argv.index('--child'); child_mode(sys.argv[i+1],sys.argv[i+2]); sys.exit(0)
 case = sys.argv[2] if len(sys.argv) > 2 else 'all'
@@ -477,3 +532,4 @@ if case in ('all', 'retention'):
     for route in (False, True): interruption_cleanup(route)
 if case in ('all', 'wayland_timeout'):
     for route in (False, True): interruption_cleanup(route, smoke_timeout=True)
+if case in ('all', 'descendants'): descendants_proc_races()

@@ -142,27 +142,38 @@ function isLabel(text: string, max: number): boolean {
 
 // ---- Addr (4.1, 2.2; oc_address.py `parse_canonical_addr`) -------------------------------------------------------------------
 
-const RESERVED_INSTANCE_NAMES: ReadonlySet<string> = new Set(['agent', 'chromium', 'chrome', 'postgres', 'pg', 'dind', 'home']);
-const RESERVED_WORKER_NAMES: ReadonlySet<string> = new Set(['local', 'peer']);
+// The same names as in `oc_address.py`. A test compares them.
+export const RESERVED_INSTANCE_NAMES: ReadonlySet<string> = new Set(['agent', 'chromium', 'chrome', 'postgres', 'pg', 'dind', 'home']);
+export const RESERVED_WORKER_NAMES: ReadonlySet<string> = new Set(['local', 'peer', 'workstation']);
 
 const isInstanceAtom = (text: string): boolean => isLabel(text, 24) && !RESERVED_INSTANCE_NAMES.has(text);
 const isRemoteAtom = (text: string): boolean => isLabel(text, 32) && !RESERVED_WORKER_NAMES.has(text);
 
+/** The parts of an address. The kinds are those of `oc_address.py` and of `host_kind`. */
+export type AddrParts =
+  | { readonly kind: 'local' | 'peer'; readonly name: string }
+  | { readonly kind: 'remote'; readonly host: string; readonly name: string };
+
 /**
- * A canonical address: `NAME`, `REMOTE / NAME` (one space, slash, space) or `@PEER`, each atom ASCII lower case with digits and inner
- * hyphens, at most 24 (instance, peer) or 32 (remote) characters, and no reserved name. The grammar is the ASCII subset of
- * `oc_address.py`, so the control, surrogate and bidi `reject` list cannot match and needs no second pass (4.1 `Addr`; host question 8).
+ * Splits a canonical address: `NAME`, `REMOTE / NAME` (one space, slash, space) or `@PEER`, each atom ASCII lower case with digits and
+ * inner hyphens, at most 24 (instance, peer) or 32 (remote) characters, and no reserved name. Every other text gives null. The grammar
+ * is the ASCII subset of `oc_address.py`, so the control, surrogate and bidi `reject` list cannot match and needs no second pass
+ * (4.1 `Addr`; host question 8). This is the only place that splits an address.
  */
-export function isAddr(text: string): boolean {
+export function parseAddr(text: string): AddrParts | null {
   if (text.startsWith('@')) {
-    return isInstanceAtom(text.slice(1));
+    const name = text.slice(1);
+    return isInstanceAtom(name) ? { kind: 'peer', name } : null;
   }
   const parts = text.split(' / ');
   if (parts.length === 1) {
-    return isInstanceAtom(text);
+    return isInstanceAtom(text) ? { kind: 'local', name: text } : null;
   }
-  return parts.length === 2 && isRemoteAtom(parts[0]!) && isInstanceAtom(parts[1]!);
+  const [host, name] = parts as [string, string];
+  return parts.length === 2 && isRemoteAtom(host) && isInstanceAtom(name) ? { kind: 'remote', host, name } : null;
 }
+
+export const isAddr = (text: string): boolean => parseAddr(text) !== null;
 
 /** A wire `thread_id`: 1 to 32 lower-case label characters, first and last not a hyphen (oc_address.py `validate_thread_id`, 4.1). */
 export const isThreadId = (text: string): boolean => isLabel(text, 32);
