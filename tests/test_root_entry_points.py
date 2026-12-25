@@ -1,5 +1,6 @@
 """Exercise the host bootstrap scripts without launching providers or using host channels."""
 
+import ast
 from contextlib import redirect_stderr, redirect_stdout
 import fcntl
 import importlib.util
@@ -397,6 +398,7 @@ class OrchestrateEntryPointTest(unittest.TestCase):
     def test_check_sources_refuses_bad_types_ownership_and_permissions(self):
         names = ('__init__.py', 'capture.py', 'owner.py', 'protocol.py', 'relay.py', 'runtime.py',
                  'claude.py', 'claude_fixture.py', 'claude_launch.py', 'claude_protocol.py')
+        provider_names = ('__init__.py', 'contracts.py', 'seccomp.py')
         with TemporaryDirectory() as scratch:
             source = Path(scratch) / ORCHESTRATE.name
             source.touch(mode=0o600)
@@ -404,6 +406,10 @@ class OrchestrateEntryPointTest(unittest.TestCase):
             package.mkdir(mode=0o700)
             for name in names:
                 (package / name).touch(mode=0o600)
+            providers = source.parent / 'oc_providers'
+            providers.mkdir(mode=0o700)
+            for name in provider_names:
+                (providers / name).touch(mode=0o600)
             self.namespace['SOURCE'] = source
             check = self.namespace['check_sources']
             self.assertIsNone(check())
@@ -411,11 +417,20 @@ class OrchestrateEntryPointTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unsafe offline launcher source'):
                 check()
             source.chmod(0o600)
+            # Hardlinked source file is refused (st_nlink != 1)
+            seccomp_src = providers / 'seccomp.py'
+            alias = source.parent / 'seccomp-hardlink.py'
+            alias.hardlink_to(seccomp_src)
+            try:
+                with self.assertRaisesRegex(ValueError, 'unsafe offline launcher source'):
+                    check()
+            finally:
+                alias.unlink()
             lstat = Path.lstat
 
             def other_owner(path):
                 if path == package / names[-1]:
-                    return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=os.geteuid() + 1)
+                    return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=os.geteuid() + 1, st_nlink=1)
                 return lstat(path)
 
             with patch.object(Path, 'lstat', other_owner), self.assertRaisesRegex(ValueError, 'unsafe'):
@@ -424,6 +439,21 @@ class OrchestrateEntryPointTest(unittest.TestCase):
             (package / names[-1]).mkdir()
             with self.assertRaisesRegex(ValueError, 'unsafe offline launcher source'):
                 check()
+
+    def test_orchestrate_check_sources_covers_oc_providers_init_imports(self):
+        init_src = (ROOT / 'oc_providers' / '__init__.py').read_text(encoding='utf-8')
+        tree = ast.parse(init_src)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                imported.add(f'{node.module}.py')
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name)
+        orch_src = ORCHESTRATE.read_text(encoding='utf-8')
+        self.assertIn('"seccomp.py"', orch_src)
+        for mod_file in imported:
+            self.assertIn(f'"{mod_file}"', orch_src)
 
     def test_import_stops_when_a_source_cannot_be_read(self):
         lstat = Path.lstat

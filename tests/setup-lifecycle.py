@@ -655,16 +655,43 @@ class SupervisorTests(unittest.TestCase):
         self.state=self.base/'state'; self.state.mkdir(mode=0o700)
         self.db=self.base/'db'; self.db.mkdir(); self.bin=self.base/'bin'; self.bin.mkdir()
         self.log=self.base/'podman.log'
+        self.default_seccomp=self.base/'seccomp-default.json'
+        self.default_seccomp.write_text(json.dumps({
+            'defaultAction': 'SCMP_ACT_ERRNO',
+            'syscalls': [{'names': ['read', 'add_key', 'keyctl', 'request_key'], 'action': 'SCMP_ACT_ALLOW'}],
+        }))
+        self.default_seccomp.chmod(0o644)
         stub=self.bin/'podman'
         stub.write_text('''#!/usr/bin/python3
 import hashlib,json,os,pathlib,sys,time
 args=sys.argv[1:]; db=pathlib.Path(os.environ['FAKE_DB']); log=pathlib.Path(os.environ['FAKE_LOG'])
 with log.open('a') as f: f.write(json.dumps(args)+'\\n')
+if args[:2]==['info','--format']:
+ if os.environ.get('FAKE_NO_SECCOMP_PATH')=='1': sys.exit(125)
+ print(os.environ['FAKE_DEFAULT_SECCOMP']); sys.exit(0)
 if args[0]=='create':
  phase=args[-1]; ident=hashlib.sha256(phase.encode()).hexdigest()
  if os.environ.get('FAKE_NO_RECEIPT')==phase: sys.exit(125)
- token=next(a.split('=',2)[-1] for a in args if a.startswith('io.github.gorban.opencode-sandbox.update='))
- (db/ident).write_text(json.dumps({'phase':phase,'token':token}))
+ labels={}; sec_opts=[]; ulimits=[]; i=1
+ while i < len(args) and args[i] != '--':
+  a=args[i]
+  if a=='--label' and i+1 < len(args):
+   k, _, v = args[i+1].partition('='); labels[k]=v; i+=2; continue
+  if a.startswith('--label='):
+   k, _, v = a.split('=',1)[1].partition('='); labels[k]=v; i+=1; continue
+  if a=='--security-opt' and i+1 < len(args):
+   sec_opts.append(args[i+1]); i+=2; continue
+  if a.startswith('--security-opt='):
+   sec_opts.append(a.split('=',1)[1]); i+=1; continue
+  if a=='--ulimit' and i+1 < len(args):
+   if args[i+1]=='core=0': ulimits.append({'Name':'RLIMIT_CORE','Soft':0,'Hard':0})
+   i+=2; continue
+  if a.startswith('--ulimit='):
+   if a.split('=',1)[1]=='core=0': ulimits.append({'Name':'RLIMIT_CORE','Soft':0,'Hard':0})
+   i+=1; continue
+  i+=1
+ token=labels['io.github.gorban.opencode-sandbox.update']
+ (db/ident).write_text(json.dumps({'phase':phase,'token':token,'labels':labels,'security_opts':sec_opts,'ulimits':ulimits}))
  pathlib.Path(args[args.index('--cidfile')+1]).write_text(ident)
  print(ident); sys.exit(0)
 if args[0]=='start':
@@ -681,16 +708,21 @@ if args[:2]==['container','exists']:
 if args[:2]==['container','inspect']:
  ident=args[-1]; state=json.loads((db/ident).read_text()); token=state['token']
  if os.environ.get('FAKE_WRONG_OWNER')=='1': token='foreign'
- print(ident,token); sys.exit(0)
+ if '--format' in args:
+  print(ident,token); sys.exit(0)
+ labels=dict(state['labels']); labels['io.github.gorban.opencode-sandbox.update']=token
+ print(json.dumps([{'Id':ident,'Config':{'Labels':labels},'HostConfig':{'SecurityOpt':state['security_opts'],'Ulimits':state['ulimits']}}]))
+ sys.exit(0)
 if args[0]=='rm':
  (db/args[-1]).unlink(missing_ok=True); sys.exit(0)
 sys.exit(125)
 '''); stub.chmod(0o755)
         self.env={**os.environ,'HOME':self.tmp.name,'PATH':str(self.bin)+':/usr/bin:/bin',
-                  'FAKE_DB':str(self.db),'FAKE_LOG':str(self.log)}
+                  'FAKE_DB':str(self.db),'FAKE_LOG':str(self.log),
+                  'FAKE_DEFAULT_SECCOMP':str(self.default_seccomp)}
     def tearDown(self): self.tmp.cleanup()
     def invoke(self, *, volume='oc-home', image='oc-agent', memory='4g', version='2.3.0', sha256=TEST_SHA, **extra):
-        return subprocess.run([sys.executable,'-I',str(ROOT/'oc-opencode-supervisor.py'),str(self.state),
+        return subprocess.run([sys.executable,'-IB',str(ROOT/'oc-opencode-supervisor.py'),str(self.state),
                                's0:c1,c2',volume,image,memory,version,sha256],
                               env={**self.env,**extra},stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=15)
     def actions(self):
@@ -705,6 +737,10 @@ sys.exit(125)
         self.assertIn('label=level:s0:c1,c2', create[0])
         self.assertFalse(any(option.startswith('label=level:') for option in create[1]))
         self.assertIn('label=level:s0:c1,c2', create[2])
+        for entry in create:
+            self.assertIn('--ulimit', entry)
+            self.assertIn('core=0', entry)
+            self.assertTrue(any(option.startswith('seccomp=') for option in entry), entry)
         for i,entry in enumerate(acts):
             if entry[0]=='create' and entry[-1] in ('stage','promote'):
                 self.assertIn('rm',[a[0] for a in acts[:i]])
@@ -737,9 +773,18 @@ sys.exit(125)
                 self.assertIn('invalid volume or image name', result.stderr)
                 self.assertFalse(self.log.exists())
 
+    def test_missing_seccomp_profile_path_refuses_before_create_and_cleans_state(self):
+        result = self.invoke(FAKE_NO_SECCOMP_PATH='1')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('could not determine host default seccomp profile path', result.stderr)
+        self.assertIn('keeping the existing copy', result.stderr)
+        self.assertEqual([x[0] for x in self.actions()], ['info'])
+        self.assertEqual(list(self.db.iterdir()), [])
+        self.assertEqual(list(self.state.iterdir()), [])
+
     def test_failed_stage_never_starts_writer_and_cleans_receipts(self):
         p=self.invoke(FAKE_FAIL='stage'); self.assertEqual(p.returncode,1,p.stderr)
-        self.assertNotIn('promote',[x[-1] for x in self.actions() if x[0]=='create'])
+        self.assertEqual([x[-1] for x in self.actions() if x[0]=='create'], ['snapshot', 'stage'])
         self.assertEqual(list(self.db.iterdir()),[]); self.assertEqual(list(self.state.iterdir()),[])
     def test_unverified_owner_keeps_receipt_and_does_not_remove(self):
         p=self.invoke(FAKE_WRONG_OWNER='1'); self.assertEqual(p.returncode,2,p.stderr)
@@ -754,9 +799,10 @@ sys.exit(125)
         mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
         work=self.state/'opencode-update.test'; work.mkdir(mode=0o700)
         with patch.dict(os.environ,{**self.env,'FAKE_HANG':'stage'},clear=True):
+            seccomp_profile=mod.prepare_seccomp_profile([],work)
             with tempfile.TemporaryFile(dir=work) as inp, tempfile.TemporaryFile(dir=work) as out:
                 with self.assertRaises(TimeoutError):
-                    mod.phase([],work,'fixedtest','stage',[], 'oc-agent','s0:c1,c2','4g',inp,out,.4,os.getppid())
+                    mod.phase([],work,'fixedtest','stage',[], 'oc-agent','s0:c1,c2','4g',inp,out,.4,os.getppid(),seccomp_profile)
         acts=self.actions(); self.assertEqual(sum(x[0]=='rm' for x in acts),1)
         self.assertEqual(list(self.db.iterdir()),[])
 

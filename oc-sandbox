@@ -2775,7 +2775,7 @@ else
   supervisor=$(trusted_file "$SCRIPT_DIR/oc-opencode-supervisor.py") || die "missing or unsafe oc-opencode-supervisor.py"
   update_rc=0
   OC_OPENCODE_ARCHIVE_SHA256=$OPENCODE_ARCHIVE_SHA256 \
-    /usr/bin/python3 -I "$supervisor" "$STATE" "$LEVEL" "$HOMEVOL" \
+    /usr/bin/python3 -IB "$supervisor" "$STATE" "$LEVEL" "$HOMEVOL" \
       "$AGENT_IMG" "$AGENT_MEM" "$OPENCODE_VERSION" "$OPENCODE_SHA256" "${H[@]}" </dev/null || update_rc=$?
   if (( update_rc == 0 )); then
     OPENCODE_RUN_ENV=(-e "OC_OPENCODE_EXPECTED_SHA256=$OPENCODE_SHA256")

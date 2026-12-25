@@ -746,6 +746,36 @@ class ManagedSessionHardeningTests(unittest.TestCase):
                 changed = {**details, "HostConfig": {**details["HostConfig"], "Ulimits": ulimits}}
                 self.assertFalse(flags(changed, "s0:c1,c2", require_effective_caps=True, seccomp=self.spec["seccomp"]))
 
+    def test_shared_seccomp_helper_matches_launcher_seccomp_py_byte_for_byte(self):
+        from oc_providers import seccomp as shared_seccomp
+
+        sample = json.dumps({
+            "defaultAction": "SCMP_ACT_ERRNO",
+            "defaultErrnoRet": 1,
+            "archMap": [{"architecture": "SCMP_ARCH_X86_64", "subArchitectures": ["SCMP_ARCH_X86"]}],
+            "syscalls": [
+                {"names": ["read", "add_key", "write"], "action": "SCMP_ACT_ALLOW"},
+                {"names": ["keyctl", "request_key"], "action": "SCMP_ACT_ALLOW"},
+                {"names": ["openat"], "action": "SCMP_ACT_ALLOW", "comment": "keep"},
+            ],
+        }).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "default.json"
+            src.write_bytes(sample)
+            src.chmod(0o644)
+            launcher_script = (Path(__file__).resolve().parents[1] / "oc-sandbox").read_text(encoding="utf-8")
+            marker = "SECCOMP_PY='"
+            start = launcher_script.index(marker) + len(marker)
+            end = launcher_script.index("'\nSECCOMP_CHECK_PY=", start)
+            seccomp_py = launcher_script[start:end]
+            from_launcher = subprocess.run(
+                [sys.executable, "-IB", "-c", seccomp_py, str(src)],
+                capture_output=True, check=True,
+            ).stdout
+        from_shared, shared_digest = shared_seccomp.derive_seccomp_profile(sample)
+        self.assertEqual(from_shared, from_launcher)
+        self.assertEqual(shared_digest, hashlib.sha256(from_launcher).hexdigest())
+
 
 if __name__ == "__main__":
     unittest.main()

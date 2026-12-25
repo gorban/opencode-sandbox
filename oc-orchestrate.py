@@ -13,12 +13,22 @@ SOURCE = Path(__file__).resolve()
 
 def check_sources():
     package = SOURCE.parent / "oc_orchestrator"
-    for path in (SOURCE.parent, package, SOURCE, *(package / name for name in (
+    providers = SOURCE.parent / "oc_providers"
+    dirs = (SOURCE.parent, package, providers)
+    files = (
+        SOURCE,
+        *(package / name for name in (
             "__init__.py", "capture.py", "owner.py", "protocol.py", "relay.py", "runtime.py",
-            "claude.py", "claude_fixture.py", "claude_launch.py", "claude_protocol.py"))):
+            "claude.py", "claude_fixture.py", "claude_launch.py", "claude_protocol.py",
+        )),
+        *(providers / name for name in ("__init__.py", "contracts.py", "seccomp.py")),
+    )
+    for path in (*dirs, *files):
         info = path.lstat()
-        kind = stat.S_ISDIR if path in (SOURCE.parent, package) else stat.S_ISREG
-        if not kind(info.st_mode) or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+        is_dir = path in dirs
+        kind = stat.S_ISDIR if is_dir else stat.S_ISREG
+        if (not kind(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or (info.st_mode & 0o022) or (not is_dir and info.st_nlink != 1)):
             raise ValueError("unsafe offline launcher source")
 
 
