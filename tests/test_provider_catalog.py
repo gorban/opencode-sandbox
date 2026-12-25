@@ -271,6 +271,18 @@ class _FakeAdapter:
         display_label: str | None = None,
     ) -> dict:
         label = display_label or preflight.spec.label
+        if getattr(self, "uses_claude_agent_provider", False) is True:
+            from oc_providers.catalog import claude_opaque_model_id
+            return {
+                "models": {
+                    claude_opaque_model_id(preflight.spec.scoped_id, slug, worker_token): {
+                        "name": f"{slug} - {label}",
+                        "capabilities": {"tools": preflight.spec.tools == "on", "input": ["text"], "output": ["text"]},
+                        "limit": {"context": 200000, "output": 32768},
+                    }
+                    for slug in preflight.models
+                },
+            }
         return {
             "name": expected_provider_display_name(preflight, label),
             "package": "@opencode/ai/providers/openai-compatible/responses",
@@ -1264,6 +1276,16 @@ class OrdinaryDiscoveryTests(unittest.TestCase):
                        "private-adapter-policy", "private-diagnostic-marker"):
             self.assertNotIn(marker, rendered + repr(messages))
 
+
+    def test_with_claude_row_names_rejects_non_dict_entry(self):
+        from oc_providers.catalog import _with_claude_row_names
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState
+        item = InstancePreflight(
+            ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),
+            ReadinessState.READY, ("claude-sonnet-4-6",),
+        )
+        with self.assertRaises(ProviderIntegrityError):
+            _with_claude_row_names("not-a-dict", item, "work", "tok")
 
 if __name__ == "__main__":
     unittest.main()
@@ -4760,3 +4782,128 @@ class DesktopEntrySuccessCloseInterruptionTests(unittest.TestCase):
         self.assertEqual(len(rechecks), 1)
         proc.close()
         self.assertEqual(fake.open_fds, {0, 1, 2})
+
+
+class ClaudeCatalogIntegrationTests(unittest.TestCase):
+    def test_claude_multi_instance_merge_validation_and_tamper_refusal(self):
+        import copy
+        from oc_providers.catalog import (
+            ResolvedLaunchPlan,
+            claude_opaque_model_id,
+            build_multi_provider_opencode_config,
+            plan_interactive_launch,
+            validate_opencode_config,
+        )
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+
+        cl_p = ProviderInstanceSpec(
+            kind="claude", label="personal", enabled=True, auth_mode="subscription",
+            tools="on", rolling_5h_tokens=200_000_000, rolling_7d_tokens=1_500_000_000,
+        )
+        cl_w = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="off")
+        cfg = ProviderConfig(
+            instances=(cl_p, cl_w),
+            provider_defaults={"claude": "personal"},
+            launch=LaunchDefaults(default_provider=("claude", "personal"), default_model="claude-sonnet-4-6"),
+        )
+        claude_adapter = _FakeAdapter(
+            "claude",
+            preflights={
+                "personal": InstancePreflight(cl_p, ReadinessState.READY, ("claude-sonnet-4-6",), route_policy="t2c"),
+                "work": InstancePreflight(cl_w, ReadinessState.READY, ("claude-sonnet-4-6",), route_policy="t2c"),
+            },
+        )
+        claude_adapter.uses_claude_agent_provider = True
+        adapters = {"claude": claude_adapter}
+        term = _FakeTerminal(confirms=[True])
+        plan = plan_interactive_launch(
+            instance_name="default", cwd="app", provider_filter="", cli_ui_mode="full",
+            config=cfg, adapters=adapters, terminal=term,
+        )
+        self.assertTrue(any("Claude policy for claude/personal: tools=on" in line for line in term.lines))
+        self.assertTrue(any("Claude policy for claude/work: tools=off" in line for line in term.lines))
+
+        ports = {"claude--personal": 8401, "claude--work": 8402}
+        tokens = {"claude--personal": "tok-p", "claude--work": "tok-w"}
+        oc_cfg = build_multi_provider_opencode_config(plan=plan, adapters=adapters, slot_ports=ports, slot_tokens=tokens)
+        oid_p = claude_opaque_model_id("claude--personal", "claude-sonnet-4-6", "tok-p")
+        oid_w = claude_opaque_model_id("claude--work", "claude-sonnet-4-6", "tok-w")
+        self.assertEqual(oc_cfg["model"], f"claude-agent/{oid_p}")
+        self.assertEqual(set(oc_cfg["providers"]), {"claude-agent"})
+        self.assertEqual(set(oc_cfg["providers"]["claude-agent"]["models"]), {oid_p, oid_w})
+        self.assertEqual(oc_cfg["providers"]["claude-agent"]["models"][oid_p]["name"], "Claude Sonnet 4.6 - personal")
+        self.assertEqual(oc_cfg["providers"]["claude-agent"]["models"][oid_w]["name"], "Claude Sonnet 4.6 - work")
+        allow_policies = [p["resource"] for p in oc_cfg["policies"] if p["action"] == "provider.use" and p["effect"] == "allow"]
+        self.assertEqual(allow_policies, ["claude-agent"])
+
+        # expected_model mapping for proof_hardened Claude target
+        hardened = {
+            "$schema": oc_cfg["$schema"],
+            "model": f"claude-agent/{oid_w}",
+            "update": "disable",
+            "providers": {
+                "claude-agent": {
+                    "models": {
+                        oid: {**defn, "capabilities": {"tools": False, "input": ["text"], "output": ["text"]}}
+                        for oid, defn in oc_cfg["providers"]["claude-agent"]["models"].items()
+                    }
+                }
+            },
+            "policies": oc_cfg["policies"],
+            "snapshots": False,
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+            "plugins": ["-opencode.tool.*"],
+        }
+        validate_opencode_config(
+            hardened, plan=plan, slot_ports=ports, slot_tokens=tokens,
+            proof_hardened=True, expected_model="claude--work/claude-sonnet-4-6",
+            claude_agent_provider=True,
+        )
+        # Also test non-Claude expected_model pass-through & non-Claude initial model under claude_agent_provider=True
+        oa_p = _spec("openai", "personal")
+        oa_pf = InstancePreflight(oa_p, ReadinessState.READY, ("gpt-5.4",), route_policy="sub")
+        mixed_plan = ResolvedLaunchPlan(
+            admitted=(oa_pf, plan.admitted[0]), excluded=(), acknowledged_digests={},
+            initial_provider_id="openai--personal", initial_model="gpt-5.4", ui_mode="full", ui_source="default",
+        )
+        mixed_cfg = build_multi_provider_opencode_config(
+            plan=mixed_plan,
+            adapters={"openai": _FakeAdapter("openai"), "claude": claude_adapter},
+            slot_ports={"openai--personal": 8401, "claude--personal": 8402},
+            slot_tokens={"openai--personal": "tok-o", "claude--personal": "tok-p"},
+        )
+        self.assertEqual(mixed_cfg["model"], "openai--personal/gpt-5.4")
+        validate_opencode_config(
+            mixed_cfg, plan=mixed_plan,
+            slot_ports={"openai--personal": 8401, "claude--personal": 8402},
+            slot_tokens={"openai--personal": "tok-o", "claude--personal": "tok-p"},
+            expected_model="openai--personal/gpt-5.4",
+            claude_agent_provider=True,
+        )
+
+        # Reject tampered claude-agent schema, wrong model map, or image modality
+        bad_schema = copy.deepcopy(oc_cfg)
+        bad_schema["providers"]["claude-agent"]["settings"] = {}
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(bad_schema, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
+
+        bad_models = copy.deepcopy(oc_cfg)
+        bad_models["providers"]["claude-agent"]["models"] = {}
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(bad_models, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
+
+        bad_mod = copy.deepcopy(oc_cfg)
+        bad_mod["providers"]["claude-agent"]["models"][oid_p]["capabilities"]["input"] = ["text", "image"]
+        with self.assertRaises(ProviderIntegrityError):
+            validate_opencode_config(bad_mod, plan=plan, slot_ports=ports, slot_tokens=tokens, claude_agent_provider=True)
+
+        # Reject adapter returning malformed claude models dict in build_multi_provider_opencode_config
+        class _BadClaudeAdapter(_FakeAdapter):
+            uses_claude_agent_provider = True
+            def provider_config_entry(self, preflight, *, port, worker_token, display_label=None):
+                return {"models": {"wrong-id": {}}}
+
+        with self.assertRaises(ProviderIntegrityError):
+            build_multi_provider_opencode_config(
+                plan=plan, adapters={"claude": _BadClaudeAdapter("claude")}, slot_ports=ports, slot_tokens=tokens,
+            )

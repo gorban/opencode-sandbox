@@ -14,6 +14,20 @@ import stat
 import sys
 
 
+_ADMISSION_PACKAGES: tuple[str, ...] = (
+    "oc_providers",
+    "oc_orchestrator",
+    "oc_google",
+    "oc_openai",
+    "oc_egress",
+    "oc_claude",
+)
+_ALLOWED_NON_PY: frozenset[tuple[str, str]] = frozenset({
+    ("oc_claude", "native_namespace.c"),
+    ("oc_egress", "conformance/rule4_vectors.json"),
+})
+
+
 class UnverifiedCacheError(ValueError):
     def __init__(self, cache_dir: Path) -> None:
         self.cache_dir = cache_dir
@@ -44,23 +58,24 @@ def _trusted_node(path: Path, *, directory: bool = False) -> None:
         raise ValueError("unsafe package path")
 
 
-def _verify_package(directory: Path) -> None:
+def _verify_package(directory: Path, *, package_name: str = "", rel_prefix: str = "") -> None:
     _trusted_node(directory, directory=True)
     for entry in sorted(directory.iterdir(), key=lambda p: p.name):
         info = entry.lstat()
+        rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
         if stat.S_ISDIR(info.st_mode):
             if entry.name == "__pycache__":
                 raise UnverifiedCacheError(entry)
-            _verify_package(entry)
+            _verify_package(entry, package_name=package_name, rel_prefix=rel)
         else:
-            if entry.suffix != ".py":
+            if entry.suffix != ".py" and (package_name, rel) not in _ALLOWED_NON_PY:
                 raise ValueError("unverified non-source file in package")
             _trusted_node(entry)
 
 
 def _load_package(name: str):
     package_dir = Path(__file__).parent / name
-    _verify_package(package_dir)
+    _verify_package(package_dir, package_name=name)
     spec = importlib.util.spec_from_file_location(
         name,
         package_dir / "__init__.py",
@@ -156,10 +171,8 @@ def main() -> int:
         return 1
     try:
         parent = _admission_parent()
-        _load_package("oc_providers")
-        _load_package("oc_orchestrator")
-        _load_package("oc_google")
-        _load_package("oc_openai")
+        for package_name in _ADMISSION_PACKAGES:
+            _load_package(package_name)
         from oc_openai.cli import StreamTerminal
         from oc_openai.session_admission import AdmissionChannel, run_admission_session
         terminal = StreamTerminal(sys.stdin, sys.stdout, sys.stderr)

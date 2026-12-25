@@ -1864,9 +1864,10 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
             backend, fake_net = self._make_connected_openai_backend(stack)
             adapters = default_session_adapters(backend_factory=lambda: backend)
 
-            # 1. Production registry binds claude to UnqualifiedProviderAdapter and google to GoogleSessionAdapter.
+            # 1. Production registry binds claude to Stage-0-gated ClaudeT2cSessionAdapter and google to GoogleSessionAdapter.
+            from oc_claude.t2c_session_adapter import ClaudeT2cSessionAdapter
             claude_adapter = adapters["claude"]
-            self.assertIsInstance(claude_adapter, UnqualifiedProviderAdapter)
+            self.assertIsInstance(claude_adapter, ClaudeT2cSessionAdapter)
             self.assertFalse(claude_adapter.is_qualified("subscription", "sandbox"))
             self.assertEqual(claude_adapter.discover_instances(), ())
             self.assertEqual(claude_adapter.selection_state(), PersistedSelection(SelectionState.UNSET))

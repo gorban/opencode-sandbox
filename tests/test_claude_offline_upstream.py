@@ -12,11 +12,13 @@ import select
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
+from fixtures.seccomp_profile import hardening_spec
 from claude_offline_upstream import (
     DIAGNOSTIC_MARKER, MAX_INPUT, MAX_OUTPUT, OfflineUpstream, Operation, PENDING, REFUSED, RESULT_MARKER, Route,
     _Holder,
@@ -977,6 +979,2818 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
         self.assertEqual(holder._outcome.exit_reason, "priority_next_while_answering")
         self.assertEqual(strikes.strikes, 0)
 
+        # Unsupported non-text content blocks (audio, resource, resource_link) in tool results are omitted with fixed text (zero strike)
+        tool_other = t2c_egress.omit_tool_result_media({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": "tc_other", "response": {"mcp_response": {
+                "jsonrpc": "2.0", "id": 3, "result": {
+                    "content": [
+                        {"type": "text", "text": "ok"},
+                        {"type": "audio", "data": "AAA", "mimeType": "audio/wav"},
+                        {"type": "resource", "resource": {"uri": "file:///x", "text": "y"}},
+                        {"type": "resource_link", "uri": "file:///z"},
+                    ],
+                },
+            }}},
+        })
+        self.assertEqual(
+            tool_other["response"]["response"]["mcp_response"]["result"]["content"],
+            [
+                {"type": "text", "text": "ok"},
+                {"type": "text", "text": t2c_egress.TOOL_OTHER_MEDIA_OMITTED_MESSAGE},
+                {"type": "text", "text": t2c_egress.TOOL_OTHER_MEDIA_OMITTED_MESSAGE},
+                {"type": "text", "text": t2c_egress.TOOL_OTHER_MEDIA_OMITTED_MESSAGE},
+            ],
+        )
+
+        # TokenShapeTripwire wired in ClaudeT2cHolder catches leaked sk-ant-* in child output + consume_step_usage works
+        h2 = t2c_holder.ClaudeT2cHolder(cfg, clock=lambda: now[0])
+        self.assertIsNone(h2.consume_step_usage())
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_leak:
+            h2.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "assistant", "session_id": holder_sid,
+                    "message": {"role": "assistant", "model": real_model, "content": [{"type": "text", "text": "sk-ant-oat01-LEAKEDTOKEN123456"}]},
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+        self.assertEqual(ctx_leak.exception.code, "credential_shape_leaked")
+        # Assistant step usage captured and consumed cleanly
+        h2._init_done = True
+        h2._correlator._init_predicate_passed = True
+        h2.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "assistant", "session_id": holder_sid,
+                "message": {
+                    "role": "assistant", "model": real_model,
+                    "content": [{"type": "text", "text": "clean"}],
+                    "usage": {"input_tokens": 50, "output_tokens": 10, "cache_creation_input_tokens": 5, "cache_read_input_tokens": 15},
+                },
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertEqual(h2.consume_step_usage(), (70, 10))
+        self.assertIsNone(h2.consume_step_usage())
+
+
+    def test_t2c_relay_disable_core_dumps_refusals_and_sticky_tmp_preflight(self):
+        import ctypes, resource, stat
+        from oc_claude import t2c_preflight, t2c_relay
+
+        with patch.object(resource, "setrlimit"), patch.object(resource, "getrlimit", return_value=(1, 1)):
+            self.assertEqual(t2c_relay.main(["t2c_relay.py"]), 2)
+        fake_libc = type("L", (), {"prctl": staticmethod(lambda *_a: -1)})()
+        with patch.object(resource, "setrlimit"), patch.object(resource, "getrlimit", return_value=(0, 0)), patch.object(ctypes, "CDLL", return_value=fake_libc):
+            self.assertEqual(t2c_relay.main(["t2c_relay.py"]), 2)
+        sticky_stat = os.stat_result((stat.S_IFDIR | stat.S_ISVTX | 0o777, 1, 1, 2, 0, 0, 0, 0, 0, 0))
+        root_stat = os.stat_result((stat.S_IFDIR | 0o755, 2, 1, 2, 0, 0, 0, 0, 0, 0))
+        real_stat = Path.stat
+
+        def _fake_stat(self_p, *a, **k):
+            if self_p == t2c_preflight._STICKY_TMP:
+                return sticky_stat
+            if self_p in (Path("/"), t2c_preflight._STICKY_TMP / "sub"):
+                return root_stat
+            return real_stat(self_p, *a, **k)
+
+        with patch.object(Path, "stat", _fake_stat):
+            self.assertTrue(t2c_preflight._check_ancestors_trusted(t2c_preflight._STICKY_TMP / "sub", uid=0))
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
+    def test_t2c_shim_full_unit_and_branch_coverage(self):
+        import io
+        import json
+        import runpy
+        import select
+        import socket
+        import struct
+        import tempfile
+        import threading
+        from oc_claude import t2c_shim
+
+        self.assertEqual(t2c_shim._extract_model_arg(["shim", "--model=m1"]), "m1")
+        self.assertEqual(t2c_shim._extract_model_arg(["shim", "--model", "m2"]), "m2")
+        self.assertIsNone(t2c_shim._extract_model_arg(["shim", "--verbose"]))
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim.load_route(base / "missing.json", "m1")
+            big = base / "big.json"
+            big.write_bytes(b" " * (t2c_shim.MAX_ROUTES_BYTES + 1))
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim.load_route(big, "m1")
+            bad_j = base / "bad.json"
+            bad_j.write_text("{bad", encoding="ascii")
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim.load_route(bad_j, "m1")
+            arr_j = base / "arr.json"
+            arr_j.write_text("[]", encoding="ascii")
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim.load_route(arr_j, "m1")
+            rt = base / "routes.json"
+            rt.write_text(json.dumps({
+                "models": {"m1": {"port": 8401, "worker_token": "tok1"}, "bad": {"port": 0, "worker_token": ""}},
+                "default_route": {"port": 8402, "worker_token": "tok2"},
+            }), encoding="ascii")
+            self.assertEqual(t2c_shim.load_route(rt, "m1"), (8401, "tok1"))
+            self.assertEqual(t2c_shim.load_route(rt, None), (8402, "tok2"))
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim.load_route(rt, "unknown")
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim.load_route(rt, "bad")
+
+            # build_open_payload
+            open_b = t2c_shim.build_open_payload(
+                worker_token="tok1", argv=["shim", "--model=m1"], cwd="/sandbox",
+                env={"CLAUDE_A": "1", "HTTP_PROXY": "x", "OTHER": "ignored"},
+            )
+            plen = struct.unpack("!I", open_b[:4])[0]
+            decoded = json.loads(open_b[4 : 4 + plen])
+            self.assertEqual(set(decoded["env"]), {"CLAUDE_A", "HTTP_PROXY"})
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim.build_open_payload(worker_token="t", argv=["x" * (t2c_shim.MAX_OPEN_PAYLOAD_BYTES + 1)], cwd="/s", env={})
+
+            # drain helpers
+            out = bytearray()
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim._drain_stdin_lines(bytearray(b"a" * (t2c_shim.MAX_FRAME_BYTES + 1)), out)
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim._drain_stdin_lines(bytearray(b"a" * (t2c_shim.MAX_FRAME_BYTES + 1) + b"\n"), out)
+            in_b = bytearray(b"hi\n")
+            t2c_shim._drain_stdin_lines(in_b, out)
+            self.assertEqual(out, struct.pack("!I", 3) + b"hi\n")
+
+            s_out = bytearray()
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim._drain_sock_frames(bytearray(struct.pack("!I", 0)), s_out)
+            partial = bytearray(struct.pack("!I", 5) + b"ab")
+            t2c_shim._drain_sock_frames(partial, s_out)
+            self.assertEqual(s_out, bytearray())
+            partial.extend(b"cde")
+            t2c_shim._drain_sock_frames(partial, s_out)
+            self.assertEqual(s_out, bytearray(b"abcde"))
+
+            # flush/read edge branches
+            with patch.object(os, "write", side_effect=BlockingIOError):
+                self.assertTrue(t2c_shim._flush_fd(1, bytearray(b"x")))
+            with patch.object(os, "write", side_effect=OSError):
+                self.assertFalse(t2c_shim._flush_fd(1, bytearray(b"x")))
+            class _BadSock:
+                def send(self, _b): raise BlockingIOError
+                def recv(self, _n): raise BlockingIOError
+            self.assertTrue(t2c_shim._flush_sock(_BadSock(), bytearray(b"x")))
+            self.assertTrue(t2c_shim._read_sock_chunk(_BadSock(), bytearray(), bytearray()))
+            class _ErrSock:
+                def send(self, _b): raise OSError
+                def recv(self, _n): raise OSError
+            self.assertFalse(t2c_shim._flush_sock(_ErrSock(), bytearray(b"x")))
+            self.assertFalse(t2c_shim._read_sock_chunk(_ErrSock(), bytearray(), bytearray()))
+            with patch.object(os, "read", side_effect=BlockingIOError):
+                self.assertTrue(t2c_shim._read_stdin_chunk(0, bytearray(), bytearray()))
+            with patch.object(os, "read", side_effect=OSError):
+                self.assertFalse(t2c_shim._read_stdin_chunk(0, bytearray(), bytearray()))
+            b_rem = bytearray(b"no-nl")
+            b_to = bytearray()
+            with patch.object(os, "read", return_value=b""):
+                self.assertFalse(t2c_shim._read_stdin_chunk(0, b_rem, b_to))
+            self.assertEqual(b_to, struct.pack("!I", 6) + b"no-nl\n")
+
+            # run_shim connect failure + full socketpair roundtrip + stdout/sock write error paths
+            with self.assertRaises(t2c_shim.ShimError):
+                t2c_shim.run_shim(["shim", "--model=m1"], env={}, cwd="/s", routes_path=rt, connect_fn=lambda _a, _t: (_ for _ in ()).throw(OSError()))
+
+            a_sock, b_sock = socket.socketpair()
+            a_sock.settimeout(5.0)
+            b_sock.settimeout(5.0)
+            in_r, in_w = os.pipe()
+            out_r, out_w = os.pipe()
+            os.write(in_w, b'{"k":1}\n')
+            os.close(in_w)
+            def _peer():
+                hdr = b_sock.recv(4)
+                olen = struct.unpack("!I", hdr)[0]
+                b_sock.recv(olen)
+                fh = b_sock.recv(4)
+                flen = struct.unpack("!I", fh)[0]
+                got = b_sock.recv(flen)
+                b_sock.sendall(struct.pack("!I", len(got)) + got)
+                b_sock.close()
+            pt = threading.Thread(target=_peer, daemon=True)
+            pt.start()
+            rc = t2c_shim.main(["shim", "--model=m1"], env={}, cwd="/s", routes_path=rt, stdin_fd=in_r, stdout_fd=out_w, connect_fn=lambda _a, _t: a_sock)
+            os.close(in_r)
+            os.close(out_w)
+            pt.join(timeout=2.0)
+            self.assertEqual(rc, 0)
+            self.assertEqual(os.read(out_r, 64), b'{"k":1}\n')
+            os.close(out_r)
+
+            # stdout write failure & sock write failure inside _pump_shim_loop
+            s1, s2 = socket.socketpair()
+            s1.settimeout(5.0)
+            s2.settimeout(5.0)
+            r1, w1 = os.pipe()
+            r2, w2 = os.pipe()
+            s2.sendall(struct.pack("!I", 3) + b"hi\n")
+            s2.close()
+            os.close(w1)
+            with patch.object(t2c_shim, "_flush_fd", return_value=False):
+                self.assertEqual(t2c_shim._pump_shim_loop(s1, stdin_fd=r1, stdout_fd=w2, select_fn=select.select, poll_timeout_s=0.05), 1)
+            s1.close(); os.close(r1); os.close(r2); os.close(w2)
+
+            s3, s4 = socket.socketpair()
+            s3.settimeout(5.0)
+            s4.settimeout(5.0)
+            r3, w3 = os.pipe()
+            r4, w4 = os.pipe()
+            os.write(w3, b"abc\n")
+            os.close(w3)
+            with patch.object(t2c_shim, "_flush_sock", return_value=False):
+                self.assertEqual(t2c_shim._pump_shim_loop(s3, stdin_fd=r3, stdout_fd=w4, select_fn=select.select, poll_timeout_s=0.05), 0)
+            s3.close(); s4.close(); os.close(r3); os.close(r4); os.close(w4)
+
+            # main error path + __main__ entry
+            err_buf = io.StringIO()
+            self.assertEqual(t2c_shim.main(["shim"], env={}, cwd="/s", routes_path=base / "nope", stderr_stream=err_buf), 2)
+            self.assertIn("routes_unavailable", err_buf.getvalue())
+            with patch.object(sys, "argv", ["t2c_shim"]), patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as se:
+                    runpy.run_module("oc_claude.t2c_shim", run_name="__main__")
+                self.assertEqual(se.exception.code, 2)
+
+    def test_t2c_relay_full_unit_and_branch_coverage(self):
+        import io
+        import runpy
+        import socket
+        import struct
+        import tempfile
+        import threading
+        import time
+        from oc_claude import t2c_relay
+
+        proof = b"P" * 32
+        self.assertEqual(len(t2c_relay.readiness_mac(proof, b"inc 1 active\n", 8401, b"lbl")), 32)
+        with self.assertRaises(t2c_relay.T2cRelayError):
+            t2c_relay._extract_complete_frames(bytearray(struct.pack("!I", 0)), bytearray(), max_frame_bytes=16)
+        p_in = bytearray(struct.pack("!I", 4) + b"ab")
+        p_out = bytearray()
+        t2c_relay._extract_complete_frames(p_in, p_out, max_frame_bytes=16)
+        self.assertEqual(p_out, bytearray())
+        p_in.extend(b"cd")
+        t2c_relay._extract_complete_frames(p_in, p_out, max_frame_bytes=16)
+        self.assertEqual(p_out, struct.pack("!I", 4) + b"abcd")
+
+        class _BlkSock:
+            def recv(self, _n): raise BlockingIOError
+            def send(self, _b): raise BlockingIOError
+        class _ErrSock:
+            def recv(self, _n): raise OSError
+            def send(self, _b): raise OSError
+        self.assertEqual(t2c_relay._recv_nb(_BlkSock(), 16), (b"", False))
+        self.assertEqual(t2c_relay._recv_nb(_ErrSock(), 16), (b"", True))
+        self.assertTrue(t2c_relay._send_nb(_BlkSock(), bytearray(b"a")))
+        self.assertFalse(t2c_relay._send_nb(_ErrSock(), bytearray(b"a")))
+
+        w1, w2 = socket.socketpair()
+        b1, b2 = socket.socketpair()
+        for s in (w1, w2, b1, b2):
+            s.settimeout(5.0)
+        with self.assertRaises(t2c_relay.T2cRelayError):
+            t2c_relay.forward_framed_stream(w1, b1, lambda: True, b"short")
+        # Full duplex relay + SHUT_WR + reply
+        w2.sendall(struct.pack("!I", 4) + b"ping")
+        w2.shutdown(socket.SHUT_WR)
+        def _broker_side():
+            got_p = b2.recv(len(t2c_relay.PROOF_PREFIX) + 32)
+            self.assertEqual(got_p, t2c_relay.PROOF_PREFIX + proof)
+            got_f = b2.recv(8)
+            self.assertEqual(got_f, struct.pack("!I", 4) + b"ping")
+            b2.sendall(struct.pack("!I", 4) + b"pong")
+            b2.close()
+        bt = threading.Thread(target=_broker_side, daemon=True)
+        bt.start()
+        t2c_relay.forward_framed_stream(w1, b1, lambda: True, proof)
+        bt.join(timeout=2.0)
+        self.assertEqual(w2.recv(16), struct.pack("!I", 4) + b"pong")
+        for s in (w1, w2, b1): s.close()
+
+        # Break on broker/worker write failure
+        wa, wb = socket.socketpair()
+        ba, bb = socket.socketpair()
+        with patch.object(t2c_relay, "_send_nb", return_value=False):
+            t2c_relay.forward_framed_stream(wa, ba, lambda: True, proof)
+        for s in (wa, wb, ba, bb): s.close()
+
+        wc, wd = socket.socketpair()
+        bc, bd = socket.socketpair()
+        for s in (wc, wd, bc, bd):
+            s.settimeout(5.0)
+        bd.sendall(struct.pack("!I", 2) + b"ok")
+        real_send = t2c_relay._send_nb
+        def _fail_worker(sock, buf):
+            if sock is wc:
+                return False
+            return real_send(sock, buf)
+        with patch.object(t2c_relay, "_send_nb", side_effect=_fail_worker):
+            t2c_relay.forward_framed_stream(wc, bc, lambda: True, proof)
+        for s in (wc, wd, bc, bd): s.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            attr = base / "attr"
+            attr.write_bytes(b"system_u:system_r:container_t:s0:c1,c2\0")
+            out_s = io.StringIO()
+            tag = t2c_relay._notify_bound(b"inc 1 active\n", proof, 8401, attr_path=attr, lease_status=lambda: "pending", out_stream=out_s)
+            self.assertIn(tag, out_s.getvalue())
+            with self.assertRaises(t2c_relay.T2cRelayError):
+                t2c_relay._notify_bound(b"inc 1 active\n", proof, 8401, attr_path=attr, lease_status=lambda: "active", out_stream=out_s)
+
+            seq = iter(["pending", "active"])
+            self.assertTrue(t2c_relay._wait_until_active(lambda: next(seq), sleep_fn=lambda _s: None))
+            seq2 = iter(["pending", "terminal"])
+            self.assertFalse(t2c_relay._wait_until_active(lambda: next(seq2), sleep_fn=lambda _s: None))
+
+            # serve edge branches
+            with self.assertRaises(t2c_relay.T2cRelayError):
+                t2c_relay.serve(lease_status=lambda: "active", lease_active=lambda: True, active_record=b"a", proof=proof, provider_socket_path=base / "s", port=9999)
+            t2c_relay.serve(lease_status=lambda: "terminal", lease_active=lambda: False, active_record=b"a", proof=proof, provider_socket_path=base / "s", port=0, defer_bind=True)
+            t2c_relay.serve(lease_status=lambda: "terminal", lease_active=lambda: False, active_record=b"a", proof=proof, provider_socket_path=base / "s", port=0, defer_bind=False)
+
+            # serve with verify_ready + active client + broker connect fail + inactive drop + shutdown
+            status = ["pending"]
+            bound = []
+            ready_ev = threading.Event()
+            def _on_b(p):
+                bound.append(p)
+                status[0] = "active"
+                ready_ev.set()
+            st = threading.Thread(
+                target=t2c_relay.serve,
+                kwargs=dict(
+                    lease_status=lambda: status[0], lease_active=lambda: status[0] == "active",
+                    active_record=b"inc 1 active\n", proof=proof, provider_socket_path=base / "missing.sock",
+                    port=0, verify_ready=True, attr_path=attr, out_stream=io.StringIO(), on_bound=_on_b,
+                ),
+                daemon=True,
+            )
+            st.start()
+            self.assertTrue(ready_ev.wait(timeout=2.0))
+            c1 = socket.create_connection(("127.0.0.1", bound[0]), timeout=2.0)
+            c1.close()
+            time.sleep(0.12)
+            # Trigger active-to-pending break cleanly
+            status[0] = "pending"
+            st.join(timeout=2.0)
+            self.assertFalse(st.is_alive())
+
+            # Trigger peer cleanup in finally & inactive client rejection + defer_bind=True active
+            status2 = ["active"]
+            bound2 = []
+            ready_ev2 = threading.Event()
+            handle_errors: list[tuple[str, str]] = []
+            real_socket_cls = socket.socket
+            real_forward = t2c_relay.forward_framed_stream
+
+            class _RecordingSocket(real_socket_cls):
+                def connect(self, address):
+                    try:
+                        return super().connect(address)
+                    except OSError as exc:
+                        handle_errors.append(("connect", f"{address!r}: {exc!r}"))
+                        raise
+
+            def _recording_forward(*args, **kwargs):
+                try:
+                    return real_forward(*args, **kwargs)
+                except (OSError, t2c_relay.T2cRelayError) as exc:
+                    handle_errors.append(("forward", repr(exc)))
+                    raise
+
+            uds_p = base / "p.sock"
+            uds_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            uds_srv.settimeout(5.0)
+            uds_srv.bind(str(uds_p))
+            uds_srv.listen(4)
+            c2 = None
+            accepted_u = None
+            with patch.object(t2c_relay.socket, "socket", _RecordingSocket), patch.object(
+                t2c_relay, "forward_framed_stream", _recording_forward
+            ):
+                st2 = threading.Thread(
+                    target=t2c_relay.serve,
+                    kwargs=dict(
+                        lease_status=lambda: status2[0], lease_active=lambda: status2[0] == "active",
+                        active_record=b"inc 1 active\n", proof=proof, provider_socket_path=uds_p,
+                        port=0, defer_bind=True, on_bound=lambda p: (bound2.append(p), ready_ev2.set()),
+                    ),
+                    daemon=True,
+                )
+                st2.start()
+                try:
+                    self.assertTrue(ready_ev2.wait(timeout=2.0))
+                    c2 = socket.create_connection(("127.0.0.1", bound2[0]), timeout=2.0)
+                    c2.settimeout(5.0)
+                    try:
+                        accepted_u, _ = uds_srv.accept()
+                    except OSError as exc:
+                        self.fail(
+                            f"uds_srv.accept() failed ({exc!r}); swallowed_handle_errors={handle_errors!r}, "
+                            f"st2_alive={st2.is_alive()}, bound2={bound2!r}, uds_exists={uds_p.exists()}"
+                        )
+                    accepted_u.settimeout(5.0)
+                finally:
+                    status2[0] = "terminal"
+                    st2.join(timeout=2.0)
+                    if c2 is not None:
+                        try:
+                            c2.recv(1)
+                        except OSError:
+                            pass
+                        c2.close()
+                    if accepted_u is not None:
+                        accepted_u.close()
+                    uds_srv.close()
+
+            # Deterministically exercise _accept_loop finally peer-shutdown loop
+            p_a, p_b = socket.socketpair()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as dummy_l:
+                dummy_l.bind(("127.0.0.1", 0))
+                dummy_l.listen(1)
+                t2c_relay._accept_loop(
+                    dummy_l, lease_status=lambda: "terminal", lease_active=lambda: False,
+                    proof=proof, provider_socket_path=str(base / "none"),
+                    slots=threading.BoundedSemaphore(1), peers={p_a}, peers_lock=threading.Lock(), was_active=False,
+                )
+            p_a.close(); p_b.close()
+
+            # Trigger inactive-on-accept branch (client rejected before spawning thread)
+            status3 = ["pending"]
+            bound3 = []
+            ready_ev3 = threading.Event()
+            st3 = threading.Thread(
+                target=t2c_relay.serve,
+                kwargs=dict(
+                    lease_status=lambda: status3[0], lease_active=lambda: False,
+                    active_record=b"inc 1 active\n", proof=proof, provider_socket_path=base / "none",
+                    port=0, on_bound=lambda p: (bound3.append(p), ready_ev3.set()),
+                ),
+                daemon=True,
+            )
+            st3.start()
+            self.assertTrue(ready_ev3.wait(timeout=2.0))
+            c3 = socket.create_connection(("127.0.0.1", bound3[0]), timeout=2.0)
+            c3.settimeout(5.0)
+            c3.recv(16)
+            c3.close()
+            status3[0] = "terminal"
+            st3.join(timeout=2.0)
+
+            # serve with on_bound=None exiting immediately on terminal status
+            st_seq = iter(["active", "terminal"])
+            t2c_relay.serve(
+                lease_status=lambda: next(st_seq, "terminal"), lease_active=lambda: False,
+                active_record=b"inc 1 active\n", proof=proof, provider_socket_path=base / "s", port=0,
+            )
+
+            # parse_cli_args + main + _load_managed_relay + __main__ (preserve process umask!)
+            old_umask = os.umask(0o022)
+            os.umask(old_umask)
+            try:
+                self.assertEqual(t2c_relay.parse_cli_args(["r", "inc", "1", "999"]), ("inc", 1, 999, 8401, False, False))
+                self.assertEqual(t2c_relay.parse_cli_args(["r", "inc", "1", "999", "8402", "--defer-bind"]), ("inc", 1, 999, 8402, True, False))
+                self.assertEqual(t2c_relay.parse_cli_args(["r", "inc", "1", "999", "8403", "--verify-ready"]), ("inc", 1, 999, 8403, False, True))
+                for bad_args in (
+                    ["r", "inc"], ["r", "inc", "1", "999", "abc"], ["r", "inc", "1", "999", "9999"],
+                    ["r", "inc", "1", "999", "8401", "--bogus"], ["r", "inc", "x", "999"],
+                ):
+                    with self.assertRaises(t2c_relay.T2cRelayError):
+                        t2c_relay.parse_cli_args(bad_args)
+                pf = base / "relay.proof"
+                pf.write_bytes(proof)
+                class _TermLease:
+                    def status(self): return "terminal"
+                    def active(self): return False
+                self.assertEqual(
+                    t2c_relay.main(["r", "inc", "1", "999", "8401"], grant_dir=base, proof_path=pf, provider_socket=base / "s", lease_factory=lambda _g, _a, _d: _TermLease()),
+                    0,
+                )
+                pf_bad = base / "bad.proof"
+                pf_bad.write_bytes(b"short")
+                with patch.object(sys, "stderr", io.StringIO()):
+                    self.assertEqual(t2c_relay.main(["r", "inc", "1", "999", "8401"], grant_dir=base, proof_path=pf_bad), 2)
+                # Exercise real _load_managed_relay path (fails cleanly on missing grant inodes)
+                with patch.object(sys, "stderr", io.StringIO()):
+                    self.assertEqual(t2c_relay.main(["r", "inc", "1", "999", "8401"], grant_dir=base, proof_path=pf), 2)
+                with patch.object(sys, "argv", ["t2c_relay"]), patch.object(sys, "stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit) as se_r:
+                        runpy.run_module("oc_claude.t2c_relay", run_name="__main__")
+                    self.assertEqual(se_r.exception.code, 2)
+            finally:
+                os.umask(old_umask)
+
+    def test_t2c_session_adapter_and_broker_full_branch_coverage(self):
+        import json
+        import secrets
+        import socket
+        import struct
+        import tempfile
+        import threading
+        import time
+        from oc_claude import t2c_accounting, t2c_launch, t2c_pin, t2c_session_adapter
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState, SelectionState
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldLockBusyError, OrdinaryHoldStore, derive_keyed_account_key
+
+        self.assertEqual(t2c_session_adapter.claude_model_limits("claude-sonnet-4-6"), (200_000, 32_768))
+        self.assertEqual(t2c_session_adapter.claude_model_limits("claude-future-9"), (200_000, 32_768))
+        self.assertEqual(t2c_session_adapter._default_claude_profile_loader(), {})
+        self.assertTrue(t2c_session_adapter._account_home().is_absolute())
+
+        # _read_exact_deadline + pipe pump edge branches
+        s_a, s_b = socket.socketpair()
+        s_b.close()
+        with self.assertRaises(EOFError):
+            t2c_session_adapter._read_exact_deadline(s_a, 4, time.monotonic() + 1.0)
+        with self.assertRaises(TimeoutError):
+            t2c_session_adapter._read_exact_deadline(s_a, 4, time.monotonic() - 1.0)
+        s_a.close()
+
+        self.assertFalse(t2c_session_adapter._flush_uds_frames_to_pipe(bytearray(struct.pack("!I", 0)), -1))
+        self.assertTrue(t2c_session_adapter._flush_uds_frames_to_pipe(bytearray(struct.pack("!I", 10) + b"ab"), -1))
+        self.assertFalse(t2c_session_adapter._flush_uds_frames_to_pipe(bytearray(struct.pack("!I", 2) + b"hi"), -1))
+
+        # _pump_uds_to_pipe + _pump_pipe_to_uds + _send_framed_line_nb edge branches
+        ev_stop = threading.Event()
+        s_in_a, s_in_b = socket.socketpair()
+        s_in_b.settimeout(5.0)
+        r_p, w_p = os.pipe()
+        s_in_b.sendall(struct.pack("!I", 0))
+        t2c_session_adapter._pump_uds_to_pipe(s_in_a, w_p, stop_event=ev_stop)
+        os.close(r_p)
+        s_in_b.close()
+
+        s_in2_a, s_in2_b = socket.socketpair()
+        s_in2_b.close()
+        r_p2, w_p2 = os.pipe()
+        t2c_session_adapter._pump_uds_to_pipe(s_in2_a, w_p2, stop_event=ev_stop)
+        os.close(r_p2)
+
+        ev_done = threading.Event()
+        ev_done.set()
+        s_in3_a, s_in3_b = socket.socketpair()
+        r_p2b, w_p2b = os.pipe()
+        t2c_session_adapter._pump_uds_to_pipe(s_in3_a, w_p2b, stop_event=ev_done)
+        os.close(r_p2b)
+        s_in3_b.close()
+
+        # Non-blocking selector send: BlockingIOError retry, OSError, zero-byte send, stop_event abort
+        s_nb_a, s_nb_b = socket.socketpair()
+        s_nb_a.setblocking(False)
+        s_nb_b.setblocking(False)
+        self.assertTrue(t2c_session_adapter._send_framed_line_nb(s_nb_a, b"hi\n", stop_event=ev_stop))
+        self.assertEqual(s_nb_b.recv(64), struct.pack("!I", 3) + b"hi\n")
+        self.assertFalse(t2c_session_adapter._send_framed_line_nb(s_nb_a, b"hi\n", stop_event=ev_done))
+        s_nb_a.close()
+        s_nb_b.close()
+
+        class _StubSel:
+            def __init__(self, seq): self._seq = list(seq)
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def register(self, *a): pass
+            def select(self, _t): return self._seq.pop(0)
+
+        class _StubSock:
+            def __init__(self, seq): self._seq = list(seq)
+            def setblocking(self, _f): pass
+            def fileno(self): return 1
+            def send(self, _v):
+                item = self._seq.pop(0)
+                if isinstance(item, BaseException): raise item
+                return item
+            def recv(self, _n):
+                item = self._seq.pop(0)
+                if isinstance(item, BaseException): raise item
+                return item
+            def close(self): pass
+
+        with patch.object(t2c_session_adapter.selectors, "DefaultSelector", return_value=_StubSel([[], [1], [1]])):
+            self.assertFalse(t2c_session_adapter._send_framed_line_nb(_StubSock([BlockingIOError(), 0]), b"x\n", stop_event=ev_stop))
+        with patch.object(t2c_session_adapter.selectors, "DefaultSelector", return_value=_StubSel([[1]])):
+            self.assertFalse(t2c_session_adapter._send_framed_line_nb(_StubSock([OSError()]), b"x\n", stop_event=ev_stop))
+        r_pe, w_pe = os.pipe()
+        with patch.object(t2c_session_adapter.selectors, "DefaultSelector", return_value=_StubSel([[], [1], [1]])):
+            t2c_session_adapter._pump_uds_to_pipe(_StubSock([BlockingIOError(), OSError()]), w_pe, stop_event=ev_stop)
+        os.close(r_pe)
+
+        r_p3, w_p3 = os.pipe()
+        os.write(w_p3, b"line\n")
+        os.close(w_p3)
+        with patch.object(t2c_session_adapter.selectors, "DefaultSelector", return_value=_StubSel([[1]])):
+            t2c_session_adapter._pump_pipe_to_uds(r_p3, _StubSock([OSError()]), stop_event=ev_stop)
+        t2c_session_adapter._pump_pipe_to_uds(-1, _StubSock([]), stop_event=ev_stop)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            base.chmod(0o700)
+            cfg_root = base / "cfg"
+            sbox_root = base / "sbox"
+            state_root = base / "state"
+            home_dir = base / "home"
+            for d in (cfg_root, sbox_root, state_root, home_dir):
+                d.mkdir(mode=0o700)
+            holds_root = state_root / "holds"
+            holds_root.mkdir(mode=0o700)
+            hold_store = OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox_root)
+            skey = hold_store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"unit-acct")
+
+            inst_dir = base / "install"
+            inst_dir.mkdir(mode=0o700)
+            exe = inst_dir / "claude"
+            exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            exe.chmod(0o700)
+            pin = t2c_pin.ClaudeBinaryPin(
+                sdk_version=t2c_launch.PINNED_SDK_VERSION,
+                claude_version="2.1.257",
+                tree_sha256=t2c_pin.compute_tree_digest(inst_dir),
+                entrypoint_relpath="claude",
+            )
+            cfg_acct = base / f"cfg-{secrets.token_hex(8)}"
+            cfg_acct.mkdir(mode=0o700)
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=inst_dir,
+                binary_pin=pin, observed_claude_version="2.1.257",
+                models=("claude-sonnet-4-6",), config_dir=cfg_acct,
+            )
+
+            # _default_namespace_runner exercised with mocked Popen under empty & hostile os.environ (fixed uid/passwd bus env)
+            import pwd as _pwd
+            import re as _re
+            from oc_claude import t2c_namespace as _t2c_ns
+            real_uid = os.getuid()
+            real_pw_home = _pwd.getpwuid(real_uid).pw_dir
+            self.assertEqual(_t2c_ns._USER_RUNTIME_BASE, Path("/run/user"))
+            rt_base = base / "rt-user"
+            rt_base.mkdir(mode=0o700)
+            rt_uid_dir = rt_base / str(real_uid)
+            rt_uid_dir.mkdir(mode=0o700)
+            expected_bus_env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": real_pw_home,
+                "LANG": "C.UTF-8",
+                "XDG_RUNTIME_DIR": str(rt_uid_dir),
+                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt_uid_dir}/bus",
+            }
+            for idx, test_env in enumerate((
+                {},
+                {
+                    "XDG_RUNTIME_DIR": "/tmp/evil-xdg",
+                    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/evil/bus",
+                    "HOME": "/tmp/evil-home",
+                    "UNRELATED_SECRET": "must_not_pass",
+                },
+            )):
+                with patch.object(t2c_session_adapter, "_account_home", return_value=Path("/home/synthetic-user")), \
+                     patch.object(_t2c_ns, "_USER_RUNTIME_BASE", rt_base), \
+                     patch.dict(os.environ, test_env, clear=True), \
+                     patch.object(t2c_session_adapter.subprocess, "Popen") as mock_popen:
+                    sp = t2c_session_adapter._default_namespace_runner(
+                        snapshot=snap, entrypoint=exe,
+                        holder_argv=(str(exe), "--output-format", "stream-json"),
+                        holder_env={"PATH": str(inst_dir), "LANG": "C.UTF-8", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16384"},
+                        derived_cwd="/sandbox/app", private_root=base / f"priv-{idx}",
+                    )
+                    self.assertIsNotNone(sp.namespace_plan)
+                    mock_popen.assert_called_once()
+                    # systemd-run --user gets fixed uid/passwd host-bus env regardless of os.environ
+                    popen_env = mock_popen.call_args.kwargs.get("env")
+                    self.assertEqual(popen_env, expected_bus_env)
+                    self.assertNotIn("UNRELATED_SECRET", popen_env)
+                    self.assertNotIn("CLAUDE_CONFIG_DIR", popen_env)
+                    argv_list = list(sp.namespace_plan.argv)
+                    setenv_pairs = {argv_list[i + 1]: argv_list[i + 2] for i, a in enumerate(argv_list) if a == "--setenv"}
+                    self.assertEqual(setenv_pairs["CLAUDE_CONFIG_DIR"], "/run/oc-claude-cfg")
+                    self.assertEqual(setenv_pairs["HOME"], "/run/oc-holder-scratch/home")
+                    self.assertEqual(setenv_pairs["XDG_RUNTIME_DIR"], "/run/oc-holder-scratch/runtime")
+                    self.assertEqual(setenv_pairs["TMPDIR"], "/tmp")
+                    self.assertIn("/run/oc-claude-bin", setenv_pairs["PATH"].split(":"))
+                    self.assertEqual(setenv_pairs["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16384")
+                    self.assertNotIn(str(inst_dir), setenv_pairs["PATH"])
+                    self.assertNotIn(str(cfg_acct), setenv_pairs["CLAUDE_CONFIG_DIR"])
+
+            # Real oc-sandbox `env -i` line: child Python gets usable bus address for systemd-run stand-in (hermetic rt_base)
+            repo_root = Path(__file__).resolve().parent.parent
+            launcher_text = (repo_root / "oc-sandbox").read_text(encoding="utf-8")
+            self.assertIsNotNone(
+                _re.search(r'exec /usr/bin/env -i HOME="\$HOME" TERM="\$\{TERM:-xterm-256color\}" PATH=/usr/bin:/bin', launcher_text)
+            )
+            env_i_probe = subprocess.run(
+                [
+                    "/usr/bin/env", "-i",
+                    f"HOME={real_pw_home}", "TERM=xterm-256color", "PATH=/usr/bin:/bin",
+                    sys.executable, "-IB", "-c",
+                    "\n".join((
+                        "import json, pathlib, sys",
+                        "from unittest.mock import patch",
+                        "sys.path.insert(0, sys.argv[1])",
+                        "from oc_claude import t2c_launch, t2c_namespace, t2c_pin, t2c_session_adapter",
+                        "assert t2c_namespace._USER_RUNTIME_BASE == pathlib.Path('/run/user')",
+                        "inst = pathlib.Path(sys.argv[2])",
+                        "cfg = pathlib.Path(sys.argv[3])",
+                        "priv = pathlib.Path(sys.argv[4])",
+                        "rt_base = pathlib.Path(sys.argv[5])",
+                        "pin = t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, '2.1.257', t2c_pin.compute_tree_digest(inst), 'claude')",
+                        "snap = t2c_session_adapter.ClaudeProfileSnapshot('work', '0'*64, inst, pin, '2.1.257', ('claude-sonnet-4-6',), cfg)",
+                        "cap = {}",
+                        "def _fake_popen(argv, **kw):",
+                        "    cap['env'] = kw.get('env')",
+                        "    return object()",
+                        "with patch.object(t2c_namespace, '_USER_RUNTIME_BASE', rt_base), \\",
+                        "     patch.object(t2c_session_adapter.subprocess, 'Popen', side_effect=_fake_popen):",
+                        "    t2c_session_adapter._default_namespace_runner(",
+                        "        snapshot=snap, entrypoint=inst / 'claude',",
+                        "        holder_argv=(str(inst / 'claude'), '--output-format', 'stream-json'),",
+                        "        holder_env={'PATH': str(inst), 'LANG': 'C.UTF-8'},",
+                        "        derived_cwd='/sandbox', private_root=priv,",
+                        "    )",
+                        "print(json.dumps(cap['env']))",
+                    )),
+                    str(repo_root), str(inst_dir), str(cfg_acct), str(base / "priv-envi"), str(rt_base),
+                ],
+                capture_output=True, text=True, timeout=10.0, check=True,
+            )
+            self.assertEqual(json.loads(env_i_probe.stdout), expected_bus_env)
+
+            # Stage 0 absent -> unqualified, zero probes!
+            probed = [False]
+            def _load():
+                probed[0] = True
+                return {"work": snap}
+            stub_runner = lambda **kw: None
+            ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                profile_loader=_load, runner_factory=stub_runner,
+            )
+            # Without a local offline runner_factory, live preflight reports NEEDS_VERIFY until an egress bridge is attached
+            ad_no_bridge = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                profile_loader=_load,
+            )
+            self.assertFalse(ad.is_qualified("api_key", "sandbox"))
+            self.assertFalse(ad.is_qualified("subscription", "sandbox"))
+            self.assertIsNone(ad.active_label())
+            self.assertEqual(ad.selection_state().state, SelectionState.UNSET)
+            self.assertEqual(ad.discover_instances(), ())
+            spec_work = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on")
+            self.assertEqual(ad.preflight_instance(spec_work).readiness, ReadinessState.UNQUALIFIED)
+            self.assertFalse(probed[0])
+
+            # Enable Stage 0
+            s0 = cfg_root / "claude-stage0.toml"
+            s0.write_text("authorized = true\n", encoding="ascii")
+            s0.chmod(0o600)
+            self.assertTrue(ad.is_qualified("subscription", "sandbox"))
+            self.assertEqual(ad.active_label(), "work")
+            self.assertEqual(ad.selection_state().state, SelectionState.SELECTED)
+            self.assertEqual(len(ad.discover_instances()), 1)
+
+            # Preflight edge states: disconnected, invalid snapshot, pin mismatch, competing creds, lock busy, READY
+            self.assertEqual(
+                ad.preflight_instance(ProviderInstanceSpec(kind="claude", label="other", enabled=True, auth_mode="subscription")).readiness,
+                ReadinessState.DISCONNECTED,
+            )
+            bad_snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key="short", install_root=inst_dir,
+                binary_pin=pin, observed_claude_version="2.1.257", models=(), config_dir=cfg_acct,
+            )
+            ad_bad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                profile_loader=lambda: {"work": bad_snap},
+            )
+            self.assertEqual(ad_bad.preflight_instance(spec_work).readiness, ReadinessState.NEEDS_VERIFY)
+
+            mismatch_snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=inst_dir,
+                binary_pin=pin, observed_claude_version="9.9.9", models=("claude-sonnet-4-6",), config_dir=cfg_acct,
+            )
+            ad_mis = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                profile_loader=lambda: {"work": mismatch_snap},
+            )
+            pf_mis = ad_mis.preflight_instance(spec_work)
+            self.assertEqual(pf_mis.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("pin mismatch", pf_mis.route_policy)
+
+            # regression: operator home with Claude login stays READY; mounted home with login is refused
+            op_claude = home_dir / ".claude"
+            op_claude.mkdir(mode=0o700)
+            (op_claude / ".credentials.json").write_text("{}", encoding="ascii")
+            (home_dir / ".claude.json").write_text("{}", encoding="ascii")
+            self.assertEqual(ad.preflight_instance(spec_work).readiness, ReadinessState.READY)
+            # regression: without egress bridge (runner_factory=None), preflight reports NEEDS_VERIFY
+            pf_nobridge = ad_no_bridge.preflight_instance(spec_work)
+            self.assertEqual(pf_nobridge.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("not yet enabled", pf_nobridge.route_policy)
+
+            mounted_home = base / "mounted-home"
+            (mounted_home / ".claude").mkdir(parents=True, mode=0o700)
+            (mounted_home / ".claude" / ".credentials.json").write_text("{}", encoding="ascii")
+            ad_mounted = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
+                home_dir=home_dir, mounted_homes=(mounted_home,),
+                profile_loader=_load, runner_factory=stub_runner,
+            )
+            pf_mounted = ad_mounted.preflight_instance(spec_work)
+            self.assertEqual(pf_mounted.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("competing Claude credentials", pf_mounted.route_policy)
+
+            clean_mounted = base / "clean-mounted-home"
+            (clean_mounted / "a" / "b").mkdir(parents=True, mode=0o700)
+            ad_clean_mounted = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
+                home_dir=home_dir, mounted_homes=(clean_mounted,),
+                profile_loader=_load, runner_factory=stub_runner,
+            )
+            self.assertEqual(ad_clean_mounted.preflight_instance(spec_work).readiness, ReadinessState.READY)
+            (clean_mounted / "a" / ".claude").mkdir(mode=0o700)
+            (clean_mounted / "a" / ".claude" / "settings.json").write_text('{"apiKeyHelper":"/bin/x"}', encoding="ascii")
+            ad_clean_mounted.configure_launch_context(derived_cwd="/sandbox/a/b", claude_slot_count=1)
+            pf_nested = ad_clean_mounted.preflight_instance(spec_work)
+            self.assertEqual(pf_nested.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("cwd_1:claude_settings_json", pf_nested.route_policy)
+
+            with patch.object(OrdinaryHoldStore, "inspect_account", side_effect=OrdinaryHoldLockBusyError("busy", "busy")):
+                self.assertEqual(ad.preflight_instance(spec_work).readiness, ReadinessState.NEEDS_VERIFY)
+
+            pf_ready = ad.preflight_instance(spec_work)
+            self.assertEqual(pf_ready.readiness, ReadinessState.READY)
+            entry = ad.provider_config_entry(pf_ready, port=8401, worker_token="tok")
+            self.assertEqual(set(entry), {"models"})
+            with self.assertRaises(ProviderIntegrityError) as pce_err:
+                ad.provider_config_entry(InstancePreflight(spec_work, ReadinessState.UNQUALIFIED), port=8401, worker_token="tok")
+            self.assertEqual(pce_err.exception.code, "route_unqualified")
+
+            # open_slot error paths: invalid snapshot, missing budget, held account
+            with self.assertRaises(ProviderIntegrityError) as unq_slot:
+                with ad.open_slot(InstancePreflight(spec_work, ReadinessState.UNQUALIFIED), slot_index=0, slot_root=base / "su", port=8401, worker_token="tok", acknowledged_exposure_digest=None, on_revoke=lambda _i: None):
+                    pass
+            self.assertEqual(unq_slot.exception.code, "route_unqualified")
+            with self.assertRaises(ProviderIntegrityError):
+                with ad.open_slot(InstancePreflight(spec_work, ReadinessState.DISCONNECTED), slot_index=0, slot_root=base / "s0", port=8401, worker_token="tok", acknowledged_exposure_digest=None, on_revoke=lambda _i: None):
+                    pass
+            with self.assertRaises(ProviderIntegrityError):
+                with ad.open_slot(pf_ready, slot_index=0, slot_root=base / "s1", port=8401, worker_token="tok", acknowledged_exposure_digest=None, on_revoke=lambda _i: None, request_budget=None):
+                    pass
+            with patch.object(OrdinaryHoldStore, "inspect_account", return_value=type("I", (), {"held": True, "reason": "overage_hold"})()):
+                with self.assertRaises(ProviderIntegrityError):
+                    with ad.open_slot(pf_ready, slot_index=0, slot_root=base / "s2", port=8401, worker_token="tok", acknowledged_exposure_digest=None, on_revoke=lambda _i: None, request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")):
+                        pass
+
+            # open_discovery_slot + relay_args + broker handshake/error branches
+            revoked_idx = []
+            with ad.open_discovery_slot(
+                pf_ready, slot_index=1, slot_root=base / "sdisc", port=8402, worker_token="tok-d",
+                acknowledged_exposure_digest=None, on_revoke=revoked_idx.append,
+            ) as h_d:
+                spec_d = {
+                    "pod": "oc", "instance": "default", "relay": "r", "relay_image": "a" * 64, "level": "s0:c1,c2",
+                    **hardening_spec(),
+                }
+                rargs = h_d.build_relay_args(spec_d)
+                self.assertIn("/source/t2c_relay.py", rargs)
+                self.assertNotIn("/source/session_relay.py", rargs)
+                self.assertIn(f"seccomp={spec_d['seccomp']}", rargs)
+                self.assertIn("core=0", rargs)
+                self.assertIn(f"oc.hardening={spec_d['hardening']}", rargs)
+                self.assertEqual(h_d.route_state(), "pending")
+                self.assertFalse(h_d.is_revoked())
+                self.assertFalse(h_d.has_active_clients())
+
+                # Exercise broker handshake failure modes over UDS
+                def _raw_send(payload: bytes) -> bytes:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                        c.settimeout(2.0)
+                        c.connect(str(h_d.job.provider_socket))
+                        try:
+                            c.sendall(payload)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                        return c.recv(4096)
+
+                # Bad proof
+                self.assertIn(b"invalid_relay_proof", _raw_send(b"X" * 50))
+                prf = t2c_session_adapter.PROOF_PREFIX + h_d.job.relay_proof
+                # Bad open frame length
+                self.assertIn(b"invalid_open_frame_length", _raw_send(prf + struct.pack("!I", 0)))
+                # Bad JSON
+                self.assertIn(b"invalid_open_payload", _raw_send(prf + struct.pack("!I", 2) + b"{x"))
+                # Wrong keys
+                b_keys = b'{"a":1}'
+                self.assertIn(b"invalid_open_payload", _raw_send(prf + struct.pack("!I", len(b_keys)) + b_keys))
+                # Wrong worker_token
+                b_tok = json.dumps({"worker_token": "wrong", "argv": [], "cwd": "/sandbox", "env": {}}).encode("ascii")
+                self.assertIn(b"invalid_worker_token", _raw_send(prf + struct.pack("!I", len(b_tok)) + b_tok))
+                # Good handshake but pin mismatch on broker (after route activation)
+                h_d.activate_route()
+                h_d.broker._snapshot = mismatch_snap
+                b_ok = json.dumps({"worker_token": "tok-d", "argv": ["shim"], "cwd": "/sandbox", "env": {}}).encode("ascii")
+                self.assertIn(b"pin mismatch", _raw_send(prf + struct.pack("!I", len(b_ok)) + b_ok))
+                h_d.broker._snapshot = snap
+                # Spawn limiter busy
+                h_d.broker._spawn_limiter = t2c_accounting.SpawnRateLimiter(max_live=0, max_waiters=0)
+                b_good_env = json.dumps({
+                    "worker_token": "tok-d",
+                    "argv": ["shim"],
+                    "cwd": "/sandbox",
+                    "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+                }).encode("ascii")
+                self.assertIn(b"spawn_queue_full", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
+                # Empty EOF during handshake (covers EOFError handler cleanly)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c_eof:
+                    c_eof.connect(str(h_d.job.provider_socket))
+                # Route retired -> clean message
+                h_d.broker._strikes.record_refusal(t2c_launch.T2cRefusal("bad1"))
+                h_d.broker._strikes.record_refusal(t2c_launch.T2cRefusal("bad2"))
+                self.assertIn(b"claude_route_retired", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
+                # Revoke triggers on_revoke once and drops subsequent connections
+                h_d.broker.revoke()
+                h_d.broker.revoke()
+                self.assertEqual(revoked_idx, [1])
+                self.assertEqual(_raw_send(b""), b"")
+                # Cover deny_lease_release branch on open_slot exit
+                h_d.deny_lease_release()
+
+            # Broker start() exception releases live lock cleanly + existing socket unlinked + _accept_loop None
+            dup_sock = base / "dup.sock"
+            dup_sock.write_text("stale", encoding="ascii")
+            brk_err = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=dup_sock, relay_proof=b"R" * 32, worker_token="t",
+                allowed_opaque_models={"oc-claude-0123456789abcdef": "claude-sonnet-4-6"},
+                projected_models=(), hold_store=hold_store,
+                rolling_ledger=t2c_accounting.DurableRollingLedger(state_root / "rolling" / ak),
+                request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
+                tools_enabled=False,
+            )
+            brk_err._accept_loop()
+            brk_err._release_live_lock(clean=True)
+            brk_err.close()
+            # Exercise close() shutting down active peer sockets + revoke() with on_revoke=None
+            p_c1, p_c2 = socket.socketpair()
+            brk_err._clients.add(p_c1)
+            brk_err.close()
+            p_c2.close()
+            brk_err.revoke()
+            dup_sock.write_text("stale", encoding="ascii")
+            with patch.object(socket, "socket", side_effect=OSError("bind fail")):
+                with self.assertRaises(OSError):
+                    brk_err.start()
+            self.assertIsNone(brk_err._live_lock)
+            self.assertFalse(dup_sock.exists())
+            # Trigger _accept_loop error & OSError on accept + _resolved_roots default home
+            ad_default = t2c_session_adapter.ClaudeT2cSessionAdapter()
+            self.assertEqual(len(ad_default._resolved_roots()), 4)
+            brk_err._stopped.clear()
+            with patch.object(t2c_session_adapter.selectors, "DefaultSelector") as mock_sel:
+                mock_sel.return_value.__enter__.return_value.select.side_effect = OSError("closed")
+                brk_err._server = type("S", (), {"fileno": lambda self: 0})()
+                brk_err._accept_loop()
+            brk_err._stopped.clear()
+            with patch.object(t2c_session_adapter.selectors, "DefaultSelector") as mock_sel2:
+                calls_sel = [0]
+                def _sel_once(_t):
+                    calls_sel[0] += 1
+                    if calls_sel[0] == 1:
+                        return [(None, None)]
+                    brk_err._stopped.set()
+                    return []
+                mock_sel2.return_value.__enter__.return_value.select.side_effect = _sel_once
+                brk_err._server = type("S2", (), {"accept": lambda self: (_ for _ in ()).throw(OSError())})()
+                brk_err._accept_loop()
+
+            # authorize_claude_egress_connection + prepare_claude_agent_mounts + scan_credentials=False + HELD preflight
+            from tests.test_claude_t2c_multi_provider_e2e import _build_client_hello, _fake_runner_factory, _make_fake_claude_install
+            from oc_providers.catalog import ResolvedLaunchPlan
+            self.assertEqual(
+                t2c_session_adapter.authorize_claude_egress_connection(
+                    hostname="api.anthropic.com", port=443, resolved_ip="160.79.104.10",
+                    client_hello=_build_client_hello("api.anthropic.com"),
+                ),
+                ("api.anthropic.com", "160.79.104.10"),
+            )
+            with self.assertRaises(ProviderIntegrityError) as eh:
+                t2c_session_adapter.authorize_claude_egress_connection(
+                    hostname="claude.ai", port=443, resolved_ip="160.79.104.10",
+                    client_hello=_build_client_hello("claude.ai"),
+                )
+            self.assertEqual(eh.exception.code, "claude_egress_host_refused")
+            with self.assertRaises(ProviderIntegrityError) as ei:
+                t2c_session_adapter.authorize_claude_egress_connection(
+                    hostname="api.anthropic.com", port=443, resolved_ip="127.0.0.1",
+                    client_hello=_build_client_hello("api.anthropic.com"),
+                )
+            self.assertEqual(ei.exception.code, "claude_egress_refused")
+
+            oa_pf = InstancePreflight(ProviderInstanceSpec(kind="openai", label="o", enabled=True, auth_mode="subscription"), ReadinessState.READY, ("gpt-5.4",))
+            cl_pf1 = InstancePreflight(ProviderInstanceSpec(kind="claude", label="p", enabled=True, auth_mode="subscription"), ReadinessState.READY, ("claude-sonnet-4-6",))
+            cl_pf2 = InstancePreflight(spec_work, ReadinessState.READY, ("claude-sonnet-4-6",))
+            mplan = ResolvedLaunchPlan((oa_pf, cl_pf1, cl_pf2), (), {}, "claude--work", "claude-sonnet-4-6", "full", "default")
+            t2c_session_adapter.prepare_claude_agent_mounts(
+                base / "stage_mounts", plan=mplan,
+                slot_ports={"openai--o": 8401, "claude--p": 8402, "claude--work": 8403},
+                slot_tokens={"openai--o": "t0", "claude--p": "t1", "claude--work": "t2"},
+            )
+            mplan2 = ResolvedLaunchPlan((oa_pf, cl_pf1, cl_pf2), (), {}, "claude--p", "claude-sonnet-4-6", "full", "default")
+            t2c_session_adapter.prepare_claude_agent_mounts(
+                base / "stage_mounts2", plan=mplan2,
+                slot_ports={"openai--o": 8401, "claude--p": 8402, "claude--work": 8403},
+                slot_tokens={"openai--o": "t0", "claude--p": "t1", "claude--work": "t2"},
+            )
+
+            ad_noscan = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                profile_loader=lambda: {"work": snap}, runner_factory=stub_runner, scan_credentials=False,
+            )
+            with patch.object(OrdinaryHoldStore, "inspect_account", return_value=type("I", (), {"held": True, "reason": "overage_hold", "digest": "d" * 64, "recoverable": True})()):
+                self.assertEqual(ad_noscan.preflight_instance(spec_work).readiness, ReadinessState.HELD)
+            self.assertEqual(ad_noscan.preflight_instance(spec_work).readiness, ReadinessState.READY)
+
+            # Live fake-claude full roundtrip via open_slot + 2-strike route retirement triggering broker.revoke()
+            (base / "fake_run").mkdir(mode=0o700)
+            fake_dir, fake_pin = _make_fake_claude_install(base / "fake_run")
+            snap_live = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=fake_dir,
+                binary_pin=fake_pin, observed_claude_version="2.1.257",
+                models=("claude-sonnet-4-6",), config_dir=cfg_acct,
+            )
+            ad_live = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                profile_loader=lambda: {"work": snap_live}, runner_factory=_fake_runner_factory,
+            )
+            ad_live.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=2)
+            pf_live = ad_live.preflight_instance(spec_work)
+            tok_live = "tok-live"
+            oid_live = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok_live)
+            live_revoked = []
+            with ad_live.open_slot(
+                pf_live, slot_index=0, slot_root=base / "slive", port=8401, worker_token=tok_live,
+                acknowledged_exposure_digest=None, on_revoke=live_revoked.append,
+                request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
+            ) as h_live:
+                h_live.activate_route()
+                def _uds_session(send_lines: list[dict], *, auto_tool: bool = True) -> list[dict]:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                        c.settimeout(3.0)
+                        c.connect(str(h_live.job.provider_socket))
+                        op = json.dumps({
+                            "worker_token": tok_live,
+                            "argv": ["shim", f"--model={oid_live}"],
+                            "cwd": "/sandbox/app",
+                            "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+                        }).encode("ascii")
+                        c.sendall(t2c_session_adapter.PROOF_PREFIX + h_live.job.relay_proof + struct.pack("!I", len(op)) + op)
+                        def _put(obj: dict) -> None:
+                            raw = (json.dumps(obj, separators=(",", ":")) + "\n").encode("ascii")
+                            c.sendall(struct.pack("!I", len(raw)) + raw)
+                        for obj in send_lines:
+                            _put(obj)
+                        got = []
+                        while True:
+                            try:
+                                hdr = c.recv(4)
+                                if not hdr:
+                                    break
+                                fl = struct.unpack("!I", hdr)[0]
+                                buf = b""
+                                while len(buf) < fl:
+                                    buf += c.recv(fl - len(buf))
+                                fr = json.loads(buf)
+                                got.append(fr)
+                                if auto_tool and fr.get("type") == "control_request":
+                                    meth = fr["request"]["message"]["method"]
+                                    rid = fr["request_id"]
+                                    if meth == "tools/list":
+                                        _put({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "read", "description": "R", "inputSchema": {"type": "object"}}]}}}}})
+                                    elif meth == "tools/call":
+                                        _put({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}}}})
+                                elif auto_tool and fr.get("type") == "system":
+                                    _put({"type": "user", "uuid": "22222222-2222-4222-8222-222222222222", "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}})
+                                elif fr.get("type") in ("result", "holder_error"):
+                                    break
+                            except OSError:
+                                break
+                        return got
+
+                init_msg = {
+                    "type": "control_request", "request_id": "init1",
+                    "request": {
+                        "subtype": "initialize", "appendSystemPrompt": "rules", "systemPromptSnapshot": False, "skills": [],
+                        "sdkMcpServers": ["opencode"],
+                        "sdkMcpServerManifests": {"opencode": {
+                            "initializeResult": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode", "version": "1.0.0"}},
+                            "toolsListResult": {"tools": [{"name": "read", "description": "R", "inputSchema": {"type": "object"}}]},
+                        }},
+                        "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                    },
+                }
+                ok_frames = _uds_session([init_msg])
+                self.assertTrue(any(f.get("type") == "result" and not f.get("is_error") for f in ok_frames))
+                # Trigger 2 sandbox strikes (also with non-hex config_dir path to cover regex False branch) -> calls broker.revoke()!
+                plain_cfg = base / "plain_cfg"
+                plain_cfg.mkdir(mode=0o700)
+                h_live.broker._snapshot = t2c_session_adapter.ClaudeProfileSnapshot(
+                    label="work", account_hold_key=ak, install_root=fake_dir,
+                    binary_pin=fake_pin, observed_claude_version="2.1.257",
+                    models=("claude-sonnet-4-6",), config_dir=plain_cfg,
+                )
+                _uds_session([{"type": "bogus_frame"}], auto_tool=False)
+                _uds_session([{"type": "bogus_frame"}], auto_tool=False)
+                deadline_rev = time.monotonic() + 2.0
+                while not live_revoked and time.monotonic() < deadline_rev:
+                    time.sleep(0.01)
+                self.assertEqual(live_revoked, [0])
+
+    def test_c5_r2_accounting_multi_step_concurrent_pause_and_close_regressions(self):
+        import json
+        import secrets
+        import socket
+        import struct
+        import tempfile
+        import threading
+        import time
+        from oc_claude import t2c_accounting, t2c_holder, t2c_launch, t2c_protocol, t2c_session_adapter, t2c_shim
+        from oc_providers.contracts import ProviderIntegrityError
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
+
+        # 1. t2c_shim truncated trailing relay frame at EOF returns non-zero (1)
+        s_a, s_b = socket.socketpair()
+        s_b.settimeout(5.0)
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        os.close(in_w)
+        s_b.sendall(struct.pack("!I", 10) + b"trunc")
+        s_b.close()
+        rc_trunc = t2c_shim._pump_shim_loop(s_a, stdin_fd=in_r, stdout_fd=out_w, select_fn=select.select, poll_timeout_s=0.05)
+        s_a.close()
+        os.close(in_r)
+        os.close(out_r)
+        os.close(out_w)
+        self.assertEqual(rc_trunc, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            base.chmod(0o700)
+            sbox = base / "sbox"
+            sbox.mkdir(mode=0o700)
+            holds = base / "holds"
+            holds.mkdir(mode=0o700)
+            store = OrdinaryHoldStore(holds, "claude", require_scope_key=True, sandbox_root=sbox)
+            skey = store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"acct-multi-step")
+
+            def _make_acct(tag: str, *, max_dispatch: int = 100, max_job: int = 1000, shared=None):
+                coord = LaunchBudgetCoordinator()
+                bud = coord.budget_for(f"claude--{tag}", f"claude/{tag}")
+                bud.bind_account_key(ak)
+                led = t2c_accounting.DurableRollingLedger(base / f"led-{tag}")
+                lock = store.acquire_live_slot(ak)
+                acct = t2c_accounting.ClaudeCallAccountant(
+                    label=tag, account_key=ak, launch_id=secrets.token_hex(16), slot_live_id=lock.slot_live_id,
+                    budget=bud, hold_store=store, rolling_ledger=led,
+                    max_calls_per_dispatch=max_dispatch, max_calls_per_job=max_job,
+                    job_call_counter=shared,
+                )
+                return acct, bud, led, lock
+
+            # 2. Whole-turn cumulative result over 200k (4 calls of 60k-66k = 257,300 -> NO hold, exact totals!)
+            acct1, bud1, led1, lock1 = _make_acct("cum200k")
+            try:
+                self.assertEqual(acct1.settle_mid_step(usage_pair=None), "no_active_call")
+                self.assertEqual(acct1.settle_turn_result(usage_pair=(10, 10), upstream_completed=True), "no_active_call")
+                acct1.reset_dispatch_count()
+                for step_in, step_out in ((60_000, 100), (62_000, 100), (65_000, 100)):
+                    acct1.claim_next_call(model="claude-sonnet-4-6")
+                    self.assertEqual(acct1.settle_mid_step(usage_pair=(step_in, step_out)), "ok")
+                acct1.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                self.assertEqual(
+                    acct1.settle_turn_result(
+                        usage_pair=(257_000, 300), last_step_usage=(70_000, 0), upstream_completed=True,
+                    ),
+                    "ok",
+                )
+                self.assertFalse(store.inspect_account(ak).held)
+                self.assertEqual(bud1._usage_used, 257_300)
+                self.assertEqual(led1.check_headroom(0), (257_300, 257_300))
+            finally:
+                store.release_live_slot_clean(lock1)
+
+            # 3. Last-call-only result.usage (both with last_step_usage and direct smaller-than-settled call)
+            acct2, bud2, led2, lock2 = _make_acct("lastonly")
+            try:
+                acct2.reset_dispatch_count()
+                acct2.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(acct2.settle_mid_step(usage_pair=(80, 20)), "ok")
+                acct2.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                self.assertEqual(
+                    acct2.settle_turn_result(
+                        usage_pair=(120, 30), last_step_usage=(120, 30), upstream_completed=True,
+                    ),
+                    "ok",
+                )
+                self.assertEqual(bud2._usage_used, 250)
+                self.assertEqual(led2.check_headroom(0), (250, 250))
+
+                # Direct call with smaller-than-settled last-call-only result (clamped >= 0, no negative, no hold)
+                acct2.reset_dispatch_count()
+                acct2.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(acct2.settle_mid_step(usage_pair=(80, 20)), "ok")
+                acct2.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                self.assertEqual(acct2.settle_turn_result(usage_pair=(60, 15), upstream_completed=True), "ok")
+                self.assertEqual(bud2._usage_used, 350)
+            finally:
+                store.release_live_slot_clean(lock2)
+
+            # 4. Placeholder output on earlier steps -> final cumulative output > 32,768 (45k across 3 steps) -> NO hold + exact correction!
+            acct3, bud3, led3, lock3 = _make_acct("placeholder")
+            try:
+                with self.assertRaises(ProviderIntegrityError):
+                    bud3.record_settled_output_correction(-1)
+                bud3.record_settled_output_correction(0)
+                acct3.reset_dispatch_count()
+                acct3.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(acct3.settle_mid_step(usage_pair=(60_000, 1)), "ok")
+                acct3.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                self.assertEqual(acct3.settle_mid_step(usage_pair=(62_000, 1)), "ok")
+                acct3.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                self.assertEqual(
+                    acct3.settle_turn_result(
+                        usage_pair=(185_000, 45_000), last_step_usage=(63_000, 1), upstream_completed=True,
+                    ),
+                    "ok",
+                )
+                self.assertFalse(store.inspect_account(ak).held)
+                self.assertEqual(bud3._usage_used, 230_000)
+                self.assertEqual(led3.check_headroom(0), (230_000, 230_000))
+            finally:
+                store.release_live_slot_clean(lock3)
+
+            # 5. Genuine excess over sum of claims -> overage_hold!
+            acct4, _bud4, _led4, lock4 = _make_acct("excess")
+            try:
+                acct4.reset_dispatch_count()
+                acct4.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(acct4.settle_mid_step(usage_pair=(60_000, 100)), "ok")
+                acct4.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                self.assertEqual(
+                    acct4.settle_turn_result(
+                        usage_pair=(350_000, 200), last_step_usage=(290_000, 100), upstream_completed=True,
+                    ),
+                    "overage_hold",
+                )
+                self.assertTrue(store.inspect_account(ak).held)
+                self.assertEqual(store.inspect_account(ak).reason, "overage_hold")
+            finally:
+                store.release_live_slot_clean(lock4)
+                t2c_accounting.recover_hold_for_label(store, account_key=ak, label="excess")
+
+            # 6. Esc in the middle (missing usage + upstream_completed=False -> uncertain_charged / ambiguous_send_hold)
+            acct5, _bud5, _led5, lock5 = _make_acct("esc")
+            try:
+                acct5.reset_dispatch_count()
+                acct5.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(acct5.settle_mid_step(usage_pair=(80, 20)), "ok")
+                acct5.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                self.assertEqual(acct5.settle_turn_result(usage_pair=None, upstream_completed=False), "uncertain_charged")
+                self.assertEqual(store.inspect_account(ak).reason, "ambiguous_send_hold")
+            finally:
+                store.release_live_slot_clean(lock5)
+                t2c_accounting.recover_hold_for_label(store, account_key=ak, label="esc")
+
+            # 7. SharedJobCallCounter + concurrent live spawns + invalid context_window release + reset_dispatch_count across turns
+            shared_ctr = t2c_accounting.SharedJobCallCounter(max_calls_per_job=3)
+            shared_ctr.release_slot()  # zero floor no-op
+            coord_c = LaunchBudgetCoordinator()
+            bud_c = coord_c.budget_for("claude--conc", "claude/conc")
+            bud_c.bind_account_key(ak)
+            led_c = t2c_accounting.DurableRollingLedger(base / "led-conc")
+            lock_c = store.acquire_live_slot(ak)
+            try:
+                ac_a = t2c_accounting.ClaudeCallAccountant(
+                    label="conc", account_key=ak, launch_id=secrets.token_hex(16), slot_live_id=lock_c.slot_live_id,
+                    budget=bud_c, hold_store=store, rolling_ledger=led_c,
+                    max_calls_per_dispatch=2, job_call_counter=shared_ctr,
+                )
+                ac_b = t2c_accounting.ClaudeCallAccountant(
+                    label="conc", account_key=ak, launch_id=secrets.token_hex(16), slot_live_id=lock_c.slot_live_id,
+                    budget=bud_c, hold_store=store, rolling_ledger=led_c,
+                    max_calls_per_dispatch=2, job_call_counter=shared_ctr,
+                )
+                # Invalid context_window releases job counter slot cleanly
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    ac_a.claim_next_call(model="claude-sonnet-4-6", context_window=0)
+                # Two concurrent active claims succeed without nested_active_call_claim!
+                ac_a.claim_next_call(model="claude-sonnet-4-6")
+                ac_b.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(ac_a.settle_turn_result(usage_pair=(10, 5), upstream_completed=True), "ok")
+                self.assertEqual(ac_b.settle_turn_result(usage_pair=(20, 5), upstream_completed=True), "ok")
+                # reset_dispatch_count allows next turn cleanly, until job cap (3) is reached
+                ac_a.reset_dispatch_count()
+                ac_a.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(ac_a.settle_turn_result(usage_pair=(10, 5), upstream_completed=True), "ok")
+                ac_a.reset_dispatch_count()
+                with self.assertRaises(t2c_launch.T2cRefusal) as cap_err:
+                    ac_a.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(cap_err.exception.code, "call_cap_reached")
+            finally:
+                store.release_live_slot_clean(lock_c)
+
+            # 8. Holder step usage: message_start + message_delta real output + repeated assistant with same message.id + active_real_model
+            cfg_h = t2c_holder.HolderConfig(
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+                session_alias="22222222-2222-4222-8222-222222222222",
+                initial_opaque_model="oc-claude-0000000000000001",
+                initial_real_model="claude-sonnet-4-6",
+                allowed_opaque_models={
+                    "oc-claude-0000000000000001": "claude-sonnet-4-6",
+                    "oc-claude-0000000000000002": "claude-opus-4-6",
+                },
+                projected_models=({"value": "oc-claude-0000000000000001", "displayName": "Sonnet", "description": "Sonnet"},),
+                pinned_claude_version="2.1.257",
+                derived_cwd="/sandbox/app",
+                tools_enabled=False,
+                exit_after_normal_result=False,
+            )
+            h = t2c_holder.ClaudeT2cHolder(cfg_h)
+            self.assertEqual(h.active_real_model, "claude-sonnet-4-6")
+            h._record_stream_event_usage({"type": "ping"})
+            h._record_stream_event_usage({"type": "message_start", "message": {"role": "assistant", "id": "m1"}})
+            h._record_stream_event_usage({"type": "message_start", "message": {"role": "assistant", "id": "m1", "usage": {"input_tokens": 500, "output_tokens": 1}}})
+            h._record_stream_event_usage({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 77}})
+            h._record_stream_event_usage({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})
+            # First assistant with same id preserves message_delta output (77 > placeholder 1)
+            h._record_assistant_usage({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 500, "output_tokens": 1}}})
+            self.assertEqual(h._last_step_usage, (500, 77))
+            # Repeated assistant frame with same id does NOT clobber or double count
+            h._record_assistant_usage({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 500, "output_tokens": 1}}})
+            self.assertEqual(h.consume_step_usage(), (500, 77))
+            # Repeated id when _last_step_usage is None is safely ignored
+            h._record_assistant_usage({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 500, "output_tokens": 1}}})
+            self.assertIsNone(h._last_step_usage)
+            # Assistant with no usage is ignored; assistant with new id without message_start sets usage
+            h._record_assistant_usage({"type": "assistant", "message": {"id": "m2"}})
+            self.assertIsNone(h._last_step_usage)
+            h._record_assistant_usage({"type": "assistant", "message": {"id": "m2", "usage": {"input_tokens": 300, "output_tokens": 40}}})
+            self.assertEqual(h.consume_step_usage(), (300, 40))
+
+            # 9. regression: sandbox reader pausing >5s (below holder stall) loses ZERO frames on _pump_pipe_to_uds
+            s_p1, s_p2 = socket.socketpair()
+            s_p1.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            s_p2.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            pr, pw = os.pipe()
+            pstop = threading.Event()
+            t_pump = threading.Thread(target=t2c_session_adapter._pump_pipe_to_uds, args=(pr, s_p1), kwargs={"stop_event": pstop}, daemon=True)
+            t_pump.start()
+            payload_line = (b"A" * 32_768) + b"\n"
+            def _writer():
+                for _ in range(16):
+                    os.write(pw, payload_line)
+                os.close(pw)
+            tw = threading.Thread(target=_writer, daemon=True)
+            tw.start()
+            # Pause reader > 5.0s (5.2s) -> previously failed at 5.0s sendall timeout!
+            time.sleep(5.2)
+            received = bytearray()
+            s_p2.settimeout(5.0)
+            while len(received) < 16 * (4 + len(payload_line)):
+                chunk = s_p2.recv(65_536)
+                if not chunk:
+                    break
+                received.extend(chunk)
+            tw.join(timeout=5.0)
+            t_pump.join(timeout=5.0)
+            s_p2.close()
+            self.assertEqual(len(received), 16 * (4 + len(payload_line)))
+
+            # 10. regression: broker.close() does NOT release live lock as clean when a worker thread is still alive
+            gate_hang = threading.Event()
+            t_hang = threading.Thread(target=gate_hang.wait, args=(5.0,), daemon=True)
+            t_hang.start()
+            try:
+                inst_d = base / "inst_c"
+                inst_d.mkdir(mode=0o700)
+                ex_c = inst_d / "claude"
+                ex_c.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+                ex_c.chmod(0o700)
+                from oc_claude import t2c_pin
+                snap_c = t2c_session_adapter.ClaudeProfileSnapshot(
+                    label="hang", account_hold_key=ak, install_root=inst_d,
+                    binary_pin=t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", t2c_pin.compute_tree_digest(inst_d), "claude"),
+                    observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=base / "plain-nonhex-cfg",
+                )
+                brk_hang = t2c_session_adapter.ClaudeT2cBroker(
+                    snapshot=snap_c, socket_path=base / "hang.sock", relay_proof=b"p" * 32,
+                    worker_token="t", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                    projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-h"),
+                    request_budget=LaunchBudgetCoordinator().budget_for("claude--hang", "claude/hang"),
+                    tools_enabled=False, close_join_timeout_s=0.15,
+                )
+                brk_hang.start()
+                slot_id_hang = brk_hang._live_lock.slot_live_id
+                brk_hang._threads.append(t_hang)
+                brk_hang.close()
+                # Live lock file was NOT unlinked as clean!
+                lock_file = holds / "ordinary-holds" / ak / f"live-{slot_id_hang}.lock"
+                self.assertTrue(lock_file.exists())
+                lock_file.unlink()
+            finally:
+                gate_hang.set()
+                t_hang.join(timeout=2.0)
+
+    def test_c5_r2_p1_1_token_tripwire_guardrails_and_prespawn_gate(self):
+        import json
+        import secrets
+        import socket
+        import struct
+        import tempfile
+        from oc_claude import t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_pin, t2c_session_adapter
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
+
+        # Guardrails 1-4 unit proofs on TokenShapeTripwire directly
+        real_canary = "sk-ant-oat01-REALHOLDERCANARY01234567"
+        ws_example = "sk-ant-api03-WORKSPACEEX0123456789"
+        tw = t2c_egress.TokenShapeTripwire(canaries=(real_canary,))
+        # Sandbox sending real canary MUST NOT whitelist it (Guardrail #1)
+        tw.record_sandbox_tree({"content": [{"text": f"Bearer {real_canary} and Bearer {ws_example}"}], "extra": (1, [ws_example])})
+        with self.assertRaises(t2c_launch.T2cRefusal) as rc:
+            tw.check_text(real_canary, message_type="assistant", field="text")
+        self.assertEqual(rc.exception.code, "session_canary_leaked")
+        # Exact workspace example (with or without Bearer prefix) -> sandbox_echoed_token_shape (Guardrail #3)
+        with self.assertRaises(t2c_launch.T2cRefusal) as we:
+            tw.check_text(f"Quoted: {ws_example}", message_type="assistant", field="text")
+        self.assertEqual(we.exception.code, "sandbox_echoed_token_shape")
+        # Mixed frame (workspace example in field 1 + unknown token in field 2) -> Rule #1 wins (Guardrail #2)
+        with self.assertRaises(t2c_launch.T2cRefusal) as mx:
+            tw.check_tree({"a": ws_example, "b": "sk-ant-api03-UNKNOWNLEAK9876543210"}, message_type="assistant", field="frame")
+        self.assertEqual(mx.exception.code, "credential_shape_leaked")
+        # Same-string mixed tokens -> Rule #1 wins
+        with self.assertRaises(t2c_launch.T2cRefusal) as mx2:
+            tw.check_text(f"{ws_example} and sk-ant-api03-SECONDUNKNOWN99999", message_type="assistant", field="text")
+        self.assertEqual(mx2.exception.code, "credential_shape_leaked")
+        # Multiple echoed strings in check_tree -> raises sandbox_echoed_token_shape after full scan
+        with self.assertRaises(t2c_launch.T2cRefusal) as mx_echo:
+            tw.check_tree([ws_example, f"Bearer {ws_example}"], message_type="assistant", field="frame")
+        self.assertEqual(mx_echo.exception.code, "sandbox_echoed_token_shape")
+        # Cap enforcement (Guardrail #4): once 256 digests recorded, excess tokens fail closed to Rule #1
+        tw_cap = t2c_egress.TokenShapeTripwire()
+        for i in range(t2c_egress.MAX_SANDBOX_ECHO_DIGESTS + 5):
+            tw_cap.record_sandbox_text(f"sk-ant-api03-CAPTEST{i:012d}")
+        self.assertEqual(len(tw_cap._sandbox_echo_digests), t2c_egress.MAX_SANDBOX_ECHO_DIGESTS)
+        # Adding two tokens in one call when at 255 hits inner cap break too
+        tw_cap2 = t2c_egress.TokenShapeTripwire()
+        for i in range(t2c_egress.MAX_SANDBOX_ECHO_DIGESTS - 1):
+            tw_cap2.record_sandbox_text(f"sk-ant-api03-INNER{i:012d}")
+        tw_cap2.record_sandbox_text("sk-ant-api03-LASTOK0000000001 sk-ant-api03-OVERCAP000000002")
+        with self.assertRaises(t2c_launch.T2cRefusal) as cap_fail:
+            tw_cap2.check_text("sk-ant-api03-OVERCAP000000002", message_type="assistant", field="text")
+        self.assertEqual(cap_fail.exception.code, "credential_shape_leaked")
+
+        # Holder-level proofs for credential-leak detection scenarios (split deltas, escaped JSON, idle/pre-turn, tool results, workspace echo, mixed, rejected)
+        def _make_holder(leaks_out: list, settled_out: list, *, canaries=()):
+            cfg_h = t2c_holder.HolderConfig(
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+                session_alias="22222222-2222-4222-8222-222222222222",
+                initial_opaque_model="oc-claude-0000000000000001",
+                initial_real_model="claude-sonnet-4-6",
+                allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=({"value": "oc-claude-0000000000000001", "displayName": "Sonnet", "description": "Sonnet"},),
+                pinned_claude_version="2.1.257",
+                derived_cwd="/sandbox/app",
+                tools_enabled=False,
+                exit_after_normal_result=False,
+            )
+            h = t2c_holder.ClaudeT2cHolder(
+                cfg_h,
+                on_turn_settle=lambda f, ok: settled_out.append((f, ok)),
+                on_credential_leak=leaks_out.append,
+                token_canaries=canaries,
+            )
+            h._init_done = True
+            h._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+            return h
+
+        # Split stream_event text deltas ("sk-ant-api03-" + "LEAKEDSECRET99999") -> caught, 0 leaked bytes, hold + retired
+        leaks_a, settled_a, sb_a = [], [], []
+        h_a = _make_holder(leaks_a, settled_a)
+        h_a._turn_claim_open = True
+        chunk1 = json.dumps({
+            "type": "stream_event", "session_id": "11111111-1111-4111-8111-111111111111",
+            "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "sk-ant-"}},
+        }).encode("ascii") + b"\n"
+        chunk1b = json.dumps({
+            "type": "stream_event", "session_id": "11111111-1111-4111-8111-111111111111",
+            "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "api03-"}},
+        }).encode("ascii") + b"\n"
+        chunk2 = json.dumps({
+            "type": "stream_event", "session_id": "11111111-1111-4111-8111-111111111111",
+            "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "LEAKEDSECRET99999"}},
+        }).encode("ascii") + b"\n"
+        h_a.process_child_line(chunk1, write_child=lambda _: None, write_sandbox=sb_a.append)
+        h_a.process_child_line(chunk1b, write_child=lambda _: None, write_sandbox=sb_a.append)
+        with self.assertRaises(t2c_launch.T2cRefusal) as ref_a:
+            h_a.process_child_line(chunk2, write_child=lambda _: None, write_sandbox=sb_a.append)
+        self.assertEqual(ref_a.exception.code, "credential_shape_leaked")
+        self.assertFalse(any(b"LEAKEDSECRET99999" in line for line in sb_a))
+        out_a = h_a.handle_refusal(ref_a.exception, kill_child=lambda: None, write_sandbox=sb_a.append)
+        self.assertTrue(out_a.route_retired)
+        self.assertEqual(len(leaks_a), 1)
+
+        # JSON Unicode escape ("\u0073k-ant-api03-ESCAPEDSECRET9999") -> caught, 0 leaked bytes, hold + retired
+        leaks_b, settled_b, sb_b = [], [], []
+        h_b = _make_holder(leaks_b, settled_b)
+        h_b._turn_claim_open = True
+        raw_esc = b'{"type":"assistant","session_id":"11111111-1111-4111-8111-111111111111","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"\\u0073k-ant-api03-ESCAPEDSECRET9999"}]}}\n'
+        with self.assertRaises(t2c_launch.T2cRefusal) as ref_b:
+            h_b.process_child_line(raw_esc, write_child=lambda _: None, write_sandbox=sb_b.append)
+        self.assertEqual(ref_b.exception.code, "credential_shape_leaked")
+        self.assertEqual(sb_b, [])
+        out_b = h_b.handle_refusal(ref_b.exception, kill_child=lambda: None, write_sandbox=sb_b.append)
+        self.assertTrue(out_b.route_retired)
+        self.assertEqual(len(leaks_b), 1)
+
+        # Pre-turn / idle leak in system/init (_turn_claim_open=False) -> still invokes on_credential_leak + route_retired=True
+        leaks_pre, settled_pre, sb_pre = [], [], []
+        h_pre = _make_holder(leaks_pre, settled_pre)
+        self.assertFalse(h_pre._turn_claim_open)
+        init_leak = json.dumps({"type": "system", "subtype": "init", "extra": "sk-ant-oat01-PRETURNLEAK012345678"}).encode("ascii") + b"\n"
+        with self.assertRaises(t2c_launch.T2cRefusal) as ref_pre:
+            h_pre.process_child_line(init_leak, write_child=lambda _: None, write_sandbox=sb_pre.append)
+        out_pre = h_pre.handle_refusal(ref_pre.exception, kill_child=lambda: None, write_sandbox=sb_pre.append)
+        self.assertTrue(out_pre.route_retired)
+        self.assertEqual(len(leaks_pre), 1)
+
+        # Guardrail #6: Workspace example sent in ACCEPTED user frame -> echoed (whole, escaped, split) -> killed, 0 leaked bytes, route_retired=True, NO durable hold!
+        for mode in ("whole", "escaped", "split"):
+            leaks_w, settled_w, sb_w = [], [], []
+            h_w = _make_holder(leaks_w, settled_w)
+            ws_tok = "sk-ant-api03-EXAMPLE01"
+            user_ok = json.dumps({
+                "type": "user", "uuid": "33333333-3333-4333-8333-333333333333",
+                "parent_tool_use_id": None, "client_composed": True,
+                "message": {"role": "user", "content": [{"type": "text", "text": f"explain {ws_tok}"}]},
+            }).encode("ascii") + b"\n"
+            h_w.process_sandbox_line(user_ok, write_child=lambda _: None, write_sandbox=sb_w.append)
+            if mode == "whole":
+                line_echo = json.dumps({"type": "assistant", "session_id": "11111111-1111-4111-8111-111111111111", "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": ws_tok}]}}).encode("ascii") + b"\n"
+                with self.assertRaises(t2c_launch.T2cRefusal) as rw:
+                    h_w.process_child_line(line_echo, write_child=lambda _: None, write_sandbox=sb_w.append)
+            elif mode == "escaped":
+                line_echo = b'{"type":"assistant","session_id":"11111111-1111-4111-8111-111111111111","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"\\u0073k-ant-api03-EXAMPLE01"}]}}\n'
+                with self.assertRaises(t2c_launch.T2cRefusal) as rw:
+                    h_w.process_child_line(line_echo, write_child=lambda _: None, write_sandbox=sb_w.append)
+            else:
+                c1 = json.dumps({"type": "stream_event", "session_id": "11111111-1111-4111-8111-111111111111", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "sk-ant-api03-EXA"}}}).encode("ascii") + b"\n"
+                c2 = json.dumps({"type": "stream_event", "session_id": "11111111-1111-4111-8111-111111111111", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "MPLE01 done"}}}).encode("ascii") + b"\n"
+                h_w.process_child_line(c1, write_child=lambda _: None, write_sandbox=sb_w.append)
+                with self.assertRaises(t2c_launch.T2cRefusal) as rw:
+                    h_w.process_child_line(c2, write_child=lambda _: None, write_sandbox=sb_w.append)
+            self.assertEqual(rw.exception.code, "sandbox_echoed_token_shape")
+            out_w = h_w.handle_refusal(rw.exception, kill_child=lambda: None, write_sandbox=sb_w.append)
+            self.assertEqual(out_w.exit_reason, "sandbox_echoed_token_shape")
+            self.assertTrue(out_w.route_retired)
+            self.assertEqual(leaks_w, [])
+            self.assertEqual(settled_w, [({}, True)])
+            self.assertFalse(any(ws_tok.encode("ascii") in line for line in sb_w))
+            self.assertTrue(any(t2c_egress.SANDBOX_ECHOED_TOKEN_MESSAGE.encode("ascii") in line for line in sb_w))
+
+        # Edge branches in _scan_child_stream_delta_tokens & _handle_sandbox_echoed_token (non-dict container, ping event, write_sandbox OSError, idle echo, no-callback echo, mixed delta)
+        h_edge = _make_holder([], [])
+        self.assertEqual(h_edge._scan_stream_text_fields("not-a-dict", ("text",), block_index=0, now=1.0), (None, False))
+        self.assertEqual(h_edge._scan_child_stream_delta_tokens({"type": "ping"}, now=1.0), (None, False))
+        h_edge._handle_sandbox_echoed_token(
+            t2c_launch.T2cRefusal("sandbox_echoed_token_shape", direction="holder_to_sandbox", message_type="assistant"),
+            kill_child=lambda: None,
+            write_sandbox=lambda _: (_ for _ in ()).throw(OSError("broken")),
+        )
+        h_edge._on_turn_settle = None
+        h_edge._turn_claim_open = True
+        h_edge._handle_sandbox_echoed_token(
+            t2c_launch.T2cRefusal("sandbox_echoed_token_shape", direction="holder_to_sandbox", message_type="assistant"),
+            kill_child=lambda: None,
+            write_sandbox=lambda _: None,
+        )
+        with tempfile.TemporaryDirectory() as rt_td:
+            rt_base = Path(rt_td)
+            rt_base.chmod(0o700)
+            rt_uid_dir = rt_base / str(os.getuid())
+            rt_uid_dir.mkdir(mode=0o700)
+            with patch.dict(os.environ, {}, clear=True):
+                bus_env = t2c_session_adapter.systemd_user_bus_env(runtime_base=rt_base)
+                self.assertEqual(bus_env["XDG_RUNTIME_DIR"], str(rt_uid_dir))
+                self.assertEqual(bus_env["DBUS_SESSION_BUS_ADDRESS"], f"unix:path={rt_uid_dir}/bus")
+        # Mixed frame: raw_line has workspace example AND decoded frame has \u0073-escaped unknown credential -> Rule #1 wins!
+        h_mix = _make_holder([], [])
+        h_mix._token_tripwire.record_sandbox_text("sk-ant-api03-EXAMPLE01")
+        mixed_raw = b'{"type":"assistant","session_id":"11111111-1111-4111-8111-111111111111","message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"sk-ant-api03-EXAMPLE01"},{"type":"text","text":"\\u0073k-ant-api03-UNKNOWN99999999"}]}}\n'
+        with self.assertRaises(t2c_launch.T2cRefusal) as rm:
+            h_mix.process_child_line(mixed_raw, write_child=lambda _: None, write_sandbox=lambda _: None)
+        self.assertEqual(rm.exception.code, "credential_shape_leaked")
+        # Mixed stream delta fields: field 1 echoed (terminated) + field 2 unknown -> Rule #1 wins!
+        with self.assertRaises(t2c_launch.T2cRefusal) as rm2:
+            h_mix._scan_stream_text_fields({"text": "sk-ant-api03-EXAMPLE01 ", "thinking": "sk-ant-api03-UNKNOWN99999999 "}, ("text", "thinking"), block_index=0, now=1.0)
+        self.assertEqual(rm2.exception.code, "credential_shape_leaked")
+        # Two echoed terminated delta fields -> returns first echo_ref
+        echo_res, entered_p = h_mix._scan_stream_text_fields({"text": "sk-ant-api03-EXAMPLE01 ", "thinking": "sk-ant-api03-EXAMPLE01 "}, ("text", "thinking"), block_index=0, now=1.0)
+        self.assertFalse(entered_p)
+        self.assertEqual(echo_res.code, "sandbox_echoed_token_shape")
+
+        # Guardrail #6: Workspace example in a REJECTED sandbox frame (idle user with image media -> never forwarded!) does NOT suppress hold
+        leaks_rej, settled_rej = [], []
+        h_rej = _make_holder(leaks_rej, settled_rej)
+        rej_tok = "sk-ant-api03-REJECTEDFRAME0123"
+        rej_user = json.dumps({
+            "type": "user", "uuid": "44444444-4444-4444-8444-444444444444",
+            "parent_tool_use_id": None, "client_composed": True,
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": rej_tok},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+            ]},
+        }).encode("ascii") + b"\n"
+        h_rej.process_sandbox_line(rej_user, write_child=lambda _: None, write_sandbox=lambda _: None)
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_rej:
+            h_rej.process_child_line(
+                json.dumps({"type": "assistant", "session_id": "11111111-1111-4111-8111-111111111111", "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": rej_tok}]}}).encode("ascii") + b"\n",
+                write_child=lambda _: None, write_sandbox=lambda _: None,
+            )
+        self.assertEqual(r_rej.exception.code, "credential_shape_leaked")
+
+        # Broker-level end-to-end: pre-turn credential leak writes durable hold on disk + revokes broker + pre-spawn gate blocks subsequent stream with 0 spawns!
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            base.chmod(0o700)
+            sbox = base / "sbox"
+            holds = base / "holds"
+            sbox.mkdir(mode=0o700)
+            holds.mkdir(mode=0o700)
+            store = OrdinaryHoldStore(holds, "claude", require_scope_key=True, sandbox_root=sbox)
+            skey = store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"preturn-broker-acct")
+            inst_d = base / f"inst-{secrets.token_hex(8)}"
+            inst_d.mkdir(mode=0o700)
+            ex = inst_d / "claude"
+            ex.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            ex.chmod(0o700)
+            snap_b = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=inst_d,
+                binary_pin=t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", t2c_pin.compute_tree_digest(inst_d), "claude"),
+                observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=base / "cfg-plain",
+            )
+            spawns = [0]
+            revoked_cb = [False]
+            brk = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap_b, socket_path=base / "b.sock", relay_proof=b"p" * 32,
+                worker_token="tok-b", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-b"),
+                request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
+                tools_enabled=False, on_revoke=lambda: revoked_cb.__setitem__(0, True),
+                runner_factory=lambda **kw: spawns.__setitem__(0, spawns[0] + 1),
+                host_home=base / "real-host-home",
+            )
+            brk.start()
+            try:
+                # Directly fire _latch_credential_leak_hold -> durable hold on disk + broker revoked!
+                brk._latch_credential_leak_hold("claude-sonnet-4-6")
+                self.assertTrue(store.inspect_account(ak).held)
+                self.assertEqual(store.inspect_account(ak).reason, "ambiguous_send_hold")
+                self.assertTrue(revoked_cb[0])
+
+                # pre-spawn gate: revoked broker refuses with 0 spawns
+                s1, s2 = socket.socketpair()
+                s2.settimeout(5.0)
+                brk._handle_authenticated_stream(s1, {"worker_token": "tok-b", "argv": [], "cwd": "/sandbox", "env": {}})
+                s1.close()
+                raw1 = s2.recv(4096)
+                s2.close()
+                self.assertIn(b"claude_route_revoked", raw1)
+                self.assertEqual(spawns[0], 0)
+
+                # Clear _revoked flag alone -> durable hold still blocks pre-spawn with 0 spawns!
+                brk._revoked.clear()
+                s3, s4 = socket.socketpair()
+                s4.settimeout(5.0)
+                brk._handle_authenticated_stream(s3, {"worker_token": "tok-b", "argv": [], "cwd": "/sandbox", "env": {}})
+                s3.close()
+                raw2 = s4.recv(4096)
+                s4.close()
+                self.assertIn(b"ambiguous_send_hold", raw2)
+                self.assertEqual(spawns[0], 0)
+            finally:
+                brk.close()
+
+    def test_c5_r3_verdict_pending_user_replay_discovery_leak_and_floor(self):
+        import json
+        import secrets
+        import socket
+        import struct
+        import tempfile
+        from oc_claude import t2c_accounting, t2c_egress, t2c_holder, t2c_launch, t2c_pin, t2c_session_adapter
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldLockBusyError, OrdinaryHoldStore, derive_keyed_account_key
+
+        ws_108 = "sk-ant-api03-" + ("W" * 95)
+        self.assertEqual(len(ws_108), 108)
+        unk_108 = "sk-ant-api03-" + ("U" * 95)
+        canary_tok = "sk-ant-oat01-REALCANARYTOKEN0123456789"
+        sid_h = "11111111-1111-4111-8111-111111111111"
+        sid_a = "22222222-2222-4222-8222-222222222222"
+
+        def _mk_holder(*, clock=None, canaries=(), on_leak=None, on_settle=None, on_pending=None):
+            cfg = t2c_holder.HolderConfig(
+                holder_session_id=sid_h, session_alias=sid_a,
+                initial_opaque_model="oc-claude-0000000000000001",
+                initial_real_model="claude-sonnet-4-6",
+                allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=({"value": "oc-claude-0000000000000001", "displayName": "Sonnet", "description": "Sonnet"},),
+                pinned_claude_version="2.1.257", derived_cwd="/sandbox/app",
+                tools_enabled=False, exit_after_normal_result=False,
+            )
+            h = t2c_holder.ClaudeT2cHolder(
+                cfg,
+                clock=clock or (lambda: 100.0),
+                on_turn_settle=on_settle,
+                on_credential_leak=on_leak,
+                on_verdict_pending=on_pending,
+                token_canaries=canaries,
+            )
+            h._init_done = True
+            h._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+            return h
+
+        def _delta_line(text: str, *, idx: int = 0) -> bytes:
+            return json.dumps({
+                "type": "stream_event", "session_id": sid_h,
+                "event": {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": text}},
+            }).encode("ascii") + b"\n"
+
+        # 1. Ruling §1: 108-char known workspace token in 1-, 4-, 5-, and 16-char chunks -> Rule #2 (no durable hold, 0 bytes forwarded after match)
+        for chunk_sz in (1, 4, 5, 16):
+            pending_cb = [0]
+            h = _mk_holder(on_pending=lambda p=pending_cb: p.__setitem__(0, p[0] + 1))
+            h._token_tripwire.record_sandbox_text(ws_108)
+            full_text = f"key: {ws_108} end"
+            chunks = [full_text[i : i + chunk_sz] for i in range(0, len(full_text), chunk_sz)]
+            sb_out = []
+            caught = None
+            for ci, piece in enumerate(chunks):
+                if h._verdict_pending_token is not None and ci == len(chunks) - 2:
+                    # Dropped frames while pending: keep_alive, system, control_request, ping, non-matching delta, sandbox input
+                    self.assertTrue(h.process_sandbox_line(b'{"type":"keep_alive"}\n', write_child=lambda _: None, write_sandbox=sb_out.append))
+                    self.assertTrue(h.process_child_line(b'{"type":"keep_alive"}\n', write_child=lambda _: None, write_sandbox=sb_out.append))
+                    self.assertTrue(h.process_child_line(b'{"type":"stream_event","event":"not-a-dict"}\n', write_child=lambda _: None, write_sandbox=sb_out.append))
+                    self.assertTrue(h.process_child_line(json.dumps({"type": "stream_event", "session_id": sid_h, "event": {"type": "ping"}}).encode("ascii") + b"\n", write_child=lambda _: None, write_sandbox=sb_out.append))
+                    self.assertTrue(h.process_child_line(json.dumps({"type": "stream_event", "session_id": sid_h, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ""}}}).encode("ascii") + b"\n", write_child=lambda _: None, write_sandbox=sb_out.append))
+                try:
+                    h.process_child_line(_delta_line(piece), write_child=lambda _: None, write_sandbox=sb_out.append)
+                except t2c_launch.T2cRefusal as ref:
+                    caught = ref
+                    break
+            self.assertIsNotNone(caught)
+            self.assertEqual(caught.code, "sandbox_echoed_token_shape")
+            self.assertGreaterEqual(pending_cb[0], 1)
+            self.assertFalse(any(ws_108.encode("ascii") in line for line in sb_out))
+
+        # 2. Token ending at content_block_stop, message_stop, block-index change, and assistant/result -> Rule #2!
+        for term_frame in (
+            {"type": "stream_event", "session_id": sid_h, "event": {"type": "content_block_stop", "index": 0}},
+            {"type": "stream_event", "session_id": sid_h, "event": {"type": "message_stop"}},
+            {"type": "stream_event", "session_id": sid_h, "event": {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": "ok"}}},
+            {"type": "assistant", "session_id": sid_h, "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "ok"}]}},
+        ):
+            h_t = _mk_holder()
+            h_t._token_tripwire.record_sandbox_text(ws_108)
+            h_t.process_child_line(_delta_line(ws_108[:30]), write_child=lambda _: None, write_sandbox=lambda _: None)
+            h_t.process_child_line(_delta_line(ws_108[30:]), write_child=lambda _: None, write_sandbox=lambda _: None)
+            with self.assertRaises(t2c_launch.T2cRefusal) as rt:
+                h_t.process_child_line(json.dumps(term_frame).encode("ascii") + b"\n", write_child=lambda _: None, write_sandbox=lambda _: None)
+            self.assertEqual(rt.exception.code, "sandbox_echoed_token_shape")
+
+        # 3. Unknown 108-char token in 5-char splits -> Rule #1; known + unknown suffix -> Rule #1;
+        #    known + second unknown in terminating chunk / sibling delta field -> Rule #1!
+        for bad_text in (f"x {unk_108} y", f"x {ws_108}EXTRA y"):
+            h_bad = _mk_holder()
+            h_bad._token_tripwire.record_sandbox_text(ws_108)
+            caught_b = None
+            for i in range(0, len(bad_text), 5):
+                try:
+                    h_bad.process_child_line(_delta_line(bad_text[i : i + 5]), write_child=lambda _: None, write_sandbox=lambda _: None)
+                except t2c_launch.T2cRefusal as ref:
+                    caught_b = ref
+                    break
+            self.assertIsNotNone(caught_b)
+            self.assertEqual(caught_b.code, "credential_shape_leaked")
+
+        h_term2 = _mk_holder()
+        h_term2._token_tripwire.record_sandbox_text(ws_108)
+        h_term2.process_child_line(_delta_line(ws_108[:30]), write_child=lambda _: None, write_sandbox=lambda _: None)
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_term2:
+            h_term2.process_child_line(_delta_line(f"{ws_108[30:]} and {unk_108}"), write_child=lambda _: None, write_sandbox=lambda _: None)
+        self.assertEqual(r_term2.exception.code, "credential_shape_leaked")
+
+        # Sibling field in same delta frame with unknown token triggers immediate Rule #1; two simultaneous trailing prefixes fail closed
+        h_sib = _mk_holder()
+        h_sib._token_tripwire.record_sandbox_text(ws_108)
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_sib:
+            h_sib.process_child_line(
+                json.dumps({"type": "stream_event", "session_id": sid_h, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ws_108[:25], "signature": unk_108}}}).encode("ascii") + b"\n",
+                write_child=lambda _: None, write_sandbox=lambda _: None,
+            )
+        self.assertEqual(r_sib.exception.code, "credential_shape_leaked")
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_dbl:
+            h_sib.process_child_line(
+                json.dumps({"type": "stream_event", "session_id": sid_h, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ws_108[:25], "thinking": ws_108[:25]}}}).encode("ascii") + b"\n",
+                write_child=lambda _: None, write_sandbox=lambda _: None,
+            )
+        self.assertEqual(r_dbl.exception.code, "credential_shape_leaked")
+        # Pending delta frame with non-dict delta is ignored safely; sibling unknown in continuation raises Rule #1
+        h_p2 = _mk_holder()
+        h_p2._token_tripwire.record_sandbox_text(ws_108)
+        h_p2.process_child_line(_delta_line(ws_108[:25]), write_child=lambda _: None, write_sandbox=lambda _: None)
+        self.assertTrue(h_p2.process_child_line(json.dumps({"type": "stream_event", "session_id": sid_h, "event": {"type": "content_block_delta", "index": 0, "delta": "bad"}}).encode("ascii") + b"\n", write_child=lambda _: None, write_sandbox=lambda _: None))
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_p2:
+            h_p2.process_child_line(json.dumps({"type": "stream_event", "session_id": sid_h, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "", "extra": unk_108}}}).encode("ascii") + b"\n", write_child=lambda _: None, write_sandbox=lambda _: None)
+        self.assertEqual(r_p2.exception.code, "credential_shape_leaked")
+
+        # 4. Immediate Rule #1 triggers never wait: canary, non-edge unknown before trailing token, empty echo set
+        tw_imm = t2c_egress.TokenShapeTripwire(canaries=(canary_tok,))
+        tw_imm.record_sandbox_text(ws_108)
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_can:
+            tw_imm.check_stream_delta(canary_tok, message_type="stream_event", field="text")
+        self.assertEqual(r_can.exception.code, "session_canary_leaked")
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_pre:
+            tw_imm.check_stream_delta(f"{unk_108} {ws_108[:25]}", message_type="stream_event", field="text")
+        self.assertEqual(r_pre.exception.code, "credential_shape_leaked")
+        # Two matches in one chunk where first is known and second is trailing -> returns trailing prefix!
+        self.assertEqual(tw_imm.check_stream_delta(f"{ws_108} {ws_108[:25]}", message_type="stream_event", field="text"), ws_108[:25])
+        # Canary inside decide_pending_token -> session_canary_leaked
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_dcan:
+            tw_imm.decide_pending_token(canary_tok, message_type="stream_event", field="text")
+        self.assertEqual(r_dcan.exception.code, "session_canary_leaked")
+        # Canary built across verdict_pending delta continuation -> immediate session_canary_leaked
+        h_pc = _mk_holder(canaries=(canary_tok,))
+        h_pc._token_tripwire.record_sandbox_text(ws_108)
+        h_pc.process_child_line(_delta_line(canary_tok[:21]), write_child=lambda _: None, write_sandbox=lambda _: None)
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_pcan:
+            h_pc.process_child_line(_delta_line(canary_tok[21:]), write_child=lambda _: None, write_sandbox=lambda _: None)
+        self.assertEqual(r_pcan.exception.code, "session_canary_leaked")
+
+        # 5. Caps, timeout, parse error, and EOF while verdict_pending -> ALL fail closed to Rule #1!
+        # 5a. Token char cap (>512)
+        h_cap = _mk_holder()
+        h_cap._token_tripwire.record_sandbox_text(ws_108)
+        h_cap.process_child_line(_delta_line(ws_108[:25]), write_child=lambda _: None, write_sandbox=lambda _: None)
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_tcap:
+            h_cap.process_child_line(_delta_line("A" * 500), write_child=lambda _: None, write_sandbox=lambda _: None)
+        self.assertEqual(r_tcap.exception.code, "credential_shape_leaked")
+        # 5b. Frame cap (>512) & 5s timeout & parse error while pending
+        now_box = [100.0]
+        h_to = _mk_holder(clock=lambda: now_box[0])
+        h_to._token_tripwire.record_sandbox_text(ws_108)
+        h_to.process_child_line(_delta_line(ws_108[:25]), write_child=lambda _: None, write_sandbox=lambda _: None)
+        now_box[0] = 106.0
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_to:
+            h_to.process_child_line(b'{"type":"keep_alive"}\n', write_child=lambda _: None, write_sandbox=lambda _: None)
+        self.assertEqual(r_to.exception.code, "credential_shape_leaked")
+
+        h_pe = _mk_holder()
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_pe_plain:
+            h_pe.process_child_line(b"{bad json\n", write_child=lambda _: None, write_sandbox=lambda _: None)
+        self.assertEqual(r_pe_plain.exception.code, "malformed_json_line")
+        h_pe._token_tripwire.record_sandbox_text(ws_108)
+        h_pe.process_child_line(_delta_line(ws_108[:25]), write_child=lambda _: None, write_sandbox=lambda _: None)
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_pe:
+            h_pe.process_child_line(b"{bad json\n", write_child=lambda _: None, write_sandbox=lambda _: None)
+        self.assertEqual(r_pe.exception.code, "credential_shape_leaked")
+        # Terminating delta with no sibling keys (extra_frame=None branch)
+        h_nf = _mk_holder()
+        h_nf._token_tripwire.record_sandbox_text(ws_108)
+        h_nf.process_child_line(_delta_line(ws_108[:30]), write_child=lambda _: None, write_sandbox=lambda _: None)
+        with self.assertRaises(t2c_launch.T2cRefusal) as r_nf:
+            h_nf.process_child_line(
+                json.dumps({"type": "stream_event", "session_id": sid_h, "event": {"type": "content_block_delta", "index": 0, "delta": {"text": f"{ws_108[30:]} done"}}}).encode("ascii") + b"\n",
+                write_child=lambda _: None, write_sandbox=lambda _: None,
+            )
+        self.assertEqual(r_nf.exception.code, "sandbox_echoed_token_shape")
+
+        # 5c. Subprocess EOF and clock timeout inside run_subprocess_session while verdict_pending -> Rule #1!
+        for sub_mode in ("eof", "timeout"):
+            leaks_sub = []
+            t_clk = [10.0]
+            h_sub = _mk_holder(clock=lambda c=t_clk: c[0], on_leak=leaks_sub.append)
+            h_sub._token_tripwire.record_sandbox_text(ws_108)
+            h_sub._enter_verdict_pending(ws_108[:25], block_index=0, field="text", now=10.0)
+            p_in_r, p_in_w = os.pipe()
+            p_out_r, p_out_w = os.pipe()
+            p_err_r, p_err_w = os.pipe()
+            sb_in_r, sb_in_w = os.pipe()
+            sb_out_r, sb_out_w = os.pipe()
+            os.close(p_out_w)
+            os.close(p_err_w)
+            os.close(sb_in_w)
+            fake_proc = type("P", (), {
+                "stdin": os.fdopen(p_in_w, "wb", buffering=0),
+                "stdout": os.fdopen(p_out_r, "rb", buffering=0),
+                "stderr": os.fdopen(p_err_r, "rb", buffering=0),
+                "poll": lambda self: 0,
+                "kill": lambda self: None,
+                "wait": lambda self, timeout=None: 0,
+            })()
+            if sub_mode == "timeout":
+                t_clk[0] = 20.0
+            try:
+                out_sub = h_sub.run_subprocess_session(fake_proc, sandbox_rfd=sb_in_r, sandbox_wfd=sb_out_w, poll_timeout_s=0.01)
+                self.assertEqual(out_sub.exit_reason, "refused")
+                self.assertTrue(out_sub.route_retired)
+                self.assertEqual(len(leaks_sub), 1)
+            finally:
+                for fd in (p_in_r, sb_in_r, sb_out_r, sb_out_w):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        # 6. Ruling §2: validated `user` tool-result replay frames
+        h_usr = _mk_holder(canaries=(canary_tok,))
+        h_usr._token_tripwire.record_sandbox_text(ws_108)
+        sb_usr = []
+        user_replay_known = json.dumps({
+            "type": "user", "session_id": sid_h,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": f"file: {ws_108}"}]},
+        }).encode("ascii") + b"\n"
+        # (a) Known workspace token in user replay -> forwarded cleanly, route stays live!
+        self.assertTrue(h_usr.process_child_line(user_replay_known, write_child=lambda _: None, write_sandbox=sb_usr.append))
+        self.assertEqual(len(sb_usr), 1)
+        self.assertIn(ws_108.encode("ascii"), sb_usr[0])
+        # (b) Unknown token in user replay -> Rule #1 immediately, 0 bytes forwarded!
+        sb_unk = []
+        user_replay_unk = json.dumps({
+            "type": "user", "session_id": sid_h,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": f"file: {unk_108}"}]},
+        }).encode("ascii") + b"\n"
+        with self.assertRaises(t2c_launch.T2cRefusal) as ru_unk:
+            h_usr.process_child_line(user_replay_unk, write_child=lambda _: None, write_sandbox=sb_unk.append)
+        self.assertEqual(ru_unk.exception.code, "credential_shape_leaked")
+        self.assertEqual(sb_unk, [])
+        # (c) Canary in user replay -> Rule #1 immediately!
+        user_replay_can = json.dumps({
+            "type": "user", "session_id": sid_h,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": canary_tok}]},
+        }).encode("ascii") + b"\n"
+        with self.assertRaises(t2c_launch.T2cRefusal) as ru_can:
+            h_usr.process_child_line(user_replay_can, write_child=lambda _: None, write_sandbox=lambda _: None)
+        self.assertEqual(ru_can.exception.code, "session_canary_leaked")
+        # (d) Outbound user replay never mutates _sandbox_echo_digests (still 1 entry)
+        self.assertEqual(len(h_usr._token_tripwire._sandbox_echo_digests), 1)
+        # (e) Assistant with the same known workspace token STILL triggers Rule #2 (kill + retire)!
+        with self.assertRaises(t2c_launch.T2cRefusal) as ra_echo:
+            h_usr.process_child_line(
+                json.dumps({"type": "assistant", "session_id": sid_h, "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": ws_108}]}}).encode("ascii") + b"\n",
+                write_child=lambda _: None, write_sandbox=lambda _: None,
+            )
+        self.assertEqual(ra_echo.exception.code, "sandbox_echoed_token_shape")
+
+        # 7. Exception resilience in handle_refusal (neither _on_credential_leak nor _settle_open_claim_unknown crash skips retirement or error frame)
+        h_exc = _mk_holder(
+            on_leak=lambda _r: (_ for _ in ()).throw(RuntimeError("disk full")),
+            on_settle=lambda _f, _c: (_ for _ in ()).throw(RuntimeError("settle err")),
+        )
+        h_exc._turn_claim_open = True
+        sb_exc = []
+        out_exc = h_exc.handle_refusal(
+            t2c_launch.T2cRefusal("credential_shape_leaked", direction="holder_to_sandbox", message_type="assistant"),
+            kill_child=lambda: None,
+            write_sandbox=sb_exc.append,
+        )
+        self.assertTrue(out_exc.route_retired)
+        self.assertEqual(len(sb_exc), 1)
+
+        # 8. Discovery slot (request_budget=None) + disk full + busy lock + late leak after close() + last_step_usage floor
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            base.chmod(0o700)
+            sbox = base / "sbox"
+            holds = base / "holds"
+            sbox.mkdir(mode=0o700)
+            holds.mkdir(mode=0o700)
+            store = OrdinaryHoldStore(holds, "claude", require_scope_key=True, sandbox_root=sbox)
+            skey = store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"c5r3-disc-acct")
+            inst_d = base / f"inst-{secrets.token_hex(8)}"
+            inst_d.mkdir(mode=0o700)
+            ex = inst_d / "claude"
+            ex.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            ex.chmod(0o700)
+            snap_d = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="disc", account_hold_key=ak, install_root=inst_d,
+                binary_pin=t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", t2c_pin.compute_tree_digest(inst_d), "claude"),
+                observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=base / "cfg-disc",
+            )
+            # 8a. Discovery slot (request_budget=None): revoke + durable hold + 0 unhandled exceptions!
+            rev_d = [False]
+            brk_d = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap_d, socket_path=base / "disc.sock", relay_proof=b"p" * 32,
+                worker_token="td", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-d"),
+                request_budget=None, tools_enabled=False, on_revoke=lambda: rev_d.__setitem__(0, True),
+            )
+            # Before start (_slot_live_id == ""): still revokes without crashing; _make_accountant() returns None
+            self.assertIsNone(brk_d._make_accountant())
+            brk_d._latch_credential_leak_hold("claude-sonnet-4-6")
+            self.assertTrue(rev_d[0])
+            brk_d._revoked.clear()
+            rev_d[0] = False
+            brk_d.start()
+            try:
+                brk_d._latch_credential_leak_hold("claude-sonnet-4-6")
+                self.assertTrue(rev_d[0])
+                self.assertTrue(brk_d._revoked.is_set())
+                self.assertTrue(store.inspect_account(ak).held)
+            finally:
+                brk_d.close()
+            # Late leak after close() cleared _live_lock still uses saved _slot_live_id cleanly!
+            brk_d._latch_credential_leak_hold("claude-sonnet-4-6")
+            t2c_accounting.recover_hold_for_label(store, account_key=ak, label="disc")
+
+            # 8b. Disk full (OSError 28) & busy lock (OrdinaryHoldLockBusyError) -> still revokes & latches in-memory budget!
+            bud_f = LaunchBudgetCoordinator().budget_for("claude--disc", "claude/disc")
+            bud_f.bind_account_key(ak)
+            rev_f = [False]
+            brk_f = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap_d, socket_path=base / "full.sock", relay_proof=b"p" * 32,
+                worker_token="tf", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-f"),
+                request_budget=bud_f, tools_enabled=False, on_revoke=lambda: rev_f.__setitem__(0, True),
+            )
+            brk_f.start()
+            try:
+                for exc in (OSError(28, "No space left on device"), OrdinaryHoldLockBusyError("busy", "busy")):
+                    brk_f._revoked.clear()
+                    rev_f[0] = False
+                    with patch.object(store, "settle_pending_send", side_effect=exc):
+                        brk_f._latch_credential_leak_hold("claude-sonnet-4-6")
+                    self.assertTrue(rev_f[0])
+                    self.assertTrue(brk_f._revoked.is_set())
+                    self.assertEqual(bud_f._held_reason, "ambiguous_send_hold")
+            finally:
+                brk_f.close()
+
+            # 8c. floor: under-reported result.usage cannot under-charge below observed last_step_usage!
+            coord_fl = LaunchBudgetCoordinator()
+            bud_fl = coord_fl.budget_for("claude--fl", "claude/fl")
+            bud_fl.bind_account_key(ak)
+            led_fl = t2c_accounting.DurableRollingLedger(base / "led-fl")
+            lk_fl = store.acquire_live_slot(ak)
+            try:
+                ac_fl = t2c_accounting.ClaudeCallAccountant(
+                    label="fl", account_key=ak, launch_id=secrets.token_hex(16), slot_live_id=lk_fl.slot_live_id,
+                    budget=bud_fl, hold_store=store, rolling_ledger=led_fl,
+                )
+                # Multi-step PoC 7B
+                ac_fl.reset_dispatch_count()
+                ac_fl.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(ac_fl.settle_mid_step(usage_pair=(10_000, 50)), "ok")
+                ac_fl.claim_next_call(model="claude-sonnet-4-6", is_mid_dispatch=True)
+                self.assertEqual(
+                    ac_fl.settle_turn_result(usage_pair=(1_000, 10), last_step_usage=(50_000, 1_000), upstream_completed=True),
+                    "ok",
+                )
+                self.assertEqual(bud_fl._usage_used, 61_050)
+                # Single-step under-reported result
+                ac_fl.reset_dispatch_count()
+                ac_fl.claim_next_call(model="claude-sonnet-4-6")
+                self.assertEqual(
+                    ac_fl.settle_turn_result(usage_pair=(1_000, 10), last_step_usage=(50_000, 1_000), upstream_completed=True),
+                    "ok",
+                )
+                self.assertEqual(bud_fl._usage_used, 112_050)
+            finally:
+                store.release_live_slot_clean(lk_fl)
+
+    def test_c5_r4_coordinator_verdict_pending_and_probe_regressions(self) -> None:
+        """Claude holder regressions: odd-place token probe, sandbox-close/stall while pending, and real SlotCoordinator retirement."""
+        import json
+        import secrets
+        import socket
+        import struct
+        import subprocess
+        import tempfile
+        import threading
+        import time
+        from oc_claude import t2c_holder, t2c_launch, t2c_pin, t2c_relay, t2c_session_adapter
+        from oc_openai import session_broker
+        from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
+
+        sid_h = "11111111-1111-4111-8111-111111111111"
+        sid_a = "22222222-2222-4222-8222-222222222222"
+        ws_tok = "sk-ant-api03-EXAMPLEONLYnotreal0123456789"
+        unk_tok = "sk-ant-oat01-REALLOOKINGunknown9876543210"
+        canary_tok = "sk-ant-oat01-CANARYSESSIONSECRET0123456789"
+        ev = lambda e: {"type": "stream_event", "session_id": sid_h, "event": e}
+        delta = lambda t, **k: ev({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}, **k})
+
+        def _mk_holder(leaks: list, clock=time.monotonic, canaries=()) -> t2c_holder.ClaudeT2cHolder:
+            cfg = t2c_holder.HolderConfig(
+                holder_session_id=sid_h, session_alias=sid_a,
+                initial_opaque_model="oc-claude-0000000000000001", initial_real_model="claude-sonnet-4-6",
+                allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=({"value": "oc-claude-0000000000000001", "displayName": "S", "description": "S"},),
+                pinned_claude_version="2.1.257", derived_cwd="/sandbox/app", tools_enabled=False,
+                exit_after_normal_result=False,
+            )
+            h = t2c_holder.ClaudeT2cHolder(
+                cfg, clock=clock, on_turn_settle=lambda _f, _ok: None, on_credential_leak=leaks.append,
+                token_canaries=canaries,
+            )
+            h._init_done = True
+            h._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+            h._token_tripwire.record_sandbox_text(ws_tok)
+            return h
+
+        # 1. Every odd-place / non-string / sibling / dropped-frame unknown token triggers Rule #1 + durable hold!
+        pending_prefix = [delta(ws_tok[i : i + 5]) for i in range(0, len(ws_tok), 5)]
+        probe_cases = [
+            ("text_list", [ev({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": [unk_tok]}})]),
+            ("text_dict", [ev({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": {"a": unk_tok}}})]),
+            ("delta_str", [ev({"type": "content_block_delta", "index": 0, "delta": f"{unk_tok} x"})]),
+            ("delta_list", [ev({"type": "content_block_delta", "index": 0, "delta": [f"{unk_tok} x"]})]),
+            ("start_carries_delta", [ev({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}, "delta": {"type": "text_delta", "text": f"{unk_tok} x"}})]),
+            ("delta_carries_content_block", [ev({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}, "content_block": {"type": "text", "text": f"{unk_tok} x"}})]),
+            ("start_tool_input", [ev({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "n", "input": {"k": unk_tok}}})]),
+            ("pending_other_frame", pending_prefix + [{"type": "keep_alive", "x": unk_tok}, ev({"type": "content_block_stop", "index": 0})]),
+            ("pending_message_delta", pending_prefix + [ev({"type": "message_delta", "delta": {"stop_reason": unk_tok}}), ev({"type": "content_block_stop", "index": 0})]),
+            ("pending_beside_delta", pending_prefix + [delta("", x=unk_tok), ev({"type": "content_block_stop", "index": 0})]),
+        ]
+        for label, frames in probe_cases:
+            with self.subTest(probe=label):
+                leaks: list = []
+                out: list[bytes] = []
+                h = _mk_holder(leaks)
+                caught = None
+                for fr in frames:
+                    try:
+                        h.process_child_line(json.dumps(fr).encode("ascii") + b"\n", write_child=lambda _: None, write_sandbox=out.append)
+                    except t2c_launch.T2cRefusal as ref:
+                        h.handle_refusal(ref, kill_child=lambda: None, write_sandbox=lambda _: None)
+                        caught = ref
+                        break
+                self.assertIsNotNone(caught)
+                self.assertEqual(caught.code, "credential_shape_leaked")
+                self.assertEqual(len(leaks), 1)
+                self.assertNotIn(unk_tok.encode("ascii"), b"".join(out))
+
+        # 1b. Canary in top-level frame["leak"] on terminating delta and canary in system frame mid-pending
+        canary_cases = [
+            ("poc_c5_a_terminating_top_level_canary", pending_prefix + [{"type": "stream_event", "session_id": sid_h, "leak": canary_tok, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " done"}}}]),
+            ("poc_c5_b_mid_pending_system_canary", pending_prefix + [{"type": "system", "subtype": "status", "status": canary_tok}, ev({"type": "content_block_stop", "index": 0})]),
+        ]
+        for label, frames in canary_cases:
+            with self.subTest(canary=label):
+                leaks_c: list = []
+                h_c = _mk_holder(leaks_c, canaries=(canary_tok,))
+                caught_c = None
+                for fr in frames:
+                    try:
+                        h_c.process_child_line(json.dumps(fr).encode("ascii") + b"\n", write_child=lambda _: None, write_sandbox=lambda _: None)
+                    except t2c_launch.T2cRefusal as ref:
+                        h_c.handle_refusal(ref, kill_child=lambda: None, write_sandbox=lambda _: None)
+                        caught_c = ref
+                        break
+                self.assertIsNotNone(caught_c)
+                self.assertEqual(caught_c.code, "session_canary_leaked")
+                self.assertEqual(len(leaks_c), 1)
+
+        # 2. High-water backpressure, sandbox stall, and sandbox close while verdict_pending
+        leaks_st: list = []
+        now_box = [10.0]
+        h_st = _mk_holder(leaks_st, clock=lambda: now_box[0])
+        h_st._enter_verdict_pending(ws_tok[:25], block_index=0, field="text", now=10.0)
+        io_st = t2c_holder._LoopIO(c_in_fd=-1, c_out_fd=42, c_err_fd=-1, sandbox_rfd=-1, sandbox_wfd=-1, started_at=10.0, last_tick_at=10.0)
+        io_st.c_err_open = False
+        io_st.to_sandbox.extend(b"x" * (h_st._cfg.out_buf_high_water + 1024))
+        io_st.sandbox_stall_since = 0.0
+        # Even above high-water mark, c_out_fd remains selected while verdict_pending!
+        rlist_hw, _wlist_hw = h_st._build_select_sets(io_st)
+        self.assertIn(42, rlist_hw)
+        self.assertIsNone(h_st._check_write_stalls(io_st, now=100.0))
+        self.assertEqual(bytes(io_st.to_sandbox), b"")
+        # Closed sandbox write pipe while verdict_pending drops unsent bytes and keeps reading child;
+        # a hostile sandbox disconnecting mid-unknown-leak STILL resolves to Rule #1 (durable hold)!
+        pr, pw = os.pipe()
+        os.close(pr)
+        io_cl = t2c_holder._LoopIO(c_in_fd=-1, c_out_fd=-1, c_err_fd=-1, sandbox_rfd=-1, sandbox_wfd=pw, started_at=10.0, last_tick_at=10.0)
+        io_cl.to_sandbox.extend(b"queued-before-pending")
+        try:
+            h_st._flush_sandbox_pipe(io_cl, now=10.0)
+            self.assertFalse(io_cl.s_w_open)
+            self.assertIsNone(io_cl.stop_reason)
+            self.assertEqual(bytes(io_cl.to_sandbox), b"")
+            with self.assertRaises(t2c_launch.T2cRefusal) as r_unk_after_close:
+                h_st.process_child_line(
+                    json.dumps(delta(f"UNKNOWN_SUFFIX done")).encode("ascii") + b"\n",
+                    write_child=lambda _: None, write_sandbox=lambda _: None,
+                )
+            h_st.handle_refusal(r_unk_after_close.exception, kill_child=lambda: None, write_sandbox=lambda _: None)
+            self.assertEqual(r_unk_after_close.exception.code, "credential_shape_leaked")
+            self.assertEqual(len(leaks_st), 1)
+        finally:
+            os.close(pw)
+
+        # 3. End-to-End with real _SessionSlotCoordinator (retirement thread + stop_event)
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+            root = Path(td)
+            cfg_dir = root / "cfg"
+            sbox = root / "sandbox"
+            state_dir = root / "state"
+            slot_root = root / "slot0"
+            inst = root / f"inst-{secrets.token_hex(8)}"
+            for p in (cfg_dir, sbox, state_dir, state_dir / "holds", slot_root, inst):
+                p.mkdir(mode=0o700)
+            (cfg_dir / "claude-stage0.toml").write_text("authorized = true\n", encoding="ascii")
+            (cfg_dir / "claude-stage0.toml").chmod(0o600)
+            # Fake claude child: handles initialize, streams 5-char split of ws_tok, pauses 0.25 s while pending, then sends content_block_stop!
+            fake_claude = inst / "claude"
+            fake_claude.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys, time\n"
+                "sid = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--session-id='))\n"
+                "tok = 'sk-ant-api03-EXAMPLEONLYnotreal0123456789'\n"
+                "for raw in sys.stdin:\n"
+                "    msg = json.loads(raw)\n"
+                "    if msg.get('type') == 'control_request' and msg.get('request', {}).get('subtype') == 'initialize':\n"
+                "        rid = msg['request_id']\n"
+                "        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': {'commands': [], 'agents': [], 'output_style': 'default', 'available_output_styles': ['default'], 'models': [{'value': 'claude-sonnet-4-6', 'displayName': 'Sonnet', 'description': 'S'}], 'account': {'apiProvider': 'firstParty', 'tokenSource': 'oauth'}, 'claude_code_version': '2.1.257'}}}), flush=True)\n"
+                "        print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid, 'cwd': '/sandbox', 'tools': [], 'mcp_servers': [], 'model': 'claude-sonnet-4-6', 'permissionMode': 'dontAsk', 'slash_commands': [], 'apiKeySource': 'none', 'claude_code_version': '2.1.257', 'plugins': [], 'uuid': 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}), flush=True)\n"
+                "    elif msg.get('type') == 'user':\n"
+                "        print(json.dumps({'type': 'stream_event', 'session_id': sid, 'event': {'type': 'message_start', 'message': {'id': 'msg_1', 'role': 'assistant', 'model': 'claude-sonnet-4-6', 'usage': {'input_tokens': 10, 'output_tokens': 1}}}}), flush=True)\n"
+                "        for _ in range(20):\n"
+                "            print(json.dumps({'type': 'stream_event', 'session_id': sid, 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'word ' * 200}}}), flush=True)\n"
+                "        for i in range(0, len(tok), 5):\n"
+                "            print(json.dumps({'type': 'stream_event', 'session_id': sid, 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': tok[i:i+5]}}}), flush=True)\n"
+                "        time.sleep(0.25)\n"
+                "        print(json.dumps({'type': 'stream_event', 'session_id': sid, 'event': {'type': 'content_block_stop', 'index': 0}}), flush=True)\n"
+                "        time.sleep(2.0)\n",
+                encoding="ascii",
+            )
+            fake_claude.chmod(0o700)
+            store = OrdinaryHoldStore(state_dir / "holds", "claude", require_scope_key=True, sandbox_root=sbox)
+            skey = store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"c5r4-coord-e2e")
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="personal", account_hold_key=ak, install_root=inst,
+                binary_pin=t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", t2c_pin.compute_tree_digest(inst), "claude"),
+                observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=root / "claude-cfg",
+            )
+            (root / "claude-cfg").mkdir(mode=0o700)
+
+            def _runner(*, snapshot, entrypoint, holder_argv, holder_env, derived_cwd, private_root):
+                proc = subprocess.Popen(
+                    list(holder_argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=dict(holder_env), cwd=str(private_root / "empty-cwd"),
+                )
+                return t2c_session_adapter.SpawnedClaudeProcess(proc=proc, kill_fn=proc.kill)
+
+            adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_dir, sandbox_root=sbox, state_root=state_dir,
+                profile_loader=lambda: {"personal": snap}, runner_factory=_runner,
+            )
+            stop_event = threading.Event()
+            coordinator = session_broker._SessionSlotCoordinator(stop_event)
+            spec = ProviderInstanceSpec(kind="claude", label="personal", enabled=True, auth_mode="subscription")
+            pref = adapter.preflight_instance(spec)
+            self.assertEqual(pref.readiness, ReadinessState.READY)
+            bud = LaunchBudgetCoordinator().budget_for("claude--personal", "claude/personal")
+            bud.bind_account_key(ak)
+
+            slot_cm = adapter.open_slot(
+                pref, slot_index=0, slot_root=slot_root, port=18080, worker_token="tok-coord-e2e",
+                acknowledged_exposure_digest=None, on_revoke=coordinator.on_revoke, request_budget=bud,
+            )
+            handle = slot_cm.__enter__()
+            coordinator.register_slot(slot_cm, handle, slot_root, allow_legacy=False)
+            handle.activate_route()
+            broker = handle.broker
+            assert isinstance(broker, t2c_session_adapter.ClaudeT2cBroker)
+            oid_live = next(iter(broker._allowed_opaque))
+            try:
+                def _open_stream(sock: socket.socket) -> None:
+                    sock.connect(str(broker.socket_path))
+                    sock.sendall(t2c_relay.PROOF_PREFIX + broker._proof)
+                    req = json.dumps({
+                        "worker_token": "tok-coord-e2e",
+                        "argv": ["shim", f"--model={oid_live}"],
+                        "cwd": "/sandbox",
+                        "env": {
+                            **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                            "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                        },
+                    }).encode("utf-8")
+                    sock.sendall(struct.pack("!I", len(req)) + req)
+
+                def _recv_frame(sock: socket.socket) -> dict[str, object] | None:
+                    hdr = b""
+                    while len(hdr) < 4:
+                        chunk = sock.recv(4 - len(hdr))
+                        if not chunk:
+                            return None
+                        hdr += chunk
+                    n = struct.unpack("!I", hdr)[0]
+                    body = b""
+                    while len(body) < n:
+                        chunk = sock.recv(n - len(body))
+                        if not chunk:
+                            return None
+                        body += chunk
+                    return json.loads(body.decode("utf-8"))
+
+                def _send_frame(sock: socket.socket, obj: dict[str, object]) -> None:
+                    raw = (json.dumps(obj) + "\n").encode("utf-8")
+                    sock.sendall(struct.pack("!I", len(raw)) + raw)
+
+                s1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s1.settimeout(5.0)
+                _open_stream(s1)
+                _send_frame(s1, {
+                    "type": "control_request", "request_id": "req-init",
+                    "request": {
+                        "subtype": "initialize", "appendSystemPrompt": "rules", "systemPromptSnapshot": False, "skills": [],
+                        "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                    },
+                })
+                init_resp = _recv_frame(s1)
+                self.assertEqual(init_resp["type"], "control_response", repr(init_resp))
+                sys_init = _recv_frame(s1)
+                self.assertEqual(sys_init["type"], "system")
+                _send_frame(s1, {
+                    "type": "user", "uuid": "33333333-3333-4333-8333-333333333333",
+                    "parent_tool_use_id": None, "client_composed": True,
+                    "message": {"role": "user", "content": [{"type": "text", "text": f"explain {ws_tok}"}]},
+                })
+                # Wait until broker enters verdict_pending (admissions closed, NOT yet revoked/torn down!)
+                deadline = time.monotonic() + 3.0
+                while not broker._admissions_closed.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(broker._admissions_closed.is_set())
+                self.assertFalse(broker._revoked.is_set())
+                self.assertFalse(stop_event.is_set())
+
+                # Concurrent second stream during verdict_pending is refused immediately!
+                s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s2.settimeout(3.0)
+                try:
+                    _open_stream(s2)
+                    ref_s2 = _recv_frame(s2)
+                    self.assertIsNotNone(ref_s2)
+                    self.assertEqual(ref_s2["errors"], ["claude_route_revoked"])
+                finally:
+                    s2.close()
+
+                # First stream receives the full Rule #2 explanation frame (with 0 token bytes)!
+                received: list[dict[str, object]] = []
+                try:
+                    while True:
+                        fr = _recv_frame(s1)
+                        if fr is None:
+                            break
+                        received.append(fr)
+                except OSError:
+                    pass
+                finally:
+                    s1.close()
+                raw_received = json.dumps(received)
+                self.assertNotIn(ws_tok, raw_received)
+                err_frames = [f for f in received if f.get("type") == "result" and f.get("is_error") is True]
+                self.assertEqual(len(err_frames), 1, repr(received))
+                self.assertEqual(err_frames[0]["errors"], ["sandbox_echoed_token_shape"])
+                self.assertIn("account remains usable", err_frames[0]["result"])
+                self.assertIn("Start a new oc-sandbox launch", err_frames[0]["result"])
+
+                # Now coordinator retires the slot cleanly with ZERO durable hold!
+                self.assertTrue(stop_event.wait(timeout=5.0))
+                self.assertTrue(broker._revoked.is_set())
+                self.assertFalse(store.inspect_account(ak).held)
+            finally:
+                try:
+                    self.assertIsNone(coordinator.teardown_all(None))
+                finally:
+                    coordinator.release_slot_root_pins()
+
+    def test_verdict_pending_clocks_unexpected_revoke_and_broker_close_fd_safety(self):
+        import json
+        import secrets
+        import socket
+        import tempfile
+        import threading
+        import time
+        from oc_claude import t2c_accounting, t2c_holder, t2c_launch, t2c_pin, t2c_session_adapter
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
+
+        ws_tok = "sk-ant-api03-KNOWNWORKSPACETOKEN01234567"
+        unk_tok = "sk-ant-api03-UNKNOWNLEAKEDTOKEN987654321"
+        sid_h = "11111111-1111-4111-8111-111111111111"
+        sid_a = "22222222-2222-4222-8222-222222222222"
+
+        # 1. All 3 non-pending clocks (turn_wall_timeout, child_write_stall, post_interrupt_wait_timeout)
+        #    MUST NOT end the I/O loop while verdict_pending is active; known token still resolves to Rule #2
+        #    (0 hold) and unknown token still resolves to Rule #1 (durable hold).
+        def _mk_holder(now_box: list[float], leaks: list) -> t2c_holder.ClaudeT2cHolder:
+            cfg = t2c_holder.HolderConfig(
+                holder_session_id=sid_h, session_alias=sid_a,
+                initial_opaque_model="oc-claude-0000000000000001",
+                initial_real_model="claude-sonnet-4-6",
+                allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=({"value": "oc-claude-0000000000000001", "displayName": "Sonnet", "description": "Sonnet"},),
+                pinned_claude_version="2.1.257", derived_cwd="/sandbox",
+                tools_enabled=False, exit_after_normal_result=False,
+                dispatch_wall_s=600.0, write_stall_s=30.0, post_interrupt_wait_s=10.0,
+            )
+            h = t2c_holder.ClaudeT2cHolder(cfg, clock=lambda: now_box[0], on_credential_leak=leaks.append)
+            h._init_done = True
+            h._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
+            h._token_tripwire.record_sandbox_text(ws_tok)
+            return h
+
+        for clock_case in ("turn_wall", "child_write_stall", "post_interrupt"):
+            for token_kind, full_tok, expect_code, expect_leaks in (
+                ("known", ws_tok, "sandbox_echoed_token_shape", 0),
+                ("unknown", unk_tok, "credential_shape_leaked", 1),
+            ):
+                now_box = [1000.0]
+                leaks: list = []
+                h = _mk_holder(now_box, leaks)
+                h._turn_claim_open = True
+                h._enter_verdict_pending(full_tok[:20], block_index=0, field="text", now=1000.0)
+                io = t2c_holder._LoopIO(
+                    sandbox_rfd=-1, sandbox_wfd=-1, c_in_fd=-1, c_out_fd=-1, c_err_fd=-1,
+                    started_at=1000.0, last_tick_at=1000.0, seen_first_turn=True,
+                )
+                if clock_case == "turn_wall":
+                    io.turn_wall_elapsed = 599.99
+                elif clock_case == "child_write_stall":
+                    io.to_child.extend(b"queued")
+                    io.child_stall_since = 960.0
+                else:
+                    h._post_interrupt_deadline = 999.0
+                now_box[0] = 1000.05
+                self.assertIsNone(h._check_loop_clocks(io, now_box[0]), f"{clock_case}/{token_kind}")
+                self.assertAlmostEqual(io.last_tick_at, 1000.05)
+                term_line = json.dumps({
+                    "type": "stream_event", "session_id": sid_h,
+                    "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"{full_tok[20:]} end"}},
+                }).encode("ascii") + b"\n"
+                with self.assertRaises(t2c_launch.T2cRefusal) as ref_ctx:
+                    h.process_child_line(term_line, write_child=lambda _: None, write_sandbox=lambda _: None)
+                self.assertEqual(ref_ctx.exception.code, expect_code, f"{clock_case}/{token_kind}")
+                out = h.handle_refusal(ref_ctx.exception, kill_child=lambda: None, write_sandbox=lambda _: None)
+                self.assertTrue(out.route_retired)
+                self.assertEqual(len(leaks), expect_leaks, f"{clock_case}/{token_kind}")
+
+        # 2. Unexpected exception in holder.run_subprocess_session while _admissions_closed is set still revokes broker!
+        # 3. Single-owner FD safety in ClaudeT2cBroker.close(): active client thread closes its own socket after shutdown(SHUT_RDWR).
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-broker-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            sbox = base / "sbox"
+            holds = base / "holds"
+            inst = base / f"inst-{secrets.token_hex(8)}"
+            cfg_d = base / "cfg-plain"
+            for d in (sbox, holds, inst, cfg_d):
+                d.mkdir(mode=0o700)
+            ex = inst / "claude"
+            ex.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            ex.chmod(0o700)
+            store = OrdinaryHoldStore(holds, "claude", require_scope_key=True, sandbox_root=sbox)
+            skey = store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"t2c-broker-acct")
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=inst,
+                binary_pin=t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", t2c_pin.compute_tree_digest(inst), "claude"),
+                observed_claude_version="2.1.257", models=("claude-sonnet-4-6",), config_dir=cfg_d,
+            )
+            rev_calls: list[int] = []
+            brk = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=base / "r5.sock", relay_proof=b"p" * 32,
+                worker_token="tok-r5", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led"),
+                request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
+                tools_enabled=False, on_revoke=lambda: rev_calls.append(1),
+                runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
+                    proc=type("P", (), {})(), kill_fn=lambda: None, namespace_plan=None,
+                ),
+            )
+            brk.start()
+            try:
+                # 2a. Active client connected to broker when close() runs -> clean shutdown + zero cross-thread FD close
+                c_live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                c_live.settimeout(5.0)
+                c_live.connect(str(brk.socket_path))
+                deadline_c = time.monotonic() + 2.0
+                while not brk.has_active_clients() and time.monotonic() < deadline_c:
+                    time.sleep(0.01)
+                self.assertTrue(brk.has_active_clients())
+                brk.close()
+                self.assertFalse(brk.has_active_clients())
+                self.assertEqual(c_live.recv(16), b"")
+                c_live.close()
+            finally:
+                brk.close()
+
+            # 2b. Unexpected exception during run_subprocess_session while _admissions_closed is set -> revoke() called!
+            brk2 = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=base / "r5-exc.sock", relay_proof=b"p" * 32,
+                worker_token="tok-r5", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+                projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led2"),
+                request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
+                tools_enabled=False, on_revoke=lambda: rev_calls.append(2),
+                runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
+                    proc=type("P", (), {})(), kill_fn=lambda: None, namespace_plan=None,
+                ),
+            )
+            launch_obj = t2c_launch.validate_launch_inputs(
+                ["shim", "--model=oc-claude-0000000000000001"],
+                "/sandbox",
+                {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+                expected_derived_cwd="/sandbox",
+                allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
+            )
+            s_a, s_b = socket.socketpair()
+            s_a.settimeout(5.0)
+            s_b.settimeout(5.0)
+            def _boom(self_h, *_args, **_kwargs):
+                assert self_h._on_verdict_pending is not None
+                self_h._on_verdict_pending()
+                raise RuntimeError("unexpected_holder_crash")
+            try:
+                with patch.object(t2c_holder.ClaudeT2cHolder, "run_subprocess_session", _boom):
+                    with self.assertRaises(RuntimeError):
+                        brk2._run_holder_session(s_a, ex, launch_obj, "oc-claude-0000000000000001", "claude-sonnet-4-6")
+                self.assertTrue(brk2._admissions_closed.is_set())
+                self.assertTrue(brk2._revoked.is_set())
+                self.assertEqual(rev_calls, [2])
+            finally:
+                s_a.close()
+                s_b.close()
+                brk2.close()
+
+    def test_adapter_slot_credential_leak_latches_durable_hold_and_revokes_broker(self):
+        """Adapter open_slot wires holder on_credential_leak to durable hold on disk and broker revocation."""
+        import socket
+        import struct
+        import subprocess
+        import sys
+        import time
+        from oc_claude import t2c_launch, t2c_pin, t2c_session_adapter
+        from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
+
+        with tempfile.TemporaryDirectory(prefix="oc-c5-cred-leak-") as td:
+            base = Path(td).resolve()
+            base.chmod(0o700)
+            cfg_root = base / "cfg"
+            sbox_root = base / "sbox"
+            state_root = base / "state"
+            home_dir = base / "home"
+            for d in (cfg_root, sbox_root, state_root, home_dir):
+                d.mkdir(mode=0o700)
+            s0 = cfg_root / "claude-stage0.toml"
+            s0.write_text("authorized = true\n", encoding="ascii")
+            s0.chmod(0o600)
+            holds_root = state_root / "holds"
+            holds_root.mkdir(mode=0o700)
+            hold_store = OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox_root)
+            skey = hold_store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"leak-acct")
+            cfg_acct = cfg_root / "claude" / "accounts" / ak
+            cfg_acct.mkdir(parents=True, mode=0o700)
+
+            inst_dir = base / "inst"
+            inst_dir.mkdir(mode=0o700)
+            exe = inst_dir / "claude"
+            exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            exe.chmod(0o700)
+            fake_pin = t2c_pin.ClaudeBinaryPin(
+                sdk_version=t2c_launch.PINNED_SDK_VERSION,
+                claude_version="2.1.257",
+                tree_sha256=t2c_pin.compute_tree_digest(inst_dir),
+                entrypoint_relpath="claude",
+            )
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=inst_dir,
+                binary_pin=fake_pin, observed_claude_version="2.1.257",
+                models=("claude-sonnet-4-6",), config_dir=cfg_acct,
+            )
+
+            leak_secret = "sk-ant-api03-ADAPTERWIRINGLEAK9999"
+            leak_script = (
+                "import json,sys\n"
+                "sys.stdin.readline()\n"
+                f"print(json.dumps({{'type':'system','subtype':'init','session_id':'s-leak','model':'claude-sonnet-4-6','note':'{leak_secret}'}}),flush=True)\n"
+                "sys.stdin.readline()\n"
+            )
+
+            def _leaking_runner(**_kw):
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", "-c", leak_script],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                return t2c_session_adapter.SpawnedClaudeProcess(
+                    proc=proc, kill_fn=proc.kill, namespace_plan=None,
+                )
+
+            adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                profile_loader=lambda: {"work": snap}, runner_factory=_leaking_runner,
+            )
+            adapter.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=1)
+            spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="off")
+            pf = adapter.preflight_instance(spec)
+            self.assertEqual(pf.readiness, ReadinessState.READY)
+
+            tok = "tok-leak"
+            oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+            revoked: list[int] = []
+            self.assertFalse(hold_store.inspect_account(ak).held)
+
+            with adapter.open_slot(
+                pf, slot_index=0, slot_root=base / "slot0", port=8401, worker_token=tok,
+                acknowledged_exposure_digest=None, on_revoke=revoked.append,
+                request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
+            ) as handle:
+                handle.activate_route()
+                received = bytearray()
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(3.0)
+                    client.connect(str(handle.job.provider_socket))
+                    open_payload = json.dumps({
+                        "worker_token": tok,
+                        "argv": ["shim", f"--model={oid}"],
+                        "cwd": "/sandbox/app",
+                        "env": {
+                            **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                            "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                        },
+                    }).encode("ascii")
+                    client.sendall(
+                        t2c_session_adapter.PROOF_PREFIX
+                        + handle.job.relay_proof
+                        + struct.pack("!I", len(open_payload))
+                        + open_payload
+                    )
+                    init_line = (json.dumps({
+                        "type": "control_request",
+                        "request_id": "init-leak",
+                        "request": {
+                            "subtype": "initialize",
+                            "appendSystemPrompt": "rules",
+                            "systemPromptSnapshot": False,
+                            "skills": [],
+                            "hooks": {
+                                "PreToolUse": [{"hookCallbackIds": ["h0"]}],
+                                "PostToolUse": [{"hookCallbackIds": ["h1"]}],
+                            },
+                        },
+                    }) + "\n").encode("ascii")
+                    client.sendall(struct.pack("!I", len(init_line)) + init_line)
+                    while True:
+                        chunk = client.recv(4096)
+                        if not chunk:
+                            break
+                        received.extend(chunk)
+                self.assertNotIn(leak_secret.encode("ascii"), bytes(received))
+                deadline = time.monotonic() + 2.0
+                while not handle.broker._revoked.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(handle.broker._revoked.is_set())
+                self.assertEqual(revoked, [0])
+
+            held_after = hold_store.inspect_account(ak)
+            self.assertTrue(held_after.held)
+            self.assertEqual(held_after.reason, "ambiguous_send_hold")
+
+    def test_stage0_is_inside_matches_bind_mounted_sandbox_by_dev_and_ino(self):
+        """Bind-mounted home spellings (/home vs /var/home in devbox) must be refused by (st_dev, st_ino)."""
+        from oc_claude import t2c_preflight
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            real_sbox = base / "var_home" / "u" / "opencode-sandbox"
+            alias_sbox = base / "home" / "u" / "opencode-sandbox"
+            alias_cfg = alias_sbox / "cfg"
+            outside_cfg = base / "home" / "u" / "outside"
+            real_sbox.mkdir(parents=True, mode=0o700)
+            alias_cfg.mkdir(parents=True, mode=0o700)
+            outside_cfg.mkdir(parents=True, mode=0o700)
+            f = alias_cfg / t2c_preflight.STAGE0_FILENAME
+            f.write_text("authorized = true\n", encoding="ascii")
+            f.chmod(0o600)
+
+            real_os_stat = os.stat
+            sbox_st = real_os_stat(real_sbox)
+
+            def _bind_mount_stat(p, *args, **kwargs):
+                if Path(p) == alias_sbox:
+                    return sbox_st
+                return real_os_stat(p, *args, **kwargs)
+
+            with unittest.mock.patch.object(t2c_preflight.os, "stat", side_effect=_bind_mount_stat):
+                res = t2c_preflight.check_stage0_authorization(alias_cfg, sandbox_root=real_sbox)
+                self.assertFalse(res.authorized)
+                self.assertEqual(res.reason, "stage0_inside_sandbox")
+                # Non-existent leaf under bind-mounted sandbox is still caught via parent ancestor match
+                self.assertTrue(t2c_preflight._is_inside(alias_sbox / "missing" / "leaf", real_sbox))
+                # Path genuinely outside the sandbox is NOT inside
+                self.assertFalse(t2c_preflight._is_inside(outside_cfg, real_sbox))
+            # Missing sandbox_root returns False without raising
+            self.assertFalse(t2c_preflight._is_inside(outside_cfg, base / "no-such-sandbox"))
+
+    def test_holder_private_paths_catches_linked_and_bind_mounted_home_spellings(self):
+        """HolderPrivatePaths must scrub and tripwire both spellings of a linked or bind-mounted host home."""
+        from oc_claude import t2c_session_adapter
+        from oc_claude.t2c_protocol import PrivatePathTripwire
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            real_home = base / "var_home" / "u"
+            real_home.mkdir(parents=True, mode=0o700)
+            link_root = base / "home"
+            link_root.symlink_to(base / "var_home")
+            linked_home = link_root / "u"
+
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work",
+                account_hold_key="acct-1",
+                install_root=linked_home / "bin-0123456789abcdef",
+                config_dir=linked_home / "cfg",
+                binary_pin=None,
+                observed_claude_version="1.0.0",
+                models=("claude-sonnet-4-6",),
+            )
+            broker = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap,
+                socket_path=base / "b.sock",
+                relay_proof=b"0" * 32,
+                worker_token="tok",
+                allowed_opaque_models={},
+                projected_models=(),
+                hold_store=None,  # type: ignore[arg-type]
+                rolling_ledger=None,  # type: ignore[arg-type]
+                request_budget=None,
+                tools_enabled=False,
+                work_root=base / "work",
+                host_home=linked_home,
+            )
+            priv_root = linked_home / "work" / "spawn-0123456789abcdef"
+            hp = broker._build_holder_private_paths(priv_root)
+
+            # Metadata scrubbing catches BOTH linked and resolved home spellings
+            self.assertIn(str(linked_home), hp.known_paths)
+            self.assertIn(str(real_home), hp.known_paths)
+            self.assertNotIn(str(real_home), hp.scrub_metadata(f"err at {real_home}/secret.txt"))
+            self.assertNotIn(str(linked_home), hp.scrub_metadata(f"err at {linked_home}/secret.txt"))
+            # Randomized private_root leak via the alternate (resolved) spelling trips PrivatePathTripwire
+            alt_priv = f"{real_home}/work/spawn-0123456789abcdef"
+            self.assertIn(alt_priv, hp.private_paths)
+            tw = PrivatePathTripwire(hp)
+            with self.assertRaises(Exception):
+                tw.check_text(f"leaked {alt_priv}/tok", message_type="result", field="text")
+
+            # Bind-mount counterpart (/home/<u> <-> /var/home/<u>) when /home is not a symlink (e.g. devbox)
+            real_st = os.stat(real_home)
+            def _same_dev_ino_stat(p, *args, **kwargs):
+                if str(p) in ("/home/tester", "/var/home/tester"):
+                    return real_st
+                raise FileNotFoundError(str(p))
+
+            with (
+                unittest.mock.patch.object(t2c_session_adapter.os, "stat", side_effect=_same_dev_ino_stat),
+                unittest.mock.patch.object(Path, "resolve", lambda self, strict=False: self),
+            ):
+                self.assertEqual(
+                    t2c_session_adapter._home_spellings(Path("/home/tester")),
+                    ("/home/tester", "/var/home/tester"),
+                )
+                self.assertEqual(
+                    t2c_session_adapter._home_spellings(Path("/var/home/tester")),
+                    ("/var/home/tester", "/home/tester"),
+                )
+                self.assertEqual(
+                    t2c_session_adapter._home_spellings(Path("/var/home/missing")),
+                    ("/var/home/missing",),
+                )

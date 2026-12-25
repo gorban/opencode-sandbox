@@ -7,8 +7,19 @@ import select
 import subprocess
 import time
 
+from .t2c_accounting import extract_claude_usage_pair
 from .t2c_correlator import DEFAULT_TOOL_CALL_TIMEOUT_S, JobStrikeTracker, KeepAliveTracker, ReplyCorrelator
-from .t2c_egress import USER_MEDIA_UNSUPPORTED_MESSAGE, omit_tool_result_media, strip_user_media_blocks
+from .t2c_egress import (
+    SANDBOX_ECHOED_TOKEN_MESSAGE,
+    TokenShapeTripwire,
+    USER_MEDIA_UNSUPPORTED_MESSAGE,
+    VERDICT_PENDING_MAX_FRAMES,
+    VERDICT_PENDING_MAX_TOKEN_CHARS,
+    VERDICT_PENDING_TIMEOUT_S,
+    _TOKEN_CHAR_RE,
+    omit_tool_result_media,
+    strip_user_media_blocks,
+)
 from .t2c_launch import T2cRefusal, VALID_EFFORT_LEVELS
 from .t2c_namespace import T2cNamespacePlan
 from .t2c_protocol import (
@@ -313,6 +324,9 @@ class ClaudeT2cHolder:
         on_turn_claim: Callable[[str], None] | None = None,
         on_mid_dispatch_recheck: Callable[[str], None] | None = None,
         on_turn_settle: Callable[[Mapping[str, object], bool], None] | None = None,
+        on_credential_leak: Callable[[T2cRefusal], None] | None = None,
+        on_verdict_pending: Callable[[], None] | None = None,
+        token_canaries: Sequence[str] = (),
     ) -> None:
         self._cfg = config
         self._strikes = JobStrikeTracker() if strike_tracker is None else strike_tracker
@@ -324,9 +338,12 @@ class ClaudeT2cHolder:
         )
         self._keepalive = KeepAliveTracker()
         self._tripwire = PrivatePathTripwire(config.private_paths)
+        self._token_tripwire = TokenShapeTripwire(canaries=token_canaries)
         self._on_turn_claim = on_turn_claim
         self._on_mid_dispatch_recheck = on_mid_dispatch_recheck
         self._on_turn_settle = on_turn_settle
+        self._on_credential_leak = on_credential_leak
+        self._on_verdict_pending = on_verdict_pending
 
         self._active_opaque_model = config.initial_opaque_model
         self._active_real_model = config.initial_real_model
@@ -343,15 +360,35 @@ class ClaudeT2cHolder:
         self._turn_claim_open = False
         self._tool_step_window = False
         self._tool_step_next_count = 0
+        self._last_step_usage: tuple[int, int] | None = None
+        self._current_step_msg_id: str | None = None
+        self._seen_assistant_msg_ids: set[str] = set()
+        self._verdict_pending_token: str | None = None
+        self._verdict_pending_block_index: int | None = None
+        self._verdict_pending_field: str = ""
+        self._verdict_pending_frames: int = 0
+        self._verdict_pending_deadline: float | None = None
         self._stderr = BoundedStderrRing()
         self._outcome = HolderOutcome(exit_reason="eof")
+
+    @property
+    def active_real_model(self) -> str:
+        return self._active_real_model
 
     @property
     def stderr_snapshot(self) -> bytes:
         return self._stderr.snapshot()
 
+    def consume_step_usage(self) -> tuple[int, int] | None:
+        usage = self._last_step_usage
+        self._last_step_usage = None
+        self._current_step_msg_id = None
+        return usage
+
     def process_sandbox_line(self, raw_line: bytes, *, write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None]) -> bool:
         """Process one NDJSON line from sandbox. Returns False when the session must exit cleanly."""
+        if self._verdict_pending_token is not None:
+            return True
         now = self._clock()
         self._budget.record_to_holder(len(raw_line))
         frame = decode_t2c_line(raw_line, direction=_DIR_S2H, max_bytes=MAX_LINE_BYTES)
@@ -423,6 +460,7 @@ class ClaudeT2cHolder:
             if self._tool_step_next_count >= MAX_PRIORITY_NEXT_PER_TOOL_STEP:
                 raise T2cRefusal("too_many_priority_next_frames", direction=_DIR_S2H, message_type=_TYPE_USER)
             self._tool_step_next_count += 1
+            self._token_tripwire.record_sandbox_tree(clean)
             write_child(encode_t2c_line(clean))
             return True
         if is_next:
@@ -454,9 +492,13 @@ class ClaudeT2cHolder:
             }))
             return True
         self._budget.reset_turn()
+        self._last_step_usage = None
+        self._current_step_msg_id = None
+        self._seen_assistant_msg_ids.clear()
         if self._on_turn_claim is not None:
             self._on_turn_claim("user")
         self._turn_claim_open = True
+        self._token_tripwire.record_sandbox_tree(clean)
         write_child(encode_t2c_line(clean))
         return True
 
@@ -479,32 +521,274 @@ class ClaudeT2cHolder:
             if self._on_mid_dispatch_recheck is not None:
                 self._on_mid_dispatch_recheck("mid_dispatch_reply")
             self._turn_claim_open = True
+        self._token_tripwire.record_sandbox_tree(correlated.canonical_frame)
         write_child(encode_t2c_line(correlated.canonical_frame))
+        return True
+
+    @staticmethod
+    def _run_token_check(check_fn: Callable[[], None], echo_ref: T2cRefusal | None) -> T2cRefusal | None:
+        try:
+            check_fn()
+        except T2cRefusal as ref:
+            if ref.code != "sandbox_echoed_token_shape":
+                raise
+            return ref if echo_ref is None else echo_ref
+        return echo_ref
+
+    def _enter_verdict_pending(self, token_prefix: str, *, block_index: int | None, field: str, now: float) -> None:
+        self._verdict_pending_token = token_prefix
+        self._verdict_pending_block_index = block_index
+        self._verdict_pending_field = field
+        self._verdict_pending_frames = 1
+        self._verdict_pending_deadline = now + VERDICT_PENDING_TIMEOUT_S
+        if self._on_verdict_pending is not None:
+            self._on_verdict_pending()
+
+    def _clear_verdict_pending(self) -> None:
+        self._verdict_pending_token = None
+        self._verdict_pending_block_index = None
+        self._verdict_pending_field = ""
+        self._verdict_pending_frames = 0
+        self._verdict_pending_deadline = None
+
+    def _finalize_verdict_pending(
+        self, token: str, *, extra_text: str = "", extra_frame: Mapping[str, object],
+        extra_raw: bytes | None = None, message_type: str,
+    ) -> None:
+        self._clear_verdict_pending()
+        echo_ref = self._run_token_check(
+            lambda: self._token_tripwire.decide_pending_token(token, message_type=message_type, field="verdict_pending"),
+            None,
+        )
+        if extra_text:
+            echo_ref = self._run_token_check(
+                lambda: self._token_tripwire.check_text(extra_text, message_type=message_type, field="remainder"),
+                echo_ref,
+            )
+        if extra_raw is not None:
+            echo_ref = self._run_token_check(
+                lambda: self._token_tripwire.check_text(extra_raw.decode("utf-8", errors="replace"), message_type=message_type, field="raw_line"),
+                echo_ref,
+            )
+        echo_ref = self._run_token_check(
+            lambda: self._token_tripwire.check_tree(extra_frame, message_type=message_type, field="frame"),
+            echo_ref,
+        )
+        assert echo_ref is not None
+        raise echo_ref
+
+    def _scan_pending_rest(self, obj: Mapping[str, object], *, message_type: str, field: str) -> None:
+        try:
+            self._run_token_check(
+                lambda: self._token_tripwire.check_tree(obj, message_type=message_type, field=field),
+                None,
+            )
+        except T2cRefusal:
+            self._clear_verdict_pending()
+            raise
+
+    def _consume_pending_delta_chunk(self, ev: Mapping[str, object], frame: Mapping[str, object]) -> None:
+        rest = self._frame_without_stream_strings(frame, ev, "delta", (self._verdict_pending_field,))
+        self._scan_pending_rest(rest, message_type="stream_event", field="pending_rest")
+        delta = ev.get("delta")
+        if not isinstance(delta, dict):
+            return
+        val = delta.get(self._verdict_pending_field)
+        if type(val) is not str or not val:
+            return
+        idx = 0
+        while idx < len(val) and _TOKEN_CHAR_RE.match(val[idx]):
+            idx += 1
+        assert self._verdict_pending_token is not None
+        self._verdict_pending_token += val[:idx]
+        if len(self._verdict_pending_token) > VERDICT_PENDING_MAX_TOKEN_CHARS:
+            self._clear_verdict_pending()
+            raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type="stream_event", field="verdict_pending_cap", refusal_class="upstream")
+        if self._token_tripwire._matches_any_canary(self._verdict_pending_token):
+            self._clear_verdict_pending()
+            raise T2cRefusal("session_canary_leaked", direction=_DIR_H2S, message_type="stream_event", field="verdict_pending_canary", refusal_class="upstream")
+        remainder = val[idx:]
+        if remainder:
+            self._finalize_verdict_pending(
+                self._verdict_pending_token,
+                extra_text=remainder,
+                extra_frame=rest,
+                message_type="stream_event",
+            )
+
+    def _advance_verdict_pending(self, raw_line: bytes, frame: Mapping[str, object], *, now: float) -> bool:
+        self._verdict_pending_frames += 1
+        if (
+            self._verdict_pending_deadline is not None and now > self._verdict_pending_deadline
+            or self._verdict_pending_frames > VERDICT_PENDING_MAX_FRAMES
+        ):
+            self._clear_verdict_pending()
+            raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type="stream_event", field="verdict_pending_limit", refusal_class="upstream")
+        ftype = frame.get(_KEY_TYPE)
+        if ftype in ("assistant", _TYPE_RESULT):
+            assert self._verdict_pending_token is not None
+            self._finalize_verdict_pending(
+                self._verdict_pending_token, extra_raw=raw_line, extra_frame=frame, message_type=str(ftype),
+            )
+        ev = frame.get("event") if ftype == "stream_event" else None
+        if not isinstance(ev, dict):
+            self._scan_pending_rest(frame, message_type=str(ftype), field="pending_drop")
+            return True
+        ev_type = ev.get(_KEY_TYPE)
+        if ev_type == "content_block_delta" and ev.get("index") == self._verdict_pending_block_index:
+            self._consume_pending_delta_chunk(ev, frame)
+            return True
+        if ev_type in ("content_block_stop", "message_stop") or (
+            ev_type in ("content_block_start", "content_block_delta")
+            and ev.get("index") != self._verdict_pending_block_index
+        ):
+            assert self._verdict_pending_token is not None
+            self._finalize_verdict_pending(
+                self._verdict_pending_token, extra_raw=raw_line, extra_frame=frame, message_type="stream_event",
+            )
+        self._scan_pending_rest(frame, message_type="stream_event", field="pending_drop")
+        return True
+
+    def _scan_stream_text_fields(
+        self, container: object, keys: tuple[str, ...], *, block_index: int | None, now: float,
+    ) -> tuple[T2cRefusal | None, bool]:
+        if not isinstance(container, dict):
+            return None, False
+        echo_ref: T2cRefusal | None = None
+        pending_info: tuple[str, str] | None = None
+        for key in keys:
+            val = container.get(key)
+            if type(val) is str and val:
+                pending: list[str | None] = [None]
+                def _run(k=key, v=val, p=pending):
+                    p[0] = self._token_tripwire.check_stream_delta(v, message_type="stream_event", field=k)
+                echo_ref = self._run_token_check(_run, echo_ref)
+                if pending[0] is not None:
+                    if pending_info is not None:
+                        raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type="stream_event", field=key, refusal_class="upstream")
+                    pending_info = (pending[0], key)
+        if pending_info is not None:
+            self._enter_verdict_pending(pending_info[0], block_index=block_index, field=pending_info[1], now=now)
+            return None, True
+        return echo_ref, False
+
+    def _scan_child_stream_delta_tokens(self, ev: Mapping[str, object], *, now: float) -> tuple[T2cRefusal | None, bool]:
+        ev_type = ev.get(_KEY_TYPE)
+        block_index = ev.get("index") if type(ev.get("index")) is int else None
+        if ev_type in ("message_start", "content_block_start"):
+            self._token_tripwire.reset_stream()
+            if ev_type == "content_block_start":
+                return self._scan_stream_text_fields(ev.get("content_block"), ("text", "thinking"), block_index=block_index, now=now)
+            return None, False
+        if ev_type == "content_block_delta":
+            return self._scan_stream_text_fields(ev.get("delta"), ("text", "partial_json", "thinking", "signature"), block_index=block_index, now=now)
+        return None, False
+
+    @staticmethod
+    def _frame_without_stream_strings(
+        frame: Mapping[str, object], ev: Mapping[str, object], container_key: str, fields: tuple[str, ...],
+    ) -> dict[str, object]:
+        """Return a copy of frame omitting ONLY string values of active stream fields under event[container_key]."""
+        out = dict(frame)
+        clean_ev = dict(ev)
+        container = ev.get(container_key)
+        if isinstance(container, dict):
+            clean_ev[container_key] = {
+                k: v for k, v in container.items()
+                if not (k in fields and type(v) is str)
+            }
+        out["event"] = clean_ev
+        return out
+
+    def _scan_stream_text_frame(
+        self, frame: Mapping[str, object], ev: Mapping[str, object], ev_type: str, ftype_str: str, *, now: float,
+    ) -> bool:
+        container_key = "content_block" if ev_type == "content_block_start" else "delta"
+        stream_fields = ("text", "thinking") if ev_type == "content_block_start" else ("text", "partial_json", "thinking", "signature")
+        rest = self._frame_without_stream_strings(frame, ev, container_key, stream_fields)
+        echo_ref = self._run_token_check(
+            lambda: self._token_tripwire.check_tree(rest, message_type=ftype_str, field="frame"),
+            None,
+        )
+        delta_echo, entered_pending = self._scan_child_stream_delta_tokens(ev, now=now)
+        if entered_pending:
+            return True
+        echo_ref = delta_echo if echo_ref is None else echo_ref
+        if echo_ref is not None:
+            raise echo_ref
+        return False
+
+    def _scan_child_frame_tokens(self, raw_line: bytes, frame: Mapping[str, object], ftype: object, *, now: float) -> bool:
+        """Scan child frame for leaks. Returns True iff frame entered verdict_pending and must be dropped."""
+        ftype_str = str(ftype)
+        ev = frame.get("event") if ftype == "stream_event" else None
+        ev_type = ev.get(_KEY_TYPE) if isinstance(ev, dict) else None
+        if ev_type in ("content_block_delta", "content_block_start"):
+            assert isinstance(ev, dict)
+            return self._scan_stream_text_frame(frame, ev, str(ev_type), ftype_str, now=now)
+        echo_ref = self._run_token_check(
+            lambda: self._token_tripwire.check_text(
+                raw_line.decode("utf-8", errors="replace"),
+                message_type=ftype_str,
+                field="raw_line",
+                streaming=False,
+            ),
+            None,
+        )
+        echo_ref = self._run_token_check(
+            lambda: self._token_tripwire.check_tree(frame, message_type=ftype_str, field="frame"),
+            echo_ref,
+        )
+        if isinstance(ev, dict):
+            self._scan_child_stream_delta_tokens(ev, now=now)
+        if echo_ref is not None:
+            # Ruling §2: allow validated `user` tool-result replay frames when 100% of matches are known sandbox echoes.
+            if ftype == _TYPE_USER:
+                return False
+            raise echo_ref
+        return False
+
+    def _decode_child_line(self, raw_line: bytes) -> dict[str, object]:
+        try:
+            return decode_t2c_line(raw_line, direction=_DIR_H2S, max_bytes=MAX_LINE_BYTES)
+        except T2cRefusal:
+            if self._verdict_pending_token is not None:
+                self._clear_verdict_pending()
+                raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type="stream_event", field="verdict_pending_parse", refusal_class="upstream") from None
+            raise
+
+    def _handle_child_ctrl_cancel(self, frame: Mapping[str, object], *, now: float, write_sandbox: Callable[[bytes], None]) -> bool:
+        req_id = frame.get(_KEY_REQUEST_ID)
+        if set(frame) != {_KEY_TYPE, _KEY_REQUEST_ID} or type(req_id) is not str:
+            raise T2cRefusal("invalid_holder_cancel_request", direction=_DIR_H2S, message_type=_TYPE_CTRL_CANCEL, refusal_class="upstream")
+        if self._correlator.cancel_holder_request(req_id, now=now):
+            write_sandbox(encode_t2c_line({_KEY_TYPE: _TYPE_CTRL_CANCEL, _KEY_REQUEST_ID: req_id}))
+        else:
+            self._outcome.dropped_info_types.append("child_cancel_unmatched")
         return True
 
     def process_child_line(self, raw_line: bytes, *, write_child: Callable[[bytes], None], write_sandbox: Callable[[bytes], None]) -> bool:
         """Process one NDJSON line from child `claude`. Returns False when (e0) exits cleanly."""
         now = self._clock()
-        frame = decode_t2c_line(raw_line, direction=_DIR_H2S, max_bytes=MAX_LINE_BYTES)
+        frame = self._decode_child_line(raw_line)
+        if self._verdict_pending_token is not None:
+            return self._advance_verdict_pending(raw_line, frame, now=now)
         ftype = frame.get(_KEY_TYPE)
+        if self._scan_child_frame_tokens(raw_line, frame, ftype, now=now):
+            return True
         if ftype == "stream_event":
             ev = frame.get("event")
             if isinstance(ev, dict) and ev.get(_KEY_TYPE) == "message_start":
                 self._budget.reset_model_call()
                 self._tool_step_window = False
                 self._tool_step_next_count = 0
+                self._last_step_usage = None
+                self._current_step_msg_id = None
         self._budget.record_to_sandbox(len(raw_line))
         if ftype == _TYPE_CTRL_RESP:
             return self._handle_child_ctrl_resp(frame, write_sandbox=write_sandbox)
         if ftype == _TYPE_CTRL_CANCEL:
-            req_id = frame.get(_KEY_REQUEST_ID)
-            if set(frame) != {_KEY_TYPE, _KEY_REQUEST_ID} or type(req_id) is not str:
-                raise T2cRefusal("invalid_holder_cancel_request", direction=_DIR_H2S, message_type=_TYPE_CTRL_CANCEL, refusal_class="upstream")
-            if self._correlator.cancel_holder_request(req_id, now=now):
-                write_sandbox(encode_t2c_line({_KEY_TYPE: _TYPE_CTRL_CANCEL, _KEY_REQUEST_ID: req_id}))
-            else:
-                self._outcome.dropped_info_types.append("child_cancel_unmatched")
-            return True
+            return self._handle_child_ctrl_cancel(frame, now=now, write_sandbox=write_sandbox)
         if ftype == _TYPE_SYSTEM:
             return self._handle_child_system(frame, write_sandbox=write_sandbox)
         if ftype == _TYPE_CTRL_REQ:
@@ -612,6 +896,47 @@ class ClaudeT2cHolder:
         write_sandbox(encode_t2c_line(clean))
         return True
 
+    def _record_message_start_usage(self, ev: Mapping[str, object]) -> None:
+        pair = extract_claude_usage_pair(ev)
+        if pair is None:
+            return
+        msg = ev.get("message")
+        msg_id = msg.get("id") if isinstance(msg, dict) else None
+        self._last_step_usage = pair
+        self._current_step_msg_id = msg_id if type(msg_id) is str else None
+
+    def _record_message_delta_usage(self, ev: Mapping[str, object]) -> None:
+        ev_usage = ev.get("usage")
+        out_tok = ev_usage.get("output_tokens") if isinstance(ev_usage, dict) else None
+        if type(out_tok) is int and out_tok >= 0:
+            prev_in = self._last_step_usage[0] if self._last_step_usage is not None else 0
+            self._last_step_usage = (prev_in, out_tok)
+
+    def _record_stream_event_usage(self, ev: Mapping[str, object]) -> None:
+        ev_type = ev.get(_KEY_TYPE)
+        if ev_type == "message_start":
+            self._record_message_start_usage(ev)
+        elif ev_type == "message_delta":
+            self._record_message_delta_usage(ev)
+
+    def _record_assistant_usage(self, clean: Mapping[str, object]) -> None:
+        pair = extract_claude_usage_pair(clean)
+        if pair is None:
+            return
+        msg = clean.get("message")
+        msg_id = msg.get("id") if isinstance(msg, dict) else None
+        if type(msg_id) is str and msg_id in self._seen_assistant_msg_ids:
+            if self._last_step_usage is not None:
+                self._last_step_usage = (self._last_step_usage[0], max(self._last_step_usage[1], pair[1]))
+            return
+        if type(msg_id) is str:
+            self._seen_assistant_msg_ids.add(msg_id)
+        if self._last_step_usage is not None and msg_id == self._current_step_msg_id:
+            self._last_step_usage = (pair[0], max(self._last_step_usage[1], pair[1]))
+        else:
+            self._last_step_usage = pair
+            self._current_step_msg_id = msg_id if type(msg_id) is str else None
+
     def _handle_child_stream_or_result(
         self, frame: Mapping[str, object], *, now: float, write_sandbox: Callable[[bytes], None],
     ) -> bool:
@@ -636,6 +961,10 @@ class ClaudeT2cHolder:
             return self._handle_pre_init_output(clean, now=now, write_sandbox=write_sandbox)
         if self._turn_claim_open and _frame_starts_opencode_tool_use(clean):
             self._tool_step_window = True
+        if clean[_KEY_TYPE] == "stream_event" and isinstance(clean.get("event"), dict):
+            self._record_stream_event_usage(clean["event"])
+        elif clean[_KEY_TYPE] == "assistant":
+            self._record_assistant_usage(clean)
         write_sandbox(encode_t2c_line(clean))
         if clean[_KEY_TYPE] != _TYPE_RESULT:
             return True
@@ -692,18 +1021,56 @@ class ClaudeT2cHolder:
             if self._on_turn_settle is not None:
                 self._on_turn_settle({}, False)
 
-    def handle_refusal(
+    def _handle_sandbox_echoed_token(
         self, refusal: T2cRefusal, *, kill_child: Callable[[], None], write_sandbox: Callable[[bytes], None],
     ) -> HolderOutcome:
-        """Execute normative Refusal Action: kill child, settle ambiguity once, record strike, enqueue 1-sentence error."""
         try:
             kill_child()
         finally:
-            self._settle_open_claim_unknown()
-            retired = self._strikes.record_refusal(refusal)
-            self._outcome.exit_reason = "refused"
+            if self._turn_claim_open:
+                self._turn_claim_open = False
+                if self._on_turn_settle is not None:
+                    self._on_turn_settle({}, True)
+            self._outcome.exit_reason = "sandbox_echoed_token_shape"
             self._outcome.refusal_receipt = refusal.receipt()
-            self._outcome.route_retired = retired
+            self._outcome.route_retired = True
+            self._outcome.stderr_bytes_captured = self._stderr.total_bytes
+            try:
+                write_sandbox(encode_t2c_line({
+                    _KEY_TYPE: _TYPE_RESULT,
+                    _KEY_SUBTYPE: "error_during_execution",
+                    "is_error": True,
+                    _TYPE_RESULT: SANDBOX_ECHOED_TOKEN_MESSAGE,
+                    "errors": ["sandbox_echoed_token_shape"],
+                    "session_id": self._cfg.session_alias,
+                }))
+            except OSError:
+                pass
+        return self._outcome
+
+    def handle_refusal(
+        self, refusal: T2cRefusal, *, kill_child: Callable[[], None], write_sandbox: Callable[[bytes], None],
+    ) -> HolderOutcome:
+        """Execute normative Refusal Action: kill child, retire/latch leak first, settle ambiguity, enqueue 1-sentence error."""
+        if refusal.code == "sandbox_echoed_token_shape":
+            return self._handle_sandbox_echoed_token(refusal, kill_child=kill_child, write_sandbox=write_sandbox)
+        is_cred_leak = refusal.code in ("credential_shape_leaked", "session_canary_leaked")
+        retired = self._strikes.record_refusal(refusal) or is_cred_leak
+        self._outcome.exit_reason = "refused"
+        self._outcome.refusal_receipt = refusal.receipt()
+        self._outcome.route_retired = retired
+        try:
+            kill_child()
+        finally:
+            if is_cred_leak and self._on_credential_leak is not None:
+                try:
+                    self._on_credential_leak(refusal)
+                except Exception:
+                    pass
+            try:
+                self._settle_open_claim_unknown()
+            except Exception:
+                pass
             self._outcome.stderr_bytes_captured = self._stderr.total_bytes
             try:
                 write_sandbox(_typed_error_frame(refusal.code, _format_refusal_user_message(refusal, route_retired=retired)))
@@ -752,6 +1119,9 @@ class ClaudeT2cHolder:
 
         try:
             self._run_io_loop(io, select_fn=select_fn, poll_timeout_s=poll_timeout_s)
+            if self._verdict_pending_token is not None:
+                self._clear_verdict_pending()
+                raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type="stream_event", field="verdict_pending_eof", refusal_class="upstream")
         except T2cRefusal as ref:
             self.handle_refusal(ref, kill_child=_stop_child, write_sandbox=lambda b: io.enqueue_sandbox(b, self._clock()))
         finally:
@@ -772,13 +1142,14 @@ class ClaudeT2cHolder:
         rlist: list[int] = []
         wlist: list[int] = []
         hw = self._cfg.out_buf_high_water
+        pending = self._verdict_pending_token is not None
         if io.c_err_open:
             rlist.append(io.c_err_fd)
-        if io.c_out_open and len(io.to_sandbox) < hw:
+        if io.c_out_open and (pending or len(io.to_sandbox) < hw):
             rlist.append(io.c_out_fd)
-        if io.s_r_open and len(io.to_child) < hw:
+        if io.s_r_open and not pending and len(io.to_child) < hw:
             rlist.append(io.sandbox_rfd)
-        if io.c_in_open and io.to_child:
+        if io.c_in_open and not pending and io.to_child:
             wlist.append(io.c_in_fd)
         if io.s_w_open and io.to_sandbox:
             wlist.append(io.sandbox_wfd)
@@ -798,12 +1169,18 @@ class ClaudeT2cHolder:
         return "idle_timeout" if elapsed > self._cfg.idle_between_turns_s else None
 
     def _check_loop_clocks(self, io: _LoopIO, now: float) -> str | None:
+        if self._verdict_pending_deadline is not None and now > self._verdict_pending_deadline:
+            self._clear_verdict_pending()
+            raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type="stream_event", field="verdict_pending_timeout", refusal_class="upstream")
         dt = max(0.0, now - io.last_tick_at)
         io.last_tick_at = now
         if self._turn_claim_open and not self._correlator.has_active_tools_call(now=now):
             io.turn_wall_elapsed += dt
-            if io.turn_wall_elapsed > self._cfg.dispatch_wall_s:
+            if self._verdict_pending_token is None and io.turn_wall_elapsed > self._cfg.dispatch_wall_s:
                 return "turn_wall_timeout"
+        if self._verdict_pending_token is not None:
+            self._check_write_stalls(io, now)
+            return None
         if self.check_post_interrupt_timeout():
             return "post_interrupt_wait_timeout"
         idle_reason = self._check_idle_clock(io, now)
@@ -812,10 +1189,14 @@ class ClaudeT2cHolder:
         return self._check_write_stalls(io, now)
 
     def _check_write_stalls(self, io: _LoopIO, now: float) -> str | None:
-        if io.to_child and io.child_stall_since is not None and (now - io.child_stall_since) > self._cfg.write_stall_s:
-            return "child_write_stall"
         if io.to_sandbox and io.sandbox_stall_since is not None and (now - io.sandbox_stall_since) > self._cfg.write_stall_s:
-            return "sandbox_write_stall"
+            if self._verdict_pending_token is not None:
+                io.to_sandbox.clear()
+                io.sandbox_stall_since = None
+            else:
+                return "sandbox_write_stall"
+        if self._verdict_pending_token is None and io.to_child and io.child_stall_since is not None and (now - io.child_stall_since) > self._cfg.write_stall_s:
+            return "child_write_stall"
         return None
 
     def _apply_clock_stop(self, io: _LoopIO, reason: str, now: float) -> None:
@@ -858,6 +1239,9 @@ class ClaudeT2cHolder:
         if not alive:
             io.s_w_open = False
             io.sandbox_stall_since = None
+            if self._verdict_pending_token is not None:
+                io.to_sandbox.clear()
+                return
             io.stop_reason = "sandbox_closed"
             self._outcome.exit_reason = "sandbox_closed"
             return
@@ -880,7 +1264,7 @@ class ClaudeT2cHolder:
                 io.c_err_open = False
         if io.c_out_fd in r_ready and not self._read_child_stdout(io):
             return False
-        if io.sandbox_rfd in r_ready and not self._read_sandbox_stdin(io):
+        if self._verdict_pending_token is None and io.sandbox_rfd in r_ready and not self._read_sandbox_stdin(io):
             return False
         return True
 

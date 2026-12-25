@@ -628,3 +628,16 @@ class InstanceRequestBudget:
             self._uncertain_charges += 1
             self._pending_uncertain_notice = True
             return "uncertain_charged"
+
+    def record_settled_output_correction(self, extra_tokens: int) -> None:
+        """Charge additional settled output tokens reconciled at turn end for earlier placeholder steps."""
+        if type(extra_tokens) is not int or extra_tokens < 0:
+            raise ProviderIntegrityError(
+                "invalid_usage_tuple",
+                "Usage correction must be a non-negative integer.",
+            )
+        if extra_tokens == 0:
+            return
+        with self._coord._lock:
+            self._usage_used += extra_tokens
+            self._coord._total_usage_used += extra_tokens

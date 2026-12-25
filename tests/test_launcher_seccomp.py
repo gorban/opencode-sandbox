@@ -725,10 +725,68 @@ class ManagedSessionHardeningTests(unittest.TestCase):
         self.assertIn("could not disable core dumps", result.stderr)
 
     def test_the_session_agent_and_relays_are_checked_after_creation(self):
+        import ast
         import inspect
+        import textwrap
+
         start = inspect.getsource(self.broker._start_session_agent)
-        self.assertLess(start.index("coordinator.record_container(agent_id)"),
-                        start.index("_verify_agent_hardening(agent_id, spec)"))
+        fn = ast.parse(textwrap.dedent(start)).body[0]
+        record_idx = verify_idx = None
+        for idx, stmt in enumerate(fn.body):
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                continue
+            call = stmt.value
+            if (
+                isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "coordinator"
+                and call.func.attr == "record_container"
+                and [getattr(arg, "id", None) for arg in call.args] == ["agent_id"]
+            ):
+                record_idx = idx
+            elif (
+                isinstance(call.func, ast.Name)
+                and call.func.id == "_verify_agent_hardening"
+                and [getattr(arg, "id", None) for arg in call.args] == ["agent_id", "spec"]
+                and any(kw.arg == "xdg_dir" for kw in call.keywords)
+            ):
+                verify_idx = idx
+        self.assertIsNotNone(record_idx, "missing coordinator.record_container(agent_id) call")
+        self.assertIsNotNone(verify_idx, "missing _verify_agent_hardening(agent_id, spec, ...) call")
+        self.assertLess(record_idx, verify_idx)
+
+        # Behavioral guarantee: if _verify_agent_hardening fails, agent_id is already recorded for cleanup.
+        import tempfile
+        import threading
+        from types import SimpleNamespace
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            cfg_path = self.broker._write_session_opencode_config(root, {})
+            xdg_dir = root / "opencode-xdg"
+            coord = self.broker._SessionSlotCoordinator(threading.Event())
+            self.addCleanup(coord.release_slot_root_pins)
+            fake_id = "f" * 64
+            plan = SimpleNamespace(
+                admitted=[SimpleNamespace(spec=SimpleNamespace(kind="openai"))],
+                ui_mode="full",
+            )
+            with (
+                mock.patch.object(
+                    self.broker,
+                    "podman",
+                    return_value=subprocess.CompletedProcess(("create",), 0, stdout=f"{fake_id}\n".encode("ascii"), stderr=b""),
+                ),
+                mock.patch.object(
+                    self.broker,
+                    "_verify_agent_hardening",
+                    side_effect=RuntimeError("Agent container failed hardening verification"),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "hardening verification"):
+                    self.broker._start_session_agent(self.spec, plan, cfg_path, xdg_dir, coord, None)
+            self.assertIn(fake_id, coord._created_containers)
         details = {"HostConfig": {"ReadonlyRootfs": True, "Privileged": False, "IpcMode": "private",
                                   "PidMode": "private", "CgroupMode": "private",
                                   "SecurityOpt": ["no-new-privileges", f"seccomp={self.spec['seccomp']}"],

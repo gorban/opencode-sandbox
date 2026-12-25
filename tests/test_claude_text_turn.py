@@ -1264,6 +1264,41 @@ class PrivateClaudeTextTests(unittest.TestCase):
         with self.assertRaisesRegex(TurnRefused, "delivery_closed"):
             self.commit(grant)
 
+    def _assert_session_oc_claude_registration(self, session_src: str) -> None:
+        tree = ast.parse(session_src)
+        for node in ast.walk(tree):
+            names = (
+                [value.name for value in node.names] if isinstance(node, ast.Import)
+                else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            )
+            self.assertTrue(all(name.split(".")[0] != "oc_claude" for name in names))
+        assignments: dict[str, ast.AST] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                assignments[stmt.target.id] = stmt.value
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        assignments[target.id] = stmt.value
+        self.assertIn("_ADMISSION_PACKAGES", assignments)
+        pkg_val = ast.literal_eval(assignments["_ADMISSION_PACKAGES"])
+        self.assertIsInstance(pkg_val, tuple)
+        pkg_claude = {item for item in pkg_val if isinstance(item, str) and "oc_claude" in item}
+        self.assertEqual(pkg_claude, {"oc_claude"})
+        self.assertIn("_ALLOWED_NON_PY", assignments)
+        non_py_node = assignments["_ALLOWED_NON_PY"]
+        self.assertIsInstance(non_py_node, ast.Call)
+        self.assertIsInstance(non_py_node.func, ast.Name)
+        self.assertEqual(non_py_node.func.id, "frozenset")
+        self.assertEqual(len(non_py_node.args), 1)
+        non_py_val = ast.literal_eval(non_py_node.args[0])
+        non_py_claude = {
+            item for item in non_py_val
+            if isinstance(item, tuple) and any(isinstance(part, str) and "oc_claude" in part for part in item)
+        }
+        self.assertEqual(non_py_claude, {("oc_claude", "native_namespace.c")})
+        self.assertEqual(session_src.count("oc_claude"), len(pkg_claude) + len(non_py_claude))
+
     def test_private_components_have_no_test_imports_or_launcher_registration(self):
         root = Path(__file__).resolve().parents[1]
         for path in (root / "oc_claude").glob("*.py"):
@@ -1274,7 +1309,23 @@ class PrivateClaudeTextTests(unittest.TestCase):
                     else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
                 )
                 self.assertTrue(all(name.split(".")[0] not in {"tests", "e2e"} for name in names))
-        for name in ("oc-sandbox", "oc-openai-session.py", "oc-orchestrate.py"):
+        session_src = (root / "oc-openai-session.py").read_text(encoding="utf-8")
+        self._assert_session_oc_claude_registration(session_src)
+        with self.assertRaises(AssertionError):
+            self._assert_session_oc_claude_registration(
+                session_src.replace('"oc_claude",', '"oc_claude",\n    "oc_claude.t2c_session_adapter",', 1),
+            )
+        with self.assertRaises(AssertionError):
+            self._assert_session_oc_claude_registration(
+                session_src.replace(
+                    '("oc_claude", "native_namespace.c"),',
+                    '("oc_claude", "native_namespace.c"),\n    ("oc_claude", "extra.c"),',
+                    1,
+                ),
+            )
+        with self.assertRaises(AssertionError):
+            self._assert_session_oc_claude_registration(session_src + "\n# oc_claude\n")
+        for name in ("oc-sandbox", "oc-orchestrate.py"):
             self.assertNotIn("oc_claude", (root / name).read_text(encoding="utf-8"))
 
     def test_interruption_at_delivery_commit_boundary(self):

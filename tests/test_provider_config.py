@@ -241,7 +241,7 @@ class ProviderConfigTests(unittest.TestCase):
         check(info(shared, 65534), current=Path("/tmp"), is_target=False, uid=1000)
         check(info(shared, 0), current=Path("/tmp"), is_target=False, uid=1000)
         # The world-writable exception needs every condition: exactly /tmp, as an ancestor, owned by
-        # root or nobody, with the sticky bit (PR #248 review, P3-1).
+        # root or nobody, with the sticky bit (PR #248 review, ).
         for name, status, current, is_target in (
             ("another owner", info(shared, 1001), Path("/tmp"), False),
             ("no sticky bit", info(stat.S_IFDIR | 0o777, 0), Path("/tmp"), False),
@@ -1167,7 +1167,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
                 oh._validate_sandbox_boundary(state, None)
             self.assertEqual(sb_e.exception.code, "hold_store_untrusted")
 
-        # L2G2-P2-2: missing <provider_state_dir> with create=True raises OrdinaryHoldError (not AssertionError).
+        # L2G2-missing <provider_state_dir> with create=True raises OrdinaryHoldError (not AssertionError).
         missing_store = OrdinaryHoldStore(td / "no-such-state-dir", "openai")
         with self.assertRaises(OrdinaryHoldError) as ms_e:
             missing_store.acquire_live_slot(acct)
@@ -1205,7 +1205,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
             with self.assertRaises(OrdinaryHoldError):
                 oh._open_lock_file(pfd, "bad.lock", create=False, wait=0.0, clock=oh.time.monotonic, untrusted_code="u")
 
-            # _atomic_write_json oversized & failure before replace wraps OSError as hold_store_io_error (L2G2-P1-2)
+            # _atomic_write_json oversized & failure before replace wraps OSError as hold_store_io_error (L2G2-)
             with self.assertRaises(OrdinaryHoldError):
                 oh._atomic_write_json(pfd, "big.json", {"x": "a" * (oh.MAX_HOLD_BYTES + 10)})
             with patch("os.replace", side_effect=OSError(errno.ENOSPC, "no space")):
@@ -1250,7 +1250,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
             oh._validate_pending_payload({"version": 9, "provider": "openai", "account_key": acct, "entries": {}},
                                          expected_provider="openai", expected_account_key=acct)
 
-        # L2G2-P2-1: Google store defaults require_scope_key=True; empty dir OK, missing key with account dir fails closed!
+        # L2G2-Google store defaults require_scope_key=True; empty dir OK, missing key with account dir fails closed!
         g_state = td / "g_empty"
         g_state.mkdir(mode=0o700)
         (g_state / "ordinary-holds").mkdir(mode=0o700)
@@ -1295,7 +1295,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
                 with self.assertRaises(OrdinaryHoldError):
                     oh._sweep_idle_dead_live_locks(afd, set())
             bad_ll.unlink()
-            # _file_recovery_fingerprint: EACCES tolerated, ELOOP & samestat mismatch rejected (L2G2-P2-3)
+            # _file_recovery_fingerprint: EACCES tolerated, ELOOP & samestat mismatch rejected (L2G2-)
             (acct_dir / "fp-test.json").write_bytes(b"abc")
             (acct_dir / "fp-test.json").chmod(0o600)
             with patch("os.open", side_effect=OSError(errno.EACCES, "no")):
@@ -1310,7 +1310,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
                     oh._file_recovery_fingerprint(afd, "fp-test.json")
                 self.assertEqual(ss_e.exception.code, "untrusted_hold_store")
             (acct_dir / "fp-test.json").unlink()
-            # L2G2-P1-2: _sweep_idle_dead_live_locks & _write_pending_locked wrap OSError as hold_store_io_error
+            # L2G2-_sweep_idle_dead_live_locks & _write_pending_locked wrap OSError as hold_store_io_error
             dead_sw = acct_dir / ("live-" + "c" * 32 + ".lock")
             dead_sw.write_bytes(b"")
             dead_sw.chmod(0o600)
@@ -1407,7 +1407,7 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
             with self.assertRaises(OrdinaryHoldError) as st_e:
                 store.execute_recovery(plan_h)
             self.assertEqual(st_e.exception.code, "untrusted_hold_store")
-        # L2G2-P1-2: execute_recovery & _write_unique_archive_locked wrap storage OSError as hold_store_io_error
+        # L2G2-execute_recovery & _write_unique_archive_locked wrap storage OSError as hold_store_io_error
         rec_tmp = acct_dir / "recovered"
         rec_tmp.mkdir(mode=0o700, exist_ok=True)
         rec_tmp_fd = os.open(rec_tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -1510,6 +1510,35 @@ class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
                     self.assertEqual(up.exception.code, "untrusted_hold_store")
         finally:
             live_keep.release_without_unlink()
+
+    def test_claude_instance_tools_and_rolling_caps_config_validation(self):
+        from oc_providers.config import ProviderConfigError, _parse_provider_config_bytes
+
+        sandbox = Path("/sandbox-none")
+        good = _parse_provider_config_bytes(
+            b"[providers.claude.work]\nenabled = true\nauth_mode = \"subscription\"\n"
+            b"tools = \"on\"\nrolling_5h_tokens = 200000000\nrolling_7d_tokens = 1200000000\n",
+            sandbox=sandbox,
+        )
+        spec = good.get("claude", "work")
+        self.assertIsNotNone(spec)
+        self.assertEqual((spec.tools, spec.rolling_5h_tokens, spec.rolling_7d_tokens), ("on", 200_000_000, 1_200_000_000))
+
+        default_claude = _parse_provider_config_bytes(
+            b"[providers.claude.personal]\nenabled = true\nauth_mode = \"subscription\"\n",
+            sandbox=sandbox,
+        ).get("claude", "personal")
+        self.assertEqual((default_claude.tools, default_claude.rolling_5h_tokens, default_claude.rolling_7d_tokens), ("off", None, None))
+
+        for bad_toml in (
+            b"[providers.openai.work]\nenabled = true\nauth_mode = \"subscription\"\ntools = \"on\"\n",
+            b"[providers.google.work]\nenabled = true\nauth_mode = \"subscription\"\nrolling_5h_tokens = 2000000\n",
+            b"[providers.claude.work]\nenabled = true\nauth_mode = \"subscription\"\ntools = \"maybe\"\n",
+            b"[providers.claude.work]\nenabled = true\nauth_mode = \"subscription\"\nrolling_5h_tokens = 100\n",
+            b"[providers.claude.work]\nenabled = true\nauth_mode = \"subscription\"\nrolling_5h_tokens = 500000000\nrolling_7d_tokens = 100000000\n",
+        ):
+            with self.assertRaises(ProviderConfigError):
+                _parse_provider_config_bytes(bad_toml, sandbox=sandbox)
 
 
 if __name__ == "__main__":
