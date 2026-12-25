@@ -148,7 +148,7 @@ class NativeNamespaceTest(unittest.TestCase):
                     f"--unit={launch.unit}", f"--description={launch.description}",
                     "--property=KillMode=control-group", f"--property=RuntimeMaxSec={lifetime}",
                     "--property=TimeoutStopSec=3s", "--property=NoNewPrivileges=yes",
-                    "--expand-environment=no", "--",
+                    "--property=LimitCORE=0", "--expand-environment=no", "--",
                 )
 
             # 1. Signed-out variant
@@ -387,6 +387,7 @@ class InferenceNamespaceTest(unittest.TestCase):
         self.assertIn("--property=RuntimeMaxSec=12h", argv)
         self.assertIn("--property=KillMode=control-group", argv)
         self.assertIn("--property=NoNewPrivileges=yes", argv)
+        self.assertIn("--property=LimitCORE=0", argv[:argv.index("--")])
         # No tmpfs on /run/oc-proof/home (settled RO $HOME).
         for idx in range(len(argv) - 1):
             if argv[idx] == "--tmpfs":
