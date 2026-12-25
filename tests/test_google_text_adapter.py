@@ -6168,6 +6168,299 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
                 fwd._handle_inference_call(cap_nf, req)
             self.assertTrue(bytes(cap_nf.buf).startswith(b"HTTP/1.1 403"))
 
+    def test_two_enabled_google_accounts_with_gpt_in_one_picker_route_isolate_and_filter(self):
+        from oc_google import session_adapter as sa
+        from oc_google.live_acp_client import LiveAcpTurnResult
+        from oc_google.metadata_destination import InferenceForwardReceipt
+        from oc_google.registration import Phase
+        from oc_openai.session_adapter import build_openai_provider_entry
+        from oc_openai.session_broker import REQUEST_LENGTH, relay_mod as _relay_mod
+        from oc_providers.catalog import (
+            build_multi_provider_opencode_config,
+            plan_interactive_launch,
+        )
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+        from oc_providers.contracts import (
+            InstancePreflight,
+            ProviderInstanceSpec,
+            ReadinessState,
+        )
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore
+
+        hold_state = self.root / "two-acct-holds"
+        hold_state.mkdir(mode=0o700)
+        hold_store = OrdinaryHoldStore(hold_state, "google", sandbox_root=self.root / "opencode-sandbox")
+        hold_store.load_or_create_scope_key()
+
+        prof_p = self.root / "prof-personal"
+        prof_w = self.root / "prof-work"
+        prof_p.mkdir(mode=0o700)
+        prof_w.mkdir(mode=0o700)
+        acct_p = "1" * 64
+        acct_w = "2" * 64
+        build_digest = "a" * 64
+        profiles = {
+            "personal": sa.GoogleProfileSnapshot(
+                label="personal", generation="gen-pers", build_digest=build_digest,
+                models=("gemini-2.5-pro", "gemini-2.5-flash"),
+                profile_dir=prof_p, account_hold_key=acct_p,
+            ),
+            "work": sa.GoogleProfileSnapshot(
+                label="work", generation="gen-work", build_digest=build_digest,
+                models=("gemini-2.5-pro",),
+                profile_dir=prof_w, account_hold_key=acct_w,
+            ),
+        }
+        reg_status: dict[str, object] = {
+            "personal": SimpleNamespace(
+                generation="gen-pers", phase=Phase.COLD_RETIREMENT_OBSERVED, build_digest=build_digest,
+            ),
+            "work": SimpleNamespace(
+                generation="gen-work", phase=Phase.COLD_RETIREMENT_OBSERVED, build_digest=build_digest,
+            ),
+        }
+
+        holder_calls: list[tuple[str, Path, str]] = []
+        missing_usage_labels: set[str] = set()
+
+        class _IsolatedHolderRunner:
+            def __init__(self, snap: sa.GoogleProfileSnapshot):
+                self._snap = snap
+                self._n = 0
+
+            def new_session(self, *, deadline):
+                del deadline
+                self._n += 1
+                return f"sid-{self._snap.label}-{self._n}"
+
+            def run_turn(self, *, session_id, model, prompt_text, deadline, cancel_event, claim_budget, on_receipt=None):
+                del deadline, cancel_event, on_receipt
+                holder_calls.append((self._snap.label, self._snap.profile_dir, model))
+                claim_budget(20_000)
+                if self._snap.label in missing_usage_labels:
+                    rec = InferenceForwardReceipt(200, b"", True, "STOP", None, None, None, None, False)
+                else:
+                    rec = InferenceForwardReceipt(200, b"", True, "STOP", 40, 10, 0, 50, False)
+                return LiveAcpTurnResult(text=f"holder:{self._snap.label}:{session_id}", receipt=rec)
+
+            def close(self):
+                pass
+
+        class _MinimalOpenAIAdapter:
+            kind = "openai"
+            requires_prepared_grant = False
+
+            def is_qualified(self, auth_mode: str, placement: str) -> bool:
+                return auth_mode == "subscription" and placement == "sandbox"
+
+            def discover_instances(self):
+                return (ProviderInstanceSpec(kind="openai", label="personal", enabled=True, auth_mode="subscription"),)
+
+            def preflight_instance(self, spec: ProviderInstanceSpec) -> InstancePreflight:
+                return InstancePreflight(
+                    spec=spec,
+                    readiness=ReadinessState.READY,
+                    models=("gpt-5.4",),
+                )
+
+            def provider_config_entry(self, preflight, *, port, worker_token, display_label=None, proof_hardened=False):
+                del proof_hardened
+                return build_openai_provider_entry(
+                    label=display_label or preflight.spec.label,
+                    port=port,
+                    worker_token=worker_token,
+                    models=preflight.models,
+                )
+
+        google_adapter = sa.GoogleSessionAdapter(
+            profile_loader=lambda: profiles,
+            runner_factory=_IsolatedHolderRunner,
+            status_checker=lambda label: reg_status.get(label),
+            expected_build_digest=lambda: build_digest,
+            hold_state_dir=hold_state,
+        )
+        adapters = {"openai": _MinimalOpenAIAdapter(), "google": google_adapter}
+
+        cfg = ProviderConfig(
+            instances=(
+                ProviderInstanceSpec(kind="openai", label="personal", enabled=True, auth_mode="subscription"),
+                ProviderInstanceSpec(kind="google", label="personal", enabled=True, auth_mode="subscription"),
+                ProviderInstanceSpec(kind="google", label="work", enabled=True, auth_mode="subscription"),
+            ),
+            provider_defaults={},
+            launch=LaunchDefaults(),
+        )
+
+        class _Term:
+            def attended(self): return True
+            def write(self, _t): pass
+            def error(self, _t): pass
+            def confirm(self, _p): return True
+            def choose(self, _p, _opts): return 0
+
+        # 1. One launch with GPT + two enabled Google accounts -> separate picker rows with configured names.
+        plan = plan_interactive_launch(
+            instance_name="default", cwd="project", provider_filter="",
+            cli_ui_mode="default", config=cfg, adapters=adapters, terminal=_Term(),
+        )
+        self.assertEqual(
+            [item.spec.scoped_id for item in plan.admitted],
+            ["openai--personal", "google--personal", "google--work"],
+        )
+        opencode_cfg = build_multi_provider_opencode_config(
+            plan=plan,
+            adapters=adapters,
+            slot_ports={"openai--personal": 8411, "google--personal": 8412, "google--work": 8413},
+            slot_tokens={"openai--personal": "tok-oai", "google--personal": "tok-gp", "google--work": "tok-gw"},
+        )
+        providers = opencode_cfg["providers"]
+        self.assertIn("google/personal", providers["google--personal"]["name"])
+        self.assertIn("(work)", providers["google--work"]["name"])
+        self.assertIn("openai/personal", providers["openai--personal"]["name"])
+        self.assertIn("Gemini 2.5 Pro", providers["google--personal"]["models"]["gemini-2.5-pro"]["name"])
+        self.assertIn("Gemini 2.5 Pro", providers["google--work"]["models"]["gemini-2.5-pro"]["name"])
+        self.assertIn("GPT-5.4", providers["openai--personal"]["models"]["gpt-5.4"]["name"])
+
+        # 2. Separate holders, folders, budgets, and registrations; per-row routing + isolation.
+        coord = LaunchBudgetCoordinator()
+        budget_p = coord.budget_for("google--personal", "google/personal", max_requests=1, max_concurrent=1)
+        budget_w = coord.budget_for("google--work", "google/work", max_requests=5, max_concurrent=1)
+        slot_dir_p = self.root / "slot-gp"
+        slot_dir_w = self.root / "slot-gw"
+        slot_dir_p.mkdir(mode=0o700)
+        slot_dir_w.mkdir(mode=0o700)
+        pref_by_id = {item.spec.scoped_id: item for item in plan.admitted}
+
+        def _send(handle, token, prompt_text, *, port):
+            raw_body = json.dumps({
+                "model": "gemini-2.5-pro",
+                "tool_choice": "none",
+                "stream": True,
+                "store": False,
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt_text}]}],
+            }).encode("utf-8")
+            req = (
+                f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + raw_body
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(5.0)
+                sock.connect(str(handle.relay_paths.provider_socket))
+                sock.sendall(_relay_mod.PROOF_PREFIX + handle.job.relay_proof + REQUEST_LENGTH.pack(len(req)) + req)
+                buf = bytearray()
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                head, _, body = bytes(buf).partition(b"\r\n\r\n")
+                return int(head.split(b" ", 2)[1]), body
+            finally:
+                sock.close()
+
+        revoked_slots: list[int] = []
+        with google_adapter.open_slot(
+            pref_by_id["google--personal"], slot_index=0, slot_root=slot_dir_p, port=8412,
+            worker_token="tok-gp", acknowledged_exposure_digest=None,
+            on_revoke=revoked_slots.append, request_budget=budget_p,
+        ) as slot_p, google_adapter.open_slot(
+            pref_by_id["google--work"], slot_index=1, slot_root=slot_dir_w, port=8413,
+            worker_token="tok-gw", acknowledged_exposure_digest=None,
+            on_revoke=revoked_slots.append, request_budget=budget_w,
+        ) as slot_w:
+            slot_p.activate_route()
+            slot_w.activate_route()
+            self.assertNotEqual(slot_p.relay_paths.provider_socket, slot_w.relay_paths.provider_socket)
+
+            # Prompt on google/personal reaches ONLY personal's holder, folder, and budget.
+            st_p1, body_p1 = _send(slot_p, "tok-gp", "hello personal", port=8412)
+            self.assertEqual(st_p1, 200)
+            self.assertIn(b"holder:personal:", body_p1)
+            self.assertEqual(holder_calls, [("personal", prof_p, "gemini-2.5-pro")])
+            self.assertEqual(budget_p._used, 1)
+            self.assertEqual(budget_w._used, 0)
+
+            # Prompt on google/work reaches ONLY work's holder, folder, and budget.
+            st_w1, body_w1 = _send(slot_w, "tok-gw", "hello work", port=8413)
+            self.assertEqual(st_w1, 200)
+            self.assertIn(b"holder:work:", body_w1)
+            self.assertEqual(holder_calls[-1], ("work", prof_w, "gemini-2.5-pro"))
+            self.assertEqual(budget_p._used, 1)
+            self.assertEqual(budget_w._used, 1)
+
+            # Cross-account token on work slot is refused with zero extra holder calls.
+            st_x, _ = _send(slot_w, "tok-gp", "wrong token", port=8413)
+            self.assertEqual(st_x, 401)
+            self.assertEqual(len(holder_calls), 2)
+
+            # 3. Exhausting google/personal's budget refuses personal while leaving google/work usable.
+            st_p2, body_p2 = _send(slot_p, "tok-gp", "over budget", port=8412)
+            self.assertEqual(st_p2, 400)
+            self.assertIn(b"instance_request_limit_reached", body_p2)
+            st_w2, body_w2 = _send(slot_w, "tok-gw", "work still alive", port=8413)
+            self.assertEqual(st_w2, 200)
+            self.assertIn(b"holder:work:", body_w2)
+            self.assertEqual(budget_w._used, 2)
+
+            # 3b. Account-scoped durable hold isolation: 3 consecutive missing-usage answers on google/personal
+            #     latch telemetry_missing_hold ONLY on personal (refusing with recover-hold and 0 holder calls),
+            #     while google/work remains unheld and usable (200).
+            budget_p.max_requests = 10
+            budget_p._used = 0
+            missing_usage_labels.add("personal")
+            for idx in range(3):
+                st_mu, _ = _send(slot_p, "tok-gp", f"missing usage {idx}", port=8412)
+                self.assertEqual(st_mu, 200)
+            missing_usage_labels.discard("personal")
+            insp_p = hold_store.inspect_account(acct_p)
+            self.assertTrue(insp_p.held)
+            self.assertEqual(insp_p.reason, "telemetry_missing_hold")
+            self.assertFalse(hold_store.inspect_account(acct_w).held)
+            calls_before_held = len(holder_calls)
+            st_held, body_held = _send(slot_p, "tok-gp", "blocked while held", port=8412)
+            self.assertEqual(st_held, 400)
+            self.assertIn(b"recover-hold", body_held)
+            self.assertEqual(len(holder_calls), calls_before_held)
+            st_w_held, body_w_held = _send(slot_w, "tok-gw", "work usable while personal held", port=8413)
+            self.assertEqual(st_w_held, 200)
+            self.assertIn(b"holder:work:", body_w_held)
+
+            # 4. Signing out / disconnecting google/personal retires personal while leaving google/work usable.
+            budget_p._used = 0
+            budget_p._held_reason = None
+            budget_p._coord._held_accounts.clear()
+            hold_file_p = hold_state / "ordinary-holds" / acct_p / "ordinary-hold.json"
+            if hold_file_p.exists():
+                hold_file_p.unlink()
+            reg_status["personal"] = None
+            st_p3, body_p3 = _send(slot_p, "tok-gp", "after disconnect", port=8412)
+            self.assertEqual(st_p3, 400)
+            self.assertIn(b"slot_closed", body_p3)
+            st_w3, body_w3 = _send(slot_w, "tok-gw", "work still alive after personal disconnect", port=8413)
+            self.assertEqual(st_w3, 200)
+            self.assertIn(b"holder:work:", body_w3)
+            self.assertEqual(budget_w._used, 4)
+
+        # 5. --provider google/work leaves ONLY google--work admitted and configured.
+        plan_only_work = plan_interactive_launch(
+            instance_name="default", cwd="project", provider_filter="google/work",
+            cli_ui_mode="default", config=cfg, adapters=adapters, terminal=_Term(),
+        )
+        self.assertEqual([item.spec.scoped_id for item in plan_only_work.admitted], ["google--work"])
+        cfg_only_work = build_multi_provider_opencode_config(
+            plan=plan_only_work,
+            adapters=adapters,
+            slot_ports={"google--work": 8413},
+            slot_tokens={"google--work": "tok-gw"},
+        )
+        self.assertEqual(list(cfg_only_work["providers"].keys()), ["google--work"])
+        self.assertIn("(work)", cfg_only_work["providers"]["google--work"]["name"])
+        self.assertFalse(hold_store.inspect_account(acct_p).held)
+        self.assertFalse(hold_store.inspect_account(acct_w).held)
+
 
 if __name__ == "__main__":
     unittest.main()
