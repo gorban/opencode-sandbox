@@ -17,12 +17,14 @@ from sonar_exec import UNKNOWN, PublishError, capture
 ORGANIZATION = 'gorban'
 PROJECT = 'gorban_opencode-sandbox'
 SONAR = 'https://sonarcloud.io'
-TASK_ID = re.compile(r'[A-Za-z0-9_-]{10,90}')
-ANALYSIS_ID = re.compile(r'[A-Za-z0-9_-]{10,90}')
-CE_TOKEN = re.compile(rb'[A-Za-z0-9_-]{25,128}')
+TASK_ID = re.compile(r'[A-Za-z0-9_-]{10,90}', re.ASCII)
+ANALYSIS_ID = re.compile(r'[A-Za-z0-9_-]{10,90}', re.ASCII)
+PR_NUMBER = re.compile(r'[1-9]\d{0,9}', re.ASCII)
+CE_TOKEN = re.compile(rb'[A-Za-z0-9_-]{25,128}', re.ASCII)
 CE_URL = re.compile(
-    r'https://sonarcloud\.io/api/ce/component\?component=gorban_opencode-sandbox'
-    r'&(?:branch=main|pullRequest=[1-9][0-9]{0,9})', re.ASCII,
+    r'https://sonarcloud\.io/api/ce/(?:'
+    r'component\?component=gorban_opencode-sandbox&(?:branch=main|pullRequest=[1-9]\d{0,9})'
+    r'|task\?id=[A-Za-z0-9_-]{10,90})', re.ASCII,
 )
 SKEW = timedelta(seconds=10)
 METRICS = 'lines_to_cover,uncovered_lines,conditions_to_cover,uncovered_conditions'
@@ -124,33 +126,78 @@ def _ce_component(number, *, ce_credential):
         del ce_credential
 
 
-def task_snapshot(revision, task, since, *, ce_credential):
+def _ce_task(task, *, ce_credential):
     try:
-        ce_token(ce_credential)
-        result = _ce_component(revision.number, ce_credential=ce_credential)
+        if type(task) is not str or TASK_ID.fullmatch(task) is None:
+            raise PublishError('Invalid Sonar CE task ID')
+        url = f'{SONAR}/api/ce/task?' + urlencode({'id': task})
+        return json.loads(download(url, 2_000_000, mode='ce', ce_credential=ce_credential, label='ce_api'))
     finally:
         del ce_credential
-    if any(item['id'] != task for item in result['queue']):
-        raise PublishError('A competing Sonar analysis was queued during publication')
+
+
+def _is_foreign_ce_task(revision, item):
+    """True only when a shared CE task clearly names another PR (or main during a PR run)."""
+    if type(item) is not dict or item.get('componentKey') != PROJECT:
+        return False
+    pr, branch = item.get('pullRequest'), item.get('branch')
+    if branch is None and type(pr) is str and PR_NUMBER.fullmatch(pr) is not None:
+        return revision.number is None or pr != str(revision.number)
+    return revision.number is not None and pr is None and branch in (None, 'main')
+
+
+def _check_ce_competitors(revision, task, result):
+    if type(result) is not dict or type(result.get('queue')) is not list:
+        raise PublishError('Invalid Sonar CE component response')
+    for item in result['queue']:
+        if type(item) is not dict or type(item.get('id')) is not str or TASK_ID.fullmatch(item['id']) is None:
+            raise PublishError('Invalid Sonar CE queue entry')
+        if item['id'] != task and not _is_foreign_ce_task(revision, item):
+            raise PublishError('A competing Sonar analysis was queued during publication')
     current = result.get('current')
     if current is None:
-        return None
-    if current['id'] != task:
+        return
+    if type(current) is not dict or type(current.get('id')) is not str or TASK_ID.fullmatch(current['id']) is None:
+        raise PublishError('Invalid Sonar CE current task entry')
+    if current['id'] != task and not _is_foreign_ce_task(revision, current):
         raise PublishError('A different Sonar task is current')
-    if current['status'] != 'SUCCESS' or current['componentKey'] != PROJECT:
+
+
+def _validate_own_task(revision, task, since, result):
+    if type(result) is not dict or type(result.get('task')) is not dict:
+        raise PublishError('Invalid Sonar CE task response')
+    item = result['task']
+    if item.get('id') != task or item.get('componentKey') != PROJECT:
         raise PublishError('The exact Sonar task did not complete successfully')
-    branch, pr = current.get('branch'), current.get('pullRequest')
+    status = item.get('status')
+    if status in ('PENDING', 'IN_PROGRESS'):
+        return None
+    if status != 'SUCCESS':
+        raise PublishError('The exact Sonar task did not complete successfully')
+    branch, pr = item.get('branch'), item.get('pullRequest')
     if revision.number is None:
         # SonarQube Cloud leaves `branch` empty on a task for the main branch (seen 2026-12-01).
         valid = branch in (None, 'main') and pr is None
     else:
-        valid = str(pr) == str(revision.number)
-    if not valid or not ANALYSIS_ID.fullmatch(current.get('analysisId', '')):
+        valid = branch is None and type(pr) is str and pr == str(revision.number)
+    analysis_id = item.get('analysisId')
+    if not valid or type(analysis_id) is not str or not ANALYSIS_ID.fullmatch(analysis_id):
         raise PublishError('Sonar task has the wrong branch, PR or analysis ID')
-    submitted, started, executed = (stamp(current[k]) for k in ('submittedAt', 'startedAt', 'executedAt'))
+    submitted, started, executed = (stamp(item[k]) for k in ('submittedAt', 'startedAt', 'executedAt'))
     if not since - SKEW <= submitted <= started <= executed:
         raise PublishError('Sonar task timestamps do not match this submission')
-    return current['analysisId'], executed
+    return analysis_id, executed
+
+
+def task_snapshot(revision, task, since, *, ce_credential):
+    try:
+        ce_token(ce_credential)
+        component = _ce_component(revision.number, ce_credential=ce_credential)
+        _check_ce_competitors(revision, task, component)
+        detail = _ce_task(task, ce_credential=ce_credential)
+    finally:
+        del ce_credential
+    return _validate_own_task(revision, task, since, detail)
 
 
 def pr_identity(revision):
@@ -307,8 +354,7 @@ def confirm(revision, output, since, counts, required, previous_check_id, covera
         matched = verify_metrics(revision, counts, required)
         check = wait_for_check(revision, gate, since, previous_check_id) if revision.number else None
         now = task_snapshot(revision, task, since, ce_credential=ce_credential)
-        if ((now is not None and now != observed)
-                or analysis_identity(revision, analysis_id, since, executed) != identity):
+        if now != observed or analysis_identity(revision, analysis_id, since, executed) != identity:
             raise PublishError('Sonar analysis identity changed during verification')
         coverage = next((c.get('actualValue') for c in result['conditions']
                          if c['metricKey'] == 'new_coverage'), None)

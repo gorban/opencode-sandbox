@@ -343,10 +343,15 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     whole `main` `confirm` against the published analysis, with Sonar's token-free reads,
     passed with this change: task, analysis identity, gate (`ERROR`) and imported counters.
   - Observed during that replay: `api/ce/component` ignores `branch` and `pullRequest` and
-    returns the project's latest task and the whole queue. So `task_snapshot` fails closed if
-    any other analysis is queued, or finishes first, while a run confirms. With automatic
-    analysis off, only K1-A scans compete. Under heavy PR traffic, watch how often runs fail
-    this way and need a re-run.
+    returns the project's latest task and the whole queue. On 2026-12-24 six concurrent PR
+    publications overlapped within 42 seconds and 5 of 6 failed confirmation (`A different Sonar
+    task is current` or `A competing Sonar analysis was queued during publication`) even though
+    SonarQube Cloud processed all six cleanly. Fixed by querying our own task's state directly
+    from `api/ce/task?id=<TASK_ID>` (pinned alongside `api/ce/component` in `CE_URL` in both
+    `sonar_cloud.py` and `sonar_http.py`), ignoring only clearly foreign PR tasks (and empty/main
+    tasks during PR runs) in the shared `api/ce/component` scan while failing closed on same-target
+    or untargeted competitors, and tightening `confirm()`'s final check so `now != observed` or
+    any `project_pull_requests/list` / `latest_main` change fails closed.
   - `main`'s gate is `ERROR` under both methods. Automatic analysis already counted 1 new
     issue (a C const cast). The scanner adds 3 S3415 issues in spike scripts, and 97.2%
     coverage on new code, because the new-code definition is "previous version" and no

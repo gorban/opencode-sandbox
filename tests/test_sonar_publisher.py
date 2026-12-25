@@ -602,15 +602,21 @@ class CoverageTest(unittest.TestCase):
 
 class CloudTest(unittest.TestCase):
     def test_exact_ce_task_context_and_timestamps(self):
-        response = {'queue': [], 'current': ce_task()}
-        with patch.object(cloud, '_ce_component', return_value=response):
+        task_doc = ce_task()
+        response = {'queue': [], 'current': task_doc}
+        with patch.object(cloud, '_ce_component', return_value=response), \
+                patch.object(cloud, '_ce_task', return_value={'task': task_doc}):
             self.assertEqual(cloud.task_snapshot(REVISION, TASK, SINCE, ce_credential=CE_TOKEN)[0], ANALYSIS)
-            for key, value in [('pullRequest', '37'), ('componentKey', 'other'),
-                               ('submittedAt', '2026-11-21T19:10:00+0000'), ('id', 'another-task')]:
-                with self.subTest(key=key), patch.dict(response['current'], {key: value}):
+            for key, value in [('pullRequest', '37'), ('branch', 'feature'), ('componentKey', 'other'),
+                               ('submittedAt', '2026-11-21T19:10:00+0000'), ('id', 'another-task-01'),
+                               ('status', 'FAILED')]:
+                with self.subTest(key=key), patch.dict(task_doc, {key: value}):
                     with self.assertRaises(PublishError):
                         cloud.task_snapshot(REVISION, TASK, SINCE, ce_credential=CE_TOKEN)
-            with patch.dict(response, {'queue': [{'id': 'another-task'}]}), self.assertRaises(PublishError):
+            with patch.dict(response, {'queue': [{'id': 'another-task-01'}]}), self.assertRaises(PublishError):
+                cloud.task_snapshot(REVISION, TASK, SINCE, ce_credential=CE_TOKEN)
+            with patch.dict(response, {'current': {'id': 'another-task-01', 'componentKey': cloud.PROJECT, 'pullRequest': '36'}}), \
+                    self.assertRaises(PublishError):
                 cloud.task_snapshot(REVISION, TASK, SINCE, ce_credential=CE_TOKEN)
 
     def test_main_task_as_sonarqube_cloud_reports_it(self):
@@ -618,7 +624,8 @@ class CloudTest(unittest.TestCase):
         # and the consumer refused it, so no baseline was kept.
         main = checkout.Revision(HEAD, HEAD)
         current = dict(ce_task(), pullRequest=None, branch=None)
-        with patch.object(cloud, '_ce_component', return_value={'queue': [], 'current': current}):
+        with patch.object(cloud, '_ce_component', return_value={'queue': [], 'current': current}), \
+                patch.object(cloud, '_ce_task', return_value={'task': current}):
             self.assertEqual(cloud.task_snapshot(main, TASK, SINCE, ce_credential=CE_TOKEN)[0], ANALYSIS)
             for key, value in [('branch', 'main'), ('branch', 'feature'), ('pullRequest', '36'),
                                ('analysisId', '')]:
@@ -2347,6 +2354,7 @@ CE_CONFIRM_COUNTS_BY_PATH = {CE_CONFIRM_PATH: CE_CONFIRM_COUNTS}
 CE_CONFIRM_REQUIRED = frozenset({CE_CONFIRM_PATH})
 CE_CONFIRM_MAIN_URL = 'https://sonarcloud.io/api/ce/component?component=gorban_opencode-sandbox&branch=main'
 CE_CONFIRM_PR_URL = 'https://sonarcloud.io/api/ce/component?component=gorban_opencode-sandbox&pullRequest=36'
+CE_CONFIRM_TASK_URL = f'https://sonarcloud.io/api/ce/task?id={CE_CONFIRM_TASK}'
 CE_CONFIRM_NATIVE_URL = 'https://github.com/gorban/opencode-sandbox/runs/99'
 
 
@@ -2357,17 +2365,21 @@ def _ce_confirm_stamp(offset):
 class CEConfirmServer:
     """Imitate only the child transport's responses. Never start an HTTP child."""
 
-    def __init__(self, revision=CE_CONFIRM_PR):
+    def __init__(self, revision=CE_CONFIRM_PR, *, task_id=CE_CONFIRM_TASK, foreign_queue=None, foreign_current=None):
         self.revision = revision
+        self.task_id = task_id
         self.labels = []
         current = {
-            'id': CE_CONFIRM_TASK, 'componentKey': cloud.PROJECT, 'status': 'SUCCESS',
+            'id': task_id, 'componentKey': cloud.PROJECT, 'status': 'SUCCESS',
             'analysisId': CE_CONFIRM_ANALYSIS, 'submittedAt': _ce_confirm_stamp(1),
             'startedAt': _ce_confirm_stamp(2), 'executedAt': _ce_confirm_stamp(4),
         }
         if revision.number is not None:
             current['pullRequest'] = str(revision.number)
-        self.snapshots = [{'current': deepcopy(current), 'queue': []} for _ in range(2)]
+        comp_current = deepcopy(current) if foreign_current is None else deepcopy(foreign_current)
+        comp_queue = [] if foreign_queue is None else deepcopy(foreign_queue)
+        self.snapshots = [{'current': deepcopy(comp_current), 'queue': deepcopy(comp_queue)} for _ in range(2)]
+        self.tasks = [{'task': deepcopy(current)} for _ in range(2)]
         self.analysis = [{
             'key': CE_CONFIRM_ANALYSIS, 'revision': revision.head, 'date': _ce_confirm_stamp(1),
         } for _ in range(2)]
@@ -2390,20 +2402,31 @@ class CEConfirmServer:
 
     @property
     def ce_calls(self):
+        return [call for call in self.calls if urlsplit(call[0][-3]).path in ('/api/ce/component', '/api/ce/task')]
+
+    @property
+    def ce_component_calls(self):
         return [call for call in self.calls if urlsplit(call[0][-3]).path == '/api/ce/component']
+
+    @property
+    def ce_task_calls(self):
+        return [call for call in self.calls if urlsplit(call[0][-3]).path == '/api/ce/task']
 
     def __call__(self, argv, *, cwd, env, timeout, limit, payload, label):
         self.calls.append((argv, cwd, env, timeout, limit, payload))
         self.labels.append(label)
         url, mode = argv[-3], argv[-1]
         path = urlsplit(url).path
-        if path == '/api/ce/component':
+        if path in ('/api/ce/component', '/api/ce/task'):
             if mode != 'ce' or payload != CE_CONFIRM_TOKEN + b'\n':
                 return 1, b'', b'401\n'
-            index = len(self.ce_calls) - 1
-            if index in self.ce_responses:
-                return self.ce_responses[index]
-            response = self.snapshots[index]
+            ce_index = len(self.ce_calls) - 1
+            if ce_index in self.ce_responses:
+                return self.ce_responses[ce_index]
+            if path == '/api/ce/component':
+                response = self.snapshots[len(self.ce_component_calls) - 1]
+            else:
+                response = self.tasks[len(self.ce_task_calls) - 1]
         else:
             response = self.other_response(url, path)
         return 0, json.dumps(response).encode('ascii'), b''
@@ -2459,16 +2482,19 @@ class CEConfirmCloudTest(unittest.TestCase):
                     'new_coverage': '100', 'measures': CE_CONFIRM_COUNTS_BY_PATH,
                     'check': CE_CONFIRM_NATIVE_URL if revision.number else None, 'date': _ce_confirm_stamp(1),
                 })
-                self.assertEqual(len(server.ce_calls), 2)
-                for argv, cwd, env, timeout, limit, payload in server.ce_calls:
-                    self.assertEqual(argv[-3:], [expected_url, '2000000', 'ce'])
+                self.assertEqual(len(server.ce_calls), 4)
+                expected_urls = [expected_url, CE_CONFIRM_TASK_URL, expected_url, CE_CONFIRM_TASK_URL]
+                for (argv, cwd, env, timeout, limit, payload), want_url in zip(server.ce_calls, expected_urls):
+                    self.assertEqual(argv[-3:], [want_url, '2000000', 'ce'])
                     self.assertEqual(argv[:2], [sys.executable, '-IB'])
                     self.assertEqual(Path(argv[2]), cwd / 'sonar_http.py')
                     self.assertEqual((env, timeout, limit), ({'PATH': '/usr/bin:/bin', 'LANG': 'C'}, 12, 2_000_008))
                     self.assertNotIn(CE_CONFIRM_TOKEN.decode('ascii'), ' '.join(argv))
                     self.assertEqual(payload, CE_CONFIRM_TOKEN + b'\n')
                 self.assertEqual(server.calls[0], server.ce_calls[0])
-                self.assertEqual(server.calls[-2], server.ce_calls[1])
+                self.assertEqual(server.calls[1], server.ce_calls[1])
+                self.assertEqual(server.calls[-3], server.ce_calls[2])
+                self.assertEqual(server.calls[-2], server.ce_calls[3])
                 for argv, _cwd, _env, _timeout, _limit, payload in server.calls:
                     mode = argv[-1]
                     if mode == 'api':
@@ -2478,31 +2504,40 @@ class CEConfirmCloudTest(unittest.TestCase):
                     else:
                         self.assertEqual(mode, 'ce')
 
-    def test_first_current_is_required_and_second_may_disappear_only_if_identity_stays(self):
-        missing = CEConfirmServer(CE_CONFIRM_MAIN)
-        del missing.snapshots[0]['current']
-        with self.assertRaisesRegex(PublishError, 'did not expose the completed scanner task'):
-            self.call_confirm(missing)
-        self.assertEqual(len(missing.calls), 1)
+    def test_first_task_must_be_success_and_second_look_refuses_pending_or_identity_drift(self):
+        for pending in ('PENDING', 'IN_PROGRESS'):
+            server = CEConfirmServer(CE_CONFIRM_MAIN)
+            server.tasks[0]['task']['status'] = pending
+            with self.subTest(phase='first', status=pending), \
+                    self.assertRaisesRegex(PublishError, 'did not expose the completed scanner task'):
+                self.call_confirm(server)
+            self.assertEqual(len(server.calls), 2)
+
+            second_pending = CEConfirmServer(CE_CONFIRM_MAIN)
+            second_pending.tasks[1]['task']['status'] = pending
+            with self.subTest(phase='second', status=pending), \
+                    self.assertRaisesRegex(PublishError, 'identity changed during verification'):
+                self.call_confirm(second_pending)
+            self.assertEqual(len(second_pending.ce_calls), 4)
 
         absent = CEConfirmServer(CE_CONFIRM_MAIN)
         del absent.snapshots[1]['current']
         result = self.call_confirm(absent)
         self.assertEqual(result['analysis'], CE_CONFIRM_ANALYSIS)
-        self.assertEqual(len(absent.ce_calls), 2)
+        self.assertEqual(len(absent.ce_calls), 4)
         changed = CEConfirmServer(CE_CONFIRM_MAIN)
         del changed.snapshots[1]['current']
         changed.analysis[1]['date'] = _ce_confirm_stamp(2)
         with self.assertRaisesRegex(PublishError, 'identity changed during verification'):
             self.call_confirm(changed)
-        self.assertEqual(len(changed.ce_calls), 2)
+        self.assertEqual(len(changed.ce_calls), 4)
 
     def test_authentication_failures_never_retry_or_become_missing_current(self):
-        for index in (0, 1):
+        for index in (0, 1, 2, 3):
             for code in (401, 403):
                 server = CEConfirmServer(CE_CONFIRM_MAIN)
                 server.ce_responses[index] = (1, b'untrusted body', f'{code}\n'.encode('ascii'))
-                with self.subTest(snapshot=index + 1, code=code):
+                with self.subTest(ce_call=index + 1, code=code):
                     with self.assertRaises(HTTPError) as failure:
                         self.call_confirm(server)
                     self.assertEqual(failure.exception.code, code)
@@ -2512,30 +2547,127 @@ class CEConfirmCloudTest(unittest.TestCase):
                     self.assertTrue(all(call[0][-1] == 'ce' for call in server.ce_calls))
 
     def test_competing_queue_current_task_status_project_scope_and_timestamps_still_refuse(self):
-        cases = (
-            ('queue', [{'id': 'another task'}], 'competing'),
-            ('id', 'another task', 'different Sonar task'),
+        component_cases = (
+            ('queue', [{'id': 'another task'}], 'Invalid Sonar CE queue entry'),
+            ('queue', [{'id': 'anotherTask01'}], 'competing'),
+            ('queue', [{'id': 'anotherTask01', 'componentKey': cloud.PROJECT, 'pullRequest': '36'}], 'competing'),
+            ('current_id', 'another task', 'Invalid Sonar CE current task entry'),
+            ('current_id', 'anotherTask01', 'different Sonar task'),
+        )
+        for kind, value, denial in component_cases:
+            server = CEConfirmServer()
+            if kind == 'queue':
+                server.snapshots[0]['queue'] = value
+            else:
+                server.snapshots[0]['current']['id'] = value
+            with self.subTest(kind=kind, value=value), self.assertRaisesRegex(PublishError, denial):
+                self.call_confirm(server)
+            self.assertEqual(len(server.calls), 1)
+
+        task_cases = (
+            ('id', 'anotherTask01', 'did not complete'),
             ('status', 'FAILED', 'did not complete'),
+            ('status', 'CANCELED', 'did not complete'),
             ('componentKey', 'other_project', 'did not complete'),
             ('pullRequest', '37', 'wrong branch, PR or analysis ID'),
+            ('branch', 'feature', 'wrong branch, PR or analysis ID'),
             ('analysisId', 'invalid?', 'wrong branch, PR or analysis ID'),
             ('submittedAt', _ce_confirm_stamp(-11), 'timestamps'),
             ('startedAt', _ce_confirm_stamp(5), 'timestamps'),
         )
-        for key, value, denial in cases:
+        for key, value, denial in task_cases:
             server = CEConfirmServer()
-            if key == 'queue':
-                server.snapshots[0]['queue'] = value
-            else:
-                server.snapshots[0]['current'][key] = value
-            with self.subTest(field=key), self.assertRaisesRegex(PublishError, denial):
+            server.tasks[0]['task'][key] = value
+            with self.subTest(task_field=key), self.assertRaisesRegex(PublishError, denial):
                 self.call_confirm(server)
-            self.assertEqual(len(server.calls), 1)
+            self.assertEqual(len(server.calls), 2)
+
         server = CEConfirmServer(CE_CONFIRM_MAIN)
-        server.snapshots[0]['current']['branch'] = 'other'
+        server.tasks[0]['task']['branch'] = 'other'
         with self.assertRaisesRegex(PublishError, 'wrong branch'):
             self.call_confirm(server)
-        self.assertEqual(len(server.calls), 1)
+        self.assertEqual(len(server.calls), 2)
+
+    def test_six_overlapping_prs_and_main_overlap_pass_while_same_target_and_untargeted_fail(self):
+        prs = (427, 429, 433, 431, 432, 365)
+        for idx, number in enumerate(prs):
+            rev = checkout.Revision(CE_CONFIRM_HEAD, CE_CONFIRM_BASE, number, f'branch-{number}')
+            my_task = f'taskPR{number:06d}'
+            others = [
+                {'id': f'taskPR{other:06d}', 'componentKey': cloud.PROJECT, 'pullRequest': str(other)}
+                for other in prs if other != number
+            ]
+            foreign_current = others[(idx + 1) % len(others)]
+            server = CEConfirmServer(rev, task_id=my_task, foreign_queue=others, foreign_current=foreign_current)
+            with self.subTest(pr=number), patch.object(cloud, 'capture', side_effect=server):
+                result = cloud.confirm(
+                    rev, ['OK', my_task], CE_CONFIRM_SINCE,
+                    CE_CONFIRM_COUNTS_BY_PATH, CE_CONFIRM_REQUIRED, 7, ce_credential=CE_CONFIRM_TOKEN,
+                )
+            self.assertEqual(result['task'], my_task)
+            self.assertEqual(result['analysis'], CE_CONFIRM_ANALYSIS)
+            self.assertEqual(len(server.ce_calls), 4)
+
+        for main_entry in (
+            {'id': 'mainTask00001', 'componentKey': cloud.PROJECT},
+            {'id': 'mainTask00002', 'componentKey': cloud.PROJECT, 'branch': 'main'},
+        ):
+            server = CEConfirmServer(CE_CONFIRM_PR, foreign_queue=[main_entry], foreign_current=main_entry)
+            with self.subTest(pr_with_main=main_entry):
+                result = self.call_confirm(server)
+            self.assertEqual(result['analysis'], CE_CONFIRM_ANALYSIS)
+
+        foreign_pr = {'id': 'prTask000429', 'componentKey': cloud.PROJECT, 'pullRequest': '429'}
+        server_main = CEConfirmServer(CE_CONFIRM_MAIN, foreign_queue=[foreign_pr], foreign_current=foreign_pr)
+        self.assertEqual(self.call_confirm(server_main)['analysis'], CE_CONFIRM_ANALYSIS)
+
+        for comp in (
+            {'id': 'mainOther0001', 'componentKey': cloud.PROJECT},
+            {'id': 'mainOther0002', 'componentKey': cloud.PROJECT, 'branch': 'main'},
+        ):
+            for place in ('queue', 'current'):
+                s = CEConfirmServer(CE_CONFIRM_MAIN)
+                if place == 'queue':
+                    s.snapshots[0]['queue'] = [comp]
+                else:
+                    s.snapshots[0]['current'] = comp
+                with self.subTest(main_comp=comp, place=place), self.assertRaises(PublishError):
+                    self.call_confirm(s)
+
+        empty_task = {'id': 'samePrEmpty01', 'componentKey': cloud.PROJECT}
+        raced = CEConfirmServer(CE_CONFIRM_PR, foreign_queue=[empty_task], foreign_current=empty_task)
+        raced.analysis[1]['date'] = _ce_confirm_stamp(3)
+        with self.assertRaisesRegex(PublishError, 'identity changed during verification'):
+            self.call_confirm(raced)
+
+        for bad_payload in ('not-a-dict', {'queue': 'not-a-list'}):
+            with self.subTest(bad_component=bad_payload), \
+                    patch.object(cloud, '_ce_component', return_value=bad_payload):
+                with self.assertRaisesRegex(PublishError, 'Invalid Sonar CE component response'):
+                    cloud.task_snapshot(CE_CONFIRM_PR, CE_CONFIRM_TASK, CE_CONFIRM_SINCE, ce_credential=CE_CONFIRM_TOKEN)
+        for bad_task_resp in ('not-a-dict', {'task': 'not-a-dict'}):
+            with self.subTest(bad_task=bad_task_resp), \
+                    patch.object(cloud, '_ce_component', return_value={'queue': []}), \
+                    patch.object(cloud, '_ce_task', return_value=bad_task_resp):
+                with self.assertRaisesRegex(PublishError, 'Invalid Sonar CE task response'):
+                    cloud.task_snapshot(CE_CONFIRM_PR, CE_CONFIRM_TASK, CE_CONFIRM_SINCE, ce_credential=CE_CONFIRM_TOKEN)
+        for bad_entry in (
+            'not-a-dict',
+            {'id': 'short'},
+            {'id': 'ambigTask0001', 'componentKey': 'wrong_project', 'pullRequest': '429'},
+            {'id': 'ambigTask0002', 'componentKey': cloud.PROJECT, 'branch': 'feature'},
+            {'id': 'ambigTask0003', 'componentKey': cloud.PROJECT, 'branch': 'main', 'pullRequest': '429'},
+            {'id': 'ambigTask0004', 'componentKey': cloud.PROJECT, 'pullRequest': '0'},
+            {'id': 'ambigTask0005', 'componentKey': cloud.PROJECT, 'pullRequest': 429},
+        ):
+            s = CEConfirmServer(CE_CONFIRM_PR)
+            s.snapshots[0]['queue'] = [bad_entry]
+            with self.subTest(bad_queue_entry=bad_entry), self.assertRaises(PublishError):
+                self.call_confirm(s)
+        s_bad_cur = CEConfirmServer(CE_CONFIRM_PR)
+        s_bad_cur.snapshots[0]['current'] = 'not-a-dict'
+        with self.assertRaisesRegex(PublishError, 'Invalid Sonar CE current task entry'):
+            self.call_confirm(s_bad_cur)
 
     def test_gate_counters_native_identity_and_second_task_drift_still_refuse(self):
         def counters(server):
@@ -2548,17 +2680,17 @@ class CEConfirmCloudTest(unittest.TestCase):
             server.analysis[0]['revision'] = 'c' * 40
 
         def second_task(server):
-            server.snapshots[1]['current']['analysisId'] = 'anotherAnalysis01'
+            server.tasks[1]['task']['analysisId'] = 'anotherAnalysis01'
 
         def wrong_gate(server):
             server.gate['status'] = 'ERROR'
 
         for mutate, denial, ce_count in (
-            (counters, 'expected coverage counters', 1),
-            (wrong_native, 'Native GitHub check disagrees', 1),
-            (moved, 'approved revision', 1),
-            (wrong_gate, 'Published gate does not match', 1),
-            (second_task, 'identity changed', 2),
+            (counters, 'expected coverage counters', 2),
+            (wrong_native, 'Native GitHub check disagrees', 2),
+            (moved, 'approved revision', 2),
+            (wrong_gate, 'Published gate does not match', 2),
+            (second_task, 'identity changed', 4),
         ):
             server = CEConfirmServer()
             mutate(server)
@@ -2579,12 +2711,14 @@ class CEConfirmCloudTest(unittest.TestCase):
         cap.assert_not_called()
 
     def test_changed_traceback_frames_release_credential_on_failures(self):
-        for fault in (OSError('inert capture failure'), KeyboardInterrupt(), 'http', 'semantic'):
+        for fault in (OSError('inert capture failure'), KeyboardInterrupt(), 'http', 'http_task', 'semantic'):
             server = CEConfirmServer(CE_CONFIRM_MAIN)
             if fault == 'http':
-                server.ce_responses[1] = (1, b'', b'403\n')
+                server.ce_responses[2] = (1, b'', b'403\n')
+            if fault == 'http_task':
+                server.ce_responses[3] = (1, b'', b'403\n')
             if fault == 'semantic':
-                server.snapshots[1]['current']['componentKey'] = 'other_project'
+                server.tasks[1]['task']['componentKey'] = 'other_project'
 
             def capture(*args, **kwargs):
                 if isinstance(fault, BaseException):
@@ -2599,7 +2733,7 @@ class CEConfirmCloudTest(unittest.TestCase):
                 except (OSError, KeyboardInterrupt, PublishError) as error:
                     if isinstance(fault, BaseException):
                         self.assertIs(error, fault)
-                    elif fault == 'http':
+                    elif fault in ('http', 'http_task'):
                         self.assertIsInstance(error, HTTPError)
                         self.assertEqual(error.code, 403)
                     else:
@@ -2608,7 +2742,9 @@ class CEConfirmCloudTest(unittest.TestCase):
                 else:
                     self.fail('Confirmation unexpectedly completed')
                 expected = {'confirm', 'task_snapshot'}
-                if fault != 'semantic':
+                if fault == 'http_task':
+                    expected.update({'_ce_task', 'download'})
+                elif fault != 'semantic':
                     expected.update({'_ce_component', 'download'})
                 self.assertEqual(frames, expected)
 
@@ -2626,7 +2762,7 @@ class CEConfirmCloudTest(unittest.TestCase):
             frame = trace.tb_frame
             if frame.f_globals is cloud.__dict__:
                 name = frame.f_code.co_name
-                if name in {'confirm', 'task_snapshot', '_ce_component', 'download', 'ce_token'}:
+                if name in {'confirm', 'task_snapshot', '_ce_component', '_ce_task', 'download', 'ce_token'}:
                     names.add(name)
                     self.assertTrue({'ce_credential', 'payload', 'raw'}.isdisjoint(frame.f_locals))
             trace = trace.tb_next
@@ -2658,6 +2794,12 @@ class CEConfirmTransportTest(unittest.TestCase):
             CE_CONFIRM_MAIN_URL.replace('sonarcloud.io', 'sonarcloud.io:443'),
             CE_CONFIRM_MAIN_URL.replace('sonarcloud.io', 'user@sonarcloud.io'),
             CE_CONFIRM_MAIN_URL.replace('/api/ce/component', '/api/ce/task'),
+            CE_CONFIRM_MAIN_URL.replace('/api/ce/component', '/api/ce/activity'),
+            'https://sonarcloud.io/api/ce/submit?component=gorban_opencode-sandbox',
+            CE_CONFIRM_TASK_URL + '&additionalFields=stacktrace',
+            'https://sonarcloud.io/api/ce/task?id=short',
+            'https://sonarcloud.io/api/ce/task?id=' + 'A' * 91,
+            'https://sonarcloud.io/api/ce/task?id=bad%20task1234',
             CE_CONFIRM_MAIN_URL + '#', CE_CONFIRM_MAIN_URL + '\n',
             CE_CONFIRM_MAIN_URL.replace('branch=', 'branc\th='),
             CE_CONFIRM_MAIN_URL.replace('branch=main', 'branch=m%61in'),
@@ -2678,24 +2820,39 @@ class CEConfirmTransportTest(unittest.TestCase):
                     cloud.download(CE_CONFIRM_MAIN_URL, limit, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
             cap.assert_not_called()
         with patch.object(cloud, 'capture', return_value=(0, b'A', b'')) as cap:
-            for url in (CE_CONFIRM_PR_URL.replace('=36', '=1'), CE_CONFIRM_PR_URL.replace('=36', '=9999999999')):
+            for url in (
+                CE_CONFIRM_PR_URL.replace('=36', '=1'),
+                CE_CONFIRM_PR_URL.replace('=36', '=9999999999'),
+                'https://sonarcloud.io/api/ce/task?id=' + 'a' * 10,
+                'https://sonarcloud.io/api/ce/task?id=' + 'Z' * 90,
+            ):
                 cloud.download(url, 1, mode='ce', ce_credential=CE_CONFIRM_TOKEN)
                 self.assertEqual((cap.call_args.args[0][-3], cap.call_args.kwargs['limit']), (url, 9))
 
     def test_parent_constructs_ce_only_for_exact_number_or_main(self):
-        with patch.object(cloud, 'capture', return_value=(0, b'{"queue":[]}', b'')) as cap:
+        with patch.object(cloud, 'capture', side_effect=[
+            (0, b'{"queue":[]}', b''),
+            (0, json.dumps({'task': {'id': CE_CONFIRM_TASK, 'componentKey': cloud.PROJECT, 'status': 'PENDING'}}).encode(), b''),
+            (0, b'{"queue":[]}', b''),
+            (0, json.dumps({'task': {'id': CE_CONFIRM_TASK, 'componentKey': cloud.PROJECT, 'status': 'PENDING'}}).encode(), b''),
+        ]) as cap:
             for invalid in (False, True, 0, -1, 10**10, '36', 36.0):
                 revision = checkout.Revision(CE_CONFIRM_HEAD, CE_CONFIRM_BASE, invalid)
                 with self.subTest(number=invalid), self.assertRaisesRegex(PublishError, 'pull request number'):
                     cloud.task_snapshot(revision, CE_CONFIRM_TASK, CE_CONFIRM_SINCE,
                                         ce_credential=CE_CONFIRM_TOKEN)
+            for invalid_task in (None, 'short', 'A' * 91, 'bad task 123'):
+                with self.subTest(task=invalid_task), self.assertRaisesRegex(PublishError, 'Invalid Sonar CE task ID'):
+                    cloud._ce_task(invalid_task, ce_credential=CE_CONFIRM_TOKEN)
             cap.assert_not_called()
             self.assertIsNone(cloud.task_snapshot(CE_CONFIRM_MAIN, CE_CONFIRM_TASK, CE_CONFIRM_SINCE,
                                                  ce_credential=CE_CONFIRM_TOKEN))
-            self.assertEqual(cap.call_args.args[0][-3], CE_CONFIRM_MAIN_URL)
+            self.assertEqual(cap.call_args_list[0].args[0][-3], CE_CONFIRM_MAIN_URL)
+            self.assertEqual(cap.call_args_list[1].args[0][-3], CE_CONFIRM_TASK_URL)
             self.assertIsNone(cloud.task_snapshot(CE_CONFIRM_PR, CE_CONFIRM_TASK, CE_CONFIRM_SINCE,
                                                  ce_credential=CE_CONFIRM_TOKEN))
-            self.assertEqual(cap.call_args.args[0][-3], CE_CONFIRM_PR_URL)
+            self.assertEqual(cap.call_args_list[2].args[0][-3], CE_CONFIRM_PR_URL)
+            self.assertEqual(cap.call_args_list[3].args[0][-3], CE_CONFIRM_TASK_URL)
 
     def test_wheel_api_and_github_are_isolated_and_ce_response_limit_stays_bounded(self):
         with patch.object(cloud, 'capture', return_value=(0, b'{}', b'')) as cap:
@@ -2783,7 +2940,7 @@ class CE_HTTP_Connection:
         self.calls.append((method, target, headers.copy()))
         if self.owner.failure is not None:
             raise self.owner.failure
-        if (self.owner.auth_required and target.startswith('/api/ce/component?')
+        if (self.owner.auth_required and target.startswith(('/api/ce/component?', '/api/ce/task?'))
                 and headers.get('Authorization') != 'Bearer ' + CE_HTTP_TOKEN):
             self.owner.response.status = 401
 
@@ -2842,7 +2999,13 @@ def CE_HTTP_assert_cleared(case, error):
 
 class CEHttpRequestTest(CE_HTTP_unittest.TestCase):
     def test_exact_main_and_pr_targets_authenticate_only_fixed_ce_get(self):
-        for url in (CE_HTTP_URL, CE_HTTP_PR_URL, CE_HTTP_PR_URL[:-1] + '9999999999'):
+        for url in (
+            CE_HTTP_URL,
+            CE_HTTP_PR_URL,
+            CE_HTTP_PR_URL[:-1] + '9999999999',
+            'https://sonarcloud.io/api/ce/task?id=' + 'A' * 10,
+            'https://sonarcloud.io/api/ce/task?id=' + 'aZ09_-' * 15,
+        ):
             transport = CE_HTTP_Transport(auth_required=True)
             with self.subTest(url=url), CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection', transport.connect):
                 self.assertEqual(CE_HTTP_http.request(url, 2_000_000, 'ce', CE_HTTP_TOKEN), b'{}')
@@ -2872,6 +3035,13 @@ class CEHttpRequestTest(CE_HTTP_unittest.TestCase):
                CE_HTTP_URL.replace(query, '?branch=main&component=gorban_opencode-sandbox'),
                CE_HTTP_URL + '&pullRequest=1', CE_HTTP_URL.replace('&branch=main', '')]
         bad += [CE_HTTP_PR_URL[:-1] + suffix for suffix in ('', '0', '01', '+1', '10000000000', '١', '%31', '1&x=1')]
+        bad += [
+            'https://sonarcloud.io/api/ce/activity?component=gorban_opencode-sandbox',
+            'https://sonarcloud.io/api/ce/task?component=gorban_opencode-sandbox&branch=main',
+            'https://sonarcloud.io/api/ce/task?id=short',
+            'https://sonarcloud.io/api/ce/task?id=' + 'A' * 91,
+            'https://sonarcloud.io/api/ce/task?id=Aa12345678&additionalFields=stacktrace',
+        ]
         for url in bad:
             with self.subTest(url=url), CE_HTTP_patch.object(CE_HTTP_http, 'urlsplit') as split, \
                     CE_HTTP_patch.object(CE_HTTP_http, 'HTTPSConnection') as connect:
