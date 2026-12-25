@@ -2852,6 +2852,9 @@ def _build_agent_args(
     args.append(spec["agent_image"])
     if ui_mode == "mini":
         args.append("mini")
+    # The background service writes service.json into XDG_CONFIG_HOME, which is mounted
+    # read-only here. A private server needs no such file and ends together with the UI.
+    args.append("--standalone")
     return args
 
 

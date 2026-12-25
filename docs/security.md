@@ -127,9 +127,11 @@ default. The containers share your host kernel. A microVM runtime such as libkru
   bind mount and confinement environment variables before the container starts. This ensures the model
   picker, configured providers, and policies come from the host at every launch and prevents OpenCode from
   merging `/root/.config/opencode/{opencode.json,tui.json}`, reading `/root/.opencode/` or
-  `/root/.claude/`, or executing `/root/.config/opencode/plugins/*.js` at startup. Child shells spawned by
-  OpenCode restore normal `/root/.config` via `BASH_ENV`/`ENV` (and `oc-sandbox -x` restores it for managed
-  agents) so `git`, `gh`, and other CLI tools keep using `/root/.config`.
+  `/root/.claude/`, or executing `/root/.config/opencode/plugins/*.js` at startup. OpenCode starts with
+  `--standalone`: its shared background service would have to write into that read-only directory.
+  Child shells spawned by OpenCode restore normal `/root/.config` via `BASH_ENV`/`ENV` (and
+  `oc-sandbox -x` restores it for managed agents) so `git`, `gh`, and other CLI tools keep using
+  `/root/.config`.
   - **What is not a host boundary:** sandbox code can still read the local worker token, call the relay, or
     persist across sessions through other writable files in `/root` (such as `.gitconfig`, `.npmrc`, shell
     files, stored tool approvals in `/root/.local/share/opencode/opencode.db`, compatibility markdown

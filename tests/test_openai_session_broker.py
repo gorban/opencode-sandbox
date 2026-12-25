@@ -2265,8 +2265,8 @@ class SessionBrokerTests(unittest.TestCase):
 
         args_full = session_broker._build_agent_args(spec, cfg_path, xdg_dir, ui_mode="full")
         args_mini = session_broker._build_agent_args(spec, cfg_path, xdg_dir, ui_mode="mini")
-        self.assertEqual(args_full[-1], spec["agent_image"])
-        self.assertEqual(args_mini[-2:], [spec["agent_image"], "mini"])
+        self.assertEqual(args_full[-2:], [spec["agent_image"], "--standalone"])
+        self.assertEqual(args_mini[-3:], [spec["agent_image"], "mini", "--standalone"])
         for env_flag in (
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "OPENCODE_CONFIG=/etc/opencode/opencode.json",
@@ -6094,9 +6094,9 @@ class ManagedOpencodeConfigHardeningUnitTests(unittest.TestCase):
                     self.assertIn("BASH_ENV=/etc/opencode-xdg/restore-xdg.sh", argv)
                     self.assertIn("ENV=/etc/opencode-xdg/restore-xdg.sh", argv)
                     if ui_mode == "mini":
-                        self.assertEqual(argv[-2:], [spec["agent_image"], "mini"])
+                        self.assertEqual(argv[-3:], [spec["agent_image"], "mini", "--standalone"])
                     else:
-                        self.assertEqual(argv[-1], spec["agent_image"])
+                        self.assertEqual(argv[-2:], [spec["agent_image"], "--standalone"])
 
                     # Teardown sets cleanup_state["clean"]=True and plain shutil.rmtree(job_root)
                     # (matching run_managed_session) removes job_root completely after both success and failure.
