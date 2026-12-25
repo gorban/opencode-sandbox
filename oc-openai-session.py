@@ -9,8 +9,27 @@ import importlib.util
 import fcntl
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
+
+
+class UnverifiedCacheError(ValueError):
+    def __init__(self, cache_dir: Path) -> None:
+        self.cache_dir = cache_dir
+        super().__init__(f"unverified cache directory in package: {cache_dir}")
+
+
+def _format_cache_refusal(cache_dir: Path) -> str | None:
+    text = str(cache_dir)
+    if (cache_dir.name != "__pycache__" or not cache_dir.is_absolute() or ".." in cache_dir.parts
+            or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text)):
+        return None
+    return (
+        f"oc-sandbox: refusing to start because an unverified Python bytecode cache exists: {text}\n"
+        "oc-sandbox: cached .pyc files are not verified against source and could run stale or modified code.\n"
+        f"oc-sandbox: remove only that cache directory and retry: rm -r -- {shlex.quote(text)}"
+    )
 
 
 def _trusted_node(path: Path, *, directory: bool = False) -> None:
@@ -27,11 +46,11 @@ def _trusted_node(path: Path, *, directory: bool = False) -> None:
 
 def _verify_package(directory: Path) -> None:
     _trusted_node(directory, directory=True)
-    for entry in directory.iterdir():
+    for entry in sorted(directory.iterdir(), key=lambda p: p.name):
         info = entry.lstat()
         if stat.S_ISDIR(info.st_mode):
             if entry.name == "__pycache__":
-                raise ValueError("unverified cache directory in package")
+                raise UnverifiedCacheError(entry)
             _verify_package(entry)
         else:
             if entry.suffix != ".py":
@@ -144,6 +163,10 @@ def main() -> int:
         from oc_openai.cli import StreamTerminal
         from oc_openai.session_admission import AdmissionChannel, run_admission_session
         terminal = StreamTerminal(sys.stdin, sys.stdout, sys.stderr)
+    except UnverifiedCacheError as exc:
+        msg = _format_cache_refusal(exc.cache_dir)
+        print(msg or "oc-sandbox: trusted workstation supervisor unavailable.", file=sys.stderr)
+        return 1
     except (ImportError, OSError, ValueError):
         print("oc-sandbox: trusted workstation supervisor unavailable.", file=sys.stderr)
         return 1

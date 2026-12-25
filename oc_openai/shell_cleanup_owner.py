@@ -825,7 +825,7 @@ class _OwnershipJournal:
                 "--pids-limit=64", "--memory=128m",
                 "-v", f"{self.sandbox_dir}:/sandbox",
                 "--entrypoint", "python3",
-                self.agent_image_id, "-I", "-c", script, leaf,
+                self.agent_image_id, "-IB", "-c", script, leaf,
             ],
             timeout=20.0,
         )
@@ -1213,7 +1213,7 @@ class _OwnershipJournal:
                 "--pids-limit=64", "--memory=128m",
                 "-v", f"{self.sandbox_dir}:/sandbox",
                 "--entrypoint", "python3",
-                self.agent_image_id, "-I", "-c", _WORKTREE_TEARDOWN_SCRIPT,
+                self.agent_image_id, "-IB", "-c", _WORKTREE_TEARDOWN_SCRIPT,
                 leaf, str(want_dev), str(want_ino), "/sandbox/wt",
             ],
             timeout=20.0,

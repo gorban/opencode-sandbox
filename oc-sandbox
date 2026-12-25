@@ -284,7 +284,7 @@ validate_host_state() {
   local paths=("$STATE" "$BUILD" "$POLDIR" "$BRIDGE_STAGE" "$BIN" "$UNITS" "$INSTALL_DIR")
   if [[ -n $scope ]]; then paths=("$2"); fi
   if [[ $scope == host ]]; then host_python - "$scope" "${paths[@]}"
-  else /usr/bin/python3 -I - "$scope" "${paths[@]}"; fi <<'PYCODE'
+  else /usr/bin/python3 -IB - "$scope" "${paths[@]}"; fi <<'PYCODE'
 import os, stat, sys
 scope, *paths = sys.argv[1:]
 uid = os.geteuid()
@@ -476,7 +476,7 @@ fi
 detect_managed_mode() {  # 0 if managed mode required, 1 if confirmed absent in both account and caller homes
   (( PROVIDER_SET || UI_MODE_SET )) && return 0
   local rc=0
-  /usr/bin/python3 -I - "$HOME" <<'PYCODE' || rc=$?
+  /usr/bin/python3 -IB - "$HOME" <<'PYCODE' || rc=$?
 import os, pwd, stat, sys
 def inspect_base(base):
     if not base or not base.startswith("/"):
@@ -579,9 +579,9 @@ fi
 readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec
 host_python() {  # arguments for the host's system Python, which always runs isolated
   if (( ${#H[@]} )); then
-    PATH=/usr/bin:/bin "$HOST_DISPATCH" /usr/bin/python3 -I "$@"
+    PATH=/usr/bin:/bin "$HOST_DISPATCH" /usr/bin/python3 -IB "$@"
   else
-    /usr/bin/python3 -I "$@"
+    /usr/bin/python3 -IB "$@"
   fi
 }
 pm() { "${H[@]}" podman "$@"; }
@@ -711,7 +711,7 @@ agent_pg_passfile() {
 }
 
 validate_existing_ports() {
-  /usr/bin/python3 -I -c '
+  /usr/bin/python3 -IB -c '
 import json, re, sys
 try:
     bindings = json.loads(sys.argv[1]); label = sys.argv[2]; pg = sys.argv[3] == "1"
@@ -849,7 +849,7 @@ running_agent_current() {  # dies unless the running agent runs under the curren
   # The label names the settings the agent was created with; the options are what Podman applied.
   mapfile -t applied < <(pm container inspect --format $'{{index .Config.Labels "oc.hardening"}}\n{{json .HostConfig.SecurityOpt}}\n{{json .HostConfig.Ulimits}}' "$AGENT" 2>/dev/null) \
     && (( ${#applied[@]} == 3 )) || die "could not inspect the running agent in instance '$ILABEL'"
-  /usr/bin/python3 -I -c "$RUNNING_AGENT_PY" "${applied[@]}" "$HARDENING" "$SECCOMP" 2>/dev/null || rc=$?
+  /usr/bin/python3 -IB -c "$RUNNING_AGENT_PY" "${applied[@]}" "$HARDENING" "$SECCOMP" 2>/dev/null || rc=$?
   if (( rc == 2 )); then
     die "could not inspect the running agent in instance '$ILABEL'"
   elif (( rc != 0 )); then
@@ -915,7 +915,7 @@ verify_bridge_stage() {
 }
 
 # label=disable: these runs relabel sandbox files that do not carry the sandbox level yet, which a
-# level-confined container cannot do. They run only fixed scripts (python3 -I or sh -c) on /sandbox.
+# level-confined container cannot do. They run only fixed scripts (python3 -IB or sh -c) on /sandbox.
 safe_run() {
   ensure_seccomp || return 1
   pm run --rm -i --network=none --cap-drop=ALL --security-opt=no-new-privileges \
@@ -926,7 +926,7 @@ tree_run() {
   "${H[@]}" timeout -k 5s 70s podman run --rm --network=none --http-proxy=false \
     --timeout=60 --cap-drop=ALL --security-opt=no-new-privileges --security-opt "label=level:$LEVEL" \
     --security-opt "seccomp=$SECCOMP" --ulimit core=0 --pids-limit=128 --memory="$AGENT_MEM" -v "$SB":/sandbox \
-    --entrypoint python3 "$AGENT_IMG" -I -c "$SANDBOX_TREE_PY" "$@" </dev/null
+    --entrypoint python3 "$AGENT_IMG" -IB -c "$SANDBOX_TREE_PY" "$@" </dev/null
 }
 
 # These commands execute only in the sandbox-only container. Git receives a clean environment;
@@ -1244,7 +1244,7 @@ acquire_guard() {  # name, mode; acquire installation, lifecycle, then setup
   if [[ $name == installation ]]; then guard_state=$INSTALL_DIR; fi
   (umask 077; mkdir -p "$guard_state")
   helper=$(trusted_file "$SCRIPT_DIR/oc-setup-lock.py") || die "missing or unsafe oc-setup-lock.py"
-  coproc OC_LOCK_GUARD { exec /usr/bin/python3 -I "$helper" "$guard_state" "$guard_name" "$mode" "$ILABEL" "$$"; }
+  coproc OC_LOCK_GUARD { exec /usr/bin/python3 -IB "$helper" "$guard_state" "$guard_name" "$mode" "$ILABEL" "$$"; }
   pid=$OC_LOCK_GUARD_PID rfd=${OC_LOCK_GUARD[0]} wfd=${OC_LOCK_GUARD[1]}
   if ! IFS= read -r -u "$rfd" line || [[ $line != LOCKED ]]; then
     exec {wfd}>&-; exec {rfd}<&-; wait "$pid" || true
@@ -1278,7 +1278,7 @@ close_managed_pipes() {
 wait_for_managed_exit() {
   local pid=$MANAGED_PID
   # A pidfd prevents escalation against another process if the numeric PID is reused.
-  if /usr/bin/python3 -I -c '
+  if /usr/bin/python3 -IB -c '
 import os, select, signal, sys
 pid, parent = map(int, sys.argv[1:3])
 try:
@@ -1379,7 +1379,7 @@ admit_managed_session() {
   helper=$SCRIPT_DIR/oc-openai-session.py
   verify_openai_helper "$helper"
   [[ -z $CWD_ARG ]] || workspace_mode=explicit
-  intent=$(/usr/bin/python3 -I -c '
+  intent=$(/usr/bin/python3 -IB -c '
 import json, sys
 keys = ("instance", "cwd", "provider_filter", "cli_ui_mode", "workspace_mode", "caller_cwd",
         "lifecycle_dir", "sandbox", "worktree_repo", "worktree_branch")
@@ -1412,7 +1412,7 @@ print(json.dumps(dict(zip(keys, sys.argv[1:], strict=True))))
 # Host-owned metadata: directory and records are opened relative to a no-follow
 # directory fd, and never trusted if a symlink, hard link or unsafe mode is found.
 worktree_state() {  # create | read NAME | drop NAME | write NAME CWD REPO BRANCH
-  /usr/bin/python3 -I -c '
+  /usr/bin/python3 -IB -c '
 import os, re, secrets, stat, sys
 state, mode, *args = sys.argv[1:]
 def checked_dir(fd, private=False):
@@ -1679,13 +1679,13 @@ load_pg_config() {
 recovery_state() {
   local helper
   helper=$(trusted_file "$SCRIPT_DIR/oc-launch-recovery.py") || return 1
-  /usr/bin/python3 -I "$helper" "$@"
+  /usr/bin/python3 -IB "$helper" "$@"
 }
 
 verify_launch_guards() {
   local helper
   helper=$(trusted_file "$SCRIPT_DIR/oc-setup-lock.py") || return 1
-  /usr/bin/python3 -I "$helper" --verify-launch "$STATE" "$WT_DIR" "$ILABEL" "$$" \
+  /usr/bin/python3 -IB "$helper" --verify-launch "$STATE" "$WT_DIR" "$ILABEL" "$$" \
     "$LIFECYCLE_LOCK_PID" "$WORKTREE_LOCK_PID"
 }
 
@@ -1694,9 +1694,9 @@ cleanup_host_command() {
   helper=$(trusted_file "$SCRIPT_DIR/oc-launch-recovery.py") || return 1
   if (( ${#H[@]} )); then
     PATH=/usr/bin:/bin /usr/bin/timeout --kill-after=1s 14s "$HOST_DISPATCH" \
-      /usr/bin/python3 -I "$helper" "$@" </dev/null
+      /usr/bin/python3 -IB "$helper" "$@" </dev/null
   else
-    /usr/bin/python3 -I "$helper" "$@" </dev/null
+    /usr/bin/python3 -IB "$helper" "$@" </dev/null
   fi
 }
 
@@ -1708,7 +1708,7 @@ cleanup_host_result() {
 fresh_pod_sidecars() {
   local row
   row=$(cleanup_probe pod "$prepared_pod_id") || return 1
-  /usr/bin/python3 -I -c '
+  /usr/bin/python3 -IB -c '
 import json, re, sys
 
 raw, pod_id, pod_name, instance, token, chrome, postgres, dind = sys.argv[1:]
@@ -2355,7 +2355,7 @@ relabel_shared() {  # label only the mounts used by this launch, inside a contai
     targets+=(/home-vol)
   fi
   safe_run --cap-add=FOWNER "${mounts[@]}" --entrypoint python3 "$AGENT_IMG" \
-    -I -c "$RELABEL_PY" "system_u:object_r:container_file_t:$LEVEL" "${targets[@]}"
+    -IB -c "$RELABEL_PY" "system_u:object_r:container_file_t:$LEVEL" "${targets[@]}"
 }
 
 # Open every per-instance directory component without following symlinks. The proc-fd
@@ -2409,7 +2409,7 @@ RUN curl -fsSL --proto =https --tlsv1.2 \
  && tar --no-same-owner --no-same-permissions -xzf /tmp/chrome-devtools-mcp.tgz \
       --strip-components=1 -C /opt/chrome-devtools-mcp \
  && rm -f /tmp/chrome-devtools-mcp.tgz \
- && /usr/bin/python3 -I -c 'import json, pathlib, subprocess; p = json.loads(pathlib.Path("/opt/chrome-devtools-mcp/package.json").read_text()); assert p["version"] == "1.14.0" and p["bin"]["chrome-devtools-mcp"] == "./out/Default/gen/src/bin/chrome-devtools-mcp.js" and not p.get("dependencies") and not p.get("optionalDependencies"); major, minor = (int(x) for x in subprocess.check_output(["node", "-v"], text=True).strip().lstrip("v").split(".")[:2]); assert (major == 20 and minor >= 19) or (major == 22 and minor >= 12) or major >= 23' \
+ && /usr/bin/python3 -IB -c 'import json, pathlib, subprocess; p = json.loads(pathlib.Path("/opt/chrome-devtools-mcp/package.json").read_text()); assert p["version"] == "1.14.0" and p["bin"]["chrome-devtools-mcp"] == "./out/Default/gen/src/bin/chrome-devtools-mcp.js" and not p.get("dependencies") and not p.get("optionalDependencies"); major, minor = (int(x) for x in subprocess.check_output(["node", "-v"], text=True).strip().lstrip("v").split(".")[:2]); assert (major == 20 and minor >= 19) or (major == 22 and minor >= 12) or major >= 23' \
  && chmod 0755 /opt/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js \
  && ln -s /opt/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js /usr/local/bin/chrome-devtools-mcp \
  && /usr/local/bin/chrome-devtools-mcp --version
@@ -2421,7 +2421,7 @@ COPY bridge-open /usr/local/bin/bridge-open
 COPY opencode-sandbox.json /etc/opencode/oc-sandbox.json
 COPY oc-opencode-update.py /usr/local/bin/oc-opencode-update
 COPY oc-opencode-run.py /usr/local/bin/oc-opencode-run
-ENTRYPOINT ["python3", "-I", "/usr/local/bin/oc-opencode-run"]
+ENTRYPOINT ["python3", "-IB", "/usr/local/bin/oc-opencode-run"]
 RUN chmod +x /usr/local/bin/bridge-open \
  && ln -s bridge-open /usr/local/bin/code \
  && ln -s bridge-open /usr/local/bin/bcompare
@@ -2946,12 +2946,12 @@ fi
 # Keep this per-instance guard through pod setup and the disposition of launch.
 # New worktree/directory entries need the same label; this container can see only $SB.
 safe_run --cap-add=FOWNER --entrypoint python3 "$AGENT_IMG" \
-  -I -c "$RELABEL_CWD_PY" "system_u:object_r:container_file_t:$LEVEL" "$CWD" \
+  -IB -c "$RELABEL_CWD_PY" "system_u:object_r:container_file_t:$LEVEL" "$CWD" \
   || { echo "could not relabel $SB/$CWD (see above)" >&2; exit 1; }
 # A worktree also writes metadata in its source repository after the shared relabel.
 if [[ -n $WT_REPO && $WT_REPO != "$CWD" ]]; then
   safe_run --cap-add=FOWNER --entrypoint python3 "$AGENT_IMG" \
-    -I -c "$RELABEL_CWD_PY" "system_u:object_r:container_file_t:$LEVEL" "$WT_REPO" \
+    -IB -c "$RELABEL_CWD_PY" "system_u:object_r:container_file_t:$LEVEL" "$WT_REPO" \
     || { echo "could not relabel $SB/$WT_REPO (see above)" >&2; exit 1; }
 fi
 
@@ -2960,7 +2960,7 @@ fi
 pg_sig() {
   local key=$STATE/pg-sig.key fd old_umask tmp
   (umask 077; mkdir -p "$STATE")
-  /usr/bin/python3 -I -c 'import os, sys
+  /usr/bin/python3 -IB -c 'import os, sys
 fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 s = os.fstat(fd)
 if s.st_uid != os.geteuid() or s.st_mode & 0o022: sys.exit("unsafe Postgres state directory")' "$STATE" || return 1
@@ -2972,7 +2972,7 @@ if s.st_uid != os.geteuid() or s.st_mode & 0o022: sys.exit("unsafe Postgres stat
   flock "$fd" || { exec {fd}>&-; return 1; }
   if [[ ! -s $key ]]; then
     tmp=$(mktemp "$STATE/.pg-sig.XXXXXXXX") || { exec {fd}>&-; return 1; }
-    if ! /usr/bin/python3 -I -c 'import secrets; print(secrets.token_hex(32), end="")' > "$tmp" \
+    if ! /usr/bin/python3 -IB -c 'import secrets; print(secrets.token_hex(32), end="")' > "$tmp" \
       || ! mv -f -- "$tmp" "$key"; then
       rm -f -- "$tmp"; exec {fd}>&-; return 1
     fi
@@ -3338,7 +3338,7 @@ if ! pod_exists; then
   podargs=()
   for p in "${PORTS[@]}"; do podargs+=(-p "127.0.0.1:$p"); done
   if (( MANAGED_MODE && !NOLAUNCH )) && [[ -z $recreate ]]; then
-    LAUNCH_TOKEN=$(/usr/bin/python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+    LAUNCH_TOKEN=$(/usr/bin/python3 -IB -c 'import secrets; print(secrets.token_hex(16))')
     recovery_state intent "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" || {
       oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
         "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
@@ -3524,7 +3524,7 @@ if (( MANAGED_MODE )); then
   [[ $(pm container inspect --format '{{.Pod}}' "$CHROME") == "$prepared_pod_id" ]] ||
     die "Chromium does not belong to the prepared pod '$POD'"
   ensure_seccomp || die "refusing to start the provider session without the sandbox seccomp profile"
-  session_spec=$(/usr/bin/python3 -I -c '
+  session_spec=$(/usr/bin/python3 -IB -c '
 import json, sys
 keys = ("instance", "pod", "agent", "relay", "relay_image", "agent_image", "agent_mem",
         "level", "sandbox", "cwd", "home_vol", "chromium", "postgres", "pg_secret", "dind", "dind_run",

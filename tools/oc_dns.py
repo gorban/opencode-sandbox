@@ -1017,7 +1017,7 @@ def render_user_service_unit() -> str:
         "TasksMax=64\n"
         "UMask=0077\n"
         "TimeoutStopSec=5\n"
-        f"ExecStart={PYTHON_BIN} -I %h/.local/bin/oc-dns\n"
+        f"ExecStart={PYTHON_BIN} -IB %h/.local/bin/oc-dns\n"
     )
 
 
@@ -1250,10 +1250,15 @@ def _verify_selfcheck_responder_proc(
         expected_script = real_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS
         raw_cmd = (pdir / "cmdline").read_bytes()
         cmdline = [part.decode(_ENC_UTF8, "surrogateescape") for part in raw_cmd.rstrip(b"\x00").split(b"\x00")]
-        if len(cmdline) != 3 or cmdline[:2] != [PYTHON_BIN, "-I"]:
+        if len(cmdline) != 3 or cmdline[0] != PYTHON_BIN or cmdline[1] not in ("-IB", "-I"):
             raise RouteTransactionError(f"self-check responder cmdline mismatch: {cmdline!r}")
         if _resolve_root_owned_ancestors(Path(cmdline[2])) != expected_script:
             raise RouteTransactionError(f"self-check responder cmdline mismatch: {cmdline!r}")
+        if cmdline[1] == "-I":
+            raise RouteTransactionError(
+                f"self-check responder is running with outdated -I flags; "
+                f"run 'systemctl --user restart {USER_SERVICE_NAME}' and retry"
+            )
         if not _pidfd_alive(pidfd):
             raise RouteTransactionError("self-check responder exited during verification")
     except OSError as exc:
@@ -1337,9 +1342,9 @@ def render_system_unit(
         "FileDescriptorStorePreserve=yes\n"
         "TimeoutStartSec=15\n"
         "TimeoutStopSec=15\n"
-        f"ExecStart={PYTHON_BIN} -I {helper_path} run --owner-uid {owner_uid} "
+        f"ExecStart={PYTHON_BIN} -IB {helper_path} run --owner-uid {owner_uid} "
         f"--bind-addr {bind_addr} --bind-port {bind_port} --upstream-sock {sock_path}\n"
-        f"ExecStopPost={PYTHON_BIN} -I {helper_path} cleanup --release-fdstore\n"
+        f"ExecStopPost={PYTHON_BIN} -IB {helper_path} cleanup --release-fdstore\n"
         "Restart=no\n"
         "\n"
         "[Install]\n"
@@ -2368,7 +2373,7 @@ def _run_elevated_python(
     target_script = Path(__file__).resolve() if script_path is None else script_path
     payload_bytes = json.dumps(payload).encode(_ENC_UTF8)
     res = _run_elevated_cmd(
-        [PYTHON_BIN, "-I", str(target_script), subcmd],
+        [PYTHON_BIN, "-IB", str(target_script), subcmd],
         runner=runner,
         elevator=elevator,
         stdin_bytes=payload_bytes,

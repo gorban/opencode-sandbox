@@ -495,7 +495,7 @@ class BridgeTest(unittest.TestCase):
             self.bridge['launch_session'](str(self.stage / 'fixture'))
         self.launch.assert_called_once_with(
             ['fixture-host', '--collect', f'--setenv=OC_SB={self.sandbox}', '--setenv=OC_CODE_BIN=/fixture/code',
-             '--', sys.executable, '-I', str(SCRIPT.resolve()), 'session', str(self.stage / 'fixture')],
+             '--', sys.executable, '-IB', str(SCRIPT.resolve()), 'session', str(self.stage / 'fixture')],
             check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def test_script_entry_uses_only_scratch_queue_or_local_refusals(self):

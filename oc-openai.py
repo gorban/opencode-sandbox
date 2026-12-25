@@ -4,8 +4,27 @@
 import importlib.util
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
+
+
+class UnverifiedCacheError(ValueError):
+    def __init__(self, cache_dir: Path) -> None:
+        self.cache_dir = cache_dir
+        super().__init__(f"unverified cache directory in package: {cache_dir}")
+
+
+def _cache_refusal_message(cache_dir: Path) -> str | None:
+    rendered = str(cache_dir)
+    if (cache_dir.name != "__pycache__" or not cache_dir.is_absolute() or ".." in cache_dir.parts
+            or any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in rendered)):
+        return None
+    return (
+        f"oc-sandbox openai: refusing to start because an unverified Python bytecode cache exists: {rendered}\n"
+        "oc-sandbox openai: cached .pyc files are not verified against source and could run stale or modified code.\n"
+        f"oc-sandbox openai: remove only that cache directory and retry: rm -r -- {shlex.quote(rendered)}"
+    )
 
 
 def trusted_node(path: Path, *, directory: bool = False) -> None:
@@ -22,10 +41,15 @@ def trusted_node(path: Path, *, directory: bool = False) -> None:
 
 def verify_package(directory: Path) -> None:
     trusted_node(directory, directory=True)
-    for entry in directory.iterdir():
-        if entry.is_dir():
+    for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+        info = entry.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            if entry.name == "__pycache__":
+                raise UnverifiedCacheError(entry)
             verify_package(entry)
         else:
+            if entry.suffix != ".py":
+                raise ValueError("unverified non-source file in package")
             trusted_node(entry)
 
 
@@ -60,6 +84,10 @@ def load_cli():
 def main() -> int:
     try:
         cli = load_cli()
+    except UnverifiedCacheError as exc:
+        detail = _cache_refusal_message(exc.cache_dir)
+        print(detail or "oc-sandbox openai: trusted workstation command unavailable.", file=sys.stderr)
+        return 1
     except (ImportError, OSError, ValueError):
         print("oc-sandbox openai: trusted workstation command unavailable.", file=sys.stderr)
         return 1

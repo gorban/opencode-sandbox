@@ -1,4 +1,4 @@
-#!/usr/bin/env -S python3 -I
+#!/usr/bin/env -S python3 -IB
 """Host side of the oc-sandbox bridge (installed as ~/.local/bin/oc-bridge by oc-sandbox).
 
 Everything below OC_SB is writable by the sandboxed agent, at any moment. So this program never hands
@@ -733,7 +733,7 @@ def drain_queue(bridge, q):
 def launch_session(session):
     # The transient unit does not inherit our environment.
     setenv = [f"--setenv={k}={os.environ[k]}" for k in CONFIG_VARS if k in os.environ]
-    subprocess.run([*LAUNCH, *setenv, "--", sys.executable, "-I", os.path.realpath(__file__),
+    subprocess.run([*LAUNCH, *setenv, "--", sys.executable, "-IB", os.path.realpath(__file__),
                     "session", session], check=True, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

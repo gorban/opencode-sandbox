@@ -339,7 +339,7 @@ class RollbackReviewTests(unittest.TestCase):
     def test_missing_proc_stat_needs_readable_supervisor_pidfd(self):
         source = (ROOT / "oc-sandbox").read_text()
         waiter = source.split("wait_for_managed_exit() {", 1)[1]
-        python = waiter.split("if /usr/bin/python3 -I -c '\n", 1)[1].split("\n' ", 1)[0]
+        python = waiter.split("if /usr/bin/python3 -IB -c '\n", 1)[1].split("\n' ", 1)[0]
         probe = compile(python, "managed supervisor wait", "exec")
         for exited, expected in ((True, 0), (False, 1)):
             with self.subTest(exited=exited), io.BytesIO() as pidfd:
@@ -753,7 +753,7 @@ sys.exit(125)
             if args[0] != 'create':
                 continue
             phase = args[-1]
-            self.assertEqual(args[-5:], ['--', 'oc-agent', '-I', '/usr/local/bin/oc-opencode-update', phase])
+            self.assertEqual(args[-5:], ['--', 'oc-agent', '-IB', '/usr/local/bin/oc-opencode-update', phase])
             self.assertEqual(args.count('--memory=4g'), 1)
             if phase == 'stage':
                 self.assertIn('OC_OPENCODE_VERSION=2.3.0-rc.1', args)

@@ -222,7 +222,7 @@ def phase(prefix, directory, token, name, options, image, level, memory, inp, ou
         create = [*prefix, 'podman', 'create', '--cidfile', str(cidfile), '--label', f'{OWNER_LABEL}={token}',
                   '-i', '--http-proxy=false', '--entrypoint', 'python3', '--cap-drop=ALL', '--security-opt=no-new-privileges',
                   *label, *hardening, '--pids-limit=128', f'--memory={memory}',
-                  *options, '--', image, '-I', '/usr/local/bin/oc-opencode-update', name]
+                  *options, '--', image, '-IB', '/usr/local/bin/oc-opencode-update', name]
         attempted = True
         rc = command(create, timeout=30, parent=parent)
         try: cid = read_cid(cidfile)
