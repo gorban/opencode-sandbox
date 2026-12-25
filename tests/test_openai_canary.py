@@ -1095,6 +1095,7 @@ class CanaryRealPodmanTests(unittest.TestCase):
                 state_dir.mkdir(mode=0o700)
                 worker_token = secrets.token_hex(32)
                 worker_dir, relay_dir, proof = canary_runtime.seed_scratch(root, "gpt-6.2-sol", worker_token)
+                placement.seccomp_profile = canary_runtime.prepare_seccomp_profile(root, lifeline=placement.lifeline)
                 ledger = CanaryLedger(state_dir)
                 history = ledger.preflight()
 
