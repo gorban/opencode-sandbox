@@ -1601,7 +1601,12 @@ if (( EXEC )); then
   verify_pod_network "$POD" "$have_addr" "$have_excl" "$have_ports" \
     || die "refusing to attach to pod '$POD': network forwarding verification failed; pod stopped"
   wd=$(pm container inspect --format '{{.Config.WorkingDir}}' "$AGENT")
-  exec "${H[@]}" podman exec -it -e SHELL=/bin/zsh -w "${wd:-/sandbox}" "$AGENT" zsh
+  exec_env=(-e SHELL=/bin/zsh)
+  agent_env=$(pm container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$AGENT" 2>/dev/null || true)
+  if [[ $'\n'"$agent_env"$'\n' == *$'\n''XDG_CONFIG_HOME=/etc/opencode-xdg'$'\n'* ]]; then
+    exec_env+=(-e XDG_CONFIG_HOME=/root/.config -e BASH_ENV= -e ENV=)
+  fi
+  exec "${H[@]}" podman exec -it "${exec_env[@]}" -w "${wd:-/sandbox}" "$AGENT" zsh
 fi
 if (( LISTKEYS )); then
   keys=$(detect_keys)

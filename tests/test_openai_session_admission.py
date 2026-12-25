@@ -198,7 +198,7 @@ class AdmissionTests(unittest.TestCase):
         child.poll.return_value = None if outcome == "cancel" else outcome
         child.wait.return_value = 0
 
-        def create(_spec, _plan, _config, coordinator, _proof):
+        def create(_spec, _plan, _config, _xdg_dir, coordinator, _proof):
             if prepared:
                 coordinator._verified_creates[worker] = receipt
             return worker
@@ -740,7 +740,7 @@ class AdmissionTests(unittest.TestCase):
             )
             yield handle
 
-        def start_worker(_spec, worker_plan, cfg, _coordinator, proof_options):
+        def start_worker(_spec, worker_plan, cfg, _xdg_dir, _coordinator, proof_options):
             self.assertIsNone(proof_options)
             self.assertEqual(tuple(item.spec for item in worker_plan.admitted), (active,))
             self.assertEqual(worker_plan.ui_mode, "mini")
@@ -899,7 +899,7 @@ class AdmissionTests(unittest.TestCase):
 
         worker = "e" * 64
 
-        def start_worker(_spec, _plan, _config, coordinator, _proof):
+        def start_worker(_spec, _plan, _config, _xdg_dir, coordinator, _proof):
             coordinator._verified_creates[worker] = Mock()
             mark_drift("worker create")
             return worker
@@ -1048,9 +1048,10 @@ class AdmissionTests(unittest.TestCase):
             return inspect
 
         needle = "Cancelled create-phase inspection" if cancel_as_create_returns else "failed placement and ownership"
+        xdg_dir = broker._prepare_session_opencode_xdg(self.state)
         start = (
             partial(broker._start_slot_relay_deferred, spec, POD_ID, handle, coordinator, [], [], cancel)
-            if is_relay else partial(broker._start_session_agent, spec, plan, self.state / "config", coordinator, None)
+            if is_relay else partial(broker._start_session_agent, spec, plan, self.state / "config", xdg_dir, coordinator, None)
         )
         with (
             patch.object(broker, "podman", side_effect=host_create) as podman,

@@ -1250,7 +1250,15 @@ class HardeningCheckTests(unittest.TestCase):
         good = {'HostConfig': {'SecurityOpt': ['no-new-privileges', f"label=level:{spec['level']}",
                                                f"seccomp={spec['seccomp']}"],
                                'Ulimits': [{'Name': 'RLIMIT_CORE', 'Soft': 0, 'Hard': 0}]},
-                'Config': {'Labels': {'oc.hardening': spec['hardening']}}}
+                'Mounts': [{'Type': 'bind', 'Destination': '/etc/opencode-xdg', 'RW': False}],
+                'Config': {
+                    'Labels': {'oc.hardening': spec['hardening']},
+                    'Env': [
+                        'XDG_CONFIG_HOME=/etc/opencode-xdg',
+                        'BASH_ENV=/etc/opencode-xdg/restore-xdg.sh',
+                        'ENV=/etc/opencode-xdg/restore-xdg.sh',
+                    ],
+                }}
         with patch.object(sb, 'inspected', return_value=good):
             sb._verify_agent_hardening('c' * 64, spec)
         extra = {**good, 'HostConfig': {**good['HostConfig'],
@@ -1521,9 +1529,11 @@ class LaunchArgumentTests(unittest.TestCase):
             sb._build_relay_args(_spec(_prepared_pod='pod-id'), self.job, slot_index=1, defer_bind=True)
 
     def test_agent_arguments_mount_the_dind_socket_when_configured(self):
-        args = sb._build_agent_args(_spec(dind_run='/run/dind', pg_secret='pgpass'), Path('/cfg.json'))
+        xdg_dir = sb._prepare_session_opencode_xdg(_scratch(self))
+        args = sb._build_agent_args(_spec(dind_run='/run/dind', pg_secret='pgpass'), Path('/cfg.json'), xdg_dir)
         self.assertIn('DOCKER_HOST=unix:///run/dind/podman.sock', args)
         self.assertIn('PGPASSFILE=/run/secrets/oc-pgpass', args)
+        self.assertIn('XDG_CONFIG_HOME=/etc/opencode-xdg', args)
 
 
 class _Child:
@@ -2018,9 +2028,10 @@ class SessionTeardownTests(unittest.TestCase):
 
     def test_an_incomplete_agent_id_is_refused(self):
         plan = types.SimpleNamespace(admitted=[_item()], ui_mode='full')
+        xdg_dir = sb._prepare_session_opencode_xdg(self.root)
         with patch.object(sb, 'podman', return_value=_done(b'short\n')), \
                 self.assertRaisesRegex(RuntimeError, 'complete agent container ID'):
-            sb._start_session_agent(_spec(), plan, Path('/cfg'), self.coordinator, None)
+            sb._start_session_agent(_spec(), plan, Path('/cfg'), xdg_dir, self.coordinator, None)
 
     def test_proof_slots_must_all_be_confirmed_released(self):
         cutover = types.SimpleNamespace(tracked_slot_keys=['disc-0'], tracked_slot_indices={'disc-0': 0})

@@ -5317,11 +5317,11 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             ui_mode="mini",
             ui_source="test",
         )
-        cfg_path = self.root / "opencode.json"
-        cfg_path.write_text("{}\n", encoding="utf-8")
+        cfg_path = session_broker._write_session_opencode_config(self.root, {})
+        xdg_dir = self.root / "opencode-xdg"
         with patch.object(session_broker, "podman", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
-                session_broker._start_session_agent(spec, plan, cfg_path, coord, None)
+                session_broker._start_session_agent(spec, plan, cfg_path, xdg_dir, coord, None)
         self.assertIsNotNone(coord._cleanup_error)
         self.assertIn("unverified", str(coord._cleanup_error))
 

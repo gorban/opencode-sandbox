@@ -1411,6 +1411,7 @@ class _SessionJob:
         self.proof_file = root / "proof" / "relay"
         self.source_dir = root / "source"
         self.opencode_config = root / "opencode" / "opencode.json"
+        self.opencode_xdg = root / "opencode-xdg"
         self.relay_proof = secrets.token_bytes(relay_mod.PROOF_SIZE)
         self.lease: relay_mod.Lease | None = None
         self._lifetime_fd: int | None = None
@@ -1451,6 +1452,7 @@ class _SessionJob:
             cfg_bytes = (json.dumps(config_payload, indent=2, ensure_ascii=True) + "\n").encode("ascii")
             atomic_write(self.opencode_config, cfg_bytes)
             self.opencode_config.chmod(0o444)
+            _prepare_session_opencode_xdg(self.root)
         deadline_ns = time.monotonic_ns() + SESSION_TTL_NS
         active = relay_mod.grant_record(self.incarnation, self.generation, True)
         self.lease = relay_mod.Lease(self.grant, active, deadline_ns)
@@ -2689,9 +2691,117 @@ def _build_relay_args(
     ]
 
 
+_OPENCODE_XDG_MOUNT = "/etc/opencode-xdg"
+_OPENCODE_XDG_RESTORE_NAME = "restore-xdg.sh"
+_OPENCODE_XDG_RESTORE_SCRIPT = (
+    f'if [ "${{XDG_CONFIG_HOME:-}}" = "{_OPENCODE_XDG_MOUNT}" ]; then unset XDG_CONFIG_HOME; fi\n'
+).encode("ascii")
+
+
+def _ensure_private_dir_fd(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            raise ValueError("Invalid opencode XDG directory owner")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _read_checked_restore_script(xdg_fd: int) -> bool:
+    fd = os.open(
+        _OPENCODE_XDG_RESTORE_NAME,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        dir_fd=xdg_fd,
+    )
+    with os.fdopen(fd, "rb") as stream:
+        fst = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.geteuid()
+            or fst.st_nlink != 1
+            or stat.S_IMODE(fst.st_mode) != 0o400
+        ):
+            return False
+        data = stream.read(len(_OPENCODE_XDG_RESTORE_SCRIPT) + 1)
+    return data == _OPENCODE_XDG_RESTORE_SCRIPT
+
+
+def _prepare_session_opencode_xdg(root: Path) -> Path:
+    """Create host-owned XDG_CONFIG_HOME mount with empty opencode/ and child-shell restore hook.
+
+    Host directories stay 0700 so shutil.rmtree(root) succeeds cleanly on teardown;
+    container enforcement relies on the kernel :ro,Z,nosuid,nodev,noexec bind mount.
+    """
+    _ensure_private_dir_fd(root)
+    xdg_dir = root / "opencode-xdg"
+    xdg_dir.mkdir(mode=0o700, exist_ok=True)
+    _ensure_private_dir_fd(xdg_dir)
+    oc_dir = xdg_dir / "opencode"
+    oc_dir.mkdir(mode=0o700, exist_ok=True)
+    _ensure_private_dir_fd(oc_dir)
+    restore_path = xdg_dir / _OPENCODE_XDG_RESTORE_NAME
+    atomic_write(restore_path, _OPENCODE_XDG_RESTORE_SCRIPT)
+    xdg_fd = os.open(xdg_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fd = os.open(
+            _OPENCODE_XDG_RESTORE_NAME,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=xdg_fd,
+        )
+        try:
+            os.fchmod(fd, 0o400)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(xdg_fd)
+    return _validate_opencode_xdg_dir(xdg_dir)
+
+
+def _validate_opencode_xdg_dir(xdg_dir: Path) -> Path:
+    if (
+        not isinstance(xdg_dir, Path)
+        or not xdg_dir.is_absolute()
+        or ".." in xdg_dir.parts
+        or any(ch in str(xdg_dir) for ch in (":", "\n", "\r", "\x00"))
+    ):
+        raise ValueError("Invalid opencode XDG config directory")
+    try:
+        xdg_fd = os.open(xdg_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            xdg_st = os.fstat(xdg_fd)
+            xdg_entries = set(os.listdir(xdg_fd))
+            oc_fd = os.open("opencode", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=xdg_fd)
+            try:
+                oc_st = os.fstat(oc_fd)
+                oc_nonempty = bool(os.listdir(oc_fd))
+            finally:
+                os.close(oc_fd)
+            restore_ok = _read_checked_restore_script(xdg_fd)
+        finally:
+            os.close(xdg_fd)
+    except OSError as exc:
+        raise ValueError("Missing opencode XDG config directory") from exc
+    uid = os.geteuid()
+    valid = (
+        xdg_st.st_uid == uid
+        and oc_st.st_uid == uid
+        and stat.S_IMODE(xdg_st.st_mode) == 0o700
+        and stat.S_IMODE(oc_st.st_mode) == 0o700
+        and xdg_entries == {"opencode", _OPENCODE_XDG_RESTORE_NAME}
+        and not oc_nonempty
+        and restore_ok
+    )
+    if not valid:
+        raise ValueError("Invalid opencode XDG config directory layout")
+    return xdg_dir
+
+
 def _build_agent_args(
     spec: dict,
     config_source: _SessionJob | Path,
+    xdg_dir: Path,
     *,
     ui_mode: str = "full",
     provider_label: str = "managed",
@@ -2699,6 +2809,8 @@ def _build_agent_args(
     if ui_mode not in ("full", "mini"):
         raise ValueError("Invalid ui_mode")
     config_path = config_source.opencode_config if isinstance(config_source, _SessionJob) else Path(config_source)
+    validated_xdg = _validate_opencode_xdg_dir(xdg_dir)
+    restore_target = f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}"
     args = [
         "create", "-it", "--rm", "--pull=never", "--name", spec["agent"],
         "--pod", spec.get("_prepared_pod", spec["pod"]),
@@ -2712,6 +2824,7 @@ def _build_agent_args(
         "-v", f"{spec['sandbox']}:/sandbox",
         "-v", f"{spec['home_vol']}:/root:Z",
         "-v", f"{config_path}:/etc/opencode/opencode.json:ro,Z,nosuid,nodev,noexec",
+        "-v", f"{validated_xdg}:{_OPENCODE_XDG_MOUNT}:ro,Z,nosuid,nodev,noexec",
         "-w", f"/sandbox/{spec['cwd']}",
         "-e", f"OC_INSTANCE={spec['instance']}",
         "-e", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -2721,6 +2834,9 @@ def _build_agent_args(
         "-e", "OPENCODE_DISABLE_FREE_MODELS=true",
         "-e", "OPENCODE_DISABLE_AUTOUPDATE=true",
         "-e", "OPENCODE_DISABLE_CLAUDE_CODE=true",
+        "-e", f"XDG_CONFIG_HOME={_OPENCODE_XDG_MOUNT}",
+        "-e", f"BASH_ENV={restore_target}",
+        "-e", f"ENV={restore_target}",
     ]
     if spec["pg_secret"]:
         args.extend([
@@ -3543,6 +3659,7 @@ def _write_session_opencode_config(root: Path, config_payload: dict) -> Path:
     cfg_bytes = (json.dumps(config_payload, indent=2, ensure_ascii=True) + "\n").encode("ascii")
     atomic_write(cfg_path, cfg_bytes)
     cfg_path.chmod(0o444)
+    _prepare_session_opencode_xdg(root)
     return cfg_path
 
 
@@ -3993,6 +4110,7 @@ def _start_session_agent(
     spec: dict,
     plan,
     config_path: Path,
+    xdg_dir: Path,
     coordinator: _SessionSlotCoordinator,
     proof_options,
 ) -> str:
@@ -4005,7 +4123,7 @@ def _start_session_agent(
     receipt = None
     try:
         args, marker = _prepared_create_args(
-            _build_agent_args(spec, config_path, ui_mode=plan.ui_mode, provider_label=provider_label), spec,
+            _build_agent_args(spec, config_path, xdg_dir, ui_mode=plan.ui_mode, provider_label=provider_label), spec,
         )
         agent_id = podman(*args).stdout.decode("ascii").strip()
         if not IMAGE_ID.fullmatch(agent_id):
@@ -4025,8 +4143,40 @@ def _start_session_agent(
     return agent_id
 
 
+def _valid_agent_xdg_confinement(details: dict, config: dict) -> bool:
+    mounts = details.get("Mounts")
+    env = config.get("Env")
+    if (
+        not isinstance(mounts, list)
+        or not isinstance(env, list)
+        or not all(isinstance(entry, str) for entry in env)
+    ):
+        return False
+    restore_target = f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}"
+    expected_env = {
+        f"XDG_CONFIG_HOME={_OPENCODE_XDG_MOUNT}",
+        f"BASH_ENV={restore_target}",
+        f"ENV={restore_target}",
+    }
+    xdg_env = [
+        entry for entry in env
+        if entry.startswith(("XDG_CONFIG_HOME=", "BASH_ENV=", "ENV=", "OPENCODE_CONFIG_DIR="))
+    ]
+    xdg_mounts = [
+        m for m in mounts
+        if isinstance(m, dict) and m.get("Destination") == _OPENCODE_XDG_MOUNT
+    ]
+    return (
+        len(xdg_mounts) == 1
+        and xdg_mounts[0].get("Type") == "bind"
+        and xdg_mounts[0].get("RW") is False
+        and len(xdg_env) == len(expected_env)
+        and set(xdg_env) == expected_env
+    )
+
+
 def _verify_agent_hardening(agent_id: str, spec: dict) -> None:
-    """The created agent must carry the applied profile, core limit and label, not only the arguments."""
+    """The created agent must carry the applied profile, core limit, label, and XDG confinement."""
     details = inspected("container", "inspect", agent_id)
     host = details.get("HostConfig") if type(details.get("HostConfig")) is dict else {}
     config = details.get("Config") if type(details.get("Config")) is dict else {}
@@ -4035,7 +4185,8 @@ def _verify_agent_hardening(agent_id: str, spec: dict) -> None:
     expected = {"no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"}
     if (not isinstance(options, list) or len(options) != len(expected) or set(options) != expected
             or not _valid_core_limit(host.get("Ulimits"))
-            or type(labels) is not dict or labels.get("oc.hardening") != spec["hardening"]):
+            or type(labels) is not dict or labels.get("oc.hardening") != spec["hardening"]
+            or not _valid_agent_xdg_confinement(details, config)):
         raise RuntimeError("Agent container failed hardening verification")
 
 
@@ -4240,7 +4391,7 @@ def _run_multi_slot_session(
         checkpoint()
         if stop_event.is_set() or not coordinator.any_active():
             raise ConnectionError("connection_retired")
-        agent_id = _start_session_agent(spec, plan, config_path, coordinator, proof_options)
+        agent_id = _start_session_agent(spec, plan, config_path, root / "opencode-xdg", coordinator, proof_options)
 
         rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, ui_mode=plan.ui_mode)
     finally:
