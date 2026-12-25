@@ -331,6 +331,7 @@ def prepare_t2c_namespace(
         f"--property=RuntimeMaxSec={runtime_max_sec}s",
         "--property=TimeoutStopSec=3s",
         "--property=NoNewPrivileges=yes",
+        "--property=LimitCORE=0",
         "--expand-environment=no",
         "--",
         "/usr/bin/bwrap",

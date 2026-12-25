@@ -747,6 +747,11 @@ class TestClaudeT2cNamespace(unittest.TestCase):
                 seccomp_fd=7,
             )
             self.assertIn("--property=KillMode=control-group", plan.argv)
+            sep_idx = plan.argv.index("--")
+            systemd_args = plan.argv[:sep_idx]
+            self.assertIn("--property=NoNewPrivileges=yes", systemd_args)
+            self.assertIn("--property=LimitCORE=0", systemd_args)
+            self.assertIn("resource.setrlimit(resource.RLIMIT_CORE, (0, 0))", t2c_namespace._PRE_EXEC_TRAMPOLINE)
             self.assertIn("--unshare-all", plan.argv)
             self.assertIn("/etc/claude-code", plan.argv)
             self.assertIn("--seccomp", plan.argv)
