@@ -240,6 +240,7 @@ def _stage_public_ca_mounts(system_ca_paths: Sequence[Path] = (
     Path("/etc/pki/tls/certs/ca-bundle.crt"),
 )) -> tuple[str, ...]:
     """Return read-only bwrap mounts for the public system root CA bundle when present (never custom/MITM CA)."""
+    mounts: list[str] = []
     for candidate in system_ca_paths:
         try:
             resolved = candidate.resolve(strict=True)
@@ -247,11 +248,12 @@ def _stage_public_ca_mounts(system_ca_paths: Sequence[Path] = (
         except OSError:
             continue
         if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not (info.st_mode & 0o022):
-            return (
+            mounts.extend((
                 "--ro-bind", str(resolved), "/etc/ssl/certs/ca-certificates.crt",
                 "--ro-bind", str(resolved), "/etc/pki/tls/certs/ca-bundle.crt",
-            )
-    return ()
+            ))
+            break
+    return tuple(mounts)
 
 
 def _stage_namespace_dirs(
