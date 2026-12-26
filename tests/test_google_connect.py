@@ -22,6 +22,7 @@ import time
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import warnings
 
 import oc_google
 
@@ -1311,7 +1312,10 @@ class RuntimeCustodyTest(unittest.TestCase):
                     owner.deadline = time.monotonic() - 1
                 if terminal_state == "background" and not cold:
                     assert not list(runtime.iterdir())
-                    blocker = os.fork()
+                    with warnings.catch_warnings():
+                        # A thread that has finished may still be leaving. The child only reads one byte and exits.
+                        warnings.simplefilter("ignore", DeprecationWarning)
+                        blocker = os.fork()
                     if blocker == 0:
                         os.close(write_fd)
                         os.read(read_fd, 1)
