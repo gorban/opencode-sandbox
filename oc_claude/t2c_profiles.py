@@ -64,10 +64,14 @@ _STATE_DISCONNECTING = "disconnecting"
 _PROFILE_FILE = "profile.json"
 _ENROLLING_FILE = "enrolling.json"
 _BILLING_ATTESTATION_FILE = "billing-attestation.json"
+_SIGNED_OUT_FILE = "signed-out.json"
 _HISTORY_FILE = "account-history.json"
 _REG_LOCK = ".registration.lock"
 _MAX_PROFILE_BYTES = 32 * 1024
 _MAX_BILLING_ATTESTATION_BYTES = 4 * 1024
+_MAX_SIGNED_OUT_BYTES = 4 * 1024
+_SIGNED_OUT_KEYS = frozenset({"version", "label", "cfg_dir", "reason", "recorded_at_unix"})
+_SIGNED_OUT_REASONS = frozenset({"auth_status_logged_out", "initialize_missing_subscription"})
 _MAX_HISTORY_BYTES = 256 * 1024
 BILLING_ATTESTATION_VERSION = 1
 BILLING_ATTESTED_OFF_DEFAULT_TTL_DAYS = 30
@@ -153,6 +157,92 @@ class BillingAttestation:
     def needs_renewal_reminder(self, now_unix: int) -> bool:
         remaining = self.expires_at_unix - now_unix
         return not self.extra_usage_enabled and 0 < remaining < BILLING_ATTESTATION_WARNING_WINDOW_SECONDS
+
+
+def format_signed_out_message(label: str) -> str:
+    """Return a plain-language signed-out message naming `oc-sandbox claude connect <label>`."""
+    if label:
+        return f"Claude profile '{label}' is signed out; run `oc-sandbox claude connect {label}`."
+    return "Claude profile is signed out; run `oc-sandbox claude connect <label>`."
+
+
+def _is_valid_cfg_dir_name(value: object) -> bool:
+    return isinstance(value, str) and value.startswith("cfg-") and _HEX16_RE.fullmatch(value[4:]) is not None
+
+
+def record_profile_signed_out(
+    label_dir: Path,
+    *,
+    label: str,
+    cfg_dir_name: str,
+    reason: str,
+    sandbox_root: Path,
+    uid: int | None = None,
+    now_unix: int | None = None,
+) -> Path:
+    """Atomically write 0600 cfg_dir-bound signed-out.json under a trusted dir_fd outside sandbox_root (zero PII)."""
+    now = int(time.time()) if now_unix is None else now_unix
+    if (
+        not is_valid_instance_label(label)
+        or not _is_valid_cfg_dir_name(cfg_dir_name)
+        or reason not in _SIGNED_OUT_REASONS
+        or type(now) is not int
+    ):
+        raise ClaudeProfileError("invalid_signed_out_record", "Invalid Claude signed-out marker.")
+    eff_uid = os.getuid() if uid is None else uid
+    payload: dict[str, object] = {
+        "version": 1,
+        "label": label,
+        "cfg_dir": cfg_dir_name,
+        "reason": reason,
+        "recorded_at_unix": now,
+    }
+    dfd = _open_trusted_profile_dir_fd(label_dir, sandbox_root=sandbox_root, uid=eff_uid)
+    try:
+        _atomic_write_json_at_dir_fd(dfd, _SIGNED_OUT_FILE, payload)
+    finally:
+        os.close(dfd)
+    return label_dir / _SIGNED_OUT_FILE
+
+
+def read_profile_signed_out_reason(
+    label_dir: Path,
+    *,
+    label: str,
+    cfg_dir_name: str,
+    sandbox_root: Path,
+    uid: int | None = None,
+) -> str | None:
+    """Read host-trusted cfg_dir-bound signed-out.json via dir_fd O_NOFOLLOW; return reason or None if absent/invalid."""
+    if not _is_valid_cfg_dir_name(cfg_dir_name):
+        return None
+    eff_uid = os.getuid() if uid is None else uid
+    try:
+        dfd = _open_trusted_profile_dir_fd(label_dir, sandbox_root=sandbox_root, uid=eff_uid)
+    except ClaudeProfileError:
+        return None
+    try:
+        raw = _read_bounded_at_dir_fd(dfd, _SIGNED_OUT_FILE, max_bytes=_MAX_SIGNED_OUT_BYTES, uid=eff_uid)
+    except (FileNotFoundError, ClaudeProfileError):
+        return None
+    finally:
+        os.close(dfd)
+    try:
+        obj = _strict_parse_settings_json(raw.decode("utf-8", errors="strict"))
+    except ValueError:
+        return None
+    if (
+        not isinstance(obj, dict)
+        or set(obj.keys()) != _SIGNED_OUT_KEYS
+        or type(obj["version"]) is not int
+        or obj["version"] != 1
+        or obj["label"] != label
+        or obj["cfg_dir"] != cfg_dir_name
+        or obj["reason"] not in _SIGNED_OUT_REASONS
+        or type(obj["recorded_at_unix"]) is not int
+    ):
+        return None
+    return str(obj["reason"])
 
 
 def format_billing_refusal_message(label: str, code: str) -> str:
@@ -1428,6 +1518,8 @@ class ClaudeProfileManager:
             )
             if not had_existing:
                 with suppress(FileNotFoundError):
+                    os.unlink(_SIGNED_OUT_FILE, dir_fd=ldfd)
+                with suppress(FileNotFoundError):
                     os.unlink(_PROFILE_FILE, dir_fd=ldfd)
         finally:
             os.close(ldfd)
@@ -1570,8 +1662,14 @@ class ClaudeProfileManager:
 
     def _sweep_post_commit(self, label_dir: Path, label: str, cfg_name: str, bin_name: str, out) -> None:
         try:
+            ldfd = _open_trusted_profile_dir_fd(label_dir, sandbox_root=self._sandbox_root, uid=os.getuid())
+            try:
+                with suppress(FileNotFoundError):
+                    os.unlink(_SIGNED_OUT_FILE, dir_fd=ldfd)
+            finally:
+                os.close(ldfd)
             self._sweep_orphan_entries(label_dir, keep_cfg=cfg_name, keep_bin=bin_name)
-        except OSError as exc:
+        except (OSError, ClaudeProfileError) as exc:
             out.write(f"Warning: deferred cleanup of old Claude folders for '{label}' ({exc}).\n")
 
     def _check_connect_preconditions(
@@ -1777,6 +1875,17 @@ class ClaudeProfileManager:
             held_suffix, hold_damaged = self._format_hold_suffix(hold_store, rec.account_hold_key)
             if hold_damaged:
                 has_damage = True
+            signed_out = read_profile_signed_out_reason(
+                self.profiles_root / rec.label,
+                label=rec.label,
+                cfg_dir_name=rec.config_dir.name,
+                sandbox_root=self._sandbox_root,
+            )
+            if signed_out is not None:
+                out.write(
+                    f"- {rec.label}: signed out | run `oc-sandbox claude connect {rec.label}`{held_suffix}\n"
+                )
+                continue
             id_note = "shared-fallback-key (unverified account ID)" if rec.identity_mode == IDENTITY_MODE_SHARED else "verified-account-id"
             out.write(
                 f"- {rec.label}: ready | identity={id_note} | version={rec.observed_claude_version} "

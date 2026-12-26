@@ -61,6 +61,7 @@ from .t2c_egress import (
     validate_client_hello_for_anthropic,
     validate_egress_target,
 )
+from .t2c_connect import probe_confined_auth_status_signed_out
 from .t2c_egress_bridge import start_bridged_unit_process
 from .t2c_egress import ACCOUNT_EMAIL_INACTIVE_NOTICE, LaunchEmailExemptionState
 from .t2c_holder import ClaudeT2cHolder, HolderConfig
@@ -70,6 +71,9 @@ from .t2c_profiles import (
     ClaudeProfileManager,
     _STATE_READY,
     format_billing_refusal_message,
+    format_signed_out_message,
+    read_profile_signed_out_reason,
+    record_profile_signed_out,
     verify_billing_attestation,
 )
 from .t2c_launch import (
@@ -127,6 +131,11 @@ _SHIM_SOURCE_PATH = Path(__file__).resolve().with_name("t2c_shim.py")
 _RELAY_SOURCE_PATH = Path(__file__).resolve().with_name("t2c_relay.py")
 _ERR_INVALID_SLOT = "claude_slot_invalid"
 _ERR_PIN_MISMATCH = "claude_pin_mismatch"
+_PROBE_HOLD_FINDING_KIND: dict[str, str] = {
+    "post_run_state_anomaly": "post_run_scan_error",
+    "signin_reap_unconfirmed": "holder_termination_unconfirmed",
+    "run_marker_remove_failed": "holder_termination_unconfirmed",
+}
 
 
 def claude_model_limits(slug: str) -> tuple[int, int]:
@@ -550,6 +559,7 @@ class ClaudeBrokerOptions:
     sandbox_root: Path | None = None
     wall_clock: Callable[[], float] | None = None
     monotonic_clock: Callable[[], float] | None = None
+    auth_status_signed_out_fn: Callable[[], bool] | None = None
     refresh_lock_timeout_s: float = 30.0
     version_probe_fn: Callable[[Path, ClaudeBinaryPin], tuple[str, str]] | None = None
     feature_flags_fn: Callable[[Path], Mapping[str, object]] | None = None
@@ -687,6 +697,7 @@ class ClaudeT2cBroker:
         self._acct_lock = threading.Lock()
         self._email_exemption = LaunchEmailExemptionState()
         self._email_inactive_noticed = False
+        self._auth_status_signed_out_fn = opts.auth_status_signed_out_fn
 
     def _emit_email_filter_inactive_once(self) -> None:
         with self._lock:
@@ -695,6 +706,46 @@ class ClaudeT2cBroker:
             self._email_inactive_noticed = True
         with suppress(OSError):
             sys.stderr.write(f"{ACCOUNT_EMAIL_INACTIVE_NOTICE}\n")
+
+    def _run_signed_out_probe(self, trigger: str, *, model: str, out_w: int) -> str | None:
+        if self._auth_status_signed_out_fn is None:
+            return "initialize_missing_subscription" if trigger == "initialize_missing_subscription" else None
+        try:
+            return "auth_status_logged_out" if self._auth_status_signed_out_fn() else None
+        except ClaudeProfileError as exc:
+            finding_kind = _PROBE_HOLD_FINDING_KIND.get(exc.code)
+            if finding_kind is not None:
+                self._latch_post_run_hold(
+                    model,
+                    out_w=out_w,
+                    finding_kind=finding_kind,
+                    message=(
+                        f"Claude auth status confinement check failed ({exc.code}); "
+                        f"run `oc-sandbox claude recover-hold {self._snapshot.label}`."
+                    ),
+                )
+                return None
+            if exc.code == "claude_egress_refused":
+                self.revoke()
+                return None
+            return "initialize_missing_subscription" if trigger == "initialize_missing_subscription" else None
+        except Exception:
+            return "initialize_missing_subscription" if trigger == "initialize_missing_subscription" else None
+
+    def _record_signed_out_after_holder(self, trigger: str | None, *, model: str, out_w: int) -> None:
+        if trigger is None or self._stopped.is_set() or self._revoked.is_set():
+            return
+        reason = self._run_signed_out_probe(trigger, model=model, out_w=out_w)
+        if reason is not None:
+            with suppress(ClaudeProfileError, OSError):
+                record_profile_signed_out(
+                    self._profile_dir,
+                    label=self._snapshot.label,
+                    cfg_dir_name=self._snapshot.config_dir.name,
+                    reason=reason,
+                    sandbox_root=self._sandbox_root,
+                    now_unix=int(self._wall_clock()),
+                )
 
     def _is_wait_aborted(self) -> bool:
         return (
@@ -906,6 +957,13 @@ class ClaudeT2cBroker:
         if insp.held:
             kind = getattr(getattr(insp, "record", None), "finding_kind", None)
             return (insp.reason, format_hold_message(self._snapshot.label, insp.reason, finding_kind=kind))
+        if read_profile_signed_out_reason(
+            self._profile_dir,
+            label=self._snapshot.label,
+            cfg_dir_name=self._snapshot.config_dir.name,
+            sandbox_root=self._sandbox_root,
+        ) is not None:
+            return ("profile_signed_out", format_signed_out_message(self._snapshot.label))
         try:
             self._check_billing_attestation()
         except T2cRefusal as ref:
@@ -1403,6 +1461,7 @@ class ClaudeT2cBroker:
                 private_paths=self._build_holder_private_paths(private_root),
                 email_exemption=self._email_exemption,
                 on_email_filter_inactive=self._emit_email_filter_inactive_once,
+                profile_label=self._snapshot.label,
             )
             entered_pending = [False]
 
@@ -1417,6 +1476,7 @@ class ClaudeT2cBroker:
             in_started = False
             out_started = False
             retired = False
+            signed_out_trigger: str | None = None
             marker_state = [False, False]
             try:
                 spawned = self._spawn_with_run_marker(
@@ -1454,6 +1514,7 @@ class ClaudeT2cBroker:
                     kill_fn=spawned.kill_fn,
                 )
                 retired = outcome.route_retired
+                signed_out_trigger = outcome.signed_out_trigger
             finally:
                 can_remove_marker = marker_state[1]
                 if spawned is not None:
@@ -1468,6 +1529,7 @@ class ClaudeT2cBroker:
                             spawned.close_control()
                 if marker_state[0] and can_remove_marker:
                     remove_profile_run_open_marker(self._locks_dir, self._snapshot.label)
+                    self._record_signed_out_after_holder(signed_out_trigger, model=active_model_cb(), out_w=out_w)
                 with suppress(OSError):
                     os.close(out_w)
                 if out_started:
@@ -1545,6 +1607,7 @@ class ClaudeT2cSessionAdapter:
         self._foreign_labels: dict[str, str] = {}
         self._damaged_labels: dict[str, str] = {}
         self._store_load_error: str = ""
+        self._auth_status_probe_fn = probe_confined_auth_status_signed_out
 
     def for_remote_placement(self) -> "ClaudeT2cSessionAdapter":
         """Return a remote-placement adapter sharing roots/loaders without scanning unmounted local homes."""
@@ -1779,6 +1842,18 @@ class ClaudeT2cSessionAdapter:
             return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
         if not snap.models or not _is_valid_account_key(snap.account_hold_key):
             return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY, route_policy="invalid claude snapshot")
+        _home, _cfg, _sbox, _state = self._resolved_roots()
+        if read_profile_signed_out_reason(
+            _state / "profiles" / snap.label,
+            label=snap.label,
+            cfg_dir_name=snap.config_dir.name,
+            sandbox_root=_sbox,
+        ) is not None:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.DISCONNECTED,
+                route_policy=format_signed_out_message(instance.label),
+            )
         try:
             probe_fn = self._version_probe_fn or probe_pinned_claude_version
             flags_fn = self._feature_flags_fn or read_observed_feature_flags
@@ -1920,6 +1995,14 @@ class ClaudeT2cSessionAdapter:
                 sandbox_root=_sbox,
                 version_probe_fn=self._version_probe_fn,
                 feature_flags_fn=self._feature_flags_fn,
+                auth_status_signed_out_fn=lambda: self._auth_status_probe_fn(
+                    label=snap.label,
+                    bin_dir=snap.install_root,
+                    cfg_dir=snap.config_dir,
+                    state_root=state,
+                    sandbox_root=_sbox,
+                    allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing,
+                ),
             ),
         )
         broker.start()

@@ -5147,6 +5147,182 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             os.close(m_fd)
             os.close(s_fd)
 
+    def test_signed_out_marker_status_connect_clear_and_confined_auth_status_probe(self) -> None:
+        import builtins
+        from oc_claude import t2c_connect, t2c_profiles
+
+        # 1. format_signed_out_message & parse_auth_status_signed_out
+        self.assertEqual(
+            t2c_profiles.format_signed_out_message("work"),
+            "Claude profile 'work' is signed out; run `oc-sandbox claude connect work`.",
+        )
+        self.assertEqual(
+            t2c_profiles.format_signed_out_message(""),
+            "Claude profile is signed out; run `oc-sandbox claude connect <label>`.",
+        )
+        self.assertTrue(t2c_connect.parse_auth_status_signed_out(b'{"loggedIn":false,"authMethod":"none"}'))
+        self.assertTrue(t2c_connect.parse_auth_status_signed_out(b'{"loggedIn":true,"authMethod":"none"}'))
+        self.assertFalse(t2c_connect.parse_auth_status_signed_out(b'{"loggedIn":true,"authMethod":"claude.ai"}'))
+
+        with tempfile.TemporaryDirectory(prefix="oc-so-unit-") as td:
+            base = Path(td)
+            os.chmod(base, 0o700)
+            sbox = base / "opencode-sandbox"
+            state = base / "state"
+            inst = base / "inst"
+            for d in (sbox, state, inst):
+                d.mkdir(mode=0o700)
+                os.chmod(d, 0o700)
+            exe = inst / "claude"
+            exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            exe.chmod(0o700)
+
+            mgr = t2c_profiles.ClaudeProfileManager(
+                state_root=state, sandbox_root=sbox, allow_closed_live_route_for_testing=True,
+            )
+            def _auth_ok(_b: Path, c: Path) -> t2c_profiles.AuthStatusResult:
+                cred = c / ".credentials.json"
+                cred.write_text('{"placeholder":"369-bytes-like-real"}', encoding="utf-8")
+                os.chmod(cred, 0o600)
+                return t2c_profiles.AuthStatusResult("2.1.257", "claude", "11111111-1111-4111-8111-111111111111")
+
+            rec = mgr.connect("work", install_root=inst, auth_runner=_auth_ok, stream=io.StringIO(), billing_prompt_fn=lambda _p: "y")
+            label_dir = mgr.profiles_root / "work"
+            cfg_name = rec.config_dir.name
+
+            # Validation errors on record_profile_signed_out and negative read_profile_signed_out_reason cases
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                t2c_profiles.record_profile_signed_out(label_dir, label="bad!label", cfg_dir_name=cfg_name, reason="auth_status_logged_out", sandbox_root=sbox)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                t2c_profiles.record_profile_signed_out(label_dir, label="work", cfg_dir_name="bad-cfg", reason="auth_status_logged_out", sandbox_root=sbox)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                t2c_profiles.record_profile_signed_out(label_dir, label="work", cfg_dir_name=cfg_name, reason="guessed_lstat", sandbox_root=sbox)
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                t2c_profiles.record_profile_signed_out(label_dir, label="work", cfg_dir_name=cfg_name, reason="auth_status_logged_out", sandbox_root=sbox, now_unix=True)  # type: ignore[arg-type]
+            self.assertIsNone(t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name="bad-cfg", sandbox_root=sbox))
+            self.assertIsNone(t2c_profiles.read_profile_signed_out_reason(sbox / "work", label="work", cfg_dir_name=cfg_name, sandbox_root=sbox))
+            self.assertIsNone(t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox))
+
+            # P2-2: malformed / bool version / bool timestamp / extra keys / wrong cfg_dir / wrong label ignored safely
+            marker = label_dir / t2c_profiles._SIGNED_OUT_FILE
+            other_cfg = "cfg-0000000000000000" if cfg_name != "cfg-0000000000000000" else "cfg-1111111111111111"
+            for bad_body in (
+                "not-json",
+                f'{{"version":true,"label":"work","cfg_dir":"{cfg_name}","reason":"auth_status_logged_out","recorded_at_unix":1700000000}}',
+                f'{{"version":1,"label":"work","cfg_dir":"{cfg_name}","reason":"auth_status_logged_out","recorded_at_unix":true}}',
+                f'{{"version":2,"label":"work","cfg_dir":"{cfg_name}","reason":"auth_status_logged_out","recorded_at_unix":1700000000}}',
+                f'{{"version":1,"label":"other","cfg_dir":"{cfg_name}","reason":"auth_status_logged_out","recorded_at_unix":1700000000}}',
+                f'{{"version":1,"label":"work","cfg_dir":"{other_cfg}","reason":"auth_status_logged_out","recorded_at_unix":1700000000}}',
+                f'{{"version":1,"label":"work","cfg_dir":"{cfg_name}","reason":"auth_status_logged_out","recorded_at_unix":1700000000,"extra":1}}',
+            ):
+                marker.write_text(bad_body, encoding="utf-8")
+                os.chmod(marker, 0o600)
+                self.assertIsNone(
+                    t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox),
+                    bad_body,
+                )
+
+            # Valid cfg_dir-bound signed-out marker -> status reports "signed out" + `oc-sandbox claude connect work`, zero .credentials.json opens
+            t2c_profiles.record_profile_signed_out(
+                label_dir, label="work", cfg_dir_name=cfg_name, reason="auth_status_logged_out", sandbox_root=sbox, now_unix=1700000000,
+            )
+            self.assertEqual(
+                t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox),
+                "auth_status_logged_out",
+            )
+            # Mismatched cfg_dir on read returns None (stale marker from cfg-<old> can never poison cfg-<new>)
+            self.assertIsNone(
+                t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=other_cfg, sandbox_root=sbox),
+            )
+            real_open = builtins.open
+            real_os_open = os.open
+            def _no_cred_open(p, *a, **kw):
+                if ".credentials.json" in str(p):
+                    raise AssertionError("forbidden open on .credentials.json")
+                return real_open(p, *a, **kw)
+            def _no_cred_os_open(p, *a, **kw):
+                if ".credentials.json" in str(p):
+                    raise AssertionError("forbidden os.open on .credentials.json")
+                return real_os_open(p, *a, **kw)
+            buf = io.StringIO()
+            with patch.object(builtins, "open", side_effect=_no_cred_open), patch.object(os, "open", side_effect=_no_cred_os_open):
+                rc = mgr.status(stream=buf)
+            self.assertEqual(rc, 0)
+            self.assertIn("- work: signed out | run `oc-sandbox claude connect work`", buf.getvalue())
+
+            # Failed reconnect on an existing signed-out profile MUST preserve signed-out.json
+            def _auth_fail(_b: Path, _c: Path) -> t2c_profiles.AuthStatusResult:
+                raise t2c_profiles.ClaudeProfileError("signin_cancelled", "cancelled")
+
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                mgr.connect("work", install_root=inst, auth_runner=_auth_fail, stream=io.StringIO(), billing_prompt_fn=lambda _p: "y")
+            self.assertTrue(marker.exists())
+            self.assertEqual(
+                t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox),
+                "auth_status_logged_out",
+            )
+
+            # Successful reconnect clears signed-out.json automatically and status returns to ready
+            old_cfg = cfg_name
+            rec = mgr.connect("work", install_root=inst, auth_runner=_auth_ok, stream=io.StringIO(), billing_prompt_fn=lambda _p: "y")
+            self.assertNotEqual(rec.config_dir.name, old_cfg)
+            self.assertFalse(marker.exists())
+            # Even if an old-snapshot writer writes a marker for old_cfg after reconnect, status for new cfg remains ready
+            t2c_profiles.record_profile_signed_out(
+                label_dir, label="work", cfg_dir_name=old_cfg, reason="auth_status_logged_out", sandbox_root=sbox, now_unix=1700000001,
+            )
+            buf2 = io.StringIO()
+            self.assertEqual(mgr.status(stream=buf2), 0)
+            self.assertIn("- work: ready |", buf2.getvalue())
+            marker.unlink()
+
+            # 2. probe_confined_auth_status_signed_out: closed route gate, invalid label, egress refusal, rc=1 signed-out, rc=0 logged-in
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as closed_err:
+                t2c_connect.probe_confined_auth_status_signed_out(
+                    label="work", bin_dir=rec.install_root, cfg_dir=rec.config_dir, state_root=state, sandbox_root=sbox,
+                )
+            self.assertEqual(closed_err.exception.code, "claude_live_route_closed")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as inv_err:
+                t2c_connect.probe_confined_auth_status_signed_out(
+                    label="bad!label", bin_dir=rec.install_root, cfg_dir=rec.config_dir, state_root=state, sandbox_root=sbox,
+                    allow_closed_live_route_for_testing=True,
+                )
+            self.assertEqual(inv_err.exception.code, "invalid_label")
+            rt_root = base / "rt"
+            rt_root.mkdir(mode=0o700)
+            deps = t2c_connect.SigninRuntimeDeps(
+                runtime_tmp_root=rt_root,
+                passwd_home_fn=lambda: base,
+                preflight_fn=lambda *_a, **_k: None,
+            )
+            with (
+                patch.object(t2c_connect, "_run_confined_step_with_marker", return_value=((b'{"loggedIn":false,"authMethod":"none"}', b""), 1, object(), None)),
+                patch.object(t2c_connect, "_verify_post_run_state", return_value=None),
+            ):
+                self.assertTrue(
+                    t2c_connect.probe_confined_auth_status_signed_out(
+                        label="work", bin_dir=rec.install_root, cfg_dir=rec.config_dir, state_root=state, sandbox_root=sbox,
+                        allow_closed_live_route_for_testing=True, deps=deps,
+                    )
+                )
+            with (
+                patch.object(t2c_connect, "_run_confined_step_with_marker", return_value=((b'{"loggedIn":true,"authMethod":"claude.ai"}', b""), 0, object(), None)),
+                patch.object(t2c_connect, "_verify_post_run_state", return_value=None),
+            ):
+                self.assertFalse(
+                    t2c_connect.probe_confined_auth_status_signed_out(
+                        label="work", bin_dir=rec.install_root, cfg_dir=rec.config_dir, state_root=state, sandbox_root=sbox,
+                        allow_closed_live_route_for_testing=True, deps=deps,
+                    )
+                )
+            with patch.object(t2c_connect, "_run_confined_step_with_marker", return_value=((b"", b""), 1, object(), ("evil.example", "blocked"))):
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as eg_err:
+                    t2c_connect.probe_confined_auth_status_signed_out(
+                        label="work", bin_dir=rec.install_root, cfg_dir=rec.config_dir, state_root=state, sandbox_root=sbox,
+                        allow_closed_live_route_for_testing=True, deps=deps,
+                    )
+                self.assertEqual(eg_err.exception.code, "claude_egress_refused")
+
 
 if __name__ == "__main__":
     unittest.main()

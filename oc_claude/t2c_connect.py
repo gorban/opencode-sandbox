@@ -110,6 +110,7 @@ _MSG_CODE_ATTEMPTS_EXHAUSTED = (
     "Claude sign-in failed after 3 confirmation code attempts; staged files were removed."
 )
 _SUBJECT_SIGNIN = "Claude sign-in"
+_SUBJECT_AUTH_STATUS = "Claude auth status"
 
 _SGR_RE = re.compile(r"^\x1b\[[0-9;]{0,32}m\Z", re.ASCII)
 _SGR_INLINE_RE = re.compile(r"\x1b\[[0-9;]{0,32}m", re.ASCII)
@@ -666,6 +667,72 @@ def parse_auth_status_json(
         auth_method="oauth",
         models=APPROVED_CLAUDE_MODELS,
     )
+
+
+def parse_auth_status_signed_out(raw_stdout: bytes) -> bool:
+    """Return True iff confined `claude auth status --json` explicitly reports logged-out state."""
+    parsed = _strict_loads_auth_status(raw_stdout)
+    return parsed.get("loggedIn") is False or parsed.get("authMethod") == "none"
+
+
+def probe_confined_auth_status_signed_out(
+    *,
+    label: str,
+    bin_dir: Path,
+    cfg_dir: Path,
+    state_root: Path,
+    sandbox_root: Path,
+    allow_closed_live_route_for_testing: bool = False,
+    deps: SigninRuntimeDeps | None = None,
+) -> bool:
+    """Run confined `claude auth status --json` (zero `.credentials.json` opens) and report signed-out state."""
+    if not is_live_route_open(allow_closed_live_route_for_testing=allow_closed_live_route_for_testing):
+        raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
+    if not is_valid_instance_label(label):
+        raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
+    rt = SigninRuntimeDeps() if deps is None else deps
+    uid = os.getuid()
+    ns_root = _create_short_connect_ns_root(rt.runtime_tmp_root, sandbox_root=sandbox_root, uid=uid)
+    try:
+        entrypoint_relpath = resolve_pinned_entrypoint_relpath(bin_dir)
+        tree_sha256 = compute_tree_digest(bin_dir, expected_uid=uid)
+        locks_dir = _ensure_private_dir(state_root / "locks", sandbox_root=sandbox_root, uid=uid)
+        ctx = _SigninContext(
+            label=label,
+            bin_dir=bin_dir,
+            cfg_dir=cfg_dir,
+            locks_dir=locks_dir,
+            sandbox_root=sandbox_root,
+            tree_sha256=tree_sha256,
+            entrypoint_relpath=entrypoint_relpath,
+            passwd_home=rt.passwd_home_fn(),
+            uid=uid,
+            allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
+            deps=rt,
+        )
+        _run_preflight_for_connect(ctx, connect_ns_root=ns_root)
+        status_ns = ns_root / "status"
+        status_ns.mkdir(mode=0o700)
+        payload, _rc, plan, refusal = _run_confined_step_with_marker(
+            ctx,
+            ns_root=status_ns,
+            sub_argv=("auth", "status", "--json"),
+            for_login=False,
+            runtime_max_sec=int(AUTH_STATUS_TIMEOUT_S),
+            step_fn=lambda proc, control_srv, kill_fn: _read_bounded_auth_status_streams(
+                proc=proc,
+                control_srv=control_srv,
+                kill_fn=kill_fn,
+                timeout_s=AUTH_STATUS_TIMEOUT_S,
+            ),
+        )
+        if refusal is not None:
+            _raise_egress_refusal(_SUBJECT_AUTH_STATUS, refusal[0])
+        _verify_post_run_state(ctx, plan)
+        raw_out, _raw_err = payload  # type: ignore[misc]
+        return parse_auth_status_signed_out(raw_out)
+    finally:
+        _remove_private_dir_tree(ns_root)
 
 
 def resolve_pinned_entrypoint_relpath(bin_dir: Path) -> str:
@@ -1606,7 +1673,7 @@ def _run_confined_auth_status(
         ),
     )
     if refusal is not None:
-        _raise_egress_refusal("Claude auth status", refusal[0])
+        _raise_egress_refusal(_SUBJECT_AUTH_STATUS, refusal[0])
     raw_out, raw_err = payload  # type: ignore[misc]
     if rc != 0:
         raise_if_invalid_grant(ctx.label, raw_err.decode("utf-8", errors="replace"))

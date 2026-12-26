@@ -325,7 +325,7 @@ def _format_ordinary_hold_detail(hold: OrdinaryHoldSummary | None) -> str:
 
 
 def _not_ready_detail(checked: InstancePreflight) -> str:
-    if checked.readiness is ReadinessState.NEEDS_VERIFY and checked.route_policy:
+    if checked.readiness in (ReadinessState.NEEDS_VERIFY, ReadinessState.DISCONNECTED) and checked.route_policy:
         return checked.route_policy
     return checked.readiness.value
 

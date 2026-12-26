@@ -5916,7 +5916,7 @@ for raw in sys.stdin:
             ad.configure_launch_context(derived_cwd="/sandbox/app", foreign_model_labels={}, claude_slot_count=1)
             with ad.open_slot(
                 pf, slot_index=0, slot_root=slot_root, port=0, worker_token=tok,
-                acknowledged_exposure_digest="", on_revoke=lambda: None, request_budget=budget,
+                acknowledged_exposure_digest="", on_revoke=lambda _idx: None, request_budget=budget,
             ) as handle:
                 rel_stop = threading.Event()
                 bound: list[int] = []
@@ -6194,7 +6194,7 @@ for raw in sys.stdin:
             ad.configure_launch_context(derived_cwd="/sandbox/app", foreign_model_labels={}, claude_slot_count=1)
             with ad.open_slot(
                 pf, slot_index=0, slot_root=slot_root, port=0, worker_token=tok,
-                acknowledged_exposure_digest="", on_revoke=lambda: None, request_budget=budget,
+                acknowledged_exposure_digest="", on_revoke=lambda _idx: None, request_budget=budget,
             ) as handle:
                 rel_stop = threading.Event()
                 bound: list[int] = []
@@ -6329,6 +6329,387 @@ for raw in sys.stdin:
                 finally:
                     rel_stop.set()
                     t_rel.join(timeout=3.0)
+
+    def test_full_chain_signed_out_detection_status_preflight_and_multi_provider_fallback(self) -> None:
+        """Signed-out detection across running turn, status, preflight, narrowed refusal, and multi-provider fallback."""
+        import io
+        from oc_claude import t2c_pin, t2c_profiles, t2c_relay, t2c_session_adapter, t2c_shim
+        from oc_providers.catalog import LaunchRefusedError
+        from oc_providers.contracts import InstancePreflight, ReadinessState
+
+        so_script = r"""#!/usr/bin/env python3
+import json, os, sys
+model = "claude-sonnet-4-6"
+holder_sid = "11111111-1111-4111-8111-111111111111"
+for i, a in enumerate(sys.argv):
+    if a == "--model" and i + 1 < len(sys.argv):
+        model = sys.argv[i + 1]
+    elif a.startswith("--model="):
+        model = a.split("=", 1)[1]
+    elif a == "--session-id" and i + 1 < len(sys.argv):
+        holder_sid = sys.argv[i + 1]
+    elif a.startswith("--session-id="):
+        holder_sid = a.split("=", 1)[1]
+mode = os.environ.get("TEST_SO_MODE", "auth_err")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mtype = msg.get("type")
+    if mtype == "control_request" and msg["request"]["subtype"] == "initialize":
+        acct = {"apiKeySource": "none", "apiProvider": "firstParty"}
+        if mode != "missing_sub":
+            acct["subscriptionType"] = "max"
+            acct["email"] = "user@example.org"
+        send({
+            "type": "control_response",
+            "response": {
+                "subtype": "success", "request_id": msg["request_id"],
+                "response": {
+                    "commands": [], "agents": [], "output_style": "default", "available_output_styles": ["default"],
+                    "models": [{"value": model, "displayName": "Sonnet", "description": "Sonnet"}],
+                    "account": acct, "claude_code_version": "2.1.257",
+                    "remote_control_available": False, "remote_control_auto_enable": False,
+                    "ide_rc_auto_enable_gate": False, "current_permission_mode": "default",
+                },
+            },
+        })
+    elif mtype == "user":
+        send({
+            "type": "system", "subtype": "init", "uuid": "11111111-1111-4111-8111-111111111111",
+            "session_id": holder_sid, "cwd": "/sandbox/app", "tools": ["mcp__opencode__read"],
+            "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}], "model": model,
+            "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
+            "apiKeySource": "none", "claude_code_version": "2.1.257",
+        })
+        send({
+            "type": "result", "subtype": "error_during_execution", "is_error": True,
+            "result": "OAuth refresh failed: invalid_grant", "errors": ["invalid_grant"],
+            "session_id": holder_sid, "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 1},
+        })
+"""
+        with tempfile.TemporaryDirectory(prefix="oc-so-e2e-") as td:
+            base = Path(td)
+            os.chmod(base, 0o700)
+            cfg_root, sbox_root, state_root, home_dir, inst_src = (
+                base / "cfg", base / "opencode-sandbox", base / "state", base / "home", base / "inst",
+            )
+            for d in (cfg_root, sbox_root, state_root, home_dir, inst_src):
+                d.mkdir(mode=0o700)
+                os.chmod(d, 0o700)
+            exe = inst_src / "claude"
+            exe.write_text(so_script, encoding="utf-8")
+            exe.chmod(0o700)
+
+            mgr = t2c_profiles.ClaudeProfileManager(
+                state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
+            )
+            rec = mgr.connect(
+                "work",
+                install_root=inst_src,
+                auth_runner=lambda _b, c: (
+                    (c / ".credentials.json").write_text('{"remaining":true,"size":369}', encoding="utf-8"),
+                    os.chmod(c / ".credentials.json", 0o600),
+                    t2c_profiles.AuthStatusResult("2.1.257", "claude", "11111111-1111-4111-8111-111111111111"),
+                )[-1],
+                stream=io.StringIO(),
+                billing_prompt_fn=lambda _p: "y",
+            )
+            so_mode = ["auth_err"]
+            probe_mode = ["logged_in"]
+            spawn_count = [0]
+
+            def _runner_so(**kwargs):
+                spawn_count[0] += 1
+                kwargs["holder_env"] = {**kwargs["holder_env"], "TEST_SO_MODE": so_mode[0]}
+                return _fake_runner_factory(**kwargs)
+
+            def _probe_so(**_kwargs) -> bool:
+                if probe_mode[0] == "raise":
+                    raise RuntimeError("probe unavailable")
+                return probe_mode[0] == "signed_out"
+
+            ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=home_dir, config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
+                mounted_homes=(sbox_root,), runner_factory=_runner_so,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+            )
+            ad._auth_status_probe_fn = _probe_so
+            claude_spec = ProviderInstanceSpec(kind="claude", label="work", auth_mode="subscription", enabled=True, tools="on")
+            openai_spec = ProviderInstanceSpec(kind="openai", label="personal", auth_mode="subscription", enabled=True)
+            cfg_single = ProviderConfig(
+                instances=(claude_spec,), provider_defaults={"claude": "work"},
+                launch=LaunchDefaults(default_provider=("claude", "work"), default_model="claude-sonnet-4-6"),
+            )
+            plan = plan_interactive_launch(
+                instance_name="default", cwd="app", provider_filter="", cli_ui_mode="full",
+                config=cfg_single, adapters={"claude": ad}, terminal=_AutoTerminal(),
+            )
+            pf = plan.admitted[0]
+            slot_root = base / "slot"
+            slot_root.mkdir(mode=0o700)
+            os.chmod(slot_root, 0o700)
+            tok = "tok-so-e2e-0123456789abcdef012345"
+            budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
+            ad.configure_launch_context(derived_cwd="/sandbox/app", foreign_model_labels={}, claude_slot_count=1)
+            with ad.open_slot(
+                pf, slot_index=0, slot_root=slot_root, port=0, worker_token=tok,
+                acknowledged_exposure_digest="", on_revoke=lambda _idx: None, request_budget=budget,
+            ) as handle:
+                rel_stop = threading.Event()
+                bound: list[int] = []
+                ready = threading.Event()
+                t_rel = threading.Thread(
+                    target=t2c_relay.serve,
+                    kwargs=dict(
+                        lease_status=lambda: "terminal" if rel_stop.is_set() else "active",
+                        lease_active=lambda: not rel_stop.is_set(),
+                        active_record=b"inc_so 1 active\n",
+                        proof=handle.job.relay_proof,
+                        provider_socket_path=handle.job.provider_socket,
+                        port=0,
+                        on_bound=lambda p: (bound.append(p), ready.set()),
+                    ),
+                    daemon=True,
+                )
+                t_rel.start()
+                self.assertTrue(ready.wait(timeout=3.0))
+                handle.activate_route()
+                try:
+                    mounts = t2c_session_adapter.prepare_claude_agent_mounts(
+                        base / "launch", plan=plan, slot_ports={"claude--work": bound[0]}, slot_tokens={"claude--work": tok},
+                    )
+                    oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+
+                    def _run_turn() -> list[dict]:
+                        in_r, in_w = os.pipe()
+                        out_r, out_w = os.pipe()
+                        shim_env = {
+                            **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                            "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                        }
+                        argv = [
+                            "/run/oc-claude/shim", "--output-format", "stream-json", "--input-format", "stream-json",
+                            "--verbose", "--model", oid, "--allowedTools=mcp__opencode__*", "--tools=",
+                            "--setting-sources=", "--strict-mcp-config", "--permission-mode=dontAsk",
+                            "--no-session-persistence", "--settings", '{"disableAllHooks":true}',
+                        ]
+                        def _run_s():
+                            try:
+                                t2c_shim.run_shim(argv, env=shim_env, cwd="/sandbox/app", routes_path=mounts.routes_path, stdin_fd=in_r, stdout_fd=out_w)
+                            finally:
+                                os.close(in_r)
+                                os.close(out_w)
+                        th = threading.Thread(target=_run_s, daemon=True)
+                        th.start()
+                        os.write(in_w, t2c_protocol.encode_t2c_line({
+                            "type": "control_request", "request_id": "init1",
+                            "request": {
+                                "subtype": "initialize", "appendSystemPrompt": "rules", "systemPromptSnapshot": False, "skills": [],
+                                "sdkMcpServers": ["opencode"],
+                                "sdkMcpServerManifests": {"opencode": {
+                                    "initializeResult": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode", "version": "1.0.0"}},
+                                    "toolsListResult": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                                }},
+                                "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                            },
+                        }))
+                        seen: list[dict] = []
+                        with os.fdopen(out_r, "rb") as reader:
+                            for raw in reader:
+                                fr = json.loads(raw)
+                                seen.append(fr)
+                                ft = fr.get("type")
+                                if ft == "control_response" and isinstance(fr.get("response"), dict) and fr["response"].get("request_id") == "init1":
+                                    os.write(in_w, t2c_protocol.encode_t2c_line({
+                                        "type": "user", "uuid": "22222222-2222-4222-8222-222222222241",
+                                        "parent_tool_use_id": None, "client_composed": True,
+                                        "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                                    }))
+                                elif ft in ("result", "holder_error"):
+                                    break
+                        os.close(in_w)
+                        th.join(timeout=5.0)
+                        return seen
+
+                    # A. Transient 401 where confined auth status still says loggedIn=true or raises -> NOT falsely marked signed out!
+                    label_dir = mgr.profiles_root / "work"
+                    cfg_name = rec.config_dir.name
+                    f_trans = _run_turn()
+                    res_trans = next(f for f in f_trans if f.get("type") == "result")
+                    self.assertEqual(res_trans["result"], t2c_profiles.format_signed_out_message("work"))
+                    self.assertIsNone(t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox_root))
+
+                    probe_mode[0] = "raise"
+                    _run_turn()
+                    self.assertIsNone(t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox_root))
+
+                    # Also exercise _record_signed_out_after_holder edge branches (None probe, non-security ClaudeProfileError, stopped/revoked skip)
+                    broker_obj = handle.broker
+                    saved_probe = broker_obj._auth_status_signed_out_fn
+                    r_pipe, w_pipe = os.pipe()
+                    try:
+                        broker_obj._auth_status_signed_out_fn = None
+                        broker_obj._record_signed_out_after_holder("auth_error_result", model="claude-sonnet-4-6", out_w=w_pipe)
+                        self.assertIsNone(t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox_root))
+                        broker_obj._record_signed_out_after_holder("initialize_missing_subscription", model="claude-sonnet-4-6", out_w=w_pipe)
+                        self.assertEqual(
+                            t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox_root),
+                            "initialize_missing_subscription",
+                        )
+                        (label_dir / t2c_profiles._SIGNED_OUT_FILE).unlink()
+                        # Non-security ClaudeProfileError (e.g. auth_status_timeout): fallback only for initialize_missing_subscription
+                        broker_obj._auth_status_signed_out_fn = lambda: (_ for _ in ()).throw(
+                            t2c_profiles.ClaudeProfileError("auth_status_timeout", "timed out")
+                        )
+                        broker_obj._record_signed_out_after_holder("auth_error_result", model="claude-sonnet-4-6", out_w=w_pipe)
+                        self.assertIsNone(t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox_root))
+                        broker_obj._record_signed_out_after_holder("initialize_missing_subscription", model="claude-sonnet-4-6", out_w=w_pipe)
+                        self.assertEqual(
+                            t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox_root),
+                            "initialize_missing_subscription",
+                        )
+                        (label_dir / t2c_profiles._SIGNED_OUT_FILE).unlink()
+                    finally:
+                        broker_obj._auth_status_signed_out_fn = saved_probe
+                        os.close(r_pipe)
+                        os.close(w_pipe)
+
+                    # B. Real invalid_grant where confined auth status says loggedIn=false -> marked signed out (zero hold!)
+                    probe_mode[0] = "signed_out"
+                    f_so = _run_turn()
+                    res_so = next(f for f in f_so if f.get("type") == "result")
+                    self.assertEqual(res_so["result"], t2c_profiles.format_signed_out_message("work"))
+                    self.assertEqual(
+                        t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox_root),
+                        "auth_status_logged_out",
+                    )
+                    self.assertFalse(ad._make_hold_store().inspect_account(pf.handle.account_hold_key).held)
+
+                    # B2. Subsequent turn on the SAME live broker refuses immediately before spawn
+                    spawns_before_b2 = spawn_count[0]
+                    f_b2 = _run_turn()
+                    self.assertEqual(spawn_count[0], spawns_before_b2)
+                    res_b2 = next(f for f in f_b2 if f.get("type") == "result")
+                    self.assertTrue(res_b2.get("is_error"))
+                    self.assertEqual(res_b2["errors"], ["profile_signed_out"])
+                    self.assertEqual(res_b2["result"], t2c_profiles.format_signed_out_message("work"))
+
+                    # C. initialize missing_subscription_type when probe raises -> still emits signed-out message & records marker (zero hold!)
+                    (label_dir / t2c_profiles._SIGNED_OUT_FILE).unlink()
+                    so_mode[0] = "missing_sub"
+                    probe_mode[0] = "raise"
+                    f_msub = _run_turn()
+                    res_msub = next(f for f in f_msub if f.get("type") == "result")
+                    self.assertEqual(res_msub["result"], t2c_profiles.format_signed_out_message("work"))
+                    self.assertEqual(
+                        t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox_root),
+                        "initialize_missing_subscription",
+                    )
+                    self.assertFalse(ad._make_hold_store().inspect_account(pf.handle.account_hold_key).held)
+
+                    # C2. P2-3: stopped/revoked skips probe; claude_egress_refused revokes; post_run_state_anomaly latches hold (zero signed-out.json)
+                    (label_dir / t2c_profiles._SIGNED_OUT_FILE).unlink()
+                    probe_calls = [0]
+                    def _counting_probe() -> bool:
+                        probe_calls[0] += 1
+                        return True
+                    r_p23, w_p23 = os.pipe()
+                    try:
+                        broker_obj._auth_status_signed_out_fn = _counting_probe
+                        broker_obj._stopped.set()
+                        broker_obj._record_signed_out_after_holder("initialize_missing_subscription", model="claude-sonnet-4-6", out_w=w_p23)
+                        self.assertEqual(probe_calls[0], 0)
+                        broker_obj._stopped.clear()
+                        broker_obj._revoked.set()
+                        broker_obj._record_signed_out_after_holder("initialize_missing_subscription", model="claude-sonnet-4-6", out_w=w_p23)
+                        self.assertEqual(probe_calls[0], 0)
+                        broker_obj._revoked.clear()
+
+                        # claude_egress_refused -> revokes broker, does NOT write signed-out.json
+                        broker_obj._auth_status_signed_out_fn = lambda: (_ for _ in ()).throw(
+                            t2c_profiles.ClaudeProfileError("claude_egress_refused", "blocked")
+                        )
+                        broker_obj._record_signed_out_after_holder("initialize_missing_subscription", model="claude-sonnet-4-6", out_w=w_p23)
+                        self.assertTrue(broker_obj._revoked.is_set())
+                        self.assertIsNone(t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox_root))
+                        self.assertFalse(ad._make_hold_store().inspect_account(pf.handle.account_hold_key).held)
+                        broker_obj._revoked.clear()
+
+                        # post_run_state_anomaly -> latches durable hold, does NOT write signed-out.json
+                        broker_obj._auth_status_signed_out_fn = lambda: (_ for _ in ()).throw(
+                            t2c_profiles.ClaudeProfileError("post_run_state_anomaly", "unexpected artifact")
+                        )
+                        broker_obj._record_signed_out_after_holder("initialize_missing_subscription", model="claude-sonnet-4-6", out_w=w_p23)
+                        self.assertTrue(broker_obj._revoked.is_set())
+                        self.assertIsNone(t2c_profiles.read_profile_signed_out_reason(label_dir, label="work", cfg_dir_name=cfg_name, sandbox_root=sbox_root))
+                        insp_hold = ad._make_hold_store().inspect_account(pf.handle.account_hold_key)
+                        self.assertTrue(insp_hold.held)
+                        self.assertEqual(insp_hold.reason, "post_run_state_anomaly")
+                    finally:
+                        broker_obj._auth_status_signed_out_fn = saved_probe
+                        os.close(r_p23)
+                        os.close(w_p23)
+                finally:
+                    rel_stop.set()
+                    t_rel.join(timeout=3.0)
+
+            # Clear P2-3 test hold after slot closes and restore signed-out marker for section D
+            plan_rec = ad._make_hold_store().prepare_recovery(pf.handle.account_hold_key, affected_labels=("work",))
+            ad._make_hold_store().execute_recovery(plan_rec)
+            t2c_profiles.record_profile_signed_out(
+                mgr.profiles_root / "work",
+                label="work",
+                cfg_dir_name=rec.config_dir.name,
+                reason="initialize_missing_subscription",
+                sandbox_root=sbox_root,
+                now_unix=1700000002,
+            )
+
+            # D. status, preflight, narrowed refusal, and multi-provider launch fallback!
+            status_buf = io.StringIO()
+            self.assertEqual(mgr.status(stream=status_buf), 0)
+            self.assertIn("- work: signed out | run `oc-sandbox claude connect work`", status_buf.getvalue())
+
+            pf_so = ad.preflight_instance(claude_spec)
+            self.assertEqual(pf_so.readiness, ReadinessState.DISCONNECTED)
+            self.assertEqual(pf_so.route_policy, t2c_profiles.format_signed_out_message("work"))
+
+            class _FakeOpenAiAdapter:
+                def is_qualified(self, auth_mode: str, placement: str) -> bool:
+                    return auth_mode == "subscription" and placement == "sandbox"
+                def preflight_instance(self, spec: ProviderInstanceSpec) -> InstancePreflight:
+                    return InstancePreflight(spec=spec, readiness=ReadinessState.READY, models=("gpt-5.4",), route_policy="ok")
+                def active_label(self) -> str:
+                    return "personal"
+
+            cfg_multi = ProviderConfig(
+                instances=(claude_spec, openai_spec),
+                provider_defaults={"claude": "work", "openai": "personal"},
+                launch=LaunchDefaults(default_provider=("openai", "personal"), default_model="gpt-5.4"),
+            )
+            term_lines: list[str] = []
+            class _CapTerminal(_AutoTerminal):
+                def write(self, msg: str) -> None:
+                    term_lines.append(msg)
+            multi_plan = plan_interactive_launch(
+                instance_name="default", cwd="app", provider_filter="", cli_ui_mode="full",
+                config=cfg_multi, adapters={"claude": ad, "openai": _FakeOpenAiAdapter()}, terminal=_CapTerminal(),
+            )
+            self.assertEqual([item.spec.qualified_name for item in multi_plan.admitted], ["openai/personal"])
+            self.assertEqual(len(multi_plan.excluded), 1)
+            self.assertTrue(any("claude/work" in line and "signed out" in line and "oc-sandbox claude connect work" in line for line in term_lines), term_lines)
+
+            with self.assertRaises(LaunchRefusedError) as narrow_err:
+                plan_interactive_launch(
+                    instance_name="default", cwd="app", provider_filter="claude/work", cli_ui_mode="full",
+                    config=cfg_multi, adapters={"claude": ad, "openai": _FakeOpenAiAdapter()}, terminal=_AutoTerminal(),
+                )
+            self.assertIn("signed out", str(narrow_err.exception))
+            self.assertIn("oc-sandbox claude connect work", str(narrow_err.exception))
 
 
 if __name__ == "__main__":

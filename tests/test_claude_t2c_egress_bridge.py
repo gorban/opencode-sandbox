@@ -1055,7 +1055,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 def __init__(self, *a, **kw):
                     self.active_real_model = "claude-sonnet-4-6"
                 def run_subprocess_session(self, *a, **kw):
-                    return SimpleNamespace(route_retired=False)
+                    return SimpleNamespace(route_retired=False, signed_out_trigger=None)
 
             c_sock, s_sock = socket.socketpair()
             try:
@@ -1085,6 +1085,9 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 fake_broker._check_billing_attestation = lambda **kw: (None, float("inf"))
                 fake_broker._email_exemption = t2c_egress.LaunchEmailExemptionState()
                 fake_broker._email_inactive_noticed = False
+                fake_broker._auth_status_signed_out_fn = None
+                fake_broker._stopped = threading.Event()
+                fake_broker._revoked = threading.Event()
                 fake_broker.revoke = lambda: None
                 fake_broker._runner_factory = lambda **kw: t2c_session_adapter.SpawnedClaudeProcess(
                     proc=SimpleNamespace(poll=lambda: 0, wait=lambda timeout=None: 0, stdin=None, stdout=None, stderr=None),

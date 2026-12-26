@@ -4622,3 +4622,75 @@ for line in sys.stdin:
         flt_list.observe_pre_init_request({"request": {"systemPrompt": ["User is alice@example.com."]}})
         self.assertTrue(flt_list.configure_from_initialize_frame({"response": {"response": {"account": {"email": target}}}}))
         self.assertTrue(flt_list.is_exempt)
+
+    def test_signed_out_refusal_helper_settles_policy_stop(self) -> None:
+        """P2-1: only absent/None subscriptionType routes to zero-strike signed-out; disallowed/malformed values strike."""
+        from dataclasses import replace as _dc_replace
+        so_settled: list[tuple[dict, bool]] = []
+        so_ref = t2c_launch.T2cRefusal("missing_subscription_type", direction="holder_to_sandbox", message_type="control_response", refusal_class="upstream")
+        h_so1 = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"), on_turn_settle=lambda fr, ok: so_settled.append((fr, ok)))
+        h_so1._outcome.signed_out_trigger = "initialize_missing_subscription"
+        h_so1._set_turn_claim_open(True)
+        so_out: list[bytes] = []
+        o1 = h_so1.handle_refusal(so_ref, kill_child=lambda: None, write_sandbox=so_out.append)
+        self.assertEqual(o1.exit_reason, "profile_signed_out")
+        self.assertFalse(o1.route_retired)
+        self.assertEqual(so_settled, [({"_policy_stop": True}, True)])
+        self.assertIn("oc-sandbox claude connect work", json.loads(so_out[-1].decode("utf-8"))["result"])
+        h_so2 = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"))
+        h_so2._outcome.signed_out_trigger = "initialize_missing_subscription"
+        h_so2._set_turn_claim_open(True)
+        o2 = h_so2.handle_refusal(so_ref, kill_child=lambda: None, write_sandbox=lambda _b: (_ for _ in ()).throw(OSError("closed")))
+        self.assertFalse(o2.route_retired)
+        h_so3 = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True))
+        h_so3._outcome.signed_out_trigger = "initialize_missing_subscription"
+        o3 = h_so3.handle_refusal(so_ref, kill_child=lambda: None, write_sandbox=so_out.append)
+        self.assertFalse(o3.route_retired)
+
+        # P2-1 regression: disallowed tiers ("free", "none", "null", "unknown") and malformed values MUST strike (never signed-out)
+        def _init_resp_with_account(acct: dict[str, object]) -> dict[str, object]:
+            return {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "init-p2-1",
+                    "response": {
+                        "commands": [], "agents": [], "output_style": "default", "available_output_styles": ["default"],
+                        "models": [{"value": "claude-sonnet-4-6", "displayName": "Sonnet", "description": "Sonnet"}],
+                        "account": acct,
+                        "claude_code_version": "2.1.257",
+                        "remote_control_available": False, "remote_control_auto_enable": False,
+                        "ide_rc_auto_enable_gate": False, "current_permission_mode": "default",
+                    },
+                },
+            }
+
+        for bad_sub in ("free", "none", "null", "unknown", "", "a" * 33, "max\u00e9", 123):
+            strikes = t2c_correlator.JobStrikeTracker(max_strikes=1)
+            h_bad = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"), strike_tracker=strikes)
+            h_bad._init_req_id = "init-p2-1"
+            acct: dict[str, object] = {"apiKeySource": "none", "apiProvider": "firstParty", "subscriptionType": bad_sub}
+            with self.assertRaises(t2c_launch.T2cRefusal) as ref_ctx:
+                h_bad._handle_child_ctrl_resp(_init_resp_with_account(acct), write_sandbox=lambda _b: None)
+            self.assertEqual(ref_ctx.exception.code, "missing_subscription_type")
+            self.assertIsNone(h_bad._outcome.signed_out_trigger, f"bad_sub={bad_sub!r} must not set signed_out_trigger")
+            bad_out: list[bytes] = []
+            bad_res = h_bad.handle_refusal(ref_ctx.exception, kill_child=lambda: None, write_sandbox=bad_out.append)
+            self.assertEqual(bad_res.exit_reason, "refused", f"bad_sub={bad_sub!r} must take normal refusal path")
+            self.assertEqual(json.loads(bad_out[-1].decode("utf-8"))["type"], "holder_error")
+
+        # Absent or explicit None subscriptionType sets signed_out_trigger cleanly
+        for absent_acct in (
+            {"apiKeySource": "none", "apiProvider": "firstParty"},
+            {"apiKeySource": "none", "apiProvider": "firstParty", "subscriptionType": None},
+        ):
+            strikes_ok = t2c_correlator.JobStrikeTracker(max_strikes=1)
+            h_abs = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"), strike_tracker=strikes_ok)
+            h_abs._init_req_id = "init-p2-1"
+            with self.assertRaises(t2c_launch.T2cRefusal) as abs_ctx:
+                h_abs._handle_child_ctrl_resp(_init_resp_with_account(absent_acct), write_sandbox=lambda _b: None)
+            self.assertEqual(h_abs._outcome.signed_out_trigger, "initialize_missing_subscription")
+            abs_out: list[bytes] = []
+            abs_res = h_abs.handle_refusal(abs_ctx.exception, kill_child=lambda: None, write_sandbox=abs_out.append)
+            self.assertEqual(abs_res.exit_reason, "profile_signed_out")
+            self.assertFalse(abs_res.route_retired)

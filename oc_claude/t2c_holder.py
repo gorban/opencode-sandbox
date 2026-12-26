@@ -29,6 +29,7 @@ from .t2c_egress import (
 )
 from .t2c_launch import T2cRefusal, VALID_EFFORT_LEVELS
 from .t2c_namespace import T2cNamespacePlan
+from .t2c_profiles import format_signed_out_message
 from .t2c_protocol import (
     HolderPrivatePaths,
     MAX_LINE_BYTES,
@@ -70,7 +71,7 @@ _ERR_MSG_OVERLOADED = "Claude is temporarily overloaded; please try again in a m
 _ERR_MSG_MODEL = "The selected Claude model is not currently available; please choose another model."
 _ERR_MSG_OTHER = "Claude could not complete that request; please try again."
 _ERROR_CATEGORY_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("not logged in", "/login", "authentication_error", "invalid_api_key", "unauthorized", "oauth"), _ERR_MSG_SIGN_IN),
+    (("not logged in", "/login", "authentication_error", "invalid_api_key", "unauthorized", "oauth", "invalid_grant", "signed out"), _ERR_MSG_SIGN_IN),
     (("credit balance", "rate_limit", "rate limit", "usage limit", "quota", "billing"), _ERR_MSG_LIMIT),
     (("overloaded", "service_unavailable", "capacity"), _ERR_MSG_OVERLOADED),
     (("model_not_found", "model not available", "not_found_error", "unknown model"), _ERR_MSG_MODEL),
@@ -152,6 +153,7 @@ class HolderConfig:
     tool_entry_timeout_s: float = DEFAULT_TOOL_CALL_TIMEOUT_S
     email_exemption: LaunchEmailExemptionState | None = None
     on_email_filter_inactive: Callable[[], None] | None = None
+    profile_label: str = ""
 
 
 @dataclass(slots=True)
@@ -166,6 +168,7 @@ class HolderOutcome:
     stderr_bytes_captured: int = 0
     turns_settled: int = 0
     account_email_filter_active: bool = False
+    signed_out_trigger: str | None = None
 
 
 @dataclass(slots=True)
@@ -248,6 +251,14 @@ def _format_refusal_user_message(refusal: T2cRefusal, *, route_retired: bool) ->
     if route_retired:
         return "Claude route was retired for this launch after repeated protocol violations; start a fresh `oc-sandbox` launch to resume."
     return f"Claude conversation stopped ({refusal.code}); start a new turn or relaunch if the problem persists."
+
+
+def _is_absent_subscription_type(frame: Mapping[str, object]) -> bool:
+    """Return True iff an `initialize` response explicitly omits `subscriptionType` (absent or None)."""
+    resp = frame.get(_KEY_RESPONSE)
+    body = resp.get(_KEY_RESPONSE) if type(resp) is dict else None
+    account = body.get("account") if type(body) is dict else None
+    return type(account) is dict and account.get("subscriptionType") is None
 
 
 def _frame_starts_opencode_tool_use(clean: Mapping[str, object]) -> bool:
@@ -914,11 +925,16 @@ class ClaudeT2cHolder:
         resp = frame.get(_KEY_RESPONSE)
         req_id = resp.get(_KEY_REQUEST_ID) if type(resp) is dict else None
         if self._init_req_id is not None and not self._init_done and req_id == self._init_req_id:
-            redacted = verify_and_redact_initialize_response(
-                frame, expected_request_id=self._init_req_id,
-                pinned_claude_version=self._cfg.pinned_claude_version,
-                projected_models=self._cfg.projected_models,
-            )
+            try:
+                redacted = verify_and_redact_initialize_response(
+                    frame, expected_request_id=self._init_req_id,
+                    pinned_claude_version=self._cfg.pinned_claude_version,
+                    projected_models=self._cfg.projected_models,
+                )
+            except T2cRefusal as ref:
+                if ref.code == "missing_subscription_type" and _is_absent_subscription_type(frame):
+                    self._outcome.signed_out_trigger = "initialize_missing_subscription"
+                raise
             active = self._email_filter.configure_from_initialize_frame(frame)
             self._outcome.account_email_filter_active = active
             if not active and self._on_email_filter_inactive is not None:
@@ -1080,6 +1096,13 @@ class ClaudeT2cHolder:
         write_sandbox(encode_t2c_line(clean))
         return True
 
+    def _classify_error_result_message(self, frame: Mapping[str, object]) -> str:
+        err_msg = classify_claude_error_message(frame)
+        if err_msg == _ERR_MSG_SIGN_IN:
+            self._outcome.signed_out_trigger = "auth_error_result"
+            return format_signed_out_message(self._cfg.profile_label)
+        return err_msg
+
     def _handle_child_stream_or_result(
         self, frame: Mapping[str, object], *, now: float, write_sandbox: Callable[[bytes], None],
     ) -> bool:
@@ -1098,8 +1121,11 @@ class ClaudeT2cHolder:
         )
         if clean is None:
             return True
-        if clean[_KEY_TYPE] == _TYPE_RESULT and clean.get("is_error") is True:
-            clean[_TYPE_RESULT] = classify_claude_error_message(frame)
+        if clean[_KEY_TYPE] == _TYPE_RESULT:
+            if clean.get("is_error") is True:
+                clean[_TYPE_RESULT] = self._classify_error_result_message(frame)
+            else:
+                self._outcome.signed_out_trigger = None
         if not init_ready:
             return self._handle_pre_init_output(clean, now=now, write_sandbox=write_sandbox)
         if self._turn_claim_open and _frame_starts_opencode_tool_use(clean):
@@ -1221,6 +1247,33 @@ class ClaudeT2cHolder:
                 pass
         return self._outcome
 
+    def _handle_signed_out_refusal(
+        self, refusal: T2cRefusal, *, kill_child: Callable[[], None], write_sandbox: Callable[[bytes], None],
+    ) -> HolderOutcome:
+        try:
+            kill_child()
+        finally:
+            if self._turn_claim_open:
+                self._set_turn_claim_open(False)
+                if self._on_turn_settle is not None:
+                    self._on_turn_settle({"_policy_stop": True}, True)
+            self._outcome.exit_reason = "profile_signed_out"
+            self._outcome.refusal_receipt = refusal.receipt()
+            self._outcome.route_retired = False
+            self._outcome.stderr_bytes_captured = self._stderr.total_bytes
+            try:
+                write_sandbox(encode_t2c_line({
+                    _KEY_TYPE: _TYPE_RESULT,
+                    _KEY_SUBTYPE: "error_during_execution",
+                    "is_error": True,
+                    _TYPE_RESULT: format_signed_out_message(self._cfg.profile_label),
+                    "errors": ["profile_signed_out"],
+                    "session_id": self._cfg.session_alias,
+                }))
+            except OSError:
+                pass
+        return self._outcome
+
     def handle_refusal(
         self, refusal: T2cRefusal, *, kill_child: Callable[[], None], write_sandbox: Callable[[bytes], None],
     ) -> HolderOutcome:
@@ -1229,6 +1282,8 @@ class ClaudeT2cHolder:
             return self._handle_sandbox_echoed_token(refusal, kill_child=kill_child, write_sandbox=write_sandbox)
         if refusal.code == ACCOUNT_EMAIL_BLOCKED_CODE:
             return self._handle_account_email_blocked(refusal, kill_child=kill_child, write_sandbox=write_sandbox)
+        if refusal.code == "missing_subscription_type" and self._outcome.signed_out_trigger == "initialize_missing_subscription":
+            return self._handle_signed_out_refusal(refusal, kill_child=kill_child, write_sandbox=write_sandbox)
         is_cred_leak = refusal.code in ("credential_shape_leaked", "session_canary_leaked")
         retired = self._strikes.record_refusal(refusal) or is_cred_leak
         self._outcome.exit_reason = "refused"
