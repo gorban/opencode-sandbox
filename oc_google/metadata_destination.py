@@ -37,7 +37,8 @@ _DELIMITER = b"\r\n\r\n"
 _HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _LENGTH = re.compile(rb"[1-9]\d{0,5}")
 _REVOKE_LENGTH = re.compile(rb"(?:0|[1-9]\d{0,3})")
-_REVOKE_BODY_RE = re.compile(rb"token=(?:[A-Za-z0-9._~+-]|%[0-9A-Fa-f]{2})+")
+_REVOKE_TOKEN = re.compile(rb"[A-Za-z0-9._~+%-]+")
+_HEX_PAIR = re.compile(rb"[0-9A-Fa-f]{2}")
 _INFERENCE_REPLY_LENGTH = re.compile(rb"(?:0|[1-9]\d{0,6})")
 _CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,8}")
 _CHUNK_LINE_LIMIT = 10
@@ -426,6 +427,16 @@ def _validate_revoke_reply(status_code, fields, raw):
     return RevokeOutcome.INVALID_TOKEN
 
 
+def _is_revoke_body(body: bytes) -> bool:
+    """Accept exactly `token=<value>`; every percent sign in the value starts a two-digit escape."""
+    name, _, token = body.partition(b"=")
+    return (
+        name == b"token"
+        and _REVOKE_TOKEN.fullmatch(token) is not None
+        and all(_HEX_PAIR.match(part) for part in token.split(b"%")[1:])
+    )
+
+
 def exchange_revoke(body: bytes, *, deadline: float) -> RevokeOutcome:
     """Send one host-only OAuth refresh-token revocation POST to oauth2.googleapis.com/revoke."""
     try:
@@ -434,7 +445,7 @@ def exchange_revoke(body: bytes, *, deadline: float) -> RevokeOutcome:
         raise _MetadataSetupError(str(error)) from None
     if remaining > _MAX_REVOKE_SECONDS:
         raise _MetadataSetupError("Google revocation deadline exceeds the operation limit")
-    if type(body) is not bytes or len(body) > 4096 or _REVOKE_BODY_RE.fullmatch(body) is None:
+    if type(body) is not bytes or len(body) > 4096 or not _is_revoke_body(body):
         raise _MetadataSetupError("Invalid Google revocation request body")
     host, packet, limit = _request(MetadataRoute.REVOKE, None, body)
     sent_started = False

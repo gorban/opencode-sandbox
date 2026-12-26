@@ -92,6 +92,7 @@ HELPER_WAIT_TIMEOUT_S = 5.0
 SPEC_MAX_BYTES = 64 * 1024
 CONTROL_SOCK_NAME = "control.sock"
 LAUNCH_SPEC_NAME = "launch-spec.json"
+DEFAULT_LAUNCH_SPEC_ROOT = Path("/", "tmp")
 HOST_LOOPBACK_BINDINGS: tuple[tuple[str, str, int], ...] = tuple(
     (host, ip, ANTHROPIC_ALLOWED_PORT) for host, ip in sorted(ANTHROPIC_HOST_LOOPBACK_MAP.items())
 )
@@ -178,12 +179,33 @@ def _write_private_spec(path: Path, payload: Mapping[str, object]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def load_verified_launch_spec(spec_path: Path, expected_sha256: str) -> dict[str, object]:
-    """Open 0600 launch spec with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC and verify owner, nlink==1, mode, and SHA-256."""
-    if not isinstance(spec_path, Path) or not spec_path.is_absolute():
-        raise EgressBridgeError("launch_spec_path_not_absolute")
+def _resolve_launch_spec_path(candidate: Path, allowed_root: Path) -> Path:
+    if (
+        not isinstance(candidate, Path)
+        or not candidate.is_absolute()
+        or ".." in candidate.parts
+        or candidate.name != LAUNCH_SPEC_NAME
+        or candidate.is_symlink()
+    ):
+        raise EgressBridgeError("launch_spec_path_invalid")
+    root_real = os.path.realpath(os.fspath(allowed_root))
+    parent_real = os.path.realpath(os.fspath(candidate.parent))
+    resolved = os.path.normpath(os.path.join(parent_real, candidate.name))
+    if not resolved.startswith(root_real + os.sep):
+        raise EgressBridgeError("launch_spec_outside_root")
+    return Path(resolved)
+
+
+def load_verified_launch_spec(
+    spec_path: Path,
+    expected_sha256: str,
+    *,
+    allowed_root: Path = DEFAULT_LAUNCH_SPEC_ROOT,
+) -> dict[str, object]:
+    """Open 0600 launch spec under allowed_root with O_NOFOLLOW and verify owner, nlink==1, mode, and SHA-256."""
+    safe_path = _resolve_launch_spec_path(spec_path, allowed_root)
     try:
-        fd = os.open(spec_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open(safe_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         raise EgressBridgeError("launch_spec_unreadable") from None
     try:
@@ -1342,13 +1364,17 @@ def start_bridged_unit_process(
     return proc, plan, control_srv, _kill
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    allowed_root: Path = DEFAULT_LAUNCH_SPEC_ROOT,
+) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if len(args) != 2:
         sys.stderr.write("usage: t2c_egress_bridge <spec_path> <spec_sha256>\n")
         return 2
     try:
-        spec = load_verified_launch_spec(Path(args[0]), args[1])
+        spec = load_verified_launch_spec(Path(args[0]), args[1], allowed_root=allowed_root)
         verified_bwrap_argv = _verify_host_bwrap_before_start(spec["bwrap_argv"])
         return run_starter_session(
             bwrap_argv=verified_bwrap_argv,

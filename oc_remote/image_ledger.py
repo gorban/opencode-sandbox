@@ -271,10 +271,9 @@ class RemoteImageLedger:
         entries = self.load()
         prefix = f"{role}:"
         prior_ids: set[str] = set()
-        for key in list(entries):
-            if key.startswith(prefix):
-                prior_ids.add(str(entries[key][_KEY_IMAGE_ID]))
-                del entries[key]
+        for key in [k for k in entries if k.startswith(prefix)]:
+            prior_ids.add(str(entries[key][_KEY_IMAGE_ID]))
+            del entries[key]
         entries[f"{role}:{build_context_hash}"] = {
             _KEY_IMAGE_ID: image_id,
             _KEY_BUILT_AT: int(time.time()) if now is None else int(now),

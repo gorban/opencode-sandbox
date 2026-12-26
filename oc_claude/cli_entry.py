@@ -92,7 +92,7 @@ def _default_closed_auth_runner(_bin_dir: Path, _cfg_dir: Path):
     raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
 
 
-def _parse_attest_billing_args(rest: list[str]) -> tuple[str, int | None] | None:
+def _parse_attest_args(rest: list[str]) -> tuple[str, int | None] | None:
     if len(rest) == 1:
         return rest[0], None
     if (
@@ -130,7 +130,7 @@ def _dispatch(
         manager.connect(rest[0], install_root=Path(rest[2]), auth_runner=auth_runner, stream=stdout)
         return 0
     if subcommand == "attest-billing":
-        parsed = _parse_attest_billing_args(rest)
+        parsed = _parse_attest_args(rest)
         if parsed is None:
             return _usage(stderr)
         from oc_claude.live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
