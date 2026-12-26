@@ -784,7 +784,10 @@ def _unpack_control_request(
     frame: Mapping[str, object], *, expected_subtype: str | None = None, direction: str = _DIR_S2H,
 ) -> tuple[str, dict[str, object]]:
     rclass = _REFUSAL_UPSTREAM if direction == _DIR_H2S else _REFUSAL_SANDBOX
-    if set(frame) != {_KEY_TYPE, _KEY_REQUEST_ID, _KEY_REQUEST} or frame[_KEY_TYPE] != _TYPE_CTRL_REQ:
+    base_keys = {_KEY_TYPE, _KEY_REQUEST_ID, _KEY_REQUEST}
+    extra = set(frame) - base_keys
+    flush_ok = direction == _DIR_H2S and extra == {"flush"} and type(frame.get("flush")) is bool
+    if not base_keys.issubset(frame) or (extra and not flush_ok) or frame[_KEY_TYPE] != _TYPE_CTRL_REQ:
         _refuse("invalid_control_request", direction=direction, message_type=_TYPE_CTRL_REQ, refusal_class=rclass)
     req_id, req = frame[_KEY_REQUEST_ID], frame[_KEY_REQUEST]
     if type(req_id) is not str or _SHORT_ID_RE.fullmatch(req_id) is None or type(req) is not dict:

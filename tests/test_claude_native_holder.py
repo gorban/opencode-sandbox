@@ -3805,3 +3805,302 @@ for line in sys.stdin:
         h_none = _make_holder()
         h_none._expect_opencode_mcp = True
         self.assertEqual(h_none._expected_init_tools(), frozenset())
+
+    def test_tool_call_flush_key_and_interrupt_notifications_cancelled_tombstones(self):
+        from oc_claude import t2c_correlator, t2c_holder, t2c_launch, t2c_protocol
+
+        # 1. Mismatch A: holder -> sandbox optional bool "flush" accepted & stripped; bad values & s2h refused
+        hooks = {"h0": "PreToolUse", "h1": "PostToolUse"}
+        pre_hook = {
+            "type": "control_request",
+            "request_id": "pre_1",
+            "flush": True,
+            "request": {
+                "subtype": "hook_callback",
+                "callback_id": "h0",
+                "tool_use_id": "tu_1",
+                "input": {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": _C2_HOLDER_SID,
+                    "cwd": "/host/real",
+                    "tool_name": "mcp__opencode__read",
+                    "tool_input": {"path": "/sandbox/work/README.md"},
+                    "tool_use_id": "tu_1",
+                    "transcript_path": "/host/scratch/t.jsonl",
+                    "permission_mode": "default",
+                },
+            },
+        }
+        rid_pre, sub_pre, clean_pre = t2c_protocol.validate_holder_control_request(
+            pre_hook,
+            allowed_tools=frozenset({"read"}),
+            registered_hook_ids=hooks,
+            expected_holder_session=_C2_HOLDER_SID,
+            session_alias=_C2_ALIAS_SID,
+            derived_cwd="/sandbox/work",
+        )
+        self.assertEqual((rid_pre, sub_pre), ("pre_1", "hook_callback"))
+        self.assertNotIn("flush", clean_pre)
+        self.assertEqual(set(clean_pre), {"type", "request_id", "request"})
+
+        post_hook = {
+            "type": "control_request",
+            "request_id": "post_1",
+            "request": {
+                "subtype": "hook_callback",
+                "callback_id": "h1",
+                "tool_use_id": "tu_1",
+                "input": {
+                    "hook_event_name": "PostToolUse",
+                    "session_id": _C2_HOLDER_SID,
+                    "cwd": "/host/real",
+                    "tool_name": "mcp__opencode__read",
+                    "tool_input": {"path": "/sandbox/work/README.md"},
+                    "tool_use_id": "tu_1",
+                    "duration_ms": 12,
+                },
+            },
+        }
+        rid_post, sub_post, clean_post = t2c_protocol.validate_holder_control_request(
+            post_hook,
+            allowed_tools=frozenset({"read"}),
+            registered_hook_ids=hooks,
+            expected_holder_session=_C2_HOLDER_SID,
+            session_alias=_C2_ALIAS_SID,
+            derived_cwd="/sandbox/work",
+        )
+        self.assertEqual((rid_post, sub_post), ("post_1", "hook_callback"))
+        self.assertEqual(set(clean_post), {"type", "request_id", "request"})
+
+        tc_flush_false = {
+            "type": "control_request",
+            "request_id": "tc_1",
+            "flush": False,
+            "request": {
+                "subtype": "mcp_message",
+                "server_name": "opencode",
+                "message": {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "read", "arguments": {"path": "/sandbox/work/a.txt"}},
+                },
+            },
+        }
+        _, _, clean_tc = t2c_protocol.validate_holder_control_request(
+            tc_flush_false,
+            allowed_tools=frozenset({"read"}),
+            registered_hook_ids=hooks,
+            expected_holder_session=_C2_HOLDER_SID,
+            session_alias=_C2_ALIAS_SID,
+            derived_cwd="/sandbox/work",
+        )
+        self.assertNotIn("flush", clean_tc)
+
+        for bad_flush in (1, "true", None, {}):
+            bad_frame = {**tc_flush_false, "flush": bad_flush}
+            with self.assertRaises(t2c_launch.T2cRefusal) as bad_err:
+                t2c_protocol.validate_holder_control_request(
+                    bad_frame,
+                    allowed_tools=frozenset({"read"}),
+                    registered_hook_ids=hooks,
+                    expected_holder_session=_C2_HOLDER_SID,
+                    session_alias=_C2_ALIAS_SID,
+                    derived_cwd="/sandbox/work",
+                )
+            self.assertEqual(bad_err.exception.code, "invalid_control_request")
+
+        with self.assertRaises(t2c_launch.T2cRefusal) as extra_err:
+            t2c_protocol.validate_holder_control_request(
+                {**tc_flush_false, "extra": True},
+                allowed_tools=frozenset({"read"}),
+                registered_hook_ids=hooks,
+                expected_holder_session=_C2_HOLDER_SID,
+                session_alias=_C2_ALIAS_SID,
+                derived_cwd="/sandbox/work",
+            )
+        self.assertEqual(extra_err.exception.code, "invalid_control_request")
+
+        with self.assertRaises(t2c_launch.T2cRefusal) as s2h_err:
+            t2c_protocol.validate_sandbox_control_request(
+                {"type": "control_request", "request_id": "int_1", "flush": True, "request": {"subtype": "interrupt"}},
+                allowed_opaque_models={_C2_OPAQUE_WORK: _C2_REAL_SONNET},
+            )
+        self.assertEqual(s2h_err.exception.code, "invalid_control_request")
+
+        # 2. Mismatch B: S06b interrupt during active tools/call -> notifications/cancelled + ack + late tool result + next turn
+        now = [100.0]
+        holder = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True), clock=lambda: now[0], token_canaries=())
+        c_out: list[bytes] = []
+        s_out: list[bytes] = []
+        holder.process_sandbox_line(_c2_init_req(), write_child=c_out.append, write_sandbox=s_out.append)
+        holder.process_child_line(_c2_init_resp(), write_child=c_out.append, write_sandbox=s_out.append)
+        holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "user", "uuid": "22222222-2222-4222-8222-222222222221",
+                "parent_tool_use_id": None, "client_composed": True,
+                "message": {"role": "user", "content": [{"type": "text", "text": "run tool"}]},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
+                "cwd": "/host/real", "tools": ["mcp__opencode__read"],
+                "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
+                "model": _C2_REAL_SONNET, "permissionMode": "default",
+                "slash_commands": [], "plugins": [], "skills": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        # Child emits tools/call with flush=True -> forwarded without flush
+        holder.process_child_line(t2c_protocol.encode_t2c_line(tc_flush_false | {"flush": True}), write_child=c_out.append, write_sandbox=s_out.append)
+        forwarded_tc = json.loads(s_out[-1].decode("utf-8"))
+        self.assertNotIn("flush", forwarded_tc)
+        self.assertEqual(forwarded_tc["request_id"], "tc_1")
+
+        # Sandbox interrupts while tools/call is active (moves tc_1 to tombstones + records jsonrpc_id=2)
+        holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "int_1", "request": {"subtype": "interrupt"},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        # Child emits notifications/cancelled with flush=True for jsonrpc_id=2 -> accepted & forwarded without flush
+        notif_cancel = {
+            "type": "control_request",
+            "request_id": "nc_1",
+            "flush": True,
+            "request": {
+                "subtype": "mcp_message",
+                "server_name": "opencode",
+                "message": {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": 2, "reason": "interrupted"},
+                },
+            },
+        }
+        holder.process_child_line(t2c_protocol.encode_t2c_line(notif_cancel), write_child=c_out.append, write_sandbox=s_out.append)
+        forwarded_nc = json.loads(s_out[-1].decode("utf-8"))
+        self.assertNotIn("flush", forwarded_nc)
+        self.assertEqual(forwarded_nc["request_id"], "nc_1")
+
+        # Second notifications/cancelled for the same already-notified jsonrpc_id=2 -> REFUSED
+        with self.assertRaises(t2c_launch.T2cRefusal) as dup_err:
+            holder.process_child_line(
+                t2c_protocol.encode_t2c_line({**notif_cancel, "request_id": "nc_dup"}),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+        self.assertEqual(dup_err.exception.code, "cancel_unmatched_tools_call")
+
+        # Unknown requestId -> REFUSED
+        with self.assertRaises(t2c_launch.T2cRefusal) as unk_err:
+            holder.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "control_request", "request_id": "nc_unk", "flush": True,
+                    "request": {
+                        "subtype": "mcp_message", "server_name": "opencode",
+                        "message": {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 999}},
+                    },
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+        self.assertEqual(unk_err.exception.code, "cancel_unmatched_tools_call")
+
+        # Sandbox sends {id: 0, result: {}} ack for nc_1 -> correlates cleanly!
+        c_before_ack = len(c_out)
+        holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success", "request_id": "nc_1",
+                    "response": {"mcp_response": {"jsonrpc": "2.0", "id": 0, "result": {}}},
+                },
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertEqual(len(c_out), c_before_ack + 1)
+
+        # Late real tools/call reply after interrupt + notifications/cancelled -> dropped cleanly, NOT forwarded to child!
+        c_before_late = len(c_out)
+        s_before_late = len(s_out)
+        keep_going = holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success", "request_id": "tc_1",
+                    "response": {"mcp_response": {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "late"}], "isError": False}}},
+                },
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertTrue(keep_going)
+        self.assertEqual(len(c_out), c_before_late)
+        self.assertEqual(len(s_out), s_before_late)
+        self.assertIn("late_cancelled_reply_dropped", holder._outcome.dropped_late_receipts)
+
+        # Child finishes interrupted turn; follow-up user turn directly afterwards works on same holder!
+        holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "int_1", "response": {}},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "result", "subtype": "error_during_execution", "is_error": True,
+                "result": "interrupted", "session_id": _C2_HOLDER_SID, "stop_reason": "interrupted",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        holder.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
+                "parent_tool_use_id": None, "client_composed": True,
+                "message": {"role": "user", "content": [{"type": "text", "text": "next question"}]},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        holder.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "result", "subtype": "success", "is_error": False,
+                "result": "follow-up ok", "session_id": _C2_HOLDER_SID, "stop_reason": "end_turn",
+                "usage": {"input_tokens": 15, "output_tokens": 8},
+            }),
+            write_child=c_out.append, write_sandbox=s_out.append,
+        )
+        self.assertEqual(json.loads(s_out[-1].decode("utf-8"))["result"], "follow-up ok")
+
+        # 3. Correlator expiry & bounded cap on _interrupt_cancelled_tool_rpc_ids
+        corr = t2c_correlator.ReplyCorrelator()
+        for i in range(t2c_correlator.MAX_CANCELLED_TOMBSTONES + 2):
+            t_i = i * 0.01
+            corr.register_holder_mcp_request(request_id=f"tc_{i}", method="tools/call", jsonrpc_id=i + 1, now=t_i)
+            corr.cancel_all_in_flight(now=t_i)
+        self.assertEqual(len(corr._interrupt_cancelled_tool_rpc_ids), t2c_correlator.MAX_CANCELLED_TOMBSTONES)
+        last_t = (t2c_correlator.MAX_CANCELLED_TOMBSTONES + 2) * 0.01
+        # Oldest evicted id (1) is refused; expired entry is refused after grace window
+        with self.assertRaises(t2c_launch.T2cRefusal) as ev_err:
+            corr.register_holder_mcp_request(
+                request_id="nc_evicted", method="notifications/cancelled", jsonrpc_id=1, now=last_t,
+            )
+        self.assertEqual(ev_err.exception.code, "cancel_unmatched_tools_call")
+        with self.assertRaises(t2c_launch.T2cRefusal) as exp_err:
+            corr.register_holder_mcp_request(
+                request_id="nc_expired",
+                method="notifications/cancelled",
+                jsonrpc_id=t2c_correlator.MAX_CANCELLED_TOMBSTONES + 2,
+                now=last_t + t2c_correlator.LATE_REPLY_GRACE_S + 1.0,
+            )
+        self.assertEqual(exp_err.exception.code, "cancel_unmatched_tools_call")
+        # Reusing a jsonrpc_id for a new tools/call clears any stale interrupt-cancelled slot; reset clears all
+        corr.register_holder_mcp_request(request_id="tc_reuse_1", method="tools/call", jsonrpc_id="r1", now=100.0)
+        corr.cancel_all_in_flight(now=100.0)
+        corr.register_holder_mcp_request(request_id="tc_reuse_2", method="tools/call", jsonrpc_id="r1", now=100.1)
+        self.assertNotIn((str, "r1"), corr._interrupt_cancelled_tool_rpc_ids)
+        corr.cancel_all_in_flight(now=100.2)
+        corr.reset_for_new_process()
+        self.assertEqual(corr._interrupt_cancelled_tool_rpc_ids, {})

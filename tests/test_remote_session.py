@@ -2875,7 +2875,7 @@ class RemoteSessionTests(unittest.TestCase):
                     "            break",
                     "        if has_mcp:",
                     "            send({'type':'assistant','session_id':holder_sid,'message':{'id':'msg_1','role':'assistant','model':model,'content':[{'type':'tool_use','id':'tu_1','name':'mcp__opencode__read','input':{'path':'/sandbox/README.md'}}],'usage':{'input_tokens':8,'output_tokens':4}}})",
-                    "            send({'type':'control_request','request_id':'tc_req','request':{'subtype':'mcp_message','server_name':'opencode','message':{'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'read','arguments':{'path':'/sandbox/README.md'},'_meta':{'claudecode/toolUseId':'tu_1','progressToken':2}}}}})",
+                    "            send({'type':'control_request','request_id':'tc_req','flush':True,'request':{'subtype':'mcp_message','server_name':'opencode','message':{'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'read','arguments':{'path':'/sandbox/README.md'},'_meta':{'claudecode/toolUseId':'tu_1','progressToken':2}}}}})",
                     "        else:",
                     "            send({'type':'assistant','session_id':holder_sid,'message':{'id':'msg_plain','role':'assistant','model':model,'content':[{'type':'text','text':'plain_text_ok'}],'usage':{'input_tokens':10,'output_tokens':5}}})",
                     "            send({'type':'result','subtype':'success','is_error':False,'result':'plain_text_ok','session_id':holder_sid,'stop_reason':'end_turn','usage':{'input_tokens':10,'output_tokens':5}})",

@@ -175,7 +175,7 @@ for raw in sys.stdin:
             },
         })
         send({
-            "type": "control_request", "request_id": "tc_req",
+            "type": "control_request", "request_id": "tc_req", "flush": True,
             "request": {
                 "subtype": "mcp_message", "server_name": "opencode",
                 "message": {
@@ -5713,6 +5713,339 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                         f"expected refusal on missing init tool, got {missing_frames}",
                     )
                     self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in missing_frames))
+                finally:
+                    rel_stop.set()
+                    t_rel.join(timeout=3.0)
+
+    def test_full_chain_measured_flush_hooks_and_interrupt_cancelled_tool_recovery(self):
+        """Full chain: PreToolUse/tools/call/cancelled with flush=True, PostToolUse without flush, interrupt + late reply + next turn."""
+        import io
+        from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        measured_script = """#!/usr/bin/env python3
+import json, os, sys
+model = "claude-sonnet-4-6"
+holder_sid = "11111111-1111-4111-8111-111111111111"
+for arg in sys.argv[1:]:
+    if arg.startswith("--model="):
+        model = arg.split("=", 1)[1]
+    elif arg.startswith("--session-id="):
+        holder_sid = arg.split("=", 1)[1]
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\\n")
+    sys.stdout.flush()
+sys_init_sent = False
+late_seen = []
+def emit_init():
+    global sys_init_sent
+    if sys_init_sent:
+        return
+    sys_init_sent = True
+    send({
+        "type": "system", "subtype": "init", "uuid": "11111111-1111-4111-8111-111111111111",
+        "session_id": holder_sid, "cwd": "/sandbox/app",
+        "tools": ["mcp__opencode__read"],
+        "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
+        "model": model, "permissionMode": "default", "slash_commands": [],
+        "plugins": [], "skills": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
+    })
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mtype = msg.get("type")
+    if mtype == "control_request":
+        req = msg["request"]
+        rid = msg["request_id"]
+        sub = req["subtype"]
+        if sub == "initialize":
+            send({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success", "request_id": rid,
+                    "response": {
+                        "commands": [], "agents": [],
+                        "account": {"email": "holder-secret@example.invalid", "apiProvider": "firstParty", "subscriptionType": "Claude Max"},
+                        "claude_code_version": "2.1.257",
+                        "remote_control_available": False,
+                        "remote_control_auto_enable": False,
+                        "ide_rc_auto_enable_gate": False,
+                        "current_permission_mode": "default",
+                    },
+                },
+            })
+        elif sub == "interrupt":
+            send({
+                "type": "control_request", "request_id": "nc_1", "flush": True,
+                "request": {
+                    "subtype": "mcp_message", "server_name": "opencode",
+                    "message": {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2, "reason": "interrupted"}},
+                },
+            })
+            send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}})
+            send({
+                "type": "result", "subtype": "error_during_execution", "is_error": True,
+                "result": "interrupted", "session_id": holder_sid, "stop_reason": "interrupted",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            })
+    elif mtype == "user":
+        emit_init()
+        txt = msg["message"]["content"][0]["text"]
+        if txt == "HOOKED_TOOL":
+            send({
+                "type": "control_request", "request_id": "pre_1", "flush": True,
+                "request": {
+                    "subtype": "hook_callback", "callback_id": "h0", "tool_use_id": "tu_1",
+                    "input": {
+                        "hook_event_name": "PreToolUse", "session_id": holder_sid, "cwd": "/sandbox/app",
+                        "tool_name": "mcp__opencode__read", "tool_input": {"path": "/sandbox/app/README.md"},
+                        "tool_use_id": "tu_1", "transcript_path": "/host/t.jsonl", "permission_mode": "default",
+                    },
+                },
+            })
+        elif txt == "INTERRUPT_TOOL":
+            send({
+                "type": "assistant", "session_id": holder_sid,
+                "message": {"id": "m_int", "role": "assistant", "model": model, "content": [{"type": "tool_use", "id": "tu_2", "name": "mcp__opencode__read", "input": {"path": "/sandbox/app/a.txt"}}], "usage": {"input_tokens": 8, "output_tokens": 4}},
+            })
+            send({
+                "type": "control_request", "request_id": "tc_int", "flush": True,
+                "request": {
+                    "subtype": "mcp_message", "server_name": "opencode",
+                    "message": {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read", "arguments": {"path": "/sandbox/app/a.txt"}}},
+                },
+            })
+        elif txt == "AFTER_INTERRUPT":
+            send({
+                "type": "assistant", "session_id": holder_sid,
+                "message": {"id": "m_after", "role": "assistant", "model": model, "content": [{"type": "text", "text": f"recovered:late={len(late_seen)}"}], "usage": {"input_tokens": 10, "output_tokens": 5}},
+            })
+            send({
+                "type": "result", "subtype": "success", "is_error": False,
+                "result": f"recovered:late={len(late_seen)}", "session_id": holder_sid, "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            })
+    elif mtype == "control_response":
+        resp = msg["response"]
+        rid = resp["request_id"]
+        if rid == "pre_1":
+            send({
+                "type": "assistant", "session_id": holder_sid,
+                "message": {"id": "m_1", "role": "assistant", "model": model, "content": [{"type": "tool_use", "id": "tu_1", "name": "mcp__opencode__read", "input": {"path": "/sandbox/app/README.md"}}], "usage": {"input_tokens": 8, "output_tokens": 4}},
+            })
+            send({
+                "type": "control_request", "request_id": "tc_1", "flush": True,
+                "request": {
+                    "subtype": "mcp_message", "server_name": "opencode",
+                    "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read", "arguments": {"path": "/sandbox/app/README.md"}}},
+                },
+            })
+        elif rid == "tc_1":
+            send({
+                "type": "control_request", "request_id": "post_1",
+                "request": {
+                    "subtype": "hook_callback", "callback_id": "h1", "tool_use_id": "tu_1",
+                    "input": {
+                        "hook_event_name": "PostToolUse", "session_id": holder_sid, "cwd": "/sandbox/app",
+                        "tool_name": "mcp__opencode__read", "tool_input": {"path": "/sandbox/app/README.md"},
+                        "tool_use_id": "tu_1", "duration_ms": 5,
+                    },
+                },
+            })
+        elif rid == "post_1":
+            send({
+                "type": "result", "subtype": "success", "is_error": False,
+                "result": "hooks-and-flush-ok", "session_id": holder_sid, "stop_reason": "end_turn",
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            })
+        elif rid == "tc_int":
+            late_seen.append(rid)
+"""
+        with tempfile.TemporaryDirectory(prefix="oc-tc-") as td:
+            base = Path(td)
+            os.chmod(base, 0o700)
+            cfg_root = base / "cfg"
+            sbox_root = base / "opencode-sandbox"
+            state_root = base / "state"
+            home_dir = base / "home"
+            inst_src = base / "inst"
+            for d in (cfg_root, sbox_root, state_root, home_dir, inst_src):
+                d.mkdir(mode=0o700)
+                os.chmod(d, 0o700)
+            exe = inst_src / "claude"
+            exe.write_text(measured_script, encoding="utf-8")
+            exe.chmod(0o700)
+
+            mgr = t2c_profiles.ClaudeProfileManager(
+                state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
+            )
+            mgr.connect(
+                "work",
+                install_root=inst_src,
+                auth_runner=lambda _b, c: (
+                    (c / ".credentials.json").write_text('{"ok":true}', encoding="utf-8"),
+                    os.chmod(c / ".credentials.json", 0o600),
+                    t2c_profiles.AuthStatusResult("2.1.257", "claude", "11111111-1111-4111-8111-111111111111"),
+                )[-1],
+                stream=io.StringIO(),
+                billing_prompt_fn=lambda _p: "y",
+            )
+            ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=home_dir, config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
+                mounted_homes=(sbox_root,), runner_factory=_fake_runner_factory,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+            )
+            spec = ProviderInstanceSpec(kind="claude", label="work", auth_mode="subscription", enabled=True, tools="on")
+            cfg = ProviderConfig(
+                instances=(spec,), provider_defaults={"claude": "work"},
+                launch=LaunchDefaults(default_provider=("claude", "work"), default_model="claude-sonnet-4-6"),
+            )
+            plan = plan_interactive_launch(
+                instance_name="default", cwd="app", provider_filter="", cli_ui_mode="full",
+                config=cfg, adapters={"claude": ad}, terminal=_AutoTerminal(),
+            )
+            pf = plan.admitted[0]
+            slot_root = base / "slot"
+            slot_root.mkdir(mode=0o700)
+            os.chmod(slot_root, 0o700)
+            tok = "tok-tc-e2e-0123456789abcdef012345"
+            budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
+            ad.configure_launch_context(derived_cwd="/sandbox/app", foreign_model_labels={}, claude_slot_count=1)
+            with ad.open_slot(
+                pf, slot_index=0, slot_root=slot_root, port=0, worker_token=tok,
+                acknowledged_exposure_digest="", on_revoke=lambda: None, request_budget=budget,
+            ) as handle:
+                rel_stop = threading.Event()
+                bound: list[int] = []
+                ready = threading.Event()
+                t_rel = threading.Thread(
+                    target=t2c_relay.serve,
+                    kwargs=dict(
+                        lease_status=lambda: "terminal" if rel_stop.is_set() else "active",
+                        lease_active=lambda: not rel_stop.is_set(),
+                        active_record=b"inc_tc 1 active\n",
+                        proof=handle.job.relay_proof,
+                        provider_socket_path=handle.job.provider_socket,
+                        port=0,
+                        on_bound=lambda p: (bound.append(p), ready.set()),
+                    ),
+                    daemon=True,
+                )
+                t_rel.start()
+                self.assertTrue(ready.wait(timeout=3.0))
+                handle.activate_route()
+                try:
+                    mounts = t2c_session_adapter.prepare_claude_agent_mounts(
+                        base / "launch", plan=plan, slot_ports={"claude--work": bound[0]}, slot_tokens={"claude--work": tok},
+                    )
+                    oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+
+                    def _drive_shim(first_prompt: str, *, interrupt_on_tool: bool = False) -> list[dict]:
+                        in_r, in_w = os.pipe()
+                        out_r, out_w = os.pipe()
+                        shim_env = {
+                            **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                            "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                        }
+                        argv = [
+                            "/run/oc-claude/shim", "--output-format", "stream-json", "--input-format", "stream-json",
+                            "--verbose", "--model", oid, "--allowedTools=mcp__opencode__*", "--tools=",
+                            "--setting-sources=", "--strict-mcp-config", "--permission-mode=dontAsk",
+                            "--no-session-persistence", "--settings", '{"disableAllHooks":true}',
+                        ]
+                        def _run_s():
+                            try:
+                                t2c_shim.run_shim(
+                                    argv,
+                                    env=shim_env,
+                                    cwd="/sandbox/app",
+                                    routes_path=mounts.routes_path,
+                                    stdin_fd=in_r,
+                                    stdout_fd=out_w,
+                                )
+                            finally:
+                                os.close(in_r)
+                                os.close(out_w)
+                        th = threading.Thread(target=_run_s, daemon=True)
+                        th.start()
+                        def _w(obj: dict) -> None:
+                            os.write(in_w, t2c_protocol.encode_t2c_line(obj))
+                        _w({
+                            "type": "control_request", "request_id": "init1",
+                            "request": {
+                                "subtype": "initialize", "appendSystemPrompt": "rules", "systemPromptSnapshot": False, "skills": [],
+                                "sdkMcpServers": ["opencode"],
+                                "sdkMcpServerManifests": {"opencode": {
+                                    "initializeResult": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode", "version": "1.0.0"}},
+                                    "toolsListResult": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                                }},
+                                "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                            },
+                        })
+                        seen: list[dict] = []
+                        sent_followup = False
+                        with os.fdopen(out_r, "rb") as reader:
+                            for raw in reader:
+                                fr = json.loads(raw)
+                                seen.append(fr)
+                                self.assertNotIn("flush", fr)
+                                ft = fr.get("type")
+                                if ft == "control_response" and isinstance(fr.get("response"), dict) and fr["response"].get("request_id") == "init1":
+                                    _w({
+                                        "type": "user", "uuid": "22222222-2222-4222-8222-222222222221",
+                                        "parent_tool_use_id": None, "client_composed": True,
+                                        "message": {"role": "user", "content": [{"type": "text", "text": first_prompt}]},
+                                    })
+                                elif ft == "control_request":
+                                    req = fr["request"]
+                                    rid = fr["request_id"]
+                                    if req["subtype"] == "hook_callback":
+                                        _w({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}})
+                                    elif req["subtype"] == "mcp_message":
+                                        meth = req["message"]["method"]
+                                        if meth == "tools/call":
+                                            if interrupt_on_tool:
+                                                _w({"type": "control_request", "request_id": "int_1", "request": {"subtype": "interrupt"}})
+                                            else:
+                                                _w({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}}}})
+                                        elif meth == "notifications/cancelled":
+                                            _w({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 0, "result": {}}}}})
+                                            # Also send a late real tools/call reply after cancellation -> must be dropped!
+                                            _w({"type": "control_response", "response": {"subtype": "success", "request_id": "tc_int", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "late-tool"}], "isError": False}}}}})
+                                elif ft == "result":
+                                    if interrupt_on_tool and not sent_followup and fr.get("stop_reason") == "interrupted":
+                                        sent_followup = True
+                                        _w({
+                                            "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
+                                            "parent_tool_use_id": None, "client_composed": True,
+                                            "message": {"role": "user", "content": [{"type": "text", "text": "AFTER_INTERRUPT"}]},
+                                        })
+                                        continue
+                                    break
+                                elif ft == "holder_error":
+                                    break
+                        os.close(in_w)
+                        th.join(timeout=5.0)
+                        return seen
+
+                    # 1. PreToolUse(flush=True) -> tools/call(flush=True) -> PostToolUse(no flush) -> success
+                    f_hook = _drive_shim("HOOKED_TOOL")
+                    results_hook = [f for f in f_hook if f.get("type") == "result"]
+                    self.assertEqual(len(results_hook), 1, f_hook)
+                    res_hook = results_hook[0]
+                    self.assertFalse(res_hook.get("is_error"), f_hook)
+                    self.assertEqual(res_hook.get("result"), "hooks-and-flush-ok")
+
+                    # 2. Interrupt during tools/call -> notifications/cancelled(flush=True) -> ack -> late reply dropped -> follow-up succeeds!
+                    f_int = _drive_shim("INTERRUPT_TOOL", interrupt_on_tool=True)
+                    results_int = [f for f in f_int if f.get("type") == "result"]
+                    self.assertEqual(len(results_int), 2, f_int)
+                    self.assertEqual(results_int[0].get("stop_reason"), "interrupted")
+                    self.assertFalse(results_int[1].get("is_error"))
+                    self.assertEqual(results_int[1].get("result"), "recovered:late=0")
                 finally:
                     rel_stop.set()
                     t_rel.join(timeout=3.0)
