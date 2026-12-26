@@ -1340,10 +1340,15 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             self.assertEqual(e_forbid.exception.code, "invalid_claude_routes")
             with self.assertRaises(WorkerError) as e_prov:
                 sup_http.op_start_agent_and_activate_grants(
-                    {"opencode_json": {"provider": {"claude-agent": {"models": {}}}}}
+                    {"opencode_json": {"providers": {"claude-agent": {"models": {}}}}}
                 )
             self.assertEqual(e_prov.exception.code, "invalid_claude_routes")
-            rep_h = sup_http.op_start_agent_and_activate_grants({"opencode_json": {"provider": {"openai": {}}}})
+            with self.assertRaises(WorkerError) as e_prov2:
+                sup_http.op_start_agent_and_activate_grants(
+                    {"opencode_json": {"provider": {"claude-agent": {"models": {}}}}}
+                )
+            self.assertEqual(e_prov2.exception.code, "invalid_claude_routes")
+            rep_h = sup_http.op_start_agent_and_activate_grants({"opencode_json": {"providers": {"openai": {}}}})
             self.assertNotIn("claude_mount_labels", rep_h)
             self.assertFalse((sup_http.session_dir / "agent-claude").exists())  # type: ignore[operator]
         finally:
@@ -1357,7 +1362,7 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             "models": {model_id: {"port": 8402, "worker_token": tok}},
             "default_route": {"port": 8402, "worker_token": tok},
         }
-        valid_oc = {"provider": {"openai": {}, "claude-agent": {"models": {model_id: {"name": "Claude"}}}}}
+        valid_oc = {"providers": {"openai": {}, "claude-agent": {"models": {model_id: {"name": "Claude"}}}}}
         sup = RemoteSessionSupervisor(
             work_root=self.work_root,
             relay_source_files={
@@ -1407,8 +1412,8 @@ class RemoteWorkerUnitTests(unittest.TestCase):
                 ({"models": {model_id: {"port": 8401, "worker_token": tok}}, "default_route": {"port": 8401, "worker_token": tok}}, valid_oc),
                 ({"models": {model_id: {"port": 8402, "worker_token": "short"}}, "default_route": {"port": 8402, "worker_token": "short"}}, valid_oc),
                 ({"models": {model_id: {"port": 8402, "worker_token": tok}}, "default_route": {"port": 8402, "worker_token": "other_" + "b" * 32}}, valid_oc),
-                (valid_routes, {"provider": {"claude-agent": {"models": {"oc-claude-ffffffffffffffff": {}}}}}),
-                (valid_routes, {"provider": {}}),
+                (valid_routes, {"providers": {"claude-agent": {"models": {"oc-claude-ffffffffffffffff": {}}}}}),
+                (valid_routes, {"providers": {}}),
             ]
             for bad_routes, bad_oc in bad_cases:
                 with self.assertRaises(WorkerError) as err:
@@ -1428,7 +1433,7 @@ class RemoteWorkerUnitTests(unittest.TestCase):
                         "default_route": {"port": 8402, "worker_token": tok},
                     },
                     claude_ports={8402},
-                    opencode_json={"provider": {"claude-agent": {"models": {model_id: {}, model_id2: {}}}}},
+                    opencode_json={"providers": {"claude-agent": {"models": {model_id: {}, model_id2: {}}}}},
                 )
             self.assertEqual(err_conflict.exception.code, "invalid_claude_routes")
 
@@ -1445,6 +1450,15 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             with self.assertRaises(WorkerError) as err_orphan:
                 worker_mod._validate_claude_routes(valid_routes, claude_ports={8402, 8403}, opencode_json=valid_oc)
             self.assertEqual(err_orphan.exception.code, "invalid_claude_routes")
+
+            # Coexisting singular provider.claude-agent is rejected even when claude_ports is non-empty
+            with self.assertRaises(WorkerError) as err_singular:
+                worker_mod._validate_claude_routes(
+                    valid_routes,
+                    claude_ports={8402},
+                    opencode_json={**valid_oc, "provider": {"claude-agent": {"models": {model_id: {}}}}},
+                )
+            self.assertEqual(err_singular.exception.code, "invalid_claude_routes")
 
             # Non-empty empty-config directory fails BEFORE podman create / grant activation
             pre_ec = sup.session_dir / "agent-claude" / "empty-config"  # type: ignore[operator]
@@ -1589,6 +1603,17 @@ class RemoteWorkerUnitTests(unittest.TestCase):
             self.assertIn(
                 "untrusted_cred_candidate:cwd_1:untrusted",
                 worker_mod.scan_remote_workspace_claude_credentials(nested_ws, agent_cwd="/sandbox/a/b"),
+            )
+        # Direct library calls with non-/sandbox cwd or traversal/empty/NUL segments fail closed
+        self.assertIn(
+            "untrusted_cred_candidate:cwd:outside_sandbox",
+            worker_mod.scan_remote_workspace_claude_credentials(nested_ws, agent_cwd="/etc"),
+        )
+        for bad_seg_cwd in ("/sandbox/..", "/sandbox/.", "/sandbox/a//b", "/sandbox/a/\x00b"):
+            self.assertIn(
+                "untrusted_cred_candidate:cwd:invalid_segment",
+                worker_mod.scan_remote_workspace_claude_credentials(nested_ws, agent_cwd=bad_seg_cwd),
+                msg=repr(bad_seg_cwd),
             )
 
         # Common hostile-file parity table: BOTH local t2c_preflight and remote worker MUST refuse every entry
@@ -1741,7 +1766,7 @@ class RemoteWorkerUnitTests(unittest.TestCase):
                 sup.op_start_agent_and_activate_grants(
                     {
                         "cwd": "/sandbox/proj",
-                        "opencode_json": {"provider": {"claude-agent": {"models": {mid: {}}}}},
+                        "opencode_json": {"providers": {"claude-agent": {"models": {mid: {}}}}},
                         "claude_routes": {
                             "models": {mid: {"port": 8402, "worker_token": tok}},
                             "default_route": {"port": 8402, "worker_token": tok},

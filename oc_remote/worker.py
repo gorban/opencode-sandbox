@@ -1854,7 +1854,13 @@ def _validate_claude_routes(
     claude_ports: set[int],
     opencode_json: Mapping[str, object],
 ) -> bytes | None:
-    providers = opencode_json.get("provider")
+    providers = opencode_json.get("providers")
+    singular_providers = opencode_json.get("provider")
+    _require(
+        not (isinstance(singular_providers, dict) and _CLAUDE_AGENT_PROVIDER in singular_providers),
+        _ERR_INVALID_CLAUDE_ROUTES,
+        "singular provider.claude-agent is forbidden",
+    )
     if not claude_ports:
         _require(claude_routes is None, _ERR_INVALID_CLAUDE_ROUTES, "claude_routes forbidden without claude_t2c slots")
         _require(
@@ -2121,6 +2127,8 @@ def _l3_scan_anchor_fd(anchor_fd: int, *, prefix: str, uid: int) -> list[str]:
 
 
 def _l3_scan_cwd_ancestors(ws_fd: int, cwd_parts: Sequence[str], *, uid: int) -> list[str]:
+    if any(not p or p in (".", "..") or "\x00" in p for p in cwd_parts):
+        return ["untrusted_cred_candidate:cwd:invalid_segment"]
     hits: list[str] = []
     cur_fd = os.dup(ws_fd)
     try:
@@ -2162,9 +2170,12 @@ def scan_remote_workspace_claude_credentials(
             return ("untrusted_cred_candidate:ws:root",)
         findings = _l3_scan_anchor_fd(ws_fd, prefix="ws", uid=uid)
         prefix = f"{_SANDBOX_DIR}/"
-        if agent_cwd.startswith(prefix):
-            cwd_parts = agent_cwd[len(prefix):].split("/")
-            findings.extend(_l3_scan_cwd_ancestors(ws_fd, cwd_parts, uid=uid))
+        if agent_cwd != _SANDBOX_DIR:
+            if not agent_cwd.startswith(prefix):
+                findings.append("untrusted_cred_candidate:cwd:outside_sandbox")
+            else:
+                cwd_parts = agent_cwd[len(prefix):].split("/")
+                findings.extend(_l3_scan_cwd_ancestors(ws_fd, cwd_parts, uid=uid))
     finally:
         os.close(ws_fd)
     return tuple(sorted(findings))

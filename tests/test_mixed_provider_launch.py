@@ -981,6 +981,11 @@ class PublicCliConfigEntryTests(unittest.TestCase):
         (checkout / "oc_remote").mkdir(mode=0o700, exist_ok=True)
         shutil.copy2(REPO_ROOT / "oc_remote" / "templates.py", checkout / "oc_remote" / "templates.py")
         (checkout / "oc_remote" / "templates.py").chmod(0o644)
+        shutil.copytree(
+            REPO_ROOT / "oc_claude",
+            checkout / "oc_claude",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         # These CLI tests exercise provider handoff, with no real launch receipt.
         # Keep the recovery helper confined to this scratch checkout so a test
         # cannot reach host Podman through the production recovery dispatcher.
@@ -1255,7 +1260,7 @@ esac
                 env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(res_c.returncode, 2, f"argv={argv} stderr={res_c.stderr}")
-            self.assertIn("not yet qualified", res_c.stderr)
+            self.assertIn("Claude is not available yet: sign-in and required protections are still missing.", res_c.stderr)
         for target in ("google", "google/personal"):
             if capture_file.exists():
                 capture_file.unlink()

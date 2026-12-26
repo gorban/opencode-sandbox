@@ -85,6 +85,8 @@ from .t2c_shim import MAX_OPEN_PAYLOAD_BYTES
 
 
 CLAUDE_AGENT_PROVIDER_ID = "claude-agent"
+_SANDBOX_DIR = "/sandbox"
+_SANDBOX_PREFIX = f"{_SANDBOX_DIR}/"
 HANDSHAKE_TIMEOUT_S = 5.0
 _FRAME_HDR = struct.Struct("!I")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
@@ -257,6 +259,30 @@ def _write_private_file(path: Path, data: bytes, *, mode: int) -> None:
         os.close(parent_fd)
 
 
+def build_claude_routes_payload(
+    *,
+    plan,
+    slot_ports: Mapping[str, int],
+    slot_tokens: Mapping[str, str],
+) -> dict[str, object] | None:
+    """Build the routes.json payload mapping opaque Claude model IDs to loopback port + worker_token."""
+    models_map: dict[str, dict[str, object]] = {}
+    default_route: dict[str, object] | None = None
+    for item in plan.admitted:
+        if item.spec.kind != "claude":
+            continue
+        sid = item.spec.scoped_id
+        route_entry: dict[str, object] = {"port": slot_ports[sid], "worker_token": slot_tokens[sid]}
+        if default_route is None or sid == plan.initial_provider_id:
+            default_route = route_entry
+        for slug in item.models:
+            opaque_id = claude_opaque_model_id(sid, slug, slot_tokens[sid])
+            models_map[opaque_id] = route_entry
+    if not models_map:
+        return None
+    return {"models": models_map, "default_route": default_route}
+
+
 def prepare_claude_agent_mounts(
     root: Path,
     *,
@@ -277,20 +303,9 @@ def prepare_claude_agent_mounts(
             shim_bytes = shim_source.read_bytes()
             _write_private_file_at(claude_fd, "shim", shim_bytes, mode=0o500)
 
-            models_map: dict[str, dict[str, object]] = {}
-            default_route: dict[str, object] | None = None
-            for item in plan.admitted:
-                if item.spec.kind != "claude":
-                    continue
-                sid = item.spec.scoped_id
-                route_entry: dict[str, object] = {"port": slot_ports[sid], "worker_token": slot_tokens[sid]}
-                if default_route is None or sid == plan.initial_provider_id:
-                    default_route = route_entry
-                for slug in item.models:
-                    opaque_id = claude_opaque_model_id(sid, slug, slot_tokens[sid])
-                    models_map[opaque_id] = route_entry
+            routes_obj = build_claude_routes_payload(plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens)
             routes_payload = json.dumps(
-                {"models": models_map, "default_route": default_route},
+                routes_obj if routes_obj is not None else {"models": {}, "default_route": None},
                 ensure_ascii=True, sort_keys=True, separators=(",", ":"),
             ).encode("ascii") + b"\n"
             _write_private_file_at(claude_fd, "routes.json", routes_payload, mode=0o400)
@@ -493,7 +508,7 @@ def _default_namespace_runner(
 class ClaudeBrokerOptions:
     """Optional settings of one ClaudeT2cBroker; every default is the behaviour without the setting."""
 
-    derived_cwd: str = "/sandbox"
+    derived_cwd: str = _SANDBOX_DIR
     exit_after_normal_result: bool = False
     foreign_model_labels: Mapping[str, str] | None = None
     on_revoke: Callable[[], None] | None = None
@@ -997,8 +1012,11 @@ class ClaudeT2cSessionAdapter:
         profile_loader: Callable[[], dict[str, ClaudeProfileSnapshot]] | None = None,
         runner_factory: Callable[..., SpawnedClaudeProcess] | None = None,
         scan_credentials: bool = True,
+        placement: str = "sandbox",
         allow_closed_live_route_for_testing: bool = False,
     ) -> None:
+        if placement not in ("sandbox", "remote"):
+            raise ValueError("invalid_claude_placement")
         self._config_root = Path(config_root) if config_root is not None else None
         self._sandbox_root = Path(sandbox_root) if sandbox_root is not None else None
         self._state_root = Path(state_root) if state_root is not None else None
@@ -1008,11 +1026,27 @@ class ClaudeT2cSessionAdapter:
         self._runner_factory = runner_factory
         self._scan_credentials = scan_credentials
         self._allow_closed_live_route_for_testing = allow_closed_live_route_for_testing is True
-        self._derived_cwd = "/sandbox"
+        self._placement = placement
+        self._derived_cwd = _SANDBOX_DIR
         self._multi_instance = False
         self._foreign_labels: dict[str, str] = {}
         self._damaged_labels: dict[str, str] = {}
         self._store_load_error: str = ""
+
+    def for_remote_placement(self) -> "ClaudeT2cSessionAdapter":
+        """Return a remote-placement adapter sharing the same roots, profile loader, and runner factory."""
+        return ClaudeT2cSessionAdapter(
+            config_root=self._config_root,
+            sandbox_root=self._sandbox_root,
+            state_root=self._state_root,
+            home_dir=self._home_dir,
+            mounted_homes=self._mounted_homes,
+            profile_loader=self._profile_loader,
+            runner_factory=self._runner_factory,
+            scan_credentials=self._scan_credentials,
+            placement="remote",
+            allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing,
+        )
 
     def configure_launch_context(
         self,
@@ -1042,14 +1076,15 @@ class ClaudeT2cSessionAdapter:
     def is_qualified(self, auth_mode: str, placement: str) -> bool:
         if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
             return False
-        if auth_mode != "subscription" or placement != "sandbox":
+        if auth_mode != "subscription" or placement not in ("sandbox", "remote"):
             return False
+        effective_placement = "remote" if self._placement == "remote" else placement
         _home, cfg, sbox, _state = self._resolved_roots()
-        return check_stage0_authorization(cfg, sandbox_root=sbox).authorized
+        return check_stage0_authorization(cfg, sandbox_root=sbox, placement=effective_placement).authorized
 
     def _safe_load_profiles(self) -> dict[str, ClaudeProfileSnapshot]:
         self._store_load_error = ""
-        if not self.is_qualified("subscription", "sandbox"):
+        if not self.is_qualified("subscription", self._placement):
             return {}
         self._damaged_labels = {}
         if self._profile_loader is not None:
@@ -1118,7 +1153,16 @@ class ClaudeT2cSessionAdapter:
     def _scan_mounted_homes(self, instance: ProviderInstanceSpec) -> InstancePreflight | None:
         if not self._scan_credentials:
             return None
-        rel_cwd = self._derived_cwd[len("/sandbox/"):] if self._derived_cwd.startswith("/sandbox/") else ""
+        if self._derived_cwd == _SANDBOX_DIR:
+            rel_cwd = ""
+        elif self._derived_cwd.startswith(_SANDBOX_PREFIX):
+            rel_cwd = self._derived_cwd[len(_SANDBOX_PREFIX):]
+        else:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy="competing Claude credentials check refused (invalid_derived_cwd)",
+            )
         for mounted_home in self._mounted_homes:
             hits = scan_competing_credentials(home_dir=mounted_home, rel_cwd=rel_cwd)
             if hits:
@@ -1136,7 +1180,7 @@ class ClaudeT2cSessionAdapter:
                 readiness=ReadinessState.UNQUALIFIED,
                 route_policy=CLAUDE_UNAVAILABLE_MESSAGE,
             )
-        if instance.kind != "claude" or not instance.enabled or not self.is_qualified(instance.auth_mode, "sandbox"):
+        if instance.kind != "claude" or not instance.enabled or not self.is_qualified(instance.auth_mode, self._placement):
             return InstancePreflight(spec=instance, readiness=ReadinessState.UNQUALIFIED)
         profiles = self._safe_load_profiles()
         if self._store_load_error:

@@ -778,6 +778,11 @@ class SessionBrokerTests(unittest.TestCase):
             for d in (home, checkout, stubs):
                 d.mkdir()
             shutil.copy2(SOURCE / "oc-sandbox", checkout / "oc-sandbox")
+            shutil.copytree(
+                SOURCE / "oc_claude",
+                checkout / "oc_claude",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
             for cmd in ("podman", "systemctl", "distrobox-host-exec", "curl"):
                 p = stubs / cmd
                 p.write_text("#!/bin/sh\nexit 99\n")
@@ -793,7 +798,7 @@ class SessionBrokerTests(unittest.TestCase):
                 (["--provider", "openai", "-n"], "cannot be combined"),
                 (["--provider", "openai", "-d"], "cannot be combined"),
                 (["--provider", "openai", "-x"], "cannot be combined"),
-                (["--provider", "claude"], "not yet qualified"),
+                (["--provider", "claude"], "Claude is not available yet: sign-in and required protections are still missing."),
                 (["--provider", "google/BAD_LABEL"], "invalid provider instance label"),
                 (["--provider", "bogus"], "unsupported provider"),
                 (["--provider", "openai", "--provider", "openai"], "only be specified once"),
@@ -2315,7 +2320,7 @@ class SessionBrokerTests(unittest.TestCase):
             (["--mini", "--no-mini"], "only be specified once"),
             (["--mini", "-n"], "cannot be combined"),
             (["--no-mini", "-d"], "cannot be combined"),
-            (["--provider", "claude/personal"], "not yet qualified"),
+            (["--provider", "claude/personal"], "Claude is not available yet: sign-in and required protections are still missing."),
             (["--provider", "openai/Bad_Label"], "invalid provider instance label"),
             (["-i", "relay-0", "-n"], "invalid instance name"),
             (["-P", "8416", "-n"], "refusing to publish pod port 8416"),

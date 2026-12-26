@@ -921,15 +921,18 @@ class SessionEntryPointTest(unittest.TestCase):
             "spec.loader.exec_module(mod)\n"
             "for name in mod._REMOTE_PACKAGES:\n"
             "    mod._load_package(name)\n"
-            "from oc_providers.registry import UnqualifiedProviderAdapter, default_session_adapters\n"
+            "from oc_claude.t2c_session_adapter import ClaudeT2cSessionAdapter\n"
+            "from oc_providers.registry import default_session_adapters\n"
             "from oc_remote import session as remote_session\n"
             "default_keys = sorted(default_session_adapters(backend_factory=lambda: object()))\n"
             "with mock.patch('oc_openai.live.make_backend', return_value=object()):\n"
-            "    remote_adapters = remote_session._resolve_active_adapters(None)\n"
+            "    remote_adapters = remote_session._resolve_remote_adapters(None)\n"
+            "claude_ad = remote_adapters['claude']\n"
             "print(json.dumps({\n"
             "    'default_keys': default_keys,\n"
             "    'remote_keys': sorted(remote_adapters),\n"
-            "    'remote_claude_unqualified': isinstance(remote_adapters['claude'], UnqualifiedProviderAdapter),\n"
+            "    'remote_claude_adapter': isinstance(claude_ad, ClaudeT2cSessionAdapter),\n"
+            "    'remote_claude_placement': getattr(claude_ad, '_placement', None),\n"
             "}))\n"
         )
         with tempfile.TemporaryDirectory(prefix='oc-ib-remote-neutral-') as neutral:
@@ -944,7 +947,8 @@ class SessionEntryPointTest(unittest.TestCase):
         payload = json.loads(res.stdout)
         self.assertEqual(payload['default_keys'], ['claude', 'google', 'openai'])
         self.assertEqual(payload['remote_keys'], ['claude', 'google', 'openai'])
-        self.assertTrue(payload['remote_claude_unqualified'])
+        self.assertTrue(payload['remote_claude_adapter'])
+        self.assertEqual(payload['remote_claude_placement'], 'remote')
 
     def test_script_entry_refuses_an_unqualified_invocation(self):
         stderr = StringIO()

@@ -1,6 +1,6 @@
 """Stage 0 host-trusted gate and L3 hop-by-hop O_NOFOLLOW competing-credential scanner for Claude T2c."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -12,6 +12,8 @@ from .t2c_protocol import MAX_JSON_DEPTH
 
 
 STAGE0_FILENAME = "claude-stage0.toml"
+_STAGE0_ALLOWED_KEYS = frozenset({"authorized", "remote_authorized"})
+_STAGE0_PLACEMENTS = frozenset({"sandbox", "remote"})
 MAX_STAGE0_FILE_BYTES = 4 * 1024
 MAX_CRED_CANDIDATE_BYTES = 1 * 1024 * 1024
 _READ_CHUNK = 65_536
@@ -140,14 +142,32 @@ def _open_regular_nofollow(
         os.close(dir_fd)
 
 
+def _validate_stage0_parsed(parsed: Mapping[str, object], *, placement: str) -> Stage0Status:
+    if (
+        not parsed
+        or not set(parsed).issubset(_STAGE0_ALLOWED_KEYS)
+        or any(type(v) is not bool for v in parsed.values())
+        or parsed.get("authorized") is not True
+    ):
+        return Stage0Status(False, "stage0_not_authorized")
+    if placement == "remote":
+        if parsed.get("remote_authorized") is not True:
+            return Stage0Status(False, "stage0_remote_not_authorized")
+        return Stage0Status(True, "stage0_remote_authorized")
+    return Stage0Status(True, "stage0_authorized")
+
+
 def check_stage0_authorization(
     config_root: Path,
     *,
     sandbox_root: Path,
     expected_uid: int | None = None,
+    placement: str = "sandbox",
 ) -> Stage0Status:
     """Check ~/.config/oc-sandbox/claude-stage0.toml with zero extra host probes when absent."""
     uid = os.getuid() if expected_uid is None else expected_uid
+    if placement not in _STAGE0_PLACEMENTS:
+        return Stage0Status(False, "invalid_stage0_placement")
     if not isinstance(config_root, Path) or not config_root.is_absolute() or not isinstance(sandbox_root, Path) or not sandbox_root.is_absolute():
         return Stage0Status(False, "invalid_stage0_root")
     if config_root.is_symlink():
@@ -167,9 +187,7 @@ def check_stage0_authorization(
         parsed = tomllib.loads(raw.decode("utf-8", errors="strict"))
     except ValueError:
         return Stage0Status(False, "stage0_invalid_toml")
-    if set(parsed) != {"authorized"} or parsed["authorized"] is not True:
-        return Stage0Status(False, "stage0_not_authorized")
-    return Stage0Status(True, "stage0_authorized")
+    return _validate_stage0_parsed(parsed, placement=placement)
 
 
 _JSONC_LINE_TERMS = ("\n", "\r", "\u2028", "\u2029")

@@ -2599,6 +2599,44 @@ class TestClaudeT2cPreflight(unittest.TestCase):
             with patch.object(pre.os, "read", return_value=b"x" * (pre.MAX_STAGE0_FILE_BYTES + 1)):
                 self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, "stage0_file_too_large")
 
+            # Type annotations on Stage 0 helpers must resolve eagerly (Python 3.12 compatibility)
+            import typing as _typing
+            self.assertIn("parsed", _typing.get_type_hints(pre._validate_stage0_parsed))
+
+            # Remote Stage 0 placement requires BOTH authorized = true AND remote_authorized = true
+            self.assertEqual(
+                pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="bogus").reason,
+                "invalid_stage0_placement",
+            )
+            f.write_text("authorized = true\n", encoding="ascii")
+            f.chmod(0o600)
+            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="sandbox").reason, "stage0_authorized")
+            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="remote").reason, "stage0_remote_not_authorized")
+
+            f.write_text("authorized = true\nremote_authorized = false\n", encoding="ascii")
+            f.chmod(0o600)
+            self.assertTrue(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="sandbox").authorized)
+            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="remote").reason, "stage0_remote_not_authorized")
+
+            f.write_text("authorized = true\nremote_authorized = true\n", encoding="ascii")
+            f.chmod(0o600)
+            self.assertTrue(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="sandbox").authorized)
+            st_rem = pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="remote")
+            self.assertTrue(st_rem.authorized)
+            self.assertEqual(st_rem.reason, "stage0_remote_authorized")
+
+            # Unknown keys and non-bool values refused for both placements
+            for bad_toml in (
+                "authorized = true\nremote_authorized = true\nextra = true\n",
+                "authorized = true\nremote_authorized = 1\n",
+                "authorized = 1\nremote_authorized = true\n",
+                "remote_authorized = true\n",
+            ):
+                f.write_text(bad_toml, encoding="ascii")
+                f.chmod(0o600)
+                self.assertFalse(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="sandbox").authorized)
+                self.assertFalse(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="remote").authorized)
+
     def test_l3_competing_credential_scanner_fifo_safe_and_complete(self):
         from oc_claude import t2c_preflight as pre
 

@@ -2077,7 +2077,7 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                 self.assertEqual(proc.returncode, 2, f"Expected rc=2 refusal for --provider {target}")
                 self.assertEqual(
                     proc.stderr.strip(),
-                    f"oc-sandbox: --provider {target} is not yet qualified for sandbox launch",
+                    "oc-sandbox: Claude is not available yet: sign-in and required protections are still missing.",
                 )
             proc = subprocess.run(
                 ["/bin/bash", str(script), "claude", "connect", "work"],

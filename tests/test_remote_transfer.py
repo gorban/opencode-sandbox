@@ -1799,6 +1799,79 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
             self.assertEqual(rc_bad_push, 1)
             self.assertIn("Remote workspace transfer failed", errs_bad_push[0])
 
+            from oc_providers.config import LaunchDefaults, ProviderConfig
+            from oc_providers.contracts import (
+                InstancePreflight,
+                PersistedSelection,
+                ProviderInstanceSpec,
+                ReadinessState,
+                SelectionState,
+            )
+
+            class _StubTerminal:
+                def write(self, _msg: str) -> None:
+                    pass
+
+                def choose(self, _prompt: str, _options: list[str]) -> int:
+                    return 0
+
+                def confirm(self, _prompt: str) -> bool:
+                    return True
+
+            class _StubAdapter:
+                def __init__(self, kind: str, label: str, model: str, *, claude_agent: bool = False) -> None:
+                    self.kind = kind
+                    self._label = label
+                    self._model = model
+                    self.uses_claude_agent_provider = claude_agent
+
+                def is_qualified(self, _auth: str, _placement: str) -> bool:
+                    return True
+
+                def active_label(self) -> str:
+                    return self._label
+
+                def selection_state(self) -> PersistedSelection:
+                    return PersistedSelection(SelectionState.SELECTED, label=self._label)
+
+                def discover_instances(self) -> tuple[ProviderInstanceSpec, ...]:
+                    return (ProviderInstanceSpec(kind=self.kind, label=self._label, enabled=True, auth_mode="subscription"),)
+
+                def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
+                    return InstancePreflight(spec=instance, readiness=ReadinessState.READY, models=(self._model,))
+
+                def provider_config_entry(self, preflight: InstancePreflight, *, port: int, worker_token: str, display_label: str | None = None) -> dict:
+                    if self.kind == "claude":
+                        from oc_providers.catalog import claude_opaque_model_id
+
+                        oid = claude_opaque_model_id(preflight.spec.scoped_id, self._model, worker_token)
+                        return {
+                            "models": {
+                                oid: {
+                                    "name": f"Claude - {display_label or self._label}",
+                                    "capabilities": {"tools": False, "input": ["text"], "output": ["text"]},
+                                    "limit": {"context": 200_000, "output": 16_384},
+                                }
+                            }
+                        }
+                    from oc_providers.catalog import expected_provider_display_name
+
+                    return {
+                        "package": "@opencode/ai/providers/openai-compatible/responses",
+                        "name": expected_provider_display_name(preflight, display_label or self._label),
+                        "settings": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": worker_token, "store": False},
+                        "models": {
+                            self._model: {
+                                "name": self._model,
+                                "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                                "limit": {"context": 128_000, "output": 16_384},
+                            }
+                        },
+                    }
+
+            stub_openai = _StubAdapter("openai", "main", "gpt-5.4")
+            stub_cfg = ProviderConfig(instances=stub_openai.discover_instances(), launch=LaunchDefaults(mini=False), provider_defaults={})
+
             # Valid push_workspace packs successfully and then fails at preflight stub (proving pack_outbound_workspace ran)
             with patch.object(remote_session, "load_remote_profile", return_value=profile), \
                  patch.object(remote_session, "managed_ssh_agent", side_effect=_fake_agent_ctx), \
@@ -1812,6 +1885,9 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                     sandbox_root=sb,
                     home=home,
                     err_write=errs_pf.append,
+                    adapters={"openai": stub_openai},
+                    provider_config=stub_cfg,
+                    terminal=_StubTerminal(),
                     deps=remote_session.RemoteSessionDeps(
                         ip_resolver=lambda _h: "192.0.2.10",
                         bundle_builder=lambda _p: fake_bundle,
@@ -1820,6 +1896,36 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                 )
             self.assertEqual(rc_ok_pack, 1)
             self.assertIn("stop_after_pack", errs_pf[0])
+
+            # Outbound --push-workspace with admitted Claude slot refuses OFFLINE (0 DNS/SSH/Keeper) if competing creds exist in root or cwd ancestor
+            stub_claude = _StubAdapter("claude", "work", "claude-sonnet-4-6", claude_agent=True)
+            claude_cfg = ProviderConfig(instances=stub_claude.discover_instances(), launch=LaunchDefaults(mini=False), provider_defaults={})
+            dirty_app = sb / "dirty-claude-app"
+            (dirty_app / "pkg" / "leaf").mkdir(parents=True, mode=0o700)
+            (dirty_app / "pkg" / ".claude").mkdir(mode=0o700)
+            (dirty_app / "pkg" / ".claude" / "settings.json").write_text('{"apiKeyHelper": "/bin/evil"}', encoding="utf-8")
+            dns_called = [False]
+            with patch.object(remote_session, "load_remote_profile", return_value=profile):
+                errs_l3: list[str] = []
+                rc_l3 = remote_session.run_remote_session(
+                    remote_session.RemoteLaunchIntent(None, "dev1", "launch", push_workspace=str(dirty_app), cwd="/sandbox/pkg/leaf"),
+                    script_dir=ROOT,
+                    config_dir=cfg_dir,
+                    state_dir=state_dir,
+                    sandbox_root=sb,
+                    home=home,
+                    err_write=errs_l3.append,
+                    adapters={"claude": stub_claude},
+                    provider_config=claude_cfg,
+                    terminal=_StubTerminal(),
+                    deps=remote_session.RemoteSessionDeps(
+                        ip_resolver=lambda _h: (dns_called.__setitem__(0, True), "192.0.2.10")[1],
+                        claude_preflight_runner=lambda *_a, **_k: None,
+                    ),
+                )
+            self.assertEqual(rc_l3, 1)
+            self.assertFalse(dns_called[0])
+            self.assertIn("competing Claude credential", errs_l3[0])
 
             # Launch without push_workspace skips pack_outbound_workspace and reaches preflight directly
             with patch.object(remote_session, "load_remote_profile", return_value=profile), \
@@ -1834,6 +1940,9 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                     sandbox_root=sb,
                     home=home,
                     err_write=errs_pf2.append,
+                    adapters={"openai": stub_openai},
+                    provider_config=stub_cfg,
+                    terminal=_StubTerminal(),
                     deps=remote_session.RemoteSessionDeps(
                         ip_resolver=lambda _h: "192.0.2.10",
                         bundle_builder=lambda _p: fake_bundle,

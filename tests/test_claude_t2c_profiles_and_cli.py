@@ -441,15 +441,106 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             )
             self.assertNotEqual(r_flag.returncode, 0)
 
-            # 4. `oc-sandbox --provider claude` & `--provider claude/work` with Stage 0 absent fail closed with 0 Podman calls!
-            for prov in ("claude", "claude/work"):
-                r_p = subprocess.run(
-                    [str(REPO_ROOT / "oc-sandbox"), "--provider", prov],
-                    env=env_cli, capture_output=True, text=True, timeout=10.0,
-                )
-                self.assertNotEqual(r_p.returncode, 0)
-                self.assertIn("not yet qualified", r_p.stderr)
-                self.assertFalse(podman_log.exists())
+            # 4. `oc-sandbox --provider claude` & `--provider claude/work` (local & --remote) fail closed on LIVE_ROUTE_OPEN
+            #    FIRST before checking claude-stage0.toml, DNS, SSH, key store, or Podman!
+            unavail = "Claude is not available yet: sign-in and required protections are still missing."
+            for extra_args in ((), ("--remote",)):
+                for prov in ("claude", "claude/work"):
+                    r_p = subprocess.run(
+                        [str(REPO_ROOT / "oc-sandbox"), *extra_args, "--provider", prov],
+                        env=env_cli, capture_output=True, text=True, timeout=10.0,
+                    )
+                    self.assertNotEqual(r_p.returncode, 0)
+                    self.assertIn(unavail, r_p.stderr)
+                    self.assertNotIn("claude connect", r_p.stderr.lower())
+                    self.assertFalse(podman_log.exists())
+
+            # 4b. Even with `authorized = true` AND `remote_authorized = true` in claude-stage0.toml,
+            #     local and `--remote --provider claude/work` STILL refuse on LIVE_ROUTE_OPEN (0 Podman calls).
+            stage0_file = cfg / "claude-stage0.toml"
+            for body in ("authorized = true\n", "authorized = true\nremote_authorized = true\n"):
+                stage0_file.write_text(body, encoding="ascii")
+                stage0_file.chmod(0o600)
+                for extra_args in ((), ("--remote",)):
+                    r_rem = subprocess.run(
+                        [str(REPO_ROOT / "oc-sandbox"), *extra_args, "--provider", "claude/work"],
+                        env=env_cli, capture_output=True, text=True, timeout=10.0,
+                    )
+                    self.assertNotEqual(r_rem.returncode, 0)
+                    self.assertIn(unavail, r_rem.stderr)
+                    self.assertFalse(podman_log.exists())
+            stage0_file.unlink()
+
+            # 4b2. Broken live-route check reports a distinct fixed failure sentence (never mislabeled)
+            broken_dir = base / "broken-stage0-script"
+            broken_dir.mkdir(mode=0o700)
+            broken_oc = broken_dir / "oc-sandbox"
+            shutil.copy2(REPO_ROOT / "oc-sandbox", broken_oc)
+            broken_oc.chmod(0o755)
+            (broken_dir / "oc_claude").mkdir(mode=0o700)
+            (broken_dir / "oc_claude" / "__init__.py").write_text("", encoding="ascii")
+            (broken_dir / "oc_claude" / "live_route.py").write_text("raise RuntimeError('broken')\n", encoding="ascii")
+            r_broken = subprocess.run(
+                [str(broken_oc), "--remote", "--provider", "claude/work"],
+                env=env_cli, capture_output=True, text=True, timeout=10.0,
+            )
+            self.assertNotEqual(r_broken.returncode, 0)
+            self.assertIn("authorization check failed", r_broken.stderr)
+            self.assertNotIn("Claude is not available yet", r_broken.stderr)
+            self.assertNotIn("RuntimeError", r_broken.stderr)
+            self.assertFalse(podman_log.exists())
+
+            # 4c. ClaudeT2cSessionAdapter placement validation, for_remote_placement(), and build_claude_routes_payload()
+            with self.assertRaises(ValueError):
+                t2c_session_adapter.ClaudeT2cSessionAdapter(placement="bogus")
+            # Default production adapter stays closed for BOTH local and remote even with both Stage 0 flags on!
+            ad_closed = t2c_session_adapter.ClaudeT2cSessionAdapter(config_root=cfg, sandbox_root=sbox, home_dir=home)
+            ad_closed_rem = ad_closed.for_remote_placement()
+            stage0_file.write_text("authorized = true\nremote_authorized = true\n", encoding="ascii")
+            stage0_file.chmod(0o600)
+            self.assertFalse(ad_closed.is_qualified("subscription", "sandbox"))
+            self.assertFalse(ad_closed.is_qualified("subscription", "remote"))
+            self.assertFalse(ad_closed_rem.is_qualified("subscription", "sandbox"))
+            stage0_file.unlink()
+            # Offline test opt-in exercises placement-aware Stage 0 logic
+            ad_local = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg, sandbox_root=sbox, home_dir=home, allow_closed_live_route_for_testing=True,
+            )
+            ad_rem = ad_local.for_remote_placement()
+            self.assertFalse(ad_local.is_qualified("subscription", "bogus"))
+            self.assertFalse(ad_local.is_qualified("subscription", "remote"))
+            self.assertFalse(ad_rem.is_qualified("subscription", "sandbox"))
+            stage0_file.write_text("authorized = true\n", encoding="ascii")
+            stage0_file.chmod(0o600)
+            self.assertTrue(ad_local.is_qualified("subscription", "sandbox"))
+            self.assertFalse(ad_local.is_qualified("subscription", "remote"))
+            self.assertFalse(ad_rem.is_qualified("subscription", "sandbox"))
+            stage0_file.write_text("authorized = true\nremote_authorized = true\n", encoding="ascii")
+            stage0_file.chmod(0o600)
+            self.assertTrue(ad_local.is_qualified("subscription", "remote"))
+            self.assertTrue(ad_rem.is_qualified("subscription", "sandbox"))
+            stage0_file.unlink()
+            empty_plan = type("Plan", (), {"admitted": (), "initial_provider_id": ""})()
+            self.assertIsNone(
+                t2c_session_adapter.build_claude_routes_payload(plan=empty_plan, slot_ports={}, slot_tokens={})
+            )
+            empty_mounts_dir = base / "empty-mounts"
+            empty_mounts_dir.mkdir(mode=0o700)
+            m_empty = t2c_session_adapter.prepare_claude_agent_mounts(
+                empty_mounts_dir, plan=empty_plan, slot_ports={}, slot_tokens={},
+            )
+            self.assertEqual(json.loads(m_empty.routes_path.read_text(encoding="ascii")), {"default_route": None, "models": {}})
+            # Non-/sandbox derived_cwd fails closed in _scan_mounted_homes
+            ad_bad_cwd = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg, sandbox_root=sbox, home_dir=home, mounted_homes=(home,),
+            )
+            ad_bad_cwd.configure_launch_context(derived_cwd="/etc", claude_slot_count=1)
+            bad_cwd_pf = ad_bad_cwd._scan_mounted_homes(
+                ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+            )
+            self.assertIsNotNone(bad_cwd_pf)
+            self.assertEqual(bad_cwd_pf.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("invalid_derived_cwd", bad_cwd_pf.route_policy)
 
     def test_per_session_entered_pending_does_not_revoke_on_sibling_stream_exit(self):
         """When stream A is in verdict_pending and sibling stream B exits normally, B MUST NOT revoke the route."""

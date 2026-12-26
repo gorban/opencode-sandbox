@@ -1,6 +1,7 @@
 """Offline multi-provider E2E, real bundle+worker chain, and unit tests for oc_remote.session."""
 
 from collections.abc import Iterator, Mapping, Sequence
+import contextlib
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
@@ -301,11 +302,13 @@ class _FakeProviderAdapter:
             broker.close()
 
 
-def _valid_relay_inspect(relay_img: str, seccomp: str, mcs: str) -> dict[str, object]:
+def _valid_relay_inspect(
+    relay_img: str, seccomp: str, mcs: str, *, relay_script: str = "/source/session_relay.py",
+) -> dict[str, object]:
     return {
         "Image": relay_img,
         "ProcessLabel": f"system_u:system_r:container_t:{mcs}",
-        "Config": {"User": "0:0"},
+        "Config": {"User": "0:0", "Cmd": ["python3", "-B", relay_script, "inc", "1", "100", "8401", "--verify-ready"]},
         "HostConfig": {
             "Privileged": False,
             "PublishAllPorts": False,
@@ -329,7 +332,31 @@ def _valid_relay_inspect(relay_img: str, seccomp: str, mcs: str) -> dict[str, ob
     }
 
 
-def _valid_agent_inspect(agent_img: str, seccomp: str, mcs: str, *, env_extra: Sequence[str] = ()) -> dict[str, object]:
+def _valid_agent_inspect(
+    agent_img: str,
+    seccomp: str,
+    mcs: str,
+    *,
+    env_extra: Sequence[str] = (),
+    expect_claude: bool = False,
+) -> dict[str, object]:
+    claude_env = (
+        ("OPENCODE_CLAUDE_PATH=/run/oc-claude/shim", "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config")
+        if expect_claude
+        else ()
+    )
+    mounts = [
+        {"Destination": "/sandbox", "RW": True, "Options": ["rw", "Z", "nosuid", "nodev"]},
+        {"Destination": "/etc/opencode/opencode.json", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
+    ]
+    if expect_claude:
+        mounts.extend(
+            [
+                {"Destination": "/run/oc-claude/shim", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev"]},
+                {"Destination": "/etc/oc-claude/routes.json", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
+                {"Destination": "/run/oc-claude/empty-config", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
+            ]
+        )
     return {
         "Image": agent_img,
         "ProcessLabel": f"system_u:system_r:container_t:{mcs}",
@@ -338,6 +365,8 @@ def _valid_agent_inspect(agent_img: str, seccomp: str, mcs: str, *, env_extra: S
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "OPENCODE_CONFIG=/etc/opencode/opencode.json",
                 "OPENCODE_CONFIG_PROJECT_DISABLE=true",
+                "OPENCODE_DISABLE_CLAUDE_CODE=true",
+                *claude_env,
                 *env_extra,
             ]
         },
@@ -354,10 +383,7 @@ def _valid_agent_inspect(agent_img: str, seccomp: str, mcs: str, *, env_extra: S
             "Memory": 4 * 1024**3,
             "MemorySwap": 4 * 1024**3,
         },
-        "Mounts": [
-            {"Destination": "/sandbox", "RW": True, "Options": ["rw", "Z", "nosuid", "nodev"]},
-            {"Destination": "/etc/opencode/opencode.json", "RW": False, "Options": ["ro", "Z", "nosuid", "nodev", "noexec"]},
-        ],
+        "Mounts": mounts,
     }
 
 
@@ -369,9 +395,12 @@ class _SimulatedRemotePodman:
         self.relay_mcs_holder = relay_mcs_holder
         self.agent_mcs_holder = agent_mcs_holder
         self.relay_cids: list[str] = []
+        self.relay_scripts: dict[int, str] = {}
         self.ready_paths: dict[str, tuple[int, Path]] = {}
         self.slot_proofs: dict[int, tuple[str, int, int, bytes]] = {}
         self.agent_opencode_cfg: dict[str, object] = {}
+        self.agent_claude_routes: dict[str, object] | None = None
+        self.agent_has_claude: bool = False
         self.agent_env: list[str] = []
         self.active_pods: dict[str, dict[str, str]] = {}
 
@@ -402,12 +431,21 @@ class _SimulatedRemotePodman:
                 self.ready_paths[cid] = (idx, rpath)
                 proof_dir = next(Path(t.split(":", 1)[0]) for t in args if ":/proof:" in t)
                 proof = (proof_dir / "relay").read_bytes()
-                py_idx = args.index("/source/session_relay.py")
+                relay_script = "/source/t2c_relay.py" if "/source/t2c_relay.py" in args else "/source/session_relay.py"
+                self.relay_scripts[idx] = relay_script
+                py_idx = args.index(relay_script)
                 inc, gen, port = args[py_idx + 1], int(args[py_idx + 2]), int(args[py_idx + 4])
                 self.slot_proofs[idx] = (inc, gen, port, proof)
                 return cid + "\n"
             cfg_src = next(Path(t.split(":", 1)[0]) for t in args if ":/etc/opencode/opencode.json:" in t)
             self.agent_opencode_cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
+            routes_tok = next((t for t in args if ":/etc/oc-claude/routes.json:" in t), None)
+            self.agent_has_claude = routes_tok is not None
+            self.agent_claude_routes = (
+                json.loads(Path(routes_tok.split(":", 1)[0]).read_text(encoding="utf-8"))
+                if routes_tok is not None
+                else None
+            )
             self.agent_env = [args[i + 1] for i, t in enumerate(args) if t == "-e" and i + 1 < len(args)]
             return _AGENT_CID + "\n"
         if args[0] == "start":
@@ -428,8 +466,12 @@ class _SimulatedRemotePodman:
                 return str(5000 + idx) + "\n"
             if cid in self.relay_cids:
                 idx = self.relay_cids.index(cid)
-                return json.dumps([_valid_relay_inspect(_IMG_RELAY, self.seccomp_holder[0], self.relay_mcs_holder[idx])])
-            return json.dumps([_valid_agent_inspect(_IMG_AGENT, self.seccomp_holder[0], self.agent_mcs_holder[0])])
+                return json.dumps(
+                    [_valid_relay_inspect(_IMG_RELAY, self.seccomp_holder[0], self.relay_mcs_holder[idx], relay_script=self.relay_scripts[idx])]
+                )
+            return json.dumps(
+                [_valid_agent_inspect(_IMG_AGENT, self.seccomp_holder[0], self.agent_mcs_holder[0], expect_claude=self.agent_has_claude)]
+            )
         if args[0] == "rm":
             return args[-1] + "\n"
         raise AssertionError(f"Unexpected podman call: {args}")
@@ -1378,6 +1420,8 @@ class RemoteSessionTests(unittest.TestCase):
                 )
 
         err_out: list[str] = []
+        noimg_oa = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
+        noimg_cfg = ProviderConfig(instances=noimg_oa.discover_instances(), launch=LaunchDefaults(mini=False), provider_defaults={})
         with mock.patch.object(sess_mod.HardenedSshClient, "run_exec", return_value=mock.MagicMock(returncode=0, stdout=b"{}", stderr=b"")):
             rc_noimg = run_remote_session(
                 RemoteLaunchIntent(None, "dev1", "launch"),
@@ -1387,6 +1431,9 @@ class RemoteSessionTests(unittest.TestCase):
                 sandbox_root=self.sb_dir,
                 home=self.home,
                 err_write=err_out.append,
+                adapters={"openai": noimg_oa},
+                provider_config=noimg_cfg,
+                terminal=_FakeTerminal(),
                 env={"SSH_AUTH_SOCK": str(self.agent_sock)},
                 deps=sess_mod.RemoteSessionDeps(
                     ssh_keygen_bin=str(self.fake_keygen),
@@ -1887,34 +1934,1506 @@ class RemoteSessionTests(unittest.TestCase):
                     if not closed_fd:
                         os.close(fd_s)
 
-    def test_remote_launch_skips_ready_claude_profile_with_notice_and_refuses_claude_filter(self):
-        from oc_providers.catalog import LaunchRefusedError
+    def _make_claude_bundle(self, shim_bytes: bytes) -> RemoteBundle:
+        import tarfile as _tarfile
+
+        buf = io.BytesIO()
+        with _tarfile.open(fileobj=buf, mode="w:") as tf:
+            info = _tarfile.TarInfo("oc_claude/t2c_shim.py")
+            info.size = len(shim_bytes)
+            info.mode = 0o500
+            tf.addfile(info, io.BytesIO(shim_bytes))
+        return RemoteBundle(
+            bundle_hash=_BUNDLE_HASH,
+            tar_bytes=buf.getvalue(),
+            manifest_sha256=_BUNDLE_HASH,
+            build_context_hashes={},
+        )
+
+    def _make_real_claude_adapter(
+        self,
+        *,
+        work_dir: Path,
+        labels: Sequence[str] = ("work",),
+        runner_factory=None,
+        remote_authorized: bool = True,
+        authorized: bool = True,
+        allow_closed_live_route_for_testing: bool = True,
+    ):
+        from oc_claude import t2c_launch, t2c_pin, t2c_preflight, t2c_session_adapter
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
+
+        if Path("/").stat().st_uid == 65534 and not getattr(self, "_bwrap_root_patched", False):
+            import stat as _stat
+
+            self._bwrap_root_patched = True
+
+            def _userns_ancestors_trusted(resolved_dir: Path, *, uid: int) -> bool:
+                for anc in (resolved_dir, *resolved_dir.parents):
+                    st = anc.stat()
+                    if not _stat.S_ISDIR(st.st_mode):
+                        return False
+                    if anc == Path("/") and st.st_uid == 65534 and not (_stat.S_IMODE(st.st_mode) & 0o022):
+                        continue
+                    if anc == Path("/tmp") and st.st_uid in (0, 65534) and bool(st.st_mode & _stat.S_ISVTX):
+                        continue
+                    if st.st_uid not in (0, uid) or (_stat.S_IMODE(st.st_mode) & 0o022):
+                        return False
+                return True
+
+            self._stack.enter_context(
+                mock.patch.object(t2c_preflight, "_check_ancestors_trusted", side_effect=_userns_ancestors_trusted)
+            )
+
+        work_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.chmod(work_dir, 0o700)
+        cfg_root = work_dir / "cfg"
+        sbox_root = work_dir / "sbox"
+        state_parent = work_dir / "state"
+        state_root = state_parent / "claude"
+        home_dir = work_dir / "home"
+        inst_root = work_dir / f"inst-{secrets.token_hex(6)}"
+        for d in (cfg_root, sbox_root, state_parent, state_root, state_root / "holds", home_dir, inst_root):
+            d.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
+        exe = inst_root / "claude"
+        exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        exe.chmod(0o700)
+        stage0 = cfg_root / "claude-stage0.toml"
+        if authorized and remote_authorized:
+            stage0.write_text("authorized = true\nremote_authorized = true\n", encoding="ascii")
+            stage0.chmod(0o600)
+        elif authorized:
+            stage0.write_text("authorized = true\n", encoding="ascii")
+            stage0.chmod(0o600)
+        store = OrdinaryHoldStore(state_root / "holds", "claude", require_scope_key=True, sandbox_root=sbox_root)
+        skey = store.load_or_create_scope_key()
+        digest = t2c_pin.compute_tree_digest(inst_root)
+        pin = t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", digest, "claude")
+        snaps = {}
+        for lbl in labels:
+            cd = work_dir / f"ccfg-{lbl}"
+            cd.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(cd, 0o700)
+            ak = derive_keyed_account_key("claude", skey, f"acct-{lbl}".encode("ascii"))
+            snaps[lbl] = t2c_session_adapter.ClaudeProfileSnapshot(
+                label=lbl,
+                account_hold_key=ak,
+                install_root=inst_root,
+                binary_pin=pin,
+                observed_claude_version="2.1.257",
+                models=("claude-sonnet-4-6",),
+                config_dir=cd,
+            )
+        ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+            config_root=cfg_root,
+            sandbox_root=sbox_root,
+            state_root=state_root,
+            home_dir=home_dir,
+            profile_loader=lambda: dict(snaps),
+            runner_factory=runner_factory,
+            scan_credentials=False,
+            allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
+        )
+        return ad, snaps, store
+
+    def test_rc2_offline_first_stage0_disclosure_lock_order_and_prepared_grant_refusal(self):
+        from oc_claude import t2c_session_adapter
         from oc_providers.contracts import ProviderIntegrityError
-        from oc_providers.registry import UnqualifiedProviderAdapter
+        from oc_providers.ordinary_holds import OrdinaryHoldRecord
 
-        class _ReadyClaudeRequiresBudgetAdapter(_FakeProviderAdapter):
-            def __init__(self) -> None:
-                super().__init__("claude", {"work": ("Work Claude", ("claude-sonnet-4",))})
-                self.open_slot_called = False
+        # 1. _resolve_remote_adapters(None) configures ClaudeT2cSessionAdapter with placement="remote"
+        with mock.patch("oc_openai.live.make_backend", return_value=object()):
+            default_ads = sess_mod._resolve_active_adapters(None)
+        self.assertIsInstance(default_ads["claude"], t2c_session_adapter.ClaudeT2cSessionAdapter)
+        self.assertEqual(default_ads["claude"]._placement, "remote")
+        self.assertFalse(default_ads["claude"]._allow_closed_live_route_for_testing)
 
-            def open_slot(self, *args, **kwargs):
-                self.open_slot_called = True
-                if "request_budget" not in kwargs:
-                    raise ProviderIntegrityError("missing_request_budget", "request_budget required")
-                return super().open_slot(*args, **kwargs)
-
-        openai_adapter = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
-        claude_adapter = _ReadyClaudeRequiresBudgetAdapter()
-        cfg = ProviderConfig(
-            instances=openai_adapter.discover_instances() + claude_adapter.discover_instances(),
+        # 1b. With LIVE_ROUTE_OPEN = False, even BOTH `authorized = true` and `remote_authorized = true`
+        #     + a ready Claude profile MUST omit Claude quietly on unfiltered `--remote` (0 disclosure, 0 DNS/SSH)
+        #     and refuse `--remote --provider claude/work` offline (0 DNS/SSH)!
+        ad_prod_closed, _, _ = self._make_real_claude_adapter(
+            work_dir=self.root / "live-closed-remote",
+            authorized=True,
+            remote_authorized=True,
+            allow_closed_live_route_for_testing=False,
+        )
+        oa_closed = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
+        cfg_closed = ProviderConfig(
+            instances=(
+                ProviderInstanceSpec(kind="openai", label="main", enabled=True, auth_mode="subscription"),
+                ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),
+            ),
             launch=LaunchDefaults(mini=False),
             provider_defaults={},
         )
+        term_closed = _FakeTerminal()
+        active_closed = sess_mod._resolve_remote_adapters({"openai": oa_closed, "claude": ad_prod_closed})
+        plan_closed, _, _, _, routes_closed = sess_mod._plan_remote_slots(
+            intent=RemoteLaunchIntent(None, "dev1", "launch"),
+            instance="dev1",
+            config_dir=self.cfg_dir,
+            adapters=active_closed,
+            provider_config=cfg_closed,
+            terminal=term_closed,
+        )
+        self.assertEqual([i.spec.scoped_id for i in plan_closed.admitted], ["openai--main"])
+        self.assertIsNone(routes_closed)
+        self.assertFalse(any("Remote Claude custody disclosure" in line for line in term_closed.messages))
+        closed_dns = [0]
+        closed_errs: list[str] = []
+        rc_closed = run_remote_session(
+            RemoteLaunchIntent(None, "dev1", "launch", provider_filter="claude/work"),
+            script_dir=self.root,
+            config_dir=self.cfg_dir,
+            state_dir=self.state_dir,
+            sandbox_root=self.sb_dir,
+            home=self.home,
+            err_write=closed_errs.append,
+            adapters={"openai": oa_closed, "claude": ad_prod_closed},
+            provider_config=cfg_closed,
+            terminal=_FakeTerminal(),
+            deps=sess_mod.RemoteSessionDeps(
+                ip_resolver=lambda _h: (closed_dns.__setitem__(0, closed_dns[0] + 1), "10.0.0.1")[1],
+                ssh_keygen_bin=str(self.fake_keygen),
+                ssh_add_bin=str(self.fake_ssh_add),
+            ),
+        )
+        self.assertEqual(rc_closed, 1)
+        self.assertEqual(closed_dns[0], 0)
+        self.assertTrue(closed_errs)
 
-        # 1. Plain --remote with ready Claude + ready OpenAI: 1 admitted slot (openai--main), clear line, no crash.
-        rt_base = self.root / "rt-claude-skip"
+        # 2. Local-only Stage 0 (`authorized = true`, no `remote_authorized`):
+        #    - `--provider claude` / `claude/work` refused OFFLINE (0 DNS/SSH/Keeper/Podman)
+        #    - Unfiltered `--remote` silently omits Claude (0 skip notice, admits OpenAI only)
+        ad_local_only, _, _ = self._make_real_claude_adapter(
+            work_dir=self.root / "stage0-local", authorized=True, remote_authorized=False,
+        )
+        oa = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
+        cfg_both = ProviderConfig(
+            instances=(
+                ProviderInstanceSpec(kind="openai", label="main", enabled=True, auth_mode="subscription"),
+                ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),
+            ),
+            launch=LaunchDefaults(mini=False),
+            provider_defaults={},
+        )
+        dns_hits = [0]
+        for filt in ("claude", "claude/work"):
+            errs: list[str] = []
+            rc = run_remote_session(
+                RemoteLaunchIntent(None, "dev1", "launch", provider_filter=filt),
+                script_dir=self.root,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+                sandbox_root=self.sb_dir,
+                home=self.home,
+                err_write=errs.append,
+                adapters={"openai": oa, "claude": ad_local_only},
+                provider_config=cfg_both,
+                terminal=_FakeTerminal(),
+                deps=sess_mod.RemoteSessionDeps(
+                    ip_resolver=lambda _h: (dns_hits.__setitem__(0, dns_hits[0] + 1), "10.0.0.1")[1],
+                    ssh_keygen_bin=str(self.fake_keygen),
+                    ssh_add_bin=str(self.fake_ssh_add),
+                ),
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(dns_hits[0], 0)
+            self.assertTrue(errs)
+
+        # Unfiltered with local-only Stage 0 omits Claude silently and emits NO disclosure
+        term_unfilt = _FakeTerminal()
+        active_lo = sess_mod._resolve_remote_adapters({"openai": oa, "claude": ad_local_only})
+        plan_lo, _, _, _, routes_lo = sess_mod._plan_remote_slots(
+            intent=RemoteLaunchIntent(None, "dev1", "launch"),
+            instance="dev1",
+            config_dir=self.cfg_dir,
+            adapters=active_lo,
+            provider_config=cfg_both,
+            terminal=term_unfilt,
+        )
+        self.assertEqual([i.spec.scoped_id for i in plan_lo.admitted], ["openai--main"])
+        self.assertIsNone(routes_lo)
+        self.assertFalse(any("Remote Claude custody disclosure" in line for line in term_unfilt.messages))
+        self.assertFalse(any("not available in a remote sandbox" in line for line in term_unfilt.messages))
+
+        # 3. HELD Claude profile surfaces `oc-sandbox claude recover-hold work` OFFLINE (0 DNS/SSH)
+        ad_held, snaps_held, store_held = self._make_real_claude_adapter(
+            work_dir=self.root / "stage0-held", authorized=True, remote_authorized=True,
+        )
+        store_held.settle_pending_send(
+            snaps_held["work"].account_hold_key,
+            operation_id="op-held-1",
+            settlement_outcome="uncertain_charged",
+            hold_on_ambiguity=True,
+            hold_record=OrdinaryHoldRecord(
+                provider="claude",
+                account_key=snaps_held["work"].account_hold_key,
+                reason="ambiguous_send_hold",
+                created_at_unix=1,
+                launch_id="launch-1",
+                slot_live_id="slot-1",
+                operation_id="op-held-1",
+                model="claude-sonnet-4-6",
+                worst_case_input=100,
+                worst_case_output=100,
+                worst_case_units=200,
+                observed_input=None,
+                observed_output=None,
+                consecutive_missing_usage=1,
+            ),
+        )
+        errs_held: list[str] = []
+        rc_held = run_remote_session(
+            RemoteLaunchIntent(None, "dev1", "launch", provider_filter="claude/work"),
+            script_dir=self.root,
+            config_dir=self.cfg_dir,
+            state_dir=self.state_dir,
+            sandbox_root=self.sb_dir,
+            home=self.home,
+            err_write=errs_held.append,
+            adapters={"claude": ad_held},
+            provider_config=ProviderConfig(
+                instances=(ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),),
+                launch=LaunchDefaults(mini=False),
+                provider_defaults={},
+            ),
+            terminal=_FakeTerminal(),
+            deps=sess_mod.RemoteSessionDeps(
+                ip_resolver=lambda _h: (dns_hits.__setitem__(0, dns_hits[0] + 1), "10.0.0.1")[1],
+                ssh_keygen_bin=str(self.fake_keygen),
+                ssh_add_bin=str(self.fake_ssh_add),
+            ),
+        )
+        self.assertEqual(rc_held, 1)
+        self.assertEqual(dns_hits[0], 0)
+        self.assertIn("oc-sandbox claude recover-hold work", errs_held[0])
+
+        # 4. --provider openai with READY Claude emits NO disclosure & mounts zero Claude paths
+        ad_ready, _, _ = self._make_real_claude_adapter(
+            work_dir=self.root / "stage0-ready", authorized=True, remote_authorized=True,
+        )
+        term_oa = _FakeTerminal()
+        active_ready = sess_mod._resolve_remote_adapters({"openai": oa, "claude": ad_ready})
+        plan_oa, _, _, _, routes_oa = sess_mod._plan_remote_slots(
+            intent=RemoteLaunchIntent(None, "dev1", "launch", provider_filter="openai"),
+            instance="dev1",
+            config_dir=self.cfg_dir,
+            adapters=active_ready,
+            provider_config=cfg_both,
+            terminal=term_oa,
+        )
+        self.assertEqual([i.spec.scoped_id for i in plan_oa.admitted], ["openai--main"])
+        self.assertIsNone(routes_oa)
+        self.assertFalse(any("Remote Claude custody disclosure" in line for line in term_oa.messages))
+
+        # 5. Failed SSH preflight NEVER calls open_slot (0 live-slot locks acquired)
+        open_calls = [0]
+        orig_open = ad_ready.open_slot
+
+        def _counting_open(*a, **k):
+            open_calls[0] += 1
+            return orig_open(*a, **k)
+
+        ad_ready_rem = ad_ready.for_remote_placement()
+        ad_ready_rem.open_slot = _counting_open  # type: ignore[method-assign]
+        errs_pf_fail: list[str] = []
+        rc_pf_fail = run_remote_session(
+            RemoteLaunchIntent(None, "dev1", "launch", provider_filter="claude/work"),
+            script_dir=self.root,
+            config_dir=self.cfg_dir,
+            state_dir=self.state_dir,
+            sandbox_root=self.sb_dir,
+            home=self.home,
+            err_write=errs_pf_fail.append,
+            adapters={"claude": ad_ready_rem},
+            provider_config=ProviderConfig(
+                instances=(ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),),
+                launch=LaunchDefaults(mini=False),
+                provider_defaults={},
+            ),
+            terminal=_FakeTerminal(),
+            env={"SSH_AUTH_SOCK": str(self.agent_sock)},
+            deps=sess_mod.RemoteSessionDeps(
+                ip_resolver=lambda _h: "10.0.0.5",
+                ssh_keygen_bin=str(self.fake_keygen),
+                ssh_add_bin=str(self.fake_ssh_add),
+                bundle_builder=lambda _r: self.fake_bundle,
+                preflight_runner=lambda _s, _b: (_ for _ in ()).throw(PreflightError("ssh_fail", "SSH preflight failed")),
+                claude_preflight_runner=lambda *_a, **_k: None,
+            ),
+        )
+        self.assertEqual(rc_pf_fail, 1)
+        self.assertEqual(open_calls[0], 0)
+        self.assertIn("SSH preflight failed", errs_pf_fail[0])
+
+        # 6. Adapter with requires_prepared_grant=True is refused offline
+        class _PreparedAdapter(_FakeProviderAdapter):
+            requires_prepared_grant = True
+
+        prep_ad = _PreparedAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
+        errs_prep: list[str] = []
+        rc_prep = run_remote_session(
+            RemoteLaunchIntent(None, "dev1", "launch"),
+            script_dir=self.root,
+            config_dir=self.cfg_dir,
+            state_dir=self.state_dir,
+            sandbox_root=self.sb_dir,
+            home=self.home,
+            err_write=errs_prep.append,
+            adapters={"openai": prep_ad},
+            provider_config=ProviderConfig(
+                instances=prep_ad.discover_instances(), launch=LaunchDefaults(mini=False), provider_defaults={},
+            ),
+            terminal=_FakeTerminal(),
+            deps=sess_mod.RemoteSessionDeps(
+                ip_resolver=lambda _h: (dns_hits.__setitem__(0, dns_hits[0] + 1), "10.0.0.1")[1],
+                ssh_keygen_bin=str(self.fake_keygen),
+                ssh_add_bin=str(self.fake_ssh_add),
+            ),
+        )
+        self.assertEqual(rc_prep, 1)
+        self.assertEqual(dns_hits[0], 0)
+        self.assertIn("launch authority", errs_prep[0])
+
+        # 7. Invalid remote cwd refused offline; valid /sandbox and /sandbox/a/b derive cleanly
+        self.assertEqual(sess_mod._derive_remote_cwd("/sandbox"), ("", "/sandbox"))
+        self.assertEqual(sess_mod._derive_remote_cwd("/sandbox/a/b"), ("a/b", "/sandbox/a/b"))
+        for bad_cwd in ("/etc", "/sandbox/../escape"):
+            with self.assertRaises(RemoteSessionError) as err_cwd:
+                sess_mod._derive_remote_cwd(bad_cwd)
+            self.assertEqual(err_cwd.exception.code, "invalid_remote_cwd")
+
+        # 8. _remote_launch_defaults and _slot_budget_kwargs edge cases
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        plain_plan = type("P", (), {"launch": None})()
+        defaults = sess_mod._remote_launch_defaults(plain_plan)
+        bc = LaunchBudgetCoordinator(
+            max_total_requests=defaults.max_total_requests_per_launch,
+            max_total_usage_tokens=defaults.max_total_usage_tokens_per_launch,
+        )
+        item_dummy = type("I", (), {"spec": ProviderInstanceSpec(kind="openai", label="main", enabled=True, auth_mode="subscription")})()
+        with mock.patch.object(sess_mod.inspect, "signature", side_effect=ValueError("no sig")):
+            self.assertIn("request_budget", sess_mod._slot_budget_kwargs(bc, plain_plan, item_dummy, lambda: None))
+        # _configure_remote_claude_context with adapter lacking configure_launch_context is a clean no-op
+        sess_mod._configure_remote_claude_context(
+            type("P", (), {"admitted": (type("I", (), {"spec": ProviderInstanceSpec(kind="claude", label="w", enabled=True, auth_mode="subscription"), "models": ("claude-sonnet-4-6",)})(),)})(),
+            {"claude": object()},  # type: ignore[dict-item]
+            {"claude--w": "tok"},
+            derived_cwd="/sandbox",
+        )
+        # _claude_unit_paths_for_plan includes non-claude skip and ClaudeProfileSnapshot install_root/config_dir
+        mixed_plan = type(
+            "P",
+            (),
+            {
+                "admitted": (
+                    type("I", (), {"spec": ProviderInstanceSpec(kind="openai", label="m", enabled=True, auth_mode="subscription"), "handle": None})(),
+                    type("I", (), {"spec": ProviderInstanceSpec(kind="claude", label="w", enabled=True, auth_mode="subscription"), "handle": snaps_held["work"]})(),
+                    type("I", (), {"spec": ProviderInstanceSpec(kind="claude", label="x", enabled=True, auth_mode="subscription"), "handle": None})(),
+                )
+            },
+        )()
+        unit_paths = sess_mod._claude_unit_paths_for_plan(mixed_plan, script_dir=self.root)
+        self.assertIn(snaps_held["work"].install_root, unit_paths)
+        self.assertIn(snaps_held["work"].config_dir, unit_paths)
+        # _RemoteDisclosureTerminal proxies unknown attributes
+        proxy_t = sess_mod._RemoteDisclosureTerminal(_FakeTerminal(), has_claude=lambda: False)
+        self.assertEqual(proxy_t.choose("p", ["a"]), 0)
+
+        # Declined Claude exposure hold must NOT emit remote Claude custody disclosure when only OpenAI is admitted
+        from oc_providers.config import LaunchDefaults as _LD, ProviderConfig as _PC
+        from oc_providers.contracts import ExposureHoldSummary, InstancePreflight as _IP, ReadinessState as _RS
+        class _HoldDeclineTerm:
+            def __init__(self) -> None:
+                self.lines: list[str] = []
+                self.prompts: list[str] = []
+            def write(self, msg: str) -> None:
+                self.lines.append(msg)
+            def confirm(self, prompt: str) -> bool:
+                self.prompts.append(prompt)
+                return prompt.startswith("Start interactive ")
+            def choose(self, _p: str, _o) -> int:
+                return 0
+        class _StubAd:
+            def __init__(self, kind: str, models: tuple[str, ...], hold: ExposureHoldSummary | None = None) -> None:
+                self.kind = kind
+                self.uses_claude_agent_provider = (kind == "claude")
+                self._models = models
+                self._hold = hold
+            def is_qualified(self, _a: str, _p: str) -> bool:
+                return True
+            def preflight_instance(self, spec: ProviderInstanceSpec) -> _IP:
+                return _IP(
+                    spec=spec, readiness=_RS.READY, models=self._models,
+                    route_policy="full", exposure_hold=self._hold,
+                )
+            def provider_config_entry(self, preflight, *, port: int, worker_token: str, display_label: str | None = None) -> dict[str, object]:
+                lbl = display_label or preflight.spec.label
+                rows = model_row_names(preflight, lbl)
+                return {
+                    "name": expected_provider_display_name(preflight, lbl),
+                    "package": "@opencode/ai/providers/openai-compatible/responses",
+                    "settings": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": worker_token},
+                    "models": {
+                        m: {
+                            "name": rows[m],
+                            "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                            "limit": {"context": 128000, "output": 16384},
+                        }
+                        for m in preflight.models
+                    },
+                }
+        hold_cfg = _PC(
+            instances=(
+                ProviderInstanceSpec(kind="openai", label="main", enabled=True, auth_mode="subscription"),
+                ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),
+            ),
+            provider_defaults={"openai": "main", "claude": "work"},
+            launch=_LD(),
+        )
+        hold_term = _HoldDeclineTerm()
+        hold_plan, _hp, _ht, _hoc, hold_routes = sess_mod._plan_remote_slots(
+            intent=RemoteLaunchIntent(remote_name=None, instance="inst-hold", action="launch"),
+            instance="inst-hold",
+            config_dir=self.root,
+            adapters={
+                "openai": _StubAd("openai", ("gpt-5.4",)),
+                "claude": _StubAd(
+                    "claude",
+                    ("claude-sonnet-4-6",),
+                    hold=ExposureHoldSummary(scope_id="claude--work", file_count=1, unsettled_count=1, digest="a" * 64),
+                ),
+            },
+            provider_config=hold_cfg,
+            terminal=hold_term,
+        )
+        self.assertEqual([i.spec.scoped_id for i in hold_plan.admitted], ["openai--main"])
+        self.assertIsNone(hold_routes)
+        self.assertTrue(any(p.startswith("Start interactive ") for p in hold_term.prompts))
+        self.assertFalse(any("Remote Claude custody disclosure" in line for line in hold_term.lines))
+
+    def test_rc2_workstation_claude_preflight_host_and_devbox_hermetic(self):
+        pf_root = self.root / "ws-pf"
+        pf_root.mkdir(mode=0o700)
+        sbox = pf_root / "sbox"
+        sbox.mkdir(mode=0o700)
+        host_bin = pf_root / "host-bin"
+        host_bin.mkdir(mode=0o700)
+        for name in ("bwrap", "python3"):
+            p = host_bin / name
+            p.write_text("#!/bin/sh\n", encoding="ascii")
+            p.chmod(0o755)
+        shared_file = pf_root / "bridge.py"
+        shared_file.write_text("# bridge\n", encoding="ascii")
+        no_run_host = pf_root / "no-run-host"
+        ok_proc = subprocess.CompletedProcess(["systemctl"], 0, stdout=b"Version=257\n", stderr=b"")
+        ok_env = lambda: {"XDG_RUNTIME_DIR": "/run/user/1000", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
+
+        # 1. Native host happy path
+        sess_mod.verify_workstation_claude_preflight(
+            [shared_file],
+            sandbox_root=sbox,
+            bus_env_fn=ok_env,
+            run_cmd=lambda *_a, **_k: ok_proc,
+            run_host_root=no_run_host,
+            host_bin_dir=host_bin,
+        )
+
+        # 2. Systemd bus failures (bus_env raises, non-zero exit, missing Version=)
+        with self.assertRaises(RemoteSessionError) as e_bus1:
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file], sandbox_root=sbox,
+                bus_env_fn=lambda: (_ for _ in ()).throw(ValueError("bad_runtime")),
+                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
+            )
+        self.assertEqual(e_bus1.exception.code, "claude_systemd_bus_unavailable")
+        with self.assertRaises(RemoteSessionError) as e_bus2:
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: subprocess.CompletedProcess(["systemctl"], 1, stdout=b"", stderr=b"err"),
+                run_host_root=no_run_host, host_bin_dir=host_bin,
+            )
+        self.assertEqual(e_bus2.exception.code, "claude_systemd_bus_unavailable")
+
+        # 3. Missing or non-executable host binaries
+        (host_bin / "bwrap").chmod(0o644)
+        with self.assertRaises(RemoteSessionError) as e_bin1:
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
+            )
+        self.assertEqual(e_bin1.exception.code, "claude_host_binary_missing")
+        (host_bin / "bwrap").unlink()
+        with self.assertRaises(RemoteSessionError) as e_bin2:
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
+            )
+        self.assertEqual(e_bin2.exception.code, "claude_host_binary_missing")
+        (host_bin / "bwrap").write_text("#!/bin/sh\n", encoding="ascii")
+        (host_bin / "bwrap").chmod(0o755)
+
+        # 4. Path custody checks: relative, symlink, missing, inside sandbox, unopenable
+        for bad_p, exp_code in (
+            (Path("relative/path"), "claude_path_not_host_shared"),
+            (pf_root / "missing-file", "claude_path_not_host_shared"),
+            (sbox / "inside.py", "claude_path_inside_sandbox"),
+        ):
+            if exp_code == "claude_path_inside_sandbox":
+                bad_p.write_text("x", encoding="ascii")
+            with self.assertRaises(RemoteSessionError) as e_p:
+                sess_mod.verify_workstation_claude_preflight(
+                    [bad_p], sandbox_root=sbox, bus_env_fn=ok_env,
+                    run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
+                )
+            self.assertEqual(e_p.exception.code, exp_code)
+        with mock.patch.object(sess_mod, "_open_path_nofollow_stat", return_value=None):
+            with self.assertRaises(RemoteSessionError) as e_stat:
+                sess_mod.verify_workstation_claude_preflight(
+                    [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                    run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
+                )
+            self.assertEqual(e_stat.exception.code, "claude_path_not_host_shared")
+        self.assertIsNone(sess_mod._open_path_nofollow_stat(pf_root / "does-not-exist"))
+
+        # 5. Devbox / container mode (/run/host real dir): canonical (st_dev, st_ino) + mountinfo provenance
+        run_host = pf_root / "run-host"
+        (run_host / "usr" / "bin").mkdir(parents=True, mode=0o700)
+        for name in ("bwrap", "python3"):
+            hb = run_host / "usr" / "bin" / name
+            hb.write_text("#!/bin/sh\n", encoding="ascii")
+            hb.chmod(0o755)
+        twin = run_host / shared_file.resolve().relative_to("/")
+        twin.parent.mkdir(parents=True, mode=0o700)
+        os.link(shared_file, twin)  # exact same (st_dev, st_ino) as host-shared file!
+        mi = pf_root / "mountinfo"
+        resolved_parent = str(shared_file.resolve().parent)
+        mi.write_text(
+            "badline_no_sep\n"
+            "1 2 3 - ext4 /dev/null rw\n"
+            "1 0 0:1 / / rw - overlay overlay rw\n"
+            f"2 1 0:2 / {resolved_parent} rw - btrfs /dev/sda rw\n"
+            "3 1 0:3 / /mnt/with\\040space rw - ext4 /dev/sdb rw\n",
+            encoding="utf-8",
+        )
+        # Happy devbox path (matching (st_dev, st_ino) + non-overlay mount)
+        sess_mod.verify_workstation_claude_preflight(
+            [shared_file],
+            sandbox_root=sbox,
+            bus_env_fn=ok_env,
+            run_cmd=lambda *_a, **_k: ok_proc,
+            run_host_root=run_host,
+            mountinfo_path=mi,
+        )
+        # Unmatched mountinfo returns None cleanly
+        self.assertIsNone(sess_mod._mount_fstype_for(Path("/unmatched/x"), (("/other", "btrfs"),)))
+        # Missing mountinfo fails closed
+        with self.assertRaises(RemoteSessionError) as e_mi:
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=pf_root / "no-mi",
+            )
+        self.assertEqual(e_mi.exception.code, "claude_path_not_host_shared")
+        # Container-private overlay mount fails closed
+        mi_ov = pf_root / "mountinfo-ov"
+        mi_ov.write_text("1 0 0:1 / / rw - overlay overlay rw\n", encoding="utf-8")
+        with self.assertRaises(RemoteSessionError) as e_ov:
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi_ov,
+            )
+        self.assertEqual(e_ov.exception.code, "claude_path_not_host_shared")
+        # Identical mountpoint over-mount uses the latest (active) entry, not earlier shadowed entry
+        mi_overmount = pf_root / "mountinfo-overmount"
+        mi_overmount.write_text(
+            "1 0 0:1 / / rw - ext4 /dev/sda rw\n"
+            f"2 1 0:2 / {resolved_parent} rw - btrfs /dev/sda rw\n"
+            f"3 2 0:3 / {resolved_parent} rw - overlay overlay rw\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(RemoteSessionError) as e_over:
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi_overmount,
+            )
+        self.assertEqual(e_over.exception.code, "claude_path_not_host_shared")
+        # Different inode at /run/host twin fails closed
+        twin.unlink()
+        twin.write_text("# different inode\n", encoding="ascii")
+        with self.assertRaises(RemoteSessionError) as e_ino:
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi,
+            )
+        self.assertEqual(e_ino.exception.code, "claude_path_not_host_shared")
+        # Symlink at /run/host twin fails closed
+        twin.unlink()
+        twin.symlink_to(shared_file)
+        with self.assertRaises(RemoteSessionError) as e_tsym:
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi,
+            )
+        self.assertEqual(e_tsym.exception.code, "claude_path_not_host_shared")
+
+    def test_rc2_phase_a_cmd_phase_c_claude_mounts_env_attestation_and_bundle_shim(self):
+        import hashlib as _hashlib
+        import tarfile as _tarfile
+
+        # Phase A relay_kinds + Config.Cmd verification
+        ok_http = _valid_relay_inspect(_IMG_RELAY, "/s", "s0:c1,c2", relay_script="/source/session_relay.py")
+        ok_t2c = _valid_relay_inspect(_IMG_RELAY, "/s", "s0:c3,c4", relay_script="/source/t2c_relay.py")
+        # Phase A without relay_kinds (optional backwards-compatible path) + with relay_kinds
+        verify_relays_prestart(
+            {"pod": {"InfraConfig": {"PortBindings": {}}}, "relays": [{"index": 0, "inspect": ok_http}]},
+            relay_image_id=_IMG_RELAY,
+            seccomp_path="/s",
+            relay_mcs_levels=["s0:c1,c2"],
+        )
+        verify_relays_prestart(
+            {"pod": {"InfraConfig": {"PortBindings": {}}}, "relays": [{"index": 0, "inspect": ok_http}, {"index": 1, "inspect": ok_t2c}]},
+            relay_image_id=_IMG_RELAY,
+            seccomp_path="/s",
+            relay_mcs_levels=["s0:c1,c2", "s0:c3,c4"],
+            relay_kinds=["http", "claude_t2c"],
+        )
+        # Wrong relay_kinds count
+        with self.assertRaises(RemoteSessionError):
+            verify_relays_prestart(
+                {"pod": {"InfraConfig": {"PortBindings": {}}}, "relays": [{"index": 0, "inspect": ok_http}]},
+                relay_image_id=_IMG_RELAY, seccomp_path="/s", relay_mcs_levels=["s0:c1,c2"], relay_kinds=["http", "claude_t2c"],
+            )
+        # Wrong script for kind (session_relay.py on claude_t2c, t2c_relay.py on http, -I instead of -B)
+        for bad_insp, bad_kind in (
+            (ok_http, "claude_t2c"),
+            (ok_t2c, "http"),
+            ({**ok_t2c, "Config": {"User": "0:0", "Cmd": ["python3", "-I", "/source/t2c_relay.py"]}}, "claude_t2c"),
+        ):
+            with self.assertRaises(RemoteSessionError):
+                verify_relays_prestart(
+                    {"pod": {"InfraConfig": {"PortBindings": {}}}, "relays": [{"index": 0, "inspect": bad_insp}]},
+                    relay_image_id=_IMG_RELAY, seccomp_path="/s", relay_mcs_levels=["s0:c1,c2"], relay_kinds=[bad_kind],
+                )
+
+        # Phase C expect_claude=False rejects OPENCODE_CLAUDE_PATH, bad OPENCODE_* overrides, and duplicate/malformed env
+        for bad_non_claude_env in (
+            ("OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",),
+            ("OPENCODE_DISABLE_CLAUDE_CODE=false",),
+            ("OPENCODE_CONFIG=/etc/opencode/opencode.json",),  # duplicate OPENCODE_CONFIG
+            ("MALFORMED_NO_EQUALS",),
+        ):
+            with self.assertRaises(RemoteSessionError):
+                verify_agent_inspection(
+                    {"agent_inspect": _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", env_extra=bad_non_claude_env)},
+                    agent_image_id=_IMG_AGENT, seccomp_path="/s", agent_mcs_level="s0:c1,c2", expect_claude=False,
+                )
+        # Phase C expect_claude=True rejects duplicate/conflicting Claude and OPENCODE_* env entries
+        for dup_env in (
+            ("OPENCODE_CLAUDE_PATH=/sandbox/evil-shim",),
+            ("OPENCODE_DISABLE_CLAUDE_CODE=false",),
+            ("CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",),
+            ("OPENCODE_CONFIG_PROJECT_DISABLE=false",),
+        ):
+            with self.assertRaises(RemoteSessionError):
+                verify_agent_inspection(
+                    {
+                        "agent_inspect": _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", expect_claude=True, env_extra=dup_env),
+                        "claude_empty_config_empty": True,
+                        "claude_shim_sha256": _hashlib.sha256(b"#!/usr/bin/env python3\nprint('shim')\n").hexdigest(),
+                        "claude_mount_labels": {
+                            "/run/oc-claude/shim": "system_u:object_r:container_file_t:s0:c1,c2",
+                            "/etc/oc-claude/routes.json": "system_u:object_r:container_file_t:s0:c1,c2",
+                            "/run/oc-claude/empty-config": "system_u:object_r:container_file_t:s0:c1,c2",
+                        },
+                    },
+                    agent_image_id=_IMG_AGENT, seccomp_path="/s", agent_mcs_level="s0:c1,c2",
+                    expect_claude=True, expected_shim_sha256=_hashlib.sha256(b"#!/usr/bin/env python3\nprint('shim')\n").hexdigest(),
+                )
+
+        # Phase C expect_claude=True happy path & negative controls
+        shim_bytes = b"#!/usr/bin/env python3\nprint('shim')\n"
+        shim_sha = _hashlib.sha256(shim_bytes).hexdigest()
+        lbl = "system_u:object_r:container_file_t:s0:c1,c2"
+        good_reply = {
+            "agent_inspect": _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", expect_claude=True),
+            "claude_empty_config_empty": True,
+            "claude_shim_sha256": shim_sha,
+            "claude_mount_labels": {
+                "/run/oc-claude/shim": lbl,
+                "/etc/oc-claude/routes.json": lbl,
+                "/run/oc-claude/empty-config": lbl,
+            },
+        }
+        verify_agent_inspection(
+            good_reply,
+            agent_image_id=_IMG_AGENT,
+            seccomp_path="/s",
+            agent_mcs_level="s0:c1,c2",
+            expect_claude=True,
+            expected_shim_sha256=shim_sha,
+            relay_mcs_levels=(),
+        )
+        verify_agent_inspection(
+            good_reply,
+            agent_image_id=_IMG_AGENT,
+            seccomp_path="/s",
+            agent_mcs_level="s0:c1,c2",
+            expect_claude=True,
+            expected_shim_sha256=shim_sha,
+            relay_mcs_levels=["s0:c3,c4"],
+        )
+        # Reject noexec on shim, forbidden CLAUDE_API_KEY, non-empty empty-config, bad sha, missing/bad labels, MCS collision
+        bad_shim_noexec = _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", expect_claude=True)
+        for m in bad_shim_noexec["Mounts"]:  # type: ignore[union-attr]
+            if m["Destination"] == "/run/oc-claude/shim":
+                m["Options"].append("noexec")
+        for bad_rep, bad_relays in (
+            ({**good_reply, "agent_inspect": bad_shim_noexec}, ["s0:c3,c4"]),
+            ({**good_reply, "agent_inspect": _valid_agent_inspect(_IMG_AGENT, "/s", "s0:c1,c2", expect_claude=True, env_extra=("CLAUDE_API_KEY=sk",))}, ["s0:c3,c4"]),
+            ({**good_reply, "claude_empty_config_empty": False}, ["s0:c3,c4"]),
+            ({**good_reply, "claude_shim_sha256": "0" * 64}, ["s0:c3,c4"]),
+            ({**good_reply, "claude_mount_labels": {"/run/oc-claude/shim": lbl}}, ["s0:c3,c4"]),
+            ({**good_reply, "claude_mount_labels": {**good_reply["claude_mount_labels"], "/run/oc-claude/shim": "bad"}}, ["s0:c3,c4"]),  # type: ignore[dict-item]
+            (good_reply, ["s0:c1,c2"]),
+        ):
+            with self.assertRaises(RemoteSessionError):
+                verify_agent_inspection(
+                    bad_rep,
+                    agent_image_id=_IMG_AGENT,
+                    seccomp_path="/s",
+                    agent_mcs_level="s0:c1,c2",
+                    expect_claude=True,
+                    expected_shim_sha256=shim_sha,
+                    relay_mcs_levels=bad_relays,
+                )
+
+        # _bundle_claude_shim_sha256 valid + error branches
+        good_b = self._make_claude_bundle(shim_bytes)
+        self.assertEqual(sess_mod._bundle_claude_shim_sha256(good_b), shim_sha)
+        with self.assertRaises(RemoteSessionError):
+            sess_mod._bundle_claude_shim_sha256(self.fake_bundle)
+        dir_buf = io.BytesIO()
+        with _tarfile.open(fileobj=dir_buf, mode="w:") as tf:
+            di = _tarfile.TarInfo("oc_claude/t2c_shim.py")
+            di.type = _tarfile.DIRTYPE
+            tf.addfile(di)
+        dir_b = RemoteBundle(_BUNDLE_HASH, dir_buf.getvalue(), _BUNDLE_HASH, {})
+        with self.assertRaises(RemoteSessionError):
+            sess_mod._bundle_claude_shim_sha256(dir_b)
+
+        # Clean outbound push scan succeeds; _slot_budget_kwargs skips request_budget for non-Claude open_fn without it
+        clean_push = self.root / "clean-push"
+        clean_push.mkdir(mode=0o700)
+        sess_mod._scan_outbound_push_for_claude(clean_push, rel_cwd="")
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        fake_item = mock.MagicMock()
+        fake_item.spec.kind = "openai"
+        self.assertEqual(
+            sess_mod._slot_budget_kwargs(LaunchBudgetCoordinator(), mock.MagicMock(), fake_item, lambda _i: None),
+            {},
+        )
+
+    def test_rc2_three_provider_e2e_claude_tools_on_off_disclosure_budget_and_multi_claude(self):
+        import struct as _struct
+        from oc_claude import t2c_relay as _t2c_relay_mod, t2c_session_adapter
+        from oc_remote.worker import UnixSocketBridge, bind_mcs_unix_listener, grant_record_bytes
+
+        repo_root = Path(__file__).resolve().parents[1]
+        relay_src = (repo_root / "oc_claude" / "t2c_relay.py").read_bytes()
+        managed_src = (repo_root / "oc_openai" / "managed" / "relay.py").read_bytes()
+        shim_src = (repo_root / "oc_claude" / "t2c_shim.py").read_bytes()
+        bundle_with_shim = self._make_claude_bundle(shim_src)
+
+        fake_claude_script = self.root / "fake_claude_tool.py"
+        fake_claude_script.write_text(
+            "\n".join(
+                (
+                    "import json, os, sys, time",
+                    "model = 'claude-sonnet-4-6'",
+                    "holder_sid = ''",
+                    "for arg in sys.argv[1:]:",
+                    "    if arg.startswith('--model='):",
+                    "        model = arg.split('=', 1)[1]",
+                    "    elif arg.startswith('--session-id='):",
+                    "        holder_sid = arg.split('=', 1)[1]",
+                    "def send(obj):",
+                    "    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\\n')",
+                    "    sys.stdout.flush()",
+                    "has_mcp = False",
+                    "for raw in sys.stdin:",
+                    "    line = raw.strip()",
+                    "    if not line:",
+                    "        continue",
+                    "    msg = json.loads(line)",
+                    "    mtype = msg.get('type')",
+                    "    if mtype == 'control_request':",
+                    "        req = msg['request']",
+                    "        rid = msg['request_id']",
+                    "        if req.get('subtype') == 'initialize':",
+                    "            send({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','tokenSource':'oauth'},'claude_code_version':'2.1.257'}}})",
+                    "            has_mcp = 'sdkMcpServers' in req",
+                    "            if has_mcp:",
+                    "                send({'type':'control_request','request_id':'tl_req','request':{'subtype':'mcp_message','server_name':'opencode','message':{'jsonrpc':'2.0','id':1,'method':'tools/list'}}})",
+                    "            else:",
+                    "                send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':holder_sid,'cwd':'/sandbox','tools':[],'mcp_servers':[],'model':model,'permissionMode':'dontAsk','slash_commands':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'})",
+                    "    elif mtype == 'control_response':",
+                    "        resp = msg['response']",
+                    "        rid = resp['request_id']",
+                    "        if rid == 'tl_req':",
+                    "            send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':holder_sid,'cwd':'/sandbox','tools':['mcp__opencode__read'],'mcp_servers':[{'name':'opencode','status':'connected'}],'model':model,'permissionMode':'dontAsk','slash_commands':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'})",
+                    "        elif rid == 'tc_req':",
+                    "            out_txt = resp['response']['mcp_response']['result']['content'][0]['text']",
+                    "            send({'type':'assistant','session_id':holder_sid,'message':{'id':'msg_2','role':'assistant','model':model,'content':[{'type':'text','text':f'tool_roundtrip_ok:{out_txt}'}],'usage':{'input_tokens':12,'output_tokens':6}}})",
+                    "            send({'type':'result','subtype':'success','is_error':False,'result':f'tool_roundtrip_ok:{out_txt}','session_id':holder_sid,'stop_reason':'end_turn','usage':{'input_tokens':20,'output_tokens':10}})",
+                    "    elif mtype == 'user':",
+                    "        txt = msg['message']['content'][0]['text']",
+                    "        if txt.startswith('HANG:'):",
+                    "            marker = txt.split(':', 1)[1]",
+                    "            with open(marker, 'w', encoding='utf-8') as mf:",
+                    "                mf.write('started')",
+                    "            time.sleep(30)",
+                    "            break",
+                    "        if has_mcp:",
+                    "            send({'type':'assistant','session_id':holder_sid,'message':{'id':'msg_1','role':'assistant','model':model,'content':[{'type':'tool_use','id':'tu_1','name':'mcp__opencode__read','input':{'path':'/sandbox/README.md'}}],'usage':{'input_tokens':8,'output_tokens':4}}})",
+                    "            send({'type':'control_request','request_id':'tc_req','request':{'subtype':'mcp_message','server_name':'opencode','message':{'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'read','arguments':{'path':'/sandbox/README.md'},'_meta':{'claudecode/toolUseId':'tu_1','progressToken':2}}}}})",
+                    "        else:",
+                    "            send({'type':'assistant','session_id':holder_sid,'message':{'id':'msg_plain','role':'assistant','model':model,'content':[{'type':'text','text':'plain_text_ok'}],'usage':{'input_tokens':10,'output_tokens':5}}})",
+                    "            send({'type':'result','subtype':'success','is_error':False,'result':'plain_text_ok','session_id':holder_sid,'stop_reason':'end_turn','usage':{'input_tokens':10,'output_tokens':5}})",
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        spawned_procs: list[subprocess.Popen[bytes]] = []
+        observed_cwds: list[str] = []
+
+        def _fake_runner(*, snapshot, entrypoint, holder_argv, holder_env, derived_cwd, private_root):
+            del snapshot, entrypoint, private_root
+            observed_cwds.append(derived_cwd)
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(fake_claude_script), *holder_argv[1:]],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=dict(holder_env),
+            )
+            spawned_procs.append(proc)
+
+            def _kill() -> None:
+                if proc.poll() is None and type(proc.pid) is int and proc.pid > 1:
+                    with contextlib.suppress(ProcessLookupError):
+                        _REAL_OS_KILL(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=3.0)
+
+            return t2c_session_adapter.SpawnedClaudeProcess(proc=proc, kill_fn=_kill)
+
+        for tools_mode in ("on", "off"):
+            work_d = self.root / f"e2e-tools-{tools_mode}"
+            ad_claude, _, _ = self._make_real_claude_adapter(
+                work_dir=work_d, labels=("work",), runner_factory=_fake_runner,
+            )
+            oa = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
+            gg = _FakeProviderAdapter("google", {"res": ("Research Gemini", ("gemini-2.5-pro",))})
+            cfg = ProviderConfig(
+                instances=(
+                    ProviderInstanceSpec(kind="openai", label="main", enabled=True, auth_mode="subscription"),
+                    ProviderInstanceSpec(kind="google", label="res", enabled=True, auth_mode="subscription"),
+                    ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools=tools_mode),
+                ),
+                launch=LaunchDefaults(mini=False),
+                provider_defaults={},
+            )
+            rt_base = work_d / "rt"
+            rt_base.mkdir(mode=0o700)
+            work_root = work_d / "work"
+            work_root.mkdir(mode=0o700)
+            seccomp_holder = [""]
+            relay_mcs_holder: list[str] = []
+            agent_mcs_holder = [""]
+            sim_pm = _SimulatedRemotePodman(
+                seccomp_path_holder=seccomp_holder,
+                relay_mcs_holder=relay_mcs_holder,
+                agent_mcs_holder=agent_mcs_holder,
+            )
+            sup = RemoteSessionSupervisor(
+                work_root=work_root,
+                relay_source_files={
+                    "session_relay.py": b"#h\n",
+                    "relay.py": managed_src,
+                    "t2c_relay.py": relay_src,
+                    "t2c_shim.py": shim_src,
+                },
+                podman_run=sim_pm,
+                set_sock_con=lambda _c: None,
+                seccomp_builder=lambda p: (seccomp_holder.__setitem__(0, str(p)), derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp))[1],
+                read_xattr=lambda p: f"system_u:object_r:container_file_t:{agent_mcs_holder[0] if p.parent.name == 'agent-claude' else relay_mcs_holder[int(p.parent.name[1:])]}",
+                read_proc_label=lambda pid: f"system_u:system_r:container_t:{relay_mcs_holder[pid - 5000]}",
+                runtime_root_resolver=lambda: rt_base,
+                tunnel_wait_s=1.0,
+                ready_wait_s=1.0,
+            )
+            orig_prep = sup.op_prepare_session
+
+            def _cap_prep(params: Mapping[str, object], _orig=orig_prep) -> dict[str, object]:
+                res = _orig(params)
+                agent_mcs_holder[0] = str(res["agent_mcs_level"])
+                relay_mcs_holder[:] = [str(m) for m in res["relay_mcs_levels"]]  # type: ignore[union-attr]
+                return res
+
+            sup.op_prepare_session = _cap_prep  # type: ignore[method-assign]
+            tunnel_bridges: list[UnixSocketBridge] = []
+            claude_slot_local_sock: list[str] = []
+
+            def _fake_tunnel(_self, forwards, **_kw):
+                for remote_sock, local_sock in forwards:
+                    rs = Path(remote_sock)
+                    rs.parent.mkdir(parents=True, exist_ok=True)
+                    lsn = bind_mcs_unix_listener(rs, "s0:c1,c2", set_sock_con=lambda _c: None, backlog=12)
+                    br = UnixSocketBridge(lsn, Path(local_sock), max_conns=12)
+                    br.start()
+                    tunnel_bridges.append(br)
+                    claude_slot_local_sock.append(local_sock)
+                tproc = mock.MagicMock(pid=999931)
+                tproc.poll.return_value = None
+                return tproc
+
+            tool_outcome: list[dict[str, object]] = []
+
+            def _fake_attach(*_a, **_k):
+                # Simulate remote agent running real t2c_shim.py through real t2c_relay.py -> UnixSocketBridge -> SSH -> ClaudeT2cBroker!
+                claude_slot = next(s for s in sup.slots if s.relay_kind == "claude_t2c")
+                routes_path = sup.session_dir / "agent-claude" / "routes.json"  # type: ignore[operator]
+                routes_obj = json.loads(routes_path.read_text(encoding="utf-8"))
+                opaque_model = next(iter(routes_obj["models"]))
+                # Pick a free local port for the real t2c_relay.py process
+                free_port = 8414
+                for cand in range(8416, 8400, -1):
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        try:
+                            probe.bind(("127.0.0.1", cand))
+                            free_port = cand
+                            break
+                        except OSError:
+                            continue
+                shim_routes = work_d / "agent-routes.json"
+                shim_routes.write_text(
+                    json.dumps(
+                        {
+                            "models": {opaque_model: {"port": free_port, "worker_token": routes_obj["models"][opaque_model]["worker_token"]}},
+                            "default_route": {"port": free_port, "worker_token": routes_obj["models"][opaque_model]["worker_token"]},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                fake_attr = work_d / "relay_attr"
+                fake_attr.write_bytes(b"system_u:system_r:container_t:s0:c10,c20\x00")
+                rproc = subprocess.Popen(
+                    [
+                        sys.executable, "-B", "-c",
+                        "\n".join(
+                            (
+                                "import pathlib, sys",
+                                "sys.path.insert(0, sys.argv[1])",
+                                "import t2c_relay",
+                                "raise SystemExit(t2c_relay.main(",
+                                "    ['t2c_relay.py', sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]],",
+                                "    grant_dir=pathlib.Path(sys.argv[6]),",
+                                "    proof_path=pathlib.Path(sys.argv[7]),",
+                                "    provider_socket=sys.argv[8],",
+                                "    attr_path=pathlib.Path(sys.argv[9]),",
+                                "))",
+                            )
+                        ),
+                        str(claude_slot.slot_dir / "source"),
+                        claude_slot.incarnation,
+                        str(claude_slot.generation),
+                        str(time.monotonic_ns() + 30_000_000_000),
+                        str(free_port),
+                        str(claude_slot.slot_dir / "grant"),
+                        str(claude_slot.slot_dir / "proof" / "relay"),
+                        str(claude_slot.slot_dir / "p" / "provider.sock"),
+                        str(fake_attr),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                try:
+                    deadline = time.monotonic() + 3.0
+                    ready = False
+                    while time.monotonic() < deadline:
+                        if rproc.poll() is not None:
+                            raise AssertionError(
+                                f"t2c_relay exited early rc={rproc.returncode} stderr={rproc.stderr.read() if rproc.stderr else b''!r}"
+                            )
+                        try:
+                            with socket.create_connection(("127.0.0.1", free_port), timeout=0.05):
+                                ready = True
+                                break
+                        except OSError:
+                            time.sleep(0.02)
+                    if not ready:
+                        raise AssertionError(
+                            f"t2c_relay did not bind port {free_port}: stderr={rproc.stderr.read() if rproc.stderr else b''!r}"
+                        )
+                    from oc_claude import t2c_launch as _t2c_launch
+
+                    def _run_remote_shim(init_req: dict[str, object], prompt_text: str) -> list[dict[str, object]]:
+                        sp = subprocess.Popen(
+                            [
+                                sys.executable, "-B", "-c",
+                                "\n".join(
+                                    (
+                                        "import importlib.machinery, importlib.util, json, sys",
+                                        "loader = importlib.machinery.SourceFileLoader('t2c_shim', sys.argv[1])",
+                                        "spec = importlib.util.spec_from_loader('t2c_shim', loader)",
+                                        "mod = importlib.util.module_from_spec(spec)",
+                                        "loader.exec_module(mod)",
+                                        "raise SystemExit(mod.run_shim(",
+                                        "    json.loads(sys.argv[2]),",
+                                        "    env=json.loads(sys.argv[3]),",
+                                        "    cwd='/sandbox',",
+                                        "    routes_path=sys.argv[4],",
+                                        "))",
+                                    )
+                                ),
+                                str(sup.session_dir / "agent-claude" / "shim"),  # type: ignore[operator]
+                                json.dumps(
+                                    [
+                                        "/run/oc-claude/shim",
+                                        "--output-format", "stream-json",
+                                        "--verbose",
+                                        "--input-format", "stream-json",
+                                        "--thinking=adaptive",
+                                        "--thinking-display=summarized",
+                                        f"--model={opaque_model}",
+                                        "--allowedTools=mcp__opencode__*",
+                                        "--tools=",
+                                        "--setting-sources=",
+                                        "--strict-mcp-config",
+                                        "--permission-mode=dontAsk",
+                                        "--no-session-persistence",
+                                        "--settings", '{"disableAllHooks":true}',
+                                    ]
+                                ),
+                                json.dumps(
+                                    {
+                                        **_t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                                        "CLAUDE_CONFIG_DIR": _t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                                    }
+                                ),
+                                str(shim_routes),
+                            ],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                        )
+                        frames: list[dict[str, object]] = []
+                        try:
+                            assert sp.stdin is not None and sp.stdout is not None
+                            sp.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
+                            sp.stdin.flush()
+                            for raw in sp.stdout:
+                                frame = json.loads(raw.decode("utf-8"))
+                                frames.append(frame)
+                                ftype = frame.get("type")
+                                if ftype == "control_request":
+                                    req = frame["request"]
+                                    rid = frame["request_id"]
+                                    if req.get("subtype") == "mcp_message":
+                                        meth = req["message"]["method"]
+                                        if meth == "tools/list":
+                                            sp.stdin.write((json.dumps({
+                                                "type": "control_response",
+                                                "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {
+                                                    "jsonrpc": "2.0", "id": 1,
+                                                    "result": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                                                }}},
+                                            }) + "\n").encode("utf-8"))
+                                            sp.stdin.flush()
+                                        elif meth == "tools/call":
+                                            sp.stdin.write((json.dumps({
+                                                "type": "control_response",
+                                                "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {
+                                                    "jsonrpc": "2.0", "id": 2,
+                                                    "result": {"content": [{"type": "text", "text": "hello"}], "isError": False},
+                                                }}},
+                                            }) + "\n").encode("utf-8"))
+                                            sp.stdin.flush()
+                                elif ftype == "system" and frame.get("subtype") == "init":
+                                    sp.stdin.write((json.dumps({
+                                        "type": "user",
+                                        "uuid": "22222222-2222-4222-8222-222222222222",
+                                        "parent_tool_use_id": None,
+                                        "client_composed": True,
+                                        "message": {"role": "user", "content": [{"type": "text", "text": prompt_text}]},
+                                    }) + "\n").encode("utf-8"))
+                                    sp.stdin.flush()
+                                elif ftype in ("result", "holder_error"):
+                                    break
+                            sp.stdin.close()
+                            sp.wait(timeout=5.0)
+                        finally:
+                            if sp.poll() is None and type(sp.pid) is int and sp.pid > 1:
+                                with contextlib.suppress(ProcessLookupError):
+                                    _REAL_OS_KILL(sp.pid, signal.SIGKILL)
+                                sp.wait(timeout=3.0)
+                            for s in (sp.stdin, sp.stdout, sp.stderr):
+                                if s is not None:
+                                    s.close()
+                        return frames
+
+                    mcp_init = {
+                        "type": "control_request",
+                        "request_id": "init1",
+                        "request": {
+                            "subtype": "initialize",
+                            "appendSystemPrompt": "workspace rules",
+                            "systemPromptSnapshot": False,
+                            "skills": [],
+                            "sdkMcpServers": ["opencode"],
+                            "sdkMcpServerManifests": {
+                                "opencode": {
+                                    "initializeResult": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode", "version": "1.0.0"}},
+                                    "toolsListResult": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                                }
+                            },
+                            "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                        },
+                    }
+                    plain_init = {
+                        "type": "control_request",
+                        "request_id": "init2",
+                        "request": {
+                            "subtype": "initialize",
+                            "appendSystemPrompt": "workspace rules",
+                            "systemPromptSnapshot": False,
+                            "skills": [],
+                            "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                        },
+                    }
+                    if tools_mode == "on":
+                        tool_outcome.append({"frames": _run_remote_shim(mcp_init, "read README")})
+                    else:
+                        tool_outcome.append({
+                            "mcp_frames": _run_remote_shim(mcp_init, "read README"),
+                            "plain_frames": _run_remote_shim(plain_init, "plain hi"),
+                        })
+                finally:
+                    if rproc.poll() is None and type(rproc.pid) is int and rproc.pid > 1:
+                        with contextlib.suppress(ProcessLookupError):
+                            _REAL_OS_KILL(rproc.pid, signal.SIGKILL)
+                        rproc.wait(timeout=3.0)
+                    for s in (rproc.stdout, rproc.stderr):
+                        if s is not None:
+                            s.close()
+                ap = mock.MagicMock(pid=999932)
+                ap.poll.side_effect = [0]
+                return ap
+
+            disclosure_order: list[str] = []
+
+            class _OrderTerminal(_FakeTerminal):
+                def write(self, message: str) -> None:
+                    super().write(message)
+                    if "Remote Claude custody disclosure" in message:
+                        disclosure_order.append("disclosure")
+
+                def confirm(self, prompt: str) -> bool:
+                    disclosure_order.append(f"confirm:{prompt}")
+                    return True
+
+            order_term = _OrderTerminal()
+            out_lines: list[str] = []
+            err_lines: list[str] = []
+            try:
+                with (
+                    mock.patch.object(sess_mod.HardenedSshClient, "run_exec", return_value=mock.MagicMock(returncode=0, stdout=b'{"instances":[{"instance":"dev1","workspace_count":1}]}', stderr=b"")),
+                    mock.patch.object(sess_mod.HardenedSshClient, "open_control_process", lambda _s: _PipePopen(sup)),
+                    mock.patch.object(sess_mod.HardenedSshClient, "start_reverse_tunnel", _fake_tunnel),
+                    mock.patch.object(sess_mod, "_install_bundle_if_needed", return_value=False),
+                    mock.patch.object(sess_mod, "terminate_process_group", side_effect=lambda p, **_k: p.terminate() if p is not None and hasattr(p, "terminate") else None),
+                ):
+                    rc = run_remote_session(
+                        RemoteLaunchIntent(None, "dev1", "launch"),
+                        script_dir=self.root,
+                        config_dir=self.cfg_dir,
+                        state_dir=self.state_dir,
+                        sandbox_root=self.sb_dir,
+                        home=self.home,
+                        env={"SSH_AUTH_SOCK": str(self.agent_sock)},
+                        adapters={"openai": oa, "google": gg, "claude": ad_claude},
+                        provider_config=cfg,
+                        terminal=order_term,
+                        out_write=out_lines.append,
+                        err_write=err_lines.append,
+                        deps=sess_mod.RemoteSessionDeps(
+                            ip_resolver=lambda _h: "10.0.0.5",
+                            ssh_keygen_bin=str(self.fake_keygen),
+                            ssh_add_bin=str(self.fake_ssh_add),
+                            bundle_builder=lambda _r: bundle_with_shim,
+                            preflight_runner=lambda _s, _b: self.fake_pf,
+                            attach_spawner=_fake_attach,
+                            claude_preflight_runner=lambda *_a, **_k: None,
+                        ),
+                    )
+            finally:
+                for br in tunnel_bridges:
+                    br.close()
+                for p in spawned_procs:
+                    if p.poll() is None and type(p.pid) is int and p.pid > 1:
+                        with contextlib.suppress(ProcessLookupError):
+                            _REAL_OS_KILL(p.pid, signal.SIGKILL)
+                        p.wait(timeout=3.0)
+                    for s in (p.stdin, p.stdout, p.stderr):
+                        if s is not None:
+                            s.close()
+
+            self.assertEqual(rc, 0, msg=f"tools={tools_mode} err={err_lines}")
+            # Disclosure printed BEFORE confirmation prompt!
+            self.assertGreaterEqual(len(disclosure_order), 2)
+            self.assertEqual(disclosure_order[0], "disclosure")
+            self.assertTrue(disclosure_order[1].startswith("confirm:Start interactive "))
+            # Single shared model list with openai, google, and claude-agent opaque IDs
+            provs = sim_pm.agent_opencode_cfg["providers"]  # type: ignore[index]
+            self.assertIn("openai--main", provs)
+            self.assertIn("google--res", provs)
+            self.assertIn("claude-agent", provs)
+            self.assertEqual(len(tool_outcome), 1)
+            if tools_mode == "on":
+                frames = tool_outcome[0]["frames"]
+                assert isinstance(frames, list)
+                self.assertTrue(any(f.get("type") == "control_request" for f in frames))
+                res_frames = [f for f in frames if f.get("type") == "result"]
+                self.assertEqual(len(res_frames), 1, msg=f"frames={frames}")
+                self.assertEqual(res_frames[0].get("result"), "tool_roundtrip_ok:hello")
+            else:
+                mcp_frames = tool_outcome[0]["mcp_frames"]
+                plain_frames = tool_outcome[0]["plain_frames"]
+                assert isinstance(mcp_frames, list) and isinstance(plain_frames, list)
+                self.assertFalse(any(f.get("type") == "control_request" for f in mcp_frames))
+                self.assertTrue(
+                    any(f.get("type") == "holder_error" for f in mcp_frames)
+                    or not any(f.get("type") == "result" for f in mcp_frames),
+                    msg=f"mcp_frames={mcp_frames}",
+                )
+                self.assertFalse(any(f.get("type") == "control_request" for f in plain_frames))
+                res_plain = [f for f in plain_frames if f.get("type") == "result"]
+                self.assertEqual(len(res_plain), 1, msg=f"plain_frames={plain_frames}")
+                self.assertEqual(res_plain[0].get("result"), "plain_text_ok")
+
+        # Multi-Claude (>= 2 slots) + -C sub/dir: verifies (e0) exit_after_normal_result=True, foreign_model_labels, and derived_cwd
+        ad_multi, _, _ = self._make_real_claude_adapter(
+            work_dir=self.root / "multi-claude", labels=("alpha", "beta"), runner_factory=_fake_runner,
+        )
+        ad_multi_rem = ad_multi.for_remote_placement()
+        cfg_multi = ProviderConfig(
+            instances=(
+                ProviderInstanceSpec(kind="claude", label="alpha", enabled=True, auth_mode="subscription"),
+                ProviderInstanceSpec(kind="claude", label="beta", enabled=True, auth_mode="subscription"),
+            ),
+            launch=LaunchDefaults(mini=False),
+            provider_defaults={},
+        )
+        plan_m, ports_m, toks_m, _, _ = sess_mod._plan_remote_slots(
+            intent=RemoteLaunchIntent(None, "dev1", "launch", cwd="/sandbox/sub/dir"),
+            instance="dev1",
+            config_dir=self.cfg_dir,
+            adapters={"claude": ad_multi_rem},
+            provider_config=cfg_multi,
+            terminal=_FakeTerminal(),
+        )
+        sess_mod._configure_remote_claude_context(plan_m, {"claude": ad_multi_rem}, toks_m, derived_cwd="/sandbox/sub/dir")
+        self.assertTrue(ad_multi_rem._multi_instance)
+        self.assertEqual(ad_multi_rem._derived_cwd, "/sandbox/sub/dir")
+        self.assertEqual(len(ad_multi_rem._foreign_labels), 2)
+
+    def test_rc2_pre_agent_l3_refusal_preserves_reused_workspace_and_clears_record(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        relay_src = (repo_root / "oc_claude" / "t2c_relay.py").read_bytes()
+        managed_src = (repo_root / "oc_openai" / "managed" / "relay.py").read_bytes()
+        shim_src = (repo_root / "oc_claude" / "t2c_shim.py").read_bytes()
+        bundle_with_shim = self._make_claude_bundle(shim_src)
+
+        work_d = self.root / "pre-agent-l3"
+        ad_claude, _, _ = self._make_real_claude_adapter(work_dir=work_d, labels=("work",))
+        rt_base = work_d / "rt"
         rt_base.mkdir(mode=0o700)
-        work_root = self.root / "work-claude-skip"
+        work_root = work_d / "work"
+        work_root.mkdir(mode=0o700)
+        # Pre-seed an existing reused workspace containing competing Claude credentials!
+        inst_dir = work_root / "devl3"
+        reused_ws = inst_dir / "ws-0123456789ab"
+        (reused_ws / ".claude").mkdir(parents=True, mode=0o700)
+        os.chmod(inst_dir, 0o700)
+        os.chmod(reused_ws, 0o700)
+        (reused_ws / ".claude" / ".credentials.json").write_text("{}", encoding="utf-8")
+        (inst_dir / "active.json").write_text(
+            json.dumps({"workspace_dir": str(reused_ws), "session_id": "old"}), encoding="utf-8",
+        )
+        os.chmod(inst_dir / "active.json", 0o600)
+
+        seccomp_holder = [""]
+        relay_mcs_holder: list[str] = []
+        agent_mcs_holder = [""]
+        sim_pm = _SimulatedRemotePodman(
+            seccomp_path_holder=seccomp_holder,
+            relay_mcs_holder=relay_mcs_holder,
+            agent_mcs_holder=agent_mcs_holder,
+        )
+        sup = RemoteSessionSupervisor(
+            work_root=work_root,
+            relay_source_files={
+                "session_relay.py": b"#h\n",
+                "relay.py": managed_src,
+                "t2c_relay.py": relay_src,
+                "t2c_shim.py": shim_src,
+            },
+            podman_run=sim_pm,
+            set_sock_con=lambda _c: None,
+            seccomp_builder=lambda p: (seccomp_holder.__setitem__(0, str(p)), derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp))[1],
+            read_xattr=lambda p: f"system_u:object_r:container_file_t:{agent_mcs_holder[0] if p.parent.name == 'agent-claude' else relay_mcs_holder[int(p.parent.name[1:])]}",
+            read_proc_label=lambda pid: f"system_u:system_r:container_t:{relay_mcs_holder[pid - 5000]}",
+            runtime_root_resolver=lambda: rt_base,
+            tunnel_wait_s=1.0,
+            ready_wait_s=1.0,
+        )
+        orig_prep = sup.op_prepare_session
+
+        def _cap_prep(params: Mapping[str, object]) -> dict[str, object]:
+            res = orig_prep(params)
+            agent_mcs_holder[0] = str(res["agent_mcs_level"])
+            relay_mcs_holder[:] = [str(m) for m in res["relay_mcs_levels"]]  # type: ignore[union-attr]
+            return res
+
+        sup.op_prepare_session = _cap_prep  # type: ignore[method-assign]
+
+        def _fake_tunnel(_self, forwards, **_kw):
+            for remote_sock, _local_sock in forwards:
+                rs = Path(remote_sock)
+                rs.parent.mkdir(parents=True, exist_ok=True)
+                srv = _make_unix_server(rs)
+                self._stack.callback(srv.close)
+            tproc = mock.MagicMock(pid=999941)
+            tproc.poll.return_value = None
+            return tproc
+
+        err_lines: list[str] = []
+        with (
+            mock.patch.object(sess_mod.HardenedSshClient, "open_control_process", lambda _s: _PipePopen(sup)),
+            mock.patch.object(sess_mod.HardenedSshClient, "start_reverse_tunnel", _fake_tunnel),
+            mock.patch.object(sess_mod, "_install_bundle_if_needed", return_value=False),
+            mock.patch.object(sess_mod, "terminate_process_group", side_effect=lambda p, **_k: p.terminate() if p is not None and hasattr(p, "terminate") else None),
+        ):
+            rc = run_remote_session(
+                RemoteLaunchIntent(None, "devl3", "launch", provider_filter="claude/work"),
+                script_dir=self.root,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+                sandbox_root=self.sb_dir,
+                home=self.home,
+                env={"SSH_AUTH_SOCK": str(self.agent_sock)},
+                adapters={"claude": ad_claude},
+                provider_config=ProviderConfig(
+                    instances=(ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),),
+                    launch=LaunchDefaults(mini=False),
+                    provider_defaults={},
+                ),
+                terminal=_FakeTerminal(),
+                err_write=err_lines.append,
+                deps=sess_mod.RemoteSessionDeps(
+                    ip_resolver=lambda _h: "10.0.0.5",
+                    ssh_keygen_bin=str(self.fake_keygen),
+                    ssh_add_bin=str(self.fake_ssh_add),
+                    bundle_builder=lambda _r: bundle_with_shim,
+                    preflight_runner=lambda _s, _b: self.fake_pf,
+                    attach_spawner=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("attach must not run on pre-agent L3 refusal")),
+                    claude_preflight_runner=lambda *_a, **_k: None,
+                ),
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("Competing Claude credential", err_lines[0])
+        # Reused workspace preserved, pod retired, and local session record cleared cleanly!
+        self.assertTrue(reused_ws.exists())
+        self.assertFalse(sim_pm.active_pods)
+        self.assertEqual(read_local_session_records(self.state_dir, "default", sandbox_root=self.sb_dir), {})
+
+    def test_rc2_mid_turn_tunnel_drop_kills_claude_and_latches_ambiguous_send_hold(self):
+        from oc_claude import t2c_launch as _t2c_launch, t2c_session_adapter
+        from oc_remote.worker import UnixSocketBridge, bind_mcs_unix_listener
+
+        repo_root = Path(__file__).resolve().parents[1]
+        relay_src = (repo_root / "oc_claude" / "t2c_relay.py").read_bytes()
+        managed_src = (repo_root / "oc_openai" / "managed" / "relay.py").read_bytes()
+        shim_src = (repo_root / "oc_claude" / "t2c_shim.py").read_bytes()
+        bundle_with_shim = self._make_claude_bundle(shim_src)
+
+        hang_script = self.root / "fake_claude_hang.py"
+        hang_script.write_text(
+            "\n".join(
+                (
+                    "import json, sys, time",
+                    "model = 'claude-sonnet-4-6'",
+                    "holder_sid = ''",
+                    "for arg in sys.argv[1:]:",
+                    "    if arg.startswith('--model='):",
+                    "        model = arg.split('=', 1)[1]",
+                    "    elif arg.startswith('--session-id='):",
+                    "        holder_sid = arg.split('=', 1)[1]",
+                    "def send(obj):",
+                    "    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\\n')",
+                    "    sys.stdout.flush()",
+                    "for raw in sys.stdin:",
+                    "    line = raw.strip()",
+                    "    if not line:",
+                    "        continue",
+                    "    msg = json.loads(line)",
+                    "    if msg.get('type') == 'control_request' and msg['request'].get('subtype') == 'initialize':",
+                    "        send({'type':'control_response','response':{'subtype':'success','request_id':msg['request_id'],'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','tokenSource':'oauth'},'claude_code_version':'2.1.257'}}})",
+                    "        send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':holder_sid,'cwd':'/sandbox','tools':[],'mcp_servers':[],'model':model,'permissionMode':'dontAsk','slash_commands':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'})",
+                    "    elif msg.get('type') == 'user':",
+                    "        marker = msg['message']['content'][0]['text'].split(':', 1)[1]",
+                    "        with open(marker, 'w', encoding='utf-8') as mf:",
+                    "            mf.write('mid-turn')",
+                    "        time.sleep(30)",
+                    "        break",
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        work_d = self.root / "mid-turn-drop"
+        spawned: list[subprocess.Popen[bytes]] = []
+        killed_flag = [False]
+
+        def _hang_runner(*, snapshot, entrypoint, holder_argv, holder_env, derived_cwd, private_root):
+            del snapshot, entrypoint, derived_cwd, private_root
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(hang_script), *holder_argv[1:]],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=dict(holder_env),
+            )
+            spawned.append(proc)
+
+            def _kill() -> None:
+                killed_flag[0] = True
+                if proc.poll() is None and type(proc.pid) is int and proc.pid > 1:
+                    with contextlib.suppress(ProcessLookupError):
+                        _REAL_OS_KILL(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=3.0)
+
+            return t2c_session_adapter.SpawnedClaudeProcess(proc=proc, kill_fn=_kill)
+
+        ad_claude, _, _ = self._make_real_claude_adapter(work_dir=work_d, labels=("work",), runner_factory=_hang_runner)
+        rt_base = work_d / "rt"
+        rt_base.mkdir(mode=0o700)
+        work_root = work_d / "work"
         work_root.mkdir(mode=0o700)
         seccomp_holder = [""]
         relay_mcs_holder: list[str] = []
@@ -1926,11 +3445,16 @@ class RemoteSessionTests(unittest.TestCase):
         )
         sup = RemoteSessionSupervisor(
             work_root=work_root,
-            relay_source_files={"session_relay.py": b"# relay\n", "relay.py": b"# lease\n"},
+            relay_source_files={
+                "session_relay.py": b"#h\n",
+                "relay.py": managed_src,
+                "t2c_relay.py": relay_src,
+                "t2c_shim.py": shim_src,
+            },
             podman_run=sim_pm,
             set_sock_con=lambda _c: None,
             seccomp_builder=lambda p: (seccomp_holder.__setitem__(0, str(p)), derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp))[1],
-            read_xattr=lambda p: f"system_u:object_r:container_file_t:{relay_mcs_holder[int(p.parent.name[1:])]}",
+            read_xattr=lambda p: f"system_u:object_r:container_file_t:{agent_mcs_holder[0] if p.parent.name == 'agent-claude' else relay_mcs_holder[int(p.parent.name[1:])]}",
             read_proc_label=lambda pid: f"system_u:system_r:container_t:{relay_mcs_holder[pid - 5000]}",
             runtime_root_resolver=lambda: rt_base,
             tunnel_wait_s=1.0,
@@ -1938,382 +3462,244 @@ class RemoteSessionTests(unittest.TestCase):
         )
         orig_prep = sup.op_prepare_session
 
-        def cap_prep(params: Mapping[str, object]) -> dict[str, object]:
+        def _cap_prep(params: Mapping[str, object]) -> dict[str, object]:
             res = orig_prep(params)
             agent_mcs_holder[0] = str(res["agent_mcs_level"])
             relay_mcs_holder[:] = [str(m) for m in res["relay_mcs_levels"]]  # type: ignore[union-attr]
             return res
 
-        sup.op_prepare_session = cap_prep  # type: ignore[method-assign]
-        out_lines: list[str] = []
-        err_lines: list[str] = []
-        attach_proc = mock.MagicMock(pid=999922)
-        attach_proc.poll.side_effect = [None, 0]
+        sup.op_prepare_session = _cap_prep  # type: ignore[method-assign]
+        tunnel_bridges: list[UnixSocketBridge] = []
 
-        def fake_tunnel(_self, forwards, **_kw):
-            for remote_sock, _local_sock in forwards:
+        def _fake_tunnel(_self, forwards, **_kw):
+            for remote_sock, local_sock in forwards:
                 rs = Path(remote_sock)
                 rs.parent.mkdir(parents=True, exist_ok=True)
-                srv = _make_unix_server(rs)
-                self._stack.callback(srv.close)
-            tproc = mock.MagicMock(pid=999921)
+                lsn = bind_mcs_unix_listener(rs, "s0:c1,c2", set_sock_con=lambda _c: None, backlog=12)
+                br = UnixSocketBridge(lsn, Path(local_sock), max_conns=12)
+                br.start()
+                tunnel_bridges.append(br)
+            tproc = mock.MagicMock(pid=999951)
             tproc.poll.return_value = None
             return tproc
 
-        with (
-            mock.patch.object(sess_mod.HardenedSshClient, "run_exec", return_value=mock.MagicMock(returncode=0, stdout=b'{"instances":[{"instance":"dev1","workspace_count":1}]}', stderr=b"")),
-            mock.patch.object(sess_mod.HardenedSshClient, "open_control_process", lambda _s: _PipePopen(sup)),
-            mock.patch.object(sess_mod.HardenedSshClient, "start_reverse_tunnel", fake_tunnel),
-            mock.patch.object(sess_mod, "_install_bundle_if_needed", return_value=False),
-            mock.patch.object(sess_mod, "terminate_process_group", side_effect=lambda p, **_k: p.terminate() if p is not None and hasattr(p, "terminate") else None),
-        ):
-            rc = run_remote_session(
-                RemoteLaunchIntent(None, "dev1", "launch"),
-                script_dir=self.root,
-                config_dir=self.cfg_dir,
-                state_dir=self.state_dir,
-                sandbox_root=self.sb_dir,
-                home=self.home,
-                env={"SSH_AUTH_SOCK": str(self.agent_sock)},
-                adapters={"openai": openai_adapter, "claude": claude_adapter},
-                provider_config=cfg,
-                terminal=_FakeTerminal(),
-                out_write=out_lines.append,
-                err_write=err_lines.append,
-                deps=sess_mod.RemoteSessionDeps(
-                    ip_resolver=lambda _h: "10.0.0.5",
-                    ssh_keygen_bin=str(self.fake_keygen),
-                    ssh_add_bin=str(self.fake_ssh_add),
-                    bundle_builder=lambda _r: self.fake_bundle,
-                    preflight_runner=lambda _s, _b: self.fake_pf,
-                    attach_spawner=lambda *a, **k: attach_proc,
-                ),
-            )
-        self.assertEqual(rc, 0, msg=f"err={err_lines}")
-        self.assertFalse(claude_adapter.open_slot_called)
-        self.assertEqual(len(openai_adapter.opened_brokers), 1)
-        self.assertTrue(any("Claude is not available in a remote sandbox yet" in line for line in out_lines))
+        marker_path = work_d / "mid_turn.marker"
 
-        # 2. Auto-discovery (config=None) with ready Claude + ready OpenAI also emits the clear line and skips Claude.
-        active, orig_claude = sess_mod._resolve_remote_adapters({"openai": openai_adapter, "claude": claude_adapter})
-        self.assertIsInstance(active["claude"], UnqualifiedProviderAdapter)
-        auto_lines: list[str] = []
-        with mock.patch.object(sess_mod, "load_provider_config", return_value=None):
-            plan, _, _, _ = sess_mod._plan_remote_slots(
-                intent=RemoteLaunchIntent(None, "dev1", "launch"),
-                instance="dev1",
-                config_dir=self.cfg_dir,
-                adapters=active,
-                provider_config=None,
-                terminal=_FakeTerminal(),
-                claude_adapter=orig_claude,
-                out_write=auto_lines.append,
+        def _drop_attach(*_a, **_k):
+            claude_slot = next(s for s in sup.slots if s.relay_kind == "claude_t2c")
+            routes_obj = json.loads((sup.session_dir / "agent-claude" / "routes.json").read_text(encoding="utf-8"))  # type: ignore[operator]
+            opaque_model = next(iter(routes_obj["models"]))
+            free_port = 8415
+            for cand in range(8415, 8400, -1):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        probe.bind(("127.0.0.1", cand))
+                        free_port = cand
+                        break
+                    except OSError:
+                        continue
+            shim_routes = work_d / "drop-routes.json"
+            shim_routes.write_text(
+                json.dumps({"models": {opaque_model: {"port": free_port, "worker_token": routes_obj["models"][opaque_model]["worker_token"]}}}),
+                encoding="utf-8",
             )
-        self.assertEqual([item.spec.scoped_id for item in plan.admitted], ["openai--main"])
-        self.assertTrue(any("Claude is not available in a remote sandbox yet" in line for line in auto_lines))
+            fake_attr = work_d / "drop_attr"
+            fake_attr.write_bytes(b"system_u:system_r:container_t:s0:c10,c20\x00")
+            rproc = subprocess.Popen(
+                [
+                    sys.executable, "-B", "-c",
+                    "\n".join(
+                        (
+                            "import pathlib, sys",
+                            "sys.path.insert(0, sys.argv[1])",
+                            "import t2c_relay",
+                            "raise SystemExit(t2c_relay.main(",
+                            "    ['t2c_relay.py', sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]],",
+                            "    grant_dir=pathlib.Path(sys.argv[6]),",
+                            "    proof_path=pathlib.Path(sys.argv[7]),",
+                            "    provider_socket=sys.argv[8],",
+                            "    attr_path=pathlib.Path(sys.argv[9]),",
+                            "))",
+                        )
+                    ),
+                    str(claude_slot.slot_dir / "source"),
+                    claude_slot.incarnation,
+                    str(claude_slot.generation),
+                    str(time.monotonic_ns() + 30_000_000_000),
+                    str(free_port),
+                    str(claude_slot.slot_dir / "grant"),
+                    str(claude_slot.slot_dir / "proof" / "relay"),
+                    str(claude_slot.slot_dir / "p" / "provider.sock"),
+                    str(fake_attr),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            sp = None
+            try:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    try:
+                        with socket.create_connection(("127.0.0.1", free_port), timeout=0.05):
+                            break
+                    except OSError:
+                        time.sleep(0.02)
+                sp = subprocess.Popen(
+                    [
+                        sys.executable, "-B", "-c",
+                        "\n".join(
+                            (
+                                "import importlib.machinery, importlib.util, json, sys",
+                                "loader = importlib.machinery.SourceFileLoader('t2c_shim', sys.argv[1])",
+                                "spec = importlib.util.spec_from_loader('t2c_shim', loader)",
+                                "mod = importlib.util.module_from_spec(spec)",
+                                "loader.exec_module(mod)",
+                                "raise SystemExit(mod.run_shim(",
+                                "    json.loads(sys.argv[2]),",
+                                "    env=json.loads(sys.argv[3]),",
+                                "    cwd='/sandbox',",
+                                "    routes_path=sys.argv[4],",
+                                "))",
+                            )
+                        ),
+                        str(sup.session_dir / "agent-claude" / "shim"),  # type: ignore[operator]
+                        json.dumps([
+                            "/run/oc-claude/shim", "--output-format", "stream-json", "--verbose",
+                            "--input-format", "stream-json", "--thinking=adaptive",
+                            "--thinking-display=summarized", f"--model={opaque_model}",
+                            "--allowedTools=mcp__opencode__*", "--tools=", "--setting-sources=",
+                            "--strict-mcp-config", "--permission-mode=dontAsk", "--no-session-persistence",
+                            "--settings", '{"disableAllHooks":true}',
+                        ]),
+                        json.dumps({**_t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": _t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR}),
+                        str(shim_routes),
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                assert sp.stdin is not None and sp.stdout is not None
+                sp.stdin.write((json.dumps({
+                    "type": "control_request", "request_id": "init_drop",
+                    "request": {
+                        "subtype": "initialize", "appendSystemPrompt": "rules", "systemPromptSnapshot": False, "skills": [],
+                        "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                    },
+                }) + "\n").encode("utf-8"))
+                sp.stdin.flush()
+                for raw in sp.stdout:
+                    frame = json.loads(raw.decode("utf-8"))
+                    if frame.get("type") == "system" and frame.get("subtype") == "init":
+                        sp.stdin.write((json.dumps({
+                            "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
+                            "parent_tool_use_id": None, "client_composed": True,
+                            "message": {"role": "user", "content": [{"type": "text", "text": f"HANG:{marker_path}"}]},
+                        }) + "\n").encode("utf-8"))
+                        sp.stdin.flush()
+                        break
+                wait_end = time.monotonic() + 5.0
+                while not marker_path.exists() and time.monotonic() < wait_end:
+                    time.sleep(0.02)
+                self.assertTrue(marker_path.exists(), "fake claude never entered mid-turn")
+                # Cut reverse tunnel and relay mid-turn!
+                for br in tunnel_bridges:
+                    br.close()
+                if rproc.poll() is None and type(rproc.pid) is int and rproc.pid > 1:
+                    with contextlib.suppress(ProcessLookupError):
+                        _REAL_OS_KILL(rproc.pid, signal.SIGKILL)
+                    rproc.wait(timeout=3.0)
+                if sp.poll() is None and type(sp.pid) is int and sp.pid > 1:
+                    with contextlib.suppress(ProcessLookupError):
+                        _REAL_OS_KILL(sp.pid, signal.SIGKILL)
+                    sp.wait(timeout=3.0)
+                # Wait briefly for broker to detect disconnect, kill fake claude, and persist durable hold
+                kill_end = time.monotonic() + 5.0
+                while spawned and spawned[0].poll() is None and time.monotonic() < kill_end:
+                    time.sleep(0.02)
+            finally:
+                if sp is not None:
+                    if sp.poll() is None and type(sp.pid) is int and sp.pid > 1:
+                        with contextlib.suppress(ProcessLookupError):
+                            _REAL_OS_KILL(sp.pid, signal.SIGKILL)
+                        sp.wait(timeout=3.0)
+                    for s in (sp.stdin, sp.stdout, sp.stderr):
+                        if s is not None:
+                            s.close()
+                if rproc.poll() is None and type(rproc.pid) is int and rproc.pid > 1:
+                    with contextlib.suppress(ProcessLookupError):
+                        _REAL_OS_KILL(rproc.pid, signal.SIGKILL)
+                    rproc.wait(timeout=3.0)
+                for s in (rproc.stdout, rproc.stderr):
+                    if s is not None:
+                        s.close()
+            ap = mock.MagicMock(pid=999952)
+            ap.poll.side_effect = [0]
+            return ap
 
-        # 3. --provider claude and --provider claude/work are refused with the same clear reason.
-        for filt in ("claude", "claude/work"):
-            with self.assertRaisesRegex(LaunchRefusedError, "Claude is not available in a remote sandbox yet"):
-                sess_mod._plan_remote_slots(
-                    intent=RemoteLaunchIntent(None, "dev1", "launch", provider_filter=filt),
-                    instance="dev1",
+        drop_out_lines: list[str] = []
+        try:
+            with (
+                mock.patch.object(sess_mod.HardenedSshClient, "run_exec", return_value=mock.MagicMock(returncode=0, stdout=b'{"instances":[{"instance":"devdrop","workspace_count":1}]}', stderr=b"")),
+                mock.patch.object(sess_mod.HardenedSshClient, "open_control_process", lambda _s: _PipePopen(sup)),
+                mock.patch.object(sess_mod.HardenedSshClient, "start_reverse_tunnel", _fake_tunnel),
+                mock.patch.object(sess_mod, "_install_bundle_if_needed", return_value=False),
+                mock.patch.object(sess_mod, "terminate_process_group", side_effect=lambda p, **_k: p.terminate() if p is not None and hasattr(p, "terminate") else None),
+            ):
+                rc = run_remote_session(
+                    RemoteLaunchIntent(None, "devdrop", "launch", provider_filter="claude/work"),
+                    script_dir=self.root,
                     config_dir=self.cfg_dir,
-                    adapters=active,
-                    provider_config=cfg,
+                    state_dir=self.state_dir,
+                    sandbox_root=self.sb_dir,
+                    home=self.home,
+                    env={"SSH_AUTH_SOCK": str(self.agent_sock)},
+                    adapters={"claude": ad_claude},
+                    provider_config=ProviderConfig(
+                        instances=(ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="off"),),
+                        launch=LaunchDefaults(mini=False),
+                        provider_defaults={},
+                    ),
                     terminal=_FakeTerminal(),
-                    claude_adapter=orig_claude,
-                )
-
-        # 4. Ready Claude only (no other ready provider) refuses with the same clear reason;
-        #    non-ready Claude only preserves the original LaunchRefusedError.
-        only_claude_cfg = ProviderConfig(
-            instances=(ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),),
-            launch=LaunchDefaults(mini=False),
-            provider_defaults={},
-        )
-        with self.assertRaisesRegex(LaunchRefusedError, "Claude is not available in a remote sandbox yet"):
-            sess_mod._plan_remote_slots(
-                intent=RemoteLaunchIntent(None, "dev1", "launch"),
-                instance="dev1",
-                config_dir=self.cfg_dir,
-                adapters={"claude": UnqualifiedProviderAdapter("claude")},
-                provider_config=only_claude_cfg,
-                terminal=_FakeTerminal(),
-                claude_adapter=claude_adapter,
-            )
-        with self.assertRaises(LaunchRefusedError) as ctx_empty:
-            sess_mod._plan_remote_slots(
-                intent=RemoteLaunchIntent(None, "dev1", "launch"),
-                instance="dev1",
-                config_dir=self.cfg_dir,
-                adapters={"claude": UnqualifiedProviderAdapter("claude")},
-                provider_config=only_claude_cfg,
-                terminal=_FakeTerminal(),
-                claude_adapter=None,
-            )
-        self.assertNotIn("remote sandbox yet", str(ctx_empty.exception))
-
-    def _make_counting_ready_claude(self):
-        class _CountingClaudeAdapter(_FakeProviderAdapter):
-            def __init__(self) -> None:
-                super().__init__("claude", {"work": ("Work Claude", ("claude-sonnet-4",))})
-                self.preflight_calls = 0
-
-            def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
-                self.preflight_calls += 1
-                return super().preflight_instance(instance)
-
-        return _CountingClaudeAdapter()
-
-    def test_r5_filtered_openai_held_preserves_provider_held_and_skips_claude_preflight(self):
-        from dataclasses import replace
-        from oc_providers.catalog import LaunchRefusedError
-        from oc_providers.contracts import OrdinaryHoldSummary
-        from oc_providers.registry import UnqualifiedProviderAdapter
-
-        class _HeldOpenAIAdapter(_FakeProviderAdapter):
-            def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
-                return replace(
-                    super().preflight_instance(instance),
-                    readiness=ReadinessState.HELD,
-                    ordinary_hold=OrdinaryHoldSummary(
-                        provider="openai",
-                        reason="account_hold",
-                        digest="abcd1234abcd1234",
-                        recovery_command="oc-sandbox openai status",
+                    out_write=drop_out_lines.append,
+                    deps=sess_mod.RemoteSessionDeps(
+                        ip_resolver=lambda _h: "10.0.0.5",
+                        ssh_keygen_bin=str(self.fake_keygen),
+                        ssh_add_bin=str(self.fake_ssh_add),
+                        bundle_builder=lambda _r: bundle_with_shim,
+                        preflight_runner=lambda _s, _b: self.fake_pf,
+                        attach_spawner=_drop_attach,
+                        claude_preflight_runner=lambda *_a, **_k: None,
                     ),
                 )
+        finally:
+            for br in tunnel_bridges:
+                br.close()
+            for p in spawned:
+                if p.poll() is None and type(p.pid) is int and p.pid > 1:
+                    with contextlib.suppress(ProcessLookupError):
+                        _REAL_OS_KILL(p.pid, signal.SIGKILL)
+                    p.wait(timeout=3.0)
+                for s in (p.stdin, p.stdout, p.stderr):
+                    if s is not None:
+                        s.close()
 
-        openai_adapter = _HeldOpenAIAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
-        claude_adapter = self._make_counting_ready_claude()
-        cfg = ProviderConfig(
-            instances=openai_adapter.discover_instances() + claude_adapter.discover_instances(),
-            launch=LaunchDefaults(mini=False),
-            provider_defaults={},
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(line.startswith("[budget] ") and "ambiguous_send_hold" in line for line in drop_out_lines), msg=f"drop_out_lines={drop_out_lines}")
+        self.assertTrue(spawned)
+        self.assertTrue(killed_flag[0] or spawned[0].poll() is not None)
+        pref_after = ad_claude.for_remote_placement().preflight_instance(
+            ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="off")
         )
-        out_lines: list[str] = []
-        with self.assertRaises(LaunchRefusedError) as ctx:
-            sess_mod._plan_remote_slots(
-                intent=RemoteLaunchIntent(None, "dev1", "launch", provider_filter="openai"),
-                instance="dev1",
-                config_dir=self.cfg_dir,
-                adapters={"openai": openai_adapter, "claude": UnqualifiedProviderAdapter("claude")},
-                provider_config=cfg,
-                terminal=_FakeTerminal(),
-                claude_adapter=claude_adapter,
-                out_write=out_lines.append,
-            )
-        self.assertEqual(ctx.exception.code, "provider_held")
-        self.assertIn("oc-sandbox openai status", str(ctx.exception))
-        self.assertEqual(claude_adapter.preflight_calls, 0)
-        self.assertEqual(out_lines, [])
-
-    def test_r5_filtered_openai_ready_skips_claude_preflight_and_notice(self):
-        from oc_providers.registry import UnqualifiedProviderAdapter
-
-        openai_adapter = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
-        claude_adapter = self._make_counting_ready_claude()
-        cfg = ProviderConfig(
-            instances=openai_adapter.discover_instances() + claude_adapter.discover_instances(),
-            launch=LaunchDefaults(mini=False),
-            provider_defaults={},
-        )
-        out_lines: list[str] = []
-        plan, _, _, _ = sess_mod._plan_remote_slots(
-            intent=RemoteLaunchIntent(None, "dev1", "launch", provider_filter="openai"),
-            instance="dev1",
-            config_dir=self.cfg_dir,
-            adapters={"openai": openai_adapter, "claude": UnqualifiedProviderAdapter("claude")},
-            provider_config=cfg,
-            terminal=_FakeTerminal(),
-            claude_adapter=claude_adapter,
-            out_write=out_lines.append,
-        )
-        self.assertEqual([item.spec.scoped_id for item in plan.admitted], ["openai--main"])
-        self.assertEqual(claude_adapter.preflight_calls, 0)
-        self.assertEqual(out_lines, [])
-
-    def test_r5_filtered_openai_exposure_hold_declined_preserves_refusal(self):
-        from dataclasses import replace
-        from oc_providers.catalog import LaunchRefusedError
-        from oc_providers.contracts import ExposureHoldSummary
-        from oc_providers.registry import UnqualifiedProviderAdapter
-
-        class _ExposureHeldOpenAIAdapter(_FakeProviderAdapter):
-            def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
-                return replace(
-                    super().preflight_instance(instance),
-                    exposure_hold=ExposureHoldSummary(
-                        scope_id="openai:default",
-                        file_count=1,
-                        unsettled_count=1,
-                        digest="1234567890abcdef",
-                    ),
-                )
-
-        openai_adapter = _ExposureHeldOpenAIAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
-        claude_adapter = self._make_counting_ready_claude()
-        cfg = ProviderConfig(
-            instances=openai_adapter.discover_instances() + claude_adapter.discover_instances(),
-            launch=LaunchDefaults(mini=False),
-            provider_defaults={},
-        )
-        out_lines: list[str] = []
-        with self.assertRaises(LaunchRefusedError) as ctx:
-            sess_mod._plan_remote_slots(
-                intent=RemoteLaunchIntent(None, "dev1", "launch", provider_filter="openai"),
-                instance="dev1",
-                config_dir=self.cfg_dir,
-                adapters={"openai": openai_adapter, "claude": UnqualifiedProviderAdapter("claude")},
-                provider_config=cfg,
-                terminal=_FakeTerminal(confirm_ok=False),
-                claude_adapter=claude_adapter,
-                out_write=out_lines.append,
-            )
-        self.assertEqual(ctx.exception.code, "exposure_hold_declined")
-        self.assertEqual(claude_adapter.preflight_calls, 0)
-        self.assertEqual(out_lines, [])
-
-    def test_r5_unfiltered_launch_confirm_declined_preserves_cancelled(self):
-        from oc_providers.catalog import LaunchRefusedError
-        from oc_providers.registry import UnqualifiedProviderAdapter
-
-        openai_adapter = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
-        claude_adapter = self._make_counting_ready_claude()
-        cfg = ProviderConfig(
-            instances=openai_adapter.discover_instances() + claude_adapter.discover_instances(),
-            launch=LaunchDefaults(mini=False),
-            provider_defaults={},
-        )
-        out_lines: list[str] = []
-        with self.assertRaises(LaunchRefusedError) as ctx:
-            sess_mod._plan_remote_slots(
-                intent=RemoteLaunchIntent(None, "dev1", "launch"),
-                instance="dev1",
-                config_dir=self.cfg_dir,
-                adapters={"openai": openai_adapter, "claude": UnqualifiedProviderAdapter("claude")},
-                provider_config=cfg,
-                terminal=_FakeTerminal(confirm_ok=False),
-                claude_adapter=claude_adapter,
-                out_write=out_lines.append,
-            )
-        self.assertEqual(ctx.exception.code, "cancelled")
-        self.assertEqual(out_lines, [])
-
-    def test_r5_unfiltered_exposure_hold_declined_preserves_refusal(self):
-        from dataclasses import replace
-        from oc_providers.catalog import LaunchRefusedError
-        from oc_providers.contracts import ExposureHoldSummary
-        from oc_providers.registry import UnqualifiedProviderAdapter
-
-        class _ExposureHeldOpenAIAdapter(_FakeProviderAdapter):
-            def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
-                return replace(
-                    super().preflight_instance(instance),
-                    exposure_hold=ExposureHoldSummary(
-                        scope_id="openai:default",
-                        file_count=1,
-                        unsettled_count=1,
-                        digest="1234567890abcdef",
-                    ),
-                )
-
-        openai_adapter = _ExposureHeldOpenAIAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
-        claude_adapter = self._make_counting_ready_claude()
-        cfg = ProviderConfig(
-            instances=openai_adapter.discover_instances() + claude_adapter.discover_instances(),
-            launch=LaunchDefaults(mini=False),
-            provider_defaults={},
-        )
-        out_lines: list[str] = []
-        with self.assertRaises(LaunchRefusedError) as ctx:
-            sess_mod._plan_remote_slots(
-                intent=RemoteLaunchIntent(None, "dev1", "launch"),
-                instance="dev1",
-                config_dir=self.cfg_dir,
-                adapters={"openai": openai_adapter, "claude": UnqualifiedProviderAdapter("claude")},
-                provider_config=cfg,
-                terminal=_FakeTerminal(confirm_ok=False),
-                claude_adapter=claude_adapter,
-                out_write=out_lines.append,
-            )
-        self.assertEqual(ctx.exception.code, "no_admitted_providers")
-        self.assertNotIn("remote sandbox yet", str(ctx.exception))
-        self.assertEqual(out_lines, [])
-
-    def test_r5_unfiltered_multi_instance_picker_cancelled_preserves_cancelled(self):
-        from oc_providers.catalog import LaunchRefusedError
-        from oc_providers.registry import UnqualifiedProviderAdapter
-
-        openai_adapter = _FakeProviderAdapter("openai", {"personal": ("Personal GPT", ("gpt-5.4",))})
-        google_adapter = _FakeProviderAdapter("google", {"research": ("Research Gemini", ("gemini-2.5-pro",))})
-        claude_adapter = self._make_counting_ready_claude()
-        cfg = ProviderConfig(
-            instances=(
-                openai_adapter.discover_instances()
-                + google_adapter.discover_instances()
-                + claude_adapter.discover_instances()
-            ),
-            launch=LaunchDefaults(mini=False),
-            provider_defaults={},
-        )
-        out_lines: list[str] = []
-        with self.assertRaises(LaunchRefusedError) as ctx:
-            sess_mod._plan_remote_slots(
-                intent=RemoteLaunchIntent(None, "dev1", "launch"),
-                instance="dev1",
-                config_dir=self.cfg_dir,
-                adapters={
-                    "openai": openai_adapter,
-                    "google": google_adapter,
-                    "claude": UnqualifiedProviderAdapter("claude"),
-                },
-                provider_config=cfg,
-                terminal=_FakeTerminal(choice=None),
-                claude_adapter=claude_adapter,
-                out_write=out_lines.append,
-            )
-        self.assertEqual(ctx.exception.code, "cancelled")
-        self.assertEqual(out_lines, [])
-
-    def test_r5_unfiltered_ready_claude_only_refuses_with_remote_claude_unavailable(self):
-        from oc_providers.catalog import LaunchRefusedError
-        from oc_providers.registry import UnqualifiedProviderAdapter
-
-        claude_adapter = self._make_counting_ready_claude()
-        only_claude_cfg = ProviderConfig(
-            instances=claude_adapter.discover_instances(),
-            launch=LaunchDefaults(mini=False),
-            provider_defaults={},
-        )
-        out_lines: list[str] = []
-        with self.assertRaises(LaunchRefusedError) as ctx:
-            sess_mod._plan_remote_slots(
-                intent=RemoteLaunchIntent(None, "dev1", "launch"),
-                instance="dev1",
-                config_dir=self.cfg_dir,
-                adapters={"claude": UnqualifiedProviderAdapter("claude")},
-                provider_config=only_claude_cfg,
-                terminal=_FakeTerminal(),
-                claude_adapter=claude_adapter,
-                out_write=out_lines.append,
-            )
-        self.assertEqual(ctx.exception.code, "route_unqualified")
-        self.assertIn("Claude is not available in a remote sandbox yet", str(ctx.exception))
-        self.assertEqual(out_lines, [])
-
-        # P3-1: per-instance is_qualified(spec.auth_mode, "sandbox") and non-empty models check.
-        unqual_claude = UnqualifiedProviderAdapter("claude")
-        self.assertFalse(sess_mod._remote_claude_is_ready(unqual_claude, None))
-        self.assertFalse(sess_mod._remote_claude_is_ready(unqual_claude, only_claude_cfg))
-        empty_models_claude = _FakeProviderAdapter("claude", {"work": ("Work Claude", ())})
-        self.assertFalse(sess_mod._remote_claude_is_ready(empty_models_claude, only_claude_cfg))
+        self.assertEqual(pref_after.readiness, ReadinessState.HELD)
+        self.assertIsNotNone(pref_after.ordinary_hold)
+        assert pref_after.ordinary_hold is not None
+        self.assertEqual(pref_after.ordinary_hold.reason, "ambiguous_send_hold")
 
 
 class PrintedFormTests(unittest.TestCase):
     def test_session_objects_do_not_print_their_values(self) -> None:
-        for cls in (sess_mod._RemoteConnection, sess_mod._HandshakeSessionSpec):
+        for cls in (sess_mod._RemoteConnection, sess_mod._HandshakeSessionSpec, sess_mod._PlannedRemoteLaunch):
             values = {name: f"value-of-{name}" for name in cls.__slots__}
             shown = repr(cls(**values))
             for name, value in values.items():
