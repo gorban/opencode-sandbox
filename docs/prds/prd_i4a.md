@@ -33,11 +33,45 @@ Parent: [I4 model gateway](prd_i4.md) · related: [I3a worker isolation](prd_i3a
   named readback exposes only observation time and allowlisted model IDs. Current
   readiness, billing, exposure, protected continuity and public launch remain open.
 
+## A reusable sign-in link
+
+Found on 2026-12-26 in the first real sign-in. A click opened the default
+browser and used up the link. The same link then answered 404 in the browser
+the user wanted. These rules apply to every provider sign-in that opens or
+shows an address, except where an item names one kind. Each needs a test that
+fails without it.
+
+- [ ] The link in the terminal stays valid until the sign-in succeeds, is
+  cancelled in the terminal or runs out of time. Where the link points to
+  the workstation first (OpenAI), each open creates a new one-time provider
+  address with its own state, nonce and PKCE verifier. The number of opens
+  and of attempts at the same time is limited. The callback is matched to
+  its own attempt, the first valid one wins, and it closes the others.
+  Declining in one browser tab ends only that attempt. A provider address
+  that is shown directly (Google) stays usable as it is.
+- [ ] The link is always shown, also when a browser opened by itself.
+- [ ] Opening a browser may fail in any way or reach the wrong browser. The
+  sign-in continues, and one line asks the user to copy the link.
+- [ ] A correct link that is over explains how to start again while the
+  sign-in listener is still up. Wrong paths, failed header checks and
+  browser prefetches keep their bare refusal.
+- [ ] After the callback, the browser lands on an address without the code or
+  the state. The page says that the terminal shows the result. It never
+  reports success before the workstation has verified the sign-in.
+- [ ] Allow enough time for a second factor and a change of browser (10
+  minutes proposed), and show when the time ends.
+- [ ] An expired saved sign-in is named as such by `verify` and by the launch,
+  with the command that signs in again. A missing Python module is named
+  before the user reaches that command.
+
 ## Gate 1 walkthrough
 
-After foreground consent with `[y/N]`, display a single-use browser-start
-URL on the existing loopback listener. It redirects only to the host-built
-OpenAI authorization request while the exact attempt remains current.
+After foreground consent with `[y/N]`, display a browser-start URL on the
+existing loopback listener. It redirects only to a host-built OpenAI
+authorization request while the sign-in remains current. The first release
+made this URL single-use. The first real sign-in showed that this fails in
+ordinary use, so [a reusable sign-in link](#a-reusable-sign-in-link)
+replaces it.
 The optional default opener uses a private temporary page. `--no-browser`
 uses the loopback URL without creating that page. Both entry paths share
 the same callback and token exchange. Keep inference approvals separate

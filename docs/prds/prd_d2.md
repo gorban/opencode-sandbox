@@ -45,3 +45,10 @@ doesn't exist yet. No `mkcert`/`certutil` on the host; `openssl` and `trust` are
       split-DNS route unit (`oc-sandbox-dns-route.service`), fdstore sockets, and user DNS units
       (with an admin prompt, like the SELinux module; implemented on branch `prd-d3-dns`, live host
       verification pending).
+- [ ] Explain every administrator prompt in the terminal before its dialog opens (found 2026-12-26: the
+      first launch opened a password dialog without a word, which looks like a hang). Say what it is
+      for, which files it writes, that it comes back only when those files change, that the dialog
+      may be behind other windows, and how long it waits. The same rule covers the SELinux module.
+- [ ] Host names are a convenience. Declining, closing or missing the dialog continues the launch
+      without them, leaves no partial setup, and names the command that sets them up later. The next
+      launch does not ask again. A test fails for any elevated call without an explanation.
