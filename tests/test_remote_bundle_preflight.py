@@ -196,12 +196,27 @@ class RemoteBundleTests(unittest.TestCase):
         self.assertIn("build/Containerfile.agent", b1.manifest_sha256)
         self.assertIn("build/Containerfile.relay", b1.manifest_sha256)
         self.assertIn("oc_openai/session_relay.py", b1.manifest_sha256)
+        self.assertIn("oc_claude/t2c_relay.py", b1.manifest_sha256)
+        self.assertIn("oc_claude/t2c_shim.py", b1.manifest_sha256)
         self.assertEqual(set(b1.build_context_hashes), {"agent", "relay"})
+        # Verify both Claude T2c standalone modules use stdlib-only imports
+        stdlib_names = set(sys.stdlib_module_names)
+        for rel in ("oc_claude/t2c_relay.py", "oc_claude/t2c_shim.py"):
+            tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertIn(alias.name.split(".")[0], stdlib_names, rel)
+                elif isinstance(node, ast.ImportFrom):
+                    self.assertEqual(node.level, 0, rel)
+                    self.assertIn((node.module or "").split(".")[0], stdlib_names, rel)
 
     def test_build_bundle_picks_up_worker_and_rejects_bad_inputs_and_symlink_ancestors(self) -> None:
         with tempfile.TemporaryDirectory(prefix="oc-bs-") as tmp:
             copy_root = Path(tmp) / "repo"
             for rel in (
+                "oc_claude/t2c_relay.py",
+                "oc_claude/t2c_shim.py",
                 "oc_openai/session_relay.py",
                 "oc_openai/managed/relay.py",
                 "oc_providers/contracts.py",

@@ -39,11 +39,16 @@ _INCARNATION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z", re.ASCII)
 _WS_CHILD_RE = re.compile(r"^ws-[0-9a-f]{12}\Z", re.ASCII)
 _CWD_PART_RE = re.compile(r"^[A-Za-z0-9._@+-]+\Z", re.ASCII)
 _TERM_RE = re.compile(r"^[A-Za-z0-9_./+:-]{1,64}\Z", re.ASCII)
+_CLAUDE_OPAQUE_MODEL_RE = re.compile(r"^oc-claude-[0-9a-f]{16}\Z", re.ASCII)
+_RELAY_KIND_HTTP = "http"
+_RELAY_KIND_CLAUDE_T2C = "claude_t2c"
+_VALID_RELAY_KINDS = frozenset({_RELAY_KIND_HTTP, _RELAY_KIND_CLAUDE_T2C})
 _RELAY_PORT_MIN = 8401
 _RELAY_PORT_MAX = 8416
 _MAX_SLOTS = 16
 _MAX_TTL_SECONDS = 28_800
 _MAX_RPC_LINE_BYTES = 1_048_576
+_MAX_CLAUDE_ROUTES_BYTES = 64 * 1024
 _MAX_TRANSFER_BYTES = 256 * 1024 * 1024
 _MAX_PUSH_WIRE_BYTES = _MAX_TRANSFER_BYTES + 8 * 1024 * 1024
 _MAX_PULL_PATCH_WIRE_BYTES = 32 * 1024 * 1024 + 4 * 1024 * 1024 + 128
@@ -52,7 +57,21 @@ _MAX_SECCOMP_BYTES = 2_097_152
 _MAX_RUNTIME_ROOT_BYTES = 45
 _MAX_REMOTE_SOCK_BYTES = 95
 _BRIDGE_MAX_CONNS = 8
+_BRIDGE_MAX_CONNS_CLAUDE_T2C = 12
 _BRIDGE_CHUNK = 16_384
+_CLAUDE_SHIM_NAME = "t2c_shim.py"
+_CLAUDE_RELAY_NAME = "t2c_relay.py"
+_CLAUDE_AGENT_PROVIDER = "claude-agent"
+_CLAUDE_L3_DOT_DIR = ".claude"
+_CLAUDE_L3_LINE_TERMS = frozenset({"\n", "\r", "\u2028", "\u2029"})
+_CLAUDE_L3_MAX_BYTES = 1 * 1024 * 1024
+_CLAUDE_L3_MAX_JSON_DEPTH = 32
+_CLAUDE_L3_SETTINGS_TOP_KEYS = ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper")
+_CLAUDE_L3_SETTINGS_ENV_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_OAUTH_", "CLAUDE_CODE_USE_")
+_CLAUDE_L3_PROVIDER_NAMES = frozenset({"anthropic", "claude-agent", "claude-code"})
+_CLAUDE_L3_OPTION_KEYS = ("apiKey", "api_key", "authToken", "token", "oauthToken", "headers")
+_ERR_INVALID_CLAUDE_ROUTES = "invalid_claude_routes"
+_ERR_COMPETING_CLAUDE_CREDS = "competing_claude_credentials"
 _LABEL_SANDBOX = "oc.sandbox=1"
 _LABEL_REMOTE = "oc.remote=1"
 _DEFAULT_PODMAN_BIN = "/usr/bin/podman"
@@ -425,6 +444,7 @@ def bind_mcs_unix_listener(
     mcs_level: str,
     *,
     set_sock_con: Callable[[bytes | None], None] = _default_setsockcreatecon,
+    backlog: int = _BRIDGE_MAX_CONNS,
 ) -> socket.socket:
     """Bind a filesystem-path AF_UNIX listener labeled container_t:<mcs_level> (never abstract)."""
     raw_path = str(sock_path)
@@ -443,7 +463,7 @@ def bind_mcs_unix_listener(
         try:
             listener.bind(raw_path)
             os.chmod(raw_path, 0o600)
-            listener.listen(_BRIDGE_MAX_CONNS)
+            listener.listen(backlog)
             listener.setblocking(False)
             return listener
         except BaseException:
@@ -479,19 +499,23 @@ def verify_ssh_in_socket(sock_path: Path, *, expected_uid: int | None = None) ->
 
 
 def _pump_pair(left: socket.socket, right: socket.socket, stop_event: threading.Event) -> None:
-    sockets = [left, right]
+    open_socks = [left, right]
     peer_map = {left: right, right: left}
-    while not stop_event.is_set():
-        ready, _, _ = select.select(sockets, [], [], 0.05)
+    while open_socks and not stop_event.is_set():
+        ready, _, _ = select.select(open_socks, [], [], 0.05)
         for src in ready:
             try:
                 data = src.recv(_BRIDGE_CHUNK)
             except OSError:
                 return
+            dst = peer_map[src]
             if not data:
-                return
+                open_socks.remove(src)
+                with contextlib.suppress(OSError):
+                    dst.shutdown(socket.SHUT_WR)
+                continue
             try:
-                peer_map[src].sendall(data)
+                dst.sendall(data)
             except OSError:
                 return
 
@@ -499,11 +523,12 @@ def _pump_pair(left: socket.socket, right: socket.socket, stop_event: threading.
 class UnixSocketBridge:
     """Bounded Unix-to-Unix stream bridge from container_t:<L_k> socket to ssh-in/s<k>.sock."""
 
-    def __init__(self, listener: socket.socket, upstream_path: Path) -> None:
+    def __init__(self, listener: socket.socket, upstream_path: Path, *, max_conns: int = _BRIDGE_MAX_CONNS) -> None:
         self._listener = listener
         self._upstream_path = upstream_path
+        self._max_conns = max_conns
         self._stop = threading.Event()
-        self._slots = threading.BoundedSemaphore(_BRIDGE_MAX_CONNS)
+        self._slots = threading.BoundedSemaphore(max_conns)
         self._lock = threading.Lock()
         self._active: set[socket.socket] = set()
         self._threads: list[threading.Thread] = []
@@ -597,6 +622,7 @@ class _SlotRuntime:
     ready_path: Path
     lifetime_fd: int
     bridge: UnixSocketBridge
+    relay_kind: str = _RELAY_KIND_HTTP
     container_id: str = ""
 
 
@@ -1086,8 +1112,19 @@ class RemoteSessionSupervisor:
                 raise WorkerError("tunnel_not_ready", "Timed out waiting for remote ssh-in tunnel sockets")
             time.sleep(0.02)
 
-    def _populate_slot_source(self, source_dir: Path) -> None:
-        for rel_name, content in self.relay_source_files.items():
+    def _populate_slot_source(self, source_dir: Path, *, relay_kind: str = _RELAY_KIND_HTTP) -> None:
+        if relay_kind == _RELAY_KIND_CLAUDE_T2C:
+            needed = (_CLAUDE_RELAY_NAME, "relay.py")
+            _require(
+                all(isinstance(self.relay_source_files.get(name), bytes) and bool(self.relay_source_files[name]) for name in needed),
+                "missing_claude_relay_source",
+                "Verified Claude T2c relay sources are unavailable",
+            )
+            items = [(name, self.relay_source_files[name]) for name in needed]
+        else:
+            excluded = {_CLAUDE_RELAY_NAME, _CLAUDE_SHIM_NAME}
+            items = [(k, v) for k, v in self.relay_source_files.items() if k not in excluded]
+        for rel_name, content in items:
             parts = rel_name.split("/")
             _require(
                 bool(rel_name) and not rel_name.startswith("/") and not any(p in ("", ".", "..") for p in parts),
@@ -1109,6 +1146,7 @@ class RemoteSessionSupervisor:
         port = slot_spec.get("port")
         incarnation = slot_spec.get("incarnation")
         generation = slot_spec.get("generation")
+        raw_kind = slot_spec.get("relay_kind", _RELAY_KIND_HTTP)
         proof_hex = _validate_hex(slot_spec.get("proof_hex"), _HEX64_RE, "proof_hex")
         _require(type(idx) is int and 0 <= idx < self.slot_count, "invalid_slot_index", "Invalid slot index")
         _require(
@@ -1122,6 +1160,12 @@ class RemoteSessionSupervisor:
             "Invalid relay incarnation",
         )
         _require(type(generation) is int and generation >= 1, "invalid_generation", "Invalid relay generation")
+        _require(
+            isinstance(raw_kind, str) and raw_kind in _VALID_RELAY_KINDS,
+            "invalid_relay_kind",
+            "relay_kind must be http or claude_t2c",
+        )
+        relay_kind = str(raw_kind)
         seen_ports.add(int(port))
 
         slot_dir = self.session_dir / f"s{idx}"  # type: ignore[operator]
@@ -1137,13 +1181,17 @@ class RemoteSessionSupervisor:
         try:
             _atomic_write_bytes(grant_dir / "state", grant_record_bytes(incarnation, int(generation), "pending"), mode=0o400)
             _atomic_write_bytes(slot_dir / "proof" / "relay", bytes.fromhex(proof_hex), mode=0o600)
-            self._populate_slot_source(slot_dir / "source")
+            self._populate_slot_source(slot_dir / "source", relay_kind=relay_kind)
 
             mcs = self.relay_mcs_levels[int(idx)]
-            listener = bind_mcs_unix_listener(slot_dir / "p" / "provider.sock", mcs, set_sock_con=self.set_sock_con)
-            bridge = UnixSocketBridge(listener, upstream_sock)
+            max_conns = _BRIDGE_MAX_CONNS_CLAUDE_T2C if relay_kind == _RELAY_KIND_CLAUDE_T2C else _BRIDGE_MAX_CONNS
+            listener = bind_mcs_unix_listener(
+                slot_dir / "p" / "provider.sock", mcs, set_sock_con=self.set_sock_con, backlog=max_conns,
+            )
+            bridge = UnixSocketBridge(listener, upstream_sock, max_conns=max_conns)
             bridge.start()
 
+            relay_script = "/source/t2c_relay.py" if relay_kind == _RELAY_KIND_CLAUDE_T2C else "/source/session_relay.py"
             ready_path = slot_dir / "ready.log"
             cid = self._pm(
                 "create", "--pull=never", "--name", f"{self.pod_name}-relay-{idx}", "--pod", self.pod_id,
@@ -1163,7 +1211,7 @@ class RemoteSessionSupervisor:
                 _VOLUME_OPT, f"{grant_dir}:/grant:ro,Z,nosuid,nodev,noexec",
                 _VOLUME_OPT, f"{slot_dir / 'proof'}:/proof:ro,Z,nosuid,nodev,noexec",
                 self.relay_image_id,
-                "python3", "-B", "/source/session_relay.py",
+                "python3", "-B", relay_script,
                 incarnation, str(generation), str(remote_deadline_ns), str(port), "--verify-ready",
             ).strip()
             _validate_hex(cid, _HEX64_RE, "relay_container_id")
@@ -1184,6 +1232,7 @@ class RemoteSessionSupervisor:
             ready_path=ready_path,
             lifetime_fd=lifetime_fd,
             bridge=bridge,
+            relay_kind=relay_kind,
             container_id=cid,
         )
 
@@ -1260,6 +1309,74 @@ class RemoteSessionSupervisor:
         self.relays_verified = True
         return {"relays": results}
 
+    def _stage_agent_claude_files(self, claude_routes_bytes: bytes) -> tuple[Path, Path, Path]:
+        _require(self.session_dir is not None, _ERR_INVALID_PHASE, "Session directories unavailable")
+        shim_bytes = self.relay_source_files.get(_CLAUDE_SHIM_NAME)
+        _require(
+            isinstance(shim_bytes, bytes) and bool(shim_bytes),
+            "missing_claude_shim",
+            "Verified t2c_shim.py is unavailable",
+        )
+        agent_claude_dir = _ensure_private_chain(self.session_dir, ("agent-claude",))  # type: ignore[arg-type]
+        shim_path = agent_claude_dir / "shim"
+        routes_path = agent_claude_dir / "routes.json"
+        empty_cfg_dir = _ensure_private_chain(agent_claude_dir, ("empty-config",))
+        _atomic_write_bytes(shim_path, shim_bytes, mode=0o500)  # type: ignore[arg-type]
+        _atomic_write_bytes(routes_path, claude_routes_bytes, mode=0o400)
+        efd = _open_private_dir_fd(empty_cfg_dir)
+        try:
+            _require(not os.listdir(efd), "invalid_empty_config", "Claude empty-config directory must be empty")
+            os.fchmod(efd, 0o500)
+        finally:
+            os.close(efd)
+        return shim_path, routes_path, empty_cfg_dir
+
+    def _hash_staged_shim_on_disk(self, shim_path: Path) -> str:
+        uid = os.geteuid()
+        dfd = _open_private_dir_fd(shim_path.parent)
+        try:
+            try:
+                sfd = os.open(shim_path.name, _REG_OPEN_FLAGS, dir_fd=dfd)
+            except OSError as exc:
+                raise WorkerError("invalid_claude_shim_custody", "Staged Claude shim could not be opened safely") from exc
+            try:
+                st = os.fstat(sfd)
+                _require(
+                    stat.S_ISREG(st.st_mode)
+                    and st.st_uid == uid
+                    and st.st_nlink == 1
+                    and stat.S_IMODE(st.st_mode) == 0o500
+                    and 1 <= st.st_size <= _CLAUDE_L3_MAX_BYTES,
+                    "invalid_claude_shim_custody",
+                    "Staged Claude shim failed on-disk custody verification",
+                )
+                raw = _read_bounded_fd(sfd, _CLAUDE_L3_MAX_BYTES)
+                _require(raw is not None and bool(raw), "invalid_claude_shim_custody", "Staged Claude shim read failed")
+                return hashlib.sha256(raw).hexdigest()  # type: ignore[arg-type]
+            finally:
+                os.close(sfd)
+        finally:
+            os.close(dfd)
+
+    def _collect_claude_attestation(
+        self, shim_path: Path, routes_path: Path, empty_cfg_dir: Path,
+    ) -> dict[str, object]:
+        efd = _open_private_dir_fd(empty_cfg_dir)
+        try:
+            empty_ok = not os.listdir(efd)
+        finally:
+            os.close(efd)
+        shim_sha256 = self._hash_staged_shim_on_disk(shim_path)
+        return {
+            "claude_mount_labels": {
+                "/run/oc-claude/shim": self.read_xattr(shim_path),
+                "/etc/oc-claude/routes.json": self.read_xattr(routes_path),
+                "/run/oc-claude/empty-config": self.read_xattr(empty_cfg_dir),
+            },
+            "claude_shim_sha256": shim_sha256,
+            "claude_empty_config_empty": empty_ok,
+        }
+
     def op_start_agent_and_activate_grants(self, params: Mapping[str, object]) -> dict[str, object]:
         _require(
             bool(self.slots) and self.relays_verified and not self.agent_container_id,
@@ -1277,9 +1394,37 @@ class RemoteSessionSupervisor:
         _require(isinstance(agent_mem, str) and bool(_MEM_RE.fullmatch(agent_mem)), "invalid_agent_mem", "Invalid agent_mem")
         agent_cwd = _validate_agent_cwd(params.get("cwd"), self.workspace_dir)
 
+        claude_ports = {slot.port for slot in self.slots if slot.relay_kind == _RELAY_KIND_CLAUDE_T2C}
+        claude_routes_bytes = _validate_claude_routes(
+            params.get("claude_routes"), claude_ports=claude_ports, opencode_json=opencode_json,  # type: ignore[arg-type]
+        )
+        if claude_routes_bytes is not None:
+            findings = scan_remote_workspace_claude_credentials(self.workspace_dir, agent_cwd=agent_cwd)
+            _require(
+                not findings,
+                _ERR_COMPETING_CLAUDE_CREDS,
+                f"Competing Claude credential state refused: {findings[0]}" if findings else "",
+            )
+
         agent_cfg_dir = _ensure_private_chain(self.session_dir, ("agent-cfg",))  # type: ignore[arg-type]
         cfg_file = agent_cfg_dir / "opencode.json"
         _atomic_write_bytes(cfg_file, json.dumps(opencode_json, sort_keys=True).encode("utf-8"), mode=0o400)
+
+        claude_staged: tuple[Path, Path, Path] | None = None
+        extra_mounts: list[str] = []
+        extra_env: list[str] = []
+        if claude_routes_bytes is not None:
+            claude_staged = self._stage_agent_claude_files(claude_routes_bytes)
+            shim_path, routes_path, empty_cfg_dir = claude_staged
+            extra_mounts = [
+                _VOLUME_OPT, f"{shim_path}:/run/oc-claude/shim:ro,Z,nosuid,nodev",
+                _VOLUME_OPT, f"{routes_path}:/etc/oc-claude/routes.json:ro,Z,nosuid,nodev,noexec",
+                _VOLUME_OPT, f"{empty_cfg_dir}:/run/oc-claude/empty-config:ro,Z,nosuid,nodev,noexec",
+            ]
+            extra_env = [
+                _ENV_OPT, "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+                _ENV_OPT, "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+            ]
 
         self.agent_create_attempted = True
         cid = self._pm(
@@ -1295,6 +1440,7 @@ class RemoteSessionSupervisor:
             f"--memory={agent_mem}", f"--memory-swap={agent_mem}",
             _VOLUME_OPT, f"{self.workspace_dir}:/sandbox:rw,Z,nosuid,nodev",
             _VOLUME_OPT, f"{cfg_file}:/etc/opencode/opencode.json:ro,Z,nosuid,nodev,noexec",
+            *extra_mounts,
             "-w", agent_cwd,
             _ENV_OPT, f"OC_INSTANCE={self.instance}",
             _ENV_OPT, f"PATH={_AGENT_PATH}",
@@ -1304,6 +1450,7 @@ class RemoteSessionSupervisor:
             _ENV_OPT, "OPENCODE_DISABLE_FREE_MODELS=true",
             _ENV_OPT, "OPENCODE_DISABLE_AUTOUPDATE=true",
             _ENV_OPT, "OPENCODE_DISABLE_CLAUDE_CODE=true",
+            *extra_env,
             self.agent_image_id,
         ).strip()
         _validate_hex(cid, _HEX64_RE, "agent_container_id")
@@ -1317,7 +1464,10 @@ class RemoteSessionSupervisor:
                 grant_record_bytes(slot.incarnation, slot.generation, "active"),
                 mode=0o400,
             )
-        return {"agent_container_id": cid, "agent_inspect": agent_inspect, "grants_active": True}
+        reply: dict[str, object] = {"agent_container_id": cid, "agent_inspect": agent_inspect, "grants_active": True}
+        if claude_staged is not None:
+            reply.update(self._collect_claude_attestation(*claude_staged))
+        return reply
 
     def revoke_relays_fail_closed(self, *, remove_pod: bool, purge_workspace: bool = False) -> None:
         """Immediately revoke all relay grants, close bridges, release LOCK_EX, and stop relays."""
@@ -1675,6 +1825,349 @@ def _count_instance_workspaces(root: Path, instance: str) -> int:
             os.close(ifd)
     finally:
         os.close(rfd)
+
+
+def _validate_claude_route_entry(entry: object, claude_ports: set[int]) -> tuple[int, str]:
+    _require(
+        isinstance(entry, dict) and set(entry) == {"port", "worker_token"},
+        _ERR_INVALID_CLAUDE_ROUTES,
+        "Invalid claude_routes entry",
+    )
+    port = entry["port"]  # type: ignore[index]
+    token = entry["worker_token"]  # type: ignore[index]
+    _require(
+        type(port) is int and port in claude_ports,
+        _ERR_INVALID_CLAUDE_ROUTES,
+        "claude_routes port does not match an active claude_t2c slot",
+    )
+    _require(
+        isinstance(token, str) and 16 <= len(token) <= 256 and all(33 <= ord(ch) < 127 for ch in token),
+        _ERR_INVALID_CLAUDE_ROUTES,
+        "Invalid claude_routes worker_token",
+    )
+    return int(port), str(token)
+
+
+def _validate_claude_routes(
+    claude_routes: object,
+    *,
+    claude_ports: set[int],
+    opencode_json: Mapping[str, object],
+) -> bytes | None:
+    providers = opencode_json.get("provider")
+    if not claude_ports:
+        _require(claude_routes is None, _ERR_INVALID_CLAUDE_ROUTES, "claude_routes forbidden without claude_t2c slots")
+        _require(
+            not (isinstance(providers, dict) and _CLAUDE_AGENT_PROVIDER in providers),
+            _ERR_INVALID_CLAUDE_ROUTES,
+            "claude-agent provider forbidden without claude_t2c slots",
+        )
+        return None
+    _require(
+        isinstance(claude_routes, dict) and set(claude_routes) == {"models", "default_route"},
+        _ERR_INVALID_CLAUDE_ROUTES,
+        "claude_routes must contain only models and default_route",
+    )
+    try:
+        encoded = json.dumps(
+            claude_routes, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise WorkerError(_ERR_INVALID_CLAUDE_ROUTES, "claude_routes is not valid finite JSON") from exc
+    _require(len(encoded) <= _MAX_CLAUDE_ROUTES_BYTES, _ERR_INVALID_CLAUDE_ROUTES, "claude_routes exceeds 64 KiB limit")
+    models = claude_routes["models"]  # type: ignore[index]
+    _require(isinstance(models, dict) and bool(models), _ERR_INVALID_CLAUDE_ROUTES, "claude_routes models must be non-empty")
+    referenced_ports: set[int] = set()
+    port_tokens: dict[int, str] = {}
+    model_pairs: set[tuple[int, str]] = set()
+    for model_id, entry in models.items():
+        _require(
+            isinstance(model_id, str) and bool(_CLAUDE_OPAQUE_MODEL_RE.fullmatch(model_id)),
+            _ERR_INVALID_CLAUDE_ROUTES,
+            "Invalid opaque claude model identifier",
+        )
+        port, token = _validate_claude_route_entry(entry, claude_ports)
+        existing_tok = port_tokens.setdefault(port, token)
+        _require(
+            existing_tok == token,
+            _ERR_INVALID_CLAUDE_ROUTES,
+            "Conflicting worker_token for same claude_t2c port",
+        )
+        referenced_ports.add(port)
+        model_pairs.add((port, token))
+    default_pair = _validate_claude_route_entry(claude_routes["default_route"], claude_ports)  # type: ignore[index]
+    _require(default_pair in model_pairs, _ERR_INVALID_CLAUDE_ROUTES, "default_route must match a listed model route")
+    _require(
+        referenced_ports == claude_ports,
+        _ERR_INVALID_CLAUDE_ROUTES,
+        "claude_routes ports must match active claude_t2c slots 1:1",
+    )
+    ca_block = providers.get(_CLAUDE_AGENT_PROVIDER) if isinstance(providers, dict) else None
+    ca_models = ca_block.get("models") if isinstance(ca_block, dict) else None
+    _require(
+        isinstance(ca_models, dict) and set(ca_models) == set(models),
+        _ERR_INVALID_CLAUDE_ROUTES,
+        "claude_routes models must match opencode_json claude-agent models 1:1",
+    )
+    return encoded
+
+
+def _l3_scan_json_string(text: str, pos: int, end: int) -> int:
+    pos += 1
+    while pos < end:
+        cur = text[pos]
+        if cur == "\\":
+            pos += 2
+        elif cur == '"':
+            return pos + 1
+        else:
+            pos += 1
+    return pos
+
+
+def _l3_scan_line_comment(text: str, pos: int, end: int) -> int:
+    pos += 2
+    while pos < end and text[pos] not in _CLAUDE_L3_LINE_TERMS:
+        pos += 1
+    return pos + 1 if pos < end else pos
+
+
+def _l3_strip_jsonc_comments(text: str) -> str:
+    chunks: list[str] = []
+    pos = 0
+    end = len(text)
+    while pos < end:
+        if text[pos] == '"':
+            next_pos = _l3_scan_json_string(text, pos, end)
+            chunks.append(text[pos:next_pos])
+            pos = next_pos
+        elif text.startswith("//", pos):
+            chunks.append("\n")
+            pos = _l3_scan_line_comment(text, pos, end)
+        elif text.startswith("/*", pos):
+            close = text.find("*/", pos + 2)
+            if close < 0:
+                raise ValueError("unclosed_jsonc_comment")
+            chunks.append("\n")
+            pos = close + 2
+        else:
+            chunks.append(text[pos])
+            pos += 1
+    return "".join(chunks)
+
+
+def _l3_unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate_json_key")
+    return out
+
+
+def _l3_reject_json_constant(_val: str) -> object:
+    raise ValueError("non_finite_json_constant")
+
+
+def _l3_parse_bounded_json(raw: bytes, *, allow_jsonc: bool = False) -> dict[str, object] | None:
+    try:
+        text = raw.decode("utf-8", errors="strict")
+        obj = json.loads(
+            _l3_strip_jsonc_comments(text) if allow_jsonc else text,
+            object_pairs_hook=_l3_unique_json_object,
+            parse_constant=_l3_reject_json_constant,
+        )
+    except (ValueError, RecursionError):
+        return None
+    if type(obj) is not dict:
+        return None
+    stack: list[tuple[object, int]] = [(obj, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > _CLAUDE_L3_MAX_JSON_DEPTH:
+            return None
+        children = node.values() if type(node) is dict else node
+        for child in children:
+            if type(child) in (dict, list):
+                stack.append((child, depth + 1))
+    return obj
+
+
+def _l3_has_competing_auth_json(obj: Mapping[str, object]) -> bool:
+    return any(
+        type(k) is str and (k in _CLAUDE_L3_PROVIDER_NAMES or k.startswith("claude/")) and bool(v)
+        for k, v in obj.items()
+    )
+
+
+def _l3_has_competing_claude_settings(obj: Mapping[str, object]) -> bool:
+    if any(obj.get(k) for k in _CLAUDE_L3_SETTINGS_TOP_KEYS):
+        return True
+    env = obj.get("env")
+    if type(env) is dict:
+        return any(
+            type(k) is str and k.startswith(_CLAUDE_L3_SETTINGS_ENV_PREFIXES) and bool(v)
+            for k, v in env.items()
+        )
+    return False
+
+
+def _l3_has_competing_claude_json(obj: Mapping[str, object]) -> bool:
+    return bool(obj.get("primaryApiKey") or obj.get("oauthAccount") or obj.get("claudeAiOauth"))
+
+
+def _l3_has_competing_opencode_config(obj: Mapping[str, object]) -> bool:
+    providers = obj.get("provider")
+    if type(providers) is not dict:
+        return False
+    for name, entry in providers.items():
+        if type(name) is str and (name in _CLAUDE_L3_PROVIDER_NAMES or name.startswith("claude/")) and type(entry) is dict:
+            if any(entry.get(k) for k in _CLAUDE_L3_OPTION_KEYS):
+                return True
+            opts = entry.get("options")
+            if type(opts) is dict and any(opts.get(k) for k in _CLAUDE_L3_OPTION_KEYS):
+                return True
+    return False
+
+
+def _l3_open_rel_dir(anchor_fd: int, rel_dirs: Sequence[str], *, uid: int) -> tuple[int | None, str]:
+    cur_fd = os.dup(anchor_fd)
+    for part in rel_dirs:
+        try:
+            nxt_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+        except FileNotFoundError:
+            os.close(cur_fd)
+            return None, "missing"
+        except OSError:
+            os.close(cur_fd)
+            return None, "untrusted"
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+        info = os.fstat(cur_fd)
+        if info.st_uid != uid:
+            os.close(cur_fd)
+            return None, "untrusted"
+    return cur_fd, "ok"
+
+
+def _l3_read_candidate(dir_fd: int, filename: str, *, uid: int) -> tuple[bytes | None, str]:
+    try:
+        fd = os.open(filename, _REG_OPEN_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "untrusted"
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > _CLAUDE_L3_MAX_BYTES:
+            return None, "untrusted"
+        raw = _read_bounded_fd(fd, _CLAUDE_L3_MAX_BYTES)
+        if raw is None:
+            return None, "untrusted"
+        return raw, "ok"
+    except OSError:
+        return None, "untrusted"
+    finally:
+        os.close(fd)
+
+
+def _l3_inspect_candidate(
+    anchor_fd: int,
+    rel_dirs: Sequence[str],
+    filename: str,
+    *,
+    label: str,
+    uid: int,
+    predicate: Callable[[Mapping[str, object]], bool] | None,
+    allow_jsonc: bool = False,
+) -> str | None:
+    dir_fd, status = _l3_open_rel_dir(anchor_fd, rel_dirs, uid=uid)
+    if dir_fd is None:
+        return None if status == "missing" else f"untrusted_cred_candidate:{label}"
+    try:
+        raw, fstatus = _l3_read_candidate(dir_fd, filename, uid=uid)
+    finally:
+        os.close(dir_fd)
+    if raw is None:
+        return None if fstatus == "missing" else f"untrusted_cred_candidate:{label}"
+    if predicate is None:
+        return f"competing_cred:{label}"
+    obj = _l3_parse_bounded_json(raw, allow_jsonc=allow_jsonc)
+    if obj is None:
+        return f"malformed_cred_candidate:{label}"
+    if predicate(obj):
+        return f"competing_cred:{label}"
+    return None
+
+
+_CLAUDE_L3_CHECKS: tuple[tuple[tuple[str, ...], str, str, Callable[[Mapping[str, object]], bool] | None, bool], ...] = (
+    ((_CLAUDE_L3_DOT_DIR,), ".credentials.json", "claude_credentials_json", None, False),
+    ((_CLAUDE_L3_DOT_DIR,), "settings.json", "claude_settings_json", _l3_has_competing_claude_settings, False),
+    ((_CLAUDE_L3_DOT_DIR,), "settings.local.json", "claude_settings_local_json", _l3_has_competing_claude_settings, False),
+    ((), ".claude.json", "claude_dot_json", _l3_has_competing_claude_json, False),
+    ((".local", "share", "opencode"), "auth.json", "opencode_auth_json", _l3_has_competing_auth_json, False),
+    ((".config", "opencode"), "opencode.json", "opencode_config_json", _l3_has_competing_opencode_config, False),
+    ((".config", "opencode"), "opencode.jsonc", "opencode_config_jsonc", _l3_has_competing_opencode_config, True),
+)
+
+
+def _l3_scan_anchor_fd(anchor_fd: int, *, prefix: str, uid: int) -> list[str]:
+    hits: list[str] = []
+    for rel_dirs, fname, label, pred, is_jsonc in _CLAUDE_L3_CHECKS:
+        hit = _l3_inspect_candidate(
+            anchor_fd, rel_dirs, fname, label=f"{prefix}:{label}", uid=uid, predicate=pred, allow_jsonc=is_jsonc,
+        )
+        if hit is not None:
+            hits.append(hit)
+    return hits
+
+
+def _l3_scan_cwd_ancestors(ws_fd: int, cwd_parts: Sequence[str], *, uid: int) -> list[str]:
+    hits: list[str] = []
+    cur_fd = os.dup(ws_fd)
+    try:
+        for depth, part in enumerate(cwd_parts, start=1):
+            try:
+                nxt_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                hits.append(f"untrusted_cred_candidate:cwd_{depth}:missing")
+                return hits
+            except OSError:
+                hits.append(f"untrusted_cred_candidate:cwd_{depth}:untrusted")
+                return hits
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            if os.fstat(cur_fd).st_uid != uid:
+                hits.append(f"untrusted_cred_candidate:cwd_{depth}:untrusted")
+                return hits
+            hits.extend(_l3_scan_anchor_fd(cur_fd, prefix=f"cwd_{depth}", uid=uid))
+    finally:
+        os.close(cur_fd)
+    return hits
+
+
+def scan_remote_workspace_claude_credentials(
+    workspace_dir: Path,
+    *,
+    agent_cwd: str = _SANDBOX_DIR,
+    expected_uid: int | None = None,
+) -> tuple[str, ...]:
+    """Fail-closed hop-by-hop O_NOFOLLOW L3 competing-credential scan on ws-<12hex> and every ancestor to <rel_cwd>."""
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    try:
+        ws_fd = os.open(workspace_dir, _DIR_OPEN_FLAGS)
+    except OSError:
+        return ("untrusted_cred_candidate:ws:root",)
+    try:
+        info = os.fstat(ws_fd)
+        if info.st_uid != uid:
+            return ("untrusted_cred_candidate:ws:root",)
+        findings = _l3_scan_anchor_fd(ws_fd, prefix="ws", uid=uid)
+        prefix = f"{_SANDBOX_DIR}/"
+        if agent_cwd.startswith(prefix):
+            cwd_parts = agent_cwd[len(prefix):].split("/")
+            findings.extend(_l3_scan_cwd_ancestors(ws_fd, cwd_parts, uid=uid))
+    finally:
+        os.close(ws_fd)
+    return tuple(sorted(findings))
 
 
 def _validate_agent_cwd(raw_cwd: object, workspace_dir: Path) -> str:
@@ -2040,6 +2533,8 @@ def _extract_relay_sources(bundle_files: Mapping[str, bytes] | None) -> dict[str
     mapping = {
         "oc_openai/session_relay.py": "session_relay.py",
         "oc_openai/managed/relay.py": "relay.py",
+        "oc_claude/t2c_relay.py": _CLAUDE_RELAY_NAME,
+        "oc_claude/t2c_shim.py": _CLAUDE_SHIM_NAME,
     }
     return {dest: bundle_files[src] for src, dest in mapping.items() if src in bundle_files}
 

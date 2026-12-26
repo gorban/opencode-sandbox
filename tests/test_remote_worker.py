@@ -1182,6 +1182,779 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         self.assertFalse(ws_gone.exists())
         self.assertTrue(gone_inst.is_dir())
 
+    def test_claude_t2c_relay_slot_selection_bridge_cap_and_source_isolation(self) -> None:
+        fake_pm = FakePodman()
+        relay_cids = iter(["4" * 64, "8" * 64])
+        orig_call = fake_pm.__call__
+
+        def _multi_pm(podman_bin: str, args: tuple[str, ...]) -> str:
+            if args[0] == "create" and "oc.role=provider-relay" in args:
+                cid = next(relay_cids)
+                fake_pm.calls.append((podman_bin, *args))
+                for tok in args:
+                    if tok.startswith("path="):
+                        fake_pm.ready_paths[cid] = Path(tok.split("=", 1)[1])
+                return cid + "\n"
+            return orig_call(podman_bin, args)
+
+        bundle_files = {
+            "oc_openai/session_relay.py": b"# http relay\n",
+            "oc_openai/managed/relay.py": b"# lease helper\n",
+            "oc_claude/t2c_relay.py": b"# claude t2c relay\n",
+            "oc_claude/t2c_shim.py": b"#!/usr/bin/env python3\n# shim\n",
+        }
+        extracted = worker_mod._extract_relay_sources(bundle_files)
+        self.assertEqual(set(extracted), {"session_relay.py", "relay.py", "t2c_relay.py", "t2c_shim.py"})
+
+        sup = RemoteSessionSupervisor(
+            work_root=self.work_root,
+            relay_source_files=extracted,
+            podman_run=_multi_pm,
+            set_sock_con=lambda _ctx: None,
+            seccomp_builder=lambda p: (p.write_text("{}", encoding="utf-8") and "a" * 64) or "a" * 64,
+            read_xattr=lambda _p: "system_u:object_r:container_file_t:s0:c1,c2",
+            read_proc_label=lambda _pid: "system_u:system_r:container_t:s0:c1,c2",
+            runtime_root_resolver=lambda: self.rt_base,
+        )
+        prep = sup.op_prepare_session(
+            {
+                "session_id": _SESS_32,
+                "sid12": _SESS_32[:12],
+                "instance": "clmix",
+                "slot_count": 2,
+                "ttl_seconds": 300,
+                "agent_image_id": _IMG_AGENT,
+                "relay_image_id": _IMG_RELAY,
+            }
+        )
+        servers = [_make_unix_server(Path(p)) for p in prep["remote_ssh_in_socks"]]  # type: ignore[union-attr]
+        try:
+            # Invalid relay_kind fails closed before creating slots
+            with self.assertRaises(WorkerError) as bad_kind:
+                sup.op_bind_bridges_and_create_relays(
+                    {
+                        "slots": [
+                            {"index": 0, "port": 8401, "incarnation": "inc0", "generation": 1, "proof_hex": _PROOF_HEX, "relay_kind": "bogus"},
+                            {"index": 1, "port": 8402, "incarnation": "inc1", "generation": 1, "proof_hex": _PROOF_HEX, "relay_kind": "claude_t2c"},
+                        ]
+                    }
+                )
+            self.assertEqual(bad_kind.exception.code, "invalid_relay_kind")
+
+            # Missing claude relay source fails closed cleanly
+            sup_nosrc = RemoteSessionSupervisor(
+                work_root=self.work_root,
+                relay_source_files={"session_relay.py": b"# only http\n"},
+                podman_run=_multi_pm,
+                set_sock_con=lambda _ctx: None,
+                seccomp_builder=lambda p: (p.write_text("{}", encoding="utf-8") and "a" * 64) or "a" * 64,
+                runtime_root_resolver=lambda: self.rt_base,
+            )
+            sup_nosrc.session_id = _SESS_32
+            sup_nosrc.slot_count = 1
+            sup_nosrc.session_dir = sup.session_dir
+            sup_nosrc.seccomp_path = sup.seccomp_path
+            sup_nosrc.relay_mcs_levels = list(sup.relay_mcs_levels)
+            with self.assertRaises(WorkerError) as no_src:
+                sup_nosrc._populate_slot_source(sup.session_dir / "s0" / "source", relay_kind="claude_t2c")  # type: ignore[operator]
+            self.assertEqual(no_src.exception.code, "missing_claude_relay_source")
+
+            # Mixed http (slot 0, port 8401) + claude_t2c (slot 1, port 8402)
+            sup.op_bind_bridges_and_create_relays(
+                {
+                    "slots": [
+                        {"index": 0, "port": 8401, "incarnation": "inc0", "generation": 1, "proof_hex": _PROOF_HEX, "relay_kind": "http"},
+                        {"index": 1, "port": 8402, "incarnation": "inc1", "generation": 1, "proof_hex": _PROOF_HEX, "relay_kind": "claude_t2c"},
+                    ]
+                }
+            )
+            self.assertEqual(sup.slots[0].relay_kind, "http")
+            self.assertEqual(sup.slots[0].bridge._max_conns, 8)
+            self.assertEqual(sup.slots[1].relay_kind, "claude_t2c")
+            self.assertEqual(sup.slots[1].bridge._max_conns, 12)
+            self.assertEqual(sorted(os.listdir(sup.slots[0].slot_dir / "source")), ["relay.py", "session_relay.py"])
+            self.assertEqual(sorted(os.listdir(sup.slots[1].slot_dir / "source")), ["relay.py", "t2c_relay.py"])
+
+            relay_creates = [c for c in fake_pm.calls if c[1] == "create" and "oc.role=provider-relay" in c]
+            self.assertEqual(len(relay_creates), 2)
+            self.assertIn("/source/session_relay.py", relay_creates[0])
+            self.assertIn("/source/t2c_relay.py", relay_creates[1])
+            self.assertIn("-B", relay_creates[1])
+            self.assertNotIn("-I", relay_creates[1])
+        finally:
+            sup.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+            for srv in servers:
+                srv.close()
+
+    def test_claude_routes_strict_1to1_binding_staging_attestation_and_cleanup(self) -> None:
+        import hashlib as _hashlib
+
+        shim_bytes = b"#!/usr/bin/env python3\nprint('ok')\n"
+        fake_pm = FakePodman()
+        relay_cids = iter(["4" * 64, "8" * 64, "9" * 64])
+        orig_call = fake_pm.__call__
+
+        def _multi_pm(podman_bin: str, args: tuple[str, ...]) -> str:
+            if args[0] == "create" and "oc.role=provider-relay" in args:
+                cid = next(relay_cids)
+                fake_pm.calls.append((podman_bin, *args))
+                for tok in args:
+                    if tok.startswith("path="):
+                        fake_pm.ready_paths[cid] = Path(tok.split("=", 1)[1])
+                return cid + "\n"
+            return orig_call(podman_bin, args)
+
+        # (a) HTTP-only session rejects claude_routes or claude-agent provider
+        sup_http = RemoteSessionSupervisor(
+            work_root=self.work_root,
+            relay_source_files={"session_relay.py": b"#h\n", "relay.py": b"#r\n"},
+            podman_run=_multi_pm,
+            set_sock_con=lambda _ctx: None,
+            seccomp_builder=lambda p: (p.write_text("{}", encoding="utf-8") and "a" * 64) or "a" * 64,
+            read_xattr=lambda _p: "system_u:object_r:container_file_t:s0:c1,c2",
+            read_proc_label=lambda _pid: "system_u:system_r:container_t:s0:c1,c2",
+            runtime_root_resolver=lambda: self.rt_base,
+        )
+        prep_h = sup_http.op_prepare_session(
+            {
+                "session_id": "b" * 32,
+                "sid12": "b" * 12,
+                "instance": "httponly",
+                "slot_count": 1,
+                "ttl_seconds": 300,
+                "agent_image_id": _IMG_AGENT,
+                "relay_image_id": _IMG_RELAY,
+            }
+        )
+        srv_h = _make_unix_server(Path(prep_h["remote_ssh_in_socks"][0]))  # type: ignore[index]
+        try:
+            sup_http.op_bind_bridges_and_create_relays(
+                {"slots": [{"index": 0, "port": 8401, "incarnation": "i0", "generation": 1, "proof_hex": _PROOF_HEX}]}
+            )
+            sup_http.op_inspect_relays_prestart({})
+            sup_http.op_start_relays_and_verify({})
+            with self.assertRaises(WorkerError) as e_forbid:
+                sup_http.op_start_agent_and_activate_grants(
+                    {"opencode_json": {"provider": {}}, "claude_routes": {"models": {}, "default_route": {}}}
+                )
+            self.assertEqual(e_forbid.exception.code, "invalid_claude_routes")
+            with self.assertRaises(WorkerError) as e_prov:
+                sup_http.op_start_agent_and_activate_grants(
+                    {"opencode_json": {"provider": {"claude-agent": {"models": {}}}}}
+                )
+            self.assertEqual(e_prov.exception.code, "invalid_claude_routes")
+            rep_h = sup_http.op_start_agent_and_activate_grants({"opencode_json": {"provider": {"openai": {}}}})
+            self.assertNotIn("claude_mount_labels", rep_h)
+            self.assertFalse((sup_http.session_dir / "agent-claude").exists())  # type: ignore[operator]
+        finally:
+            sup_http.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+            srv_h.close()
+
+        # (b) Mixed http (8401) + claude_t2c (8402): strict 1:1 checks, staging, attestation, cleanup
+        model_id = "oc-claude-0123456789abcdef"
+        tok = "tok_" + "a" * 32
+        valid_routes = {
+            "models": {model_id: {"port": 8402, "worker_token": tok}},
+            "default_route": {"port": 8402, "worker_token": tok},
+        }
+        valid_oc = {"provider": {"openai": {}, "claude-agent": {"models": {model_id: {"name": "Claude"}}}}}
+        sup = RemoteSessionSupervisor(
+            work_root=self.work_root,
+            relay_source_files={
+                "session_relay.py": b"#h\n",
+                "relay.py": b"#r\n",
+                "t2c_relay.py": b"#c\n",
+                "t2c_shim.py": shim_bytes,
+            },
+            podman_run=_multi_pm,
+            set_sock_con=lambda _ctx: None,
+            seccomp_builder=lambda p: (p.write_text("{}", encoding="utf-8") and "a" * 64) or "a" * 64,
+            read_xattr=lambda _p: f"system_u:object_r:container_file_t:{sup.agent_mcs_level}",
+            read_proc_label=lambda _pid: "system_u:system_r:container_t:s0:c1,c2",
+            runtime_root_resolver=lambda: self.rt_base,
+        )
+        prep = sup.op_prepare_session(
+            {
+                "session_id": _SESS_32,
+                "sid12": _SESS_32[:12],
+                "instance": "clbind",
+                "slot_count": 2,
+                "ttl_seconds": 300,
+                "agent_image_id": _IMG_AGENT,
+                "relay_image_id": _IMG_RELAY,
+            }
+        )
+        srvs = [_make_unix_server(Path(p)) for p in prep["remote_ssh_in_socks"]]  # type: ignore[union-attr]
+        try:
+            sup.op_bind_bridges_and_create_relays(
+                {
+                    "slots": [
+                        {"index": 0, "port": 8401, "incarnation": "i0", "generation": 1, "proof_hex": _PROOF_HEX, "relay_kind": "http"},
+                        {"index": 1, "port": 8402, "incarnation": "i1", "generation": 1, "proof_hex": _PROOF_HEX, "relay_kind": "claude_t2c"},
+                    ]
+                }
+            )
+            sup.op_inspect_relays_prestart({})
+            sup.op_start_relays_and_verify({})
+
+            bad_cases: list[tuple[object, dict[str, object]]] = [
+                (None, valid_oc),
+                ({"models": {}}, valid_oc),
+                ({"models": {model_id: {"port": 8402, "worker_token": tok}}, "default_route": {"port": 8402, "worker_token": float("nan")}}, valid_oc),
+                ({"models": {f"oc-claude-{i:016x}": {"port": 8402, "worker_token": "x" * 200} for i in range(400)}, "default_route": {"port": 8402, "worker_token": "x" * 200}}, valid_oc),
+                ({"models": {}, "default_route": {"port": 8402, "worker_token": tok}}, valid_oc),
+                ({"models": {"claude-sonnet-4-6": {"port": 8402, "worker_token": tok}}, "default_route": {"port": 8402, "worker_token": tok}}, valid_oc),
+                ({"models": {model_id: {"port": 8401, "worker_token": tok}}, "default_route": {"port": 8401, "worker_token": tok}}, valid_oc),
+                ({"models": {model_id: {"port": 8402, "worker_token": "short"}}, "default_route": {"port": 8402, "worker_token": "short"}}, valid_oc),
+                ({"models": {model_id: {"port": 8402, "worker_token": tok}}, "default_route": {"port": 8402, "worker_token": "other_" + "b" * 32}}, valid_oc),
+                (valid_routes, {"provider": {"claude-agent": {"models": {"oc-claude-ffffffffffffffff": {}}}}}),
+                (valid_routes, {"provider": {}}),
+            ]
+            for bad_routes, bad_oc in bad_cases:
+                with self.assertRaises(WorkerError) as err:
+                    sup.op_start_agent_and_activate_grants({"opencode_json": bad_oc, "claude_routes": bad_routes})
+                self.assertEqual(err.exception.code, "invalid_claude_routes")
+
+            # Conflicting worker_token for two models sharing the same claude_t2c port rejected
+            model_id2 = "oc-claude-fedcba9876543210"
+            tok2 = "tok_" + "b" * 32
+            with self.assertRaises(WorkerError) as err_conflict:
+                worker_mod._validate_claude_routes(
+                    {
+                        "models": {
+                            model_id: {"port": 8402, "worker_token": tok},
+                            model_id2: {"port": 8402, "worker_token": tok2},
+                        },
+                        "default_route": {"port": 8402, "worker_token": tok},
+                    },
+                    claude_ports={8402},
+                    opencode_json={"provider": {"claude-agent": {"models": {model_id: {}, model_id2: {}}}}},
+                )
+            self.assertEqual(err_conflict.exception.code, "invalid_claude_routes")
+
+            # Empty relay source bytes for claude_t2c rejected
+            sup_empty_rel = RemoteSessionSupervisor(
+                work_root=self.work_root,
+                relay_source_files={"t2c_relay.py": b"", "relay.py": b"#r\n"},
+            )
+            with self.assertRaises(WorkerError) as err_empty_rel:
+                sup_empty_rel._populate_slot_source(self.root / "empty-rel-src", relay_kind="claude_t2c")
+            self.assertEqual(err_empty_rel.exception.code, "missing_claude_relay_source")
+
+            # Orphaned claude_t2c slot (extra claude_t2c port not in claude_routes) rejected
+            with self.assertRaises(WorkerError) as err_orphan:
+                worker_mod._validate_claude_routes(valid_routes, claude_ports={8402, 8403}, opencode_json=valid_oc)
+            self.assertEqual(err_orphan.exception.code, "invalid_claude_routes")
+
+            # Non-empty empty-config directory fails BEFORE podman create / grant activation
+            pre_ec = sup.session_dir / "agent-claude" / "empty-config"  # type: ignore[operator]
+            pre_ec.parent.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(pre_ec.parent, 0o700)
+            pre_ec.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(pre_ec, 0o700)
+            (pre_ec / "leaked").write_text("x", encoding="utf-8")
+            with self.assertRaises(WorkerError) as err_nonempty:
+                sup.op_start_agent_and_activate_grants({"opencode_json": valid_oc, "claude_routes": valid_routes})
+            self.assertEqual(err_nonempty.exception.code, "invalid_empty_config")
+            self.assertFalse(sup.agent_create_attempted)
+            (pre_ec / "leaked").unlink()
+
+            # Missing shim bytes fails closed
+            orig_sources = sup.relay_source_files
+            sup.relay_source_files = {k: v for k, v in orig_sources.items() if k != "t2c_shim.py"}
+            with self.assertRaises(WorkerError) as err_shim:
+                sup.op_start_agent_and_activate_grants({"opencode_json": valid_oc, "claude_routes": valid_routes})
+            self.assertEqual(err_shim.exception.code, "missing_claude_shim")
+            sup.relay_source_files = orig_sources
+
+            # Valid launch stages exact files, mounts, env, and returns Phase C attestation from on-disk shim
+            reply = sup.op_start_agent_and_activate_grants({"opencode_json": valid_oc, "claude_routes": valid_routes})
+            self.assertTrue(reply["grants_active"])
+            self.assertEqual(reply["claude_shim_sha256"], _hashlib.sha256(shim_bytes).hexdigest())
+            self.assertTrue(reply["claude_empty_config_empty"])
+            expected_lbl = f"system_u:object_r:container_file_t:{sup.agent_mcs_level}"
+            self.assertEqual(
+                reply["claude_mount_labels"],
+                {
+                    "/run/oc-claude/shim": expected_lbl,
+                    "/etc/oc-claude/routes.json": expected_lbl,
+                    "/run/oc-claude/empty-config": expected_lbl,
+                },
+            )
+            ac_dir = sup.session_dir / "agent-claude"  # type: ignore[operator]
+            self.assertEqual(stat.S_IMODE((ac_dir / "shim").lstat().st_mode), 0o500)
+            self.assertEqual(stat.S_IMODE((ac_dir / "routes.json").lstat().st_mode), 0o400)
+            self.assertEqual(stat.S_IMODE((ac_dir / "empty-config").lstat().st_mode), 0o500)
+
+            # On-disk shim custody: modifying on-disk shim changes attested hash; bad mode/missing/read-fail refused
+            tampered_shim = b"#!/usr/bin/env python3\nprint('tampered')\n"
+            os.chmod(ac_dir / "shim", 0o700)
+            (ac_dir / "shim").write_bytes(tampered_shim)
+            os.chmod(ac_dir / "shim", 0o500)
+            att_tampered = sup._collect_claude_attestation(ac_dir / "shim", ac_dir / "routes.json", ac_dir / "empty-config")
+            self.assertEqual(att_tampered["claude_shim_sha256"], _hashlib.sha256(tampered_shim).hexdigest())
+            os.chmod(ac_dir / "shim", 0o600)
+            with self.assertRaises(WorkerError) as err_mode:
+                sup._collect_claude_attestation(ac_dir / "shim", ac_dir / "routes.json", ac_dir / "empty-config")
+            self.assertEqual(err_mode.exception.code, "invalid_claude_shim_custody")
+            os.chmod(ac_dir / "shim", 0o500)
+            with mock.patch.object(worker_mod, "_read_bounded_fd", return_value=None):
+                with self.assertRaises(WorkerError) as err_read:
+                    sup._collect_claude_attestation(ac_dir / "shim", ac_dir / "routes.json", ac_dir / "empty-config")
+                self.assertEqual(err_read.exception.code, "invalid_claude_shim_custody")
+            (ac_dir / "shim").unlink()
+            with self.assertRaises(WorkerError) as err_open:
+                sup._collect_claude_attestation(ac_dir / "shim", ac_dir / "routes.json", ac_dir / "empty-config")
+            self.assertEqual(err_open.exception.code, "invalid_claude_shim_custody")
+            agent_create = [c for c in fake_pm.calls if c[1] == "create" and "oc.role=agent" in c][-1]
+            self.assertIn(f"{ac_dir / 'shim'}:/run/oc-claude/shim:ro,Z,nosuid,nodev", agent_create)
+            self.assertIn(f"{ac_dir / 'routes.json'}:/etc/oc-claude/routes.json:ro,Z,nosuid,nodev,noexec", agent_create)
+            self.assertIn(f"{ac_dir / 'empty-config'}:/run/oc-claude/empty-config:ro,Z,nosuid,nodev,noexec", agent_create)
+            self.assertIn("OPENCODE_CLAUDE_PATH=/run/oc-claude/shim", agent_create)
+            self.assertIn("CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config", agent_create)
+
+            # Revoke cleans up session_dir including 0500 empty-config and 0400/0500 files
+            sdir = sup.session_dir
+            sup.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+            self.assertFalse(sdir.exists())  # type: ignore[union-attr]
+        finally:
+            sup.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+            for srv in srvs:
+                srv.close()
+
+    def test_remote_l3_workspace_competing_credential_scan_fail_closed(self) -> None:
+        ws = self.root / "ws-l3"
+        ws.mkdir(mode=0o700)
+        sub = ws / "sub"
+        sub.mkdir(mode=0o700)
+
+        # Clean workspace + clean subdir passes
+        self.assertEqual(worker_mod.scan_remote_workspace_claude_credentials(ws), ())
+        self.assertEqual(worker_mod.scan_remote_workspace_claude_credentials(ws, agent_cwd="/sandbox/sub"), ())
+
+        # Missing/unopenable root, wrong root uid, missing subdir -> fail closed
+        self.assertTrue(worker_mod.scan_remote_workspace_claude_credentials(self.root / "no-such-ws"))
+        self.assertTrue(worker_mod.scan_remote_workspace_claude_credentials(ws, expected_uid=os.geteuid() + 1))
+        self.assertTrue(worker_mod.scan_remote_workspace_claude_credentials(ws, agent_cwd="/sandbox/missing"))
+
+        # Benign files in all JSON/JSONC candidate slots pass cleanly
+        (ws / ".claude").mkdir(mode=0o700)
+        (ws / ".claude" / "settings.json").write_text('{"theme": "dark", "env": {"OTHER": "1"}}\n', encoding="utf-8")
+        (ws / ".claude" / "settings.local.json").write_text('{"env": "not-dict"}\n', encoding="utf-8")
+        (ws / ".claude.json").write_text('{"numStartups": 1}\n', encoding="utf-8")
+        (ws / ".local" / "share" / "opencode").mkdir(parents=True, mode=0o700)
+        (ws / ".local" / "share" / "opencode" / "auth.json").write_text('{"openai": {"key": "ok"}}\n', encoding="utf-8")
+        (ws / ".config" / "opencode").mkdir(parents=True, mode=0o700)
+        (ws / ".config" / "opencode" / "opencode.json").write_text(
+            '{"provider": {"openai": {"apiKey": "x"}, "anthropic": {"options": {"baseURL": "u"}}}}\n', encoding="utf-8",
+        )
+        (ws / ".config" / "opencode" / "opencode.jsonc").write_text(
+            '// header comment\n/* block comment */\n{"provider": "none", "note": "a\\"b//c"}\n// trailing eof',
+            encoding="utf-8",
+        )
+        self.assertEqual(worker_mod.scan_remote_workspace_claude_credentials(ws), ())
+        # Exercise unclosed /* comment (fail closed!), unclosed string, and escaped backslash in JSONC stripper
+        self.assertIsNone(worker_mod._l3_parse_bounded_json(b'{"a": 1} /* unclosed', allow_jsonc=True))
+        self.assertEqual(worker_mod._l3_strip_jsonc_comments('{"a": "x\\\\"}/*c*/'), '{"a": "x\\\\"}\n')
+        self.assertIsNone(worker_mod._l3_parse_bounded_json(b'{"a": "unterminated', allow_jsonc=True))
+
+        # Nested intermediate ancestor directories are scanned along the walk from ws to cwd
+        nested_ws = self.root / "ws-nested"
+        (nested_ws / "a" / "b").mkdir(parents=True, mode=0o700)
+        self.assertEqual(worker_mod.scan_remote_workspace_claude_credentials(nested_ws, agent_cwd="/sandbox/a/b"), ())
+        (nested_ws / "a" / ".claude").mkdir(mode=0o700)
+        (nested_ws / "a" / ".claude" / ".credentials.json").write_text("{}", encoding="utf-8")
+        nested_hits = worker_mod.scan_remote_workspace_claude_credentials(nested_ws, agent_cwd="/sandbox/a/b")
+        self.assertIn("competing_cred:cwd_1:claude_credentials_json", nested_hits)
+        (nested_ws / "a" / ".claude" / ".credentials.json").unlink()
+        # Symlinked intermediate cwd dir and wrong-uid intermediate cwd dir fail closed
+        sym_decoy = self.root / "ws-nested-decoy"
+        sym_decoy.mkdir(mode=0o700)
+        (nested_ws / "sym").symlink_to(sym_decoy)
+        self.assertIn(
+            "untrusted_cred_candidate:cwd_1:untrusted",
+            worker_mod.scan_remote_workspace_claude_credentials(nested_ws, agent_cwd="/sandbox/sym/leaf"),
+        )
+        real_fstat_cwd = os.fstat
+        cwd_fstat_n = [0]
+
+        def _fake_cwd_fstat(fd: int):
+            cwd_fstat_n[0] += 1
+            st = real_fstat_cwd(fd)
+            if cwd_fstat_n[0] == 2:
+                return type("St", (), {"st_mode": st.st_mode, "st_uid": os.geteuid() + 1, "st_size": st.st_size})()
+            return st
+
+        with mock.patch.object(worker_mod.os, "fstat", side_effect=_fake_cwd_fstat):
+            self.assertIn(
+                "untrusted_cred_candidate:cwd_1:untrusted",
+                worker_mod.scan_remote_workspace_claude_credentials(nested_ws, agent_cwd="/sandbox/a/b"),
+            )
+
+        # Common hostile-file parity table: BOTH local t2c_preflight and remote worker MUST refuse every entry
+        from oc_claude import t2c_preflight as _local_pre
+
+        hostile_table: list[tuple[tuple[str, ...], str]] = [
+            ((".claude", ".credentials.json"), "{}"),
+            ((".claude", "settings.json"), '{"apiKeyHelper": "/evil", "apiKeyHelper": ""}'),
+            ((".claude", "settings.json"), '{"env": {"ANTHROPIC_API_KEY": "sk", "ANTHROPIC_API_KEY": ""}}'),
+            ((".claude", "settings.json"), '{"x": NaN}'),
+            ((".claude", "settings.local.json"), '{"x": Infinity}'),
+            ((".claude.json",), '{"primaryApiKey": "sk", "primaryApiKey": ""}'),
+            ((".claude.json",), '{"nested": {"a": 1, "a": 2}}'),
+            ((".claude.json",), '{"x": -Infinity}'),
+            ((".local", "share", "opencode", "auth.json"), '{"anthropic": {"k": "sk"}, "anthropic": {}}'),
+            ((".local", "share", "opencode", "auth.json"), '{"x": NaN}'),
+            ((".config", "opencode", "opencode.json"), '{"provider": {"anthropic": {"apiKey": "sk"}, "anthropic": {}}}'),
+            ((".config", "opencode", "opencode.json"), '{"a": 1, "a": 2}'),
+            ((".config", "opencode", "opencode.jsonc"), '{\n// c\r"provider": {"anthropic": {"options": {"apiKey": "sk"}}}\n}'),
+            ((".config", "opencode", "opencode.jsonc"), '{\n// c\u2028"provider": {"anthropic": {"options": {"apiKey": "sk"}}}\n}'),
+            ((".config", "opencode", "opencode.jsonc"), '{\n// c\u2029"provider": {"anthropic": {"options": {"apiKey": "sk"}}}\n}'),
+            ((".config", "opencode", "opencode.jsonc"), '{} /* unclosed'),
+            ((".config", "opencode", "opencode.jsonc"), '// c\n{"provider": {"anthropic": {"apiKey": "sk"}, "anthropic": {}}}\n'),
+            ((".config", "opencode", "opencode.jsonc"), '{"x": Infinity}'),
+        ]
+        for hidx, (rel_parts, body) in enumerate(hostile_table):
+            hdir = self.root / f"parity-{hidx}"
+            target = hdir.joinpath(*rel_parts)
+            target.parent.mkdir(parents=True, mode=0o700)
+            target.write_text(body, encoding="utf-8")
+            local_hits = _local_pre.scan_competing_credentials(home_dir=hdir)
+            remote_hits = worker_mod.scan_remote_workspace_claude_credentials(hdir)
+            self.assertTrue(local_hits, msg=f"local scanner missed {rel_parts}: {body!r}")
+            self.assertTrue(remote_hits, msg=f"remote scanner missed {rel_parts}: {body!r}")
+
+        # Competing credential detections across all 7 files + <rel_cwd>
+        cases = [
+            (ws / ".claude" / ".credentials.json", "{}"),
+            (ws / ".claude" / "settings.json", '{"apiKeyHelper": "/bin/x"}'),
+            (ws / ".claude" / "settings.json", '{"env": {"ANTHROPIC_API_KEY": "sk"}}'),
+            (ws / ".claude" / "settings.local.json", '{"env": {"CLAUDE_CODE_OAUTH_TOKEN": "tok"}}'),
+            (ws / ".claude.json", '{"oauthAccount": {"id": 1}}'),
+            (ws / ".local" / "share" / "opencode" / "auth.json", '{"claude/work": {"t": 1}}'),
+            (ws / ".config" / "opencode" / "opencode.json", '{"provider": {"claude-agent": {"apiKey": "k"}}}'),
+            (ws / ".config" / "opencode" / "opencode.jsonc", '// c\n{"provider": {"anthropic": {"options": {"headers": {"x": "1"}}}}}'),
+            (sub / ".claude" / ".credentials.json", "{}"),
+        ]
+        for target, body in cases:
+            clean_ws = self.root / f"ws-case-{len(os.listdir(self.root))}"
+            clean_ws.mkdir(mode=0o700)
+            (clean_ws / "sub").mkdir(mode=0o700)
+            rel = target.relative_to(ws)
+            dst = clean_ws / rel
+            dst.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            dst.write_text(body, encoding="utf-8")
+            hits = worker_mod.scan_remote_workspace_claude_credentials(clean_ws, agent_cwd="/sandbox/sub")
+            self.assertTrue(any(h.startswith("competing_cred:") for h in hits), (rel, hits))
+
+        # Malformed, non-dict, deeply nested, symlink parent/leaf, FIFO, oversized, EACCES, non-owner -> fail closed
+        trap_ws = self.root / "ws-traps"
+        trap_ws.mkdir(mode=0o700)
+        (trap_ws / ".claude.json").write_text("not-json", encoding="utf-8")
+        self.assertTrue(any("malformed_cred_candidate" in h for h in worker_mod.scan_remote_workspace_claude_credentials(trap_ws)))
+        (trap_ws / ".claude.json").write_text("[1, 2]", encoding="utf-8")
+        self.assertTrue(any("malformed_cred_candidate" in h for h in worker_mod.scan_remote_workspace_claude_credentials(trap_ws)))
+        deep = '{"a":' * 35 + '1' + '}' * 35
+        (trap_ws / ".claude.json").write_text(deep, encoding="utf-8")
+        self.assertTrue(any("malformed_cred_candidate" in h for h in worker_mod.scan_remote_workspace_claude_credentials(trap_ws)))
+        (trap_ws / ".claude.json").unlink()
+
+        # Symlinked leaf & FIFO & oversized & non-owner parent/leaf & EACCES & read OSError
+        (trap_ws / "real.json").write_text("{}", encoding="utf-8")
+        (trap_ws / ".claude.json").symlink_to(trap_ws / "real.json")
+        self.assertTrue(any("untrusted_cred_candidate" in h for h in worker_mod.scan_remote_workspace_claude_credentials(trap_ws)))
+        (trap_ws / ".claude.json").unlink()
+
+        os.mkfifo(trap_ws / ".claude.json", 0o600)
+        self.assertTrue(any("untrusted_cred_candidate" in h for h in worker_mod.scan_remote_workspace_claude_credentials(trap_ws)))
+        (trap_ws / ".claude.json").unlink()
+
+        (trap_ws / ".claude.json").write_bytes(b" " * (worker_mod._CLAUDE_L3_MAX_BYTES + 1))
+        self.assertTrue(any("untrusted_cred_candidate" in h for h in worker_mod.scan_remote_workspace_claude_credentials(trap_ws)))
+        (trap_ws / ".claude.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(worker_mod, "_read_bounded_fd", return_value=None):
+            self.assertTrue(any("untrusted_cred_candidate" in h for h in worker_mod.scan_remote_workspace_claude_credentials(trap_ws)))
+        with mock.patch.object(worker_mod, "_read_bounded_fd", side_effect=OSError("io")):
+            self.assertTrue(any("untrusted_cred_candidate" in h for h in worker_mod.scan_remote_workspace_claude_credentials(trap_ws)))
+        (trap_ws / ".claude.json").unlink()
+
+        # Symlinked parent directory (.claude -> target) and non-owner parent directory
+        target_d = trap_ws / "real-claude"
+        target_d.mkdir(mode=0o700)
+        (trap_ws / ".claude").symlink_to(target_d)
+        self.assertTrue(any("untrusted_cred_candidate" in h for h in worker_mod.scan_remote_workspace_claude_credentials(trap_ws)))
+        (trap_ws / ".claude").unlink()
+        (trap_ws / ".claude").mkdir(mode=0o700)
+        real_fstat = os.fstat
+        calls_fstat = [0]
+
+        def _fake_fstat_parent(fd: int):
+            calls_fstat[0] += 1
+            st = real_fstat(fd)
+            if calls_fstat[0] == 2:
+                return type("St", (), {"st_mode": st.st_mode, "st_uid": os.geteuid() + 1, "st_size": st.st_size})()
+            return st
+
+        with mock.patch.object(worker_mod.os, "fstat", side_effect=_fake_fstat_parent):
+            self.assertTrue(any("untrusted_cred_candidate" in h for h in worker_mod.scan_remote_workspace_claude_credentials(trap_ws)))
+
+        # Full op_start_agent_and_activate_grants refuses BEFORE agent_create_attempted when <rel_cwd> has creds
+        fake_pm = FakePodman()
+        sup = RemoteSessionSupervisor(
+            work_root=self.work_root,
+            relay_source_files={
+                "relay.py": b"#r\n",
+                "t2c_relay.py": b"#c\n",
+                "t2c_shim.py": b"#!/usr/bin/env python3\n",
+            },
+            podman_run=fake_pm,
+            set_sock_con=lambda _ctx: None,
+            seccomp_builder=lambda p: (p.write_text("{}", encoding="utf-8") and "a" * 64) or "a" * 64,
+            read_xattr=lambda _p: "system_u:object_r:container_file_t:s0:c1,c2",
+            read_proc_label=lambda _pid: "system_u:system_r:container_t:s0:c1,c2",
+            runtime_root_resolver=lambda: self.rt_base,
+        )
+        prep = sup.op_prepare_session(
+            {
+                "session_id": "c" * 32,
+                "sid12": "c" * 12,
+                "instance": "l3refuse",
+                "slot_count": 1,
+                "ttl_seconds": 300,
+                "agent_image_id": _IMG_AGENT,
+                "relay_image_id": _IMG_RELAY,
+            }
+        )
+        srv = _make_unix_server(Path(prep["remote_ssh_in_socks"][0]))  # type: ignore[index]
+        try:
+            sup.op_bind_bridges_and_create_relays(
+                {"slots": [{"index": 0, "port": 8402, "incarnation": "i0", "generation": 1, "proof_hex": _PROOF_HEX, "relay_kind": "claude_t2c"}]}
+            )
+            sup.op_inspect_relays_prestart({})
+            sup.op_start_relays_and_verify({})
+            cwd_sub = sup.workspace_dir / "proj"  # type: ignore[operator]
+            (cwd_sub / ".claude").mkdir(parents=True, mode=0o700)
+            (cwd_sub / ".claude" / ".credentials.json").write_text("{}", encoding="utf-8")
+            mid = "oc-claude-0123456789abcdef"
+            tok = "tok_" + "a" * 32
+            with self.assertRaises(WorkerError) as err_l3:
+                sup.op_start_agent_and_activate_grants(
+                    {
+                        "cwd": "/sandbox/proj",
+                        "opencode_json": {"provider": {"claude-agent": {"models": {mid: {}}}}},
+                        "claude_routes": {
+                            "models": {mid: {"port": 8402, "worker_token": tok}},
+                            "default_route": {"port": 8402, "worker_token": tok},
+                        },
+                    }
+                )
+            self.assertEqual(err_l3.exception.code, "competing_claude_credentials")
+            self.assertFalse(sup.agent_create_attempted)
+            self.assertEqual(sup.agent_container_id, "")
+            self.assertIn(b"pending", (sup.slots[0].slot_dir / "grant" / "state").read_bytes())
+        finally:
+            sup.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+            srv.close()
+
+    def test_claude_t2c_real_process_chain_shim_relay_bridge_broker(self) -> None:
+        import struct as _struct
+        from oc_claude import t2c_relay as _t2c_relay_mod
+
+        repo_root = Path(__file__).resolve().parents[1]
+        relay_src = (repo_root / "oc_claude" / "t2c_relay.py").read_bytes()
+        managed_src = (repo_root / "oc_openai" / "managed" / "relay.py").read_bytes()
+        shim_src = (repo_root / "oc_claude" / "t2c_shim.py").read_bytes()
+
+        slot_dir = self.rt_base / "chain-s0"
+        for sub in ("source", "p", "grant", "proof", "agent-claude"):
+            (slot_dir / sub).mkdir(parents=True, mode=0o700)
+
+        # Populate /source using real RemoteSessionSupervisor._populate_slot_source
+        sup = RemoteSessionSupervisor(
+            work_root=self.work_root,
+            relay_source_files={"t2c_relay.py": relay_src, "relay.py": managed_src, "t2c_shim.py": shim_src},
+        )
+        sup._populate_slot_source(slot_dir / "source", relay_kind="claude_t2c")
+        self.assertEqual(sorted(os.listdir(slot_dir / "source")), ["relay.py", "t2c_relay.py"])
+
+        incarnation = "chaininc"
+        generation = 1
+        proof_bytes = bytes.fromhex(_PROOF_HEX)
+        (slot_dir / "proof" / "relay").write_bytes(proof_bytes)
+        (slot_dir / "proof" / "relay").chmod(0o600)
+        (slot_dir / "grant" / "lock").write_bytes(b"")
+        (slot_dir / "grant" / "state").write_bytes(grant_record_bytes(incarnation, generation, "pending"))
+        lifetime_fd = os.open(slot_dir / "grant" / "lifetime", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        fcntl_mod = __import__("fcntl")
+        fcntl_mod.flock(lifetime_fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+
+        # Pick an ephemeral port inside 8401..8416 that is free
+        free_port = 8415
+        for cand in range(8416, 8400, -1):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    probe.bind(("127.0.0.1", cand))
+                    free_port = cand
+                    break
+                except OSError:
+                    continue
+
+        ssh_in_sock = self.rt_base / "chain-ssh-in.sock"
+        broker_srv = _make_unix_server(ssh_in_sock)
+        broker_events: dict[str, object] = {}
+
+        def _recv_exact(conn: socket.socket, n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError("short read")
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def _broker_worker() -> None:
+            broker_srv.settimeout(8.0)
+            conn, _ = broker_srv.accept()
+            with conn:
+                conn.settimeout(8.0)
+                preface = _recv_exact(conn, len(_t2c_relay_mod.PROOF_PREFIX) + 32)
+                broker_events["proof_ok"] = preface == (_t2c_relay_mod.PROOF_PREFIX + proof_bytes)
+                open_len = _struct.unpack("!I", _recv_exact(conn, 4))[0]
+                broker_events["open"] = json.loads(_recv_exact(conn, open_len).decode("utf-8"))
+                # Send a tool call control_request to the sandbox shim
+                req_line = b'{"type":"control_request","request_id":"req-1","request":{"subtype":"mcp_message","server_name":"opencode","message":{"method":"tools/call","params":{"name":"mcp__opencode__read"}}}}\n'
+                conn.sendall(_struct.pack("!I", len(req_line)) + req_line)
+                # Read control_response from sandbox shim
+                resp_len = _struct.unpack("!I", _recv_exact(conn, 4))[0]
+                broker_events["tool_resp"] = json.loads(_recv_exact(conn, resp_len).decode("utf-8"))
+                # Send final result and close
+                res_line = b'{"type":"result","subtype":"success","result":"done"}\n'
+                conn.sendall(_struct.pack("!I", len(res_line)) + res_line)
+
+        broker_thread = threading.Thread(target=_broker_worker, daemon=True)
+        broker_thread.start()
+
+        listener = bind_mcs_unix_listener(
+            slot_dir / "p" / "provider.sock", "s0:c10,c20", set_sock_con=lambda _ctx: None, backlog=12,
+        )
+        bridge = UnixSocketBridge(listener, ssh_in_sock, max_conns=12)
+        bridge.start()
+
+        fake_attr = slot_dir / "proc_attr"
+        proc_label = b"system_u:system_r:container_t:s0:c10,c20"
+        fake_attr.write_bytes(proc_label + b"\x00")
+        deadline_ns = time.monotonic_ns() + 30_000_000_000
+
+        # Launch REAL standalone t2c_relay.py in a separate child process (verifying python3 -B imports /source/relay.py)
+        relay_proc = subprocess.Popen(
+            [
+                sys.executable, "-B", "-c",
+                "\n".join((
+                    "import pathlib, sys",
+                    "sys.path.insert(0, sys.argv[1])",
+                    "import t2c_relay",
+                    "raise SystemExit(t2c_relay.main(",
+                    "    ['t2c_relay.py', sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], '--verify-ready'],",
+                    "    grant_dir=pathlib.Path(sys.argv[6]),",
+                    "    proof_path=pathlib.Path(sys.argv[7]),",
+                    "    provider_socket=sys.argv[8],",
+                    "    attr_path=pathlib.Path(sys.argv[9]),",
+                    "))",
+                )),
+                str(slot_dir / "source"),
+                incarnation, str(generation), str(deadline_ns), str(free_port),
+                str(slot_dir / "grant"), str(slot_dir / "proof" / "relay"),
+                str(slot_dir / "p" / "provider.sock"), str(fake_attr),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            assert relay_proc.stdout is not None
+            ready_line = relay_proc.stdout.readline().decode("ascii", errors="replace").strip()
+            expected_mac = _t2c_relay_mod.readiness_mac(
+                proof_bytes, grant_record_bytes(incarnation, generation, "active"), free_port, proc_label,
+            ).hex()
+            self.assertEqual(ready_line, f"OC_RELAY_READY {expected_mac}")
+
+            # Activate grant atomically (matching production worker.py) and wait one poll tick
+            worker_mod._atomic_write_bytes(
+                slot_dir / "grant" / "state", grant_record_bytes(incarnation, generation, "active"), mode=0o400,
+            )
+            time.sleep(0.12)
+
+            # Stage shim & routes.json and run REAL standalone t2c_shim.py in a separate child process
+            staged_shim = slot_dir / "agent-claude" / "shim"
+            staged_shim.write_bytes(shim_src)
+            staged_shim.chmod(0o500)
+            mid = "oc-claude-0123456789abcdef"
+            tok = "tok_" + "z" * 32
+            staged_routes = slot_dir / "agent-claude" / "routes.json"
+            staged_routes.write_text(
+                json.dumps({"models": {mid: {"port": free_port, "worker_token": tok}}, "default_route": {"port": free_port, "worker_token": tok}}),
+                encoding="utf-8",
+            )
+            staged_routes.chmod(0o400)
+
+            shim_proc = subprocess.Popen(
+                [
+                    sys.executable, "-B", "-c",
+                    "\n".join((
+                        "import importlib.machinery, importlib.util, sys",
+                        "loader = importlib.machinery.SourceFileLoader('oc_shim', sys.argv[1])",
+                        "spec = importlib.util.spec_from_loader('oc_shim', loader)",
+                        "mod = importlib.util.module_from_spec(spec)",
+                        "loader.exec_module(mod)",
+                        "raise SystemExit(mod.main(['claude', '--model', sys.argv[3], '--output-format', 'stream-json'], routes_path=sys.argv[2]))",
+                    )),
+                    str(staged_shim), str(staged_routes), mid,
+                ],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                assert shim_proc.stdin is not None and shim_proc.stdout is not None
+                raw_line1 = shim_proc.stdout.readline().decode("utf-8")
+                if not raw_line1:
+                    self.fail(f"shim stderr={shim_proc.stderr.read() if shim_proc.stderr else b''!r}")
+                line1 = json.loads(raw_line1)
+                self.assertEqual(line1["type"], "control_request")
+                self.assertEqual(line1["request_id"], "req-1")
+                shim_proc.stdin.write(b'{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{"content":"file-data"}}}\n')
+                shim_proc.stdin.flush()
+                shim_proc.stdin.close()
+                line2 = json.loads(shim_proc.stdout.readline().decode("utf-8"))
+                self.assertEqual(line2["type"], "result")
+                self.assertEqual(shim_proc.wait(timeout=5.0), 0)
+            finally:
+                if shim_proc.poll() is None:
+                    shim_proc.kill()
+                    shim_proc.wait(timeout=2.0)
+                for s in (shim_proc.stdin, shim_proc.stdout, shim_proc.stderr):
+                    if s is not None:
+                        s.close()
+
+            broker_thread.join(timeout=5.0)
+            self.assertTrue(broker_events.get("proof_ok"))
+            self.assertEqual(broker_events["open"]["worker_token"], tok)  # type: ignore[index]
+            self.assertEqual(broker_events["tool_resp"]["response"]["request_id"], "req-1")  # type: ignore[index]
+
+            # Revoking grant atomically cuts relay promptly
+            worker_mod._atomic_write_bytes(
+                slot_dir / "grant" / "state", grant_record_bytes(incarnation, generation, "terminal"), mode=0o400,
+            )
+            self.assertEqual(relay_proc.wait(timeout=5.0), 0)
+        finally:
+            bridge.close()
+            broker_srv.close()
+            if relay_proc.poll() is None:
+                relay_proc.kill()
+                relay_proc.wait(timeout=2.0)
+            for s in (relay_proc.stdout, relay_proc.stderr):
+                if s is not None:
+                    s.close()
+            with os.fdopen(lifetime_fd, "rb") as _fh:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,8 @@ _LABEL_BUNDLE_HASH = "bundle_hash"
 _MSG_TAR_LIMIT = "bundle tar exceeds 16 MiB limit"
 _ENC_ASCII = "ascii"
 _REPO_MODULES = (
+    "oc_claude/t2c_relay.py",
+    "oc_claude/t2c_shim.py",
     "oc_openai/session_relay.py",
     "oc_openai/managed/relay.py",
     "oc_providers/contracts.py",
