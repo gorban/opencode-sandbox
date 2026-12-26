@@ -1,6 +1,6 @@
 """Host-side interactive ChatGPT Responses broker and foreground pod supervisor."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import fcntl
@@ -77,7 +77,7 @@ from .profiles import ProfileError
 from .proof_gate import ProofGateError
 from .responses import encode_responses_body
 from .session_attach import filtered_attach_evidence, private_shared_file, verify_shared_file
-from .session_relay import READY_MARKER, readiness_mac
+from .session_relay import READY_MARKER, RELAY_MEMORY_LIMIT, readiness_mac
 from .managed import relay as relay_mod
 from .managed.runtime import (
     HOST_SPAWN,
@@ -103,17 +103,25 @@ from .session_protocol import (
     RequestRefused,
     SessionStreamProjector,
     StreamAborted,
+    VALID_REASONING_EFFORTS,
     encode_chunk,
     format_error_response,
     format_models_response,
-    sse_response_headers,
     parse_worker_request,
+    resolve_openai_model_metadata,
+    sse_response_headers,
 )
 
 SESSION_TTL_NS = 12 * 3600 * 10**9
 TURN_TIMEOUT_SECONDS = 300
+HIGH_EFFORT_TURN_TIMEOUT_SECONDS = 600
+_TRANSIENT_LOCK_RETRY_SECONDS = 5.0
+_HIGH_EFFORT_LEVELS = frozenset({"xhigh", "max"})
+_VALID_REASONING_EFFORT_SET = frozenset(VALID_REASONING_EFFORTS)
+_COMPLETED_FRAME_PREFIX = b"event: response.completed\n"
+_SESSION_INACTIVE_MSG = "ChatGPT session is no longer active."
 MAX_CLIENTS = 8
-MAX_REQUEST_FRAME = MAX_INTERACTIVE_HEADER + MAX_INTERACTIVE_BODY
+MAX_REQUEST_FRAME = MAX_INTERACTIVE_HEADER + 4 + MAX_INTERACTIVE_BODY
 REQUEST_LENGTH = struct.Struct("!I")
 USAGE_LOG_LIMIT = 512 * 1024
 USAGE_LOG_NAME = "session_usage.jsonl"
@@ -165,6 +173,18 @@ _ERROR_MAP = {
     "chatgpt_plan_ineligible": (403, "plan_ineligible", "ChatGPT plan is not eligible for this route."),
     "chatgpt_route_unavailable": (503, "route_unavailable", "ChatGPT route is unavailable."),
     "chatgpt_request_unsupported": (400, "request_unsupported", "Request capability is unsupported."),
+    "chatgpt_reasoning_effort_unsupported": (
+        400,
+        "reasoning_effort_unsupported",
+        "Requested reasoning effort is not supported for this model on this ChatGPT plan.",
+    ),
+    "connection_storage_busy": (503, "storage_busy", "ChatGPT session state is temporarily busy; retry shortly."),
+    "profile_storage_busy": (503, "storage_busy", "ChatGPT profile state is temporarily busy; retry shortly."),
+    "provider_request_too_large": (
+        413,
+        "request_too_large",
+        "Request exceeds the sandbox size limit after reasoning expansion. Run /compact or start a new session to shorten the conversation.",
+    ),
     "chatgpt_usage_unavailable": (503, "usage_unavailable", "ChatGPT usage service is unavailable."),
     "chatgpt_unavailable": (503, "provider_unavailable", "OpenAI is temporarily unavailable."),
     "openai_model_unavailable": (400, "model_unavailable", "Requested model is unavailable on this plan."),
@@ -270,6 +290,27 @@ class ProofSessionOptions:
     on_slot_lease_released: object = None
 
 
+class _TransientFenceBusy(RuntimeError):
+    """Internal signal that a storage lock was momentarily busy during a fenced send."""
+
+
+def _classify_lock_error(error: BaseException) -> str:
+    """Return 'busy' for transient lock contention, else 'retired'."""
+    if isinstance(error, ConnectionError) and error.code == "connection_storage_busy":
+        return "busy"
+    if isinstance(error, ProfileError) and error.code == "profile_storage_busy":
+        return "busy"
+    return "retired"
+
+
+def _requested_effort_from_body(body: dict) -> str | None:
+    reasoning = body.get("reasoning")
+    if not isinstance(reasoning, dict):
+        return None
+    effort = reasoning.get("effort")
+    return effort if type(effort) is str and effort in _VALID_REASONING_EFFORT_SET else None
+
+
 class SessionBroker:
     """Host-side UDS broker mediating multi-turn OpenCode Responses requests."""
 
@@ -336,6 +377,7 @@ class SessionBroker:
         self._wake_w: int | None = None
         self._accept_thread: threading.Thread | None = None
         self._watch_thread: threading.Thread | None = None
+        self._watch_busy_since: float | None = None
         self._socket_id: tuple[int, int] | None = None
 
     def _wake_accept_loop(self) -> None:
@@ -447,14 +489,27 @@ class SessionBroker:
             with suppress(Exception):
                 self._on_revoke()
 
-    def _binding_or_profile_is_retired(self) -> bool:
+    def _binding_or_profile_status(self) -> str:
         try:
             self._connection.require_active(self._binding)
-            return self._is_selected is not None and not self._is_selected()
-        except ConnectionError:
-            return True
+            if self._is_selected is not None and not self._is_selected():
+                return "retired"
+            return "active"
+        except (ConnectionError, ProfileError) as error:
+            return _classify_lock_error(error)
 
-    def _watch_revocation(self) -> None:
+    def _binding_or_profile_is_retired(self, *, now: float | None = None) -> bool:
+        """Return True when retired or continuously busy beyond the transient retry budget."""
+        status = self._binding_or_profile_status()
+        if status == "busy":
+            ts = time.monotonic() if now is None else now
+            if self._watch_busy_since is None:
+                self._watch_busy_since = ts
+            return (ts - self._watch_busy_since) >= _TRANSIENT_LOCK_RETRY_SECONDS
+        self._watch_busy_since = None
+        return status == "retired"
+
+    def _watch_revocation_loop(self) -> None:
         while not self._stopped.is_set():
             with self._lock:
                 if self._generic_revoked:
@@ -469,6 +524,12 @@ class SessionBroker:
             if check_exposure and self._exposure_mutated():
                 self._trigger_revocation(exposure=True)
             self._stopped.wait(0.15)
+
+    def _watch_revocation(self) -> None:
+        try:
+            self._watch_revocation_loop()
+        except Exception:
+            self._trigger_revocation()
 
     def _cancel_active_turns_locked(self, *, exposure: bool = False, exclude_peer: socket.socket | None = None) -> None:
         exposure_only = exposure and not (self._generic_revoked or self._stopped.is_set())
@@ -671,11 +732,37 @@ class SessionBroker:
         if write_error is not None:
             raise write_error
 
+    def _is_turn_inactive(self) -> bool:
+        return self._stopped.is_set() or self._revoked.is_set() or not self._lease.active()
+
+    def _check_selected_with_retry(self, *, fail_exc) -> None:
+        if self._is_selected is None:
+            return
+        deadline = time.monotonic() + _TRANSIENT_LOCK_RETRY_SECONDS
+        while True:
+            if self._is_turn_inactive():
+                raise fail_exc()
+            try:
+                if not self._is_selected():
+                    raise fail_exc()
+                return
+            except ProfileError as error:
+                if _classify_lock_error(error) != "busy" or time.monotonic() >= deadline:
+                    raise fail_exc() from None
+                time.sleep(0.025)
+
     def _require_turn_active(self) -> None:
-        if self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
+        if self._is_turn_inactive():
             raise StreamAborted("session_revoked")
-        if self._is_selected is not None and not self._is_selected():
+        self._check_selected_with_retry(fail_exc=lambda: StreamAborted("session_revoked"))
+
+    def _verify_fenced_state_locked(self, active_fence) -> None:
+        if self._is_turn_inactive():
             raise StreamAborted("session_revoked")
+        if self._authorization is None and self._is_selected is not None and not self._is_selected():
+            raise StreamAborted("session_revoked")
+        if active_fence is None:
+            self._connection.require_active(self._binding)
 
     def _send_slice_fenced(self, peer: socket.socket, chunk: memoryview) -> int:
         authorize = self._authorization or nullcontext
@@ -684,12 +771,7 @@ class SessionBroker:
         prev_timeout = peer.gettimeout()
         try:
             with authorize(), conn_fence(), self._lease.fence():
-                if self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
-                    raise StreamAborted("session_revoked")
-                if self._authorization is None and self._is_selected is not None and not self._is_selected():
-                    raise StreamAborted("session_revoked")
-                if active_fence is None:
-                    self._connection.require_active(self._binding)
+                self._verify_fenced_state_locked(active_fence)
                 peer.setblocking(False)
                 try:
                     sent = peer.send(chunk)
@@ -700,17 +782,29 @@ class SessionBroker:
                 if sent <= 0:
                     raise OSError("peer closed during fenced send")
                 return sent
-        except (ConnectionError, ProfileError, RouteUnavailable):
+        except (ConnectionError, ProfileError) as error:
+            if _classify_lock_error(error) == "busy":
+                raise _TransientFenceBusy() from None
             raise StreamAborted("session_revoked") from None
+        except RouteUnavailable:
+            raise StreamAborted("session_revoked") from None
+
+    def _wait_transient_busy(self, deadline: float) -> None:
+        if self._is_turn_inactive():
+            raise StreamAborted("session_revoked")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("fenced peer write timed out")
+        time.sleep(min(0.025, rem))
 
     def _send_fenced(self, peer: socket.socket, payload: bytes) -> None:
         if not payload:
             return
         view = memoryview(payload)
         offset = 0
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + _TRANSIENT_LOCK_RETRY_SECONDS
         while offset < len(view):
-            if self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
+            if self._is_turn_inactive():
                 raise StreamAborted("session_revoked")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -718,7 +812,10 @@ class SessionBroker:
             _, writable, _ = select.select([], [peer], [], min(0.1, remaining))
             if not writable:
                 continue
-            offset += self._send_slice_fenced(peer, view[offset:])
+            try:
+                offset += self._send_slice_fenced(peer, view[offset:])
+            except _TransientFenceBusy:
+                self._wait_transient_busy(deadline)
 
     @contextmanager
     def _ordinary_hold_fence(self, write_ctx: dict[str, object] | None = None):
@@ -770,8 +867,8 @@ class SessionBroker:
             raise ConnectionError("connection_retired")
         if reason is not None:
             raise ConnectionError(reason)
-        if self._authorization is None and self._is_selected is not None and not self._is_selected():
-            raise ConnectionError("connection_retired")
+        if self._authorization is None:
+            self._check_selected_with_retry(fail_exc=lambda: ConnectionError("connection_retired"))
 
     def _enroll_possible_send(self, peer: socket.socket, cancel: threading.Event) -> None:
         with self._lock:
@@ -917,9 +1014,18 @@ class SessionBroker:
             attempt_state["settled"] = True
             turn_rec = self._active_turns.get(claim.claim_id)
         try:
-            usage_pair = (projector.usage[0], projector.usage[1]) if projector.usage is not None else None
+            if (
+                attempt_state.get("clean_prestream_refusal") is True
+                and not projector.completed_seen
+                and projector.events_seen == 0
+            ):
+                usage_pair: tuple[int, int] | None = (0, 0)
+                upstream_completed = True
+            else:
+                usage_pair = (projector.usage[0], projector.usage[1]) if projector.usage is not None else None
+                upstream_completed = projector.completed_seen
             result = self._request_budget.record_completed_usage(
-                claim, actual_usage=usage_pair, upstream_completed=projector.completed_seen,
+                claim, actual_usage=usage_pair, upstream_completed=upstream_completed,
             )
             self._settle_durable_hold(model, claim, result, usage_pair, wait=wait)
             if result in ("overage_hold", "telemetry_missing_hold", "telemetry_missing_warn"):
@@ -1054,6 +1160,7 @@ class SessionBroker:
         peer.settimeout(5)
         headers = sse_response_headers(budget_claim=claim)
         state["headers_sent"] = True
+        state["delivered_completed"] = False
         self._send_fenced(peer, headers)
         for event in upstream_events:
             self._require_turn_active()
@@ -1066,11 +1173,32 @@ class SessionBroker:
             tail = projector.finalize()
         for frame in tail:
             self._send_fenced(peer, encode_chunk(frame))
-        self._send_fenced(peer, b"0\r\n\r\n")
+            if projector.completed_seen and frame.startswith(_COMPLETED_FRAME_PREFIX):
+                state["delivered_completed"] = True
+        try:
+            self._send_fenced(peer, b"0\r\n\r\n")
+        except (OSError, StreamAborted):
+            if self._proof_gate is not None or not (projector.completed_seen and state["delivered_completed"]):
+                raise
+
+    def _record_turn_error_flags(
+        self, error: BaseException, attempt_state: dict[str, object], state: dict, requested_effort: str | None,
+    ) -> None:
+        if isinstance(error, ConnectionError):
+            if error.code in ("exposure_lock_busy", "ordinary_hold_lock_busy", "connection_storage_busy"):
+                attempt_state["skip_backoff"] = True
+            if (
+                error.code == "chatgpt_reasoning_effort_unsupported"
+                and not state["headers_sent"]
+                and requested_effort is not None
+            ):
+                attempt_state["clean_prestream_refusal"] = True
+                attempt_state["skip_backoff"] = True
+        elif isinstance(error, ProfileError) and error.code == "profile_storage_busy":
+            attempt_state["skip_backoff"] = True
 
     def _stream_responses_turn(self, peer: socket.socket, parsed, cancel: threading.Event,
                                state: dict, *, arrival=None) -> tuple[str, tuple[int, int, int] | None]:
-        turn_deadline = min(time.monotonic() + TURN_TIMEOUT_SECONDS, self._lease.deadline_ns / 1e9)
         outbound_body = parsed.body
         allowed_tools = parsed.allowed_tools
         if self._proof_gate is not None:
@@ -1078,6 +1206,13 @@ class SessionBroker:
                 parsed.raw_body, arrival=arrival, job_incarnation=self._job_incarnation or "",
             )
             allowed_tools = frozenset()
+        requested_effort = _requested_effort_from_body(outbound_body)
+        state["requested_effort"] = requested_effort
+        state["model"] = parsed.model
+        turn_timeout = (
+            HIGH_EFFORT_TURN_TIMEOUT_SECONDS if requested_effort in _HIGH_EFFORT_LEVELS else TURN_TIMEOUT_SECONDS
+        )
+        turn_deadline = min(time.monotonic() + turn_timeout, self._lease.deadline_ns / 1e9)
         bounds = self._prepare_turn_budget(outbound_body)
         projector = SessionStreamProjector(
             model=parsed.model, local_response_id=self._next_response_id(), vault=self._vault,
@@ -1113,9 +1248,8 @@ class SessionBroker:
                             tool_calls=projector.tool_calls,
                         )
                     return "completed", projector.usage
-            except ConnectionError as error:
-                if error.code in ("exposure_lock_busy", "ordinary_hold_lock_busy"):
-                    attempt_state["skip_backoff"] = True
+            except (ConnectionError, ProfileError) as error:
+                self._record_turn_error_flags(error, attempt_state, state, requested_effort)
                 raise
             finally:
                 self._settle_turn_budget(parsed.model, attempt_state, projector)
@@ -1145,8 +1279,21 @@ class SessionBroker:
                 return "connection_retired"
             return "exposure_hold_active" if exposure_cancelled else code
 
-    def _reply_peer_error(self, peer: socket.socket, code: str) -> None:
+    def _reply_peer_error(self, peer: socket.socket, code: str, *, state: dict | None = None) -> None:
         status, error, message = _ERROR_MAP.get(code, (502, "provider_error", "OpenAI request failed."))
+        if code == "chatgpt_reasoning_effort_unsupported" and state is not None:
+            effort = state.get("requested_effort")
+            model = state.get("model")
+            if (
+                type(effort) is str
+                and effort in _VALID_REASONING_EFFORT_SET
+                and type(model) is str
+                and model in self._allowed_models
+            ):
+                message = (
+                    f"Reasoning effort '{effort}' is not supported for '{model}' on this ChatGPT plan. "
+                    "Choose a lower effort level."
+                )
         with suppress(OSError):
             if code in _EXPOSURE_REFUSALS:
                 timeout = peer.gettimeout()
@@ -1167,7 +1314,7 @@ class SessionBroker:
 
     def _reply_early_peer_refusal(self, peer: socket.socket, refusal: str) -> None:
         if refusal == "connection_retired":
-            self._send_peer_error(peer, False, 401, "session_revoked", "ChatGPT session is no longer active.")
+            self._send_peer_error(peer, False, 401, "session_revoked", _SESSION_INACTIVE_MSG)
         else:
             self._reply_peer_error(peer, refusal)
 
@@ -1177,6 +1324,30 @@ class SessionBroker:
         if headers_sent:
             return None
         return self._classify_peer_error(peer, cancel, code)
+
+    def _handle_route_or_connection_error(
+        self, peer: socket.socket, cancel: threading.Event, state: dict, error: BaseException,
+    ) -> bool:
+        if isinstance(error, ProfileError) and error.code == "profile_storage_busy":
+            state["outcome"] = error.code
+            self._send_peer_error(
+                peer, state["headers_sent"], 503, "storage_busy",
+                "ChatGPT profile state is temporarily busy; retry shortly.",
+            )
+            return True
+        if isinstance(error, (ProfileError, RouteUnavailable)):
+            state["outcome"] = "connection_retired"
+            self._send_peer_error(peer, state["headers_sent"], 401, "session_revoked", _SESSION_INACTIVE_MSG)
+            return True
+        if isinstance(error, ConnectionError):
+            refusal = self._classify_unstarted_peer_error(peer, cancel, state["headers_sent"], error.code)
+            if refusal is not None:
+                state["outcome"] = refusal
+                self._reply_peer_error(peer, refusal, state=state)
+                return True
+            state["outcome"] = error.code
+            return True
+        return False
 
     def _handle_peer_exception(
         self, peer: socket.socket, cancel: threading.Event, state: dict, error: BaseException,
@@ -1217,19 +1388,8 @@ class SessionBroker:
             state["outcome"] = error.code
             self._send_peer_error(peer, state["headers_sent"], 502, error.code, "Upstream response failed safety checks.")
             return
-        if isinstance(error, RouteUnavailable):
-            state["outcome"] = "connection_retired"
-            self._send_peer_error(peer, state["headers_sent"], 401, "session_revoked", "ChatGPT session is no longer active.")
-            return
-        if isinstance(error, (ConnectionError, StreamFailure)):
-            refusal = self._classify_unstarted_peer_error(peer, cancel, state["headers_sent"], error.code)
-            if refusal is not None:
-                state["outcome"] = refusal
-                self._reply_peer_error(peer, refusal)
-                return
-            state["outcome"] = error.code
-            return
-        state["outcome"] = "transport_error"
+        if not self._handle_route_or_connection_error(peer, cancel, state, error):
+            state["outcome"] = "transport_error"
 
     def _cleanup_peer(
         self, peer: socket.socket, cancel: threading.Event,
@@ -1281,7 +1441,7 @@ class SessionBroker:
             state["outcome"], usage = self._stream_responses_turn(peer, parsed, cancel, state, arrival=arrival)
         except (
             BudgetExceededError, OrdinaryHoldError, ProviderIntegrityError, RequestRefused, StreamAborted,
-            RouteUnavailable, ConnectionError, StreamFailure, OSError, EOFError,
+            ProfileError, RouteUnavailable, ConnectionError, OSError, EOFError,
         ) as error:
             self._handle_peer_exception(peer, cancel, state, error)
         finally:
@@ -1347,17 +1507,34 @@ class SessionBroker:
 
 
 def build_openai_provider_entry(
-    *, label: str, port: int, worker_token: str, models: tuple[str, ...]
+    *, label: str, port: int, worker_token: str, models: tuple[str, ...],
+    model_metadata: Mapping[str, object] | None = None,
 ) -> dict:
     """Build one OpenCode `providers[<id>]` entry pointing at an isolated OpenAI relay port."""
-    model_defs = {
-        slug: {
+    model_defs = {}
+    for slug in models:
+        meta = resolve_openai_model_metadata(slug, provided=model_metadata)
+        model_defs[slug] = {
             "name": slug,
-            "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
-            "limit": {"context": 128000, "output": 16384},
+            "capabilities": {
+                "tools": True,
+                "input": ["text"],
+                "output": ["text"],
+                "reasoning": {
+                    "supported": True,
+                    "effort": list(meta.reasoning_efforts),
+                },
+            },
+            "limit": {
+                "context": meta.context,
+                "input": meta.input,
+                "output": meta.output,
+            },
+            "variants": [
+                {"id": effort, "settings": {"reasoningEffort": effort}}
+                for effort in meta.reasoning_efforts
+            ],
         }
-        for slug in models
-    }
     return {
         "name": f"ChatGPT Subscription ({label})",
         "package": "@opencode/ai/providers/openai-compatible/responses",
@@ -1371,11 +1548,15 @@ def build_openai_provider_entry(
     }
 
 
-def generate_opencode_config(*, worker_token: str, models: tuple[str, ...]) -> dict:
+def generate_opencode_config(
+    *, worker_token: str, models: tuple[str, ...],
+    model_metadata: Mapping[str, object] | None = None,
+) -> dict:
     """Build the read-only /etc/opencode/opencode.json enforcing local-only ChatGPT routing."""
     default_model = "gpt-6.2-sol" if "gpt-6.2-sol" in models else models[0]
     provider = build_openai_provider_entry(
         label="Workstation Broker", port=RELAY_PORT_MIN, worker_token=worker_token, models=models,
+        model_metadata=model_metadata,
     )
     provider["name"] = "ChatGPT Subscription (Workstation Broker)"
     return {
@@ -2680,7 +2861,8 @@ def _build_relay_args(
         "--http-proxy=false", "--image-volume=ignore", *log_args, "--restart=no",
         "--user=0:0", "--ipc=private", "--pid=private", "--cgroupns=private",
         "--cap-drop=ALL", "--security-opt=no-new-privileges", *mcs_args, *_hardening_args(spec),
-        "--read-only", "--pids-limit=64", "--memory=128m", "--memory-swap=128m",
+        "--read-only", "--pids-limit=64",
+        f"--memory={RELAY_MEMORY_LIMIT}", f"--memory-swap={RELAY_MEMORY_LIMIT}",
         "-v", f"{job.source_dir}:/source:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.provider_socket.parent}:/provider:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.grant}:/grant:ro,Z,nosuid,nodev,noexec",

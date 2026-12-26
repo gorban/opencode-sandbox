@@ -601,6 +601,392 @@ class SessionProtocolTests(unittest.TestCase):
             p_delta.finalize()
         self.assertEqual(err_dn.exception.code, "tool_call_mismatch")
 
+    def test_reasoning_effort_max_accepted_and_unknown_rejected(self):
+        from oc_providers.contracts import VALID_REASONING_EFFORTS
+
+        self.assertEqual(
+            VALID_REASONING_EFFORTS,
+            ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
+        )
+        for effort in VALID_REASONING_EFFORTS:
+            with self.subTest(effort=effort):
+                raw = _http_req("POST", "/v1/responses", {
+                    "model": "gpt-6.2-sol", "stream": True, "store": False,
+                    "input": [{"role": "user", "content": "hi"}],
+                    "reasoning": {"effort": effort},
+                })
+                parsed = parse_worker_request(
+                    raw, expected_token="tok-secret", allowed_models=self.models, vault=self.vault,
+                )
+                self.assertEqual(parsed.body["reasoning"], {"effort": effort})
+        for bad_effort in ("ultra", "extreme", "", True, 1):
+            with self.subTest(bad_effort=bad_effort):
+                raw = _http_req("POST", "/v1/responses", {
+                    "model": "gpt-6.2-sol", "stream": True, "store": False,
+                    "input": [{"role": "user", "content": "hi"}],
+                    "reasoning": {"effort": bad_effort},
+                })
+                with self.assertRaises(RequestRefused) as err:
+                    parse_worker_request(
+                        raw, expected_token="tok-secret", allowed_models=self.models, vault=self.vault,
+                    )
+                self.assertEqual((err.exception.status, err.exception.code), (400, "invalid_request"))
+
+    def test_openai_model_metadata_validation_fallbacks_and_cap_invariance(self):
+        from oc_openai.session_broker import build_openai_provider_entry
+        from oc_openai.session_protocol import (
+            OpenAIModelMetadata,
+            parse_openai_model_metadata,
+            resolve_openai_model_metadata,
+        )
+        from oc_providers.launch_limits import (
+            OPENAI_UPSTREAM_INPUT_LIMIT,
+            OPENAI_UPSTREAM_OUTPUT_LIMIT,
+            compute_worst_case_turn_tokens,
+        )
+
+        # Valid /v1/models payload overrides context_window and supported_reasoning_levels (clamped & filtered).
+        parsed = parse_openai_model_metadata("gpt-6-luna", {
+            "slug": "gpt-6-luna",
+            "context_window": 2_500_000,
+            "input_modalities": ["text", "image"],
+            "supported_reasoning_levels": [
+                {"effort": "low"}, {"effort": "max"}, {"effort": "bogus"}, {"effort": "max"},
+            ],
+        })
+        self.assertEqual(parsed.context, 1_050_000)
+        self.assertEqual(parsed.input, OPENAI_UPSTREAM_INPUT_LIMIT)
+        self.assertEqual(parsed.output, OPENAI_UPSTREAM_OUTPUT_LIMIT)
+        self.assertEqual(parsed.reasoning_efforts, ("low", "max"))
+
+        # Bool / <1024 / negative / non-int context_window and oversized/invalid reasoning levels fall back safely.
+        for bad_ctx in (True, False, 512, 0, -100, "1050000"):
+            with self.subTest(bad_ctx=bad_ctx):
+                fb = parse_openai_model_metadata("gpt-6-luna", {
+                    "context_window": bad_ctx,
+                    "supported_reasoning_levels": [{"effort": "low"}] * 33,
+                })
+                self.assertEqual((fb.context, fb.input, fb.output), (128_000, 111_616, 16_384))
+                self.assertEqual(fb.reasoning_efforts, ("none", "low", "medium", "high", "xhigh", "max"))
+
+        # Defensive bool rejection in resolve_openai_model_metadata (P3-2).
+        bool_meta = OpenAIModelMetadata("gpt-6-luna", True, 1, False, ("max",))
+        resolved_bool = resolve_openai_model_metadata("gpt-6-luna", provided={"gpt-6-luna": bool_meta})
+        self.assertEqual((resolved_bool.context, resolved_bool.output), (128_000, 16_384))
+
+        # Conservative fallback limits (128k / 16k) when /v1/models omits context_window, with sourced effort sets.
+        astra = resolve_openai_model_metadata("gpt-6-astra")
+        self.assertEqual((astra.context, astra.input, astra.output), (128_000, 111_616, 16_384))
+        self.assertEqual(astra.reasoning_efforts, ("low", "medium", "high", "xhigh", "max"))
+        mini = resolve_openai_model_metadata("gpt-5.4-mini")
+        self.assertEqual((mini.context, mini.input, mini.output), (128_000, 111_616, 16_384))
+        self.assertEqual(mini.reasoning_efforts, ("none", "low", "medium", "high"))
+        unknown = resolve_openai_model_metadata("gpt-unknown-future")
+        self.assertEqual(unknown.reasoning_efforts, ("low", "medium", "high"))
+
+        # Provider entry emits array variants, capabilities.reasoning, real limits, and NEVER enables image input.
+        entry = build_openai_provider_entry(
+            label="personal",
+            port=8401,
+            worker_token="tok-secret",
+            models=("gpt-6-luna", "gpt-5.4-mini"),
+            model_metadata={"gpt-6-luna": parsed},
+        )
+        luna = entry["models"]["gpt-6-luna"]
+        self.assertEqual(luna["capabilities"]["input"], ["text"])
+        self.assertEqual(luna["capabilities"]["output"], ["text"])
+        self.assertEqual(luna["capabilities"]["reasoning"], {"supported": True, "effort": ["low", "max"]})
+        self.assertEqual(luna["limit"], {"context": 1_050_000, "input": 922_000, "output": 128_000})
+        self.assertEqual(
+            luna["variants"],
+            [{"id": "low", "settings": {"reasoningEffort": "low"}}, {"id": "max", "settings": {"reasoningEffort": "max"}}],
+        )
+        self.assertIsInstance(parsed, OpenAIModelMetadata)
+        # Larger opencode.json limits never raise compute_worst_case_turn_tokens ceilings.
+        wc_in, wc_out, wc_total = compute_worst_case_turn_tokens(500, has_replayed_encrypted_reasoning=True)
+        self.assertEqual((wc_in, wc_out, wc_total), (922_000, 128_000, 1_050_000))
+
+    def test_large_conversation_body_fits_8mib_and_oversized_names_compact_recovery(self):
+        import socket
+        import threading
+        import time
+        from types import SimpleNamespace
+        from oc_openai import session_protocol as sp
+        from oc_openai import session_relay
+
+        self.assertEqual(sp.MAX_INTERACTIVE_BODY, 8 * 1024 * 1024)
+        self.assertEqual(session_relay.MAX_BODY, sp.MAX_INTERACTIVE_BODY)
+
+        # Realistic conversation payload (~7.5 MiB, well past old 4 MiB ceiling) passes parse_worker_request.
+        big_text = "word " * 1_500_000  # ~7.5 MB JSON text
+        ok_req = _http_req("POST", "/v1/responses", {
+            "model": "gpt-6.2-sol", "stream": True, "store": False,
+            "input": [{"role": "user", "content": big_text}],
+        })
+        parsed = parse_worker_request(
+            ok_req, expected_token="tok-secret", allowed_models=self.models, vault=self.vault,
+        )
+        self.assertEqual(parsed.route, "responses")
+
+        # Payload above 8 MiB fails closed with HTTP 413 naming /compact or starting a new session.
+        too_big_body = b'{"model":"gpt-6.2-sol","stream":true,"store":false,"input":[{"role":"user","content":"' + (
+            b"a" * (sp.MAX_INTERACTIVE_BODY + 16)
+        ) + b'"}]}'
+        raw_over = (
+            "POST /v1/responses HTTP/1.1\r\n"
+            "Host: 127.0.0.1:8401\r\n"
+            "Authorization: Bearer tok-secret\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(too_big_body)}\r\n\r\n"
+        ).encode("ascii") + too_big_body
+        with self.assertRaises(RequestRefused) as err:
+            parse_worker_request(
+                raw_over, expected_token="tok-secret", allowed_models=self.models, vault=self.vault,
+            )
+        self.assertEqual((err.exception.status, err.exception.code), (413, "request_too_large"))
+        self.assertIn("/compact", err.exception.message)
+        self.assertIn("new session", err.exception.message)
+
+        # Real session_relay.forward_stream also returns HTTP 413 naming /compact without buffering oversized body.
+        w_client, w_relay = socket.socketpair()
+        b_relay, b_host = socket.socketpair()
+        self.addCleanup(w_client.close)
+        self.addCleanup(w_relay.close)
+        self.addCleanup(b_relay.close)
+        self.addCleanup(b_host.close)
+        lease = SimpleNamespace(active=lambda: True)
+        proof = b"p" * session_relay.relay.PROOF_SIZE
+        errors: list[Exception] = []
+
+        def _run_relay():
+            try:
+                with unittest.mock.patch.object(
+                    session_relay.relay, "deliver", side_effect=lambda _lease, sock, view: sock.send(view),
+                ):
+                    session_relay.forward_stream(w_relay, b_relay, lease, proof, time.monotonic() + 5.0)
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_run_relay, daemon=True)
+        t.start()
+        w_client.sendall(
+            (
+                "POST /v1/responses HTTP/1.1\r\n"
+                "Host: 127.0.0.1:8401\r\n"
+                "Authorization: Bearer tok-secret\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {session_relay.MAX_BODY + 1}\r\n\r\n"
+            ).encode("ascii")
+        )
+        w_client.settimeout(5.0)
+        resp = w_client.recv(4096)
+        t.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertTrue(resp.startswith(b"HTTP/1.1 413 Payload Too Large\r\n"), resp)
+        self.assertIn(b"request_too_large", resp)
+        self.assertIn(b"/compact", resp)
+        self.assertIn(b"new session", resp)
+
+    def test_real_projector_never_emits_response_completed_before_finalize_tail(self):
+        projector = SessionStreamProjector(
+            model="gpt-6.2-sol", local_response_id="resp_local_tail", vault=self.vault,
+            allowed_tools=frozenset({"read"}),
+        )
+        created_frames = projector.feed({"type": "response.created", "response": {"id": "resp_up", "status": "in_progress"}})
+        delta_frames = projector.feed({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "hi"})
+        completed_frames = projector.feed({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_up", "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}],
+                "usage": {"input_tokens": 11, "output_tokens": 3, "total_tokens": 14},
+            },
+        })
+        for frame in (*created_frames, *delta_frames, *completed_frames):
+            self.assertFalse(frame.startswith(b"event: response.completed\n"))
+        self.assertEqual(completed_frames, [])
+        tail = projector.finalize()
+        self.assertTrue(any(f.startswith(b"event: response.completed\n") for f in tail))
+        self.assertTrue(tail[-1].startswith(b"event: response.completed\n"))
+
+    def test_session_relay_avoids_copy_releases_request_before_streaming_and_uses_shared_256m_limit(self):
+        import socket
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+        from types import SimpleNamespace
+        from oc_google import session_adapter as google_adapter
+        from oc_google import text_relay as google_text_relay
+        from oc_openai import session_broker, session_relay, shell_cleanup_owner
+
+        self.assertEqual(session_relay.RELAY_MEMORY_LIMIT, "256m")
+
+        # 1. _read_request returns bytearray directly (no bytes(buf) doubling copy).
+        w_c, w_r = socket.socketpair()
+        self.addCleanup(w_c.close)
+        self.addCleanup(w_r.close)
+        w_r.setblocking(False)
+        req_bytes = b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nContent-Length: 4\r\n\r\nbody"
+        w_c.sendall(req_bytes)
+        lease = SimpleNamespace(active=lambda: True)
+        raw = session_relay._read_request(w_r, lease, time.monotonic() + 5.0)
+        self.assertIs(type(raw), bytearray)
+        self.assertEqual(bytes(raw), req_bytes)
+
+        # 2. forward_stream clears raw (len == 0) BEFORE waiting for broker response (no retained body).
+        #    Also verifies _send_all releases its memoryview cleanly even on exception.
+        wc2, wr2 = socket.socketpair()
+        br2, bh2 = socket.socketpair()
+        self.addCleanup(wc2.close)
+        self.addCleanup(wr2.close)
+        self.addCleanup(br2.close)
+        self.addCleanup(bh2.close)
+        captured_bufs: list[bytearray] = []
+        orig_read = session_relay._read_request
+
+        def _spy_read(worker, l_obj, dl):
+            out = orig_read(worker, l_obj, dl)
+            captured_bufs.append(out)
+            return out
+
+        proof = b"p" * session_relay.relay.PROOF_SIZE
+        errs2: list[Exception] = []
+
+        def _run_stream():
+            try:
+                with unittest.mock.patch.object(
+                    session_relay.relay, "deliver", side_effect=lambda _l, sock, view: sock.send(view),
+                ), unittest.mock.patch.object(session_relay, "_read_request", side_effect=_spy_read):
+                    session_relay.forward_stream(wr2, br2, lease, proof, time.monotonic() + 5.0)
+            except Exception as exc:
+                errs2.append(exc)
+
+        t2 = threading.Thread(target=_run_stream, daemon=True)
+        t2.start()
+        body80 = b"x" * 80
+        wc2.sendall(
+            b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nContent-Length: 80\r\n\r\n" + body80
+        )
+        bh2.settimeout(5.0)
+        prefix_len = len(session_relay.relay.PROOF_PREFIX) + len(proof) + 4
+        wire = b""
+        while len(wire) < prefix_len:
+            wire += bh2.recv(prefix_len - len(wire))
+        frame_len, = session_relay.REQUEST_LENGTH.unpack(wire[prefix_len - 4 : prefix_len])
+        received = wire[prefix_len:]
+        while len(received) < frame_len:
+            received += bh2.recv(frame_len - len(received))
+        deadline_wait = time.monotonic() + 2.0
+        while time.monotonic() < deadline_wait and (not captured_bufs or len(captured_bufs[0]) != 0):
+            time.sleep(0.01)
+        self.assertEqual(len(captured_bufs), 1)
+        self.assertEqual(len(captured_bufs[0]), 0, "request bytearray was not cleared before streaming")
+        bh2.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        bh2.close()
+        wc2.settimeout(5.0)
+        got = wc2.recv(4096)
+        t2.join(timeout=5.0)
+        self.assertEqual(errs2, [])
+        self.assertTrue(got.endswith(b"ok"))
+
+        # Verify _send_all releases its memoryview cleanly even when deliver raises (so raw.clear() works).
+        bad_buf = bytearray(b"hello world")
+        s_a, s_b = socket.socketpair()
+        self.addCleanup(s_a.close)
+        self.addCleanup(s_b.close)
+        s_a.setblocking(False)
+        with self.assertRaises(RuntimeError):
+            session_relay._send_all(
+                s_a, bad_buf, lease, time.monotonic() + 2.0,
+                deliver=lambda _l, _s, _v: (_ for _ in ()).throw(RuntimeError("boom")),
+            )
+        bad_buf.clear()
+        self.assertEqual(len(bad_buf), 0)
+
+        # 3. Both start places (session_broker._build_relay_args and google text_relay verifier) use
+        #    RELAY_MEMORY_LIMIT ("256m") for --memory and --memory-swap; cleanup containers stay 128m.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            job = SimpleNamespace(
+                source_dir=root / "source",
+                provider_socket=root / "provider" / "provider.sock",
+                grant=root / "grant",
+                proof_file=root / "proof" / "relay",
+                incarnation="inc_" + "a" * 32,
+                generation=1,
+                lease=SimpleNamespace(deadline_ns=time.monotonic_ns() + 60 * 10**9),
+            )
+            spec = {
+                "instance": "default", "pod": "oc", "agent": "oc-agent", "relay": "oc-openai-relay",
+                "relay_image": "sha256:" + "1" * 64, "agent_image": "sha256:" + "2" * 64,
+                "agent_mem": "4g", "level": "s0:c1,c2", "sandbox": str(root / "sb"), "cwd": "construct",
+                "home_vol": "oc-openai-home", "chromium": "oc-chromium", "postgres": "", "pg_secret": "",
+                "dind": "", "dind_run": "", "seccomp": str(root / ("seccomp-" + "a" * 32 + ".json")),
+                "seccomp_digest": "a" * 64, "hardening": "seccomp-" + "a" * 32 + "-core0",
+            }
+            args = session_broker._build_relay_args(spec, job, slot_index=0, port=8401, provider_label="openai/p")
+            self.assertIn(f"--memory={session_relay.RELAY_MEMORY_LIMIT}", args)
+            self.assertIn(f"--memory-swap={session_relay.RELAY_MEMORY_LIMIT}", args)
+            self.assertNotIn("--memory=128m", args)
+            # Google text_relay._validate_builder_args accepts the exact 256m args too.
+            google_text_relay._validate_builder_args(args, spec, job, 0, 8401, "openai/p")
+            cleanup_src = Path(shell_cleanup_owner.__file__).read_text(encoding="utf-8")
+            self.assertIn("--memory=128m", cleanup_src)
+
+        # 4. Google host broker accepts requests between 4 MiB and 8 MiB and cleanly refuses > 8 MiB.
+        body_5m = b"{" + b" " * (5 * 1024 * 1024) + b"}"
+        raw_5m = (
+            f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\n"
+            f"Authorization: Bearer tok-g\r\nContent-Length: {len(body_5m)}\r\n\r\n"
+        ).encode("ascii") + body_5m
+        route_5m, parsed_5m = google_adapter._parse_http_head(raw_5m, "tok-g", 8401)
+        self.assertEqual((route_5m, len(parsed_5m)), ("responses", len(body_5m)))
+        body_over = b"a" * (session_relay.MAX_BODY + 1)
+        raw_over_g = (
+            f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\n"
+            f"Authorization: Bearer tok-g\r\nContent-Length: {len(body_over)}\r\n\r\n"
+        ).encode("ascii") + body_over
+        with self.assertRaises(RequestRefused) as g_err:
+            google_adapter._parse_http_head(raw_over_g, "tok-g", 8401)
+        self.assertEqual(g_err.exception.code, "message_too_large")
+
+    def test_model_metadata_clamps_small_context_skips_non_dict_levels_and_falls_back_on_empty_efforts(self):
+        # 1. A small context_window gives half of it to the output, so the input stays positive.
+        small = session_protocol.parse_openai_model_metadata(
+            "gpt-5.4-mini",
+            {
+                "slug": "gpt-5.4-mini",
+                "context_window": 8192,
+                "supported_reasoning_levels": ["not-a-dict", {"effort": "high"}],
+            },
+        )
+        self.assertEqual((small.context, small.output, small.input), (8192, 4096, 4096))
+        self.assertEqual(small.reasoning_efforts, ("high",))
+
+        # 2. Pre-parsed metadata whose reasoning_efforts contain only unknown labels falls back to defaults.
+        bad_meta = session_protocol.OpenAIModelMetadata(
+            slug="gpt-5.4",
+            context=200_000,
+            input=100_000,
+            output=100_000,
+            reasoning_efforts=("unknown_level",),
+        )
+        fallback = session_protocol.resolve_openai_model_metadata("gpt-5.4", provided={"gpt-5.4": bad_meta})
+        self.assertEqual(fallback, session_protocol.parse_openai_model_metadata("gpt-5.4"))
+
+        # 3. Pre-parsed metadata whose output is not smaller than its context gets half of the context as output.
+        large_output = session_protocol.OpenAIModelMetadata(
+            slug="gpt-5.4",
+            context=4096,
+            input=4096,
+            output=8192,
+            reasoning_efforts=("high",),
+        )
+        halved = session_protocol.resolve_openai_model_metadata("gpt-5.4", provided={"gpt-5.4": large_output})
+        self.assertEqual((halved.context, halved.output, halved.input), (4096, 2048, 2048))
+        self.assertEqual(halved.reasoning_efforts, ("high",))
+
 
 if __name__ == "__main__":
     unittest.main()

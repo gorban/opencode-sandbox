@@ -155,6 +155,7 @@ _UNAVAILABLE_MESSAGES = {
 
 _PROFILE_REASONS = {
     "profile_busy": Reason.PROFILE_BUSY,
+    "profile_storage_busy": Reason.PROFILE_BUSY,
     "profile_connect_busy": Reason.PROFILE_CONNECT_BUSY,
     "profile_stale": Reason.CONNECTION_CHANGED,
     "profile_unknown": Reason.PROFILE_NOT_FOUND,

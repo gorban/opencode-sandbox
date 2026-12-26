@@ -37,6 +37,7 @@ from .contracts import (
     ReadinessState,
     SelectionState,
     UiMode,
+    VALID_REASONING_EFFORTS,
     format_model_name,
     is_valid_instance_label,
     is_valid_model_slug,
@@ -69,9 +70,16 @@ _INCLUDE_SLUG_RE = re.compile(r"[a-z0-9._-]{1,64}\Z", re.ASCII)
 _MODALITIES = frozenset({"text", "image"})
 _SETTINGS_ALLOWED_KEYS = frozenset({"baseURL", "apiKey", "store", "include"})
 _ENTRY_KEYS = frozenset({"name", "package", "settings", "models"})
-_MODEL_DEF_KEYS = frozenset({"name", "capabilities", "limit"})
-_CAPABILITY_KEYS = frozenset({"tools", "input", "output"})
-_LIMIT_KEYS = frozenset({"context", "output"})
+_MODEL_DEF_REQUIRED_KEYS = frozenset({"name", "capabilities", "limit"})
+_MODEL_DEF_OPTIONAL_KEYS = frozenset({"variants"})
+_MODEL_DEF_KEYS = _MODEL_DEF_REQUIRED_KEYS | _MODEL_DEF_OPTIONAL_KEYS
+_CAPABILITY_REQUIRED_KEYS = frozenset({"tools", "input", "output"})
+_CAPABILITY_OPTIONAL_KEYS = frozenset({"reasoning"})
+_CAPABILITY_KEYS = _CAPABILITY_REQUIRED_KEYS | _CAPABILITY_OPTIONAL_KEYS
+_LIMIT_REQUIRED_KEYS = frozenset({"context", "output"})
+_LIMIT_OPTIONAL_KEYS = frozenset({"input"})
+_LIMIT_KEYS = _LIMIT_REQUIRED_KEYS | _LIMIT_OPTIONAL_KEYS
+_VALID_REASONING_EFFORT_SET = frozenset(VALID_REASONING_EFFORTS)
 _NORMAL_TOP_KEYS = frozenset({_KEY_SCHEMA, "model", "update", "mcp", "providers", "policies"})
 _HARDENED_TOP_KEYS = frozenset(
     {_KEY_SCHEMA, "model", "update", "providers", "policies", "snapshots", "permissions", "plugins"}
@@ -727,25 +735,83 @@ def _validate_modalities(values: object) -> None:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, "Invalid provider model modality declaration.")
 
 
+def _validate_reasoning_capability(slug: str, reasoning: object) -> None:
+    if (
+        not isinstance(reasoning, dict)
+        or type(reasoning) is not dict
+        or set(reasoning) != {"supported", "effort"}
+    ):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid reasoning capability for '{slug}'.")
+    if type(reasoning["supported"]) is not bool:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid reasoning support flag for '{slug}'.")
+    efforts = reasoning["effort"]
+    if (
+        type(efforts) is not list
+        or not efforts
+        or len(efforts) > len(VALID_REASONING_EFFORTS)
+        or any(type(item) is not str or item not in _VALID_REASONING_EFFORT_SET for item in efforts)
+        or len(set(efforts)) != len(efforts)
+    ):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid reasoning effort list for '{slug}'.")
+
+
+def _validate_model_variants(slug: str, variants: object) -> None:
+    if (
+        not isinstance(variants, list)
+        or type(variants) is not list
+        or not variants
+        or len(variants) > len(VALID_REASONING_EFFORTS)
+    ):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model variants for '{slug}'.")
+    seen: set[str] = set()
+    for entry in variants:
+        if type(entry) is not dict or set(entry) != {"id", "settings"}:
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model variant entry for '{slug}'.")
+        vid = entry["id"]
+        settings = entry["settings"]
+        if (
+            type(vid) is not str
+            or vid not in _VALID_REASONING_EFFORT_SET
+            or vid in seen
+            or type(settings) is not dict
+            or set(settings) != {"reasoningEffort"}
+            or settings["reasoningEffort"] != vid
+        ):
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model variant setting for '{slug}'.")
+        seen.add(vid)
+
+
+def _validate_model_limits(slug: str, lim: object) -> None:
+    if type(lim) is not dict or not _LIMIT_REQUIRED_KEYS <= set(lim) <= _LIMIT_KEYS:
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model limits for '{slug}'.")
+    for key, bound in lim.items():
+        if type(bound) is not int or not 1 <= bound <= 10_000_000:
+            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model {key} limit for '{slug}'.")
+    if lim["output"] > lim["context"] or ("input" in lim and lim["input"] > lim["context"]):
+        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model limit relation for '{slug}'.")
+
+
 def _validate_model_definition(slug: str, defn: object, *, row_name: str, proof_hardened: bool) -> None:
-    if not isinstance(defn, dict) or type(defn) is not dict or set(defn) != _MODEL_DEF_KEYS:
+    if type(defn) is not dict or not _MODEL_DEF_REQUIRED_KEYS <= set(defn) <= _MODEL_DEF_KEYS:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Unexpected model schema for '{slug}'.")
     if type(defn["name"]) is not str or defn["name"] != row_name:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Model display name mismatch for '{slug}'.")
     caps = defn["capabilities"]
-    if type(caps) is not dict or set(caps) != _CAPABILITY_KEYS or type(caps["tools"]) is not bool:
+    if (
+        type(caps) is not dict
+        or not _CAPABILITY_REQUIRED_KEYS <= set(caps) <= _CAPABILITY_KEYS
+        or type(caps["tools"]) is not bool
+    ):
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model capabilities for '{slug}'.")
     if proof_hardened and caps["tools"] is not False:
         raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Hardened proof model '{slug}' must disable tools.")
     _validate_modalities(caps["input"])
     _validate_modalities(caps["output"])
-    lim = defn["limit"]
-    if type(lim) is not dict or set(lim) != _LIMIT_KEYS:
-        raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model limits for '{slug}'.")
-    for key in ("context", "output"):
-        bound = lim[key]
-        if type(bound) is not int or not 1 <= bound <= 10_000_000:
-            raise ProviderIntegrityError(_ERR_INVALID_ENTRY, f"Invalid model {key} limit for '{slug}'.")
+    if "reasoning" in caps:
+        _validate_reasoning_capability(slug, caps["reasoning"])
+    _validate_model_limits(slug, defn["limit"])
+    if "variants" in defn:
+        _validate_model_variants(slug, defn["variants"])
 
 
 def _validate_provider_settings(settings: object, *, assigned_port: int, assigned_token: str) -> None:

@@ -23,10 +23,11 @@ PROVIDER = ("127.0.0.1", 8401)
 RELAY_PORT_MIN = 8401
 RELAY_PORT_MAX = 8416
 MAX_HEADER = 16 * 1024
-MAX_BODY = 4 * 1024 * 1024
+MAX_BODY = 8 * 1024 * 1024
+RELAY_MEMORY_LIMIT = "256m"
 MAX_WIRE_RESPONSE = 9 * 1024 * 1024
 REQUEST_TIMEOUT = 15
-STREAM_TIMEOUT = 330
+STREAM_TIMEOUT = 630
 CHUNK = 16 * 1024
 REQUEST_LENGTH = struct.Struct("!I")
 READY_MARKER = b"OC_RELAY_READY"
@@ -39,6 +40,25 @@ _LENGTH = re.compile(rb"(?:0|[1-9]\d{0,7})\Z")
 
 class RelayError(ValueError):
     """A bounded framing or lease refusal on the interactive relay."""
+
+
+class _RequestTooLargeError(RelayError):
+    """Raised when Content-Length exceeds MAX_BODY so the relay can return HTTP 413."""
+
+
+_TOO_LARGE_BODY = (
+    b'{"error":{"type":"broker_error","code":"request_too_large",'
+    b'"message":"Request exceeds the 8 MiB sandbox size limit. '
+    b'Run /compact or start a new session to shorten the conversation."}}'
+)
+_TOO_LARGE_RESPONSE = (
+    b"HTTP/1.1 413 Payload Too Large\r\n"
+    b"Content-Type: application/json\r\n"
+    b"Cache-Control: no-store\r\n"
+    b"Connection: close\r\n"
+    + f"Content-Length: {len(_TOO_LARGE_BODY)}\r\n\r\n".encode("ascii")
+    + _TOO_LARGE_BODY
+)
 
 
 _OTHER_CLOSED = select.POLLHUP | select.POLLERR | select.POLLNVAL
@@ -104,16 +124,19 @@ def _recv_some(peer, size, lease, deadline, other=None, *, on_other_rdhup=None):
 
 
 def _send_all(peer, data, lease, deadline, *, other=None, deliver=None):
-    view = memoryview(data)
-    while view:
-        _wait(peer, select.POLLOUT, lease, deadline, other)
-        try:
-            sent = peer.send(view) if deliver is None else deliver(lease, peer, view)
-        except BlockingIOError:
-            continue
-        if not 0 < sent <= len(view):
-            raise RelayError("relay write refused")
-        view = view[sent:]
+    with memoryview(data) as root:
+        offset = 0
+        total = len(root)
+        while offset < total:
+            _wait(peer, select.POLLOUT, lease, deadline, other)
+            with root[offset:] as view:
+                try:
+                    sent = peer.send(view) if deliver is None else deliver(lease, peer, view)
+                except BlockingIOError:
+                    continue
+            if not 0 < sent <= total - offset:
+                raise RelayError("relay write refused")
+            offset += sent
 
 
 def _parse_header_line(line: bytes, length: int | None) -> int | None:
@@ -143,11 +166,11 @@ def _parse_content_length(header: bytes) -> int:
             return 0
         raise RelayError("POST requires Content-Length")
     if length > MAX_BODY:
-        raise RelayError("request body exceeds limit")
+        raise _RequestTooLargeError("request body exceeds limit")
     return length
 
 
-def _read_request(worker: socket.socket, lease: relay.Lease, deadline: float) -> bytes:
+def _read_request(worker: socket.socket, lease: relay.Lease, deadline: float) -> bytearray:
     buf = bytearray()
     while (end := buf.find(_END)) < 0:
         remaining = MAX_HEADER - len(buf)
@@ -165,7 +188,7 @@ def _read_request(worker: socket.socket, lease: relay.Lease, deadline: float) ->
         if not chunk:
             raise RelayError("worker closed before request body finished")
         buf.extend(chunk)
-    return bytes(buf)
+    return buf
 
 
 def forward_stream(worker: socket.socket, broker: socket.socket, lease: relay.Lease,
@@ -176,9 +199,17 @@ def forward_stream(worker: socket.socket, broker: socket.socket, lease: relay.Le
     worker.setblocking(False)
     broker.setblocking(False)
     req_deadline = min(deadline, time.monotonic() + REQUEST_TIMEOUT)
-    raw = _read_request(worker, lease, req_deadline)
-    _send_all(broker, relay.PROOF_PREFIX + proof + REQUEST_LENGTH.pack(len(raw)), lease, deadline, other=worker)
-    _send_all(broker, raw, lease, deadline, other=worker)
+    try:
+        raw = _read_request(worker, lease, req_deadline)
+    except _RequestTooLargeError:
+        _send_all(worker, _TOO_LARGE_RESPONSE, lease, req_deadline, deliver=relay.deliver)
+        return
+    try:
+        _send_all(broker, relay.PROOF_PREFIX + proof + REQUEST_LENGTH.pack(len(raw)), lease, deadline, other=worker)
+        _send_all(broker, raw, lease, deadline, other=worker)
+    finally:
+        raw.clear()
+        del raw
 
     rdhup_sent = False
 

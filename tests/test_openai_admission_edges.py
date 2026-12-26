@@ -577,14 +577,19 @@ class SessionAdapterTests(unittest.TestCase):
         for code, integrity in (('invalid_connection_state', True), ('connection_storage_unavailable', True),
                                 ('provider_network_error', False)):
             with self.subTest(code=code):
-                conn = types.SimpleNamespace(models=unittest.mock.Mock(side_effect=ConnectionError(code)))
+                conn = types.SimpleNamespace(
+                    models_with_metadata=unittest.mock.Mock(side_effect=ConnectionError(code)),
+                )
                 if integrity:
                     with self.assertRaises(ProviderIntegrityError):
                         adapter._preflight_models(conn, 'binding')
                 else:
-                    self.assertEqual(adapter._preflight_models(conn, 'binding', deadline=1.0, cancelled=None), ())
-        conn = types.SimpleNamespace(models=lambda binding: None)
-        self.assertEqual(adapter._preflight_models(conn, 'binding'), ())
+                    self.assertEqual(
+                        adapter._preflight_models(conn, 'binding', deadline=1.0, cancelled=None),
+                        ((), None, code),
+                    )
+        conn = types.SimpleNamespace(models_with_metadata=lambda binding: ((), {}))
+        self.assertEqual(adapter._preflight_models(conn, 'binding'), ((), None, None))
 
     def test_preflight_maps_each_route_failure_to_a_readiness(self):
         other = ProviderInstanceSpec(kind='openai', label='personal', enabled=True, auth_mode='api_key')
@@ -599,7 +604,7 @@ class SessionAdapterTests(unittest.TestCase):
             self.adapter(ScriptedBackend(error=RouteUnavailable(Reason.PLACEMENT))).preflight_for_admission(
                 self.instance)
         self.assertEqual(caught.exception.code, Reason.PLACEMENT.value)
-        backend = ScriptedBackend(connection=types.SimpleNamespace(models=lambda binding: ()))
+        backend = ScriptedBackend(connection=types.SimpleNamespace(models_with_metadata=lambda binding: ((), {})))
         with patch.object(session_adapter.OpenAISessionAdapter, '_inspect_shared_exposure', return_value=None):
             self.assertEqual(self.adapter(backend).preflight_for_admission(self.instance).readiness,
                              ReadinessState.NEEDS_VERIFY)

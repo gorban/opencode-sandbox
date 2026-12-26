@@ -5,7 +5,7 @@ readiness DTOs, and the narrow workstation auth/session protocols. It carries
 no I/O, no credentials, and no provider-specific stream, lease, or safety logic.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
@@ -23,6 +23,9 @@ SlotRouteState = Literal["pending", "active", "retired"]
 
 PROVIDERS: frozenset[str] = frozenset({"openai", "claude", "google"})
 AUTH_MODES: frozenset[str] = frozenset({"subscription", "api_key"})
+VALID_REASONING_EFFORTS: tuple[str, ...] = (
+    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+)
 MAX_PROVIDER_SLOTS = 16
 RELAY_PORT_MIN = 8401
 RELAY_PORT_MAX = RELAY_PORT_MIN + MAX_PROVIDER_SLOTS - 1
@@ -275,6 +278,7 @@ class InstancePreflight:
     ordinary_hold: OrdinaryHoldSummary | None = None
     route_policy: str = ""
     handle: object = None
+    model_metadata: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)

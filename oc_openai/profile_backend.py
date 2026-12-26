@@ -212,7 +212,12 @@ class ProfileBackend:
         """Return (label, selection_epoch, Connection, Binding) for the active registration."""
         if not self._reviewed:
             raise RouteUnavailable(Reason.QUALIFICATION)
-        profile = self.profiles.selected()
+        try:
+            profile = self.profiles.selected()
+        except ProfileError as error:
+            if error.code == "profile_storage_busy":
+                raise RouteUnavailable(Reason.PROFILE_BUSY) from None
+            raise
         if profile is None or profile.retiring or profile.client_id is None:
             raise RouteUnavailable(Reason.CONNECTION_CHANGED)
         conn = self._connection(profile.directory)
@@ -224,8 +229,9 @@ class ProfileBackend:
                     binding = conn.binding(expected_client=profile.client_id)
                 except ConnectionError as error:
                     binding_error = error
-        except ProfileError:
-            raise RouteUnavailable(Reason.CONNECTION_CHANGED) from None
+        except ProfileError as error:
+            reason = Reason.PROFILE_BUSY if error.code == "profile_storage_busy" else Reason.CONNECTION_CHANGED
+            raise RouteUnavailable(reason) from None
         if binding_error is not None:
             raise _mapped_connection_error(binding_error) from None
         return profile.label, profile.epoch, conn, binding
@@ -234,7 +240,12 @@ class ProfileBackend:
         """Return (profile, Connection, Binding) for a named published non-retiring registration."""
         if not self._reviewed:
             raise RouteUnavailable(Reason.QUALIFICATION)
-        view = self.profiles.snapshot()
+        try:
+            view = self.profiles.snapshot()
+        except ProfileError as error:
+            if error.code == "profile_storage_busy":
+                raise RouteUnavailable(Reason.PROFILE_BUSY) from None
+            raise
         profile = next((item for item in view.saved if item.label == label), None)
         if profile is None or profile.retiring or profile.client_id is None:
             raise RouteUnavailable(Reason.PROFILE_NOT_FOUND if profile is None else Reason.CONNECTION_CHANGED)
@@ -249,8 +260,9 @@ class ProfileBackend:
                     binding = conn.binding(expected_client=profile.client_id)
                 except ConnectionError as error:
                     binding_error = error
-        except ProfileError:
-            raise RouteUnavailable(Reason.CONNECTION_CHANGED) from None
+        except ProfileError as error:
+            reason = Reason.PROFILE_BUSY if error.code == "profile_storage_busy" else Reason.CONNECTION_CHANGED
+            raise RouteUnavailable(reason) from None
         if binding_error is not None:
             raise _mapped_connection_error(binding_error) from None
         return profile, conn, binding
@@ -262,7 +274,9 @@ class ProfileBackend:
                 label, selection_epoch, directory=directory, client_id=client_id,
             ):
                 return True
-        except ProfileError:
+        except ProfileError as error:
+            if error.code == "profile_storage_busy":
+                raise
             return False
 
     def profile_fence(self, label: str, selection_epoch: str, *, directory: Path, client_id: str):
@@ -274,7 +288,9 @@ class ProfileBackend:
                     label, selection_epoch, directory=directory, client_id=client_id,
                 ):
                     yield
-            except ProfileError:
+            except ProfileError as error:
+                if error.code == "profile_storage_busy":
+                    raise
                 raise RouteUnavailable(Reason.CONNECTION_CHANGED) from None
 
         return _fence()
@@ -298,8 +314,9 @@ class ProfileBackend:
 
         try:
             lease_cm, lease = acquire_via(acquire)
-        except ProfileError:
-            raise RouteUnavailable(Reason.CONNECTION_CHANGED) from None
+        except ProfileError as error:
+            reason = Reason.PROFILE_BUSY if error.code == "profile_storage_busy" else Reason.CONNECTION_CHANGED
+            raise RouteUnavailable(reason) from None
 
         exc = (None, None, None)
         try:
@@ -354,8 +371,9 @@ class ProfileBackend:
             try:
                 with self.profiles.selected_fence(label, selection_epoch):
                     yield
-            except ProfileError:
-                raise RouteUnavailable(Reason.CONNECTION_CHANGED) from None
+            except ProfileError as error:
+                reason = Reason.PROFILE_BUSY if error.code == "profile_storage_busy" else Reason.CONNECTION_CHANGED
+                raise RouteUnavailable(reason) from None
 
         return _fence()
 
