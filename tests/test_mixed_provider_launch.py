@@ -6754,6 +6754,460 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
             self.assertNotIn("worker_leases", final_state)
             conn.require_switchable()
 
+    def test_claude_session_mounts_and_agent_args_wiring(self):
+        from oc_claude.t2c_session_adapter import ClaudeAgentMounts
+        from oc_providers.catalog import ResolvedLaunchPlan
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
+
+        spec = {
+            "instance": "default", "pod": "oc", "agent": "oc-agent", "relay": "oc-openai-relay",
+            "chromium": "oc-chromium", "postgres": "", "pg_secret": "", "dind": "", "dind_run": "",
+            "home_vol": "oc-openai-home", "level": "s0:c1,c2", "agent_mem": "2g",
+            "agent_image": "a" * 64, "relay_image": "b" * 64, "sandbox": "/tmp/sbox", "cwd": "proj",
+            **hardening_spec(),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            cfg_path = session_broker._write_session_opencode_config(root, {})
+            xdg_dir = root / "opencode-xdg"
+
+            args_no_claude = session_broker._build_agent_args(spec, cfg_path, xdg_dir)
+            self.assertIn("OPENCODE_DISABLE_CLAUDE_CODE=true", args_no_claude)
+            self.assertIn(f"{xdg_dir}:/etc/opencode-xdg:ro,Z,nosuid,nodev,noexec", args_no_claude)
+            self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", args_no_claude)
+
+            oa_item = InstancePreflight(
+                ProviderInstanceSpec(kind="openai", label="p", enabled=True, auth_mode="subscription"),
+                ReadinessState.READY, ("gpt-5.4",),
+            )
+            plan_oa = ResolvedLaunchPlan((oa_item,), (), {}, "openai--p", "gpt-5.4", "full", "default")
+            self.assertIsNone(session_broker._prepare_claude_session_mounts(root, spec, plan_oa, {}, {"openai--p": 8401}, {"openai--p": "t"}))
+
+            cl_item = InstancePreflight(
+                ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on"),
+                ReadinessState.READY, ("claude-sonnet-4-6",),
+            )
+            plan_cl = ResolvedLaunchPlan((cl_item,), (), {}, "claude--work", "claude-sonnet-4-6", "full", "default")
+            configured = {}
+
+            class _FakeClaudeAdapter:
+                def configure_launch_context(self, **kw):
+                    configured.update(kw)
+
+            staged = session_broker._prepare_claude_session_mounts(
+                root, spec, plan_cl, {"claude": _FakeClaudeAdapter()},
+                {"claude--work": 8402}, {"claude--work": "tok-w"},
+            )
+            self.assertIsNotNone(staged)
+            self.assertEqual(os.stat(staged.routes_path).st_mode & 0o777, 0o400)
+            self.assertEqual(os.stat(staged.shim_path).st_mode & 0o777, 0o500)
+            self.assertEqual(configured["derived_cwd"], "/sandbox/proj")
+            self.assertEqual(configured["claude_slot_count"], 1)
+
+            args_with_claude = session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=staged)
+            # OPENCODE_DISABLE_CLAUDE_CODE=true stays set even when Claude is on
+            # (in opencode-2.3.0 it only disables reading .claude config/skills, not claude-agent).
+            self.assertIn("OPENCODE_DISABLE_CLAUDE_CODE=true", args_with_claude)
+            self.assertIn(f"{xdg_dir}:/etc/opencode-xdg:ro,Z,nosuid,nodev,noexec", args_with_claude)
+            self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", args_with_claude)
+            self.assertIn("OPENCODE_CLAUDE_PATH=/run/oc-claude/shim", args_with_claude)
+            self.assertIn("CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config", args_with_claude)
+            self.assertIn(f"{staged.routes_path}:/etc/oc-claude/routes.json:ro,Z,nosuid,nodev,noexec", args_with_claude)
+            self.assertIn(f"seccomp={spec['seccomp']}", args_with_claude)
+            self.assertIn("core=0", args_with_claude)
+            self.assertIn(f"oc.hardening={spec['hardening']}", args_with_claude)
+            self.assertEqual(session_broker._claude_mount_kwargs(None), {})
+            self.assertEqual(session_broker._claude_mount_kwargs(staged), {"claude_mounts": staged})
+
+            # Also handle adapter without configure_launch_context cleanly
+            staged2 = session_broker._prepare_claude_session_mounts(
+                root, spec, plan_cl, {"claude": object()},
+                {"claude--work": 8402}, {"claude--work": "tok-w"},
+            )
+            self.assertIsNotNone(staged2)
+
+    def test_start_session_agent_with_xdg_confinement_and_claude_mounts_together(self):
+        from oc_providers.catalog import ResolvedLaunchPlan
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
+
+        base_spec = {
+            "instance": "default", "pod": "oc", "agent": "oc-agent", "relay": "oc-openai-relay",
+            "chromium": "oc-chromium", "postgres": "", "pg_secret": "oc-pg", "dind": "oc-dind",
+            "dind_run": "/run/dind-host", "home_vol": "oc-openai-home", "level": "s0:c1,c2",
+            "agent_mem": "2g", "agent_image": "a" * 64, "relay_image": "b" * 64,
+            "sandbox": "/tmp/sbox", "cwd": "proj", **hardening_spec(),
+        }
+        cl_item = InstancePreflight(
+            ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on"),
+            ReadinessState.READY, ("claude-sonnet-4-6",),
+        )
+        plan_cl = ResolvedLaunchPlan((cl_item,), (), {}, "claude--work", "claude-sonnet-4-6", "full", "default")
+        fake_id = "c" * 64
+
+        with tempfile.TemporaryDirectory() as td:
+            real_base = Path(td) / "var-home"
+            real_base.mkdir(mode=0o700)
+            link_base = Path(td) / "home-alias"
+            link_base.symlink_to(real_base)
+            user_home = link_base / "user"
+            user_home.mkdir(mode=0o700)
+            root = user_home / "session-root"
+            root.mkdir(mode=0o700)
+            cfg_path = session_broker._write_session_opencode_config(root, {})
+            xdg_dir = root / "opencode-xdg"
+            staged = session_broker._prepare_claude_session_mounts(
+                root, base_spec, plan_cl, {}, {"claude--work": 8402}, {"claude--work": "tok-w"},
+            )
+            self.assertIsNotNone(staged)
+            self.assertNotEqual(str(staged.shim_path), os.path.realpath(staged.shim_path))
+
+            # Verify both exact staged spelling and canonical (realpath) spelling pass
+            for use_canonical in (False, True):
+                with self.subTest(use_canonical=use_canonical):
+                    stop = threading.Event()
+                    coord = session_broker._SessionSlotCoordinator(stop)
+                    self.addCleanup(coord.release_slot_root_pins)
+                    recorded: list[tuple[str, ...]] = []
+
+                    def fake_podman(*args, _rec=recorded):
+                        _rec.append(args)
+                        return subprocess.CompletedProcess(args, 0, stdout=f"{fake_id}\n".encode("ascii"), stderr=b"")
+
+                    def fmt(p: Path) -> str:
+                        return os.path.realpath(p) if use_canonical else str(p)
+
+                    good_inspect = {
+                        "HostConfig": {
+                            "SecurityOpt": [
+                                "no-new-privileges",
+                                f"label=level:{base_spec['level']}",
+                                f"seccomp={base_spec['seccomp']}",
+                            ],
+                            "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
+                        },
+                        "Mounts": [
+                            {"Type": "bind", "Destination": "/sandbox", "RW": True},
+                            {"Type": "volume", "Destination": "/root", "RW": True},
+                            {"Type": "bind", "Destination": "/etc/opencode/opencode.json", "RW": False},
+                            {"Type": "bind", "Destination": "/etc/opencode-xdg", "Source": fmt(xdg_dir), "RW": False},
+                            {"Type": "bind", "Destination": "/run/secrets/oc-pgpass", "RW": False},
+                            {"Type": "bind", "Destination": "/run/dind", "RW": True},
+                            {"Type": "bind", "Destination": "/run/oc-claude/shim", "Source": fmt(staged.shim_path), "RW": False},
+                            {"Type": "bind", "Destination": "/etc/oc-claude/routes.json", "Source": fmt(staged.routes_path), "RW": False},
+                            {"Type": "bind", "Destination": "/run/oc-claude/empty-config", "Source": fmt(staged.empty_config_dir), "RW": False},
+                        ],
+                        "Config": {
+                            "Labels": {"oc.hardening": base_spec["hardening"]},
+                            "Env": [
+                                "XDG_CONFIG_HOME=/etc/opencode-xdg",
+                                "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+                                "ENV=/etc/opencode-xdg/restore-xdg.sh",
+                                "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+                                "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+                            ],
+                        },
+                    }
+                    with (
+                        patch.object(session_broker, "podman", side_effect=fake_podman),
+                        patch.object(session_broker, "inspected", return_value=good_inspect),
+                    ):
+                        cid = session_broker._start_session_agent(
+                            base_spec, plan_cl, cfg_path, xdg_dir, coord, None, claude_mounts=staged,
+                        )
+                    self.assertEqual(cid, fake_id)
+                    self.assertEqual(len(recorded), 1)
+                    argv = list(recorded[0])
+                    self.assertIn(f"{xdg_dir}:/etc/opencode-xdg:ro,Z,nosuid,nodev,noexec", argv)
+                    self.assertIn("XDG_CONFIG_HOME=/etc/opencode-xdg", argv)
+                    self.assertIn(f"{staged.shim_path}:/run/oc-claude/shim:ro,Z,nosuid,nodev", argv)
+                    self.assertIn(f"{staged.routes_path}:/etc/oc-claude/routes.json:ro,Z,nosuid,nodev,noexec", argv)
+                    self.assertIn(f"{staged.empty_config_dir}:/run/oc-claude/empty-config:ro,Z,nosuid,nodev,noexec", argv)
+                    self.assertIn("OPENCODE_CLAUDE_PATH=/run/oc-claude/shim", argv)
+                    self.assertIn("CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config", argv)
+
+    def test_start_session_agent_refuses_foreign_mount_with_xdg_and_claude_mounts(self):
+        from oc_claude.t2c_session_adapter import ClaudeAgentMounts
+        from oc_providers.catalog import ResolvedLaunchPlan
+        from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
+
+        spec = {
+            "instance": "default", "pod": "oc", "agent": "oc-agent", "relay": "oc-openai-relay",
+            "chromium": "oc-chromium", "postgres": "", "pg_secret": "", "dind": "", "dind_run": "",
+            "home_vol": "oc-openai-home", "level": "s0:c1,c2", "agent_mem": "2g",
+            "agent_image": "a" * 64, "relay_image": "b" * 64, "sandbox": "/tmp/sbox", "cwd": "proj",
+            **hardening_spec(),
+        }
+        cl_item = InstancePreflight(
+            ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on"),
+            ReadinessState.READY, ("claude-sonnet-4-6",),
+        )
+        plan_cl = ResolvedLaunchPlan((cl_item,), (), {}, "claude--work", "claude-sonnet-4-6", "full", "default")
+        oa_item = InstancePreflight(
+            ProviderInstanceSpec(kind="openai", label="p", enabled=True, auth_mode="subscription"),
+            ReadinessState.READY, ("gpt-5.4",),
+        )
+        plan_oa = ResolvedLaunchPlan((oa_item,), (), {}, "openai--p", "gpt-5.4", "full", "default")
+        fake_id = "d" * 64
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            cfg_path = session_broker._write_session_opencode_config(root, {})
+            xdg_dir = root / "opencode-xdg"
+            staged = session_broker._prepare_claude_session_mounts(
+                root, spec, plan_cl, {}, {"claude--work": 8402}, {"claude--work": "tok-w"},
+            )
+            self.assertIsNotNone(staged)
+
+            base_mounts = [
+                {"Type": "bind", "Destination": "/sandbox", "RW": True},
+                {"Type": "volume", "Destination": "/root", "RW": True},
+                {"Type": "bind", "Destination": "/etc/opencode/opencode.json", "RW": False},
+                {"Type": "bind", "Destination": "/etc/opencode-xdg", "Source": str(xdg_dir), "RW": False},
+            ]
+            claude_only_mounts = [
+                {"Type": "bind", "Destination": "/run/oc-claude/shim", "Source": str(staged.shim_path), "RW": False},
+                {"Type": "bind", "Destination": "/etc/oc-claude/routes.json", "Source": str(staged.routes_path), "RW": False},
+                {"Type": "bind", "Destination": "/run/oc-claude/empty-config", "Source": str(staged.empty_config_dir), "RW": False},
+            ]
+            base_env = [
+                "XDG_CONFIG_HOME=/etc/opencode-xdg",
+                "BASH_ENV=/etc/opencode-xdg/restore-xdg.sh",
+                "ENV=/etc/opencode-xdg/restore-xdg.sh",
+            ]
+            claude_env = [
+                *base_env,
+                "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+                "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+            ]
+
+            def make_inspect(mounts_list, env_list):
+                return {
+                    "HostConfig": {
+                        "SecurityOpt": [
+                            "no-new-privileges",
+                            f"label=level:{spec['level']}",
+                            f"seccomp={spec['seccomp']}",
+                        ],
+                        "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
+                    },
+                    "Mounts": mounts_list,
+                    "Config": {
+                        "Labels": {"oc.hardening": spec["hardening"]},
+                        "Env": env_list,
+                    },
+                }
+
+            def with_claude_source(idx: int, new_src):
+                updated = [dict(m) for m in claude_only_mounts]
+                if new_src is None:
+                    updated[idx].pop("Source", None)
+                else:
+                    updated[idx]["Source"] = new_src
+                return [*base_mounts, *updated]
+
+            bad_cases = (
+                ("foreign-mount-with-claude", plan_cl, staged, make_inspect(
+                    [*base_mounts, *claude_only_mounts, {"Type": "bind", "Destination": "/tmp/foreign", "RW": False}],
+                    claude_env,
+                )),
+                ("shadow-xdg-submount", plan_cl, staged, make_inspect(
+                    [*base_mounts, *claude_only_mounts, {"Type": "bind", "Destination": "/etc/opencode-xdg/opencode", "RW": False}],
+                    claude_env,
+                )),
+                ("duplicate-xdg-mount", plan_cl, staged, make_inspect(
+                    [*base_mounts, *claude_only_mounts, {"Type": "bind", "Destination": "/etc/opencode-xdg", "Source": str(xdg_dir), "RW": False}],
+                    claude_env,
+                )),
+                ("wrong-xdg-source", plan_oa, None, make_inspect(
+                    [*base_mounts[:-1], {"Type": "bind", "Destination": "/etc/opencode-xdg", "Source": "/tmp/other-xdg", "RW": False}],
+                    base_env,
+                )),
+                ("missing-xdg-source", plan_oa, None, make_inspect(
+                    [*base_mounts[:-1], {"Type": "bind", "Destination": "/etc/opencode-xdg", "RW": False}],
+                    base_env,
+                )),
+                ("wrong-shim-source", plan_cl, staged, make_inspect(with_claude_source(0, "/tmp/evil-shim"), claude_env)),
+                ("wrong-routes-source", plan_cl, staged, make_inspect(with_claude_source(1, "/tmp/evil-routes.json"), claude_env)),
+                ("wrong-empty-source", plan_cl, staged, make_inspect(with_claude_source(2, "/tmp/evil-empty"), claude_env)),
+                ("swapped-shim-and-routes", plan_cl, staged, make_inspect(
+                    [
+                        *base_mounts,
+                        {"Type": "bind", "Destination": "/run/oc-claude/shim", "Source": str(staged.routes_path), "RW": False},
+                        {"Type": "bind", "Destination": "/etc/oc-claude/routes.json", "Source": str(staged.shim_path), "RW": False},
+                        claude_only_mounts[2],
+                    ],
+                    claude_env,
+                )),
+                ("swapped-routes-and-empty", plan_cl, staged, make_inspect(
+                    [
+                        *base_mounts,
+                        claude_only_mounts[0],
+                        {"Type": "bind", "Destination": "/etc/oc-claude/routes.json", "Source": str(staged.empty_config_dir), "RW": False},
+                        {"Type": "bind", "Destination": "/run/oc-claude/empty-config", "Source": str(staged.routes_path), "RW": False},
+                    ],
+                    claude_env,
+                )),
+                ("missing-shim-source", plan_cl, staged, make_inspect(with_claude_source(0, None), claude_env)),
+                ("missing-routes-source", plan_cl, staged, make_inspect(with_claude_source(1, None), claude_env)),
+                ("missing-empty-source", plan_cl, staged, make_inspect(with_claude_source(2, None), claude_env)),
+                ("writable-claude-mount", plan_cl, staged, make_inspect(
+                    [*base_mounts, {**claude_only_mounts[0], "RW": True}, *claude_only_mounts[1:]],
+                    claude_env,
+                )),
+                ("missing-claude-mount", plan_cl, staged, make_inspect(
+                    [*base_mounts, *claude_only_mounts[:-1]],
+                    claude_env,
+                )),
+                ("non-string-mount-dest", plan_cl, staged, make_inspect(
+                    [*base_mounts, *claude_only_mounts, {"Type": "bind", "Destination": ["bad"], "RW": False}],
+                    claude_env,
+                )),
+                ("claude-mount-without-claude-slot", plan_oa, None, make_inspect(
+                    [*base_mounts, claude_only_mounts[0]],
+                    base_env,
+                )),
+                ("claude-env-without-claude-slot", plan_oa, None, make_inspect(
+                    base_mounts,
+                    [*base_env, "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim"],
+                )),
+                ("unexpected-dind-mount", plan_oa, None, make_inspect(
+                    [*base_mounts, {"Type": "bind", "Destination": "/run/dind", "RW": True}],
+                    base_env,
+                )),
+            )
+
+            for case_name, case_plan, case_mounts, bad_inspect in bad_cases:
+                with self.subTest(case=case_name):
+                    stop = threading.Event()
+                    coord = session_broker._SessionSlotCoordinator(stop)
+                    self.addCleanup(coord.release_slot_root_pins)
+                    with (
+                        patch.object(
+                            session_broker,
+                            "podman",
+                            return_value=subprocess.CompletedProcess(("create",), 0, stdout=f"{fake_id}\n".encode("ascii"), stderr=b""),
+                        ),
+                        patch.object(session_broker, "inspected", return_value=bad_inspect),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "hardening verification"):
+                            session_broker._start_session_agent(
+                                spec,
+                                case_plan,
+                                cfg_path,
+                                xdg_dir,
+                                coord,
+                                None,
+                                **session_broker._claude_mount_kwargs(case_mounts),
+                            )
+
+            # Symlink inside staged folder, symlinked root (expected.parent.parent), and nonexistent source must be refused
+            link_target = root / "real-file"
+            link_target.write_text("x", encoding="ascii")
+            staged_link = root / "staged-link"
+            staged_link.symlink_to(link_target)
+            self.assertFalse(session_broker._matches_staged_source(str(staged_link), staged_link))
+            self.assertFalse(session_broker._matches_staged_source(str(link_target), staged_link))
+            self.assertFalse(session_broker._matches_staged_source(str(root / "does-not-exist"), root / "does-not-exist"))
+            linked_root = root / "linked-root"
+            linked_root.symlink_to(root)
+            linked_shim = linked_root / "claude" / "shim"
+            self.assertFalse(session_broker._matches_staged_source(str(linked_shim), linked_shim))
+            self.assertFalse(session_broker._matches_staged_source(os.path.realpath(linked_shim), linked_shim))
+            # Staging rejects symlinked root and wrong owner without following symlinks
+            with self.assertRaises(OSError):
+                session_broker._prepare_claude_session_mounts(
+                    linked_root, spec, plan_cl, {}, {"claude--work": 8402}, {"claude--work": "tok-w"},
+                )
+            fake_other_uid = os.stat_result((0o040700, 1, 1, 1, os.geteuid() + 1, 0, 0, 0, 0, 0))
+            with patch.object(os, "fstat", return_value=fake_other_uid):
+                with self.assertRaisesRegex(ValueError, "owner"):
+                    session_broker._prepare_claude_session_mounts(
+                        root, spec, plan_cl, {}, {"claude--work": 8402}, {"claude--work": "tok-w"},
+                    )
+            from oc_claude import t2c_session_adapter as _t2c_sa
+            dir_root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                with patch.object(os, "fstat", return_value=fake_other_uid):
+                    with self.assertRaisesRegex(ValueError, "owner"):
+                        _t2c_sa._open_private_dir_fd(dir_root_fd, "claude", mode=0o700)
+            finally:
+                os.close(dir_root_fd)
+
+            # Plan vs claude_mounts parity in _start_session_agent
+            stop = threading.Event()
+            coord = session_broker._SessionSlotCoordinator(stop)
+            self.addCleanup(coord.release_slot_root_pins)
+            with self.assertRaisesRegex(ValueError, "admitted Claude slots"):
+                session_broker._start_session_agent(spec, plan_oa, cfg_path, xdg_dir, coord, None, claude_mounts=staged)
+            with self.assertRaisesRegex(ValueError, "admitted Claude slots"):
+                session_broker._start_session_agent(spec, plan_cl, cfg_path, xdg_dir, coord, None)
+
+            # _build_agent_args validates Claude mount paths, types, ownership, links, and modes
+            bad_mounts_cases = (
+                ("relative-path", ClaudeAgentMounts(Path("rel/shim"), staged.routes_path, staged.empty_config_dir)),
+                ("dotdot-path", ClaudeAgentMounts(staged.shim_path.parent / ".." / "shim", staged.routes_path, staged.empty_config_dir)),
+                ("colon-in-path", ClaudeAgentMounts(root / "bad:shim", staged.routes_path, staged.empty_config_dir)),
+                ("mismatched-parents", ClaudeAgentMounts(staged.shim_path, root / "routes.json", staged.empty_config_dir)),
+                ("bad-basenames", ClaudeAgentMounts(root / "missing" / "shim", root / "missing" / "routes.json", root / "missing" / "empty")),
+                ("missing-parent-dir", ClaudeAgentMounts(root / "missing" / "shim", root / "missing" / "routes.json", root / "missing" / "empty-config")),
+            )
+            for label, bad_mounts in bad_mounts_cases:
+                with self.subTest(bad_mounts=label):
+                    with self.assertRaises(ValueError):
+                        session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=bad_mounts)
+
+            # Symlinked shim, wrong file mode, missing file, non-empty empty-config dir, wrong parent mode
+            tamper_root = root / "tamper"
+            tamper_root.mkdir(mode=0o700)
+            t_staged = session_broker._prepare_claude_session_mounts(
+                tamper_root, spec, plan_cl, {}, {"claude--work": 8402}, {"claude--work": "tok-w"},
+            )
+            os.chmod(t_staged.shim_path, 0o600)
+            with self.assertRaisesRegex(ValueError, "file layout"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            os.chmod(t_staged.shim_path, 0o500)
+
+            t_staged.shim_path.unlink()
+            with self.assertRaisesRegex(ValueError, "directory layout"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            t_staged.shim_path.symlink_to(link_target)
+            with self.assertRaisesRegex(ValueError, "Missing Claude agent mount file"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            t_staged.shim_path.unlink()
+            t_staged.shim_path.write_text("#!/usr/bin/python3 -IB\n", encoding="ascii")
+            os.chmod(t_staged.shim_path, 0o500)
+
+            os.chmod(t_staged.empty_config_dir, 0o700)
+            (t_staged.empty_config_dir / "junk").write_text("x", encoding="ascii")
+            os.chmod(t_staged.empty_config_dir, 0o500)
+            with self.assertRaisesRegex(ValueError, "directory layout"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            os.chmod(t_staged.empty_config_dir, 0o700)
+            (t_staged.empty_config_dir / "junk").unlink()
+            os.chmod(t_staged.empty_config_dir, 0o500)
+
+            # Symlinked empty-config dir must be refused with O_DIRECTORY | O_NOFOLLOW
+            t_staged.empty_config_dir.rmdir()
+            t_staged.empty_config_dir.symlink_to(root)
+            with self.assertRaisesRegex(ValueError, "Missing Claude agent mount directory"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            t_staged.empty_config_dir.unlink()
+            t_staged.empty_config_dir.mkdir(mode=0o500)
+
+            # Extra stray file inside claude/ directory must be refused
+            stray_f = t_staged.shim_path.parent / "extra"
+            stray_f.write_text("x", encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "directory layout"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            stray_f.unlink()
+
+            os.chmod(t_staged.shim_path.parent, 0o755)
+            with self.assertRaisesRegex(ValueError, "directory layout"):
+                session_broker._build_agent_args(spec, cfg_path, xdg_dir, claude_mounts=t_staged)
+            os.chmod(t_staged.shim_path.parent, 0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

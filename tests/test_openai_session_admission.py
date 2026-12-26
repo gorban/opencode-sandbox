@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import shutil
 import signal
@@ -297,7 +298,10 @@ class AdmissionTests(unittest.TestCase):
     def test_bootstrap_requires_launcher_and_does_not_inherit_control_descriptors(self):
         helper = self.state / "oc-openai-session.py"
         shutil.copy(Path(__file__).resolve().parents[1] / helper.name, helper)
-        for name in ("oc_openai", "oc_providers", "oc_orchestrator", "oc_google"):
+        admission_packages = runpy.run_path(str(Path(__file__).resolve().parents[1] / helper.name))["_ADMISSION_PACKAGES"]
+        self.assertIn("oc_openai", admission_packages)
+        self.assertIn("oc_google", admission_packages)
+        for name in admission_packages:
             package = self.state / name
             package.mkdir()
             (package / "__init__.py").touch()

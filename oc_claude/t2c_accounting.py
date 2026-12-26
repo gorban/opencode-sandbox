@@ -498,6 +498,27 @@ class ActiveCallClaim:
     attempt_state: dict[str, object]
 
 
+class SharedJobCallCounter:
+    """Thread-safe launch-wide call counter shared across concurrent live Claude spawns."""
+
+    def __init__(self, max_calls_per_job: int = MAX_CALLS_PER_JOB) -> None:
+        self._max = max_calls_per_job
+        self._count = 0
+        self._lock = threading.Lock()
+
+    def try_reserve_slot(self) -> bool:
+        with self._lock:
+            if self._count >= self._max:
+                return False
+            self._count += 1
+            return True
+
+    def release_slot(self) -> None:
+        with self._lock:
+            if self._count > 0:
+                self._count -= 1
+
+
 class ClaudeCallAccountant:
     """Coordinates per-call LaunchBudgetCoordinator claims, OrdinaryHoldStore pending-send, and durable ledger."""
 
@@ -513,6 +534,7 @@ class ClaudeCallAccountant:
         rolling_ledger: DurableRollingLedger,
         max_calls_per_dispatch: int = MAX_CALLS_PER_DISPATCH,
         max_calls_per_job: int = MAX_CALLS_PER_JOB,
+        job_call_counter: SharedJobCallCounter | None = None,
         wall_clock: Callable[[], int] = lambda: int(time.time()),
     ) -> None:
         self._label = label
@@ -524,18 +546,25 @@ class ClaudeCallAccountant:
         self._ledger = rolling_ledger
         self._max_calls_per_dispatch = max_calls_per_dispatch
         self._max_calls_per_job = max_calls_per_job
+        self._job_counter = job_call_counter or SharedJobCallCounter(max_calls_per_job)
         self._wall_clock = wall_clock
         self._dispatch_calls = 0
-        self._job_calls = 0
+        self._turn_settled_in = 0
+        self._turn_settled_out = 0
+        self._turn_earlier_out_headroom = 0
         self._active: ActiveCallClaim | None = None
 
     def reset_dispatch_count(self) -> None:
         self._dispatch_calls = 0
+        self._turn_settled_in = 0
+        self._turn_settled_out = 0
+        self._turn_earlier_out_headroom = 0
 
     def _abort_unwritten(self, attempt_state: dict[str, object], claim_id: str) -> None:
         if attempt_state.get("claim") is not None:
             self._budget.abort_unwritten_claim(attempt_state, attempt_state["claim"])
         self._ledger.release_reservation(claim_id)
+        self._job_counter.release_slot()
 
     def claim_next_call(
         self,
@@ -549,12 +578,16 @@ class ClaudeCallAccountant:
         """Reserve rolling ledger + claim attempts=1 + persist PendingSendEntry before writing stdin to `claude`."""
         if self._active is not None:
             raise T2cRefusal("nested_active_call_claim", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_UPSTREAM)
-        if self._dispatch_calls >= self._max_calls_per_dispatch or self._job_calls >= self._max_calls_per_job:
+        if self._dispatch_calls >= self._max_calls_per_dispatch or not self._job_counter.try_reserve_slot():
             code = "mid_dispatch_limit_reached" if is_mid_dispatch else "call_cap_reached"
             raise T2cRefusal(code, direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
-        w_in, w_out, w_units = compute_claude_call_reservation(
-            context_window=context_window, requested_max_output=requested_max_output, model_max_output=model_max_output,
-        )
+        try:
+            w_in, w_out, w_units = compute_claude_call_reservation(
+                context_window=context_window, requested_max_output=requested_max_output, model_max_output=model_max_output,
+            )
+        except BaseException:
+            self._job_counter.release_slot()
+            raise
         claim_id = secrets.token_hex(16)
         attempt_state: dict[str, object] = {}
         try:
@@ -586,9 +619,64 @@ class ClaudeCallAccountant:
             code = "mid_dispatch_limit_reached" if is_mid_dispatch else "launch_budget_refused"
             raise T2cRefusal(code, direction=_DIR_HOST, message_type=_MSG_ACCT, field=type(exc).__name__, refusal_class=_REFUSAL_LIMIT) from None
         self._dispatch_calls += 1
-        self._job_calls += 1
         self._active = ActiveCallClaim(claim=claim, model=model, attempt_state=attempt_state)
         return self._active
+
+    def settle_mid_step(self, *, usage_pair: tuple[int, int] | None) -> str:
+        """Settle a completed mid-dispatch model step and accumulate its totals for final turn reconciliation."""
+        active = self._active
+        result = self.settle_active_call(usage_pair=usage_pair, upstream_completed=True)
+        if active is not None and usage_pair is not None:
+            self._turn_settled_in += usage_pair[0]
+            self._turn_settled_out += usage_pair[1]
+            self._turn_earlier_out_headroom += max(0, active.claim.worst_case_output - usage_pair[1])
+        return result
+
+    def settle_turn_result(
+        self,
+        *,
+        usage_pair: tuple[int, int] | None,
+        last_step_usage: tuple[int, int] | None = None,
+        upstream_completed: bool,
+    ) -> str:
+        """Settle the final call of a turn safely for both cumulative and last-call-only result.usage shapes."""
+        active = self._active
+        if active is None:
+            return "no_active_call"
+        if usage_pair is None:
+            return self.settle_active_call(usage_pair=None, upstream_completed=upstream_completed)
+        if self._turn_settled_in == 0 and self._turn_settled_out == 0:
+            eff = usage_pair
+            if last_step_usage is not None:
+                eff = (max(eff[0], last_step_usage[0]), max(eff[1], last_step_usage[1]))
+            return self.settle_active_call(usage_pair=eff, upstream_completed=upstream_completed)
+        res_in, res_out = usage_pair
+        if (
+            last_step_usage is not None
+            and res_in == last_step_usage[0]
+            and res_in < self._turn_settled_in + last_step_usage[0]
+        ):
+            rem_in, rem_out = res_in, max(res_out, last_step_usage[1])
+        else:
+            rem_in = max(0, res_in - self._turn_settled_in)
+            rem_out = max(0, res_out - self._turn_settled_out)
+            if last_step_usage is not None:
+                rem_in = max(rem_in, last_step_usage[0])
+                rem_out = max(rem_out, last_step_usage[1])
+        extra_out = rem_out - active.claim.worst_case_output
+        if (
+            extra_out > 0
+            and extra_out <= self._turn_earlier_out_headroom
+            and rem_in <= active.claim.worst_case_input
+        ):
+            result = self.settle_active_call(
+                usage_pair=(rem_in, active.claim.worst_case_output),
+                upstream_completed=upstream_completed,
+            )
+            self._budget.record_settled_output_correction(extra_out)
+            self._ledger.record_tokens(extra_out)
+            return result
+        return self.settle_active_call(usage_pair=(rem_in, rem_out), upstream_completed=upstream_completed)
 
     def settle_active_call(
         self, *, usage_pair: tuple[int, int] | None, upstream_completed: bool,

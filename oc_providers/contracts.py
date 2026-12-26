@@ -16,6 +16,7 @@ import unicodedata
 
 ProviderId = Literal["openai", "claude", "google"]
 AuthMode = Literal["subscription", "api_key"]
+ToolsMode = Literal["off", "on"]
 UiMode = Literal["full", "mini"]
 CliUiMode = Literal["default", "full", "mini"]
 SlotRouteState = Literal["pending", "active", "retired"]
@@ -213,6 +214,9 @@ class ProviderInstanceSpec:
     max_requests_per_instance: int | None = None
     max_concurrent_requests: int | None = None
     max_usage_tokens_per_instance: int | None = None
+    tools: ToolsMode = "off"
+    rolling_5h_tokens: int | None = None
+    rolling_7d_tokens: int | None = None
 
     @property
     def qualified_name(self) -> str:

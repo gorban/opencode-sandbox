@@ -2798,6 +2798,90 @@ def _validate_opencode_xdg_dir(xdg_dir: Path) -> Path:
     return xdg_dir
 
 
+def _validate_claude_mount_path(path: object, label: str) -> Path:
+    if (
+        not isinstance(path, Path)
+        or not path.is_absolute()
+        or ".." in path.parts
+        or any(ch in str(path) for ch in (":", "\n", "\r", "\x00"))
+    ):
+        raise ValueError(f"Invalid Claude agent mount path: {label}")
+    return path
+
+
+def _validate_claude_staged_dir(
+    name: str, expected_mode: int, uid: int, *, dir_fd: int,
+) -> None:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ValueError(f"Missing Claude agent mount directory: {name}") from exc
+    try:
+        st = os.fstat(fd)
+        has_entries = bool(os.listdir(fd))
+    finally:
+        os.close(fd)
+    if st.st_uid != uid or stat.S_IMODE(st.st_mode) != expected_mode or has_entries:
+        raise ValueError(f"Invalid Claude agent mount directory layout: {name}")
+
+
+def _validate_claude_staged_file(name: str, expected_mode: int, uid: int, *, dir_fd: int) -> None:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ValueError(f"Missing Claude agent mount file: {name}") from exc
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != uid
+        or st.st_nlink != 1
+        or stat.S_IMODE(st.st_mode) != expected_mode
+    ):
+        raise ValueError(f"Invalid Claude agent mount file layout: {name}")
+
+
+_CLAUDE_STAGED_SHIM = "shim"
+_CLAUDE_STAGED_ROUTES = "routes.json"
+_CLAUDE_STAGED_EMPTY = "empty-config"
+
+
+def _validate_claude_agent_mounts(claude_mounts):
+    shim_path = _validate_claude_mount_path(getattr(claude_mounts, "shim_path", None), _CLAUDE_STAGED_SHIM)
+    routes_path = _validate_claude_mount_path(getattr(claude_mounts, "routes_path", None), "routes")
+    empty_dir = _validate_claude_mount_path(getattr(claude_mounts, "empty_config_dir", None), _CLAUDE_STAGED_EMPTY)
+    parent = shim_path.parent
+    expected_names = (_CLAUDE_STAGED_SHIM, _CLAUDE_STAGED_ROUTES, _CLAUDE_STAGED_EMPTY)
+    if (
+        routes_path.parent != parent
+        or empty_dir.parent != parent
+        or (shim_path.name, routes_path.name, empty_dir.name) != expected_names
+    ):
+        raise ValueError("Invalid Claude agent mount parent directory")
+    uid = os.geteuid()
+    try:
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ValueError(f"Missing Claude agent mount directory: {parent.name}") from exc
+    try:
+        parent_st = os.fstat(parent_fd)
+        entries = set(os.listdir(parent_fd))
+        if (
+            parent_st.st_uid != uid
+            or stat.S_IMODE(parent_st.st_mode) != 0o700
+            or entries != set(expected_names)
+        ):
+            raise ValueError(f"Invalid Claude agent mount directory layout: {parent.name}")
+        _validate_claude_staged_file(_CLAUDE_STAGED_SHIM, 0o500, uid, dir_fd=parent_fd)
+        _validate_claude_staged_file(_CLAUDE_STAGED_ROUTES, 0o400, uid, dir_fd=parent_fd)
+        _validate_claude_staged_dir(_CLAUDE_STAGED_EMPTY, 0o500, uid, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+    return claude_mounts
+
+
 def _build_agent_args(
     spec: dict,
     config_source: _SessionJob | Path,
@@ -2805,6 +2889,7 @@ def _build_agent_args(
     *,
     ui_mode: str = "full",
     provider_label: str = "managed",
+    claude_mounts=None,
 ) -> list[str]:
     if ui_mode not in ("full", "mini"):
         raise ValueError("Invalid ui_mode")
@@ -2838,6 +2923,15 @@ def _build_agent_args(
         "-e", f"BASH_ENV={restore_target}",
         "-e", f"ENV={restore_target}",
     ]
+    if claude_mounts is not None:
+        validated_claude = _validate_claude_agent_mounts(claude_mounts)
+        args.extend([
+            "-v", f"{validated_claude.shim_path}:/run/oc-claude/shim:ro,Z,nosuid,nodev",
+            "-v", f"{validated_claude.routes_path}:/etc/oc-claude/routes.json:ro,Z,nosuid,nodev,noexec",
+            "-v", f"{validated_claude.empty_config_dir}:/run/oc-claude/empty-config:ro,Z,nosuid,nodev,noexec",
+            "-e", "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+            "-e", "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+        ])
     if spec["pg_secret"]:
         args.extend([
             "--secret", f"{spec['pg_secret']},type=mount,target=/run/secrets/oc-pgpass,mode=0600",
@@ -4109,6 +4203,105 @@ def _open_single_admitted_slot(
         )
 
 
+def _prepare_claude_session_mounts(root: Path, spec: dict, plan, adapters: dict, slot_ports: dict, slot_tokens: dict):
+    claude_items = [item for item in plan.admitted if item.spec.kind == "claude"]
+    if not claude_items:
+        return None
+    from oc_claude.t2c_launch import derive_host_workspace_path
+    from oc_claude.t2c_session_adapter import claude_opaque_model_id, prepare_claude_agent_mounts
+
+    mounts = prepare_claude_agent_mounts(root, plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens)
+    adapter = adapters.get("claude")
+    configure = getattr(adapter, "configure_launch_context", None)
+    if callable(configure):
+        foreign_labels = {
+            claude_opaque_model_id(item.spec.scoped_id, slug, slot_tokens[item.spec.scoped_id]): item.spec.label
+            for item in claude_items
+            for slug in item.models
+        }
+        configure(
+            derived_cwd=derive_host_workspace_path(spec["cwd"]),
+            claude_slot_count=len(claude_items),
+            foreign_model_labels=foreign_labels,
+        )
+    return mounts
+
+
+def _claude_mount_kwargs(claude_mounts) -> dict[str, object]:
+    return {"claude_mounts": claude_mounts} if claude_mounts is not None else {}
+
+
+_AGENT_BASE_MOUNTS = frozenset({
+    "/sandbox",
+    "/root",
+    "/etc/opencode/opencode.json",
+    _OPENCODE_XDG_MOUNT,
+})
+_CLAUDE_AGENT_RO_MOUNTS = frozenset({
+    "/run/oc-claude/shim",
+    "/etc/oc-claude/routes.json",
+    "/run/oc-claude/empty-config",
+})
+_CLAUDE_AGENT_ENV = frozenset({
+    "OPENCODE_CLAUDE_PATH=/run/oc-claude/shim",
+    "CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config",
+})
+
+
+def _allowed_agent_mounts(spec: dict, *, claude_mounts=None) -> frozenset[str]:
+    allowed = set(_AGENT_BASE_MOUNTS)
+    if spec.get("pg_secret"):
+        allowed.add("/run/secrets/oc-pgpass")
+    if spec.get("dind_run"):
+        allowed.add("/run/dind")
+    if claude_mounts is not None:
+        allowed.update(_CLAUDE_AGENT_RO_MOUNTS)
+    return frozenset(allowed)
+
+
+def _matches_staged_source(actual: object, expected: Path) -> bool:
+    if not isinstance(actual, str) or not actual:
+        return False
+    try:
+        st = os.lstat(expected)
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or os.path.islink(expected.parent)
+        or os.path.islink(expected.parent.parent)
+    ):
+        return False
+    canonical = os.path.realpath(expected)
+    return actual in {str(expected), canonical} and not os.path.islink(actual)
+
+
+def _valid_claude_agent_confinement(mounts: list[dict], env: list[str], claude_mounts) -> bool:
+    expected_sources = {
+        "/run/oc-claude/shim": claude_mounts.shim_path,
+        "/etc/oc-claude/routes.json": claude_mounts.routes_path,
+        "/run/oc-claude/empty-config": claude_mounts.empty_config_dir,
+    }
+    claude_bindings = [
+        m for m in mounts if m["Destination"] in expected_sources
+    ]
+    claude_env = [
+        entry for entry in env
+        if entry.startswith(("OPENCODE_CLAUDE_PATH=", "CLAUDE_CONFIG_DIR="))
+    ]
+    return (
+        len(claude_bindings) == len(expected_sources)
+        and all(
+            m.get("Type") == "bind"
+            and m.get("RW") is False
+            and _matches_staged_source(m.get("Source"), expected_sources[m["Destination"]])
+            for m in claude_bindings
+        )
+        and len(claude_env) == len(_CLAUDE_AGENT_ENV)
+        and set(claude_env) == _CLAUDE_AGENT_ENV
+    )
+
+
 def _start_session_agent(
     spec: dict,
     plan,
@@ -4116,7 +4309,12 @@ def _start_session_agent(
     xdg_dir: Path,
     coordinator: _SessionSlotCoordinator,
     proof_options,
+    *,
+    claude_mounts=None,
 ) -> str:
+    has_claude = any(item.spec.kind == "claude" for item in plan.admitted)
+    if (claude_mounts is not None) != has_claude:
+        raise ValueError("Claude agent mounts must match admitted Claude slots")
     provider_label = (
         plan.admitted[0].spec.kind
         if len({item.spec.kind for item in plan.admitted}) == 1
@@ -4126,7 +4324,15 @@ def _start_session_agent(
     receipt = None
     try:
         args, marker = _prepared_create_args(
-            _build_agent_args(spec, config_path, xdg_dir, ui_mode=plan.ui_mode, provider_label=provider_label), spec,
+            _build_agent_args(
+                spec,
+                config_path,
+                xdg_dir,
+                ui_mode=plan.ui_mode,
+                provider_label=provider_label,
+                claude_mounts=claude_mounts,
+            ),
+            spec,
         )
         agent_id = podman(*args).stdout.decode("ascii").strip()
         if not IMAGE_ID.fullmatch(agent_id):
@@ -4141,19 +4347,30 @@ def _start_session_agent(
             coordinator._record_error(RuntimeError("Podman worker create outcome is unverified"))
         raise
     coordinator.record_container(agent_id)
-    _verify_agent_hardening(agent_id, spec)
+    _verify_agent_hardening(agent_id, spec, xdg_dir=xdg_dir, **_claude_mount_kwargs(claude_mounts))
     _notify_slot_finish(proof_options, "agent", agent_id)
     return agent_id
 
 
-def _valid_agent_xdg_confinement(details: dict, config: dict) -> bool:
+def _valid_agent_xdg_confinement(
+    details: dict,
+    config: dict,
+    *,
+    allowed_mounts: frozenset[str] = _AGENT_BASE_MOUNTS,
+    xdg_dir: Path | None = None,
+    claude_mounts=None,
+) -> bool:
     mounts = details.get("Mounts")
     env = config.get("Env")
     if (
         not isinstance(mounts, list)
+        or not all(isinstance(m, dict) and isinstance(m.get("Destination"), str) for m in mounts)
         or not isinstance(env, list)
         or not all(isinstance(entry, str) for entry in env)
     ):
+        return False
+    destinations = [m["Destination"] for m in mounts]
+    if len(set(destinations)) != len(destinations) or any(dest not in allowed_mounts for dest in destinations):
         return False
     restore_target = f"{_OPENCODE_XDG_MOUNT}/{_OPENCODE_XDG_RESTORE_NAME}"
     expected_env = {
@@ -4165,20 +4382,32 @@ def _valid_agent_xdg_confinement(details: dict, config: dict) -> bool:
         entry for entry in env
         if entry.startswith(("XDG_CONFIG_HOME=", "BASH_ENV=", "ENV=", "OPENCODE_CONFIG_DIR="))
     ]
-    xdg_mounts = [
-        m for m in mounts
-        if isinstance(m, dict) and m.get("Destination") == _OPENCODE_XDG_MOUNT
-    ]
-    return (
+    xdg_mounts = [m for m in mounts if m["Destination"] == _OPENCODE_XDG_MOUNT]
+    xdg_ok = (
         len(xdg_mounts) == 1
         and xdg_mounts[0].get("Type") == "bind"
         and xdg_mounts[0].get("RW") is False
+        and (xdg_dir is None or _matches_staged_source(xdg_mounts[0].get("Source"), xdg_dir))
         and len(xdg_env) == len(expected_env)
         and set(xdg_env) == expected_env
     )
+    if not xdg_ok:
+        return False
+    if claude_mounts is not None:
+        return _valid_claude_agent_confinement(mounts, env, claude_mounts)
+    return not any(
+        entry.startswith(("OPENCODE_CLAUDE_PATH=", "CLAUDE_CONFIG_DIR="))
+        for entry in env
+    )
 
 
-def _verify_agent_hardening(agent_id: str, spec: dict) -> None:
+def _verify_agent_hardening(
+    agent_id: str,
+    spec: dict,
+    *,
+    xdg_dir: Path | None = None,
+    claude_mounts=None,
+) -> None:
     """The created agent must carry the applied profile, core limit, label, and XDG confinement."""
     details = inspected("container", "inspect", agent_id)
     host = details.get("HostConfig") if type(details.get("HostConfig")) is dict else {}
@@ -4186,10 +4415,13 @@ def _verify_agent_hardening(agent_id: str, spec: dict) -> None:
     options = host.get("SecurityOpt")
     labels = config.get("Labels")
     expected = {"no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"}
+    allowed_mounts = _allowed_agent_mounts(spec, claude_mounts=claude_mounts)
     if (not isinstance(options, list) or len(options) != len(expected) or set(options) != expected
             or not _valid_core_limit(host.get("Ulimits"))
             or type(labels) is not dict or labels.get("oc.hardening") != spec["hardening"]
-            or not _valid_agent_xdg_confinement(details, config)):
+            or not _valid_agent_xdg_confinement(
+                details, config, allowed_mounts=allowed_mounts, xdg_dir=xdg_dir, claude_mounts=claude_mounts,
+            )):
         raise RuntimeError("Agent container failed hardening verification")
 
 
@@ -4307,6 +4539,7 @@ def _session_worker_config(plan, adapters, slot_ports, slot_tokens, projection, 
             slot_tokens=slot_tokens,
             proof_hardened=True,
             expected_model=f"{approval.scoped_provider_id}/{approval.approved_model}",
+            claude_agent_provider=getattr(adapters.get("claude"), "uses_claude_agent_provider", False) is True,
         )
     return config_payload
 
@@ -4352,6 +4585,7 @@ def _run_multi_slot_session(
             plan, adapters, slot_ports, slot_tokens, projection, proof_options,
         )
         config_path = _write_session_opencode_config(root, config_payload)
+        claude_mounts = _prepare_claude_session_mounts(root, spec, plan, adapters, slot_ports, slot_tokens)
 
         sidecars = [name for name in (spec["chromium"], spec["postgres"], spec["dind"]) if name]
         checkpoint()
@@ -4394,7 +4628,15 @@ def _run_multi_slot_session(
         checkpoint()
         if stop_event.is_set() or not coordinator.any_active():
             raise ConnectionError("connection_retired")
-        agent_id = _start_session_agent(spec, plan, config_path, root / "opencode-xdg", coordinator, proof_options)
+        agent_id = _start_session_agent(
+            spec,
+            plan,
+            config_path,
+            root / "opencode-xdg",
+            coordinator,
+            proof_options,
+            **_claude_mount_kwargs(claude_mounts),
+        )
 
         rc = _attach_session_worker(agent_id, coordinator, stop_event, root, cleanup_state, cutover, ui_mode=plan.ui_mode)
     finally:
@@ -4428,6 +4670,9 @@ def _spec_limits_match(plan_spec, cfg_spec) -> bool:
         getattr(plan_spec, "max_requests_per_instance", None) == getattr(cfg_spec, "max_requests_per_instance", None)
         and getattr(plan_spec, "max_concurrent_requests", None) == getattr(cfg_spec, "max_concurrent_requests", None)
         and getattr(plan_spec, "max_usage_tokens_per_instance", None) == getattr(cfg_spec, "max_usage_tokens_per_instance", None)
+        and getattr(plan_spec, "tools", "off") == getattr(cfg_spec, "tools", "off")
+        and getattr(plan_spec, "rolling_5h_tokens", None) == getattr(cfg_spec, "rolling_5h_tokens", None)
+        and getattr(plan_spec, "rolling_7d_tokens", None) == getattr(cfg_spec, "rolling_7d_tokens", None)
     )
 
 

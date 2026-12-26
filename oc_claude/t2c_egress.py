@@ -3,8 +3,10 @@
 import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import hmac
 from ipaddress import IPv4Address, IPv6Address
 import re
+import secrets
 from urllib.parse import quote as url_quote
 
 from oc_egress.policy import canonicalize_ip, is_iana_globally_reachable_unicast, is_non_overridable
@@ -22,8 +24,21 @@ USER_MEDIA_UNSUPPORTED_MESSAGE = (
     "Images and PDFs are not supported with Claude yet. Please send a text-only message."
 )
 TOOL_IMAGE_OMITTED_MESSAGE = "Image omitted: images are not supported with Claude yet."
+TOOL_OTHER_MEDIA_OMITTED_MESSAGE = "Unsupported tool content omitted: only text is supported with Claude yet."
+SANDBOX_ECHOED_TOKEN_MESSAGE = (
+    "Response stopped because it repeated a token-shaped string from this conversation; "
+    "the string was omitted and your account remains usable. "
+    "Start a new oc-sandbox launch to use Claude again."
+)
+MAX_SANDBOX_ECHO_DIGESTS = 256
+VERDICT_PENDING_MAX_TOKEN_CHARS = 512
+VERDICT_PENDING_MAX_FRAMES = 512
+VERDICT_PENDING_TIMEOUT_S = 5.0
+_BEARER_PREFIX_RE = re.compile(r"^bearer\s+", re.ASCII | re.IGNORECASE)
+_TOKEN_CHAR_RE = re.compile(r"[A-Za-z0-9_-]", re.ASCII)
 
 _UNSUPPORTED_MEDIA_BLOCK_TYPES = frozenset({"image", "document"})
+_UNSUPPORTED_TOOL_OTHER_BLOCK_TYPES = frozenset({"audio", "resource", "resource_link"})
 _TOKEN_SHAPE_RE = re.compile(
     r"(?:sk-ant-[a-z0-9]{2,8}-[a-z0-9_-]{8,}|bearer\s+sk-ant-[a-z0-9_-]{8,})",
     re.ASCII | re.IGNORECASE,
@@ -108,12 +123,16 @@ def has_unsupported_user_media(frame: Mapping[str, object]) -> bool:
     return strip_user_media_blocks(frame)[1]
 
 
-def _replace_media_blocks(blocks: list[object]) -> tuple[list[object], bool]:
+def _replace_media_blocks(blocks: list[object], *, include_tool_other: bool = False) -> tuple[list[object], bool]:
     changed = False
     out: list[object] = []
     for blk in blocks:
-        if isinstance(blk, dict) and blk.get("type") in _UNSUPPORTED_MEDIA_BLOCK_TYPES:
+        btype = blk.get("type") if isinstance(blk, dict) else None
+        if btype in _UNSUPPORTED_MEDIA_BLOCK_TYPES:
             out.append({"type": "text", "text": TOOL_IMAGE_OMITTED_MESSAGE})
+            changed = True
+        elif include_tool_other and btype in _UNSUPPORTED_TOOL_OTHER_BLOCK_TYPES:
+            out.append({"type": "text", "text": TOOL_OTHER_MEDIA_OMITTED_MESSAGE})
             changed = True
         else:
             out.append(blk)
@@ -121,7 +140,7 @@ def _replace_media_blocks(blocks: list[object]) -> tuple[list[object], bool]:
 
 
 def omit_tool_result_media(frame: Mapping[str, object]) -> Mapping[str, object]:
-    """Replace unsupported image/document blocks in tool results or PostToolUse outputs with fixed text without ending the turn."""
+    """Replace unsupported media/resource blocks in tool results or PostToolUse outputs with fixed text without ending the turn."""
     resp = frame.get("response")
     if not isinstance(resp, dict) or resp.get("subtype") != "success":
         return frame
@@ -132,14 +151,14 @@ def omit_tool_result_media(frame: Mapping[str, object]) -> Mapping[str, object]:
     if isinstance(mcp_resp, dict) and isinstance(mcp_resp.get("result"), dict):
         content = mcp_resp["result"].get("content")
         if isinstance(content, list):
-            clean_blocks, changed = _replace_media_blocks(content)
+            clean_blocks, changed = _replace_media_blocks(content, include_tool_other=True)
             if changed:
                 new_res = {**mcp_resp["result"], "content": clean_blocks}
                 new_mcp = {**mcp_resp, "result": new_res}
                 return {**frame, "response": {**resp, "response": {**inner, "mcp_response": new_mcp}}}
     hook_out = inner.get("hookSpecificOutput")
     if isinstance(hook_out, dict) and isinstance(hook_out.get("updatedMCPToolOutput"), list):
-        clean_blocks, changed = _replace_media_blocks(hook_out["updatedMCPToolOutput"])
+        clean_blocks, changed = _replace_media_blocks(hook_out["updatedMCPToolOutput"], include_tool_other=True)
         if changed:
             new_hook = {**hook_out, "updatedMCPToolOutput": clean_blocks}
             return {**frame, "response": {**resp, "response": {**inner, "hookSpecificOutput": new_hook}}}
@@ -165,32 +184,111 @@ class TokenShapeTripwire:
         self._canaries = _expand_canary_variants(canaries)
         self._tail_keep = max(_TOKEN_TAIL_LEN, max((len(c) - 1 for c in self._canaries), default=0))
         self._delta_tail = ""
+        self._echo_key = secrets.token_bytes(32)
+        self._sandbox_echo_digests: set[bytes] = set()
 
     def reset_stream(self) -> None:
         self._delta_tail = ""
 
-    def check_text(self, text: str, *, message_type: str, field: str, streaming: bool = False) -> None:
-        haystack = (self._delta_tail + text) if streaming else text
-        if _TOKEN_SHAPE_RE.search(haystack) is not None:
-            raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
-        for canary in self._canaries:
-            if canary in haystack:
-                raise T2cRefusal("session_canary_leaked", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
-        if streaming:
-            self._delta_tail = haystack[-self._tail_keep:]
+    def _digest_token(self, token: str) -> bytes:
+        normalized = _BEARER_PREFIX_RE.sub("", token)
+        return hmac.digest(self._echo_key, normalized.encode("utf-8"), "sha256")
 
-    def check_tree(self, obj: object, *, message_type: str, field: str) -> None:
+    def _matches_any_canary(self, text: str) -> bool:
+        return any(canary in text for canary in self._canaries)
+
+    def record_sandbox_text(self, text: str) -> None:
+        """Record keyed HMAC digests (never raw strings) of token-shaped literals sent by the sandbox."""
+        if len(self._sandbox_echo_digests) >= MAX_SANDBOX_ECHO_DIGESTS:
+            return
+        for match in _TOKEN_SHAPE_RE.finditer(text):
+            tok = match.group(0)
+            if self._matches_any_canary(tok):
+                continue
+            self._sandbox_echo_digests.add(self._digest_token(tok))
+            if len(self._sandbox_echo_digests) >= MAX_SANDBOX_ECHO_DIGESTS:
+                return
+
+    def record_sandbox_tree(self, obj: object) -> None:
+        """Recursively record keyed digests of sandbox-originated token-shaped literals."""
         stack: list[object] = [obj]
         while stack:
             cur = stack.pop()
             if type(cur) is str:
-                self.check_text(cur, message_type=message_type, field=field)
+                self.record_sandbox_text(cur)
+            elif type(cur) is dict:
+                stack.extend(cur.values())
+            elif type(cur) in (list, tuple):
+                stack.extend(cur)
+
+    def check_stream_delta(self, text: str, *, message_type: str, field: str) -> str | None:
+        """Scan one streaming delta chunk; return trailing undecided token prefix if it touches chunk end."""
+        haystack = self._delta_tail + text
+        if self._matches_any_canary(haystack):
+            raise T2cRefusal("session_canary_leaked", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+        matches = list(_TOKEN_SHAPE_RE.finditer(haystack))
+        if not matches:
+            self._delta_tail = haystack[-self._tail_keep:]
+            return None
+        for match in matches[:-1]:
+            if self._digest_token(match.group(0)) not in self._sandbox_echo_digests:
+                raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+        last = matches[-1]
+        if last.end() < len(haystack):
+            if self._digest_token(last.group(0)) in self._sandbox_echo_digests:
+                raise T2cRefusal("sandbox_echoed_token_shape", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+            raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+        if not self._sandbox_echo_digests:
+            raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+        return last.group(0)
+
+    def decide_pending_token(self, token: str, *, message_type: str, field: str) -> None:
+        """Finalize a completed greedy token from verdict_pending into Rule #1 or Rule #2."""
+        if self._matches_any_canary(token):
+            raise T2cRefusal("session_canary_leaked", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+        if self._digest_token(token) in self._sandbox_echo_digests:
+            raise T2cRefusal("sandbox_echoed_token_shape", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+        raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+
+    def check_text(self, text: str, *, message_type: str, field: str, streaming: bool = False) -> None:
+        haystack = (self._delta_tail + text) if streaming else text
+        if self._matches_any_canary(haystack):
+            raise T2cRefusal("session_canary_leaked", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+        matches = [m.group(0) for m in _TOKEN_SHAPE_RE.finditer(haystack)]
+        if matches:
+            if all(self._digest_token(tok) in self._sandbox_echo_digests for tok in matches):
+                raise T2cRefusal("sandbox_echoed_token_shape", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+            raise T2cRefusal("credential_shape_leaked", direction=_DIR_H2S, message_type=message_type, field=field, refusal_class=_REFUSAL_UPSTREAM)
+        if streaming:
+            self._delta_tail = haystack[-self._tail_keep:]
+
+    def _check_text_keeping_echo(
+        self, text: str, *, message_type: str, field: str, echo_ref: T2cRefusal | None,
+    ) -> T2cRefusal | None:
+        try:
+            self.check_text(text, message_type=message_type, field=field)
+        except T2cRefusal as ref:
+            if ref.code != "sandbox_echoed_token_shape":
+                raise
+            return ref if echo_ref is None else echo_ref
+        return echo_ref
+
+    def check_tree(self, obj: object, *, message_type: str, field: str) -> None:
+        """Exhaustively scan all strings; any real/unknown hit overrides a sandbox-echoed match in the same frame."""
+        echo_refusal: T2cRefusal | None = None
+        stack: list[object] = [obj]
+        while stack:
+            cur = stack.pop()
+            if type(cur) is str:
+                echo_refusal = self._check_text_keeping_echo(cur, message_type=message_type, field=field, echo_ref=echo_refusal)
             elif type(cur) is dict:
                 for k, v in cur.items():
                     stack.append(k)
                     stack.append(v)
             elif type(cur) in (list, tuple):
                 stack.extend(cur)
+        if echo_refusal is not None:
+            raise echo_refusal
 
 
 @dataclass(frozen=True, slots=True)

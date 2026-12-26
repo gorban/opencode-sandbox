@@ -39,9 +39,13 @@ def isolated_flags(**changes):
 _PYTHON_LITERALS = frozenset(('python3', '/usr/bin/python3', '/usr/local/bin/python3'))
 _DIRECT_EXEC_SHEBANG_FILES = frozenset((
     'oc-bridge.py',
+    'oc_claude/t2c_shim.py',
     'oc_google/native_browser.py',
     'oc_orchestrator/claude_fixture.py',
 ))
+_CONTAINER_DIRECT_EXEC_FILES = (
+    'oc_claude/t2c_shim.py',
+)
 _ALLOWED_PYTHON_WITHOUT_B = {
     ('oc_openai/managed/runtime.py', 'direct', ('-c', 'Name:PROBE_NATIVE')): (
         'inline stdlib readiness probe inside read-only relay container (no checkout mount)'
@@ -310,6 +314,23 @@ class BootstrapFilesTest(unittest.TestCase):
         for verify in (cli, session):
             with self.subTest(verify=verify.__name__), self.assertRaisesRegex(ValueError, 'non-source file'):
                 verify(self.root)
+        (nested / 'data.txt').unlink()
+        allowed_c = self.root / 'native_namespace.c'
+        allowed_c.touch(mode=0o600)
+        session(self.root, package_name='oc_claude')
+        with self.assertRaisesRegex(ValueError, 'non-source file'):
+            session(self.root, package_name='oc_openai')
+        allowed_c.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, 'unsafe'):
+            session(self.root, package_name='oc_claude')
+        allowed_c.unlink()
+        conf = self.root / 'conformance'
+        conf.mkdir(mode=0o700)
+        vectors = conf / 'rule4_vectors.json'
+        vectors.touch(mode=0o600)
+        session(self.root, package_name='oc_egress')
+        with self.assertRaisesRegex(ValueError, 'non-source file'):
+            session(self.root, package_name='oc_claude')
 
     def test_cache_refusal_messages_are_clear_quoted_and_reject_unsafe_paths(self):
         with TemporaryDirectory(prefix='oc cache dir ') as td:
@@ -477,6 +498,24 @@ class BootstrapFilesTest(unittest.TestCase):
             expected_counts,
             f'Allowlist must match each listed start exactly once: seen={seen_allowed}',
         )
+
+    def test_container_executed_scripts_use_absolute_interpreter_without_env_s(self):
+        # Alpine oc-agent uses BusyBox /usr/bin/env, which rejects `-S`.
+        for rel in _CONTAINER_DIRECT_EXEC_FILES:
+            first_line = (ROOT / rel).read_text(encoding='utf-8').splitlines()[0]
+            self.assertTrue(first_line.startswith('#!/'), f'{rel}:1 missing absolute shebang: {first_line!r}')
+            tokens = shlex.split(first_line[2:])
+            self.assertGreaterEqual(len(tokens), 2, f'{rel}:1 missing interpreter flags: {first_line!r}')
+            self.assertEqual(tokens[0], '/usr/bin/python3', f'{rel}:1 must use /usr/bin/python3 directly: {first_line!r}')
+            self.assertNotIn('-S', tokens, f'{rel}:1 must not use env -S: {first_line!r}')
+            self.assertTrue(_has_no_bytecode_flag(tokens[1:]), f'{rel}:1 missing -B flag: {first_line!r}')
+            self.assertTrue(
+                any(tok.startswith('-') and not tok.startswith('--') and 'I' in tok[1:] for tok in tokens[1:]),
+                f'{rel}:1 missing -I isolation flag: {first_line!r}',
+            )
+        # Host-only oc-bridge.py retains its env -S shebang.
+        bridge_first = (ROOT / 'oc-bridge.py').read_text(encoding='utf-8').splitlines()[0]
+        self.assertEqual(bridge_first, '#!/usr/bin/env -S python3 -IB')
 
     def test_loaders_install_only_a_module_with_a_usable_spec(self):
         name = 'scratch_package'
@@ -703,7 +742,7 @@ class SessionEntryPointTest(unittest.TestCase):
             self.assertEqual(self.namespace['main'](), 23)
             self.assertEqual(
                 load.call_args_list,
-                [call('oc_providers'), call('oc_orchestrator'), call('oc_google'), call('oc_openai')],
+                [call(name) for name in self.namespace['_ADMISSION_PACKAGES']],
             )
             cli.StreamTerminal.assert_called_once_with(streams.stdin, streams.stdout, streams.stderr)
             admission.AdmissionChannel.assert_called_once_with(3, 4, 101)
@@ -711,11 +750,52 @@ class SessionEntryPointTest(unittest.TestCase):
                 admission.AdmissionChannel.return_value, cli.StreamTerminal.return_value)
             load.reset_mock()
             admission.run_admission_session.reset_mock()
+            load.side_effect = [None, None, None, None, None, ValueError('bad claude package')]
+            self.assertEqual(self.namespace['main'](), 1)
+            self.assertIn('trusted workstation supervisor unavailable', streams.stderr.getvalue())
+            admission.run_admission_session.assert_not_called()
+            load.reset_mock(side_effect=True)
             parent.side_effect = ValueError('refused parent')
             self.assertEqual(self.namespace['main'](), 1)
             self.assertIn('trusted workstation supervisor unavailable', streams.stderr.getvalue())
             load.assert_not_called()
             admission.run_admission_session.assert_not_called()
+
+    def test_isolated_admission_packages_load_default_session_adapters_and_match_allowlist(self):
+        import json
+        import subprocess
+        import tempfile
+
+        script = (
+            "import importlib.util, json, sys\n"
+            "from pathlib import Path\n"
+            "session_path = Path(sys.argv[1])\n"
+            "spec = importlib.util.spec_from_file_location('oc_openai_session_probe', session_path)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "for name in mod._ADMISSION_PACKAGES:\n"
+            "    mod._load_package(name)\n"
+            "from oc_providers.registry import default_session_adapters\n"
+            "adapters = default_session_adapters(backend_factory=lambda: object())\n"
+            "cli_entry = session_path.parent / 'oc_claude' / 'cli_entry.py'\n"
+            "same_allowlist = True\n"
+            "if cli_entry.exists():\n"
+            "    from oc_claude import cli_entry as ce\n"
+            "    same_allowlist = (mod._ALLOWED_NON_PY == ce._ALLOWED_NON_PY)\n"
+            "print(json.dumps({'adapters': sorted(adapters), 'same_allowlist': same_allowlist}))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix='oc-ib-neutral-') as neutral:
+            res = subprocess.run(
+                ['/usr/bin/python3', '-IB', '-c', script, str(SESSION)],
+                cwd=neutral,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload['adapters'], ['claude', 'google', 'openai'])
+        self.assertTrue(payload['same_allowlist'])
 
     def test_main_refuses_when_core_dumps_cannot_be_disabled(self):
         import ctypes

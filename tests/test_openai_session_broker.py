@@ -1017,11 +1017,20 @@ class SessionBrokerTests(unittest.TestCase):
                     "InfraConfig": {"PortBindings": {}},
                 }
             if args[:2] == ("container", "inspect") and args[2] == agent_id:
+                xdg_src = next(
+                    arg.split(":", 1)[0] for arg in agent_create_args
+                    if isinstance(arg, str) and ":/etc/opencode-xdg:" in arg
+                )
                 return {
                     "HostConfig": {"SecurityOpt": ["no-new-privileges", f"label=level:{spec['level']}",
                                                    f"seccomp={spec['seccomp']}"],
                                    "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
-                    "Mounts": [{"Type": "bind", "Destination": "/etc/opencode-xdg", "RW": False}],
+                    "Mounts": [{
+                        "Type": "bind",
+                        "Destination": "/etc/opencode-xdg",
+                        "Source": xdg_src,
+                        "RW": False,
+                    }],
                     "Config": {
                         "Labels": {"oc.hardening": spec["hardening"]},
                         "Env": [

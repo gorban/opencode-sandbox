@@ -2027,7 +2027,7 @@ class SessionTeardownTests(unittest.TestCase):
         self.addCleanup(self.coordinator.release_slot_root_pins)
 
     def test_an_incomplete_agent_id_is_refused(self):
-        plan = types.SimpleNamespace(admitted=[_item()], ui_mode='full')
+        plan = types.SimpleNamespace(admitted=[_item(scoped_id='openai--work', kind='openai')], ui_mode='full')
         xdg_dir = sb._prepare_session_opencode_xdg(self.root)
         with patch.object(sb, 'podman', return_value=_done(b'short\n')), \
                 self.assertRaisesRegex(RuntimeError, 'complete agent container ID'):

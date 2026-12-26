@@ -37,7 +37,20 @@ def _is_inside(path: Path, parent: Path) -> bool:
         path.relative_to(parent)
         return True
     except ValueError:
+        pass
+    try:
+        parent_st = os.stat(parent)
+    except OSError:
         return False
+    target_id = (parent_st.st_dev, parent_st.st_ino)
+    for ancestor in (path, *path.parents):
+        try:
+            anc_st = os.stat(ancestor)
+        except OSError:
+            continue
+        if (anc_st.st_dev, anc_st.st_ino) == target_id:
+            return True
+    return False
 
 
 def _read_bounded_fd(fd: int, max_bytes: int) -> tuple[bytes | None, str]:

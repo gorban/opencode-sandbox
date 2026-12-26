@@ -122,11 +122,12 @@ def default_session_adapters(
     proof_gate=None,
 ) -> dict[str, ProviderSessionAdapter]:
     """Build the production multi-provider adapter map without importing provider packages at module import."""
+    from oc_claude.t2c_session_adapter import ClaudeT2cSessionAdapter
     from oc_google.session_adapter import GoogleSessionAdapter
     from oc_openai.session_adapter import OpenAISessionAdapter
 
     return {
         "openai": OpenAISessionAdapter(backend_factory(), proof_gate=proof_gate),
         "google": GoogleSessionAdapter(),
-        "claude": UnqualifiedProviderAdapter("claude"),
+        "claude": ClaudeT2cSessionAdapter(),
     }
