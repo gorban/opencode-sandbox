@@ -46,6 +46,10 @@ MID_TOOL_ROUND_LIMIT_MESSAGE = (
     "Claude usage limit reached before the next model step; all tool calls and replies "
     "completed so far remain saved in this conversation (start a new launch or adjust limits in providers.toml)."
 )
+CLAUDE_BUSY_OTHER_CONVERSATION_MESSAGE = (
+    "Claude is busy with another answer; only one can run at a time, including subagents. "
+    "If you stopped at a permission question, send a message in that conversation or wait up to 5 minutes."
+)
 
 _DIR_HOST = "host"
 _MSG_ACCT = "accounting"
@@ -102,23 +106,13 @@ def format_spawn_busy_message(
     max_wait_s: float = MAX_SPAWN_QUEUE_WAIT_S,
 ) -> str:
     """Return a clear one-sentence non-strike busy/rate-cap message."""
-    if code == "claude_profile_busy":
-        return (
-            "Another Claude turn is currently active for this profile (only one turn, including nested "
-            "Claude subagents, can run per profile at a time; concurrent sessions stay serialized at 1 "
-            "until concurrent token-refresh safety is verified); retry once it finishes."
-        )
+    del max_wait_s
+    if code in ("claude_profile_busy", "spawn_queue_timeout"):
+        return CLAUDE_BUSY_OTHER_CONVERSATION_MESSAGE
     if code == "spawn_queue_full":
         return (
             f"Claude spawn queue is full ({max_live} live, {max_waiters} waiting); "
             "wait for an active turn to finish and retry."
-        )
-    if code == "spawn_queue_timeout":
-        safe_wait = max_wait_s if _is_finite_positive_number(max_wait_s) else MAX_SPAWN_QUEUE_WAIT_S
-        wait_label = f"{int(safe_wait)}s" if safe_wait == int(safe_wait) else f"{safe_wait:g}s"
-        return (
-            f"Timed out waiting for a free Claude slot ({wait_label}); only one Claude turn can run per "
-            "profile at a time (including nested Claude subagents). Retry once the active turn completes."
         )
     if code == "spawn_aborted":
         return "Claude launch is closing or revoked; start a fresh `oc-sandbox` launch to resume."

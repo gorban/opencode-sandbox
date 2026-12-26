@@ -1858,7 +1858,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     # Client 2 arrives on the same broker while Holder 1 runs -> in-process SpawnRateLimiter refuses with spawn_queue_timeout & 0 second spawns!
                     frames2 = _client_open_and_read(brk.socket_path, proof, tok, oid, send_eof=True)
                     self.assertEqual(spawn_count[0], 1)
-                    self.assertTrue(any("Timed out waiting for a free Claude slot" in e for f in frames2 for e in (f.get("errors") or ())), frames2)
+                    self.assertTrue(any("Claude is busy with another answer; only one can run at a time, including subagents." in e for f in frames2 for e in (f.get("errors") or ())), frames2)
                     release_holder1.set()
                 finally:
                     cli1.close()
@@ -1874,8 +1874,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 try:
                     frames_busy = _client_open_and_read(brk.socket_path, proof, tok, oid, send_eof=True)
                     self.assertEqual(spawn_count[0], 1)
-                    self.assertTrue(any("Another Claude turn is currently active" in e for f in frames_busy for e in (f.get("errors") or ())), frames_busy)
-                    self.assertIn("serialized at 1", frames_busy[0]["result"])
+                    self.assertTrue(any("Claude is busy with another answer; only one can run at a time, including subagents." in e for f in frames_busy for e in (f.get("errors") or ())), frames_busy)
+                    self.assertIn("wait up to 5 minutes", frames_busy[0]["result"])
                 finally:
                     fcntl.flock(ext_busy_fd, fcntl.LOCK_UN)
                     os.close(ext_busy_fd)
@@ -2882,11 +2882,11 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 )
                 self.assertEqual(spawned_busy, 0)
                 self.assertTrue(
-                    any(f.get("type") == "result" and any("Another Claude turn is currently active" in e for e in f.get("errors", ())) for f in frames_busy),
+                    any(f.get("type") == "result" and any("Claude is busy with another answer; only one can run at a time, including subagents." in e for e in f.get("errors", ())) for f in frames_busy),
                     f"expected claude_profile_busy, got {frames_busy}",
                 )
                 self.assertTrue(
-                    any(f.get("type") == "control_response" and isinstance(f.get("response"), dict) and f["response"].get("subtype") == "error" and "Another Claude turn is currently active" in str(f["response"].get("error", "")) for f in frames_busy),
+                    any(f.get("type") == "control_response" and isinstance(f.get("response"), dict) and f["response"].get("subtype") == "error" and "Claude is busy with another answer; only one can run at a time, including subagents." in str(f["response"].get("error", "")) for f in frames_busy),
                     f"expected pre-init control_response error, got {frames_busy}",
                 )
 
@@ -2903,7 +2903,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 )
                 self.assertEqual(spawned_tamper, 0)
                 self.assertTrue(
-                    any(f.get("type") == "result" and any("Another Claude turn is currently active" in e for e in f.get("errors", ())) for f in frames_tamper),
+                    any(f.get("type") == "result" and any("Claude is busy with another answer; only one can run at a time, including subagents." in e for e in f.get("errors", ())) for f in frames_tamper),
                     frames_tamper,
                 )
 
@@ -5238,7 +5238,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                         self.assertEqual(results.get("a", {}).get("result"), f"reply:{first_prompt}", (order_name, results))
                         self.assertEqual(results.get("b", {}).get("result"), f"reply:{second_prompt}", (order_name, results))
 
-                    # 3. Interrupted answer keeps the holder process alive for a follow-up turn on the SAME stream (lane M3)!
+                    # 3. Settled interrupted answer exits holder immediately (0 ms) so a follow-up spawns a fresh holder!
                     pids_before = len(spawned_pids)
                     s_int = _open_conn(sock_path, proof, tok, opaque, "55555555-5555-4555-8555-555555555555")
                     try:
@@ -5255,18 +5255,25 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                                 got_int_result = True
                                 break
                         self.assertTrue(got_int_result)
-                        # Follow-up turn on the SAME stream succeeds on the SAME live holder PID!
-                        _write_frame(s_int, {"type": "user", "uuid": "55555555-5555-4555-8555-555555555552", "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": "after-interrupt"}]}})
+                    finally:
+                        s_int.close()
+                    # Follow-up turn starts a fresh holder process immediately with zero 300s wait!
+                    s_after = _open_conn(sock_path, proof, tok, opaque, "55555555-5555-4555-8555-555555555556")
+                    try:
+                        _write_frame(s_after, {"type": "control_request", "request_id": "i-after", "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []}})
+                        self.assertEqual(_read_frame(s_after).get("type"), "control_response")
+                        self.assertEqual(_read_frame(s_after).get("type"), "system")
+                        _write_frame(s_after, {"type": "user", "uuid": "55555555-5555-4555-8555-555555555552", "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": "after-interrupt"}]}})
                         res_after = {}
                         while True:
-                            fr = _read_frame(s_int)
+                            fr = _read_frame(s_after)
                             res_after = fr
                             if fr.get("type") == "result":
                                 break
                         self.assertEqual(res_after.get("result"), "reply:after-interrupt")
-                        self.assertEqual(len(spawned_pids), pids_before + 1, "interrupted answer did not keep the same holder process")
+                        self.assertEqual(len(spawned_pids), pids_before + 2, "settled interrupt must release slot for a fresh holder")
                     finally:
-                        s_int.close()
+                        s_after.close()
 
                     # 4. Nested Claude subagent during an active parent turn gets the clear refusal text!
                     parent_done: dict[str, dict] = {}
@@ -5297,8 +5304,11 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     t_par.join(timeout=5.0)
                     sub_msg = str(sub_done.get("res", {}).get("result", ""))
                     self.assertTrue(sub_done.get("res", {}).get("is_error"), sub_done)
-                    self.assertIn("nested Claude subagents", sub_msg)
-                    self.assertIn("only one Claude turn", sub_msg)
+                    self.assertEqual(
+                        sub_msg,
+                        "Claude is busy with another answer; only one can run at a time, including subagents. "
+                        "If you stopped at a permission question, send a message in that conversation or wait up to 5 minutes.",
+                    )
 
     def test_post_run_inbox_socket_reaped_no_hold_cleanup_and_finding_kind_surfacing(self):
         import io
@@ -6155,13 +6165,16 @@ for raw in sys.stdin:
                     self.assertFalse(res_hook.get("is_error"), f_hook)
                     self.assertEqual(res_hook.get("result"), "hooks-and-flush-ok")
 
-                    # 2. Interrupt during tools/call -> notifications/cancelled(flush=True) -> ack -> late reply dropped -> follow-up succeeds!
+                    # 2. Interrupt during tools/call -> notifications/cancelled(flush=True) -> ack -> late reply dropped -> immediate exit; follow-up starts fresh holder!
                     f_int = _drive_shim("INTERRUPT_TOOL", interrupt_on_tool=True)
                     results_int = [f for f in f_int if f.get("type") == "result"]
-                    self.assertEqual(len(results_int), 2, f_int)
+                    self.assertEqual(len(results_int), 1, f_int)
                     self.assertEqual(results_int[0].get("stop_reason"), "interrupted")
-                    self.assertFalse(results_int[1].get("is_error"))
-                    self.assertEqual(results_int[1].get("result"), "recovered:late=0")
+                    f_follow = _drive_shim("AFTER_INTERRUPT", interrupt_on_tool=False)
+                    results_follow = [f for f in f_follow if f.get("type") == "result"]
+                    self.assertEqual(len(results_follow), 1, f_follow)
+                    self.assertFalse(results_follow[0].get("is_error"))
+                    self.assertEqual(results_follow[0].get("result"), "recovered:late=0")
                 finally:
                     rel_stop.set()
                     t_rel.join(timeout=3.0)
@@ -6840,6 +6853,271 @@ for raw in sys.stdin:
                 )
             self.assertIn("signed out", str(narrow_err.exception))
             self.assertIn("oc-sandbox claude connect work", str(narrow_err.exception))
+
+    def test_after_interrupt_e2e_esc_permission_close_no_hold_and_durable_hold_pre_init_surface(self) -> None:
+        """E2E: Esc on permission prompt + close settles without hold; active bridge send still latches durable hold & surfaces recover-hold pre-init.
+
+        measured where: measured with OpenCode 2.3.0 (@176289122, @178128000-@178129600):
+        Permission.reply("reject") leaves tools/call open with zero sandbox frames and arms EK=300000ms;
+        closing OpenCode via /exit, Ctrl+C, or closed terminal sends SIGTERM first so the sandbox shim
+        exits cleanly and delivers sandbox_closed EOF to ClaudeT2cHolder.
+        """
+        import socket as sock_mod
+        from oc_claude import t2c_accounting, t2c_egress_bridge, t2c_launch, t2c_pin, t2c_profiles, t2c_protocol
+        from oc_claude.t2c_session_adapter import ClaudeBrokerOptions, ClaudeT2cBroker, SpawnedClaudeProcess
+        from oc_providers.catalog import claude_opaque_model_id
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore
+
+        def _send_framed(sock: sock_mod.socket, obj: dict[str, object]) -> None:
+            raw = t2c_protocol.encode_t2c_line(obj)
+            sock.sendall(struct.pack("!I", len(raw)) + raw)
+
+        def _recv_framed(sock: sock_mod.socket, timeout_s: float = 5.0) -> dict[str, object]:
+            sock.settimeout(timeout_s)
+            hdr = b""
+            while len(hdr) < 4:
+                chunk = sock.recv(4 - len(hdr))
+                if not chunk:
+                    raise EOFError("eof")
+                hdr += chunk
+            flen = struct.unpack("!I", hdr)[0]
+            body = b""
+            while len(body) < flen:
+                chunk = sock.recv(flen - len(body))
+                if not chunk:
+                    raise EOFError("eof")
+                body += chunk
+            return json.loads(body.decode("utf-8"))
+
+        with tempfile.TemporaryDirectory(prefix="oc-pkg5-e2e-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            sbox = base / "sbox"
+            sbox.mkdir(mode=0o700)
+            inst_root = base / "claude-bin"
+            inst_root.mkdir(mode=0o700)
+            ep = inst_root / "claude"
+            ep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            ep.chmod(0o500)
+            tree_sha = t2c_pin.compute_tree_digest(inst_root)
+            cfg_dir = base / "profiles" / "work" / "cfg-0123456789abcdef"
+            cfg_dir.mkdir(parents=True, mode=0o700)
+            (base / "profiles" / "work").chmod(0o700)
+            holds_root = base / "holds"
+            holds_root.mkdir(mode=0o700)
+            ledger_dir = base / "ledger"
+            ledger_dir.mkdir(mode=0o700)
+            ak = "a" * 64
+            t2c_profiles.write_billing_attestation(
+                base / "profiles" / "work",
+                t2c_profiles.prompt_billing_attestation(
+                    label="work", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=30,
+                ),
+                sandbox_root=sbox,
+            )
+            pin = t2c_pin.ClaudeBinaryPin(
+                entrypoint_relpath="claude",
+                tree_sha256=tree_sha,
+                claude_version="2.1.257",
+                sdk_version=t2c_launch.PINNED_SDK_VERSION,
+            )
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work",
+                account_hold_key=ak,
+                install_root=inst_root,
+                binary_pin=pin,
+                observed_claude_version="2.1.257",
+                models=("claude-sonnet-4-6",),
+                config_dir=cfg_dir,
+            )
+            hold_store = OrdinaryHoldStore(holds_root, provider="claude")
+            ledger = t2c_accounting.DurableRollingLedger(ledger_dir)
+            budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
+            tok = "tok_" + "b" * 32
+            proof = b"\x55" * 32
+            opaque = claude_opaque_model_id("claude/work", "claude-sonnet-4-6", tok)
+            sock_path = base / "broker.sock"
+
+            fake_claude_code = (
+                "import json, sys, time\n"
+                "sid = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--session-id='))\n"
+                "def emit(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()\n"
+                "for raw in sys.stdin:\n"
+                "    m = json.loads(raw)\n"
+                "    if m.get('type') == 'control_request' and m['request'].get('subtype') == 'initialize':\n"
+                "        emit({'type':'control_response','response':{'subtype':'success','request_id':m['request_id'],'response':{\n"
+                "            'commands':[],'agents':[],'account':{'apiProvider':'firstParty','subscriptionType':'Claude Max','email':'alice@example.org'},\n"
+                "            'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,\n"
+                "            'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}})\n"
+                "        emit({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,\n"
+                "            'cwd':'/sandbox','tools':['mcp__opencode__read'],'mcp_servers':[{'name':'opencode','status':'connected','source':'sdk'}],\n"
+                "            'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'plugins':[],'skills':[],\n"
+                "            'apiKeySource':'none','claude_code_version':'2.1.257'})\n"
+                "    elif m.get('type') == 'user':\n"
+                "        emit({'type':'stream_event','session_id':sid,'parent_tool_use_id':None,'event':{'type':'message_start','message':{'id':'m1','type':'message','role':'assistant','model':'claude-sonnet-4-6','content':[],'usage':{'input_tokens':110,'output_tokens':1}}}})\n"
+                "        emit({'type':'stream_event','session_id':sid,'parent_tool_use_id':None,'event':{'type':'content_block_start','index':0,'content_block':{'type':'tool_use','id':'tu1','name':'mcp__opencode__read','input':{}}}})\n"
+                "        emit({'type':'assistant','session_id':sid,'parent_tool_use_id':None,'message':{'id':'m1','type':'message','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'tool_use','id':'tu1','name':'mcp__opencode__read','input':{'file':'.env'}}],'usage':{'input_tokens':110,'output_tokens':10}}})\n"
+                "        emit({'type':'stream_event','session_id':sid,'parent_tool_use_id':None,'event':{'type':'message_delta','delta':{'stop_reason':'tool_use'},'usage':{'output_tokens':35}}})\n"
+                "        emit({'type':'stream_event','session_id':sid,'parent_tool_use_id':None,'event':{'type':'message_stop'}})\n"
+                "        emit({'type':'control_request','request_id':'tc_e2e','request':{'subtype':'mcp_message','server_name':'opencode','message':{'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'read','arguments':{}}}}})\n"
+                "        time.sleep(30)\n"
+            )
+            bridge_dirty = [False]
+
+            def _runner(*, holder_argv, **_kw) -> SpawnedClaudeProcess:
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", "-c", fake_claude_code, *holder_argv[1:]],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                def _snap(revoke: bool):
+                    c2u = 601 if (revoke and bridge_dirty[0]) else 600
+                    return t2c_egress_bridge.EgressActivitySnapshot(
+                        conns_started_seq=1, c2u_bytes=c2u, u2c_bytes=1000,
+                        active_handshakes=0, pending_to_upstream=0, awaiting_reply_conns=0,
+                        workers_drained=revoke,
+                    )
+                return SpawnedClaudeProcess(
+                    proc=proc,
+                    kill_fn=lambda p=proc: p.kill() if p.poll() is None else None,
+                    query_egress_snapshot=_snap,
+                )
+
+            brk = ClaudeT2cBroker(
+                snapshot=snap,
+                socket_path=sock_path,
+                relay_proof=proof,
+                worker_token=tok,
+                allowed_opaque_models={opaque: "claude-sonnet-4-6"},
+                projected_models=({"value": opaque, "displayName": "Sonnet", "description": "Sonnet"},),
+                hold_store=hold_store,
+                rolling_ledger=ledger,
+                request_budget=budget,
+                tools_enabled=True,
+                options=ClaudeBrokerOptions(
+                    runner_factory=_runner,
+                    work_root=base / "work",
+                    profile_dir=base / "profiles" / "work",
+                    sandbox_root=sbox,
+                    locks_dir=base / "locks",
+                    version_probe_fn=lambda _r, _p: ("2.1.257", tree_sha),
+                    feature_flags_fn=lambda _c: {},
+                ),
+            )
+            (base / "work").mkdir(mode=0o700)
+            brk.start()
+            try:
+                def _open_and_wait_tool() -> None:
+                    cli = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                    try:
+                        cli.connect(str(sock_path))
+                        payload = json.dumps({
+                            "worker_token": tok,
+                            "argv": ["shim", f"--model={opaque}", "--include-partial-messages"],
+                            "cwd": "/sandbox",
+                            "env": {
+                                **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                                "CLAUDE_AGENT_SDK_VERSION": t2c_launch.PINNED_SDK_VERSION,
+                                "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                            },
+                        }).encode("utf-8")
+                        cli.sendall(t2c_relay.PROOF_PREFIX + proof + struct.pack("!I", len(payload)) + payload)
+                        _send_framed(cli, {
+                            "type": "control_request", "request_id": "init-e2e",
+                            "request": {
+                                "subtype": "initialize",
+                                "hooks": {
+                                    "PreToolUse": [{"hookCallbackIds": ["hook_0"]}],
+                                    "PostToolUse": [{"hookCallbackIds": ["hook_1"]}],
+                                },
+                                "appendSystemPrompt": "OpenCode rules",
+                                "systemPromptSnapshot": False,
+                                "skills": [],
+                                "sdkMcpServers": ["opencode"],
+                                "sdkMcpServerManifests": {
+                                    "opencode": {
+                                        "initializeResult": {
+                                            "protocolVersion": "2025-11-25",
+                                            "capabilities": {"tools": {}},
+                                            "serverInfo": {"name": "opencode", "version": "1.0.0"},
+                                        },
+                                        "toolsListResult": {
+                                            "tools": [{
+                                                "name": "read",
+                                                "description": "Read a file",
+                                                "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                                            }],
+                                        },
+                                    },
+                                },
+                            },
+                        })
+                        f0 = _recv_framed(cli)
+                        self.assertEqual(f0["type"], "control_response", f0)
+                        f1 = _recv_framed(cli)
+                        self.assertEqual(f1["type"], "system", f1)
+                        _send_framed(cli, {
+                            "type": "user", "uuid": "33333333-3333-4333-8333-333333333333",
+                            "parent_tool_use_id": None, "client_composed": True,
+                            "message": {"role": "user", "content": [{"type": "text", "text": "read .env"}]},
+                        })
+                        while True:
+                            fr = _recv_framed(cli)
+                            if fr.get("type") == "control_request" and fr.get("request", {}).get("subtype") == "mcp_message":
+                                break
+                        # Simulate OpenCode closing after Esc on permission prompt (zero sandbox reply, EOF!)
+                    finally:
+                        cli.close()
+                    deadline = time.monotonic() + 5.0
+                    while brk.has_active_clients() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+
+                # Case 1: Bridge idle & unchanged -> settles known usage (110 + 35 = 145), ZERO hold!
+                _open_and_wait_tool()
+                insp_clean = hold_store.inspect_account(ak)
+                self.assertFalse(insp_clean.held, f"unexpected hold on clean tool-wait close: {insp_clean}")
+                used_5h, _ = ledger.check_headroom(0)
+                self.assertEqual(used_5h, 145)
+
+                # Case 2: Bridge observed 1 outbound byte before revoke -> MUST latch ambiguous_send_hold!
+                bridge_dirty[0] = True
+                _open_and_wait_tool()
+                insp_held = hold_store.inspect_account(ak)
+                self.assertTrue(insp_held.held)
+                self.assertEqual(insp_held.reason, "ambiguous_send_hold")
+
+                # Case 3 (Req 4): Subsequent OpenCode initialize on held profile surfaces hold reason + recover-hold!
+                cli_held = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                try:
+                    cli_held.connect(str(sock_path))
+                    payload = json.dumps({
+                        "worker_token": tok,
+                        "argv": ["shim", f"--model={opaque}"],
+                        "cwd": "/sandbox",
+                        "env": {
+                            **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                            "CLAUDE_AGENT_SDK_VERSION": t2c_launch.PINNED_SDK_VERSION,
+                            "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                        },
+                    }).encode("utf-8")
+                    cli_held.sendall(t2c_relay.PROOF_PREFIX + proof + struct.pack("!I", len(payload)) + payload)
+                    _send_framed(cli_held, {
+                        "type": "control_request", "request_id": "init-held-e2e",
+                        "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []},
+                    })
+                    f_ctl = _recv_framed(cli_held)
+                    f_res = _recv_framed(cli_held)
+                    self.assertEqual(f_ctl["type"], "control_response")
+                    self.assertEqual(f_ctl["response"]["subtype"], "error")
+                    self.assertEqual(f_ctl["response"]["request_id"], "init-held-e2e")
+                    self.assertIn("ambiguous_send_hold", f_ctl["response"]["error"])
+                    self.assertIn("oc-sandbox claude recover-hold work", f_ctl["response"]["error"])
+                    self.assertEqual(f_res["type"], "result")
+                    self.assertEqual(f_res["errors"], [f_ctl["response"]["error"]])
+                finally:
+                    cli_held.close()
+            finally:
+                brk.close()
 
 
 if __name__ == "__main__":

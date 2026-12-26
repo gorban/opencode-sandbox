@@ -1523,6 +1523,64 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             self.assertEqual(rc_rev, -9)
             self.assertTrue(rev_killed.is_set())
 
+            # _on_snapshot_egress (both False and True) inside run_starter_session
+            sp_sn = base / "snap.sock"
+            srv_sn = t2c_egress_bridge.BrokerControlServer(sp_sn, nonce)
+            srv_sn.start()
+            sn_killed = threading.Event()
+            sn_results: list[object] = []
+
+            class _SnapBwrap:
+                def poll(self):
+                    return None
+                def kill(self):
+                    sn_killed.set()
+                def wait(self, timeout=None):
+                    sn_killed.wait(timeout=2.0)
+                    return -9
+
+            nr_sn, nw_sn = os.pipe()
+            os.close(nw_sn)
+            sn_fds: list[int] = []
+
+            def _sn_popen(argv, **kw):
+                for fd in kw.get("pass_fds", ()):
+                    sn_fds.append(os.dup(fd))
+                return _SnapBwrap()
+
+            def _query_sn_soon():
+                srv_sn._connected.wait(timeout=2.0)
+                sn_results.append(srv_sn.query_egress_snapshot(False, timeout_s=1.0))
+                sn_results.append(srv_sn.query_egress_snapshot(True, timeout_s=1.0))
+
+            t_sn = threading.Thread(target=_query_sn_soon, daemon=True)
+            t_sn.start()
+            try:
+                with (
+                    patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                    patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=_sn_popen),
+                    patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=123),
+                    patch.object(t2c_egress_bridge, "_open_verified_child_netns", return_value=nr_sn),
+                ):
+                    rc_sn = t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=valid_st_bwrap,
+                        control_sock=sp_sn,
+                        control_nonce=nonce,
+                        bridge_factory=lambda **kw: t2c_egress_bridge.ClaudeEgressBridge(host_view=_FakeHostView(), **kw),
+                        bind_fn=lambda _fd: [],
+                    )
+            finally:
+                for fd in sn_fds:
+                    os.close(fd)
+                t_sn.join(timeout=2.0)
+                srv_sn.close()
+            self.assertEqual(rc_sn, -9)
+            self.assertTrue(sn_killed.is_set())
+            self.assertEqual(len(sn_results), 2)
+            self.assertIsNotNone(sn_results[0])
+            self.assertIsNotNone(sn_results[1])
+            self.assertTrue(sn_results[0].matches_unchanged_idle(sn_results[1]))  # type: ignore[union-attr]
+
             # 12. start_bridged_unit_process success + _kill() AND Popen failure closes control_srv
             install_r = base / "ib"
             install_r.mkdir(mode=0o700)
@@ -2749,6 +2807,352 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             ):
                 self.assertEqual(t2c_egress_bridge.main([str(valid_spec), valid_sha], allowed_root=allowed), 0)
             mock_run.assert_called_once()
+
+    def test_egress_activity_snapshot_and_control_rpc(self) -> None:
+        """Host-proven EgressActivitySnapshot, pending_to_client, deterministic worker.join, and send-before-kill RPC."""
+        from oc_claude import t2c_egress_bridge
+
+        # 0. Bridge drain budget MUST be strictly smaller than broker RPC wait timeout
+        self.assertLess(t2c_egress_bridge._REVOKE_JOIN_TIMEOUT_S, t2c_egress_bridge._SNAPSHOT_TIMEOUT_S)
+
+        # 1. Strict schema validation & pending_to_client idleness check on EgressActivitySnapshot
+        valid_snap = t2c_egress_bridge.EgressActivitySnapshot(
+            conns_started_seq=1, c2u_bytes=120, u2c_bytes=400,
+            active_handshakes=0, pending_to_upstream=0, pending_to_client=0,
+            awaiting_reply_conns=0, workers_drained=True,
+        )
+        self.assertTrue(valid_snap.is_idle())
+        self.assertFalse(
+            t2c_egress_bridge.EgressActivitySnapshot(
+                conns_started_seq=1, c2u_bytes=120, u2c_bytes=400,
+                active_handshakes=0, pending_to_upstream=0, pending_to_client=5,
+                awaiting_reply_conns=0, workers_drained=True,
+            ).is_idle()
+        )
+        self.assertEqual(t2c_egress_bridge.EgressActivitySnapshot.from_dict(valid_snap.to_dict()), valid_snap)
+        for bad in (
+            "not-a-dict",
+            {},
+            {**valid_snap.to_dict(), "extra": 1},
+            {k: v for k, v in valid_snap.to_dict().items() if k != "pending_to_client"},
+            {**valid_snap.to_dict(), "c2u_bytes": -1},
+            {**valid_snap.to_dict(), "pending_to_client": -1},
+            {**valid_snap.to_dict(), "c2u_bytes": True},
+            {**valid_snap.to_dict(), "workers_drained": 1},
+        ):
+            self.assertIsNone(t2c_egress_bridge.EgressActivitySnapshot.from_dict(bad), repr(bad))
+
+        # 2. Live bridge splice tracking: handshake -> reply (idle) -> keep-alive byte (dirty) -> revoke_and_snapshot
+        ch_bytes = _wrap_tls_records(_make_client_hello_handshake("api.anthropic.com"))
+        upstream_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        upstream_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        upstream_srv.bind(("127.0.0.1", 0))
+        upstream_srv.listen(4)
+        u_port = upstream_srv.getsockname()[1]
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        l_port = listener.getsockname()[1]
+
+        class _AllowHostView:
+            def capture_snapshot(self):
+                return object()
+            def close(self):
+                pass
+
+        bridge = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_AllowHostView(),  # type: ignore[arg-type]
+            dns_resolver=lambda _h, _p: ["127.0.0.1"],  # type: ignore[arg-type]
+            filter_dns_fn=lambda ips, *_a, **_k: (ips, None),
+            authorize_fn=lambda h, ip, _p: (h, ip),
+            dial_fn=lambda _ip, _p, _t: socket.create_connection(("127.0.0.1", u_port), timeout=2.0),
+        )
+        bridge.start_listeners([("api.anthropic.com", listener)])
+        cli: socket.socket | None = None
+        up_peer: socket.socket | None = None
+        try:
+            snap0 = bridge.snapshot_egress_activity()
+            self.assertTrue(snap0.is_idle())
+            self.assertEqual(snap0.conns_started_seq, 0)
+
+            cli = socket.create_connection(("127.0.0.1", l_port), timeout=2.0)
+            cli.sendall(ch_bytes)
+            up_peer, _ = upstream_srv.accept()
+            up_peer.settimeout(2.0)
+            got_ch = up_peer.recv(4096)
+            self.assertEqual(got_ch, ch_bytes)
+            # Before upstream replies, handshake or awaiting_reply_conns keeps is_idle() == False!
+            snap_in_flight = bridge.snapshot_egress_activity()
+            self.assertFalse(snap_in_flight.is_idle())
+            self.assertEqual(snap_in_flight.active_handshakes + snap_in_flight.awaiting_reply_conns, 1)
+            self.assertEqual(snap_in_flight.conns_started_seq, 1)
+
+            # Upstream replies -> awaiting_reply clears -> idle!
+            up_peer.sendall(b"SERVER_HELLO_AND_SSE_DONE")
+            self.assertEqual(cli.recv(4096), b"SERVER_HELLO_AND_SSE_DONE")
+            deadline = time.monotonic() + 2.0
+            snap_idle = bridge.snapshot_egress_activity()
+            while not snap_idle.is_idle() and time.monotonic() < deadline:
+                time.sleep(0.01)
+                snap_idle = bridge.snapshot_egress_activity()
+            self.assertTrue(snap_idle.is_idle(), snap_idle)
+            self.assertGreater(snap_idle.u2c_bytes, 0)
+
+            # Sending 1 byte on the existing keep-alive socket MUST dirty c2u_bytes & awaiting_reply!
+            cli.sendall(b"X")
+            self.assertEqual(up_peer.recv(16), b"X")
+            snap_after_ka = bridge.snapshot_egress_activity()
+            self.assertGreater(snap_after_ka.c2u_bytes, snap_idle.c2u_bytes)
+            self.assertEqual(snap_after_ka.awaiting_reply_conns, 1)
+            self.assertFalse(snap_idle.matches_unchanged_idle(snap_after_ka))
+
+            # Reply again so socket is idle, then revoke_and_snapshot while splice worker is still active!
+            up_peer.sendall(b"Y")
+            self.assertEqual(cli.recv(16), b"Y")
+            snap_idle2 = bridge.snapshot_egress_activity()
+            deadline2 = time.monotonic() + 2.0
+            while not snap_idle2.is_idle() and time.monotonic() < deadline2:
+                time.sleep(0.01)
+                snap_idle2 = bridge.snapshot_egress_activity()
+            with bridge._conn_threads_lock:
+                self.assertEqual(len(bridge._conn_threads), 1)
+            frozen = bridge.revoke_and_snapshot()
+            self.assertTrue(frozen.workers_drained)
+            self.assertTrue(snap_idle2.matches_unchanged_idle(frozen))
+        finally:
+            for s in (cli, up_peer, upstream_srv):
+                if s is not None:
+                    s.close()
+            bridge.close()
+
+        # 3. BrokerControlServer <-> StarterControlClient snapshot & revoke_and_snapshot RPC + fail-closed cases
+        with tempfile.TemporaryDirectory(prefix="oc-eb-snap-") as td:
+            sock_p = Path(td) / "control.sock"
+            os.chmod(td, 0o700)
+            nonce = "ab" * 32
+            srv = t2c_egress_bridge.BrokerControlServer(sock_p, nonce)
+            # Unconnected server returns None (fail-closed)
+            self.assertIsNone(srv.query_egress_snapshot(False, timeout_s=0.1))
+            srv.start()
+            revoked_calls: list[bool] = []
+            cli_ctl = t2c_egress_bridge.StarterControlClient(
+                sock_p, nonce,
+                on_turn_state=lambda _a: None,
+                on_revoke=lambda: revoked_calls.append(True),
+                on_snapshot_egress=lambda rev: t2c_egress_bridge.EgressActivitySnapshot(
+                    conns_started_seq=2, c2u_bytes=50, u2c_bytes=90,
+                    active_handshakes=0, pending_to_upstream=0, awaiting_reply_conns=0,
+                    workers_drained=rev,
+                ).to_dict(),
+            )
+            try:
+                cli_ctl.connect()
+                self.assertTrue(srv._connected.wait(timeout=2.0))
+                s1 = srv.query_egress_snapshot(False, timeout_s=1.0)
+                self.assertIsNotNone(s1)
+                assert s1 is not None
+                self.assertFalse(s1.workers_drained)
+                self.assertTrue(s1.is_idle())
+
+                s2 = srv.query_egress_snapshot(True, timeout_s=1.0)
+                self.assertIsNotNone(s2)
+                assert s2 is not None
+                self.assertTrue(s2.workers_drained)
+                self.assertTrue(s1.matches_unchanged_idle(s2))
+
+                # After revoke_and_snapshot exits starter loop, subsequent query returns None (fail-closed)
+                deadline = time.monotonic() + 2.0
+                while srv._conn is not None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIsNone(srv.query_egress_snapshot(False, timeout_s=0.2))
+            finally:
+                cli_ctl.close()
+                srv.close()
+
+            # Deterministic coverage of worker.join inside revoke_and_snapshot (zero timing flakiness)
+            worker_gate = threading.Event()
+            worker_in = threading.Event()
+            b_det = t2c_egress_bridge.ClaudeEgressBridge(host_view=_AllowHostView())  # type: ignore[arg-type]
+
+            def _blocked_worker() -> None:
+                worker_in.set()
+                worker_gate.wait(timeout=5.0)
+                with b_det._conn_threads_lock:
+                    b_det._conn_threads.discard(threading.current_thread())
+
+            w_thread = threading.Thread(target=_blocked_worker, daemon=True)
+            with b_det._conn_threads_lock:
+                b_det._conn_threads.add(w_thread)
+            w_thread.start()
+            self.assertTrue(worker_in.wait(timeout=2.0))
+            orig_revoke = b_det.revoke_all
+
+            def _revoke_then_unblock() -> None:
+                orig_revoke()
+                worker_gate.set()
+
+            with patch.object(b_det, "revoke_all", side_effect=_revoke_then_unblock):
+                det_snap = b_det.revoke_and_snapshot(join_timeout_s=1.5)
+            self.assertTrue(det_snap.workers_drained)
+            b_det.close()
+
+            # Undrained worker past join budget returns workers_drained=False
+            stuck_gate = threading.Event()
+            stuck_in = threading.Event()
+            b_stuck = t2c_egress_bridge.ClaudeEgressBridge(host_view=_AllowHostView())  # type: ignore[arg-type]
+
+            def _stuck_worker() -> None:
+                stuck_in.set()
+                stuck_gate.wait(timeout=5.0)
+                with b_stuck._conn_threads_lock:
+                    b_stuck._conn_threads.discard(threading.current_thread())
+
+            s_thread = threading.Thread(target=_stuck_worker, daemon=True)
+            with b_stuck._conn_threads_lock:
+                b_stuck._conn_threads.add(s_thread)
+            s_thread.start()
+            self.assertTrue(stuck_in.wait(timeout=2.0))
+            try:
+                stuck_snap = b_stuck.revoke_and_snapshot(join_timeout_s=0.01)
+                self.assertFalse(stuck_snap.workers_drained)
+            finally:
+                stuck_gate.set()
+                s_thread.join(timeout=2.0)
+                b_stuck.close()
+
+            # Regression: run_starter_session MUST send egress_snapshot reply BEFORE bwrap_proc.kill()
+            # so bwrap_proc.wait() -> finally: control.close() cannot race and drop the snapshot reply!
+            sock_p3 = Path(td) / "control3.sock"
+            srv3 = t2c_egress_bridge.BrokerControlServer(sock_p3, nonce)
+            srv3.start()
+            events_order: list[str] = []
+            bwrap_killed = threading.Event()
+
+            class _FakeBwrapProc:
+                pid = 424242
+                def __init__(self, _argv, **kw):
+                    self._held_block_r = os.dup(kw["pass_fds"][1])
+                def poll(self):
+                    return 0 if bwrap_killed.is_set() else None
+                def kill(self):
+                    events_order.append("bwrap_kill")
+                    bwrap_killed.set()
+                def wait(self, timeout=None):
+                    bwrap_killed.wait(timeout=5.0)
+                    os.close(self._held_block_r)
+                    return -9
+
+            class _FakeBridge:
+                def start_listeners(self, _l):
+                    pass
+                def begin_turn(self):
+                    pass
+                def end_turn(self):
+                    pass
+                def revoke_all(self):
+                    pass
+                def close(self):
+                    pass
+                def snapshot_egress_activity(self):
+                    return t2c_egress_bridge.EgressActivitySnapshot(
+                        conns_started_seq=1, c2u_bytes=10, u2c_bytes=20,
+                        active_handshakes=0, pending_to_upstream=0, pending_to_client=0,
+                        awaiting_reply_conns=0, workers_drained=False,
+                    )
+                def revoke_and_snapshot(self):
+                    events_order.append("revoke_and_snapshot")
+                    return t2c_egress_bridge.EgressActivitySnapshot(
+                        conns_started_seq=1, c2u_bytes=10, u2c_bytes=20,
+                        active_handshakes=0, pending_to_upstream=0, pending_to_client=0,
+                        awaiting_reply_conns=0, workers_drained=True,
+                    )
+
+            orig_send_json = t2c_egress_bridge._send_json_line
+
+            def _tracked_send(sock_obj, payload):
+                if payload.get("type") == t2c_egress_bridge._TYPE_EGRESS_SNAPSHOT:
+                    events_order.append("send_egress_snapshot")
+                return orig_send_json(sock_obj, payload)
+
+            starter_err: list[BaseException] = []
+
+            def _run_starter() -> None:
+                try:
+                    with (
+                        patch.object(t2c_egress_bridge, "_verify_host_bwrap_before_start", return_value=["/usr/bin/bwrap"]),
+                        patch.object(t2c_egress_bridge, "create_sealed_seccomp_memfd", return_value=os.open(os.devnull, os.O_RDONLY)),
+                        patch.object(t2c_egress_bridge, "_inject_bwrap_control_fds", return_value=["/usr/bin/bwrap"]),
+                        patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=_FakeBwrapProc),
+                        patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=424242),
+                        patch.object(t2c_egress_bridge, "_open_verified_child_netns", return_value=os.open(os.devnull, os.O_RDONLY)),
+                        patch.object(t2c_egress_bridge, "_send_json_line", side_effect=_tracked_send),
+                    ):
+                        t2c_egress_bridge.run_starter_session(
+                            bwrap_argv=["/usr/bin/bwrap"],
+                            control_sock=sock_p3,
+                            control_nonce=nonce,
+                            bridge_factory=lambda **_k: _FakeBridge(),  # type: ignore[return-value]
+                            bind_fn=lambda _nfd: [],
+                        )
+                except BaseException as exc:
+                    starter_err.append(exc)
+
+            st_thread = threading.Thread(target=_run_starter, daemon=True)
+            st_thread.start()
+            try:
+                self.assertTrue(srv3._connected.wait(timeout=3.0))
+                pre_s = srv3.query_egress_snapshot(False, timeout_s=2.0)
+                self.assertIsNotNone(pre_s)
+                rev_s = srv3.query_egress_snapshot(True, timeout_s=2.0)
+                self.assertIsNotNone(rev_s, "revoke_and_snapshot reply dropped by bwrap_proc.kill race!")
+                assert rev_s is not None
+                self.assertTrue(rev_s.workers_drained)
+                st_thread.join(timeout=3.0)
+                self.assertEqual(starter_err, [])
+                self.assertEqual(events_order, ["send_egress_snapshot", "revoke_and_snapshot", "send_egress_snapshot", "bwrap_kill"])
+            finally:
+                bwrap_killed.set()
+                srv3.close()
+                st_thread.join(timeout=3.0)
+
+            # Starter without on_snapshot_egress ignores snapshot_egress -> broker times out and returns None;
+            # closing broker wakes pending snapshot waiter immediately; unknown/non-str req_id & closed client are no-ops
+            sock_p2 = Path(td) / "control2.sock"
+            srv2 = t2c_egress_bridge.BrokerControlServer(sock_p2, nonce)
+            srv2.start()
+            cli_ctl2 = t2c_egress_bridge.StarterControlClient(
+                sock_p2, nonce, on_turn_state=lambda _a: None, on_revoke=lambda: None,
+            )
+            try:
+                cli_ctl2.connect()
+                self.assertTrue(srv2._connected.wait(timeout=2.0))
+                self.assertIsNone(srv2.query_egress_snapshot(False, timeout_s=0.05))
+                srv2._handle_control_event({"type": "egress_snapshot", "req_id": 123, "snapshot": {}})
+                srv2._handle_control_event({"type": "egress_snapshot", "req_id": "unknown-id", "snapshot": {}})
+                srv2._send_command({"type": "snapshot_egress", "req_id": 123})
+                # Wake waiter via close()
+                wake_res: list[object] = []
+                wt = threading.Thread(target=lambda: wake_res.append(srv2.query_egress_snapshot(False, timeout_s=5.0)), daemon=True)
+                wt.start()
+                deadline_w = time.monotonic() + 2.0
+                while not srv2._pending_snapshots and time.monotonic() < deadline_w:
+                    time.sleep(0.005)
+                srv2.close()
+                wt.join(timeout=2.0)
+                self.assertEqual(wake_res, [None])
+                # Connected flag set but _conn is None (e.g. post-disconnect) -> fast None
+                srv2._stop.clear()
+                srv2._conn = None
+                self.assertIsNone(srv2.query_egress_snapshot(False, timeout_s=0.1))
+            finally:
+                cli_ctl2.close()
+                # Replying after client is stopped/closed is a clean no-op
+                cli_ctl2._on_snapshot_egress = lambda _rev: valid_snap.to_dict()
+                cli_ctl2._reply_egress_snapshot("late-req", revoke=False)
+                srv2.close()
+
 
 if __name__ == "__main__":
     unittest.main()
