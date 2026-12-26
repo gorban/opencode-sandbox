@@ -972,7 +972,11 @@ class RemoteSessionSupervisor:
         _require(not self.session_id, "already_prepared", "Session already prepared")
         session_id = _validate_hex(params.get("session_id"), _HEX32_RE, "session_id")
         sid12 = params.get("sid12")
-        _require(sid12 == session_id[:12], "invalid_sid12", "sid12 must equal session_id[:12]")
+        _require(
+            type(sid12) is str and len(sid12) == 12 and session_id.startswith(sid12),
+            "invalid_sid12",
+            "sid12 must equal session_id[:12]",
+        )
         instance = validate_instance_name(params.get("instance"))
         slot_count = params.get("slot_count")
         ttl_seconds = params.get("ttl_seconds")

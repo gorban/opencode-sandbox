@@ -162,7 +162,7 @@ def build_remote_bundle(
     extra_files: Mapping[str, bytes] | None = None,
 ) -> RemoteBundle:
     """Build a deterministic content-addressed bundle with MANIFEST.sha256."""
-    files: dict[str, bytes] = {init_path: b"" for init_path in _PACKAGE_INITS}
+    files: dict[str, bytes] = dict.fromkeys(_PACKAGE_INITS, b"")
     try:
         root_fd = os.open(script_dir, _ROOT_DIR_OPEN_FLAGS)
     except OSError as exc:
