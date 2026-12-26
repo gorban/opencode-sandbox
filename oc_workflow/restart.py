@@ -87,6 +87,7 @@ from oc_workflow.store import (
     append_audit_log_in_tx,
     append_workflow_event_in_tx,
     ensure_supervisor_meta_in_tx,
+    restore_paused_awakeables_in_tx,
     revoke_run_in_tx,
     verify_audit_chain,
     verify_sqlite_schema_hygiene,
@@ -775,20 +776,9 @@ def _restore_open_awakeables_in_tx(
     *,
     run_id: str,
     resume_now_us: int,
-) -> None:
-    """Restore open awakeable deadlines from paused_remaining_ttl_us on resume."""
-    conn.execute(
-        """
-        UPDATE workflow_awakeables
-           SET expires_at_us = ? + paused_remaining_ttl_us,
-               paused_remaining_ttl_us = NULL
-         WHERE run_id = ?
-           AND consumed_at_us IS NULL
-           AND invalidated_at_us IS NULL
-           AND paused_remaining_ttl_us IS NOT NULL
-        """,
-        (resume_now_us, run_id),
-    )
+) -> list[str]:
+    """Restore open awakeable deadlines from paused_remaining_ttl_us and bump open inbox items."""
+    return restore_paused_awakeables_in_tx(conn, run_id=run_id, now_us=resume_now_us)
 
 
 def _pause_run_in_tx(

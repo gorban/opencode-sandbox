@@ -37,6 +37,9 @@ DEFAULT_DB_FILENAME = "registry.sqlite"
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 _VALID_SUPERSEDE_STATUSES = frozenset({"superseded", "expired"})
+_MODE_RESTORE_PAUSED: Literal["restore_paused"] = "restore_paused"
+_MODE_ESCALATE: Literal["escalate"] = "escalate"
+_VALID_DEADLINE_UPDATE_MODES = frozenset({_MODE_RESTORE_PAUSED, _MODE_ESCALATE})
 _TERMINAL_NON_REVOKED_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _ERR_UNSAFE_DB_FILE = "UNSAFE_DB_FILE"
 _ERR_UNSAFE_SQLITE_PRAGMA = "UNSAFE_SQLITE_PRAGMA"
@@ -2565,6 +2568,190 @@ def supersede_gate_in_tx(
     if affected_item_ids:
         conn.execute("UPDATE human_inbox_seq SET last_seq = last_seq + 1 WHERE id = 1")
     return affected_item_ids
+
+
+def _bump_open_inbox_item_for_deadline_in_tx(
+    conn: sqlite3.Connection,
+    item_row: Mapping[str, Any],
+    *,
+    now_us: int,
+    escalate: bool,
+) -> str | None:
+    old_rev = int(item_row["item_revision"])
+    new_rev = old_rev + 1
+    new_pin = compute_repinned_v2_if_valid_in_tx(
+        conn, item_row, new_item_revision=new_rev
+    )
+    item_id = str(item_row["item_id"])
+    if escalate:
+        inbox_cur = conn.execute(
+            """
+            UPDATE human_inbox_items
+               SET severity = CASE WHEN severity = 'critical' THEN 'critical' ELSE 'high' END,
+                   snooze_until_us = NULL,
+                   item_revision = ?,
+                   review_pin_v2_sha256 = ?,
+                   updated_at_us = ?
+             WHERE item_id = ?
+               AND item_revision = ?
+               AND status = 'open'
+            """,
+            (new_rev, new_pin, now_us, item_id, old_rev),
+        )
+    else:
+        inbox_cur = conn.execute(
+            """
+            UPDATE human_inbox_items
+               SET item_revision = ?,
+                   review_pin_v2_sha256 = ?,
+                   updated_at_us = ?
+             WHERE item_id = ?
+               AND item_revision = ?
+               AND status = 'open'
+            """,
+            (new_rev, new_pin, now_us, item_id, old_rev),
+        )
+    return item_id if inbox_cur.rowcount > 0 else None
+
+
+def _update_awakeable_deadline_and_bump_inbox_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    token_hash: str,
+    new_expires_at_us: int,
+    now_us: int,
+    mode: Literal["restore_paused", "escalate"],
+) -> tuple[bool, list[str]]:
+    """Single authorized writer for workflow_awakeables.expires_at_us.
+
+    Atomically updates expires_at_us for one open awakeable and bumps item_revision,
+    repins review_pin_v2_sha256, updates updated_at_us, and increments human_inbox_seq
+    for every open human_inbox_items row bound to (run_id, token_hash) in the same
+    caller-managed transaction.
+    """
+    _require_in_transaction(conn)
+    require_strict_int(new_expires_at_us, label="new_expires_at_us", min_value=0)
+    require_strict_int(now_us, label="now_us", min_value=0)
+    if type(mode) is not str or mode not in _VALID_DEADLINE_UPDATE_MODES:
+        raise WorkflowSchemaError(
+            "INVALID_DEADLINE_MODE",
+            f"Unsupported deadline update mode: {mode!r}",
+        )
+
+    escalate = mode == _MODE_ESCALATE
+    if escalate:
+        cur = conn.execute(
+            """
+            UPDATE workflow_awakeables
+               SET escalated_at_us = ?,
+                   expires_at_us = ?
+             WHERE token_hash = ?
+               AND run_id = ?
+               AND escalated_at_us IS NULL
+               AND consumed_at_us IS NULL
+               AND invalidated_at_us IS NULL
+               AND paused_remaining_ttl_us IS NULL
+            """,
+            (now_us, new_expires_at_us, token_hash, run_id),
+        )
+    else:
+        cur = conn.execute(
+            """
+            UPDATE workflow_awakeables
+               SET expires_at_us = ?,
+                   paused_remaining_ttl_us = NULL
+             WHERE token_hash = ?
+               AND run_id = ?
+               AND consumed_at_us IS NULL
+               AND invalidated_at_us IS NULL
+               AND paused_remaining_ttl_us IS NOT NULL
+            """,
+            (new_expires_at_us, token_hash, run_id),
+        )
+
+    if cur.rowcount != 1:
+        return False, []
+
+    open_items = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT * FROM human_inbox_items
+             WHERE workflow_run_id = ?
+               AND awakeable_ref = ?
+               AND status = 'open'
+             ORDER BY item_id ASC
+            """,
+            (run_id, token_hash),
+        ).fetchall()
+    ]
+    bumped_ids: list[str] = []
+    for item_row in open_items:
+        bumped_id = _bump_open_inbox_item_for_deadline_in_tx(
+            conn, item_row, now_us=now_us, escalate=escalate
+        )
+        if bumped_id is not None:
+            bumped_ids.append(bumped_id)
+
+    if bumped_ids:
+        conn.execute("UPDATE human_inbox_seq SET last_seq = last_seq + 1 WHERE id = 1")
+    return True, bumped_ids
+
+
+def restore_paused_awakeables_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    now_us: int,
+) -> list[str]:
+    """Restore paused open awakeable deadlines for run_id and bump their open inbox items."""
+    _require_in_transaction(conn)
+    require_strict_int(now_us, label="now_us", min_value=0)
+    rows = conn.execute(
+        """
+        SELECT token_hash, paused_remaining_ttl_us
+          FROM workflow_awakeables
+         WHERE run_id = ?
+           AND consumed_at_us IS NULL
+           AND invalidated_at_us IS NULL
+           AND paused_remaining_ttl_us IS NOT NULL
+         ORDER BY token_hash ASC
+        """,
+        (run_id,),
+    ).fetchall()
+    bumped_all: list[str] = []
+    for row in rows:
+        remaining_us = max(0, int(row["paused_remaining_ttl_us"]))
+        _, bumped = _update_awakeable_deadline_and_bump_inbox_in_tx(
+            conn,
+            run_id=run_id,
+            token_hash=str(row["token_hash"]),
+            new_expires_at_us=now_us + remaining_us,
+            now_us=now_us,
+            mode=_MODE_RESTORE_PAUSED,
+        )
+        bumped_all.extend(bumped)
+    return sorted(bumped_all)
+
+
+def escalate_awakeable_deadline_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    token_hash: str,
+    new_expires_at_us: int,
+    now_us: int,
+) -> tuple[bool, list[str]]:
+    """Extend an open awakeable deadline on escalation and bump/escalate open inbox items."""
+    return _update_awakeable_deadline_and_bump_inbox_in_tx(
+        conn,
+        run_id=run_id,
+        token_hash=token_hash,
+        new_expires_at_us=new_expires_at_us,
+        now_us=now_us,
+        mode=_MODE_ESCALATE,
+    )
 
 
 def _cleanup_revoked_run_resources_in_tx(

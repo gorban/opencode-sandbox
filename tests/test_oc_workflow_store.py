@@ -1,9 +1,11 @@
 """Unit tests for the hardened Wave 1 SQLite workflow store."""
 
+import ast
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -20,11 +22,14 @@ from oc_workflow.store import (
     REQUIRED_STORE_TABLES,
     WORKFLOW_STRICT_TABLES,
     WorkflowStore,
+    _update_awakeable_deadline_and_bump_inbox_in_tx,
     allocate_generations_in_tx,
     append_audit_log_in_tx,
     append_workflow_event_in_tx,
     ensure_supervisor_meta_in_tx,
+    escalate_awakeable_deadline_in_tx,
     open_workflow_store,
+    restore_paused_awakeables_in_tx,
     revoke_run_in_tx,
     supersede_gate_in_tx,
     verify_audit_chain,
@@ -2210,6 +2215,294 @@ class TestWorkflowQueue(unittest.TestCase):
                 "SELECT status FROM calibration_replay_grants WHERE grant_id = 'crg_rev_target_1'"
             ).fetchone()["status"]
         self.assertEqual(st, "revoked")
+
+
+def _extract_const_sql_text(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _extract_const_sql_text(node.left)
+        right = _extract_const_sql_text(node.right)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            else:
+                parts.append(" ")
+        return "".join(parts)
+    return None
+
+
+def _is_direct_awakeable_deadline_mutation_sql(sql: str) -> bool:
+    norm = re.sub(r"\s+", " ", sql).strip().lower()
+    if "workflow_awakeables" not in norm:
+        return False
+    update_match = re.search(
+        r"\bupdate\s+(?:or\s+\w+\s+)?workflow_awakeables\s+set\b(.*)$",
+        norm,
+    )
+    if update_match is not None:
+        set_clause = re.split(r"\bwhere\b", update_match.group(1), maxsplit=1)[0]
+        if re.search(r"\bexpires_at_us\s*=", set_clause):
+            return True
+    if re.search(
+        r"\b(?:insert\s+or\s+replace\s+into|replace\s+into)\s+workflow_awakeables\b",
+        norm,
+    ):
+        return True
+    if re.search(
+        r"\bworkflow_awakeables\b.*\bon\s+conflict\b.*\bdo\s+update\b.*\bexpires_at_us\s*=",
+        norm,
+    ):
+        return True
+    if re.search(
+        r"\bcreate\s+(?:temp(?:orary)?\s+)?trigger\b.*\bexpires_at_us\b",
+        norm,
+    ):
+        return True
+    return False
+
+
+def _scan_source_for_awakeable_deadline_mutations(
+    source: str, relpath: str
+) -> set[tuple[str, str]]:
+    tree = ast.parse(source, filename=relpath)
+    hits: set[tuple[str, str]] = set()
+
+    def walk(node: ast.AST, scope: tuple[str, ...]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            child_scope = scope + (node.name,)
+            for child in ast.iter_child_nodes(node):
+                walk(child, child_scope)
+            return
+        text = _extract_const_sql_text(node)
+        if text is not None:
+            if _is_direct_awakeable_deadline_mutation_sql(text):
+                owner = ".".join(scope) if scope else "<module>"
+                hits.add((relpath, owner))
+            if isinstance(node, (ast.BinOp, ast.JoinedStr)):
+                return
+        for child in ast.iter_child_nodes(node):
+            walk(child, scope)
+
+    walk(tree, ())
+    return hits
+
+
+class TestAwakeableDeadlineSingleWriter(unittest.TestCase):
+    def test_only_shared_store_helper_updates_awakeable_expires_at_us(self) -> None:
+        pkg_dir = Path(__file__).resolve().parent.parent / "oc_workflow"
+        found: set[tuple[str, str]] = set()
+        for py_path in sorted(pkg_dir.rglob("*.py")):
+            relpath = py_path.relative_to(pkg_dir.parent).as_posix()
+            found |= _scan_source_for_awakeable_deadline_mutations(
+                py_path.read_text(encoding="utf-8"), relpath
+            )
+        self.assertEqual(
+            found,
+            {("oc_workflow/store.py", "_update_awakeable_deadline_and_bump_inbox_in_tx")},
+        )
+
+        # Self-check: verify the AST scanner catches every bypass shape.
+        bypass_samples = {
+            "update": 'def f(c): c.execute("UPDATE workflow_awakeables SET expires_at_us = 1")',
+            "concat": 'def f(c): c.execute("UPDATE workflow_awakeables " + "SET expires_at_us = 1")',
+            "module_const": 'SQL = "UPDATE workflow_awakeables SET expires_at_us = ? WHERE run_id = ?"',
+            "insert_or_replace": 'def f(c): c.execute("INSERT OR REPLACE INTO workflow_awakeables VALUES (1)")',
+            "replace_into": 'def f(c): c.execute("REPLACE INTO workflow_awakeables (token_hash) VALUES (?)")',
+            "upsert": (
+                'def f(c): c.execute("INSERT INTO workflow_awakeables (token_hash) VALUES (?) '
+                'ON CONFLICT(token_hash) DO UPDATE SET expires_at_us = excluded.expires_at_us")'
+            ),
+            "trigger": (
+                'SQL = "CREATE TRIGGER t AFTER UPDATE ON workflow_runs '
+                'BEGIN UPDATE workflow_awakeables SET expires_at_us = 1; END"'
+            ),
+            "trigger_of_col": (
+                'SQL = "CREATE TRIGGER t BEFORE UPDATE OF expires_at_us ON workflow_awakeables '
+                'BEGIN SELECT 1; END"'
+            ),
+        }
+        for label, src in bypass_samples.items():
+            self.assertTrue(
+                _scan_source_for_awakeable_deadline_mutations(src, f"synthetic/{label}.py"),
+                f"AST guard failed to flag synthetic bypass {label}",
+            )
+
+    def test_shared_deadline_writer_guards_and_multi_awakeable_sorting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = _make_private_dir(Path(td))
+            store = open_workflow_store(state_dir, now_us=_NOW_US)
+            try:
+                with self.assertRaises(WorkflowStoreError) as ctx_tx:
+                    restore_paused_awakeables_in_tx(
+                        store.conn, run_id="wfrun_001", now_us=_NOW_US
+                    )
+                self.assertEqual(ctx_tx.exception.code, "TRANSACTION_REQUIRED")
+
+                with store.write_tx() as conn:
+                    _seed_snapshot_and_run(conn, run_id="wfrun_dl")
+                    seq_before = int(
+                        conn.execute(
+                            "SELECT last_seq FROM human_inbox_seq WHERE id = 1"
+                        ).fetchone()["last_seq"]
+                    )
+                    # Invalid mode raises WorkflowSchemaError
+                    with self.assertRaises(WorkflowSchemaError) as ctx_mode:
+                        _update_awakeable_deadline_and_bump_inbox_in_tx(
+                            conn,
+                            run_id="wfrun_dl",
+                            token_hash="1" * 64,
+                            new_expires_at_us=_NOW_US + 1000,
+                            now_us=_NOW_US,
+                            mode="bad_mode",  # type: ignore[arg-type]
+                        )
+                    self.assertEqual(ctx_mode.exception.code, "INVALID_DEADLINE_MODE")
+
+                    # No paused awakeables -> empty list, human_inbox_seq unchanged
+                    self.assertEqual(
+                        restore_paused_awakeables_in_tx(
+                            conn, run_id="wfrun_dl", now_us=_NOW_US
+                        ),
+                        [],
+                    )
+                    seq_noop = int(
+                        conn.execute(
+                            "SELECT last_seq FROM human_inbox_seq WHERE id = 1"
+                        ).fetchone()["last_seq"]
+                    )
+                    self.assertEqual(seq_noop, seq_before)
+
+                    # Seed three paused awakeables on distinct lanes:
+                    # - tok_a -> item_z (higher item_id, lower token_hash)
+                    # - tok_b -> item_a (lower item_id, higher token_hash)
+                    # - tok_c -> no open inbox item (exercises bumped_ids empty branch)
+                    for step_idx, (lane_key, tok, aw_item_id, item_status, rem_ttl) in enumerate(
+                        [
+                            ("lane_1", "1" * 64, "item_z", "open", 5_000_000),
+                            ("lane_2", "2" * 64, "item_a", "open", 8_000_000),
+                            ("lane_3", "3" * 64, "item_closed_only", "resolved", 9_000_000),
+                        ],
+                        start=1,
+                    ):
+                        step_id = f"{lane_key}.s{step_idx}"
+                        conn.execute(
+                            """
+                            INSERT INTO workflow_lane_state (
+                                run_id, lane_key, current_state, active_step_id, lane_seq,
+                                spawns_used, iteration_counts_json, status, updated_at_us
+                            ) VALUES ('wfrun_dl', ?, 'gate', ?, 1, 0, '{}', 'active', ?)
+                            """,
+                            (lane_key, step_id, _NOW_US),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO workflow_steps (
+                                run_id, step_id, lane_key, step_order, state_name, step_kind,
+                                effects_json, side_effecting, status, updated_at_us
+                            ) VALUES (?, ?, ?, ?, 'gate', 'await_human_gate',
+                                      '["post_human_gate"]', 0, 'awaiting_gate', ?)
+                            """,
+                            ("wfrun_dl", step_id, lane_key, step_idx, _NOW_US),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO workflow_awakeables (
+                                token_hash, run_id, lane_key, step_id, expected_lane_seq,
+                                allowed_resolver_role, on_timeout, created_at_us, expires_at_us,
+                                paused_remaining_ttl_us, item_id
+                            ) VALUES (?, ?, ?, ?, ?, 'OPERATOR_ONLY', 'escalate', ?, ?, ?, ?)
+                            """,
+                            (
+                                tok,
+                                "wfrun_dl",
+                                lane_key,
+                                step_id,
+                                step_idx,
+                                _NOW_US,
+                                _NOW_US + 1_000_000,
+                                rem_ttl,
+                                aw_item_id,
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO human_inbox_items (
+                                item_id, item_revision, content_digest, review_pin_v2_sha256,
+                                kind, severity, priority_rank, owner_scope, source_kind,
+                                source_id, source_label, lane_paused, awakeable_ref, status,
+                                workflow_run_id, lane_key, step_id, title, summary_md,
+                                actions_json, expected_lane_seq, spool_relpath,
+                                created_at_us, updated_at_us, gate_kind, audience_role
+                            ) VALUES (
+                                ?, 1, ?, ?, 'human_gate_async', 'normal', 50, 'operator',
+                                'host_workflow_engine', ?, 'built-in', 1, ?, ?,
+                                ?, ?, ?, 'Decision', 'Choose',
+                                '["approve","reject"]', ?, NULL, ?, ?,
+                                'decision', 'operator_only'
+                            )
+                            """,
+                            (
+                                aw_item_id,
+                                _SHA_A,
+                                _SHA_B,
+                                "wfrun_dl",
+                                tok,
+                                item_status,
+                                "wfrun_dl",
+                                lane_key,
+                                step_id,
+                                step_idx,
+                                _NOW_US,
+                                _NOW_US,
+                            ),
+                        )
+
+                    # Security P3-1: escalate refuses a paused awakeable (paused_remaining_ttl_us IS NOT NULL)
+                    esc_paused, esc_ids = escalate_awakeable_deadline_in_tx(
+                        conn,
+                        run_id="wfrun_dl",
+                        token_hash="1" * 64,
+                        new_expires_at_us=_NOW_US + 60_000_000,
+                        now_us=_NOW_US + 100,
+                    )
+                    self.assertFalse(esc_paused)
+                    self.assertEqual(esc_ids, [])
+
+                    # Restore paused awakeables -> returns strictly sorted item_ids
+                    resume_us = _NOW_US + 20_000_000
+                    bumped = restore_paused_awakeables_in_tx(
+                        conn, run_id="wfrun_dl", now_us=resume_us
+                    )
+                    self.assertEqual(bumped, ["item_a", "item_z"])
+
+                    # After restore (paused_remaining_ttl_us IS NULL), escalation succeeds once
+                    esc_ok, esc_bumped = escalate_awakeable_deadline_in_tx(
+                        conn,
+                        run_id="wfrun_dl",
+                        token_hash="1" * 64,
+                        new_expires_at_us=resume_us + 90_000_000,
+                        now_us=resume_us + 1000,
+                    )
+                    self.assertTrue(esc_ok)
+                    self.assertEqual(esc_bumped, ["item_z"])
+                    # Second escalation on same awakeable is a no-op
+                    esc_again, esc_again_ids = escalate_awakeable_deadline_in_tx(
+                        conn,
+                        run_id="wfrun_dl",
+                        token_hash="1" * 64,
+                        new_expires_at_us=resume_us + 180_000_000,
+                        now_us=resume_us + 2000,
+                    )
+                    self.assertFalse(esc_again)
+                    self.assertEqual(esc_again_ids, [])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

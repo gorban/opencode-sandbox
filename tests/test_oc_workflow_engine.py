@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from oc_workflow import engine as engine_mod
+from oc_workflow import store as store_mod
 from oc_workflow.builtin_pipeline import stage_successor_step_inputs_from_store
 from oc_workflow.canonical import (
     canonical_json_str,
@@ -2778,7 +2779,7 @@ class TestEngineRefusalEdges(_EngineTestBase):
         conn.execute.side_effect = execute
         with mock.patch.object(engine_mod, "_load_plan_body_in_tx",
                                return_value={"states": [{"name": "gate", "ttl_s": 60}]}), \
-                mock.patch.object(engine_mod, "compute_repinned_v2_if_valid_in_tx", return_value="p" * 64), \
+                mock.patch.object(store_mod, "compute_repinned_v2_if_valid_in_tx", return_value="p" * 64), \
                 mock.patch.object(engine_mod, "append_workflow_event_in_tx"), \
                 mock.patch.object(engine_mod, "append_audit_log_in_tx"):
             self.assertTrue(self.engine._escalate_awakeable_in_tx(

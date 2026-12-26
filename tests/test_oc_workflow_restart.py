@@ -38,9 +38,11 @@ from oc_workflow.errors import (
     ERR_PLAN_DIGEST_CHANGED_AFTER_DISPLAY,
     ERR_RECONCILE_REQUIRED,
     ERR_STALE_GRANT_GENERATION_OR_LEASE,
+    ERR_STALE_ITEM_REVISION,
     ERR_STALE_SUPERVISOR_EPOCH,
     ERR_STATE_VERSION_CHANGED_AFTER_DISPLAY,
     ERR_UNSUPPORTED_ROLE,
+    InboxResolveError,
     WorkflowAuthError,
     WorkflowDegradedError,
     WorkflowLeaseError,
@@ -49,10 +51,24 @@ from oc_workflow.errors import (
     WorkflowStaleError,
     WorkflowStoreError,
 )
+from oc_workflow.inbox import (
+    AnomalyPinAssertion,
+    CodeReviewPinAssertion,
+    GatePostRequest,
+    HumanInboxService,
+    InboxResolveCommand,
+    InboxSession,
+    compute_gate_dedupe_and_item_id,
+)
 from oc_workflow.plan import (
     ModelCatalogEntry,
     SyntheticModelCatalog,
     compile_workflow_plan_wave1,
+)
+from oc_workflow.spool import (
+    ProbeSnapshotResult,
+    VerifyEvidence,
+    publish_gate_spool,
 )
 from oc_workflow.ports import (
     FakeClock,
@@ -2839,6 +2855,635 @@ class TestRestartRefusalEdges(unittest.TestCase):
         )
         self.assertEqual(res2["revoked_executing_grant_ids"], ["crg_curr_live_0003"])
         self.assertEqual(res2["uncertain_call_ids"], [])
+
+
+_DL_INCARNATION = "a" * 64
+
+
+class TestAwakeableDeadlineRevisionOnAllResumePaths(unittest.TestCase):
+    """Verify every resume path bumps item_revision, repins v2 pin, advances human_inbox_seq,
+    and refuses stale pre-pause decisions with STALE_ITEM_REVISION."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_root = Path(self._tmp.name) / "state"
+        self.state_root.mkdir(mode=0o700)
+        os.chmod(self.state_root, 0o700)
+        self.clock = FakeClock(start_us=1_760_000_000_000_000)
+        self.store = open_workflow_store(self.state_root, now_us=self.clock.wall_us())
+        self.staging = WorkflowStagingManager(self.state_root)
+        self.lease_port = InMemoryWorkflowLeasePort(_DL_INCARNATION)
+        self.degraded = _FakeDegradedPort(hub_is_degraded=False)
+        self.engine = WorkflowEngine(
+            self.store,
+            self.staging,
+            self.lease_port,
+            self.clock,
+            daemon_incarnation=_DL_INCARNATION,
+            degraded_port=self.degraded,
+            boot_barrier_completed=True,
+            supervisor_epoch=1,
+        )
+        self.inbox = HumanInboxService(
+            store=self.store,
+            engine=self.engine,
+            clock=self.clock,
+            state_root=self.state_root,
+            daemon_incarnation=_DL_INCARNATION,
+            session_validator=lambda _actor, _session: True,
+        )
+        self.catalog = SyntheticModelCatalog(
+            entries=(
+                ModelCatalogEntry(
+                    route="synthetic:local-crew-v1",
+                    route_kind="synthetic",
+                    provider_id="synthetic",
+                    model_id="local-crew-v1",
+                    capabilities=frozenset({"ship_lane_implementor", "ship_lane_reviewer"}),
+                    requires_credentials=False,
+                    egress_allowed=False,
+                    max_call_cost_microusd=0,
+                ),
+            )
+        )
+        self.plan = compile_workflow_plan_wave1(
+            parse_and_validate_workflow_toml_wave1(
+                SHIP_PIPELINE_TOML,
+                workflow_id="builtin/prd-delivery-pipeline",
+                is_builtin=True,
+            ),
+            skill_bytes=SKILL_BYTES,
+            model_catalog=self.catalog,
+        )
+        self.op_cli = Principal(
+            role=Role.OPERATOR,
+            identifier="op-alice",
+            session_id="sess-cli-dl",
+            channel="local_cli_attended",
+        )
+        self.op_dash = Principal(
+            role=Role.OPERATOR,
+            identifier="op-alice",
+            session_id="sess-dash-dl",
+            channel="dashboard_http",
+        )
+        self.op_session = OperatorSession(
+            session_id="sess-dash-dl",
+            principal_id="op-alice",
+        )
+        self.inbox_session = InboxSession(
+            session_id="sess-dash-dl",
+            principal_id="op-alice",
+            daemon_incarnation=_DL_INCARNATION,
+            session_generation=1,
+            session_audit_id="audit-sess-dl-1",
+        )
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def _new_controller(self) -> WorkflowRestartController:
+        return WorkflowRestartController(
+            store=self.store,
+            staging=self.staging,
+            lease_port=self.lease_port,
+            clock=self.clock,
+            degraded_port=self.degraded,
+        )
+
+    def _human_inbox_seq(self) -> int:
+        with self.store.read_conn() as conn:
+            return int(
+                conn.execute("SELECT last_seq FROM human_inbox_seq WHERE id = 1").fetchone()["last_seq"]
+            )
+
+    def _build_code_review_pins(self, run_id: str, item_id: str) -> CodeReviewPinAssertion:
+        item = self.inbox.get_item(self.op_dash, owner_scope=f"run:{run_id}", item_id=item_id)
+        return CodeReviewPinAssertion(
+            displayed_item_revision=int(item["item_revision"]),
+            displayed_content_digest=str(item["content_digest"]),
+            expected_lane_seq=int(item["expected_lane_seq"]),
+            expected_repo_id=str(item["expected_repo_id"]),
+            expected_base_commit_sha=str(item["expected_base_commit_sha"]),
+            expected_commit_sha=str(item["expected_commit_sha"]),
+            expected_tree_oid=str(item["expected_tree_oid"]),
+            expected_artifact_digest=str(item["expected_artifact_digest"]),
+            review_pin_v2_sha256=str(item["review_pin_v2_sha256"]),
+        )
+
+    def _start_run_with_open_code_review_gate(
+        self, *, instance_name: str, gate_ttl_us: int = 3_600_000_000
+    ) -> tuple[str, str, str, CodeReviewPinAssertion]:
+        inputs = {
+            "instance_name": instance_name,
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "1" * 40,
+            "task_title": "Verify deadline revision",
+            "task_brief_md": "Check item_revision bump on resume.",
+        }
+        params_digest = compute_run_parameters_digest(inputs)
+        limits_digest = hashlib.sha256(
+            json.dumps(
+                self.plan.limits_snapshot,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        conf = OperatorDisplayConfirmation(
+            workflow_plan_digest=self.plan.workflow_plan_digest,
+            spec_digest=self.plan.spec_digest,
+            reachable_effects=self.plan.reachable_effects,
+            route_kind="synthetic",
+            run_parameters_digest=params_digest,
+            limits_digest=limits_digest,
+            confirmed_by=self.op_cli.identifier,
+            confirmed_at_us=self.clock.wall_us(),
+        )
+        run_id = self.engine.admit_run_operator_cli(
+            self.op_cli,
+            plan=self.plan,
+            skill_bytes=SKILL_BYTES,
+            run_parameters=inputs,
+            requested_ttl_us=100_000_000_000,
+            display_confirmation=conf,
+        )
+        step1 = self.engine.schedule_next_step(run_id=run_id)
+        assert step1 is not None
+        self.engine.apply_step_or_tool_result(
+            run_id=run_id,
+            step_id=step1.step_id,
+            lease_epoch=step1.lease_epoch,
+            grant_generation=step1.grant_generation,
+            outcome_code="lane_completed",
+            output_digest="a" * 64,
+        )
+        with self.store.read_conn() as conn:
+            lane = conn.execute(
+                "SELECT active_step_id, lane_seq FROM workflow_lane_state WHERE run_id = ? AND lane_key = 'main'",
+                (run_id,),
+            ).fetchone()
+        step_id = str(lane["active_step_id"])
+        lane_seq = int(lane["lane_seq"])
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_lane_state SET target_addr = ?, target_incarnation_id = ? "
+                "WHERE run_id = ? AND lane_key = 'main'",
+                (instance_name, "inc_dl_01", run_id),
+            )
+        dedupe_key, item_id = compute_gate_dedupe_and_item_id(run_id, "main", step_id, lane_seq)
+        spool = publish_gate_spool(
+            state_root=self.state_root,
+            run_id=run_id,
+            item_id=item_id,
+            repo_id="oc-sandbox",
+            probe_result=ProbeSnapshotResult(
+                base_commit_sha="1" * 40,
+                commit_sha="2" * 40,
+                tree_oid="3" * 40,
+                diff_bytes=b"diff --git a/x.py b/x.py\n+x = 1\n",
+            ),
+            verify_evidence=VerifyEvidence(
+                exit_code=0,
+                passed=True,
+                base_commit_sha="1" * 40,
+                candidate_commit_sha="2" * 40,
+                candidate_tree_oid="3" * 40,
+                output_excerpt="ok",
+            ),
+        )
+        posted = self.inbox.post_gate(
+            GatePostRequest(
+                run_id=run_id,
+                lane_key="main",
+                step_id=step_id,
+                expected_lane_seq=lane_seq,
+                item_id=item_id,
+                title="Review change",
+                summary_md="Verify passed.",
+                evidence={"verify_passed": True},
+                actions=("approve", "request_changes", "reject"),
+                spool=spool,
+                gate_ttl_us=gate_ttl_us,
+                dedupe_key=dedupe_key,
+            )
+        )
+        pins_before = self._build_code_review_pins(run_id, posted.item_id)
+        self.assertEqual(pins_before.displayed_item_revision, 1)
+        return run_id, posted.item_id, posted.awakeable_ref, pins_before
+
+    def _assert_resumed_gate_bumped_and_rejects_stale_rev(
+        self,
+        *,
+        run_id: str,
+        item_id: str,
+        token_hash: str,
+        pins_before: CodeReviewPinAssertion,
+        seq_before: int,
+        expected_expires_at_us: int,
+        resolve_after: bool = True,
+    ) -> None:
+        with self.store.read_conn() as conn:
+            aw = conn.execute(
+                "SELECT expires_at_us, paused_remaining_ttl_us FROM workflow_awakeables WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+        self.assertEqual(int(aw["expires_at_us"]), expected_expires_at_us)
+        self.assertIsNone(aw["paused_remaining_ttl_us"])
+        self.assertGreater(self._human_inbox_seq(), seq_before)
+
+        item_after = self.inbox.get_item(self.op_dash, owner_scope=f"run:{run_id}", item_id=item_id)
+        self.assertEqual(item_after["pin_state"], "normal")
+        self.assertEqual(int(item_after["item_revision"]), 2)
+        self.assertNotEqual(item_after["review_pin_v2_sha256"], pins_before.review_pin_v2_sha256)
+
+        stale_cmd = InboxResolveCommand(
+            item_id=item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=pins_before,
+        )
+        with self.assertRaises(InboxResolveError) as ctx:
+            self.inbox.resolve_item(self.op_dash, self.inbox_session, stale_cmd)
+        self.assertEqual(ctx.exception.code, ERR_STALE_ITEM_REVISION)
+
+        if resolve_after:
+            fresh_pins = self._build_code_review_pins(run_id, item_id)
+            fresh_cmd = InboxResolveCommand(
+                item_id=item_id,
+                owner_scope=f"run:{run_id}",
+                action_id="reject",
+                pins=fresh_pins,
+            )
+            receipt = self.inbox.resolve_item(self.op_dash, self.inbox_session, fresh_cmd)
+            self.assertEqual(receipt.item_id, item_id)
+            self.assertEqual(receipt.action_id, "reject")
+
+    def test_caller1_reconcile_unpause_bumps_revision_repins_and_rejects_stale_decision(self) -> None:
+        run_id, item_id, tok, pins_before = self._start_run_with_open_code_review_gate(
+            instance_name="inst-dl-c1"
+        )
+        pause_us = self.clock.wall_us()
+        rem_ttl_us = 2_400_000_000
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                   SET status = 'paused',
+                       pause_reasons_json = '["needs_reconcile"]',
+                       paused_at_us = ?,
+                       state_version = state_version + 1,
+                       updated_at_us = ?
+                 WHERE run_id = ?
+                """,
+                (pause_us, pause_us, run_id),
+            )
+            conn.execute(
+                "UPDATE workflow_awakeables SET paused_remaining_ttl_us = ? WHERE token_hash = ?",
+                (rem_ttl_us, tok),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_lane_state (
+                    run_id, lane_key, current_state, active_step_id, lane_seq,
+                    spawns_used, iteration_counts_json, status, target_addr,
+                    target_incarnation_id, updated_at_us
+                ) VALUES (?, 'aux', 'implement_and_review', 'aux.s1', 1,
+                          0, '{}', 'active', 'inst-dl-c1', 'inc_dl_01', ?)
+                """,
+                (run_id, pause_us),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_steps (
+                    run_id, step_id, lane_key, step_order, state_name, step_kind,
+                    effects_json, side_effecting, status, updated_at_us
+                ) VALUES (?, 'aux.s1', 'aux', 1, 'implement_and_review', 'execute',
+                          '["spawn_lane"]', 1, 'uncertain_needs_reconcile', ?)
+                """,
+                (run_id, pause_us),
+            )
+
+        seq_before = self._human_inbox_seq()
+        self.clock.advance_us(15_000_000)
+        resume_us = self.clock.wall_us()
+        self.engine.reconcile_step(
+            self.op_cli,
+            run_id=run_id,
+            step_id="aux.s1",
+            resolution_outcome="completed",
+            evidence_digest="e" * 64,
+            outcome_code="lane_completed",
+        )
+        self._assert_resumed_gate_bumped_and_rejects_stale_rev(
+            run_id=run_id,
+            item_id=item_id,
+            token_hash=tok,
+            pins_before=pins_before,
+            seq_before=seq_before,
+            expected_expires_at_us=resume_us + rem_ttl_us,
+        )
+
+    def test_caller2_boot_auto_resume_bumps_revision_repins_and_rejects_stale_decision(self) -> None:
+        obs_lock, obs_spec_digest, obs_plan_digest, _ = _make_observe_only_lock(
+            workflow_id="builtin/obs-dl-auto"
+        )
+        run_id = "wfrun_obs_dl_c2"
+        now_us = self.clock.wall_us()
+        rem_ttl_us = 1_500_000_000
+        dedupe_key, item_id = compute_gate_dedupe_and_item_id(run_id, "main", "main.s1", 1)
+        spool = publish_gate_spool(
+            state_root=self.state_root,
+            run_id=run_id,
+            item_id=item_id,
+            repo_id="oc-sandbox",
+            probe_result=ProbeSnapshotResult(
+                base_commit_sha="1" * 40,
+                commit_sha="2" * 40,
+                tree_oid="3" * 40,
+                diff_bytes=b"diff --git a/o.py b/o.py\n+o = 1\n",
+            ),
+            verify_evidence=VerifyEvidence(
+                exit_code=0,
+                passed=True,
+                base_commit_sha="1" * 40,
+                candidate_commit_sha="2" * 40,
+                candidate_tree_oid="3" * 40,
+                output_excerpt="ok",
+            ),
+        )
+        params = {
+            "instance_name": "inst-obs-c2",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "1" * 40,
+            "task_title": "Observe auto-resume",
+            "task_brief_md": "Verify deadline revision on boot auto-resume.",
+        }
+        caps = {
+            "max_turns": 12,
+            "max_review_rounds": 2,
+            "max_spawns": 4,
+            "max_decisions_spend_microusd": 0,
+            "max_blind_check_spend_microusd": 0,
+            "max_decisions_calls_per_hour": 0,
+            "max_total_nudges_per_run": 0,
+            "max_nudges_per_target_per_hour": 0,
+        }
+        with self.store.write_tx() as conn:
+            gen = allocate_generations_in_tx(conn, count=1)[0]
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, ?, 1, ?, 'synthetic', 'built-in', ?, ?)
+                """,
+                (
+                    obs_plan_digest,
+                    obs_spec_digest,
+                    str(obs_lock["workflow_id"]),
+                    str(obs_lock["semantics_version"]),
+                    canonical_json_str(obs_lock),
+                    now_us,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_runs (
+                    run_id, workflow_id, spec_digest, workflow_plan_digest, instance_name,
+                    mode, route_kind, semantics_version, status, pause_reasons_json,
+                    autonomy, is_exclusive, state_version, state_json, run_parameters_json,
+                    run_parameters_digest, lease_request_id, grant_generation, lease_expires_at_us,
+                    effective_target_scope_json, lease_caps_json, cumulative_usage_json,
+                    owner_principal, owner_role, started_by, started_by_role,
+                    survives_restart, last_event_seq, last_tick_at_us, paused_at_us,
+                    created_at_us, updated_at_us
+                ) VALUES (
+                    ?, ?, ?, ?, 'inst-obs-c2',
+                    'statechart', 'synthetic', ?, 'running', '[]',
+                    'observe_only', 0, 1, '{}', ?,
+                    ?, 'lr_obs_c2', ?, ?,
+                    ?, ?, '{}',
+                    'op-alice', 'operator', 'op-alice', 'operator',
+                    1, 0, NULL, NULL,
+                    ?, ?
+                )
+                """,
+                (
+                    run_id,
+                    str(obs_lock["workflow_id"]),
+                    obs_spec_digest,
+                    obs_plan_digest,
+                    SEMANTICS_VERSION_WAVE1,
+                    canonical_json_str(params),
+                    compute_run_parameters_digest(params),
+                    gen,
+                    now_us + 100_000_000_000,
+                    canonical_json_str(
+                        {
+                            "allow_remote_workers": False,
+                            "bound_targets": [],
+                            "target_selector": "launched_targets",
+                        }
+                    ),
+                    canonical_json_str(caps),
+                    now_us,
+                    now_us,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_lane_state (
+                    run_id, lane_key, current_state, active_step_id, lane_seq,
+                    spawns_used, iteration_counts_json, status,
+                    target_addr, target_incarnation_id, updated_at_us
+                ) VALUES (?, 'main', 'observe', 'main.s1', 1,
+                          0, '{}', 'active', 'inst-obs-c2', 'inc_obs_02', ?)
+                """,
+                (run_id, now_us),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_steps (
+                    run_id, step_id, lane_key, step_order, state_name, step_kind,
+                    effects_json, side_effecting, status, updated_at_us
+                ) VALUES (?, 'main.s1', 'main', 1, 'observe', 'await_human_gate',
+                          '["post_human_gate"]', 0, 'awaiting_gate', ?)
+                """,
+                (run_id, now_us),
+            )
+
+        posted = self.inbox.post_gate(
+            GatePostRequest(
+                run_id=run_id,
+                lane_key="main",
+                step_id="main.s1",
+                expected_lane_seq=1,
+                item_id=item_id,
+                title="Auto-resume gate",
+                summary_md="Verify passed.",
+                evidence={"verify_passed": True},
+                actions=("approve", "request_changes", "reject"),
+                spool=spool,
+                gate_ttl_us=rem_ttl_us,
+                dedupe_key=dedupe_key,
+            )
+        )
+        tok = posted.awakeable_ref
+        pins_before = self._build_code_review_pins(run_id, item_id)
+        self.assertEqual(pins_before.displayed_item_revision, 1)
+
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                   SET status = 'paused',
+                       pause_reasons_json = '["lease_reconfirm_required"]',
+                       paused_at_us = ?,
+                       updated_at_us = ?
+                 WHERE run_id = ?
+                """,
+                (now_us, now_us, run_id),
+            )
+            conn.execute(
+                "UPDATE workflow_awakeables SET paused_remaining_ttl_us = ? WHERE token_hash = ?",
+                (rem_ttl_us, tok),
+            )
+
+        seq_before = self._human_inbox_seq()
+        self.clock.advance_us(25_000_000)
+        boot_now_us = self.clock.wall_us()
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        self.assertIn(run_id, boot.auto_resumed_run_ids)
+        self._assert_resumed_gate_bumped_and_rejects_stale_rev(
+            run_id=run_id,
+            item_id=item_id,
+            token_hash=tok,
+            pins_before=pins_before,
+            seq_before=seq_before,
+            expected_expires_at_us=boot_now_us + rem_ttl_us,
+            resolve_after=False,
+        )
+
+    def test_caller3_batch_resume_bumps_revision_repins_and_rejects_stale_decision(self) -> None:
+        gate_ttl_us = 3_600_000_000
+        run_id, item_id, tok, pins_before = self._start_run_with_open_code_review_gate(
+            instance_name="inst-dl-c3", gate_ttl_us=gate_ttl_us
+        )
+        # Simulate daemon restart -> pauses run and snapshots paused_remaining_ttl_us
+        self.clock.advance_us(60_000_000)
+        rem_ttl_us = gate_ttl_us - 60_000_000
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        self.assertIn(run_id, boot.paused_run_ids)
+
+        seq_before = self._human_inbox_seq()
+        self.clock.advance_us(120_000_000)
+        card = ctrl.build_resume_batch_card(self.op_session)
+        resume_now_us = self.clock.wall_us()
+        ctrl.approve_resume_batch(
+            self.op_session,
+            card_id=card.card_id,
+            card_digest=card.card_digest,
+            selected_run_ids=[run_id],
+        )
+        self._assert_resumed_gate_bumped_and_rejects_stale_rev(
+            run_id=run_id,
+            item_id=item_id,
+            token_hash=tok,
+            pins_before=pins_before,
+            seq_before=seq_before,
+            expected_expires_at_us=resume_now_us + rem_ttl_us,
+        )
+
+    def test_caller4_operator_workflow_resume_bumps_revision_repins_and_rejects_stale_decision(self) -> None:
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        self.engine.supervisor_epoch = boot.supervisor_epoch
+        gate_ttl_us = 3_600_000_000
+        run_id, item_id, tok, pins_before = self._start_run_with_open_code_review_gate(
+            instance_name="inst-dl-c4", gate_ttl_us=gate_ttl_us
+        )
+        self.clock.advance_us(30_000_000)
+        rem_ttl_us = gate_ttl_us - 30_000_000
+        ctrl.pause_run(self.op_session, run_id=run_id)
+
+        seq_before = self._human_inbox_seq()
+        self.clock.advance_us(90_000_000)
+        resume_now_us = self.clock.wall_us()
+        res = ctrl.workflow_resume(self.op_cli, run_id=run_id)
+        self.assertEqual(res.status, "running")
+        self._assert_resumed_gate_bumped_and_rejects_stale_rev(
+            run_id=run_id,
+            item_id=item_id,
+            token_hash=tok,
+            pins_before=pins_before,
+            seq_before=seq_before,
+            expected_expires_at_us=resume_now_us + rem_ttl_us,
+        )
+
+    def test_pre_tampered_code_review_row_bumps_revision_without_laundering_anomaly(self) -> None:
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        self.engine.supervisor_epoch = boot.supervisor_epoch
+        gate_ttl_us = 3_600_000_000
+        run_id, item_id, tok, pins_before = self._start_run_with_open_code_review_gate(
+            instance_name="inst-dl-tamper", gate_ttl_us=gate_ttl_us
+        )
+        tampered_pin = "0" * 64
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE human_inbox_items SET review_pin_v2_sha256 = ? WHERE item_id = ?",
+                (tampered_pin, item_id),
+            )
+        item_pre = self.inbox.get_item(self.op_dash, owner_scope=f"run:{run_id}", item_id=item_id)
+        self.assertEqual(item_pre["pin_state"], "anomaly")
+        self.assertEqual(int(item_pre["item_revision"]), 1)
+
+        self.clock.advance_us(30_000_000)
+        rem_ttl_us = gate_ttl_us - 30_000_000
+        ctrl.pause_run(self.op_session, run_id=run_id)
+
+        seq_before = self._human_inbox_seq()
+        self.clock.advance_us(45_000_000)
+        resume_now_us = self.clock.wall_us()
+        ctrl.workflow_resume(self.op_cli, run_id=run_id)
+
+        with self.store.read_conn() as conn:
+            aw = conn.execute(
+                "SELECT expires_at_us, paused_remaining_ttl_us FROM workflow_awakeables WHERE token_hash = ?",
+                (tok,),
+            ).fetchone()
+            row = conn.execute(
+                "SELECT item_revision, review_pin_v2_sha256 FROM human_inbox_items WHERE item_id = ?",
+                (item_id,),
+            ).fetchone()
+        self.assertEqual(int(aw["expires_at_us"]), resume_now_us + rem_ttl_us)
+        self.assertIsNone(aw["paused_remaining_ttl_us"])
+        self.assertEqual(int(row["item_revision"]), 2)
+        self.assertEqual(str(row["review_pin_v2_sha256"]), tampered_pin)
+        self.assertGreater(self._human_inbox_seq(), seq_before)
+
+        item_post = self.inbox.get_item(self.op_dash, owner_scope=f"run:{run_id}", item_id=item_id)
+        self.assertEqual(item_post["pin_state"], "anomaly")
+        self.assertEqual(int(item_post["item_revision"]), 2)
+
+        stale_anomaly_pins = AnomalyPinAssertion(
+            displayed_item_revision=1,
+            displayed_content_digest=pins_before.displayed_content_digest,
+        )
+        stale_cmd = InboxResolveCommand(
+            item_id=item_id,
+            owner_scope=f"run:{run_id}",
+            action_id="reject",
+            pins=stale_anomaly_pins,
+        )
+        with self.assertRaises(InboxResolveError) as ctx:
+            self.inbox.resolve_item(self.op_dash, self.inbox_session, stale_cmd)
+        self.assertEqual(ctx.exception.code, ERR_STALE_ITEM_REVISION)
+
 
 if __name__ == "__main__":
     unittest.main()

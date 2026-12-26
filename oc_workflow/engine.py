@@ -19,7 +19,6 @@ from oc_workflow.canonical import (
     FIELD_RE,
     canonical_json_str,
     check_no_control_or_bidi,
-    compute_repinned_v2_if_valid_in_tx,
     compute_run_parameters_digest,
     domain_sha256,
     require_strict_bool,
@@ -98,6 +97,8 @@ from oc_workflow.store import (
     WorkflowStore,
     append_audit_log_in_tx,
     append_workflow_event_in_tx,
+    escalate_awakeable_deadline_in_tx,
+    restore_paused_awakeables_in_tx,
     revoke_run_in_tx as store_revoke_run_in_tx,
     supersede_gate_in_tx,
 )
@@ -592,18 +593,7 @@ def _restore_paused_awakeables_and_timers_in_tx(
     now_us: int,
     wake_grace_us: int = DEFAULT_WAKE_GRACE_US,
 ) -> None:
-    conn.execute(
-        """
-        UPDATE workflow_awakeables
-           SET expires_at_us = ? + paused_remaining_ttl_us,
-               paused_remaining_ttl_us = NULL
-         WHERE run_id = ?
-           AND consumed_at_us IS NULL
-           AND invalidated_at_us IS NULL
-           AND paused_remaining_ttl_us IS NOT NULL
-        """,
-        (now_us, run_id),
-    )
+    restore_paused_awakeables_in_tx(conn, run_id=run_id, now_us=now_us)
     conn.execute(
         """
         UPDATE workflow_timers
@@ -2836,57 +2826,15 @@ class WorkflowEngine:
         run_id = str(aw["run_id"])
         lane_key = str(aw["lane_key"])
         step_id = str(aw["step_id"])
-        cur = conn.execute(
-            """
-            UPDATE workflow_awakeables
-               SET escalated_at_us = ?,
-                   expires_at_us = ?
-             WHERE token_hash = ?
-               AND escalated_at_us IS NULL
-               AND consumed_at_us IS NULL
-               AND invalidated_at_us IS NULL
-            """,
-            (now_us, new_expires_at_us, token_hash),
+        escalated, _ = escalate_awakeable_deadline_in_tx(
+            conn,
+            run_id=run_id,
+            token_hash=token_hash,
+            new_expires_at_us=new_expires_at_us,
+            now_us=now_us,
         )
-        if cur.rowcount != 1:
+        if not escalated:
             return False
-        open_items = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT * FROM human_inbox_items
-                 WHERE workflow_run_id = ?
-                   AND awakeable_ref = ?
-                   AND status = 'open'
-                """,
-                (run_id, token_hash),
-            ).fetchall()
-        ]
-        bumped = False
-        for item_row in open_items:
-            old_rev = int(item_row["item_revision"])
-            new_rev = old_rev + 1
-            new_pin = compute_repinned_v2_if_valid_in_tx(
-                conn, item_row, new_item_revision=new_rev
-            )
-            inbox_cur = conn.execute(
-                """
-                UPDATE human_inbox_items
-                   SET severity = CASE WHEN severity = 'critical' THEN 'critical' ELSE 'high' END,
-                       snooze_until_us = NULL,
-                       item_revision = ?,
-                       review_pin_v2_sha256 = ?,
-                       updated_at_us = ?
-                 WHERE item_id = ?
-                   AND item_revision = ?
-                   AND status = 'open'
-                """,
-                (new_rev, new_pin, now_us, str(item_row["item_id"]), old_rev),
-            )
-            if inbox_cur.rowcount > 0:
-                bumped = True
-        if bumped:
-            conn.execute("UPDATE human_inbox_seq SET last_seq = last_seq + 1 WHERE id = 1")
         append_workflow_event_in_tx(
             conn,
             run_id=run_id,
