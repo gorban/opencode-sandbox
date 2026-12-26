@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from functools import partial
 import time
 
-from .cold_catalog import verify_cold_catalog
+from .cold_catalog import CatalogModelSpec, verify_cold_catalog
 from .enrollment import LoadObservation, verify_cold_refresh, verify_initial_exchange
 from .metadata_destination import MetadataRoute, _remaining
 from .metadata_ingress import MetadataIngressError, read_cold_metadata_request, read_cold_refresh_request, read_enrollment_request
@@ -61,6 +61,8 @@ class ColdMetadataObservation:
     load: LoadObservation
     gemini_models: tuple[str, ...]
     completion: MetadataCompletion
+    model_specs: tuple[CatalogModelSpec, ...] = ()
+    truncated: bool = False
 
 
 def serve_cold_metadata(*, profile, deadline, accept, fence, authorized, destination, post_diagnostic=None):
@@ -214,5 +216,7 @@ def _serve_metadata(*, offer, callback_gate, profile, deadline, accept, fence, a
         check_owner()
         completion = _completed_phase(profile, cold)
         if cold:
-            return ColdMetadataObservation(observation, catalog.gemini_models, completion)
+            return ColdMetadataObservation(
+                observation, catalog.gemini_models, completion, catalog.model_specs, catalog.truncated
+            )
         return InitialMetadataObservation(observation, completion)

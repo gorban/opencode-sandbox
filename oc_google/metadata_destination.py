@@ -523,6 +523,13 @@ _MAX_TOOLS_INFERENCE_BODY = 786_432
 _MAX_OBSERVED_FUNCTION_CALLS = 16
 _MAX_OBSERVED_THOUGHT_SIGNATURES = 32
 _MAX_DIAGNOSTIC_KEY_LEN = 40
+_MAX_ERROR_STATUS_BYTES = 4096
+_ALLOWED_UPSTREAM_ERROR_STATUSES = frozenset({
+    "PERMISSION_DENIED",
+    "NOT_FOUND",
+    "RESOURCE_EXHAUSTED",
+    "INVALID_ARGUMENT",
+})
 PROMPT_BLOCKED_MESSAGE = "Google declined this prompt"
 _LOGGER = logging.getLogger(__name__)
 
@@ -556,6 +563,7 @@ class InferenceForwardReceipt:
     malformed_function_call: bool = False
     unknown_part_key: str | None = None
     prompt_blocked: bool = False
+    upstream_error_status: str | None = None
 
     @property
     def output_tokens(self) -> int | None:
@@ -1042,12 +1050,42 @@ def _accumulate_sse_frames(
     return finish_reason, saw_function_call, saw_malformed_frame, usage_tuple, canonical_chunks
 
 
+def _extract_upstream_error_status(raw_body: bytes) -> str | None:
+    """Strictly extract closed Google RPC error.status from <= 4 KiB JSON; never touch error.message."""
+    if type(raw_body) is not bytes or not 0 < len(raw_body) <= _MAX_ERROR_STATUS_BYTES:
+        return None
+    try:
+        parsed = json.loads(raw_body.decode("utf-8"), object_pairs_hook=unique, parse_constant=bad_constant)
+    except (ValueError, RecursionError):
+        return None
+    if type(parsed) is not dict:
+        return None
+    err = parsed.get("error")
+    if type(err) is not dict:
+        return None
+    code = err.get("status")
+    return code if type(code) is str and code in _ALLOWED_UPSTREAM_ERROR_STATUSES else None
+
+
 def parse_inference_sse_receipt(
     status: int, raw_sse: bytes, *, allow_function_calls: bool = False,
 ) -> InferenceForwardReceipt:
     """Strictly parse SSE frames and rebuild canonical closed-schema SSE on the host forwarder."""
     if status != 200:
-        return InferenceForwardReceipt(status, raw_sse, False, None, None, None, None, None, False, False, b"")
+        return InferenceForwardReceipt(
+            status,
+            raw_sse,
+            False,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+            False,
+            b"",
+            upstream_error_status=_extract_upstream_error_status(raw_sse),
+        )
     frames, initial_malformed = _extract_sse_events(raw_sse)
     collector = _SseToolCollector(allow_function_calls=allow_function_calls)
     finish_reason, saw_function_call, saw_malformed_frame, usage_tuple, canonical_chunks = _accumulate_sse_frames(

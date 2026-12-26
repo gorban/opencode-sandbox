@@ -2397,6 +2397,9 @@ class GoogleStandaloneLauncherDispatchTests(unittest.TestCase):
             "def status_report(stream=None):\n"
             "    print(f'STUB status mode={runtime.MODE}')\n"
             "    return 0\n"
+            "def refresh_for(label):\n"
+            "    print(f'STUB refresh {label} mode={runtime.MODE}')\n"
+            "    return 0\n"
             "def disconnect_for(label):\n"
             "    print(f'STUB disconnect {label} mode={runtime.MODE}')\n"
             "    return 0\n",
@@ -2421,7 +2424,7 @@ class GoogleStandaloneLauncherDispatchTests(unittest.TestCase):
     def test_launcher_dispatch_strict_verify_package_and_error_handling(self):
         help_res = self._launch("-h")
         self.assertEqual(help_res.returncode, 0)
-        self.assertIn("google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}", help_res.stdout)
+        self.assertIn("google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL}", help_res.stdout)
 
         for bad in (("google",), ("google", "bogus"), ("google", "status", "extra"), ("google", "disconnect")):
             r = self._launch(*bad)
@@ -2430,7 +2433,13 @@ class GoogleStandaloneLauncherDispatchTests(unittest.TestCase):
 
         for bad_label in ("--all", "UPPER", "bad_name", "../x", "a" * 33):
             self.assertEqual(self._launch("google", "connect", bad_label).returncode, 2)
+            self.assertEqual(self._launch("google", "refresh", bad_label).returncode, 2)
             self.assertEqual(self._launch("google", "disconnect", bad_label).returncode, 2)
+        self.assertEqual(self._launch("google", "refresh").returncode, 2)
+        self.assertEqual(self._launch("google", "refresh", "personal", "extra").returncode, 2)
+        r_ref = self._launch("google", "refresh", "personal")
+        self.assertEqual(r_ref.returncode, 0, r_ref.stderr)
+        self.assertIn("STUB refresh personal mode=local", r_ref.stdout)
 
         r_local = self._launch("google", "status")
         self.assertEqual(r_local.returncode, 0, r_local.stderr)
@@ -2585,7 +2594,7 @@ class GoogleStandaloneLauncherDispatchTests(unittest.TestCase):
 
         # Shell wrapper accepts google recover-hold LABEL and rejects bad labels with exit 2.
         help_res = self._launch("-h")
-        self.assertIn("google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}", help_res.stdout)
+        self.assertIn("google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL}", help_res.stdout)
         self.assertEqual(self._launch("google", "recover-hold").returncode, 2)
         self.assertEqual(self._launch("google", "recover-hold", "BAD_LABEL").returncode, 2)
 
@@ -3106,3 +3115,301 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         ):
             connect.connect_for("personal")
         self.assertEqual(cn_err.exception.code, "named_profile_set_unavailable")
+
+    def test_refresh_cli_dispatch_session_lock_consent_and_status_v2_hint(self):
+        from oc_google import cli_entry, registration as _reg
+        from oc_google.metadata_workflow import BoundGoogleCatalog
+        from oc_providers.config import ProviderConfig
+        from oc_providers.contracts import ProviderInstanceSpec
+
+        # 1. cli_entry refresh dispatch & validation.
+        with patch.object(connect, "refresh_for", return_value=0) as mock_refresh:
+            self.assertEqual(cli_entry._dispatch(connect, "refresh", ["personal"], _cli_io.StringIO(), _cli_io.StringIO()), 0)
+        mock_refresh.assert_called_once_with("personal")
+        self.assertEqual(cli_entry._dispatch(connect, "refresh", [], _cli_io.StringIO(), _cli_io.StringIO()), 2)
+        self.assertEqual(cli_entry._dispatch(connect, "refresh", ["personal", "extra"], _cli_io.StringIO(), _cli_io.StringIO()), 2)
+        with self.assertRaisesRegex(connect.ConnectError, "Invalid Google registration label"):
+            cli_entry._dispatch(connect, "refresh", ["BAD_LABEL"], _cli_io.StringIO(), _cli_io.StringIO())
+
+        # 2. _validate_refresh_preflight & refresh_for edge cases.
+        with self.assertRaisesRegex(connect.ConnectError, "Invalid Google registration label"):
+            connect.refresh_for("BAD_LABEL")
+
+        cfg = ProviderConfig(
+            instances=(ProviderInstanceSpec(kind="google", label="personal", enabled=True, auth_mode="subscription"),),
+            provider_defaults={},
+            launch=None,
+        )
+        empty_cfg = ProviderConfig(instances=(), provider_defaults={}, launch=None)
+        with (
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(empty_cfg, "d")),
+            self.assertRaisesRegex(connect.ConnectError, "Enable the Google subscription"),
+        ):
+            connect.refresh_for("personal")
+
+        key = "e" * 64
+        digest = connect.pinned_build_digest()
+        ready_st = _reg.RegistrationStatus("personal", "r" * 32, "g" * 32, _reg.Phase.COLD_RETIREMENT_OBSERVED, digest, key)
+        for bad_st, expected_msg in (
+            (None, "not connected"),
+            (_reg.RegistrationStatus("personal", "r" * 32, "g" * 32, _reg.Phase.PENDING, digest, key), "incomplete"),
+            (_reg.RegistrationStatus("personal", "r" * 32, "g" * 32, _reg.Phase.COLD_RETIREMENT_OBSERVED, digest, None), "missing its shared account hold key"),
+            (_reg.RegistrationStatus("personal", "r" * 32, "g" * 32, _reg.Phase.COLD_RETIREMENT_OBSERVED, "0" * 64, key), "build digest does not match"),
+        ):
+            with (
+                patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+                patch.object(_reg.RegistrationJournal, "status", return_value=bad_st),
+                self.assertRaisesRegex(connect.ConnectError, expected_msg),
+            ):
+                connect.refresh_for("personal")
+
+        # Held account or busy/unavailable hold store refused before refresh.
+        from oc_providers.ordinary_holds import OrdinaryHoldLockBusyError
+
+        with (
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(_reg.RegistrationJournal, "status", return_value=ready_st),
+            patch.object(
+                connect, "_make_google_hold_store",
+                return_value=Mock(inspect_account=Mock(side_effect=OrdinaryHoldLockBusyError("busy", "locked"))),
+            ),
+            self.assertRaisesRegex(connect.ConnectError, "busy or unavailable"),
+        ):
+            connect.refresh_for("personal")
+        with (
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(_reg.RegistrationJournal, "status", return_value=ready_st),
+            patch.object(
+                connect, "_make_google_hold_store",
+                return_value=Mock(inspect_account=Mock(return_value=SimpleNamespace(held=True, reason="overage_hold"))),
+            ),
+            self.assertRaisesRegex(connect.ConnectError, "is held"),
+        ):
+            connect.refresh_for("personal")
+
+        # Active slot LOCK_SH causes refresh_for and disconnect_for to refuse with AccountSessionBusy -> ConnectError!
+        cur_cat = _reg.HistoricalGoogleCatalog(models=("gemini-2.5-flash",), version=2)
+        owner = Mock(
+            fence=RLock(),
+            deadline=time.monotonic() + 60,
+            authorized=Mock(return_value=True),
+            confirm_prompt=Mock(return_value=True),
+            write_once=Mock(),
+        )
+        with (
+            patch.object(_reg, "_account_home", return_value=self.home),
+            patch.object(connect, "_account_home", return_value=self.home),
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(_reg.RegistrationJournal, "status", return_value=ready_st),
+            patch.object(_reg.RegistrationJournal, "peek_disconnect_hold_key", return_value=key),
+            patch.object(_reg.RegistrationJournal, "read_historical_catalog", return_value=cur_cat),
+            patch.object(connect, "_make_google_hold_store", return_value=Mock(inspect_account=Mock(return_value=SimpleNamespace(held=False)))),
+            patch.object(connect, "_attended_owner", return_value=nullcontext(owner)),
+            patch.object(connect, "_preflight"),
+            _reg.google_account_session_lock(key, shared=True),
+        ):
+            with self.assertRaisesRegex(connect.ConnectError, "currently in use"):
+                connect.refresh_for("personal")
+            with self.assertRaisesRegex(connect.ConnectError, "currently in use"):
+                connect.disconnect_for("personal", runtime_parent=self.runtime)
+
+        # Consent decline cancels cleanly; consent accept runs refresh_metadata and writes count.
+        owner_no = Mock(
+            fence=RLock(),
+            deadline=time.monotonic() + 60,
+            authorized=Mock(return_value=True),
+            confirm_prompt=Mock(return_value=False),
+            write_once=Mock(),
+        )
+        with (
+            patch.object(_reg, "_account_home", return_value=self.home),
+            patch.object(connect, "_account_home", return_value=self.home),
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(_reg.RegistrationJournal, "status", return_value=ready_st),
+            patch.object(_reg.RegistrationJournal, "read_historical_catalog", return_value=cur_cat),
+            patch.object(connect, "_make_google_hold_store", return_value=Mock(inspect_account=Mock(return_value=SimpleNamespace(held=False)))),
+            patch.object(connect, "_attended_owner", return_value=nullcontext(owner_no)),
+            patch.object(connect, "_preflight"),
+            patch.object(connect, "_artifacts", return_value=nullcontext(1)),
+            patch.object(connect, "verify_standalone_source"),
+            self.assertRaisesRegex(connect.ConnectError, "cancelled"),
+        ):
+            connect.refresh_for("personal")
+        self.assertIn("Refresh", owner_no.confirm_prompt.call_args.args[0])
+
+        bound = BoundGoogleCatalog("google/personal", "r" * 32, "g" * 32, digest, ("gemini-2.5-pro", "gemini-2.5-flash"))
+        with (
+            patch.object(_reg, "_account_home", return_value=self.home),
+            patch.object(connect, "_account_home", return_value=self.home),
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(_reg.RegistrationJournal, "status", return_value=ready_st),
+            patch.object(_reg.RegistrationJournal, "read_historical_catalog", return_value=cur_cat),
+            patch.object(connect, "_make_google_hold_store", return_value=Mock(inspect_account=Mock(return_value=SimpleNamespace(held=False)))),
+            patch.object(connect, "_attended_owner", return_value=nullcontext(owner)),
+            patch.object(connect, "_preflight"),
+            patch.object(connect, "_artifacts", return_value=nullcontext(1)),
+            patch.object(connect, "verify_standalone_source"),
+            patch.object(connect, "_private_runtime", return_value=nullcontext(SimpleNamespace())),
+            patch.object(connect, "_prepare_runtime", return_value=SimpleNamespace()),
+            patch.object(connect, "refresh_metadata", return_value=bound) as mock_rm,
+        ):
+            self.assertEqual(connect.refresh_for("personal"), 0)
+        mock_rm.assert_called_once()
+        self.assertIn("2 eligible Gemini model(s)", owner.write_once.call_args.args[0])
+
+        # status_report prints v2 legacy hint and truncation hint cleanly.
+        inv = _reg.LabelInventory(valid=("personal",), unsafe_positions=(), resumable_disconnects=())
+        buf_v2 = _cli_io.StringIO()
+        with (
+            patch.object(_reg.RegistrationJournal, "list_labels", return_value=inv),
+            patch.object(_reg.RegistrationJournal, "scan_orphan_profiles", return_value=_reg.OrphanProfileReport((), ())),
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(_reg.RegistrationJournal, "status", return_value=ready_st),
+            patch.object(_reg.RegistrationJournal, "read_historical_catalog", return_value=cur_cat),
+            patch.object(connect, "_make_google_hold_store", return_value=Mock(inspect_account=Mock(return_value=SimpleNamespace(held=False)))),
+        ):
+            self.assertEqual(connect.status_report(stream=buf_v2, runtime_parent=self.runtime), 0)
+        self.assertIn("legacy 1-model receipt; run 'oc-sandbox google refresh personal'", buf_v2.getvalue())
+
+        trunc_cat = _reg.HistoricalGoogleCatalog(models=("gemini-2.5-pro",), version=3, truncated=True)
+        buf_tr = _cli_io.StringIO()
+        with (
+            patch.object(_reg.RegistrationJournal, "list_labels", return_value=inv),
+            patch.object(_reg.RegistrationJournal, "scan_orphan_profiles", return_value=_reg.OrphanProfileReport((), ())),
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(_reg.RegistrationJournal, "status", return_value=ready_st),
+            patch.object(_reg.RegistrationJournal, "read_historical_catalog", return_value=trunc_cat),
+            patch.object(connect, "_make_google_hold_store", return_value=Mock(inspect_account=Mock(return_value=SimpleNamespace(held=False)))),
+        ):
+            self.assertEqual(connect.status_report(stream=buf_tr, runtime_parent=self.runtime), 0)
+        self.assertIn("truncated to 64 models", buf_tr.getvalue())
+        self.assertNotIn("legacy 1-model receipt", buf_tr.getvalue())
+
+    def test_r2_refresh_and_disconnect_post_lock_toctou_and_crashed_refresh_custody(self):
+        from oc_google import registration as _reg
+        from oc_providers.config import ProviderConfig
+        from oc_providers.contracts import ProviderInstanceSpec
+
+        cfg = ProviderConfig(
+            instances=(ProviderInstanceSpec(kind="google", label="personal", enabled=True, auth_mode="subscription"),),
+            provider_defaults={},
+            launch=None,
+        )
+        key = "d" * 64
+        digest = connect.pinned_build_digest()
+        ready_st = _reg.RegistrationStatus("personal", "r" * 32, "g" * 32, _reg.Phase.COLD_RETIREMENT_OBSERVED, digest, key)
+        swapped_st = _reg.RegistrationStatus("personal", "r" * 32, "g" * 32, _reg.Phase.COLD_RETIREMENT_OBSERVED, digest, "e" * 64)
+        owner = Mock(
+            fence=RLock(),
+            deadline=time.monotonic() + 60,
+            authorized=Mock(return_value=True),
+            confirm_prompt=Mock(return_value=True),
+            write_once=Mock(),
+        )
+
+        # 1. Ordinary hold latched BETWEEN preflight and LOCK_EX acquisition -> refresh refuses under LOCK_EX!
+        hold_calls = [SimpleNamespace(held=False), SimpleNamespace(held=True, reason="overage_hold")]
+        with (
+            patch.object(_reg, "_account_home", return_value=self.home),
+            patch.object(connect, "_account_home", return_value=self.home),
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(_reg.RegistrationJournal, "status", return_value=ready_st),
+            patch.object(connect, "_make_google_hold_store", return_value=Mock(inspect_account=Mock(side_effect=hold_calls))),
+            patch.object(connect, "_attended_owner", return_value=nullcontext(owner)),
+            patch.object(connect, "_preflight"),
+            self.assertRaisesRegex(connect.ConnectError, "is held"),
+        ):
+            connect.refresh_for("personal")
+        owner.confirm_prompt.assert_not_called()
+
+        # 2. Registration account_hold_key changed BETWEEN preflight and LOCK_EX -> refresh refuses under LOCK_EX!
+        with (
+            patch.object(_reg, "_account_home", return_value=self.home),
+            patch.object(connect, "_account_home", return_value=self.home),
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(_reg.RegistrationJournal, "status", side_effect=[ready_st, swapped_st]),
+            patch.object(connect, "_make_google_hold_store", return_value=Mock(inspect_account=Mock(return_value=SimpleNamespace(held=False)))),
+            patch.object(connect, "_attended_owner", return_value=nullcontext(owner)),
+            patch.object(connect, "_preflight"),
+            self.assertRaisesRegex(connect.ConnectError, "changed before catalog refresh"),
+        ):
+            connect.refresh_for("personal")
+        owner.confirm_prompt.assert_not_called()
+
+        # 3. Crashed refresh leaving refresh-custody.json on a real on-disk registration:
+        #    status() raises RegistrationUnavailable, yet disconnect_for STILL acquires LOCK_EX on account_hold_key
+        #    (refusing while another slot holds LOCK_SH) and succeeds once LOCK_SH is released!
+        reg_info = _cli_fake_reg(self.home, "crashedref", phase=_reg.Phase.COLD_RETIREMENT_OBSERVED)
+        rec_path = reg_info["reg_dir"] / "registration.json"
+        rec_data = json.loads(rec_path.read_text(encoding="ascii"))
+        rec_data["account_hold_key"] = key
+        rec_data["version"] = 2
+        rec_data["enrollment_metadata_spent"] = 3
+        rec_data["cold_metadata_spent"] = 4
+        rec_data["historical_catalog_models"] = ["gemini-2.5-flash"]
+        rec_path.write_text(json.dumps(rec_data, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii")
+        rec_path.chmod(0o600)
+        unit = f"oc-google-acp-{_cli_secrets.token_hex(12)}.service"
+        _cli_write_json(reg_info["reg_dir"], "refresh-custody.json", {"unit": unit})
+
+        with (
+            patch.object(_reg, "_account_home", return_value=self.home),
+            patch.object(connect, "_account_home", return_value=self.home),
+        ):
+            with self.assertRaisesRegex(_reg.RegistrationUnavailable, "refresh did not finish cleanly"):
+                _reg.RegistrationJournal("crashedref").status()
+
+            # Contended slot lock (RegistrationBusy) is NOT swallowed by disconnect_for!
+            fd = os.open(reg_info["lock_path"], os.O_RDWR)
+            try:
+                _cli_fcntl.flock(fd, _cli_fcntl.LOCK_EX | _cli_fcntl.LOCK_NB)
+                with (
+                    patch.object(_reg, "_LOCK_TIME", 0.05),
+                    patch.object(connect, "_attended_owner", return_value=nullcontext(owner)),
+                    self.assertRaises(_reg.RegistrationBusy),
+                ):
+                    connect.disconnect_for("crashedref", runtime_parent=self.runtime)
+            finally:
+                os.close(fd)
+
+            # While another slot holds LOCK_SH on account_hold_key, disconnect_for refuses with ConnectError!
+            with (
+                patch.object(connect, "_attended_owner", return_value=nullcontext(owner)),
+                _reg.google_account_session_lock(key, shared=True),
+                self.assertRaisesRegex(connect.ConnectError, "currently in use"),
+            ):
+                connect.disconnect_for("crashedref", runtime_parent=self.runtime)
+
+            # Once LOCK_SH is released, disconnect_for inspects refresh-custody.json unit and cleans up cleanly!
+            with (
+                patch.object(connect, "_attended_owner", return_value=nullcontext(owner)),
+                patch.object(connect, "_check_unit_inactive") as mock_unit,
+            ):
+                self.assertEqual(connect.disconnect_for("crashedref", runtime_parent=self.runtime), 0)
+            mock_unit.assert_called_once_with(unit)
+            self.assertFalse(reg_info["reg_dir"].exists())
+
+        # 4. Real on-disk legacy v2 registration WITH cold-custody.json & cold-invocation.json reports ready + v2 hint!
+        v2_info = _cli_fake_reg(self.home, "legacyv2", phase=_reg.Phase.COLD_RETIREMENT_OBSERVED)
+        v2_rec_path = v2_info["reg_dir"] / "registration.json"
+        v2_data = json.loads(v2_rec_path.read_text(encoding="ascii"))
+        v2_data["enrollment"]["build_digest"] = digest
+        v2_data["account_hold_key"] = key
+        v2_data["version"] = 2
+        v2_data["enrollment_metadata_spent"] = 3
+        v2_data["cold_metadata_spent"] = 4
+        v2_data["historical_catalog_models"] = ["gemini-2.5-flash"]
+        v2_rec_path.write_text(json.dumps(v2_data, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii")
+        v2_rec_path.chmod(0o600)
+        _cli_write_json(v2_info["reg_dir"], "cold-custody.json", {"unit": unit})
+        _cli_write_json(v2_info["reg_dir"], "cold-invocation.json", {"unit": unit, "invocation": "1" * 32})
+        buf_real_v2 = _cli_io.StringIO()
+        with (
+            patch.object(_reg, "_account_home", return_value=self.home),
+            patch.object(connect, "_account_home", return_value=self.home),
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+            patch.object(connect, "_make_google_hold_store", return_value=Mock(inspect_account=Mock(return_value=SimpleNamespace(held=False)))),
+        ):
+            self.assertEqual(connect.status_report(stream=buf_real_v2, runtime_parent=self.runtime), 0)
+        self.assertIn("legacyv2: ready", buf_real_v2.getvalue())
+        self.assertIn("legacy 1-model receipt; run 'oc-sandbox google refresh legacyv2'", buf_real_v2.getvalue())

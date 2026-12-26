@@ -6462,5 +6462,830 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
         self.assertFalse(hold_store.inspect_account(acct_w).held)
 
 
+class TestMultiModelPickerRuntimeAndGuardrails(unittest.TestCase):
+    """Gate 2 tests for per-model capabilities, P3-1 session lock/re-check, P3-2 limits/tools, and P3-3 errors."""
+
+    def setUp(self):
+        global sa, _reg
+        from oc_google import registration as _reg_mod, session_adapter as _sa_mod
+
+        sa = _sa_mod
+        _reg = _reg_mod
+
+    @staticmethod
+    def _post_bytes(body: dict, *, port: int = 8401, token: str = "tok-1") -> bytes:
+        raw = json.dumps(body).encode("utf-8")
+        return (
+            f"POST /v1/responses HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(raw)}\r\n\r\n"
+        ).encode("ascii") + raw
+
+    def test_provider_config_entry_projects_per_model_capabilities_and_limits(self):
+        from oc_google.cold_catalog import CatalogModelSpec
+
+        specs = (
+            CatalogModelSpec(id="gemini-2.5-pro", tools=True, context_limit=1_048_576, output_limit=65_535),
+            CatalogModelSpec(id="gemini-2.5-text", tools=False, context_limit=131_072, output_limit=8_192),
+        )
+        snap = sa.GoogleProfileSnapshot(
+            label="personal",
+            generation="g" * 32,
+            build_digest=sa.pinned_build_digest(),
+            models=("gemini-2.5-pro", "gemini-2.5-text"),
+            profile_dir=Path("/tmp/p"),
+            account_hold_key="a" * 64,
+            model_specs=specs,
+        )
+        inst = ProviderInstanceSpec(kind="google", label="personal", enabled=True, auth_mode="subscription")
+        pf = InstancePreflight(spec=inst, readiness=ReadinessState.READY, models=snap.models, handle=snap)
+        adapter = sa.GoogleSessionAdapter(profile_loader=lambda: {"personal": snap})
+
+        cfg = adapter.provider_config_entry(pf, port=8401, worker_token="tok-1")
+        self.assertTrue(cfg["models"]["gemini-2.5-pro"]["capabilities"]["tools"])
+        self.assertEqual(cfg["models"]["gemini-2.5-pro"]["limit"], {"context": 1_048_576, "output": 65_535})
+        self.assertFalse(cfg["models"]["gemini-2.5-text"]["capabilities"]["tools"])
+        self.assertEqual(cfg["models"]["gemini-2.5-text"]["limit"], {"context": 131_072, "output": 8_192})
+
+        cfg_hardened = adapter.provider_config_entry(pf, port=8401, worker_token="tok-1", proof_hardened=True)
+        self.assertFalse(cfg_hardened["models"]["gemini-2.5-pro"]["capabilities"]["tools"])
+        self.assertFalse(cfg_hardened["models"]["gemini-2.5-text"]["capabilities"]["tools"])
+
+    def test_p3_2_text_only_model_refuses_tools_choice_previous_response_id_and_tool_items(self):
+        from oc_google.cold_catalog import CatalogModelSpec
+
+        specs = (
+            CatalogModelSpec(id="gemini-2.5-pro", tools=True, context_limit=1_048_576, output_limit=65_535),
+            CatalogModelSpec(id="gemini-2.5-text", tools=False, context_limit=131_072, output_limit=8_192),
+        )
+        snap = sa.GoogleProfileSnapshot(
+            label="personal",
+            generation="g" * 32,
+            build_digest=sa.pinned_build_digest(),
+            models=("gemini-2.5-pro", "gemini-2.5-text"),
+            profile_dir=Path("/tmp/p"),
+            account_hold_key="a" * 64,
+            model_specs=specs,
+        )
+        tool_decl = [{"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {}}}]
+        for label, payload in (
+            ("tools_list", {"model": "gemini-2.5-text", "tools": tool_decl, "input": [{"role": "user", "content": "hi"}]}),
+            ("tool_choice_auto", {"model": "gemini-2.5-text", "tool_choice": "auto", "input": [{"role": "user", "content": "hi"}]}),
+            ("tool_choice_required", {"model": "gemini-2.5-text", "tool_choice": "required", "input": [{"role": "user", "content": "hi"}]}),
+            ("previous_response_id", {"model": "gemini-2.5-text", "previous_response_id": "resp_1", "input": [{"role": "user", "content": "hi"}]}),
+            ("prior_function_call", {
+                "model": "gemini-2.5-text",
+                "input": [
+                    {"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                ],
+            }),
+        ):
+            with self.subTest(case=label):
+                raw = self._post_bytes(payload)
+                with self.assertRaises(sa.RequestRefused) as ctx:
+                    sa.parse_google_responses_request(
+                        raw,
+                        expected_token="tok-1",
+                        allowed_models=frozenset(snap.models),
+                        expected_port=8401,
+                        allow_tools=True,
+                        model_tools_supported=lambda m: snap.spec_for_model(m).tools,
+                    )
+                self.assertEqual(ctx.exception.status, 400)
+                self.assertEqual(ctx.exception.code, "tools_unsupported_for_model")
+
+        # Plain text turn with tool_choice="none" succeeds on text-only model; previous_response_id on
+        # tool-capable model still fails as invalid_request.
+        ok_raw = self._post_bytes({"model": "gemini-2.5-text", "tool_choice": "none", "input": [{"role": "user", "content": "hi"}]})
+        parsed = sa.parse_google_responses_request(
+            ok_raw,
+            expected_token="tok-1",
+            allowed_models=frozenset(snap.models),
+            expected_port=8401,
+            allow_tools=True,
+            model_tools_supported=lambda m: snap.spec_for_model(m).tools,
+        )
+        self.assertFalse(parsed.tools_active)
+        bad_prev_pro = self._post_bytes({"model": "gemini-2.5-pro", "previous_response_id": "resp_1", "input": [{"role": "user", "content": "hi"}]})
+        with self.assertRaises(sa.RequestRefused) as ctx_pro:
+            sa.parse_google_responses_request(
+                bad_prev_pro,
+                expected_token="tok-1",
+                allowed_models=frozenset(snap.models),
+                expected_port=8401,
+                allow_tools=True,
+                model_tools_supported=lambda m: snap.spec_for_model(m).tools,
+            )
+        self.assertEqual(ctx_pro.exception.code, "invalid_request")
+
+    def test_p3_2_effective_output_limit_threaded_across_budget_and_permit(self):
+        from oc_google.cold_catalog import CatalogModelSpec
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        specs = (CatalogModelSpec(id="gemini-small", tools=True, context_limit=131_072, output_limit=4_096),)
+        snap = sa.GoogleProfileSnapshot(
+            label="personal",
+            generation="g" * 32,
+            build_digest=sa.pinned_build_digest(),
+            models=("gemini-small",),
+            profile_dir=root,
+            account_hold_key="a" * 64,
+            model_specs=specs,
+        )
+        seen_attempts: list[int] = []
+        seen_claims: list[int] = []
+        seen_permits: list[int] = []
+
+        class _TrackingBudget(sa._DefaultLaunchBudget):
+            @contextmanager
+            def attempt(self, *, worst_case_units: int, attempts: int = 1):
+                seen_attempts.append(worst_case_units)
+                with super().attempt(worst_case_units=worst_case_units, attempts=attempts) as st:
+                    yield st
+
+            def claim_before_write(self, state, *, worst_case_input, worst_case_output, attempts=1, claim_id=None):
+                seen_claims.append(worst_case_output)
+                return super().claim_before_write(
+                    state,
+                    worst_case_input=worst_case_input,
+                    worst_case_output=worst_case_output,
+                    attempts=attempts,
+                    claim_id=claim_id,
+                )
+
+        class _FakeRunner:
+            def new_session(self, *, deadline, tools=()):
+                return "sess-1"
+
+            def run_turn(self, *, session_id, model, prompt_text, deadline, cancel_event, claim_budget, on_receipt=None, max_output_tokens=65535):
+                seen_permits.append(max_output_tokens)
+                claim_budget(100, lambda: None)
+                rec = sa.InferenceForwardReceipt(200, b"data: {}\r\n\r\n", True, "STOP", 50, 20, 0, 70, False, canonical_sse=b"data: {}\r\n\r\n")
+                if on_receipt:
+                    on_receipt(rec)
+                return sa.LiveAcpTurnResult(text="hello", receipt=rec)
+
+            def close(self):
+                pass
+
+        job = sa._SessionJob(root / "slot", "inc_small")
+        (root / "slot").mkdir(mode=0o700)
+        job.prepare(config_payload=None)
+        job.activate()
+        self.addCleanup(job.revoke)
+        conn = sa._GoogleSlotConnection(
+            snap,
+            status_checker=lambda _l: sa._SnapshotRegStatus(snap.generation, _reg.Phase.COLD_RETIREMENT_OBSERVED, snap.build_digest),
+        )
+        budget = _TrackingBudget()
+        broker = sa.GoogleTextSessionBroker(
+            snapshot=snap,
+            runner_factory=lambda _s: _FakeRunner(),
+            request_budget=budget,
+            socket_path=job.provider_socket,
+            relay_proof=job.relay_proof,
+            worker_token="tok-1",
+            lease=job.lease,
+            connection=conn,
+            binding=snap,
+            models=snap.models,
+            profile_label="personal",
+            expected_port=8401,
+        )
+        self.addCleanup(broker.close)
+        pa, pb = socket.socketpair()
+        self.addCleanup(pa.close)
+        self.addCleanup(pb.close)
+        raw = self._post_bytes({"model": "gemini-small", "input": [{"role": "user", "content": "hi"}]})
+        with patch.object(broker, "_read_peer_request", return_value=raw):
+            broker._handle_peer(pa)
+        resp = pb.recv(8192)
+        self.assertIn(b"HTTP/1.1 200 OK", resp)
+        self.assertEqual(seen_claims, [4_096])
+        self.assertEqual(seen_permits, [4_096])
+        self.assertTrue(seen_attempts and seen_attempts[0] < 30_000)
+
+        # Verify _make_tools_permit also threads effective_output_limit.
+        ot = sa._OpenTurn(
+            runner=_FakeRunner(), session_id="s", model="gemini-small", session_binding=("", "", "", "", ""),
+            instructions_sha256="", tools_fingerprint="", active_tools=(), prior_items=(), turn_items_log=[],
+            driver=None, pending_call=None, event_queue=sa.queue.Queue(),
+        )
+        self.assertEqual(broker._make_tools_permit(ot).max_output_tokens, 4_096)
+
+    def test_p3_3_active_model_invalidation_acp_rejection_and_typed_redacted_refusals(self):
+        from oc_google.live_acp_client import AcpModelRejectedError, AcpUpstreamError, LiveAcpClient, LiveAcpError, _verify_turn_receipt
+
+        # 1. LiveAcpClient.set_model raises AcpModelRejectedError on well-formed JSON-RPC error or unconfirmed model,
+        # and LiveAcpError on malformed error object.
+        r_in, w_in = os.pipe()
+        r_out, w_out = os.pipe()
+        self.addCleanup(lambda: [os.close(fd) for fd in (r_in, w_in, r_out, w_out)])
+        fake_proc = SimpleNamespace(stdin=SimpleNamespace(fileno=lambda: w_in), stdout=SimpleNamespace(fileno=lambda: r_out))
+        client = LiveAcpClient(fake_proc)
+
+        os.write(w_out, b'{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unknown model"}}\n')
+        with self.assertRaises(AcpModelRejectedError):
+            client.set_model("s1", "gemini-bad", deadline=time.monotonic() + 5.0)
+
+        os.write(w_out, b'{"jsonrpc":"2.0","id":2,"result":{"currentValue":"gemini-other"}}\n')
+        with self.assertRaises(AcpModelRejectedError):
+            client.set_model("s1", "gemini-bad", deadline=time.monotonic() + 5.0)
+
+        os.write(w_out, b'{"jsonrpc":"2.0","id":3,"error":"malformed"}\n')
+        with self.assertRaises(LiveAcpError) as bad_err:
+            client.set_model("s1", "gemini-bad", deadline=time.monotonic() + 5.0)
+        self.assertNotIsInstance(bad_err.exception, AcpModelRejectedError)
+
+        # 2. _LiveAgyProcessRunner._select_model tracks and invalidates _active_model on ANY error.
+        runner_obj = object.__new__(sa._LiveAgyProcessRunner)
+        runner_obj._active_model = None
+        runner_obj._client = Mock()
+        runner_obj._select_model("s1", "gemini-2.5-pro", deadline=time.monotonic() + 5.0)
+        self.assertEqual(runner_obj._active_model, "gemini-2.5-pro")
+        runner_obj._client.set_model.side_effect = AcpModelRejectedError("no")
+        with self.assertRaises(AcpModelRejectedError):
+            runner_obj._select_model("s1", "gemini-missing", deadline=time.monotonic() + 5.0)
+        self.assertIsNone(runner_obj._active_model)
+
+        # 3. _verify_turn_receipt attaches status and error_status to AcpUpstreamError.
+        p = sa.TurnPermit(expected_model="gemini-2.5-pro")
+        p.receipt = sa.InferenceForwardReceipt(
+            403, b'{"error":{"status":"PERMISSION_DENIED","message":"SECRET_TEXT"}}', False, None, None, None, None, None,
+            False, False, b"", upstream_error_status="PERMISSION_DENIED",
+        )
+        with self.assertRaises(AcpUpstreamError) as up_err:
+            _verify_turn_receipt(p)
+        self.assertEqual(up_err.exception.status, 403)
+        self.assertEqual(up_err.exception.error_status, "PERMISSION_DENIED")
+
+        # 4. Broker maps AcpModelRejectedError WITHOUT retiring runner, and maps 403/404/429/400 redacted codes.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        snap = sa.GoogleProfileSnapshot(
+            label="personal", generation="g" * 32, build_digest=sa.pinned_build_digest(),
+            models=("gemini-2.5-pro",), profile_dir=root, account_hold_key="a" * 64,
+        )
+        job = sa._SessionJob(root / "slot", "inc_err")
+        (root / "slot").mkdir(mode=0o700)
+        job.prepare(config_payload=None)
+        job.activate()
+        self.addCleanup(job.revoke)
+        conn = sa._GoogleSlotConnection(
+            snap,
+            status_checker=lambda _l: sa._SnapshotRegStatus(snap.generation, _reg.Phase.COLD_RETIREMENT_OBSERVED, snap.build_digest),
+        )
+        closed_count = [0]
+
+        class _RejectingRunner:
+            def __init__(self):
+                self.err: Exception = AcpModelRejectedError("model unavailable")
+
+            def new_session(self, *, deadline, tools=()):
+                return "sess-1"
+
+            def run_turn(self, **_kw):
+                raise self.err
+
+            def close(self):
+                closed_count[0] += 1
+
+        fake_runner = _RejectingRunner()
+        broker = sa.GoogleTextSessionBroker(
+            snapshot=snap,
+            runner_factory=lambda _s: fake_runner,
+            socket_path=job.provider_socket,
+            relay_proof=job.relay_proof,
+            worker_token="tok-1",
+            lease=job.lease,
+            connection=conn,
+            binding=snap,
+            models=snap.models,
+            profile_label="personal",
+            expected_port=8401,
+        )
+        self.addCleanup(broker.close)
+
+        def _send_one() -> bytes:
+            pa, pb = socket.socketpair()
+            raw = self._post_bytes({"model": "gemini-2.5-pro", "input": [{"role": "user", "content": "hi"}]})
+            try:
+                with patch.object(broker, "_read_peer_request", return_value=raw):
+                    broker._handle_peer(pa)
+                return pb.recv(8192)
+            finally:
+                pa.close()
+                pb.close()
+
+        # AcpModelRejectedError -> google_model_unavailable, runner stays alive!
+        reply_unavail = _send_one()
+        self.assertIn(b"google_model_unavailable", reply_unavail)
+        self.assertEqual(closed_count[0], 0)
+        self.assertIs(broker._runner, fake_runner)
+
+        # 403, 404, 429, 400 -> typed redacted codes, zero raw upstream error.message!
+        for exc, expected_code in (
+            (AcpUpstreamError("SECRET_403_RAW", status=403, error_status="PERMISSION_DENIED"), b"google_model_entitlement_refused"),
+            (AcpUpstreamError("SECRET_404_RAW", status=404, error_status="NOT_FOUND"), b"google_model_not_found"),
+            (AcpUpstreamError("SECRET_429_RAW", status=429, error_status="RESOURCE_EXHAUSTED"), b"google_rate_limited"),
+            (AcpUpstreamError("SECRET_400_RAW", status=400, error_status="INVALID_ARGUMENT"), b"google_request_refused"),
+        ):
+            fake_runner.err = exc
+            reply = _send_one()
+            self.assertIn(expected_code, reply)
+            self.assertNotIn(b"SECRET_", reply)
+
+        # Tool request 400 wording distinguishes tool request vs text request.
+        mapped_tool = broker._map_upstream_refusal(
+            AcpUpstreamError("x", status=400, error_status="INVALID_ARGUMENT"),
+            model="gemini-2.5-pro",
+            tools_active=True,
+        )
+        self.assertIsNotNone(mapped_tool)
+        self.assertIn("tool request", mapped_tool.message)
+
+    def test_p3_1_open_slot_acquires_shared_session_lock_and_rechecks_custody_and_catalog(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            root.chmod(0o700)
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            key = "f" * 64
+            snap = sa.GoogleProfileSnapshot(
+                label="personal",
+                generation="g" * 32,
+                build_digest=sa.pinned_build_digest(),
+                models=("gemini-2.5-pro",),
+                profile_dir=root,
+                account_hold_key=key,
+            )
+            inst = ProviderInstanceSpec(kind="google", label="personal", enabled=True, auth_mode="subscription")
+            pf = InstancePreflight(spec=inst, readiness=ReadinessState.READY, models=snap.models, handle=snap)
+            adapter = sa.GoogleSessionAdapter(
+                profile_loader=lambda: {"personal": snap},
+                runner_factory=lambda _s: Mock(),
+                hold_state_dir=state_dir,
+            )
+
+            # 1. Holding LOCK_EX blocks open_slot with google_account_busy.
+            with _reg.google_account_session_lock(key, shared=False, state_dir=state_dir):
+                with self.assertRaises(ProviderIntegrityError) as busy_err:
+                    with adapter.open_slot(
+                        pf, slot_index=0, slot_root=root / "s1", port=8401, worker_token="tok-1",
+                        acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+                        request_budget=sa._DefaultLaunchBudget(),
+                    ):
+                        pass
+                self.assertEqual(busy_err.exception.code, "google_account_busy")
+
+            # 2. While open_slot is active, it holds LOCK_SH, blocking LOCK_EX refresh/disconnect.
+            with adapter.open_slot(
+                pf, slot_index=0, slot_root=root / "s2", port=8401, worker_token="tok-1",
+                acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+                request_budget=sa._DefaultLaunchBudget(),
+            ):
+                with self.assertRaises(_reg.AccountSessionBusy):
+                    with _reg.google_account_session_lock(key, shared=False, state_dir=state_dir):
+                        pass
+
+            # 3. Post-lock re-verification catches changed catalog or lingering custody fail-closed!
+            real_adapter = sa.GoogleSessionAdapter(hold_state_dir=state_dir)
+            st_ok = _reg.RegistrationStatus("personal", "r" * 32, snap.generation, _reg.Phase.COLD_RETIREMENT_OBSERVED, snap.build_digest, key)
+            with (
+                patch.object(_reg.RegistrationJournal, "status", return_value=st_ok),
+                patch.object(_reg.RegistrationJournal, "read_historical_catalog", return_value=_reg.HistoricalGoogleCatalog(("gemini-other",), version=3)),
+                self.assertRaises(ProviderIntegrityError) as chg_err,
+            ):
+                real_adapter._verify_slot_catalog_after_lock(snap)
+            self.assertEqual(chg_err.exception.code, "google_catalog_changed")
+
+            with (
+                patch.object(_reg.RegistrationJournal, "status", side_effect=_reg.RegistrationUnavailable("interrupted cold")),
+                self.assertRaises(ProviderIntegrityError) as cust_err,
+            ):
+                real_adapter._verify_slot_catalog_after_lock(snap)
+            self.assertEqual(cust_err.exception.code, "google_catalog_changed")
+
+            # 4. preflight_instance returns NEEDS_VERIFY (not DISCONNECTED) for an existing unready/empty v3 profile.
+            with (
+                patch.object(_reg.RegistrationJournal, "list_labels", return_value=_reg.LabelInventory(("personal",), (), ())),
+                patch.object(sa, "_default_profile_loader", return_value={}),
+                patch.object(_reg.RegistrationJournal, "status", return_value=st_ok),
+            ):
+                res_pf = sa.GoogleSessionAdapter(hold_state_dir=state_dir).preflight_instance(inst)
+            self.assertEqual(res_pf.readiness, ReadinessState.NEEDS_VERIFY)
+
+            # 5. Cover remaining adapter/broker/parser edge branches cleanly.
+            with patch.object(_reg.RegistrationJournal, "status", side_effect=_reg.RegistrationUnavailable("bad")):
+                self.assertTrue(sa.GoogleSessionAdapter._label_exists_but_unready("personal"))
+            with (
+                patch.object(_reg.RegistrationJournal, "status", return_value=None),
+                self.assertRaises(ProviderIntegrityError) as miss_err,
+            ):
+                real_adapter._verify_slot_catalog_after_lock(snap)
+            self.assertEqual(miss_err.exception.code, "google_catalog_changed")
+            # Happy-path _acquire_slot_session_lock on _default_profile_loader passes post-lock verification.
+            with (
+                patch.object(_reg.RegistrationJournal, "status", return_value=st_ok),
+                patch.object(_reg.RegistrationJournal, "read_historical_catalog", return_value=_reg.HistoricalGoogleCatalog(("gemini-2.5-pro",), version=3)),
+            ):
+                with real_adapter._acquire_slot_session_lock(snap, discovery_only=False):
+                    pass
+            with (
+                patch.object(sa, "google_account_session_lock", side_effect=_reg.RegistrationUnavailable("lock fail")),
+                self.assertRaises(ProviderIntegrityError) as lk_err,
+            ):
+                with real_adapter._acquire_slot_session_lock(snap, discovery_only=False):
+                    pass
+            self.assertEqual(lk_err.exception.code, "google_session_lock_unavailable")
+
+            # Non-dict JSON body & non-list input on text-only model.
+            raw_arr = (
+                b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\nAuthorization: Bearer tok-1\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n[]"
+            )
+            with self.assertRaises(sa.RequestRefused) as arr_err:
+                sa.parse_google_responses_request(raw_arr, expected_token="tok-1", allowed_models=frozenset({"m"}), expected_port=8401)
+            self.assertEqual(arr_err.exception.code, "invalid_request")
+            sa._refuse_tools_for_text_only_model({"model": "m", "input": "not-a-list"}, "m")
+
+            # _model_spec(None), _raise_step_exception mapped refusals, and tool-turn AcpModelRejectedError / 404.
+            from oc_google.live_acp_client import AcpModelRejectedError, AcpUpstreamError
+
+            job = sa._SessionJob(root / "slot_edges", "inc_e")
+            (root / "slot_edges").mkdir(mode=0o700)
+            job.prepare(config_payload=None)
+            job.activate()
+            conn = sa._GoogleSlotConnection(
+                snap, status_checker=lambda _l: sa._SnapshotRegStatus(snap.generation, _reg.Phase.COLD_RETIREMENT_OBSERVED, snap.build_digest),
+            )
+            tool_runner = Mock()
+            tool_runner.new_session.return_value = "s1"
+            brk = sa.GoogleTextSessionBroker(
+                snapshot=snap, runner_factory=lambda _s: tool_runner, socket_path=job.provider_socket,
+                relay_proof=job.relay_proof, worker_token="tok-1", lease=job.lease, connection=conn,
+                binding=snap, models=snap.models, profile_label="personal", expected_port=8401,
+            )
+            pa, pb = socket.socketpair()
+            try:
+                self.assertEqual(brk._model_spec(None).id, "")
+                with self.assertRaises(sa.RequestRefused) as r_mod:
+                    brk._raise_step_exception(Mock(), tool_runner, AcpModelRejectedError("no"), canary_hit=False, model="gemini-2.5-pro")
+                self.assertEqual(r_mod.exception.code, "google_model_unavailable")
+                with self.assertRaises(sa.RequestRefused) as r_403:
+                    brk._raise_step_exception(Mock(), tool_runner, AcpUpstreamError("no", status=403), canary_hit=False, model="gemini-2.5-pro")
+                self.assertEqual(r_403.exception.code, "google_model_entitlement_refused")
+
+                parsed_tool = sa._ParsedGoogleRequest(
+                    route="responses", model="gemini-2.5-pro", newest_text="hi",
+                    active_tools=(sa.McpToolSpec(name="read_file", description="d", input_schema={"type": "object"}),),
+                )
+                tool_runner.start_tool_turn.side_effect = AcpModelRejectedError("no")
+                with self.assertRaises(sa.RequestRefused) as st_mod:
+                    brk._start_new_tool_turn(pa, parsed_tool, sa.threading.Event())
+                self.assertEqual(st_mod.exception.code, "google_model_unavailable")
+                tool_runner.start_tool_turn.side_effect = AcpUpstreamError("no", status=404)
+                with self.assertRaises(sa.RequestRefused) as st_404:
+                    brk._start_new_tool_turn(pa, parsed_tool, sa.threading.Event())
+                self.assertEqual(st_404.exception.code, "google_model_not_found")
+
+                ot = sa._OpenTurn(
+                    runner=tool_runner, session_id="s1", model="gemini-2.5-pro", session_binding=("", "", "", "", ""),
+                    instructions_sha256="", tools_fingerprint="", active_tools=parsed_tool.active_tools,
+                    prior_items=(), turn_items_log=[], driver=Mock(), pending_call=None, event_queue=sa.queue.Queue(),
+                )
+                consumed = SimpleNamespace(result_text="", is_error=False, resume_event=sa.threading.Event())
+                tool_out = sa._TrailingToolOutput(call_id="c1", output="ok")
+                with (
+                    patch.object(brk, "_wait_open_turn_event", side_effect=AcpUpstreamError("no", status=429)),
+                    self.assertRaises(sa.RequestRefused) as res_429,
+                ):
+                    brk._resume_upstream_tool_step(pa, ot, consumed, tool_out, sa.threading.Event())
+                self.assertEqual(res_429.exception.code, "google_rate_limited")
+            finally:
+                pa.close()
+                pb.close()
+                brk.close()
+                job.revoke()
+
+    def test_r2_unmapped_upstream_canary_port_scrub_and_rejected_model_cleanup(self):
+        from contextlib import nullcontext
+        from oc_google.live_acp_client import AcpModelRejectedError, AcpUpstreamError
+        from oc_google.mcp_bridge import VirtualMcpBridgeServer
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root.chmod(0o700)
+        snap = sa.GoogleProfileSnapshot(
+            label="personal",
+            generation="g" * 32,
+            build_digest=sa.pinned_build_digest(),
+            models=("gemini-2.5-pro", "gemini-2.5-flash"),
+            profile_dir=root,
+            account_hold_key="a" * 64,
+        )
+        conn = sa._GoogleSlotConnection(
+            snap,
+            status_checker=lambda _l: sa._SnapshotRegStatus(snap.generation, _reg.Phase.COLD_RETIREMENT_OBSERVED, snap.build_digest),
+        )
+
+        def _make_broker(name: str, factory):
+            slot_dir = root / name
+            slot_dir.mkdir(mode=0o700)
+            job = sa._SessionJob(slot_dir, f"inc_{name}")
+            job.prepare(config_payload=None)
+            job.activate()
+            self.addCleanup(job.revoke)
+            brk = sa.GoogleTextSessionBroker(
+                snapshot=snap,
+                runner_factory=factory,
+                socket_path=job.provider_socket,
+                relay_proof=job.relay_proof,
+                worker_token="tok-1",
+                lease=job.lease,
+                connection=conn,
+                binding=snap,
+                models=snap.models,
+                profile_label="personal",
+                expected_port=8401,
+            )
+            self.addCleanup(brk.close)
+            return brk
+
+        def _post(brk, body: dict) -> bytes:
+            pa, pb = socket.socketpair()
+            raw = self._post_bytes(body)
+            try:
+                with patch.object(brk, "_read_peer_request", return_value=raw):
+                    brk._handle_peer(pa)
+                return pb.recv(16384)
+            finally:
+                pa.close()
+                pb.close()
+
+        # 1. P1-2 (text-only + tool turns): unmapped AcpUpstreamError scrubs mcp_port AND triggers canary fault!
+        secret_canary = b"CANARY-TOKEN-XYZ-99999"
+        mcp_port_val = 43219
+
+        class _PortAndCanaryRunner:
+            def __init__(self, err_factory):
+                self._err_factory = err_factory
+                self.closed = 0
+
+            def canaries(self):
+                return (secret_canary,)
+
+            def mcp_port(self):
+                return mcp_port_val
+
+            def new_session(self, *, deadline, tools=()):
+                return "sess-p12"
+
+            def run_turn(self, **_kw):
+                raise self._err_factory()
+
+            def start_tool_turn(self, **_kw):
+                raise self._err_factory()
+
+            def set_step_turn(self, *_a, **_kw):
+                pass
+
+            def revoke_mcp_session(self):
+                pass
+
+            def close(self):
+                self.closed += 1
+
+        # Text-only: mcp_port scrubbed
+        brk_tp = _make_broker(
+            "tp", lambda _s: _PortAndCanaryRunner(lambda: AcpUpstreamError(f"http://127.0.0.1:{mcp_port_val}/mcp err"))
+        )
+        rep_tp = _post(brk_tp, {"model": "gemini-2.5-pro", "input": [{"role": "user", "content": "hi"}]})
+        self.assertIn(b"google_turn_failed", rep_tp)
+        self.assertNotIn(str(mcp_port_val).encode("ascii"), rep_tp)
+
+        # Text-only: secret canary closes slot without echoing canary!
+        brk_tc = _make_broker(
+            "tc", lambda _s: _PortAndCanaryRunner(lambda: AcpUpstreamError(f"leaked {secret_canary.decode()}"))
+        )
+        rep_tc = _post(brk_tc, {"model": "gemini-2.5-pro", "input": [{"role": "user", "content": "hi"}]})
+        self.assertIn(b"slot_closed", rep_tc)
+        self.assertNotIn(secret_canary, rep_tc)
+        self.assertTrue(brk_tc._slot_closed)
+
+        tool_def = [{"type": "function", "name": "read_file", "description": "d", "parameters": {"type": "object"}}]
+        # Tool turn: mcp_port scrubbed
+        brk_mp = _make_broker(
+            "mp", lambda _s: _PortAndCanaryRunner(lambda: AcpUpstreamError(f"http://127.0.0.1:{mcp_port_val}/mcp boom"))
+        )
+        rep_mp = _post(brk_mp, {"model": "gemini-2.5-pro", "tools": tool_def, "input": [{"role": "user", "content": "hi"}]})
+        self.assertIn(b"google_turn_failed", rep_mp)
+        self.assertNotIn(str(mcp_port_val).encode("ascii"), rep_mp)
+
+        # Tool turn: secret canary closes slot without echoing canary!
+        brk_mc = _make_broker(
+            "mc", lambda _s: _PortAndCanaryRunner(lambda: AcpUpstreamError(f"leaked {secret_canary.decode()}"))
+        )
+        rep_mc = _post(brk_mc, {"model": "gemini-2.5-pro", "tools": tool_def, "input": [{"role": "user", "content": "hi"}]})
+        self.assertIn(b"slot_closed", rep_mc)
+        self.assertNotIn(secret_canary, rep_mc)
+        self.assertTrue(brk_mc._slot_closed)
+
+        # 2. Security P2-1 + General P2-1: start_tool_turn on real _LiveAgyProcessRunner + VirtualMcpBridgeServer
+        #    rejecting model leaves MCP bridge revoked (tool call refused!), _on_tool_call_cb None, _main_session_id None,
+        #    keeps runner alive, and next turn on working model sends the WHOLE conversation!
+        bridge_sock = root / "mcp.sock"
+        bridge = VirtualMcpBridgeServer(
+            sock_path=bridge_sock,
+            on_tool_call=lambda _p: None,
+            on_fault=lambda _f: None,
+            canary_fn=lambda: (),
+            peer_admitter=lambda _conn, **_kw: nullcontext(SimpleNamespace(active=lambda: True)),
+        )
+        bridge.bind_cgroup(b"/test")
+        self.addCleanup(bridge.close)
+
+        live_runner = object.__new__(sa._LiveAgyProcessRunner)
+        live_runner._closed = False
+        live_runner._root = None
+        live_runner._service_cm = None
+        live_runner._service = None
+        live_runner._mcp_port = 41234
+        live_runner._mcp_bridge = bridge
+        live_runner._gate = Mock(canaries=Mock(return_value=()))
+        live_runner._forwarder = Mock()
+        live_runner._tool_call_lock = sa.threading.Lock()
+        live_runner._on_tool_call_cb = None
+        live_runner._active_model = None
+        seen_prompts: list[str] = []
+        seen_sessions: list[str] = []
+        sess_counter = [0]
+        captured_tokens: list[str] = []
+
+        def _fake_new_session(*, deadline, mcp_url=None, mcp_token=None, mcp_max_output_bytes=None):
+            del deadline, mcp_url, mcp_max_output_bytes
+            sess_counter[0] += 1
+            sid = f"sid-{sess_counter[0]}"
+            seen_sessions.append(sid)
+            if mcp_token:
+                captured_tokens.append(mcp_token)
+            return sid
+
+        def _fake_set_model(sid, model, *, deadline):
+            del sid, deadline
+            if model == "gemini-2.5-flash":
+                raise AcpModelRejectedError("model rejected")
+
+        live_runner._client = Mock(
+            new_session=Mock(side_effect=_fake_new_session),
+            set_model=Mock(side_effect=_fake_set_model),
+            allocate_request_id=Mock(return_value=7),
+        )
+
+        # Also cover start_prompt exception clearing _on_tool_call_cb = None on _LiveAgyProcessRunner.start_tool_turn.
+        live_runner._client.start_prompt = Mock(side_effect=RuntimeError("prompt fail"))
+        with (
+            patch.object(sa, "AcpTurnDriver", return_value=Mock(stop=Mock(), join=Mock())),
+            self.assertRaisesRegex(RuntimeError, "prompt fail"),
+        ):
+            live_runner.start_tool_turn(
+                session_id="s-err",
+                model="gemini-2.5-pro",
+                prompt_text="hi",
+                deadline=time.monotonic() + 5.0,
+                permit=sa.TurnPermit(expected_model="gemini-2.5-pro"),
+                claim_budget=lambda *_a, **_kw: None,
+                settle_fn=lambda *_a, **_kw: None,
+                arm_fn=lambda *_a, **_kw: None,
+                on_driver_ready=lambda _d: None,
+                on_tool_call=lambda _p: None,
+                on_complete=lambda _t: None,
+                on_fault=lambda _e: None,
+                on_before_resource_deny=lambda: None,
+            )
+        self.assertIsNone(live_runner._on_tool_call_cb)
+
+        def _fake_start_prompt(sid, prompt_text, *, deadline, req_id):
+            del sid, deadline, req_id
+            seen_prompts.append(prompt_text)
+
+        live_runner._client.start_prompt = Mock(side_effect=_fake_start_prompt)
+
+        brk_p21 = _make_broker("p21", lambda _s: live_runner)
+        prior_hist = [
+            {"role": "user", "content": "EARLIER_USER_MSG"},
+            {"role": "assistant", "content": "EARLIER_ASST_MSG"},
+            {"role": "user", "content": "NEW_TOOL_TURN"},
+        ]
+        rep_rej = _post(brk_p21, {"model": "gemini-2.5-flash", "tools": tool_def, "input": prior_hist})
+        self.assertIn(b"google_model_unavailable", rep_rej)
+        self.assertIs(brk_p21._runner, live_runner)
+        self.assertFalse(live_runner._closed)
+        self.assertIsNone(live_runner._on_tool_call_cb)
+        self.assertIsNone(brk_p21._main_session_id)
+        self.assertIsNone(brk_p21._committed_fingerprint)
+        # Tool call against the revoked MCP bridge MUST be refused (401 / revoked)!
+        self.assertEqual(len(captured_tokens), 1)
+        rejected_tok = captured_tokens[0]
+        mcp_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_file", "arguments": {}}}).encode()
+        mcp_req = (
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer {rejected_tok}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(mcp_body)}\r\nConnection: close\r\n\r\n"
+        ).encode() + mcp_body
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as ms:
+            ms.settimeout(3.0)
+            ms.connect(str(bridge_sock))
+            ms.sendall(mcp_req)
+            mcp_resp = ms.recv(4096)
+        self.assertTrue(mcp_resp.startswith(b"HTTP/1.1 401") or b"403" in mcp_resp[:20], f"Unexpected MCP reply: {mcp_resp!r}")
+
+        # Next turn on working model opens a fresh session and sends the WHOLE conversation!
+        def _fake_complete_prompt(sid, prompt_text, *, deadline, req_id):
+            del sid, deadline, req_id
+            seen_prompts.append(prompt_text)
+            ot_now = brk_p21._open_turn
+            assert ot_now is not None
+            ot_now.sse_receipt = sa.InferenceForwardReceipt(200, b"", True, "STOP", 10, 5, 0, 15, False)
+            ot_now.event_queue.put(("complete", "tool-turn-ok"))
+
+        live_runner._client.start_prompt = Mock(side_effect=_fake_complete_prompt)
+        with patch.object(sa, "AcpTurnDriver", return_value=Mock(stop=Mock(), join=Mock(), request_cancel=Mock(return_value=True))):
+            rep_ok = _post(brk_p21, {"model": "gemini-2.5-pro", "tools": tool_def, "input": prior_hist})
+        self.assertIn(b"HTTP/1.1 200 OK", rep_ok)
+        self.assertIn(b"tool-turn-ok", rep_ok)
+        self.assertEqual(len(seen_sessions), 2)
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertIn("EARLIER_USER_MSG", seen_prompts[0])
+        self.assertIn("EARLIER_ASST_MSG", seen_prompts[0])
+        self.assertIn("NEW_TOOL_TURN", seen_prompts[0])
+
+        # 3. General P2-1 (text-only fresh-session AcpModelRejectedError): stale _committed_fingerprint is cleared!
+        txt_prompts: list[str] = []
+        txt_sessions: list[str] = []
+
+        class _TextRolloverRunner:
+            def __init__(self):
+                self.n = 0
+                self.closed = 0
+
+            def new_session(self, *, deadline, tools=()):
+                del deadline, tools
+                self.n += 1
+                sid = f"ts-{self.n}"
+                txt_sessions.append(sid)
+                return sid
+
+            def run_turn(self, *, session_id, model, prompt_text, deadline, cancel_event, claim_budget, on_receipt=None, max_output_tokens=65535):
+                del session_id, deadline, cancel_event, max_output_tokens
+                if model == "gemini-2.5-flash":
+                    raise AcpModelRejectedError("flash rejected")
+                txt_prompts.append(prompt_text)
+                claim_budget(100, lambda: None)
+                rec = sa.InferenceForwardReceipt(200, b"", True, "STOP", 10, 5, 0, 15, False)
+                if on_receipt:
+                    on_receipt(rec)
+                return sa.LiveAcpTurnResult(text=f"reply-{len(txt_prompts)}", receipt=rec)
+
+            def close(self):
+                self.closed += 1
+
+        txt_runner = _TextRolloverRunner()
+        brk_txt = _make_broker("txtp21", lambda _s: txt_runner)
+        # Turn 1 commits history on ts-1.
+        r1 = _post(brk_txt, {"model": "gemini-2.5-pro", "input": [{"role": "user", "content": "TURN_ONE"}]})
+        self.assertIn(b"HTTP/1.1 200 OK", r1)
+        self.assertIsNotNone(brk_txt._committed_fingerprint)
+        # Force wire-budget rollover (reuse=False) on Turn 2 with rejected model!
+        brk_txt._committed_prompt_bytes = 500_000
+        hist2 = [
+            {"role": "user", "content": "TURN_ONE"},
+            {"role": "assistant", "content": "reply-1"},
+            {"role": "user", "content": "TURN_TWO"},
+        ]
+        r2 = _post(brk_txt, {"model": "gemini-2.5-flash", "input": hist2})
+        self.assertIn(b"google_model_unavailable", r2)
+        self.assertEqual(txt_runner.closed, 0)
+        self.assertIsNone(brk_txt._main_session_id)
+        self.assertIsNone(brk_txt._committed_fingerprint)
+        # Turn 3 on working model MUST open a fresh session and send the WHOLE conversation (including TURN_ONE)!
+        r3 = _post(brk_txt, {"model": "gemini-2.5-pro", "input": hist2})
+        self.assertIn(b"HTTP/1.1 200 OK", r3)
+        self.assertEqual(len(txt_sessions), 3)
+        self.assertIn("TURN_ONE", txt_prompts[-1])
+        self.assertIn("reply-1", txt_prompts[-1])
+        self.assertIn("TURN_TWO", txt_prompts[-1])
+        # Turn 4 with reuse=True hitting AcpModelRejectedError preserves the committed ts-3 session!
+        hist4 = hist2 + [
+            {"role": "assistant", "content": "reply-2"},
+            {"role": "user", "content": "TURN_FOUR"},
+        ]
+        r4 = _post(brk_txt, {"model": "gemini-2.5-flash", "input": hist4})
+        self.assertIn(b"google_model_unavailable", r4)
+        self.assertEqual(brk_txt._main_session_id, "ts-3")
+
+
 if __name__ == "__main__":
     unittest.main()

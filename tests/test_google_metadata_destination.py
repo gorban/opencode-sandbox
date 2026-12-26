@@ -1194,6 +1194,37 @@ class InferenceSseDestinationCoverageTests(unittest.TestCase):
         self.assertTrue(rec_big.complete_200_sse)
         self.assertEqual(rec_big.thought_signatures, (big_sig,))
 
+        # Non-200 closed upstream error.status parsing (<= 4096 bytes, strict JSON, zero error.message leakage).
+        for http_code, err_status in (
+            (403, "PERMISSION_DENIED"),
+            (404, "NOT_FOUND"),
+            (429, "RESOURCE_EXHAUSTED"),
+            (400, "INVALID_ARGUMENT"),
+        ):
+            raw_err = json.dumps({
+                "error": {"code": http_code, "message": "SENSITIVE_UPSTREAM_MSG_DO_NOT_LEAK", "status": err_status}
+            }).encode("utf-8")
+            rec_err = destination.parse_inference_sse_receipt(http_code, raw_err)
+            self.assertEqual(rec_err.status, http_code)
+            self.assertEqual(rec_err.upstream_error_status, err_status)
+            self.assertNotIn("SENSITIVE_UPSTREAM_MSG", repr(rec_err))
+
+        for bad_err_body in (
+            b"",
+            b"not json",
+            b'{"error":{"status":"INTERNAL"}}',
+            b'{"error":{"status":123}}',
+            b'{"error":"string"}',
+            b'["array"]',
+            b'{"error":{"status":"NOT_FOUND","status":"NOT_FOUND"}}',
+            b'{"error":{"status":"NOT_FOUND","x":NaN}}',
+            b'{"error":{"status":"NOT_FOUND","pad":"' + (b"a" * 5000) + b'"}}',
+            b"\xff\xfe",
+        ):
+            rec_bad_err = destination.parse_inference_sse_receipt(400, bad_err_body)
+            self.assertIsNone(rec_bad_err.upstream_error_status)
+        self.assertIsNone(destination._extract_upstream_error_status("not-bytes"))  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,12 +24,15 @@ from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldLockBusyE
 from .auth_offer import CallbackDiagnostic
 from .workstation_io import terminal
 from .metadata_destination import MetadataRoute, exchange
-from .metadata_workflow import CallbackWorkflowError, MetadataRuntime, enroll_metadata, reopen_metadata
+from .metadata_workflow import (
+    CallbackWorkflowError, MetadataRuntime, enroll_metadata, refresh_metadata, reopen_metadata,
+)
 from .native_artifacts import pinned_build_digest, scan_verified_builds, stage_standalone, verify_standalone_source
 from .native_namespace import BROWSER_MOUNT_TARGET, public_certificate
 from .native_service import NativeRetirementUnconfirmed, retain_cleanup_failure
 from .registration import (
-    Phase, RegistrationBusy, RegistrationJournal, RegistrationUnavailable, _absent, _DIRECTORY, _write_private,
+    AccountSessionBusy, Phase, RegistrationBusy, RegistrationJournal, RegistrationUnavailable,
+    _absent, _DIRECTORY, _write_private, google_account_session_lock,
 )
 from .token_diagnostic import (
     CurrentTierDetail, LoadBodyReason, OriginalProjectDetail, PostTokenDiagnostic, PostTokenStage, TokenDiagnostic,
@@ -47,6 +50,7 @@ _TIOCGDEV = 0x80045432
 _TIOCGPTN = 0x80045430
 _SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP, signal.SIGCONT,
             signal.SIGTTIN, signal.SIGTTOU)
+_INVALID_LABEL_MSG = "Invalid Google registration label."
 _CONSENT = (
     "Sign in to Google Antigravity using a personal account on this workstation.\n"
     "The Google grant includes these scopes:\n"
@@ -595,7 +599,7 @@ def _prepare_runtime(custody, source):
 def _connect_metadata_for(label):
     """Complete attended metadata enrollment and return only private catalog data."""
     if not is_valid_instance_label(label):
-        raise ConnectError("Invalid Google registration label.")
+        raise ConnectError(_INVALID_LABEL_MSG)
     config, _ = load_managed_provider_config_with_digest()
     spec = config.get("google", label) if config is not None else None
     if spec is None or not spec.enabled or spec.auth_mode != "subscription" or spec.cli_path is not None:
@@ -642,6 +646,144 @@ def _connect_metadata_for(label):
 def connect_for(label):
     """Run the exact public command only on an attended workstation."""
     _connect_metadata_for(label)
+    return 0
+
+
+def _format_refresh_prompt(label: str, current_models: tuple[str, ...]) -> str:
+    models_text = ", ".join(current_models) if current_models else "none"
+    return (
+        f"Refresh Google model catalog for registration: {label}\n"
+        f"  Current stored models: {models_text}\n"
+        "  Metadata-only endpoints: OAuth token refresh, userinfo, loadCodeAssist, fetchAvailableModels.\n"
+        "  Zero browser OAuth sign-in, zero prompts, zero model inference.\n"
+        f"Refresh model catalog for Google registration {label}? [y/N] "
+    )
+
+
+def _check_refresh_account_not_held(label: str, account_hold_key: str) -> None:
+    try:
+        insp = _make_google_hold_store().inspect_account(account_hold_key)
+    except OrdinaryHoldError as exc:
+        raise ConnectError(
+            f"Google account hold state for '{label}' is busy or unavailable ({exc})."
+        ) from None
+    if insp.held:
+        raise ConnectError(
+            f"Google account for '{label}' is held ({insp.reason}); "
+            f"recover the hold before refreshing: oc-sandbox google recover-hold {label}"
+        )
+
+
+def _validate_refresh_preflight(label: str):
+    if not is_valid_instance_label(label):
+        raise ConnectError(_INVALID_LABEL_MSG)
+    config, _ = load_managed_provider_config_with_digest()
+    spec = config.get("google", label) if config is not None else None
+    if spec is None or not spec.enabled or spec.auth_mode != "subscription" or spec.cli_path is not None:
+        raise ConnectError(
+            f"Enable the Google subscription registration without a CLI override in ~/.config/oc-sandbox/providers.toml:\n"
+            f"  [providers.google.{label}]\n"
+            f"  enabled = true\n"
+            f'  auth_mode = "subscription"'
+        )
+    journal = RegistrationJournal(label)
+    st = journal.status()
+    if st is None:
+        raise ConnectError(f"Google registration '{label}' is not connected. Run: oc-sandbox google connect {label}")
+    if st.phase is not Phase.COLD_RETIREMENT_OBSERVED:
+        raise ConnectError(
+            f"Google registration '{label}' is incomplete (phase: {st.phase.value}). "
+            f"Run: oc-sandbox google disconnect {label}"
+        )
+    if not st.account_hold_key:
+        raise ConnectError(
+            f"Google registration '{label}' is missing its shared account hold key. "
+            f"Run: oc-sandbox google disconnect {label} && oc-sandbox google connect {label}"
+        )
+    expected_digest = pinned_build_digest()
+    if st.build_digest != expected_digest:
+        raise ConnectError(
+            f"Google registration '{label}' build digest does not match pinned artifacts. "
+            f"Run: oc-sandbox google disconnect {label} && oc-sandbox google connect {label}"
+        )
+    _check_refresh_account_not_held(label, st.account_hold_key)
+    return journal, st, expected_digest
+
+
+def _reverify_refresh_under_lock(label: str, journal: RegistrationJournal, st, expected_digest: str):
+    locked_st = journal.status()
+    if (
+        locked_st is None
+        or locked_st.phase is not Phase.COLD_RETIREMENT_OBSERVED
+        or locked_st.registration_id != st.registration_id
+        or locked_st.generation != st.generation
+        or locked_st.account_hold_key != st.account_hold_key
+        or locked_st.build_digest != expected_digest
+    ):
+        raise ConnectError(f"Google registration '{label}' changed before catalog refresh; retry refresh.")
+    _check_refresh_account_not_held(label, st.account_hold_key)
+    return journal.read_historical_catalog(
+        expected_build_digest=expected_digest, deadline=time.monotonic() + 2.0
+    )
+
+
+def _run_locked_refresh(label: str, owner, parent, journal, st, current_catalog):
+    post_diagnostic = PostTokenDiagnostic()
+    token_diagnostic = TokenDiagnostic()
+    try:
+        with ExitStack() as cold_root:
+            with _artifacts() as source:
+                verify_standalone_source(source)
+                if not owner.confirm_prompt(_format_refresh_prompt(label, current_catalog.models)):
+                    raise ConnectError("Google catalog refresh cancelled.")
+                cold = _prepare_runtime(
+                    cold_root.enter_context(_private_runtime(parent, label, True, owner)), source
+                )
+            with owner.fence:
+                owner.deadline = min(owner.deadline, time.monotonic() + 18)
+            return refresh_metadata(
+                journal,
+                cold,
+                runtime_scope=cold_root.pop_all(),
+                destination=exchange,
+                authorized=owner.authorized,
+                fence=owner.fence,
+                post_diagnostic=post_diagnostic,
+                expected_account_hold_key=st.account_hold_key,
+                expected_generation=st.generation,
+                expected_registration_id=st.registration_id,
+            )
+    except (OSError, ValueError, RuntimeError) as error:
+        try:
+            _write_enrollment_detail(owner, error, token_diagnostic, post_diagnostic)
+        finally:
+            post_diagnostic.clear()
+        raise
+
+
+def _refresh_metadata_for(label: str):
+    """Run attended metadata-only catalog refresh for an existing terminal Google registration."""
+    journal, st, expected_digest = _validate_refresh_preflight(label)
+    parent = scratch_parent()
+    with _attended_owner() as owner:
+        _preflight(parent)
+        try:
+            with google_account_session_lock(st.account_hold_key, shared=False):
+                current_catalog = _reverify_refresh_under_lock(label, journal, st, expected_digest)
+                catalog = _run_locked_refresh(label, owner, parent, journal, st, current_catalog)
+        except AccountSessionBusy as exc:
+            raise ConnectError(str(exc)) from None
+        with owner.fence:
+            count = len(catalog.models) if catalog is not None else 0
+            owner.write_once(
+                f"Refreshed Google registration {label} model catalog ({count} eligible Gemini model(s)).\n"
+            )
+    return catalog
+
+
+def refresh_for(label: str) -> int:
+    """Run attended metadata-only model catalog refresh for an existing Google registration."""
+    _refresh_metadata_for(label)
     return 0
 
 
@@ -720,7 +862,13 @@ def _format_ready_line(journal: RegistrationJournal, st, expected_digest: str) -
         return "inspection", f"{st.label}: needs inspection"
     safe_models = [m for m in catalog.models if is_valid_model_slug(m)]
     models_text = ", ".join(safe_models) if safe_models else "none"
-    return "ready", f"{st.label}: ready ({st.phase.value}; models: {models_text})"
+    notes: list[str] = []
+    if catalog.version == 2:
+        notes.append(f"legacy 1-model receipt; run 'oc-sandbox google refresh {st.label}' to discover all models")
+    if catalog.truncated:
+        notes.append("truncated to 64 models")
+    suffix = f" ({'; '.join(notes)})" if notes else ""
+    return "ready", f"{st.label}: ready ({st.phase.value}; models: {models_text}{suffix})"
 
 
 def _classify_label(label: str, expected_digest: str):
@@ -902,20 +1050,28 @@ def _format_disconnect_prompt(summary) -> str:
 def disconnect_for(label: str, *, runtime_parent=None, _hook=None) -> int:
     """Attended, crash-safe, profile-first local removal of one Google registration."""
     if not is_valid_instance_label(label):
-        raise ConnectError("Invalid Google registration label.")
+        raise ConnectError(_INVALID_LABEL_MSG)
     rt_parent = runtime_parent if runtime_parent is not None else scratch_parent()
     journal = RegistrationJournal(label)
-    with (
-        _attended_owner() as owner,
-        journal.prepare_disconnect(check_unit_inactive=_check_unit_inactive, runtime_parent=rt_parent) as plan,
-    ):
-        if not owner.confirm_prompt(_format_disconnect_prompt(plan.summary)):
-            return 1
-        if plan.execute(_hook=_hook):
-            owner.write_once(
-                f"Removed local Google registration {plan.summary.label}. "
-                "Local delete only: also revoke access in your Google account settings.\n"
-            )
+    with _attended_owner() as owner, ExitStack() as lock_stack:
+        hold_key = journal.peek_disconnect_hold_key()
+        if hold_key is not None:
+            try:
+                lock_stack.enter_context(google_account_session_lock(hold_key, shared=False))
+            except AccountSessionBusy as exc:
+                raise ConnectError(str(exc)) from None
+        with journal.prepare_disconnect(
+            check_unit_inactive=_check_unit_inactive,
+            runtime_parent=rt_parent,
+            expected_account_hold_key=hold_key,
+        ) as plan:
+            if not owner.confirm_prompt(_format_disconnect_prompt(plan.summary)):
+                return 1
+            if plan.execute(_hook=_hook):
+                owner.write_once(
+                    f"Removed local Google registration {plan.summary.label}. "
+                    "Local delete only: also revoke access in your Google account settings.\n"
+                )
     return 0
 
 

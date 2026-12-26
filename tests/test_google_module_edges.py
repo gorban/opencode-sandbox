@@ -599,5 +599,187 @@ class EnrollmentSessionEdgeTests(unittest.TestCase):
             enrollment_session._check_owner(profile, time.monotonic() + 5, False, lambda: next(answers))
 
 
+class ColdCatalogMultiModelTests(unittest.TestCase):
+    """Comprehensive tests for multi-model Gemini discovery, bounded JSON relaxation, and cap."""
+
+    @staticmethod
+    def _model_entry(model_id: str, **overrides) -> dict:
+        entry = {
+            "displayName": f"Display {model_id}",
+            "model": model_id,
+            "modelProvider": "MODEL_PROVIDER_GOOGLE",
+            "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+            "maxTokens": 1_048_576,
+            "maxOutputTokens": 65_536,
+        }
+        entry.update(overrides)
+        return entry
+
+    def _run_verify(self, payload: dict) -> VerifiedColdCatalog:
+        from oc_google.account_binding import MetadataOperation
+
+        raw = json.dumps(payload).encode("utf-8")
+        proof = SubjectProof(b"\x01" * 32, b"tok", operations=frozenset({MetadataOperation.FETCH_AVAILABLE_MODELS}))
+        load_reply = SimpleNamespace(body=b'{"cloudaicompanionProject":"p"}')
+        with patch("oc_google.cold_catalog._exchange_observed", return_value=(raw, None)):
+            return verify_cold_catalog(
+                proof=proof,
+                load_reply=load_reply,
+                authorization=b"Bearer tok",
+                body=b'{"project":"p"}',
+                deadline=time.monotonic() + 10.0,
+                spend=lambda op, send: send(),
+                destination=Mock(),
+            )
+
+    def test_multi_model_ordering_filtering_capabilities_and_zero_display_name(self):
+        payload = {
+            "defaultAgentModelId": "gemini-2.5-pro",
+            "agentModelSorts": [
+                {
+                    "displayName": "Recommended",
+                    "groups": [
+                        {"displayName": "Primary", "modelIds": ["gemini-2.5-flash", "gemini-2.5-pro"]},
+                    ],
+                    "extraSortMeta": {"tier": 1, "tags": ["a", "b"]},
+                }
+            ],
+            "models": {
+                "gemini-2.5-pro": self._model_entry(
+                    "gemini-2.5-pro",
+                    maxTokens=2_000_000,
+                    maxOutputTokens=65_536,
+                    extraField={"nested": [1, True, None, "ok"]},
+                ),
+                "gemini-2.5-flash": self._model_entry(
+                    "gemini-2.5-flash",
+                    maxTokens=1_000_000,
+                    maxOutputTokens=8_192,
+                    supportsTools=False,
+                ),
+                "gemini-2.5-lite": self._model_entry(
+                    "gemini-2.5-lite",
+                    maxTokens=131_072,
+                    maxOutputTokens=4_096,
+                    supportsFunctionCalling=False,
+                ),
+                "gemini-internal": self._model_entry("gemini-internal", isInternal=True),
+                "gemini-deprecated": self._model_entry("gemini-deprecated", deprecated=True),
+                "gemini-no-text": self._model_entry("gemini-no-text", supportsText=False),
+                "claude-sonnet": self._model_entry(
+                    "claude-sonnet",
+                    modelProvider="MODEL_PROVIDER_ANTHROPIC",
+                    apiProvider="API_PROVIDER_ANTHROPIC",
+                ),
+            },
+            "futureTopField": {"note": "allowed-within-bounds"},
+        }
+        verified = self._run_verify(payload)
+        self.assertEqual(
+            verified.gemini_models,
+            ("gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-lite"),
+        )
+        self.assertFalse(verified.truncated)
+        specs = {s.id: s for s in verified.model_specs}
+        self.assertTrue(specs["gemini-2.5-pro"].tools)
+        self.assertEqual(specs["gemini-2.5-pro"].context_limit, 2_000_000)
+        self.assertEqual(specs["gemini-2.5-pro"].output_limit, 65_535)
+        self.assertFalse(specs["gemini-2.5-flash"].tools)
+        self.assertEqual(specs["gemini-2.5-flash"].output_limit, 8_192)
+        self.assertFalse(specs["gemini-2.5-lite"].tools)
+        self.assertEqual(specs["gemini-2.5-lite"].output_limit, 4_096)
+        for spec in verified.model_specs:
+            rec = spec.to_record_dict()
+            self.assertEqual(set(rec), {"id", "tools", "context_limit", "output_limit"})
+            self.assertNotIn("Display", json.dumps(rec))
+
+    def test_cap_at_64_models_sets_truncated_and_empty_catalog_allowed(self):
+        models = {
+            f"gemini-model-{i:02d}": self._model_entry(f"gemini-model-{i:02d}")
+            for i in range(70)
+        }
+        payload = {
+            "defaultAgentModelId": "gemini-model-69",
+            "agentModelSorts": [],
+            "models": models,
+        }
+        verified = self._run_verify(payload)
+        self.assertTrue(verified.truncated)
+        self.assertEqual(len(verified.gemini_models), 64)
+        self.assertEqual(verified.gemini_models[0], "gemini-model-69")
+        self.assertEqual(len(verified.model_specs), 64)
+
+        empty_payload = {
+            "defaultAgentModelId": "claude-only",
+            "agentModelSorts": [],
+            "models": {
+                "claude-only": self._model_entry(
+                    "claude-only",
+                    modelProvider="MODEL_PROVIDER_ANTHROPIC",
+                    apiProvider="API_PROVIDER_ANTHROPIC",
+                )
+            },
+        }
+        empty_verified = self._run_verify(empty_payload)
+        self.assertEqual(empty_verified.gemini_models, ())
+        self.assertEqual(empty_verified.model_specs, ())
+        self.assertFalse(empty_verified.truncated)
+
+    def test_bounded_json_relaxation_rejects_excessive_depth_keys_lists_strings_and_bad_bools(self):
+        from oc_google.cold_catalog import _check_json_structure
+        from oc_google.enrollment import EnrollmentMetadataError
+
+        self.assertFalse(_check_json_structure({"a": 1}, depth=9))
+        self.assertFalse(_check_json_structure("a" * 1025))
+        self.assertFalse(_check_json_structure("bad\ud800surr"))
+        self.assertTrue(_check_json_structure(list(range(128))))
+        self.assertFalse(_check_json_structure(list(range(129))))
+        self.assertFalse(_check_json_structure({"bad\ud800k": 1}))
+        self.assertFalse(_check_json_structure({"k" * 129: 1}))
+        self.assertFalse(_check_json_structure({f"k{i}": i for i in range(33)}, depth=2))
+        self.assertFalse(_check_json_structure(object()))
+
+        # > 32 keys in nested object inside a model entry rejected (P3-1).
+        nested_wide = self._model_entry("gemini-2.5-pro", extraMeta={f"k{i}": i for i in range(33)})
+        with self.assertRaises(EnrollmentMetadataError):
+            self._run_verify({
+                "defaultAgentModelId": "gemini-2.5-pro",
+                "agentModelSorts": [],
+                "models": {"gemini-2.5-pro": nested_wide},
+            })
+
+        # 65..128 models listed in a single agentModelSorts group accepted (aligned _MAX_LIST_ITEMS = 128).
+        many_models = {f"gemini-m-{i:03d}": self._model_entry(f"gemini-m-{i:03d}") for i in range(70)}
+        verified_70 = self._run_verify({
+            "defaultAgentModelId": "gemini-m-000",
+            "agentModelSorts": [{
+                "displayName": "All",
+                "groups": [{"displayName": "Bulk", "modelIds": sorted(many_models)}],
+            }],
+            "models": many_models,
+        })
+        self.assertTrue(verified_70.truncated)
+        self.assertEqual(len(verified_70.gemini_models), 64)
+
+        # > 32 keys in model dict rejected.
+        too_many_keys = self._model_entry("gemini-2.5-pro")
+        for i in range(30):
+            too_many_keys[f"k{i}"] = i
+        with self.assertRaises(EnrollmentMetadataError):
+            self._run_verify({
+                "defaultAgentModelId": "gemini-2.5-pro",
+                "agentModelSorts": [],
+                "models": {"gemini-2.5-pro": too_many_keys},
+            })
+
+        # Non-bool capability flag rejected.
+        with self.assertRaisesRegex(EnrollmentMetadataError, "boolean capability"):
+            self._run_verify({
+                "defaultAgentModelId": "gemini-2.5-pro",
+                "agentModelSorts": [],
+                "models": {"gemini-2.5-pro": self._model_entry("gemini-2.5-pro", supportsTools="yes")},
+            })
+
+
 if __name__ == "__main__":
     unittest.main()

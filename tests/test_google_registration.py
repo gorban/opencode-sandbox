@@ -546,7 +546,12 @@ class RegistrationTests(unittest.TestCase):
                 stack.enter_context(patch.object(registration.os, operation,
                                                  side_effect=AssertionError("historical read attempted a write")))
             receipt = self.historical_catalog()
-        self.assertEqual(asdict(receipt), {"models": (_FLASH,)})
+        self.assertEqual(receipt.models, (_FLASH,))
+        self.assertEqual(receipt.version, 2)
+        self.assertEqual(
+            set(asdict(receipt)),
+            {"models", "model_specs", "version", "truncated", "acp_intersected", "observed_at_unix", "refresh_count"},
+        )
         self.assertEqual(opened, ["registration.lock", "registration.json"])
         for fd in pins:
             with self.assertRaises(OSError):
@@ -1790,6 +1795,436 @@ class DisconnectAndInventoryEdgeTests(unittest.TestCase):
                 self.assertRaisesRegex(AccountBindingError, "shared account hold key does not match"),
             ):
                 profile.bind_subject("bearer", b"{}", authorized=lambda: True)
+
+
+class MultiModelRegistrationTests(RegistrationTests):
+    """Tests for v3 multi-model receipts, crash custody, refresh, and account session locks."""
+
+    def test_v3_codec_acp_intersection_and_lingering_custody_fail_closed(self):
+        from oc_google.cold_catalog import CatalogModelSpec
+        from oc_google.enrollment_session import ColdMetadataObservation
+        from oc_google.registration import _build_v3_catalog_meta, _catalog_from_record, _decode, _encode
+
+        # Seed a v2 terminal receipt and confirm v2 compatibility.
+        self.seed_historical_receipt()
+        cat_v2 = self.historical_catalog()
+        self.assertEqual(cat_v2.version, 2)
+        self.assertEqual(cat_v2.models, (_FLASH,))
+        self.assertEqual(cat_v2.resolved_specs(), (CatalogModelSpec(id=_FLASH),))
+
+        # Legacy v2 registration WITH cold-custody.json and cold-invocation.json (as left by real v2 connect)
+        # MUST remain readable by status(), read_historical_catalog(), and begin_catalog_refresh() (P1-1)!
+        legacy_raw = json.loads(self.receipt.read_bytes())
+        legacy_raw["account_hold_key"] = "a" * 64
+        self.receipt.write_bytes(json.dumps(legacy_raw, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
+        self.receipt.chmod(0o600)
+        for legacy_file in ("cold-custody.json", "cold-invocation.json"):
+            lp = self.receipt.parent / legacy_file
+            lp.write_text('{"legacy":true}\n', encoding="ascii")
+            lp.chmod(0o600)
+        self.assertEqual(self.journal.status().phase, registration.Phase.COLD_RETIREMENT_OBSERVED)
+        self.assertEqual(self.historical_catalog().models, (_FLASH,))
+        self.assertTrue(self.journal.begin_catalog_refresh(BUILD).is_refresh)
+
+        # Lingering refresh-custody.json or refresh-invocation.json fails closed on v2 (and v3) with a clear hint!
+        for stray in ("refresh-custody.json", "refresh-invocation.json"):
+            stray_path = self.receipt.parent / stray
+            stray_path.write_text('{"stale":true}\n', encoding="ascii")
+            stray_path.chmod(0o600)
+            try:
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, "refresh did not finish cleanly.*google disconnect"):
+                    self.journal.status()
+                with self.assertRaises(registration.RegistrationUnavailable):
+                    self.historical_catalog()
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, "refresh did not finish cleanly.*google disconnect"):
+                    self.journal.begin_catalog_refresh(BUILD)
+            finally:
+                stray_path.unlink()
+        for legacy_file in ("cold-custody.json", "cold-invocation.json"):
+            (self.receipt.parent / legacy_file).unlink()
+
+        # _build_v3_catalog_meta intersects ACP configOptions when present and validates specs strictly.
+        specs = (
+            CatalogModelSpec(id="gemini-2.5-pro", tools=True, context_limit=1_048_576, output_limit=65_535),
+            CatalogModelSpec(id="gemini-2.5-flash", tools=False, context_limit=1_000_000, output_limit=8_192),
+        )
+        obs = ColdMetadataObservation(
+            None,
+            ("gemini-2.5-pro", "gemini-2.5-flash"),
+            object(),
+            model_specs=specs,
+            truncated=False,
+        )
+        acp = SimpleNamespace(acp_selectable_models=("gemini-2.5-flash",))
+        models, meta = _build_v3_catalog_meta(obs, acp, refresh_count=2)
+        self.assertEqual(models, ("gemini-2.5-flash",))
+        self.assertTrue(meta["acp_intersected"])
+        self.assertEqual(meta["refresh_count"], 2)
+        self.assertEqual(meta["models"][0]["tools"], False)
+        self.assertEqual(meta["models"][0]["output_limit"], 8_192)
+
+        # Fallback when model_specs is empty builds default CatalogModelSpec.
+        obs_no_specs = ColdMetadataObservation(None, ("gemini-2.5-pro",), object())
+        m_def, meta_def = _build_v3_catalog_meta(obs_no_specs, None, refresh_count=0)
+        self.assertEqual(m_def, ("gemini-2.5-pro",))
+        self.assertFalse(meta_def["acp_intersected"])
+
+        # Mismatched model_specs raises RegistrationUnavailable.
+        bad_obs = ColdMetadataObservation(
+            None, ("gemini-2.5-pro",), object(), model_specs=(CatalogModelSpec(id="gemini-other"),),
+        )
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "model specs"):
+            _build_v3_catalog_meta(bad_obs, None, refresh_count=0)
+
+        # Round-trip v3 decode & encode, plus corrupt v3 rejection.
+        from dataclasses import replace as dc_replace
+        rec = _decode(self.receipt.read_bytes())
+        v3_rec = dc_replace(
+            rec,
+            version=3,
+            historical_catalog_models=models,
+            historical_catalog_meta=meta,
+            account_hold_key="a" * 64,
+        )
+        encoded = json.dumps(_encode(v3_rec), sort_keys=True, separators=(",", ":")).encode("ascii")
+        decoded = _decode(encoded)
+        self.assertEqual(decoded.version, 3)
+        cat_v3 = _catalog_from_record(decoded)
+        self.assertEqual(cat_v3.version, 3)
+        self.assertTrue(cat_v3.acp_intersected)
+        self.assertEqual(cat_v3.refresh_count, 2)
+        self.assertEqual(cat_v3.resolved_specs()[0].tools, False)
+
+        # On v3 receipts, lingering cold-custody.json or cold-invocation.json MUST fail closed!
+        saved_v2_bytes = self.receipt.read_bytes()
+        try:
+            self.receipt.write_bytes(encoded + b"\n")
+            self.receipt.chmod(0o600)
+            for stray in ("cold-custody.json", "cold-invocation.json"):
+                stray_path = self.receipt.parent / stray
+                stray_path.write_text('{"stale":true}\n', encoding="ascii")
+                stray_path.chmod(0o600)
+                try:
+                    with self.assertRaisesRegex(registration.RegistrationUnavailable, "cold custody receipts"):
+                        self.journal.status()
+                    with self.assertRaises(registration.RegistrationUnavailable):
+                        self.historical_catalog()
+                    with self.assertRaisesRegex(registration.RegistrationUnavailable, "cold custody receipts"):
+                        self.journal.begin_catalog_refresh(BUILD)
+                finally:
+                    stray_path.unlink()
+        finally:
+            self.receipt.write_bytes(saved_v2_bytes)
+            self.receipt.chmod(0o600)
+
+        # Corrupt v3 metadata variants rejected.
+        base_v3_dict = json.loads(encoded)
+        for mutator in (
+            lambda d: d["historical_catalog_meta"].update({"extra": 1}),
+            lambda d: d["historical_catalog_meta"]["models"][0].update({"tools": "yes"}),
+            lambda d: d["historical_catalog_meta"]["models"][0].update({"output_limit": 0}),
+            lambda d: d["historical_catalog_meta"]["models"][0].update({"id": "gemini-wrong"}),
+            lambda d: d.update({"account_hold_key": None}),
+        ):
+            bad_dict = json.loads(json.dumps(base_v3_dict))
+            mutator(bad_dict)
+            with self.assertRaises(registration.RegistrationUnavailable):
+                _decode(json.dumps(bad_dict).encode("ascii"))
+
+    def test_catalog_refresh_happy_path_clean_abort_and_unretired_crash_retention(self):
+        from oc_google.cold_catalog import CatalogModelSpec
+        from oc_google.enrollment_session import ColdMetadataObservation
+
+        # Seed a realistic legacy v2 registration WITH cold-custody.json and cold-invocation.json on disk,
+        # matching real registrations produced by pre-v3 `oc-sandbox google connect`.
+        self.seed_historical_receipt()
+        raw_v2 = json.loads(self.receipt.read_bytes())
+        raw_v2["account_hold_key"] = "a" * 64
+        self.receipt.write_bytes(json.dumps(raw_v2, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
+        self.receipt.chmod(0o600)
+        legacy_unit = "oc-google-acp-" + ("0" * 24) + ".service"
+        legacy_cust = self.receipt.parent / "cold-custody.json"
+        legacy_inv = self.receipt.parent / "cold-invocation.json"
+        legacy_cust.write_text(json.dumps({"unit": legacy_unit}) + "\n", encoding="ascii")
+        legacy_cust.chmod(0o600)
+        legacy_inv.write_text(json.dumps({"unit": legacy_unit, "invocation": "0" * 32}) + "\n", encoding="ascii")
+        legacy_inv.chmod(0o600)
+
+        # 1. Clean aborted refresh (failed before native spawn): leaves legacy v2 registration AND its
+        # original cold-custody.json intact, cleans up refresh-custody.json so status() remains healthy.
+        rt_parent = self.home / "runtime"
+        rt_uid_dir = rt_parent / str(os.geteuid())
+        rt_uid_dir.mkdir(parents=True, mode=0o700)
+        rt_parent.chmod(0o700)
+        with patch.object(registration, "_RUNTIME_PARENT", rt_parent):
+            unit1 = "oc-google-acp-" + ("1" * 24) + ".service"
+            rt1 = rt_uid_dir / ("oc-g-" + ("1" * 24))
+            rt1.mkdir(mode=0o700)
+            check1 = self.journal.begin_catalog_refresh(BUILD)
+            with self.assertRaisesRegex(RuntimeError, "clean abort"):
+                with self.journal.refresh_profile(check1) as prof1:
+                    replica1 = prof1.stage_cold_source(rt1, unit1, authorized=lambda: True)
+                    self.assertTrue((self.receipt.parent / "refresh-custody.json").exists())
+                    prof1.record_native_custody("no-spawn", {"unit": unit1})
+                    replica1.abandon_unlaunched()
+                    raise RuntimeError("clean abort")
+            self.assertFalse((self.receipt.parent / "refresh-custody.json").exists())
+            self.assertFalse((self.receipt.parent / "refresh-invocation.json").exists())
+            self.assertTrue(legacy_cust.exists())
+            self.assertEqual(self.journal.status().phase, registration.Phase.COLD_RETIREMENT_OBSERVED)
+            self.assertEqual(self.historical_catalog().models, (_FLASH,))
+
+            # 2. Unretired crash (NativeRetirementUnconfirmed): retains refresh-custody.json so status() fails closed
+            # with a clear actionable sentence, while peek_disconnect_hold_key() still returns account_hold_key!
+            from oc_google.native_service import NativeRetirementUnconfirmed
+            unit2 = "oc-google-acp-" + ("2" * 24) + ".service"
+            rt2 = rt_uid_dir / ("oc-g-" + ("2" * 24))
+            rt2.mkdir(mode=0o700)
+            check2 = self.journal.begin_catalog_refresh(BUILD)
+            with self.assertRaises(NativeRetirementUnconfirmed):
+                with self.journal.refresh_profile(check2) as prof2:
+                    prof2.stage_cold_source(rt2, unit2, authorized=lambda: True)
+                    prof2.record_native_custody("launch", {"unit": unit2})
+                    raise NativeRetirementUnconfirmed("sigkill simulated")
+            self.assertTrue((self.receipt.parent / "refresh-custody.json").exists())
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "refresh did not finish cleanly.*google disconnect"):
+                self.journal.status()
+            self.assertEqual(self.journal.peek_disconnect_hold_key(), "a" * 64)
+            # Remove simulated lingering refresh custody to test happy-path v2 -> v3 refresh on legacy v2 folder.
+            (self.receipt.parent / "refresh-custody.json").unlink()
+
+            # 3. Happy-path refresh upgrades realistic legacy v2 -> v3 without FileExistsError on cold-custody.json,
+            # increments refresh_count, preserves generation & hold key, and unlinks BOTH refresh-* and legacy cold-*.
+            from oc_google.enrollment_session import MetadataCompletion
+            from oc_google.native_enrollment_acp import NativeEnrollmentAcp
+            from oc_google.native_service import NativeInvocation, NativeService
+
+            unit_name = "oc-google-acp-" + ("a" * 24) + ".service"
+            before_st = self.journal.status()
+            # Identity-binding mismatches in begin_catalog_refresh fail closed under the slot lock (P1-3).
+            for bad_kw in (
+                {"expected_account_hold_key": "b" * 64},
+                {"expected_generation": "0" * 32},
+                {"expected_registration_id": "0" * 32},
+            ):
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, "changed during refresh"):
+                    self.journal.begin_catalog_refresh(BUILD, **bad_kw)
+            check3 = self.journal.begin_catalog_refresh(
+                BUILD,
+                expected_account_hold_key=before_st.account_hold_key,
+                expected_generation=before_st.generation,
+                expected_registration_id=before_st.registration_id,
+            )
+            with self.journal.refresh_profile(check3) as prof3:
+                rt_dir = rt_uid_dir / ("oc-g-" + ("a" * 24))
+                rt_dir.mkdir(mode=0o700)
+                replica = prof3.stage_cold_source(rt_dir, unit_name, authorized=lambda: True)
+                held = prof3.complete_cold_custody.__self__
+                held._spawn_consumed = True
+                prof3.record_native_custody("retired", {"unit": unit_name, "invocation": "4" * 32})
+                ident = NativeInvocation(unit_name, "4" * 32, b"/g", 12345)
+                svc = object.__new__(NativeService)
+                object.__setattr__(svc, "attested", ident)
+                object.__setattr__(svc, "retired", ident)
+                object.__setattr__(svc, "process", SimpleNamespace(poll=lambda: 0))
+                with patch.object(NativeService, "invocation", return_value=ident):
+                    prof3.bind_native_invocation(svc, authorized=lambda: True)
+                held._refresh_subject_observed = True
+                held._refresh_cold_spent = len(registration._COLD_ROUTES)
+                completion = object.__new__(MetadataCompletion)
+                object.__setattr__(completion, "scope", held._phase_scope)
+                object.__setattr__(completion, "cold", True)
+                replica.remove()
+                acp = object.__new__(NativeEnrollmentAcp)
+                acp._process = svc.process
+                acp._drained_sign_in = False
+                acp._drained_cold_session = True
+                acp._acp_selectable_models = ("gemini-2.5-pro", "gemini-2.5-flash")
+                specs = (
+                    CatalogModelSpec(id="gemini-2.5-pro", tools=True, context_limit=1_048_576, output_limit=65_535),
+                    CatalogModelSpec(id="gemini-2.5-flash", tools=False, context_limit=1_000_000, output_limit=8_192),
+                )
+                obs = ColdMetadataObservation(
+                    None, ("gemini-2.5-pro", "gemini-2.5-flash"), completion, model_specs=specs, truncated=False,
+                )
+                st3 = prof3.complete_cold_custody(
+                    registration.ColdObservation(check3, True, 0, True),
+                    observed=obs,
+                    completion=completion,
+                    service=svc,
+                    acp=acp,
+                    authorized=lambda: True,
+                )
+        self.assertEqual(st3.generation, before_st.generation)
+        self.assertEqual(st3.registration_id, before_st.registration_id)
+        self.assertEqual(st3.account_hold_key, before_st.account_hold_key)
+        for custody_file in ("refresh-custody.json", "refresh-invocation.json", "cold-custody.json", "cold-invocation.json"):
+            self.assertFalse((self.receipt.parent / custody_file).exists())
+        cat_after = self.historical_catalog()
+        self.assertEqual(cat_after.version, 3)
+        self.assertEqual(cat_after.refresh_count, 1)
+        self.assertTrue(cat_after.acp_intersected)
+        self.assertEqual(cat_after.models, ("gemini-2.5-pro", "gemini-2.5-flash"))
+
+        # 4. peek_disconnect_hold_key & prepare_disconnect expected_account_hold_key drift check (P1-3/P2-2).
+        self.assertEqual(self.journal.peek_disconnect_hold_key(), "a" * 64)
+        self.assertIsNone(registration.RegistrationJournal("no-such-label").peek_disconnect_hold_key())
+        with tempfile.TemporaryDirectory() as empty_home:
+            Path(empty_home).chmod(0o700)
+            with patch.object(registration, "_account_home", return_value=Path(empty_home)):
+                self.assertIsNone(registration.RegistrationJournal("never").peek_disconnect_hold_key())
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "changed before disconnect"):
+            with self.journal.prepare_disconnect(
+                check_unit_inactive=lambda _u: None,
+                expected_account_hold_key="b" * 64,
+            ):
+                pass
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "changed before disconnect"):
+            with self.journal.prepare_disconnect(
+                check_unit_inactive=lambda _u: None,
+                expected_account_hold_key=None,
+            ):
+                pass
+
+    def test_google_account_session_lock_shared_exclusive_and_trust_walk(self):
+        key = "c" * 64
+        # Concurrent LOCK_SH succeeds; LOCK_EX raises AccountSessionBusy while LOCK_SH is held.
+        with registration.google_account_session_lock(key, shared=True):
+            with registration.google_account_session_lock(key, shared=True):
+                with self.assertRaises(registration.AccountSessionBusy):
+                    with registration.google_account_session_lock(key, shared=False):
+                        pass
+        # LOCK_SH raises AccountSessionBusy while LOCK_EX is held.
+        with registration.google_account_session_lock(key, shared=False):
+            with self.assertRaises(registration.AccountSessionBusy):
+                with registration.google_account_session_lock(key, shared=True):
+                    pass
+
+        # Invalid key, relative state_dir, sandbox overlap, and non-0700 state_dir fail closed.
+        with self.assertRaises(registration.RegistrationUnavailable):
+            with registration.google_account_session_lock("not-hex", shared=True):
+                pass
+        with self.assertRaises(registration.RegistrationUnavailable):
+            with registration.google_account_session_lock(key, shared=True, state_dir=Path("relative/dir")):
+                pass
+        sb_overlap = self.home / "opencode-sandbox" / "sneaky"
+        sb_overlap.mkdir(parents=True, mode=0o700)
+        with self.assertRaises(registration.RegistrationUnavailable):
+            with registration.google_account_session_lock(key, shared=True, state_dir=sb_overlap):
+                pass
+        bad_mode = self.home / "wide-state"
+        bad_mode.mkdir(mode=0o755)
+        with self.assertRaises(registration.RegistrationUnavailable):
+            with registration.google_account_session_lock(key, shared=True, state_dir=bad_mode):
+                pass
+
+    def test_v3_refresh_and_session_lock_remaining_edges(self):
+        from dataclasses import replace as dc_replace
+        import fcntl as _fcntl
+        from oc_google.metadata_destination import MetadataRoute
+
+        # 1. _encode v2, _decode non-ASCII v3, _historical_catalog_models invalid, _absent True/False
+        self.seed_historical_receipt()
+        rec_v2 = registration._decode(self.receipt.read_bytes())
+        enc_v2 = registration._encode(rec_v2)
+        self.assertNotIn("historical_catalog_meta", enc_v2)
+        v3_bad_ascii = json.dumps({
+            **enc_v2,
+            "version": 3,
+            "account_hold_key": "a" * 64,
+            "historical_catalog_models": ["gemini-\u00e9"],
+            "historical_catalog_meta": {
+                "models": [{"id": "gemini-\u00e9", "tools": True, "context_limit": 65536, "output_limit": 8192}],
+                "truncated": False,
+                "acp_intersected": False,
+                "observed_at_unix": 1700000000,
+                "refresh_count": 0,
+            },
+        }, ensure_ascii=False).encode("utf-8")
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration._decode(v3_bad_ascii)
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration._require_cold_observation(rec_v2, object())
+        with self.assertRaises(registration.RegistrationUnavailable):
+            registration._historical_catalog_models(["not-a-tuple"])
+
+        # 2. begin_catalog_refresh error edges (bad digest, absent label, non-terminal, wrong digest, missing hold key)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "build digest"):
+            self.journal.begin_catalog_refresh("bad")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "not connected"):
+            registration.RegistrationJournal("never-connected").begin_catalog_refresh(BUILD)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "build digest does not match"):
+            self.journal.begin_catalog_refresh("0" * 64)
+        # Missing account_hold_key on legacy receipt requires reconnect.
+        raw_no_hk = json.loads(self.receipt.read_bytes())
+        raw_no_hk.pop("account_hold_key", None)
+        self.receipt.write_bytes(json.dumps(raw_no_hk, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
+        self.receipt.chmod(0o600)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "requires reconnect"):
+            self.journal.begin_catalog_refresh(BUILD)
+
+        # Non-terminal registration refused by begin_catalog_refresh.
+        j_pend = registration.RegistrationJournal("pend-ref")
+        j_pend.begin(BUILD)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "not ready for refresh"):
+            j_pend.begin_catalog_refresh(BUILD)
+
+        # 3. refresh_profile invalid check & credential mismatch, plus refresh bind_subject & spend_metadata edges.
+        raw_v2 = json.loads(self.receipt.read_bytes())
+        raw_v2["account_hold_key"] = "a" * 64
+        self.receipt.write_bytes(json.dumps(raw_v2, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
+        self.receipt.chmod(0o600)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "invalid Google refresh check"):
+            with self.journal.refresh_profile(object()):
+                pass
+        chk = self.journal.begin_catalog_refresh(BUILD)
+        bad_chk = dc_replace(chk, credential_identity=registration.FileIdentity(0, 0))
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "exact Google credential changed"):
+            with self.journal.refresh_profile(bad_chk):
+                pass
+
+        with self.journal.refresh_profile(chk) as prof:
+            held = prof.bind_subject.__self__
+            fake_proof = SimpleNamespace(digest=bytes.fromhex(held._record.subject_digest))
+            with (
+                patch.object(held, "_check_current"),
+                patch.object(registration, "rebind_subject", return_value=fake_proof),
+                patch.object(held, "_derive_account_hold_key", return_value="a" * 64),
+            ):
+                self.assertIs(prof.bind_subject("bearer", b"{}", authorized=lambda: True), fake_proof)
+            self.assertTrue(held._refresh_subject_observed)
+            # Refresh spend_metadata happy path + wrong route + send exception + non-None send return.
+            with patch.object(held, "_native_current"):
+                prof.spend_metadata(MetadataRoute.TOKEN, lambda: None, authorized=lambda: True)
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, "route is unavailable"):
+                    prof.spend_metadata(MetadataRoute.TOKEN, lambda: None, authorized=lambda: True)
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, "unsettled"):
+                    prof.spend_metadata(MetadataRoute.USERINFO, lambda: (_ for _ in ()).throw(RuntimeError("io")), authorized=lambda: True)
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, "unsettled"):
+                    prof.spend_metadata(MetadataRoute.LOAD_CODE_ASSIST, lambda: "bad", authorized=lambda: True)
+            # Also cover _last_custody_event == "retired" in _cleanup_aborted_refresh_custody.
+            held._last_custody_event = "retired"
+
+        # 4. _verify_session_lock_inode mismatch and non-EAGAIN flock OSError -> RegistrationUnavailable.
+        key = "d" * 64
+        lock_dir = self.home / "lock_verify_dir"
+        lock_dir.mkdir(mode=0o700)
+        lf = lock_dir / f"{key}.lock"
+        lf.write_bytes(b"")
+        lf.chmod(0o600)
+        dir_fd = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY)
+        l_fd = os.open(lf.name, os.O_RDWR, dir_fd=dir_fd)
+        try:
+            with patch.object(registration.os.path, "samestat", return_value=False):
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, "failed custody check"):
+                    registration._verify_session_lock_inode(dir_fd, lf.name, l_fd)
+        finally:
+            os.close(l_fd)
+            os.close(dir_fd)
+        with patch.object(_fcntl, "flock", side_effect=OSError(errno.EINVAL, "einval")):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "unavailable"):
+                with registration.google_account_session_lock(key, shared=True):
+                    pass
 
 
 if __name__ == "__main__":

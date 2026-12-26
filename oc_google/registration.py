@@ -20,10 +20,11 @@ import threading
 import time
 
 from oc_providers.config import ProviderConfigError, _account_home, _check_dir_stat, _inside_sandbox
-from oc_providers.contracts import is_valid_instance_label
+from oc_providers.contracts import is_valid_instance_label, is_valid_model_slug
 from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldStore
 
 from .account_binding import AccountBindingError, SubjectProof, bind_subject, derive_shared_account_hold_key, rebind_subject
+from .cold_catalog import CatalogModelSpec
 from .metadata_destination import MetadataRoute
 from .oauth_exchange import validate_refresh_form
 
@@ -37,13 +38,20 @@ _LOCK_HOLD = b"!"
 _LOCK_READY = b"R"
 _CUSTODY = "cold-custody.json"
 _INVOCATION = "cold-invocation.json"
-_LIMIT = 4096
+_REFRESH_CUSTODY = "refresh-custody.json"
+_REFRESH_INVOCATION = "refresh-invocation.json"
+_UNSET = object()
+_LIMIT = 16384
 _CREDENTIAL_LIMIT = 65536
 _LOCK_TIME = .5
 _RUNTIME_PARENT = Path("/run/user")
 _CATALOG_MODEL = "gemini-2.5-flash"
 _CATALOG_FIELD = "historical_catalog_models"
+_CATALOG_META_FIELD = "historical_catalog_meta"
 _HOLD_KEY_FIELD = "account_hold_key"
+_MAX_PICKER_MODELS = 64
+_MAX_OUTPUT_TOKENS = 65_535
+_SESSIONS_DIR = "sessions"
 
 
 _STORAGE_UNAVAILABLE = "Google registration storage is unavailable"
@@ -58,6 +66,10 @@ class RegistrationUnavailable(RuntimeError):
 
 class RegistrationBusy(RegistrationUnavailable):
     """The registration lock is currently held by another operation."""
+
+
+class AccountSessionBusy(RegistrationUnavailable):
+    """The per-account Google session lock is currently held by an active session or refresh."""
 
 
 def _retain_cleanup_uncertainty(primary, cleanup, message):
@@ -122,6 +134,8 @@ class ColdCheck:
     enrollment: Enrollment
     nonce: str
     credential_identity: FileIdentity
+    is_refresh: bool = False
+    prior_refresh_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -186,6 +200,17 @@ class HistoricalGoogleCatalog:
     """Model projection at native cold retirement for one published registration."""
 
     models: tuple[str, ...]
+    model_specs: tuple[CatalogModelSpec, ...] = ()
+    version: int = 2
+    truncated: bool = False
+    acp_intersected: bool = False
+    observed_at_unix: int | None = None
+    refresh_count: int = 0
+
+    def resolved_specs(self) -> tuple[CatalogModelSpec, ...]:
+        if self.model_specs:
+            return self.model_specs
+        return tuple(CatalogModelSpec(id=m) for m in self.models)
 
 
 @dataclass(frozen=True)
@@ -220,6 +245,7 @@ class _Record:
     cold_metadata_spent: int = 0
     metadata_pending: bool = False
     historical_catalog_models: tuple[str, ...] | None = None
+    historical_catalog_meta: dict[str, object] | None = None
     account_hold_key: str | None = None
 
     def status(self):
@@ -405,14 +431,16 @@ def _record_version(values):
     version = values["version"]
     fields = _Record.__dataclass_fields__.keys() - {_HOLD_KEY_FIELD}
     keys = values.keys() - {_HOLD_KEY_FIELD}
-    if version == 1 and keys == fields - {_CATALOG_FIELD}:
+    if version == 1 and keys == fields - {_CATALOG_FIELD, _CATALOG_META_FIELD}:
         return version
-    if version == 2 and keys == fields:
+    if version == 2 and keys == fields - {_CATALOG_META_FIELD}:
+        return version
+    if version == 3 and keys == fields and _HOLD_KEY_FIELD in values:
         return version
     raise ValueError
 
 
-def _terminal_catalog(values, phase, enroll_spent, cold_spent, pending):
+def _terminal_catalog_v2(values, phase, enroll_spent, cold_spent, pending):
     models = values[_CATALOG_FIELD]
     if (phase is not Phase.COLD_RETIREMENT_OBSERVED or enroll_spent != len(_ENROLLMENT_ROUTES)
             or cold_spent != len(_COLD_ROUTES) or pending
@@ -421,10 +449,71 @@ def _terminal_catalog(values, phase, enroll_spent, cold_spent, pending):
     return tuple(models)
 
 
+def _validate_catalog_meta_entry(entry) -> dict[str, object]:
+    if (
+        type(entry) is not dict
+        or set(entry) != {"id", "tools", "context_limit", "output_limit"}
+        or type(entry["id"]) is not str
+        or not is_valid_model_slug(entry["id"])
+        or type(entry["tools"]) is not bool
+        or type(entry["context_limit"]) is not int
+        or not 1 <= entry["context_limit"] < (1 << 31)
+        or type(entry["output_limit"]) is not int
+        or not 1 <= entry["output_limit"] <= _MAX_OUTPUT_TOKENS
+    ):
+        raise ValueError
+    return {
+        "context_limit": entry["context_limit"],
+        "id": entry["id"],
+        "output_limit": entry["output_limit"],
+        "tools": entry["tools"],
+    }
+
+
+def _terminal_catalog_v3(values, phase, enroll_spent, cold_spent, pending, hold_key):
+    models = values[_CATALOG_FIELD]
+    meta = values[_CATALOG_META_FIELD]
+    if (
+        phase is not Phase.COLD_RETIREMENT_OBSERVED
+        or enroll_spent != len(_ENROLLMENT_ROUTES)
+        or cold_spent != len(_COLD_ROUTES)
+        or pending
+        or not _hex(hold_key, 64)
+        or type(models) is not list
+        or len(models) > _MAX_PICKER_MODELS
+        or any(type(m) is not str or not is_valid_model_slug(m) for m in models)
+        or len(set(models)) != len(models)
+        or type(meta) is not dict
+        or set(meta) != {"models", "truncated", "acp_intersected", "observed_at_unix", "refresh_count"}
+        or type(meta["models"]) is not list
+        or type(meta["truncated"]) is not bool
+        or type(meta["acp_intersected"]) is not bool
+        or type(meta["observed_at_unix"]) is not int
+        or meta["observed_at_unix"] < 0
+        or type(meta["refresh_count"]) is not int
+        or not 0 <= meta["refresh_count"] < (1 << 31)
+    ):
+        raise ValueError
+    cleaned_entries = [_validate_catalog_meta_entry(entry) for entry in meta["models"]]
+    if [entry["id"] for entry in cleaned_entries] != models:
+        raise ValueError
+    cleaned_meta: dict[str, object] = {
+        "acp_intersected": meta["acp_intersected"],
+        "models": cleaned_entries,
+        "observed_at_unix": meta["observed_at_unix"],
+        "refresh_count": meta["refresh_count"],
+        "truncated": meta["truncated"],
+    }
+    return tuple(models), cleaned_meta
+
+
 def _encode(record):
     values = asdict(record)
     if record.version == 1:
         del values[_CATALOG_FIELD]
+        del values[_CATALOG_META_FIELD]
+    elif record.version == 2:
+        del values[_CATALOG_META_FIELD]
     if record.account_hold_key is None:
         del values[_HOLD_KEY_FIELD]
     return values
@@ -448,13 +537,18 @@ def _decode(raw):
         digest, observed, hold_key = _validate_stored_credential(values, phase, nonce, credential)
         enroll_spent, cold_spent, pending = _validate_stored_admission(values, phase)
         models = None
+        meta = None
         if version == 2:
             if not raw.isascii() or b"\0" in raw:
                 raise ValueError
-            models = _terminal_catalog(values, phase, enroll_spent, cold_spent, pending)
+            models = _terminal_catalog_v2(values, phase, enroll_spent, cold_spent, pending)
+        elif version == 3:
+            if not raw.isascii() or b"\0" in raw:
+                raise ValueError
+            models, meta = _terminal_catalog_v3(values, phase, enroll_spent, cold_spent, pending, hold_key)
         return _Record(version, enrollment, _file_identity(values["lock_identity"]), phase, nonce,
                        None if credential is None else _file_identity(credential), digest, observed,
-                       enroll_spent, cold_spent, pending, models, hold_key)
+                       enroll_spent, cold_spent, pending, models, meta, hold_key)
     except (KeyError, TypeError, ValueError, RecursionError):
         raise RegistrationUnavailable("invalid Google registration receipt") from None
 
@@ -511,12 +605,15 @@ def _child(pins, parent, name, *, create=False, private=False, owned=False, excl
     return _Directory(path, fd, parent, private, owned), created
 
 
-def _state_root(pins, create):
+def _state_root(pins, create, *, state_dir: Path | None = None):
     if not os.geteuid() or os.getuid() != os.geteuid():
         raise RegistrationUnavailable("Google registration requires the workstation account")
     home = _account_home()
-    anchor = home / ".local" / "state" / "oc-sandbox" / "google"
+    anchor = state_dir if state_dir is not None else (home / ".local" / "state" / "oc-sandbox" / "google")
+    if not anchor.is_absolute():
+        raise RegistrationUnavailable("Google registration state path must be absolute")
     sandbox = (home / "opencode-sandbox").resolve()
+    create_under = anchor.parent if state_dir is not None else home
     fd = os.open("/", _DIRECTORY)
     pins.callback(os.close, fd)
     directory = _Directory(Path("/"), fd)
@@ -524,7 +621,7 @@ def _state_root(pins, create):
         component = directory.path / name
         if _inside_sandbox(component, sandbox, check_contains=component == anchor):
             raise RegistrationUnavailable("Google registration state overlaps the sandbox")
-        directory, _ = _child(pins, directory, name, create=create and directory.path.is_relative_to(home),
+        directory, _ = _child(pins, directory, name, create=create and directory.path.is_relative_to(create_under),
                               private=component == anchor, owned=component == home)
     directory.verify()
     return directory
@@ -584,6 +681,8 @@ class _Slot:
             raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
         if os.pread(self.lock, 2, 0) != _LOCK_READY or not _same_private_sample(lock_before, self.verify()):
             raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
+        if record.phase is Phase.COLD_RETIREMENT_OBSERVED:
+            _assert_no_lingering_cold_custody(self, version=record.version)
         return record
 
     def latch(self):
@@ -791,13 +890,88 @@ def _historical_catalog_models(models):
     if (type(models) is not tuple or len(models) > 128 or not all(map(_valid_identifier, models))
             or len(set(models)) != len(models)):
         raise RegistrationUnavailable("invalid Google cold catalog observation")
-    return (_CATALOG_MODEL,) if _CATALOG_MODEL in models else ()
+    return tuple(m for m in models if is_valid_model_slug(m))[:_MAX_PICKER_MODELS]
+
+
+def _build_v3_catalog_meta(observed, acp, *, refresh_count: int) -> tuple[tuple[str, ...], dict[str, object]]:
+    from .enrollment import _valid_identifier
+
+    raw_models = observed.gemini_models
+    if (
+        type(raw_models) is not tuple
+        or len(raw_models) > 128
+        or not all(map(_valid_identifier, raw_models))
+        or len(set(raw_models)) != len(raw_models)
+    ):
+        raise RegistrationUnavailable("invalid Google cold catalog observation")
+    raw_specs = getattr(observed, "model_specs", ())
+    if raw_specs:
+        if (
+            type(raw_specs) is not tuple
+            or any(type(spec) is not CatalogModelSpec for spec in raw_specs)
+            or tuple(spec.id for spec in raw_specs) != raw_models
+        ):
+            raise RegistrationUnavailable("invalid Google cold catalog model specs")
+        specs = tuple(spec for spec in raw_specs if is_valid_model_slug(spec.id))
+    else:
+        specs = tuple(CatalogModelSpec(id=m) for m in raw_models if is_valid_model_slug(m))
+    acp_selectable = getattr(acp, "acp_selectable_models", None)
+    acp_intersected = False
+    if type(acp_selectable) is tuple:
+        allowed = set(acp_selectable)
+        specs = tuple(spec for spec in specs if spec.id in allowed)
+        acp_intersected = True
+    truncated = bool(getattr(observed, "truncated", False)) or len(specs) > _MAX_PICKER_MODELS
+    specs = specs[:_MAX_PICKER_MODELS]
+    models = tuple(spec.id for spec in specs)
+    meta: dict[str, object] = {
+        "acp_intersected": acp_intersected,
+        "models": [spec.to_record_dict() for spec in specs],
+        "observed_at_unix": max(0, int(time.time())),
+        "refresh_count": refresh_count,
+        "truncated": truncated,
+    }
+    return models, meta
+
+
+def _assert_no_lingering_cold_custody(slot, *, version: int) -> None:
+    label = slot.directory.path.name
+    if not (
+        _absent(_REFRESH_CUSTODY, directory=slot.directory.fd)
+        and _absent(_REFRESH_INVOCATION, directory=slot.directory.fd)
+    ):
+        raise RegistrationUnavailable(
+            f"Google catalog refresh did not finish cleanly for '{label}'; "
+            f"inspect custody receipts or run `oc-sandbox google disconnect {label}`."
+        )
+    if version >= 3 and not (
+        _absent(_CUSTODY, directory=slot.directory.fd)
+        and _absent(_INVOCATION, directory=slot.directory.fd)
+    ):
+        raise RegistrationUnavailable(
+            f"Google cold custody receipts require inspection for '{label}'; "
+            f"run `oc-sandbox google disconnect {label}`."
+        )
+
+
+def _unlink_cold_custody_receipts(slot, *, include_enrollment: bool = True) -> None:
+    names = (
+        (_REFRESH_INVOCATION, _REFRESH_CUSTODY, _INVOCATION, _CUSTODY)
+        if include_enrollment
+        else (_REFRESH_INVOCATION, _REFRESH_CUSTODY)
+    )
+    for name in names:
+        try:
+            os.unlink(name, dir_fd=slot.directory.fd)
+        except FileNotFoundError:
+            pass
+    os.fsync(slot.directory.fd)
 
 
 class _HeldProfile:
     """Serialize metadata spending and subject binding under the held registration lock."""
 
-    def __init__(self, slot, record, profile, key_fd):
+    def __init__(self, slot, record, profile, key_fd, *, refresh_nonce: str | None = None, prior_refresh_count: int = 0):
         self._slot = slot
         self._record = record
         self._profile = profile
@@ -811,17 +985,59 @@ class _HeldProfile:
         self._invocation = None
         self._phase_scope = object()
         self._spawn_consumed = False
-        self._cold_digest = (sha256(_credential_bytes(profile, record)).digest()
-                             if record.phase is Phase.COLD_CHECKING else None)
+        self._refresh_nonce = refresh_nonce
+        self._prior_refresh_count = prior_refresh_count
+        self._refresh_cold_spent = 0
+        self._refresh_subject_observed = False
+        self._refresh_committed = False
+        self._last_custody_event: str | None = None
+        self._cold_digest = (
+            sha256(_credential_bytes(profile, record)).digest()
+            if (record.phase is Phase.COLD_CHECKING or refresh_nonce is not None)
+            else None
+        )
+
+    @property
+    def _is_cold_like(self) -> bool:
+        return self._record.phase is Phase.COLD_CHECKING or self._refresh_nonce is not None
+
+    @property
+    def _effective_check_nonce(self) -> str | None:
+        return self._refresh_nonce if self._refresh_nonce is not None else self._record.check_nonce
+
+    @property
+    def _custody_name(self) -> str:
+        return _REFRESH_CUSTODY if self._refresh_nonce is not None else _CUSTODY
+
+    @property
+    def _invocation_name(self) -> str:
+        return _REFRESH_INVOCATION if self._refresh_nonce is not None else _INVOCATION
 
     def close(self):
         with self._lock:
             self._active = False
-            if self._replica is not None:
-                try:
+            try:
+                if self._replica is not None:
                     self.abandon_cold_replica(self._replica)
-                finally:
+                if self._refresh_nonce is not None and not self._refresh_committed:
+                    self._cleanup_aborted_refresh_custody()
+            finally:
+                if self._replica is not None:
                     self._replica.close()
+
+    def _cleanup_aborted_refresh_custody(self) -> None:
+        replica_clear = self._replica is None or self._replica.removed()
+        if self._last_custody_event in ("launch", "attested"):
+            native_clear = False
+        elif self._last_custody_event == "retired":
+            native_clear = self._native is not None and self._native.retired == self._invocation
+        else:
+            native_clear = (
+                not self._spawn_consumed
+                or (self._replica is not None and self._replica._confirmed_no_spawn())
+            )
+        if replica_clear and native_clear:
+            _unlink_cold_custody_receipts(self._slot, include_enrollment=False)
 
     def _verify(self):
         _verify_binding(self._slot, self._record, self._profile, self._key_fd)
@@ -870,9 +1086,9 @@ class _HeldProfile:
                     raise RegistrationUnavailable("Google cold replica root is not private and fresh")
                 enrolled = self._record.enrollment
                 custody = {"registration": enrolled.registration_id, "generation": enrolled.generation,
-                           "check": self._record.check_nonce, "root": str(root), "device": info.st_dev,
+                           "check": self._effective_check_nonce, "root": str(root), "device": info.st_dev,
                            "inode": info.st_ino, "uid": info.st_uid, "unit": unit}
-                _write_private(self._slot.directory.fd, _CUSTODY,
+                _write_private(self._slot.directory.fd, self._custody_name,
                                json.dumps(custody, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
                 self._check_current()
                 self._check_authority(authorized)
@@ -909,7 +1125,11 @@ class _HeldProfile:
     def _reserve_spawn(self, phase, authorized):
         self._check_authority(authorized)
         self._check_current()
-        if self._spawn_consumed or self._record.phase is not phase:
+        phase_ok = (self._record.phase is phase) or (
+            phase is Phase.COLD_CHECKING and self._refresh_nonce is not None
+            and self._record.phase is Phase.COLD_RETIREMENT_OBSERVED
+        )
+        if self._spawn_consumed or not phase_ok:
             raise RegistrationUnavailable("Google native launch authority is spent or unavailable")
         self._spawn_consumed = True
 
@@ -944,12 +1164,17 @@ class _HeldProfile:
             identity = service.attested
             if identity is None or service.invocation() != identity:
                 raise RegistrationUnavailable("Google native invocation does not match the original attestation")
-            if self._record.phase is Phase.COLD_CHECKING:
-                custody = _custody_record(self._slot, self._record)
+            if self._is_cold_like:
+                custody = _custody_record(
+                    self._slot,
+                    self._record,
+                    expected_check=self._effective_check_nonce,
+                    custody_name=self._custody_name,
+                )
                 if self._replica is None or custody["unit"] != identity.unit or self._replica.unit != identity.unit:
                     raise RegistrationUnavailable("Google cold replica belongs to another unit")
                 self._replica.mount_path()
-                _write_private(self._slot.directory.fd, _INVOCATION, json.dumps({
+                _write_private(self._slot.directory.fd, self._invocation_name, json.dumps({
                     "unit": identity.unit, "invocation": identity.invocation_id,
                 }, sort_keys=True).encode("ascii") + b"\n")
                 self._replica._bind(service, identity)
@@ -963,11 +1188,20 @@ class _HeldProfile:
     def _native_current(self):
         if self._native is None or self._native.invocation() != self._invocation:
             raise RegistrationUnavailable("Google native metadata invocation is unavailable")
-        if self._record.phase is Phase.COLD_CHECKING:
+        if self._is_cold_like:
             if self._replica is None:
                 raise RegistrationUnavailable("Google cold metadata requires its exact staged replica")
             self._replica.mount_path()
-            invocation = _custody_invocation(self._slot, _custody_record(self._slot, self._record))
+            invocation = _custody_invocation(
+                self._slot,
+                _custody_record(
+                    self._slot,
+                    self._record,
+                    expected_check=self._effective_check_nonce,
+                    custody_name=self._custody_name,
+                ),
+                invocation_name=self._invocation_name,
+            )
             if invocation["invocation"] != self._invocation.invocation_id:
                 raise RegistrationUnavailable("Google cold invocation receipt changed")
 
@@ -977,14 +1211,27 @@ class _HeldProfile:
             self._verify()
             if event not in ("launch", "attested", "no-spawn", "retired"):
                 raise RegistrationUnavailable("Google native custody event is invalid")
-            if self._record.phase not in (Phase.ENROLLING, Phase.COLD_CHECKING):
+            if self._record.phase not in (Phase.ENROLLING, Phase.COLD_CHECKING) and self._refresh_nonce is None:
                 raise RegistrationUnavailable("Google native custody phase is unavailable")
             label = "enrollment" if self._record.phase is Phase.ENROLLING else "cold"
             enrollment = self._record.enrollment
             data = {**receipt, "label": enrollment.label, "registration": enrollment.registration_id,
                     "generation": enrollment.generation}
-            _write_private(self._slot.directory.fd, f"{label}-native-{event}.json",
-                           json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
+            if self._refresh_nonce is not None:
+                # Refresh custody uses atomic replace so repeated refreshes overwrite cleanly.
+                name = f"{label}-native-{event}.json"
+                tmp = f".{name}.{secrets.token_hex(8)}"
+                _write_private(
+                    self._slot.directory.fd,
+                    tmp,
+                    json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n",
+                )
+                os.replace(tmp, name, src_dir_fd=self._slot.directory.fd, dst_dir_fd=self._slot.directory.fd)
+                os.fsync(self._slot.directory.fd)
+            else:
+                _write_private(self._slot.directory.fd, f"{label}-native-{event}.json",
+                               json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n")
+            self._last_custody_event = event
 
     def verify_native_invocation(self, *, authorized):
         with self._lock, _metadata_storage_errors():
@@ -1028,21 +1275,52 @@ class _HeldProfile:
         with self._lock, _metadata_storage_errors():
             self.verify_cold_source()
             self._check_authority(authorized)
-            _require_cold_observation(self._record, observation)
+            is_refresh = self._refresh_nonce is not None
+            expected_check = (
+                ColdCheck(
+                    self._record.enrollment,
+                    self._refresh_nonce,
+                    self._record.credential_identity,
+                    is_refresh=True,
+                    prior_refresh_count=self._prior_refresh_count,
+                )
+                if is_refresh
+                else self._record.check()
+            )
+            subject_ok = self._refresh_subject_observed if is_refresh else self._record.cold_subject_observed
+            _require_cold_observation(self._record, observation, expected_check=expected_check, subject_ok=subject_ok)
             retired = self._phase_retirement(completion, service, acp, cold=True)
             if type(observed) is not ColdMetadataObservation or observed.completion is not completion:
                 raise RegistrationUnavailable("Google cold catalog completion changed")
-            models = _historical_catalog_models(observed.gemini_models)
-            custody = _custody_record(self._slot, self._record)
-            invocation = _custody_invocation(self._slot, custody)
+            next_refresh_count = self._prior_refresh_count + 1 if is_refresh else 0
+            models, meta = _build_v3_catalog_meta(observed, acp, refresh_count=next_refresh_count)
+            custody = _custody_record(
+                self._slot,
+                self._record,
+                expected_check=self._effective_check_nonce,
+                custody_name=self._custody_name,
+            )
+            invocation = _custody_invocation(self._slot, custody, invocation_name=self._invocation_name)
+            cold_spent = self._refresh_cold_spent if is_refresh else self._record.cold_metadata_spent
             if (retired.unit != invocation["unit"] or retired.invocation_id != invocation["invocation"]
                     or self._replica is None or str(self._replica.root) != custody["root"] or not self._replica.removed()
                     or self._record.enrollment_metadata_spent != len(_ENROLLMENT_ROUTES)
-                    or self._record.cold_metadata_spent != len(_COLD_ROUTES)):
+                    or cold_spent != len(_COLD_ROUTES)):
                 raise RegistrationUnavailable("Google cold custody retirement is incomplete")
-            record = replace(self._record, version=2, phase=Phase.COLD_RETIREMENT_OBSERVED,
-                             check_nonce=None, cold_subject_observed=False, historical_catalog_models=models)
+            record = replace(
+                self._record,
+                version=3,
+                phase=Phase.COLD_RETIREMENT_OBSERVED,
+                check_nonce=None,
+                cold_subject_observed=False,
+                cold_metadata_spent=len(_COLD_ROUTES),
+                historical_catalog_models=models,
+                historical_catalog_meta=meta,
+            )
             self._save(record, authorized=authorized)
+            _unlink_cold_custody_receipts(self._slot, include_enrollment=True)
+            if is_refresh:
+                self._refresh_committed = True
             return record.status()
 
     def _check_current(self, *, pending=False):
@@ -1095,6 +1373,9 @@ class _HeldProfile:
                         self._record.account_hold_key, hold_key
                     ):
                         raise AccountBindingError("Google shared account hold key does not match enrollment")
+                    if self._refresh_nonce is not None:
+                        self._refresh_subject_observed = True
+                        return proof
                     updated = replace(
                         self._record,
                         cold_subject_observed=True,
@@ -1116,8 +1397,8 @@ class _HeldProfile:
     def refresh(self, form):
         """Match refresh fields against the exact registered credential of a cold check."""
         with self._lock:
-            if (not self._active or self._spending or self._record.phase is not Phase.COLD_CHECKING
-                    or self._record.cold_metadata_spent):
+            cold_spent = self._refresh_cold_spent if self._refresh_nonce is not None else self._record.cold_metadata_spent
+            if not self._active or self._spending or not self._is_cold_like or cold_spent:
                 raise RegistrationUnavailable("the exact Google cold refresh is unavailable")
             try:
                 self._check_current()
@@ -1130,6 +1411,25 @@ class _HeldProfile:
             except (OSError, ProviderConfigError) as error:
                 raise _storage_refusal(error, "Google cold refresh credential is unavailable") from None
 
+    def _invoke_metadata_send(self, send: Callable[[], None]) -> None:
+        unsettled = "Google metadata write is unsettled"
+        try:
+            result = send()
+        except Exception:
+            raise RegistrationUnavailable(unsettled) from None
+        if result is not None:
+            raise RegistrationUnavailable(unsettled)
+
+    def _spend_refresh_locked(self, route: MetadataRoute, send: Callable[[], None], authorized: Callable[[], bool]) -> None:
+        index = self._refresh_cold_spent
+        if index == len(_COLD_ROUTES) or route is not _COLD_ROUTES[index]:
+            raise RegistrationUnavailable("Google metadata route is unavailable in this phase")
+        self._check_authority(authorized)
+        self._native_current()
+        self._refresh_cold_spent = index + 1
+        self._invoke_metadata_send(send)
+        self._check_current()
+
     def spend(self, route: MetadataRoute, send: Callable[[], None], *, authorized: Callable[[], bool]) -> None:
         """Persist an ordered spend for the controller's write, with no reply settlement."""
         if type(route) is not MetadataRoute or not callable(send) or not callable(authorized):
@@ -1140,6 +1440,9 @@ class _HeldProfile:
             self._spending = True
             try:
                 self._check_current()
+                if self._refresh_nonce is not None:
+                    self._spend_refresh_locked(route, send, authorized)
+                    return
                 if self._record.phase == Phase.ENROLLING:
                     routes, counter = _ENROLLMENT_ROUTES, "enrollment_metadata_spent"
                 else:
@@ -1154,12 +1457,7 @@ class _HeldProfile:
                 self._check_authority(authorized)
                 self._native_current()
                 self._check_authority(authorized)
-                try:
-                    result = send()
-                except Exception:
-                    raise RegistrationUnavailable("Google metadata write is unsettled") from None
-                if result is not None:
-                    raise RegistrationUnavailable("Google metadata write is unsettled")
+                self._invoke_metadata_send(send)
                 self._check_current(pending=True)
                 self._save(replace(self._record, metadata_pending=False), authorized=authorized)
             except (OSError, ProviderConfigError) as error:
@@ -1168,8 +1466,10 @@ class _HeldProfile:
                 self._spending = False
 
 
-def _pinned_profile(pins, slot, record, profile, key_fd):
-    held = _HeldProfile(slot, record, profile, key_fd)
+def _pinned_profile(pins, slot, record, profile, key_fd, *, refresh_nonce: str | None = None, prior_refresh_count: int = 0):
+    held = _HeldProfile(
+        slot, record, profile, key_fd, refresh_nonce=refresh_nonce, prior_refresh_count=prior_refresh_count
+    )
     pins.enter_context(_held_profile_lifetime(held))
     launch = held.reserve_enrollment_spawn if record.phase is Phase.ENROLLING else None
     return PinnedProfile(profile.path, profile.fd, launch, held.bind, held.spend, held.refresh,
@@ -1227,13 +1527,14 @@ def _read_private_record(directory, leaf):
     raise RegistrationUnavailable("Google custody receipt is unavailable")
 
 
-def _custody_record(slot, current):
-    record = _read_private_record(slot.directory.fd, _CUSTODY)
+def _custody_record(slot, current, *, expected_check: str | None = None, custody_name: str = _CUSTODY):
+    record = _read_private_record(slot.directory.fd, custody_name)
     expected = current.enrollment
+    nonce = current.check_nonce if expected_check is None else expected_check
     expected_root = _RUNTIME_PARENT / str(os.geteuid()) / "oc-g-"
     if (set(record) != {"registration", "generation", "check", "root", "device", "inode", "uid", "unit"}
             or record["registration"] != expected.registration_id or record["generation"] != expected.generation
-            or record["check"] != current.check_nonce or record["uid"] != os.geteuid()
+            or record["check"] != nonce or record["uid"] != os.geteuid()
             or type(record["root"]) is not str or re.fullmatch(re.escape(str(expected_root)) + r"[0-9a-f]{24}", record["root"]) is None
             or type(record["unit"]) is not str or re.fullmatch(r"oc-google-acp-[a-f0-9]{24}\.service", record["unit"]) is None
             or type(record["device"]) is not int or record["device"] < 0 or type(record["inode"]) is not int or record["inode"] <= 0):
@@ -1241,19 +1542,23 @@ def _custody_record(slot, current):
     return record
 
 
-def _custody_invocation(slot, custody):
-    invocation = _read_private_record(slot.directory.fd, _INVOCATION)
+def _custody_invocation(slot, custody, *, invocation_name: str = _INVOCATION):
+    invocation = _read_private_record(slot.directory.fd, invocation_name)
     if (set(invocation) != {"unit", "invocation"} or invocation["unit"] != custody["unit"]
             or not _hex(invocation["invocation"], 32)):
         raise RegistrationUnavailable("Google cold invocation receipt is unavailable")
     return invocation
 
 
-def _require_cold_observation(current, observation):
-    if (type(observation) is not ColdObservation or observation.check != current.check()
+def _require_cold_observation(current, observation, *, expected_check=None, subject_ok: bool | None = None):
+    if type(current) is not _Record:
+        raise RegistrationUnavailable("Google cold observation is incomplete")
+    target_check = current.check() if expected_check is None else expected_check
+    observed_subject = current.cold_subject_observed if subject_ok is None else subject_ok
+    if (type(observation) is not ColdObservation or observation.check != target_check
             or observation.authenticated_metadata is not True or observation.native_retired is not True
             or type(observation.prompt_count) is not int or observation.prompt_count != 0
-            or not current.cold_subject_observed):
+            or not observed_subject):
         raise RegistrationUnavailable("Google cold observation is incomplete")
 
 
@@ -1369,6 +1674,8 @@ class RegistrationJournal:
             if slot is None:
                 return None
             record = slot.fetch()
+            if record.phase is Phase.COLD_RETIREMENT_OBSERVED:
+                _assert_no_lingering_cold_custody(slot, version=record.version)
             with ExitStack() as pins:
                 profile = self._exact_profile(pins, slot, record)
                 _open_subject_key(pins, slot, record.enrollment)
@@ -1390,7 +1697,7 @@ class RegistrationJournal:
         if (record.historical_catalog_models is None or record.enrollment.build_digest != expected_build_digest
                 or time.monotonic() >= deadline):
             raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
-        return HistoricalGoogleCatalog(record.historical_catalog_models)
+        return _catalog_from_record(record)
 
     def _sample_historical_record(self, label, deadline):
         with _HistoricalPins() as pins:
@@ -1476,6 +1783,74 @@ class RegistrationJournal:
             slot.store(checking, recheck=lambda: _verify_binding(slot, checking, profile, key_fd))
             yield view
 
+    def begin_catalog_refresh(
+        self,
+        expected_build_digest: str,
+        *,
+        expected_account_hold_key: str | None = None,
+        expected_generation: str | None = None,
+        expected_registration_id: str | None = None,
+    ) -> ColdCheck:
+        """Verify an existing terminal registration is eligible for metadata-only catalog refresh."""
+        if not _hex(expected_build_digest, 64):
+            raise RegistrationUnavailable("invalid Google build digest")
+        with self._locked() as slot, ExitStack() as pins:
+            if slot is None:
+                raise RegistrationUnavailable(f"Google registration '{self.label}' is not connected")
+            record = slot.fetch()
+            if record.phase is not Phase.COLD_RETIREMENT_OBSERVED:
+                raise RegistrationUnavailable(
+                    f"Google registration '{self.label}' is not ready for refresh (phase: {record.phase.value})"
+                )
+            _assert_no_lingering_cold_custody(slot, version=record.version)
+            if record.enrollment.build_digest != expected_build_digest:
+                raise RegistrationUnavailable("Google registration build digest does not match pinned artifacts")
+            if not _hex(record.account_hold_key, 64) or record.subject_digest is None or record.credential_identity is None:
+                raise RegistrationUnavailable(
+                    f"Google registration '{self.label}' requires reconnect (disconnect and connect again)"
+                )
+            _verify_refresh_identity_binding(
+                record,
+                expected_account_hold_key=expected_account_hold_key,
+                expected_generation=expected_generation,
+                expected_registration_id=expected_registration_id,
+            )
+            profile = self._exact_profile(pins, slot, record)
+            _open_subject_key(pins, slot, record.enrollment)
+            _check_credential(pins, profile, record)
+            prior_count = (
+                int(record.historical_catalog_meta["refresh_count"])
+                if record.historical_catalog_meta is not None
+                else 0
+            )
+            return ColdCheck(
+                record.enrollment,
+                secrets.token_hex(16),
+                record.credential_identity,
+                is_refresh=True,
+                prior_refresh_count=prior_count,
+            )
+
+    @contextmanager
+    def refresh_profile(self, check: ColdCheck):
+        """Pin an existing terminal profile for catalog refresh without mutating registration.json early."""
+        if type(check) is not ColdCheck or not check.is_refresh or not _hex(check.nonce, 32):
+            raise RegistrationUnavailable("invalid Google refresh check")
+        with self._exact(check.enrollment, Phase.COLD_RETIREMENT_OBSERVED) as (slot, record, profile, pins, key_fd):
+            _assert_no_lingering_cold_custody(slot, version=record.version)
+            if record.credential_identity != check.credential_identity:
+                raise RegistrationUnavailable("the exact Google credential changed")
+            _check_credential(pins, profile, record)
+            yield _pinned_profile(
+                pins,
+                slot,
+                record,
+                profile,
+                key_fd,
+                refresh_nonce=check.nonce,
+                prior_refresh_count=check.prior_refresh_count,
+            )
+
     @classmethod
     def list_labels(cls) -> LabelInventory:
         """Enumerate valid registration labels and unsafe sorted positions without echoing raw names."""
@@ -1494,8 +1869,31 @@ class RegistrationJournal:
                 return OrphanProfileReport((), ())
             return _scan_profiles_dir(profiles.fd, referenced_generations)
 
+    def peek_disconnect_hold_key(self) -> str | None:
+        """Read account_hold_key under the slot lock without tripping on lingering custody receipts."""
+        with ExitStack() as pins:
+            registrations = _open_state_subdir(pins, "registrations")
+            if registrations is None:
+                return None
+            moved_name = f"{_DISCONNECT_PREFIX}{self.label}"
+            if _absent(self.label, directory=registrations.fd) and _absent(moved_name, directory=registrations.fd):
+                return None
+            directory, resuming_moved = _open_disconnect_label_dir(pins, registrations, self.label)
+            entries = sorted(os.listdir(directory.fd))
+            lock_state, lock_fd = _acquire_disconnect_locks(pins, directory, entries, resuming_moved)
+            record, _ = _read_disconnect_record(directory, lock_fd, lock_state, self.label)
+            if record is not None and _hex(record.account_hold_key, 64):
+                return record.account_hold_key
+            return None
+
     @contextmanager
-    def prepare_disconnect(self, *, check_unit_inactive, runtime_parent: Path | None = None):
+    def prepare_disconnect(
+        self,
+        *,
+        check_unit_inactive,
+        runtime_parent: Path | None = None,
+        expected_account_hold_key=_UNSET,
+    ):
         """Acquire lock, verify receipts/units/profile identity, and yield a crash-safe DisconnectPlan."""
         with ExitStack() as pins:
             root, registrations = _open_disconnect_roots(pins, self.label)
@@ -1503,6 +1901,10 @@ class RegistrationJournal:
             entries = sorted(os.listdir(directory.fd))
             lock_state, lock_fd = _acquire_disconnect_locks(pins, directory, entries, resuming_moved)
             resolved = _resolve_disconnect_identity(directory, entries, lock_fd, lock_state, self.label, resuming_moved)
+            if expected_account_hold_key is not _UNSET and resolved.account_hold_key != expected_account_hold_key:
+                raise RegistrationUnavailable(
+                    f"Google registration '{self.label}' changed before disconnect; retry disconnect."
+                )
             profiles_dir = _open_optional_private_dir(pins, root, "profiles")
             profile_path, profile_present, profile_has_token = _inspect_disconnect_profile(
                 root, profiles_dir, resolved.generation, resolved.profile_identity
@@ -1545,6 +1947,8 @@ _RUNTIME_LEAF_RE = re.compile(r"oc-g-[0-9a-f]{24}\Z")
 _ALL_CUSTODY_RECEIPTS = (
     _CUSTODY,
     _INVOCATION,
+    _REFRESH_CUSTODY,
+    _REFRESH_INVOCATION,
     "enrollment-native-launch.json",
     "enrollment-native-attested.json",
     "enrollment-native-no-spawn.json",
@@ -1563,6 +1967,22 @@ class _ResolvedDisconnect:
     from_subject_key: bool
     is_empty_stub: bool
     phase_label: str
+    account_hold_key: str | None = None
+
+
+def _verify_refresh_identity_binding(
+    record: _Record,
+    *,
+    expected_account_hold_key: str | None,
+    expected_generation: str | None,
+    expected_registration_id: str | None,
+) -> None:
+    if (
+        (expected_account_hold_key is not None and record.account_hold_key != expected_account_hold_key)
+        or (expected_generation is not None and record.enrollment.generation != expected_generation)
+        or (expected_registration_id is not None and record.enrollment.registration_id != expected_registration_id)
+    ):
+        raise RegistrationUnavailable("Google registration changed during refresh; retry refresh.")
 
 
 def _open_state_subdir(pins, name: str) -> _Directory | None:
@@ -1779,8 +2199,9 @@ def _resolve_disconnect_identity(directory, entries, lock_fd, lock_state, label,
     record, record_error = _read_disconnect_record(directory, lock_fd, lock_state, label)
     if record is not None:
         phase = record.phase.value if lock_state == "ready" else f"{record.phase.value} ({lock_state})"
+        hold_key = record.account_hold_key if _hex(record.account_hold_key, 64) else None
         return _ResolvedDisconnect(
-            record.enrollment.generation, record.enrollment.profile_identity, False, False, phase
+            record.enrollment.generation, record.enrollment.profile_identity, False, False, phase, hold_key
         )
     if record_error == "missing" and _is_empty_begin_stub(entries, lock_fd, resuming_moved):
         phase = "resuming interrupted disconnect" if resuming_moved else "uninitialized stub"
@@ -2132,3 +2553,71 @@ class _DisconnectPlan:
                 f"Google disconnect stopped during {stage} (already removed: {done_text}{token_note}). "
                 f"Repeat `oc-sandbox google disconnect {self.label}` after resolving filesystem permissions."
             ) from None
+
+
+def _catalog_from_record(record: _Record) -> HistoricalGoogleCatalog:
+    models = record.historical_catalog_models or ()
+    if record.version == 3 and record.historical_catalog_meta is not None:
+        meta = record.historical_catalog_meta
+        specs = tuple(
+            CatalogModelSpec(
+                id=str(entry["id"]),
+                tools=bool(entry["tools"]),
+                context_limit=int(entry["context_limit"]),
+                output_limit=int(entry["output_limit"]),
+            )
+            for entry in meta["models"]
+        )
+        return HistoricalGoogleCatalog(
+            models=models,
+            model_specs=specs,
+            version=3,
+            truncated=bool(meta["truncated"]),
+            acp_intersected=bool(meta["acp_intersected"]),
+            observed_at_unix=int(meta["observed_at_unix"]),
+            refresh_count=int(meta["refresh_count"]),
+        )
+    return HistoricalGoogleCatalog(
+        models=models,
+        model_specs=tuple(CatalogModelSpec(id=m) for m in models),
+        version=record.version,
+    )
+
+
+def _verify_session_lock_inode(sessions_fd: int, lock_name: str, lock_fd: int) -> None:
+    fd_st = os.fstat(lock_fd)
+    path_st = os.stat(lock_name, dir_fd=sessions_fd, follow_symlinks=False)
+    if not _private_file(fd_st) or not os.path.samestat(fd_st, path_st):
+        raise RegistrationUnavailable("Google account session lock failed custody check")
+
+
+@contextmanager
+def google_account_session_lock(account_hold_key: str, *, shared: bool, state_dir: Path | None = None):
+    """Acquire non-blocking shared (live slot) or exclusive (refresh/disconnect) per-account lock."""
+    if not _hex(account_hold_key, 64):
+        raise RegistrationUnavailable("invalid Google account session lock key")
+    lock_name = f"{account_hold_key}.lock"
+    with ExitStack() as pins:
+        try:
+            root = _state_root(pins, True, state_dir=state_dir)
+            sessions, _ = _child(pins, root, _SESSIONS_DIR, create=True, private=True)
+            fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | _FILE, 0o600, dir_fd=sessions.fd)
+            pins.callback(os.close, fd)
+            os.fchmod(fd, 0o600)
+            op = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
+            try:
+                fcntl.flock(fd, op)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise AccountSessionBusy(
+                        "Google account is currently in use by an active session or refresh; "
+                        "close active sessions before refreshing or disconnecting."
+                    ) from None
+                raise
+            pins.callback(fcntl.flock, fd, fcntl.LOCK_UN)
+            _verify_session_lock_inode(sessions.fd, lock_name, fd)
+        except AccountSessionBusy:
+            raise
+        except (OSError, ProviderConfigError):
+            raise RegistrationUnavailable("Google account session lock is unavailable") from None
+        yield

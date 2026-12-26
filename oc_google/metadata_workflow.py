@@ -249,16 +249,27 @@ def enroll_metadata(journal, runtime, *, disclose_offer, destination, authorized
     return enrollment
 
 
-def reopen_metadata(journal, enrollment, runtime, *, runtime_scope, destination, authorized, fence,
-                    post_diagnostic=None):
-    """Return same-invocation catalog data after cold custody and runtime cleanup."""
+def _run_cold_metadata_phase(
+    journal,
+    *,
+    begin_fn,
+    open_profile_fn,
+    runtime,
+    runtime_scope,
+    destination,
+    authorized,
+    fence,
+    post_diagnostic=None,
+):
     with runtime_scope, ExitStack() as custody_scope:
         owner = _PhaseOwner(authorized, fence, 18)
         with owner.fence:
-            if not owner.authorized() or runtime.build.digest != enrollment.build_digest:
+            if not owner.authorized():
+                raise MetadataWorkflowError("Google cold metadata owner is unavailable")
+            enrollment, check = begin_fn()
+            if runtime.build.digest != enrollment.build_digest:
                 raise MetadataWorkflowError("Google cold metadata owner or native build changed")
-            check = journal.begin_cold_check(enrollment)
-        profile = custody_scope.enter_context(journal.cold_profile(check))
+        profile = custody_scope.enter_context(open_profile_fn(check))
         replica = None
         acp = None
         service = None
@@ -308,7 +319,7 @@ def reopen_metadata(journal, enrollment, runtime, *, runtime_scope, destination,
                     ColdObservation(check, True, 0, True), observed=observed, completion=completion, service=service,
                     acp=acp, authorized=owner.authorized,
                 )
-            models = _cold_projection_models(owner, profile, enrollment, committed, journal, runtime, observed)
+            models = _cold_projection_models(owner, profile, enrollment, committed, journal, runtime, observed, acp=acp)
             binding = (f"google/{enrollment.label}", committed.registration_id, committed.generation,
                        enrollment.build_digest, models)
     with owner.fence:
@@ -317,7 +328,64 @@ def reopen_metadata(journal, enrollment, runtime, *, runtime_scope, destination,
         return BoundGoogleCatalog(*binding) if models else None
 
 
-def _cold_projection_models(owner, profile, enrollment, committed, journal, runtime, observed):
+def reopen_metadata(journal, enrollment, runtime, *, runtime_scope, destination, authorized, fence,
+                    post_diagnostic=None):
+    """Return same-invocation catalog data after cold custody and runtime cleanup."""
+    def _begin():
+        if runtime.build.digest != enrollment.build_digest:
+            raise MetadataWorkflowError("Google cold metadata owner or native build changed")
+        return enrollment, journal.begin_cold_check(enrollment)
+
+    return _run_cold_metadata_phase(
+        journal,
+        begin_fn=_begin,
+        open_profile_fn=journal.cold_profile,
+        runtime=runtime,
+        runtime_scope=runtime_scope,
+        destination=destination,
+        authorized=authorized,
+        fence=fence,
+        post_diagnostic=post_diagnostic,
+    )
+
+
+def refresh_metadata(
+    journal,
+    runtime,
+    *,
+    runtime_scope,
+    destination,
+    authorized,
+    fence,
+    post_diagnostic=None,
+    expected_account_hold_key: str | None = None,
+    expected_generation: str | None = None,
+    expected_registration_id: str | None = None,
+):
+    """Refresh the model catalog for an existing terminal registration without browser OAuth."""
+    def _begin():
+        check = journal.begin_catalog_refresh(
+            runtime.build.digest,
+            expected_account_hold_key=expected_account_hold_key,
+            expected_generation=expected_generation,
+            expected_registration_id=expected_registration_id,
+        )
+        return check.enrollment, check
+
+    return _run_cold_metadata_phase(
+        journal,
+        begin_fn=_begin,
+        open_profile_fn=journal.refresh_profile,
+        runtime=runtime,
+        runtime_scope=runtime_scope,
+        destination=destination,
+        authorized=authorized,
+        fence=fence,
+        post_diagnostic=post_diagnostic,
+    )
+
+
+def _cold_projection_models(owner, profile, enrollment, committed, journal, runtime, observed, *, acp=None):
     if not owner.authorized():
         raise MetadataWorkflowError("Google cold metadata owner retired before projection")
     profile.verify_cold_source()
@@ -329,7 +397,12 @@ def _cold_projection_models(owner, profile, enrollment, committed, journal, runt
             or enrollment.label != journal.label or enrollment.build_digest != runtime.build.digest
             or type(observed) is not ColdMetadataObservation):
         raise MetadataWorkflowError("Google cold metadata projection changed")
-    return _historical_catalog_models(observed.gemini_models)
+    models = _historical_catalog_models(observed.gemini_models)
+    acp_selectable = getattr(acp, "acp_selectable_models", None)
+    if type(acp_selectable) is tuple:
+        allowed = set(acp_selectable)
+        models = tuple(m for m in models if m in allowed)
+    return models
 
 
 def _retire_replica(replica, service, fence, custody):
