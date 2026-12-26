@@ -6253,9 +6253,11 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
             self.assertTrue(bytes(cap_nf.buf).startswith(b"HTTP/1.1 403"))
 
     @staticmethod
-    def _send_framed_responses_raw(handle, token: str, prompt_text: str, *, port: int, relay_mod, request_length) -> bytes:
+    def _send_framed_responses_raw(
+        handle, token: str, prompt_text: str, *, model: str, port: int, relay_mod, request_length,
+    ) -> bytes:
         raw_body = json.dumps({
-            "model": "gemini-2.5-pro",
+            "model": model,
             "tool_choice": "none",
             "stream": True,
             "store": False,
@@ -6521,13 +6523,28 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
         self.assertIn("google/personal", providers["google--personal"]["name"])
         self.assertIn("(work)", providers["google--work"]["name"])
         self.assertIn("openai/personal", providers["openai--personal"]["name"])
-        self.assertIn("Gemini 2.5 Pro", providers["google--personal"]["models"]["gemini-2.5-pro"]["name"])
-        self.assertIn("Gemini 2.5 Pro", providers["google--work"]["models"]["gemini-2.5-pro"]["name"])
-        self.assertIn("GPT-5.4", providers["openai--personal"]["models"]["gpt-5.4"]["name"])
+        expected_picker_models = {
+            "openai--personal": {"gpt-5.4": "GPT-5.4 - openai/personal"},
+            "google--personal": {
+                "gemini-2.5-pro": "Gemini 2.5 Pro - google/personal",
+                "gemini-2.5-flash": "Gemini 2.5 Flash - google/personal",
+            },
+            "google--work": {"gemini-2.5-pro": "Gemini 2.5 Pro - work"},
+        }
+        self.assertEqual(
+            {
+                provider_id: {model_id: model["name"] for model_id, model in entry["models"].items()}
+                for provider_id, entry in providers.items()
+            },
+            expected_picker_models,
+        )
 
         # 2. Separate holders, folders, budgets, and registrations; per-row routing + isolation.
         coord = LaunchBudgetCoordinator()
-        budget_p = coord.budget_for("google--personal", "google/personal", max_requests=1, max_concurrent=1)
+        budget_p = coord.budget_for(
+            "google--personal", "google/personal",
+            max_requests=len(expected_picker_models["google--personal"]), max_concurrent=1,
+        )
         budget_w = coord.budget_for("google--work", "google/work", max_requests=5, max_concurrent=1)
         slot_dir_p = self.root / "slot-gp"
         slot_dir_w = self.root / "slot-gw"
@@ -6535,18 +6552,19 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
         slot_dir_w.mkdir(mode=0o700)
         pref_by_id = {item.spec.scoped_id: item for item in plan.admitted}
 
-        def _send_raw(handle, token, prompt_text, *, port):
+        def _send_raw(handle, token, prompt_text, *, port, model="gemini-2.5-pro"):
             return self._send_framed_responses_raw(
                 handle,
                 token,
                 prompt_text,
+                model=model,
                 port=port,
                 relay_mod=_relay_mod,
                 request_length=REQUEST_LENGTH,
             )
 
-        def _send(handle, token, prompt_text, *, port):
-            raw = _send_raw(handle, token, prompt_text, port=port)
+        def _send(handle, token, prompt_text, *, port, model="gemini-2.5-pro"):
+            raw = _send_raw(handle, token, prompt_text, port=port, model=model)
             head, _, body = raw.partition(b"\r\n\r\n")
             return int(head.split(b" ", 2)[1]), body
 
@@ -6564,26 +6582,27 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
             slot_w.activate_route()
             self.assertNotEqual(slot_p.relay_paths.provider_socket, slot_w.relay_paths.provider_socket)
 
-            # Prompt on google/personal reaches ONLY personal's holder, folder, and budget.
-            st_p1, body_p1 = _send(slot_p, "tok-gp", "hello personal", port=8412)
-            self.assertEqual(st_p1, 200)
-            self.assertIn(b"holder:personal:", body_p1)
-            self.assertEqual(holder_calls, [("personal", prof_p, "gemini-2.5-pro")])
-            self.assertEqual(budget_p._used, 1)
-            self.assertEqual(budget_w._used, 0)
-
-            # Prompt on google/work reaches ONLY work's holder, folder, and budget.
-            st_w1, body_w1 = _send(slot_w, "tok-gw", "hello work", port=8413)
-            self.assertEqual(st_w1, 200)
-            self.assertIn(b"holder:work:", body_w1)
-            self.assertEqual(holder_calls[-1], ("work", prof_w, "gemini-2.5-pro"))
-            self.assertEqual(budget_p._used, 1)
-            self.assertEqual(budget_w._used, 1)
+            for label, profile_dir, slot, token, port, budget, sibling_budget in (
+                ("personal", prof_p, slot_p, "tok-gp", 8412, budget_p, budget_w),
+                ("work", prof_w, slot_w, "tok-gw", 8413, budget_w, budget_p),
+            ):
+                for model in expected_picker_models[f"google--{label}"]:
+                    with self.subTest(account=label, model=model):
+                        calls_before_turn = len(holder_calls)
+                        used_before_turn = budget._used
+                        sibling_used_before_turn = sibling_budget._used
+                        status, body = _send(slot, token, f"hello {label} {model}", port=port, model=model)
+                        self.assertEqual(status, 200)
+                        self.assertIn(f"holder:{label}:".encode(), body)
+                        self.assertEqual(holder_calls[calls_before_turn:], [(label, profile_dir, model)])
+                        self.assertEqual(budget._used, used_before_turn + 1)
+                        self.assertEqual(sibling_budget._used, sibling_used_before_turn)
 
             # Cross-account token on work slot is refused with zero extra holder calls.
+            calls_before_wrong_token = len(holder_calls)
             st_x, _ = _send(slot_w, "tok-gp", "wrong token", port=8413)
             self.assertEqual(st_x, 401)
-            self.assertEqual(len(holder_calls), 2)
+            self.assertEqual(len(holder_calls), calls_before_wrong_token)
 
             # 3. Exhausting google/personal's budget refuses personal while leaving google/work usable.
             st_p2, body_p2 = _send(slot_p, "tok-gp", "over budget", port=8412)
