@@ -1881,7 +1881,7 @@ class RemoteSessionTests(unittest.TestCase):
                 patched_body = launcher_body.replace(
                     'exec /usr/bin/env -i HOME="$HOME" TERM="${TERM:-xterm-256color}" PATH=/usr/bin:/bin \\\n'
                     '      SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \\\n'
-                    '      /usr/bin/python3 -IB "$helper" --remote-session \\',
+                    '      /usr/bin/python3 -IB "$helper" --remote-session "$session_host" \\',
                     f'exec {sys.executable} -IB {sup_script} {log_f} {phase} {child_sleeper} \\',
                 )
                 sh_f = _write_exec(
@@ -2364,6 +2364,8 @@ class RemoteSessionTests(unittest.TestCase):
                 self._hold = hold
             def is_qualified(self, _a: str, _p: str) -> bool:
                 return True
+            def selection_state(self) -> PersistedSelection:
+                return PersistedSelection(SelectionState.UNSET, None)
             def preflight_instance(self, spec: ProviderInstanceSpec) -> _IP:
                 return _IP(
                     spec=spec, readiness=_RS.READY, models=self._models,
@@ -3695,6 +3697,154 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertIsNotNone(pref_after.ordinary_hold)
         assert pref_after.ordinary_hold is not None
         self.assertEqual(pref_after.ordinary_hold.reason, "ambiguous_send_hold")
+
+    def test_remote_profile_sets_and_config_or_selection_drift(self) -> None:
+        from oc_providers.catalog import LaunchRefusedError
+        from oc_providers.config import ProviderConfigError
+        from oc_providers.contracts import PersistedSelection, SelectionState
+
+        dormant_toml = (
+            "[providers.openai.personal]\n"
+            "enabled = true\n"
+            'auth_mode = "subscription"\n\n'
+            "[profile_sets.dev]\n"
+            'default_provider = "openai/personal"\n'
+            'default_model = "gpt-5.4"\n\n'
+            "[profile_sets.dev.members]\n"
+            '"openai/personal" = ["gpt-5.4"]\n'
+        )
+        selected_toml = (
+            "[launch]\n"
+            'profile_set = "dev"\n\n'
+            + dormant_toml
+        )
+        cfg_file = self.cfg_dir / "providers.toml"
+        cfg_file.write_text(dormant_toml, encoding="utf-8")
+        cfg_file.chmod(0o600)
+
+        oa_instances = {"personal": ("Personal", ("gpt-5.4",))}
+        ad_oa = _FakeProviderAdapter("openai", oa_instances)
+        plan, ports, tokens, _, routes = sess_mod._plan_remote_slots(
+            intent=RemoteLaunchIntent(None, "dev1", "launch", provider_filter="openai/personal"),
+            instance="dev1",
+            config_dir=self.cfg_dir,
+            sandbox_root=self.sb_dir,
+            adapters={"openai": ad_oa},
+            provider_config=None,
+            terminal=_FakeTerminal(),
+        )
+        self.assertEqual([item.spec.qualified_name for item in plan.admitted], ["openai/personal"])
+        self.assertIn("openai--personal", ports)
+        self.assertIn("openai--personal", tokens)
+        self.assertIsNone(routes)
+
+        # Selected [launch].profile_set must be refused with named_profile_set_unavailable.
+        cfg_file.write_text(selected_toml, encoding="utf-8")
+        cfg_file.chmod(0o600)
+        with self.assertRaises(ProviderConfigError) as sel_ctx:
+            sess_mod._plan_remote_slots(
+                intent=RemoteLaunchIntent(None, "dev1", "launch", provider_filter="openai/personal"),
+                instance="dev1",
+                config_dir=self.cfg_dir,
+                sandbox_root=self.sb_dir,
+                adapters={"openai": ad_oa},
+                provider_config=None,
+                terminal=_FakeTerminal(),
+            )
+        self.assertEqual(sel_ctx.exception.code, "named_profile_set_unavailable")
+
+        # Config drift during confirmation must raise launch_config_drift.
+        cfg_file.write_text(dormant_toml, encoding="utf-8")
+        cfg_file.chmod(0o600)
+
+        class _MutatingConfigTerminal(_FakeTerminal):
+            def confirm(self, prompt: str) -> bool:
+                cfg_file.write_text(dormant_toml + "\n# mutated during confirm\n", encoding="utf-8")
+                cfg_file.chmod(0o600)
+                return super().confirm(prompt)
+
+        with self.assertRaises(LaunchRefusedError) as drift_ctx:
+            sess_mod._plan_remote_slots(
+                intent=RemoteLaunchIntent(None, "dev1", "launch", provider_filter="openai/personal"),
+                instance="dev1",
+                config_dir=self.cfg_dir,
+                sandbox_root=self.sb_dir,
+                adapters={"openai": ad_oa},
+                provider_config=None,
+                terminal=_MutatingConfigTerminal(),
+            )
+        self.assertEqual(drift_ctx.exception.code, "launch_config_drift")
+
+        # Selection drift during confirmation must also raise launch_config_drift.
+        cfg_file.write_text(dormant_toml, encoding="utf-8")
+        cfg_file.chmod(0o600)
+        sel_state = [PersistedSelection(SelectionState.SELECTED, label="personal")]
+
+        class _ChangingSelAdapter(_FakeProviderAdapter):
+            def selection_state(self) -> PersistedSelection:
+                return sel_state[0]
+
+        ad_sel = _ChangingSelAdapter("openai", oa_instances)
+
+        class _MutatingSelTerminal(_FakeTerminal):
+            def confirm(self, prompt: str) -> bool:
+                sel_state[0] = PersistedSelection(SelectionState.SELECTED, label="work")
+                return super().confirm(prompt)
+
+        with self.assertRaises(LaunchRefusedError) as sel_drift_ctx:
+            sess_mod._plan_remote_slots(
+                intent=RemoteLaunchIntent(None, "dev1", "launch"),
+                instance="dev1",
+                config_dir=self.cfg_dir,
+                sandbox_root=self.sb_dir,
+                adapters={"openai": ad_sel},
+                provider_config=None,
+                terminal=_MutatingSelTerminal(),
+            )
+        self.assertEqual(sel_drift_ctx.exception.code, "launch_config_drift")
+
+        # Config drift after confirmation (during remote preflight) must refuse before opening any slot.
+        cfg_file.write_text(dormant_toml, encoding="utf-8")
+        cfg_file.chmod(0o600)
+        opened_slots: list[str] = []
+
+        class _SpyOpenAdapter(_FakeProviderAdapter):
+            @contextlib.contextmanager
+            def open_slot(self, *args, **kwargs):
+                opened_slots.append("opened")
+                with super().open_slot(*args, **kwargs) as handle:
+                    yield handle
+
+        def _mutating_preflight(_ssh, _bundle):
+            cfg_file.write_text(dormant_toml + "\n# drifted during preflight\n", encoding="utf-8")
+            cfg_file.chmod(0o600)
+            return self.fake_pf
+
+        errs: list[str] = []
+        with mock.patch.object(sess_mod, "_install_bundle_if_needed", return_value=False):
+            rc = run_remote_session(
+                RemoteLaunchIntent(None, "devdrift", "launch", provider_filter="openai/personal"),
+                script_dir=self.root,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+                sandbox_root=self.sb_dir,
+                home=self.home,
+                env={"SSH_AUTH_SOCK": str(self.agent_sock)},
+                adapters={"openai": _SpyOpenAdapter("openai", oa_instances)},
+                provider_config=None,
+                terminal=_FakeTerminal(),
+                err_write=errs.append,
+                deps=sess_mod.RemoteSessionDeps(
+                    ip_resolver=lambda _h: "10.0.0.5",
+                    ssh_keygen_bin=str(self.fake_keygen),
+                    ssh_add_bin=str(self.fake_ssh_add),
+                    bundle_builder=lambda _r: self.fake_bundle,
+                    preflight_runner=_mutating_preflight,
+                ),
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(opened_slots, [])
+        self.assertTrue(any("Provider configuration or selection changed" in e for e in errs), msg=f"errs={errs}")
 
 
 class PrintedFormTests(unittest.TestCase):

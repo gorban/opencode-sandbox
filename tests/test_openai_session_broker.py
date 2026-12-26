@@ -1207,7 +1207,7 @@ class SessionBrokerTests(unittest.TestCase):
                 [
                     "/usr/bin/bash",
                     "-c",
-                    'exec "$1" -IB "$2" --admission 3<&"$3"',
+                    'exec "$1" -IB "$2" --admission distrobox 3<&"$3"',
                     "_",
                     sys.executable,
                     str(helper),
@@ -3107,7 +3107,7 @@ with os.fdopen(3) as requests:
         print("No admitted provider", file=sys.stderr)
         sys.exit(2)
 
-    assert sys.argv[1:] == ["--admission"]
+    assert len(sys.argv[1:]) == 2 and sys.argv[1] == "--admission" and sys.argv[2] in ("local", "distrobox")
     assert "OPENAI_API_KEY" not in os.environ
     assert "OC_CHROMIUM_MODE" not in os.environ
     assert sys.stdin.readline().strip() == "operator input"

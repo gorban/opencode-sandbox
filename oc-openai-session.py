@@ -180,9 +180,17 @@ def _read_remote_intent(fd: int) -> dict[str, object]:
 
 
 _SUPERVISOR_UNAVAILABLE_MSG = "oc-sandbox: trusted workstation supervisor unavailable."
+_SUPERVISOR_MODES: frozenset[str] = frozenset({"--admission", "--remote-session"})
+_HOST_MODES: frozenset[str] = frozenset({"local", "distrobox"})
 
 
-def _run_remote_mode() -> int:
+def _parse_supervisor_argv(argv: list[str]) -> tuple[str, str] | None:
+    if len(argv) != 2 or argv[0] not in _SUPERVISOR_MODES or argv[1] not in _HOST_MODES:
+        return None
+    return argv[0], argv[1]
+
+
+def _run_remote_mode(host_mode: str) -> int:
     import signal
 
     try:
@@ -191,6 +199,8 @@ def _run_remote_mode() -> int:
         os.close(4)
         for package_name in _REMOTE_PACKAGES:
             _load_package(package_name)
+        from oc_orchestrator.runtime import configure_host_mode
+        configure_host_mode(host_mode)
         from oc_openai.cli import StreamTerminal
         from oc_remote.session import run_remote_cli_intent
         terminal = StreamTerminal(sys.stdin, sys.stdout, sys.stderr)
@@ -203,21 +213,24 @@ def _run_remote_mode() -> int:
 
 
 def main() -> int:
-    mode = sys.argv[1:]
-    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or mode not in (["--admission"], ["--remote-session"]):
+    parsed = _parse_supervisor_argv(sys.argv[1:])
+    if not sys.flags.isolated or not sys.flags.dont_write_bytecode or parsed is None:
         print("oc-sandbox: isolated workstation supervisor invocation required.", file=sys.stderr)
         return 2
+    mode, host_mode = parsed
     try:
         _disable_core_dumps()
     except (OSError, ValueError):
         print("oc-sandbox: could not disable core dumps.", file=sys.stderr)
         return 1
-    if mode == ["--remote-session"]:
-        return _run_remote_mode()
+    if mode == "--remote-session":
+        return _run_remote_mode(host_mode)
     try:
         parent = _admission_parent()
         for package_name in _ADMISSION_PACKAGES:
             _load_package(package_name)
+        from oc_orchestrator.runtime import configure_host_mode
+        configure_host_mode(host_mode)
         from oc_openai.cli import StreamTerminal
         from oc_openai.session_admission import AdmissionChannel, run_admission_session
         terminal = StreamTerminal(sys.stdin, sys.stdout, sys.stderr)

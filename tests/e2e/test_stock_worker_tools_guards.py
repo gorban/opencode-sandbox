@@ -1910,22 +1910,22 @@ class DriverGuardTests(unittest.TestCase):
                 projection_fixture, PROJECTED_TREE=project, PYTHON=python, Path=lambda _: root / "proc",
                 checked_node=MagicMock(), process_start=lambda _: 9,
             ):
-                argv(supervisor, b"--admission")
+                argv(supervisor, b"--admission", b"distrobox")
                 projection_fixture.verify_supervisor(25, 9, state)
-                for extra in ((), (b"--admission", b"--admission"), (b"--other",),
+                for extra in ((), (b"--admission",), (b"--admission", b"--admission"), (b"--other",),
                               (b"--other", b"--admission")):
                     argv(supervisor, *extra)
                     with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, "outside the measured"):
                         projection_fixture.verify_supervisor(25, 9, state)
-                argv(supervisor, b"--admission")
+                argv(supervisor, b"--admission", b"distrobox")
                 (proc / "cmdline").write_bytes((proc / "cmdline").read_bytes().removesuffix(b"\0"))
                 with self.assertRaisesRegex(RuntimeError, "outside the measured"):
                     projection_fixture.verify_supervisor(25, 9, state)
                 for source, executable in ((driver, python), (supervisor, "/other/python3")):
-                    argv(source, b"--admission", executable=executable)
+                    argv(source, b"--admission", b"distrobox", executable=executable)
                     with self.assertRaisesRegex(RuntimeError, "outside the measured"):
                         projection_fixture.verify_supervisor(25, 9, state)
-                argv(supervisor, b"--admission")
+                argv(supervisor, b"--admission", b"distrobox")
                 for start, uid in ((8, 1001), (9, 1002)):
                     refused = SimpleNamespace(uid=uid, supervisor_sha256=state.supervisor_sha256)
                     with self.assertRaisesRegex(RuntimeError, "outside the measured"):

@@ -699,7 +699,7 @@ from pathlib import Path
 import sys
 import time
 
-assert sys.argv[1:] == ["--admission"]
+assert len(sys.argv[1:]) == 2 and sys.argv[1] == "--admission" and sys.argv[2] in ("local", "distrobox")
 with os.fdopen(3, "rb") as requests, os.fdopen(4, "wb", buffering=0) as replies:
     intent = json.loads(requests.readline())
     replies.write(b"ADMITTED\\n")

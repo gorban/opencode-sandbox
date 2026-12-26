@@ -1050,7 +1050,7 @@ raise SystemExit(2)
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
             f"out = {str(capture_file)!r}\n"
-            "if sys.argv[1:] == ['--admission']:\n"
+            "if len(sys.argv[1:]) == 2 and sys.argv[1] == '--admission' and sys.argv[2] in ('local', 'distrobox'):\n"
             "    with os.fdopen(3, 'rb', buffering=0) as rd, os.fdopen(4, 'wb', buffering=0) as wr:\n"
             "        intent_line = b''\n"
             "        while not intent_line.endswith(b'\\n'):\n"

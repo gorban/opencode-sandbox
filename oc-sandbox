@@ -754,7 +754,8 @@ if [[ -n $WT_ARG ]]; then
 fi
 
 run_remote_mode() {
-  local helper remote_intent remote_action=launch remote_cwd=/sandbox push_path="" pull_dest="" terminal_in terminal_out remote_pid remote_rfd remote_wfd rc=0
+  local helper remote_intent remote_action=launch remote_cwd=/sandbox push_path="" pull_dest="" terminal_in terminal_out remote_pid remote_rfd remote_wfd session_host=local rc=0
+  if [[ -n ${CONTAINER_ID:-} ]]; then session_host=distrobox; fi
   helper=$SCRIPT_DIR/oc-openai-session.py
   verify_openai_helper "$helper"
   case "$REMOTE_PREFLIGHT:$LIST:$DELETE:$EXEC:$PULL_ACTION" in
@@ -806,7 +807,7 @@ print(json.dumps({
     cd -- "$SCRIPT_DIR" || exit 2
     exec /usr/bin/env -i HOME="$HOME" TERM="${TERM:-xterm-256color}" PATH=/usr/bin:/bin \
       SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
-      /usr/bin/python3 -IB "$helper" --remote-session \
+      /usr/bin/python3 -IB "$helper" --remote-session "$session_host" \
       3<&0 4>&1 0<&"$terminal_in" 1>&"$terminal_out" {terminal_in}<&- {terminal_out}>&-
   }
   remote_pid=$!
@@ -1638,7 +1639,8 @@ managed_response_idle() {
 }
 
 admit_managed_session() {
-  local helper intent workspace_mode=automatic terminal_in terminal_out
+  local helper intent workspace_mode=automatic terminal_in terminal_out session_host=local
+  if [[ -n ${CONTAINER_ID:-} ]]; then session_host=distrobox; fi
   helper=$SCRIPT_DIR/oc-openai-session.py
   verify_openai_helper "$helper"
   [[ -z $CWD_ARG ]] || workspace_mode=explicit
@@ -1660,7 +1662,7 @@ print(json.dumps(dict(zip(keys, sys.argv[1:], strict=True))))
   coproc OC_MANAGED_SESSION {
     cd -- "$SCRIPT_DIR" || exit 2
     exec /usr/bin/env -i HOME="$HOME" TERM="${TERM:-xterm-256color}" PATH=/usr/bin:/bin \
-      /usr/bin/python3 -IB "$helper" --admission \
+      /usr/bin/python3 -IB "$helper" --admission "$session_host" \
       3<&0 4>&1 0<&"$terminal_in" 1>&"$terminal_out" {terminal_in}<&- {terminal_out}>&-
   }
   MANAGED_PID=$!

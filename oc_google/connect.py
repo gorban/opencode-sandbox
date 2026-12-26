@@ -17,7 +17,7 @@ import termios
 import time
 
 from oc_orchestrator.runtime import Failure, check_private_directory, get_host_mode, host, scratch_parent
-from oc_providers.config import _account_home, _open_trusted_dir, load_provider_config
+from oc_providers.config import _account_home, _open_trusted_dir, load_managed_provider_config_with_digest
 from oc_providers.contracts import is_valid_instance_label, is_valid_model_slug
 from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldLockBusyError, OrdinaryHoldStore
 
@@ -596,7 +596,7 @@ def _connect_metadata_for(label):
     """Complete attended metadata enrollment and return only private catalog data."""
     if not is_valid_instance_label(label):
         raise ConnectError("Invalid Google registration label.")
-    config = load_provider_config()
+    config, _ = load_managed_provider_config_with_digest()
     spec = config.get("google", label) if config is not None else None
     if spec is None or not spec.enabled or spec.auth_mode != "subscription" or spec.cli_path is not None:
         raise ConnectError(
@@ -827,7 +827,7 @@ def status_report(*, stream=None, runtime_parent=None) -> int:
 
     out = stream if stream is not None else sys.stdout
     inventory = RegistrationJournal.list_labels()
-    config = load_provider_config()
+    config, _ = load_managed_provider_config_with_digest()
     enabled = [
         spec.label for spec in (config.instances if config is not None else ())
         if spec.kind == "google" and spec.enabled

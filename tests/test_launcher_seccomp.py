@@ -711,7 +711,7 @@ class ManagedSessionHardeningTests(unittest.TestCase):
             "libc = types.SimpleNamespace(prctl=lambda *a: calls.append(a) or -1)\n"
             "ctypes.CDLL = lambda *a, **kw: libc\n"
             "resource.setrlimit = lambda *a, **kw: calls.append(('rlimit', a))\n"
-            "sys.argv = [sys.argv[1], '--admission']\n"
+            "sys.argv = [sys.argv[1], '--admission', 'distrobox']\n"
             "rc = mod.main()\n"
             "assert ('rlimit', (resource.RLIMIT_CORE, (0, 0))) in calls, calls\n"
             "assert (4, 0, 0, 0, 0) in calls, calls\n"

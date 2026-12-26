@@ -305,6 +305,9 @@ class AdmissionTests(unittest.TestCase):
             package = self.state / name
             package.mkdir()
             (package / "__init__.py").touch()
+        (self.state / "oc_orchestrator" / "runtime.py").write_text(
+            "def configure_host_mode(mode): assert mode in ('local', 'distrobox')\n", encoding="ascii",
+        )
         (self.state / "oc_openai" / "cli.py").write_text(
             "def StreamTerminal(*streams): return streams\n", encoding="ascii",
         )
@@ -322,7 +325,7 @@ class AdmissionTests(unittest.TestCase):
         launcher = self.state / "oc-sandbox"
         launcher.write_text(
             "set -euo pipefail\n"
-            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission 3<&0 4>&1; }\n'
+            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission distrobox 3<&0 4>&1; }\n'
             'pid=$!\n'
             'IFS= read -r -t 3 -u "${ADMISSION[0]}" reply\n'
             '[[ $reply == VALID ]]\n'
@@ -335,7 +338,7 @@ class AdmissionTests(unittest.TestCase):
         )
         self.assertEqual(private.returncode, 0, private.stderr)
         direct = subprocess.run(
-            ["/usr/bin/python3", "-IB", str(helper), "--admission"],
+            ["/usr/bin/python3", "-IB", str(helper), "--admission", "distrobox"],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
         )
         self.assertEqual(direct.returncode, 1)
@@ -350,7 +353,7 @@ class AdmissionTests(unittest.TestCase):
 
         # Non-shebang bash forms (-s, omitted -p, option-argument like -o pipefail) must be refused.
         check_cmd = (
-            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission 3<&0 4>&1; }\n'
+            'coproc ADMISSION { exec /usr/bin/python3 -IB "$1" --admission distrobox 3<&0 4>&1; }\n'
             'wait "$!"\n'
         )
         for label, argv, stdin_bytes in (

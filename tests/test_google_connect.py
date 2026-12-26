@@ -809,7 +809,7 @@ class ConnectTest(unittest.TestCase):
 
     def test_cli_path_is_refused_before_terminal_or_resources(self):
         spec = SimpleNamespace(enabled=True, auth_mode="subscription", cli_path="/path/ignored")
-        with patch.object(connect, "load_provider_config", return_value=Mock(get=Mock(return_value=spec))), \
+        with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(Mock(get=Mock(return_value=spec)), None)), \
                 patch.object(connect, "_attended_owner") as attended, patch.object(connect, "RegistrationJournal") as journal:
             with self.assertRaisesRegex(connect.ConnectError, "without a CLI override"):
                 connect.connect_for("fixture")
@@ -819,7 +819,7 @@ class ConnectTest(unittest.TestCase):
     def test_consent_refusal_precedes_runtime_openssl_and_journal(self):
         spec = SimpleNamespace(enabled=True, auth_mode="subscription", cli_path=None)
         owner = Mock(consent=Mock(return_value=False))
-        with patch.object(connect, "load_provider_config", return_value=Mock(get=Mock(return_value=spec))), \
+        with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(Mock(get=Mock(return_value=spec)), None)), \
                 patch.object(connect, "_attended_owner", return_value=nullcontext(owner)), \
                 patch.object(connect, "_preflight"), patch.object(connect, "_private_runtime") as place, \
                 patch.object(connect, "_artifacts", return_value=nullcontext(1)), \
@@ -848,7 +848,7 @@ class ConnectTest(unittest.TestCase):
                     member.chmod(0o620 if failure == "writable" else 0o600)
                 source_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
                 try:
-                    with patch.object(connect, "load_provider_config", return_value=Mock(get=Mock(return_value=spec))), \
+                    with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(Mock(get=Mock(return_value=spec)), None)), \
                             patch.object(connect, "_attended_owner", return_value=nullcontext(owner)), \
                             patch.object(connect, "_preflight"), patch.object(connect, "_private_runtime") as place, \
                             patch.object(connect, "_artifacts", return_value=nullcontext(source_fd)), \
@@ -914,7 +914,7 @@ class ConnectTest(unittest.TestCase):
                     return Mock(stdout={"id": b"1000\n", "readlink": b"net:[123]\n",
                                         "stat": b"0 755\n", "test": b""}[tool])
 
-                with patch.object(connect, "load_provider_config", return_value=config), \
+                with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(config, None)), \
                         patch.object(connect, "_attended_owner", return_value=nullcontext(owner)), \
                         patch.object(connect.os, "getuid", return_value=1000), \
                         patch.object(connect.os, "geteuid", return_value=1000), \
@@ -976,7 +976,7 @@ class ConnectTest(unittest.TestCase):
             with runtime_scope:
                 events.append("cold")
 
-        with patch.object(connect, "load_provider_config", return_value=Mock(get=Mock(return_value=spec))), \
+        with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(Mock(get=Mock(return_value=spec)), None)), \
                 patch.object(connect, "_attended_owner", return_value=nullcontext(owner)), \
                 patch.object(connect, "_preflight"), patch.object(connect, "_private_runtime", place), \
                 patch.object(connect, "_artifacts", return_value=nullcontext(1)), \
@@ -991,7 +991,7 @@ class ConnectTest(unittest.TestCase):
         self.assertIs(reopen.call_args.args[1], enrollment)
 
     def test_invalid_label_stops_before_config(self):
-        with patch.object(connect, "load_provider_config") as config:
+        with patch.object(connect, "load_managed_provider_config_with_digest") as config:
             with self.assertRaisesRegex(connect.ConnectError, "Invalid Google registration label"):
                 connect.connect_for("../../sandbox")
         config.assert_not_called()
@@ -1384,7 +1384,7 @@ class RuntimeCustodyTest(unittest.TestCase):
 
         refuse = refuse_callback if kind == "callback" else refuse_token
         try:
-            with patch.object(connect, "load_provider_config", return_value=Mock(get=Mock(return_value=spec))), \
+            with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(Mock(get=Mock(return_value=spec)), None)), \
                     patch.object(connect, "scratch_parent", return_value=runtime), \
                     patch.object(connect, "_preflight"), patch.object(connect, "_private_runtime", place), \
                     patch.object(connect, "_artifacts", return_value=nullcontext(1)), \
@@ -1419,7 +1419,7 @@ class RuntimeCustodyTest(unittest.TestCase):
                     raise connect.ConnectError("synthetic diagnostic output refusal")
 
                 owner.write_once.side_effect = refuse_write
-                with patch.object(connect, "load_provider_config", return_value=Mock(get=Mock(return_value=spec))), \
+                with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(Mock(get=Mock(return_value=spec)), None)), \
                         patch.object(connect, "scratch_parent", return_value=runtime), \
                         patch.object(connect, "_preflight"), patch.object(connect, "_attended_owner",
                                                                           return_value=nullcontext(owner)), \
@@ -2277,8 +2277,8 @@ class GoogleStandaloneStatusAndErrorTests(unittest.TestCase):
                 patch.object(os, "read", side_effect=spy_read),
                 patch.object(_cli_reg.RegistrationJournal, "read_historical_catalog", cat_with_bad),
                 patch.object(
-                    connect, "load_provider_config",
-                    side_effect=lambda: _cli_provider_config.load_provider_config(config_dir=cfg_dir),
+                    connect, "load_managed_provider_config_with_digest",
+                    side_effect=lambda: _cli_provider_config.load_managed_provider_config_with_digest(config_dir=cfg_dir),
                 ),
             ):
                 rc = connect.status_report(stream=out, runtime_parent=self.runtime)
@@ -2306,8 +2306,8 @@ class GoogleStandaloneStatusAndErrorTests(unittest.TestCase):
 
         out2 = _cli_io.StringIO()
         with patch.object(
-            connect, "load_provider_config",
-            side_effect=lambda: _cli_provider_config.load_provider_config(config_dir=cfg_dir),
+            connect, "load_managed_provider_config_with_digest",
+            side_effect=lambda: _cli_provider_config.load_managed_provider_config_with_digest(config_dir=cfg_dir),
         ):
             rc2 = connect.status_report(stream=out2, runtime_parent=self.runtime)
         text2 = out2.getvalue()
@@ -2339,7 +2339,7 @@ class GoogleStandaloneStatusAndErrorTests(unittest.TestCase):
         ):
             connect._preflight(self.runtime)
 
-        with patch.object(connect, "load_provider_config", return_value=None), self.assertRaises(connect.ConnectError) as ctx:
+        with patch.object(connect, "load_managed_provider_config_with_digest", return_value=(None, None)), self.assertRaises(connect.ConnectError) as ctx:
             connect._connect_metadata_for("personal")
         self.assertIn("[providers.google.personal]", str(ctx.exception))
 
@@ -2538,7 +2538,7 @@ class GoogleStandaloneLauncherDispatchTests(unittest.TestCase):
 
         with patch.object(_reg, "_account_home", return_value=fake_home), \
                 patch.object(connect, "_account_home", return_value=fake_home), \
-                patch.object(connect, "load_provider_config", return_value=None):
+                patch.object(connect, "load_managed_provider_config_with_digest", return_value=(None, None)):
             # Status shows held for BOTH co-affected labels and reconnect needed for legacy!
             buf = io.StringIO()
             rc_st = connect.status_report(stream=buf, runtime_parent=fake_home / "rt")
@@ -2856,7 +2856,7 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         with (
             patch.object(_cli_reg, "_account_home", return_value=empty_home),
             patch.object(connect, "_account_home", return_value=empty_home),
-            patch.object(connect, "load_provider_config", return_value=None),
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(None, None)),
         ):
             self.assertEqual(connect.status_report(stream=empty_out, runtime_parent=self.runtime / "none"), 0)
         self.assertIn("No Google registrations found.", empty_out.getvalue())
@@ -2870,7 +2870,7 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         with (
             patch.object(_cli_reg, "_account_home", return_value=empty_home),
             patch.object(connect, "_account_home", return_value=empty_home),
-            patch.object(connect, "load_provider_config", return_value=None),
+            patch.object(connect, "load_managed_provider_config_with_digest", return_value=(None, None)),
         ):
             self.assertEqual(connect.status_report(stream=vb_out, runtime_parent=self.runtime / "none"), 0)
         self.assertIn("Verified build store cleanup pending", vb_out.getvalue())
@@ -3042,3 +3042,67 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
         ):
             self.assertEqual(connect.recover_hold_for("personal", err_stream=_cli_io.StringIO()), 0)
         self.assertIn("No ordinary hold is active", "".join(owner_none.written))
+
+    def test_connect_and_status_accept_dormant_profile_sets_and_refuse_selected_set(self):
+        cfg_dir = self.home / ".config" / "oc-sandbox"
+        cfg_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        dormant_toml = (
+            "[providers.google.personal]\n"
+            "enabled = true\n"
+            'auth_mode = "subscription"\n\n'
+            "[profile_sets.dev]\n"
+            'default_provider = "google/personal"\n'
+            'default_model = "gemini-2.5-flash"\n\n'
+            "[profile_sets.dev.members]\n"
+            '"google/personal" = ["gemini-2.5-flash"]\n'
+        )
+        selected_toml = '[launch]\nprofile_set = "dev"\n\n' + dormant_toml
+        cfg_file = cfg_dir / "providers.toml"
+        cfg_file.write_text(dormant_toml, encoding="utf-8")
+        cfg_file.chmod(0o600)
+
+        def _load_from_scratch():
+            return _cli_provider_config.load_managed_provider_config_with_digest(
+                config_dir=cfg_dir,
+                sandbox_dir=self.home / "opencode-sandbox",
+            )
+
+        out = _cli_io.StringIO()
+        with (
+            patch.object(_cli_reg, "_account_home", return_value=self.home),
+            patch.object(connect, "_account_home", return_value=self.home),
+            patch.object(connect, "load_managed_provider_config_with_digest", side_effect=_load_from_scratch),
+        ):
+            rc = connect.status_report(stream=out, runtime_parent=self.runtime)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("personal: not connected", out.getvalue())
+
+        owner = Mock(consent=Mock(return_value=False))
+        with (
+            patch.object(connect, "load_managed_provider_config_with_digest", side_effect=_load_from_scratch),
+            patch.object(connect, "_attended_owner", return_value=nullcontext(owner)),
+            patch.object(connect, "_preflight"),
+            patch.object(connect, "_artifacts", return_value=nullcontext(1)),
+            patch.object(connect, "verify_standalone_source"),
+            self.assertRaisesRegex(connect.ConnectError, "cancelled"),
+        ):
+            connect.connect_for("personal")
+        owner.consent.assert_called_once_with("personal")
+
+        cfg_file.write_text(selected_toml, encoding="utf-8")
+        cfg_file.chmod(0o600)
+        with (
+            patch.object(_cli_reg, "_account_home", return_value=self.home),
+            patch.object(connect, "_account_home", return_value=self.home),
+            patch.object(connect, "load_managed_provider_config_with_digest", side_effect=_load_from_scratch),
+            self.assertRaises(_cli_provider_config.ProviderConfigError) as st_err,
+        ):
+            connect.status_report(stream=_cli_io.StringIO(), runtime_parent=self.runtime)
+        self.assertEqual(st_err.exception.code, "named_profile_set_unavailable")
+
+        with (
+            patch.object(connect, "load_managed_provider_config_with_digest", side_effect=_load_from_scratch),
+            self.assertRaises(_cli_provider_config.ProviderConfigError) as cn_err,
+        ):
+            connect.connect_for("personal")
+        self.assertEqual(cn_err.exception.code, "named_profile_set_unavailable")

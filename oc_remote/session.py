@@ -41,9 +41,10 @@ from oc_providers.catalog import (
     build_multi_provider_opencode_config,
     claude_opaque_model_id,
     plan_interactive_launch,
+    snapshot_launch_selections,
     validate_opencode_config,
 )
-from oc_providers.config import LaunchDefaults, load_provider_config
+from oc_providers.config import LaunchDefaults, load_managed_provider_config_with_digest
 from oc_providers.contracts import (
     RELAY_PORT_MAX,
     RELAY_PORT_MIN,
@@ -1655,7 +1656,7 @@ class _HandshakeSessionSpec:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _PlannedRemoteLaunch:
-    """Offline-validated provider plan, slot wiring, and derived CWD for a remote launch."""
+    """Offline-validated provider plan, slot wiring, drift check, and derived CWD for a remote launch."""
 
     active_adapters: Mapping[str, ProviderSessionAdapter]
     plan: object
@@ -1664,6 +1665,7 @@ class _PlannedRemoteLaunch:
     opencode_cfg: Mapping[str, object]
     claude_routes: Mapping[str, object] | None
     derived_cwd: str
+    verify_snapshot: Callable[[], None]
 
 
 def _run_pull_patch_action(
@@ -1911,10 +1913,11 @@ def run_remote_session(
                     sandbox_root=sandbox_root,
                     home=resolved_home,
                 )
-                plan, slot_ports, slot_tokens, opencode_cfg, claude_routes = _plan_remote_slots(
+                plan, slot_ports, slot_tokens, opencode_cfg, claude_routes, verify_snapshot = _plan_remote_slots_checked(
                     intent=intent,
                     instance=instance,
                     config_dir=config_dir,
+                    sandbox_root=sandbox_root,
                     adapters=active_adapters,
                     provider_config=provider_config,
                     terminal=terminal,
@@ -1934,6 +1937,7 @@ def run_remote_session(
                     opencode_cfg=opencode_cfg,
                     claude_routes=claude_routes,
                     derived_cwd=derived_cwd,
+                    verify_snapshot=verify_snapshot,
                 )
             resolved_ip = active_deps.ip_resolver(profile.host)
             bundle = active_deps.bundle_builder(script_dir)
@@ -2015,7 +2019,44 @@ def _resolve_active_adapters(adapters: Mapping[str, ProviderSessionAdapter] | No
     return _resolve_remote_adapters(adapters)
 
 
-def _plan_remote_slots(
+def _load_remote_provider_config(
+    config_dir: Path,
+    sandbox_root: Path | None,
+    provider_config,
+):
+    if provider_config is not None:
+        return provider_config, None
+    return load_managed_provider_config_with_digest(
+        config_dir=config_dir,
+        sandbox_dir=sandbox_root,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RemoteAdmissionSnapshot:
+    provider_filter: str
+    config_dir: Path
+    sandbox_root: Path | None
+    injected_config: bool
+    config: object
+    config_digest: str | None
+    selection: Mapping[str, object]
+
+    def verify(self, adapters: Mapping[str, ProviderSessionAdapter]) -> None:
+        if (
+            not self.injected_config
+            and load_managed_provider_config_with_digest(
+                config_dir=self.config_dir,
+                sandbox_dir=self.sandbox_root,
+            ) != (self.config, self.config_digest)
+        ) or snapshot_launch_selections(self.provider_filter, adapters) != self.selection:
+            raise LaunchRefusedError(
+                "launch_config_drift",
+                "Provider configuration or selection changed. Start a fresh launch.",
+            )
+
+
+def _plan_remote_slots_checked(
     *,
     intent: RemoteLaunchIntent,
     instance: str,
@@ -2023,8 +2064,18 @@ def _plan_remote_slots(
     adapters: Mapping[str, ProviderSessionAdapter],
     provider_config,
     terminal,
-) -> tuple[object, dict[str, int], dict[str, str], dict[str, object], dict[str, object] | None]:
-    cfg = load_provider_config(config_dir=config_dir) if provider_config is None else provider_config
+    sandbox_root: Path | None = None,
+) -> tuple[object, dict[str, int], dict[str, str], dict[str, object], dict[str, object] | None, Callable[[], None]]:
+    cfg, cfg_digest = _load_remote_provider_config(config_dir, sandbox_root, provider_config)
+    snapshot = _RemoteAdmissionSnapshot(
+        provider_filter=intent.provider_filter,
+        config_dir=config_dir,
+        sandbox_root=sandbox_root,
+        injected_config=provider_config is not None,
+        config=cfg,
+        config_digest=cfg_digest,
+        selection=snapshot_launch_selections(intent.provider_filter, adapters),
+    )
     saw_claude_ready = False
 
     def _track_preflight(adapter: ProviderSessionAdapter, spec):
@@ -2045,6 +2096,11 @@ def _plan_remote_slots(
         terminal=wrapped_terminal,
         preflight=_track_preflight,
     )
+
+    def _verify_snapshot() -> None:
+        snapshot.verify(adapters)
+
+    _verify_snapshot()
     if not plan.admitted or len(plan.admitted) > _MAX_SLOTS:
         raise RemoteSessionError(
             "invalid_slot_count",
@@ -2068,6 +2124,28 @@ def _plan_remote_slots(
         claude_agent_provider=use_claude_agent,
     )
     claude_routes = build_claude_routes_payload(plan=plan, slot_ports=slot_ports, slot_tokens=slot_tokens)
+    return plan, slot_ports, slot_tokens, opencode_cfg, claude_routes, _verify_snapshot
+
+
+def _plan_remote_slots(
+    *,
+    intent: RemoteLaunchIntent,
+    instance: str,
+    config_dir: Path,
+    adapters: Mapping[str, ProviderSessionAdapter],
+    provider_config,
+    terminal,
+    sandbox_root: Path | None = None,
+) -> tuple[object, dict[str, int], dict[str, str], dict[str, object], dict[str, object] | None]:
+    plan, slot_ports, slot_tokens, opencode_cfg, claude_routes, _ = _plan_remote_slots_checked(
+        intent=intent,
+        instance=instance,
+        config_dir=config_dir,
+        adapters=adapters,
+        provider_config=provider_config,
+        terminal=terminal,
+        sandbox_root=sandbox_root,
+    )
     return plan, slot_ports, slot_tokens, opencode_cfg, claude_routes
 
 
@@ -2298,6 +2376,7 @@ def _execute_remote_launch(
                 _NEXT_PREFLIGHT,
             )
         _install_bundle_if_needed(conn.ssh, conn.bundle)
+        planned.verify_snapshot()
         _configure_remote_claude_context(
             planned.plan, planned.active_adapters, planned.slot_tokens, derived_cwd=planned.derived_cwd,
         )
