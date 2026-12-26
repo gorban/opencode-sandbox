@@ -712,3 +712,8 @@ step.
         no-op branch handling, SELinux `relabel=private` confinement without `label=disable`, fixed
         host Podman/distrobox paths with allowlisted env and digest-pinned image refs, and locked
         per-merge staging ref delivery).
+- [ ] **(open; not decided for a release)** Attended CLI `workflow revoke` command (`oc-sandbox workflow revoke <run_id>`):
+      no attended CLI command exists today to revoke a running, paused, or unprojectable workflow run
+      by hand (only host-internal `WorkflowEngine.revoke_run` / `stop_paused_run` helpers exist).
+      Until an attended CLI command is designed, approved through Gate 1 and Gate 2, and shipped,
+      host copy and dashboard surfaces must not direct operators to an unavailable CLI command.

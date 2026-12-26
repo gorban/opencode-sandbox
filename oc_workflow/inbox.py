@@ -1707,7 +1707,11 @@ def _project_anomaly_code_review_row(
         "recovery_line": (
             None
             if actions
-            else "No dashboard action available; revoke run via attended CLI or await gate timeout."
+            else (
+                "No dashboard action is available. A gate timeout ends this wait "
+                "only while the run is running and its plan can be loaded. "
+                "Revoking a run by hand is not available yet."
+            )
         ),
         "snooze_until_us": row["snooze_until_us"],
         "created_at_us": created_at_us,

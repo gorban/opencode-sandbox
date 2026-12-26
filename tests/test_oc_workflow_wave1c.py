@@ -1095,7 +1095,13 @@ when = "gate_timeout_fail"
             self.h.operator_dash, owner_scope=f"run:{r9}", item_id=p9.item_id
         )
         self.assertEqual(v9["actions"], [])
-        self.assertIsNotNone(v9["recovery_line"])
+        expected_recovery_line = (
+            "No dashboard action is available. A gate timeout ends this wait "
+            "only while the run is running and its plan can be loaded. "
+            "Revoking a run by hand is not available yet."
+        )
+        self.assertEqual(v9["recovery_line"], expected_recovery_line)
+        self.assertNotIn("attended CLI", str(v9["recovery_line"]))
         a9_noplan = AnomalyPinAssertion(
             displayed_item_revision=1,
             displayed_content_digest=str(v9["content_digest"]),
