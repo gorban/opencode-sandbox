@@ -327,6 +327,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             pf_beta = ad.preflight_instance(ProviderInstanceSpec(kind="claude", label="beta", enabled=True, auth_mode="subscription"))
             self.assertEqual(pf_beta.readiness, ReadinessState.NEEDS_VERIFY)
             self.assertIn("damaged", pf_beta.route_policy)
+            self.assertIn("oc-sandbox claude disconnect beta", pf_beta.route_policy)
 
             # Damaged 'beta' disconnect refuses while ANY Claude live slot is active, then succeeds once released!
             live2 = store.acquire_live_slot(rec_a.account_hold_key)
@@ -1447,7 +1448,10 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         self.assertFalse(
             any("registry.py" in item and "mounted_homes" in item for item in live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN)
         )
-        self.assertGreaterEqual(len(live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN), 3)
+        self.assertFalse(
+            any("t2c_launch.py" in item and "t2c_protocol.py" in item for item in live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN)
+        )
+        self.assertEqual(len(live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN), 2)
 
         # 1. Product code audit: live_route.py imports nothing beyond __future__ (no env/file/CLI reading);
         #    zero product code passes allow_closed_live_route_for_testing=True (or any literal override).
@@ -2805,6 +2809,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertEqual(rc_tree, 1)
                 self.assertIn("1 GiB", err_tree.getvalue())
                 self.assertIn(str(one_gib), err_tree.getvalue())
+
 
 
 if __name__ == "__main__":

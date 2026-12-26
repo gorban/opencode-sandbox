@@ -727,7 +727,7 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
             t2c_protocol.encode_t2c_line({
                 "type": "control_response",
                 "response": {"subtype": "success", "request_id": "init1", "response": {
-                    "commands": [], "agents": [], "account": {"apiProvider": "firstParty", "tokenSource": "oauth"},
+                    "commands": [], "agents": [], "account": {"apiProvider": "firstParty", "subscriptionType": "Claude Max"},
                     "claude_code_version": "2.1.257",
                     "remote_control_available": False, "remote_control_auto_enable": False,
                     "ide_rc_auto_enable_gate": False, "current_permission_mode": "default",
@@ -754,8 +754,8 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
         holder.process_child_line(
             t2c_protocol.encode_t2c_line({
                 "type": "system", "subtype": "init", "uuid": sys_uuid, "session_id": holder_sid,
-                "cwd": "/host", "tools": ["mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected"}],
-                "model": real_model, "permissionMode": "default", "slash_commands": [], "plugins": [],
+                "cwd": "/host", "tools": ["mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
+                "model": real_model, "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
                 "apiKeySource": "none", "claude_code_version": "2.1.257",
             }),
             write_child=c_out.append, write_sandbox=s_out.append,
@@ -3283,8 +3283,8 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 "    msg = json.loads(raw)\n"
                 "    if msg.get('type') == 'control_request' and msg.get('request', {}).get('subtype') == 'initialize':\n"
                 "        rid = msg['request_id']\n"
-                "        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': {'commands': [], 'agents': [], 'output_style': 'default', 'available_output_styles': ['default'], 'models': [{'value': 'claude-sonnet-4-6', 'displayName': 'Sonnet', 'description': 'S'}], 'account': {'apiProvider': 'firstParty', 'tokenSource': 'oauth'}, 'claude_code_version': '2.1.257', 'remote_control_available': False, 'remote_control_auto_enable': False, 'ide_rc_auto_enable_gate': False, 'current_permission_mode': 'default'}}}), flush=True)\n"
-                "        print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid, 'cwd': '/sandbox', 'tools': [], 'mcp_servers': [], 'model': 'claude-sonnet-4-6', 'permissionMode': 'default', 'slash_commands': [], 'apiKeySource': 'none', 'claude_code_version': '2.1.257', 'plugins': [], 'uuid': 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}), flush=True)\n"
+                "        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': {'commands': [], 'agents': [], 'output_style': 'default', 'available_output_styles': ['default'], 'models': [{'value': 'claude-sonnet-4-6', 'displayName': 'Sonnet', 'description': 'S'}], 'account': {'apiProvider': 'firstParty', 'subscriptionType': 'Claude Max'}, 'claude_code_version': '2.1.257', 'remote_control_available': False, 'remote_control_auto_enable': False, 'ide_rc_auto_enable_gate': False, 'current_permission_mode': 'default'}}}), flush=True)\n"
+                "        print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid, 'cwd': '/sandbox', 'tools': [], 'mcp_servers': [], 'model': 'claude-sonnet-4-6', 'permissionMode': 'default', 'slash_commands': [], 'skills': [], 'apiKeySource': 'none', 'claude_code_version': '2.1.257', 'plugins': [], 'uuid': 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}), flush=True)\n"
                 "    elif msg.get('type') == 'user':\n"
                 "        print(json.dumps({'type': 'stream_event', 'session_id': sid, 'event': {'type': 'message_start', 'message': {'id': 'msg_1', 'role': 'assistant', 'model': 'claude-sonnet-4-6', 'usage': {'input_tokens': 10, 'output_tokens': 1}}}}), flush=True)\n"
                 "        for _ in range(20):\n"

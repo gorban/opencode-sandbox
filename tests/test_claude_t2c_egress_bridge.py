@@ -1062,7 +1062,12 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 fake_broker = object.__new__(t2c_session_adapter.ClaudeT2cBroker)
                 fake_broker._work_root = base / "br-work"
                 fake_broker._work_root.mkdir(mode=0o700)
+                fake_broker._locks_dir = base / "br-locks"
+                fake_broker._locks_dir.mkdir(mode=0o700)
+                fake_broker._launch_id = "test-launch"
+                fake_broker._wall_clock = lambda: 1_700_000_000.0
                 fake_broker._snapshot = SimpleNamespace(
+                    label="personal",
                     config_dir=br_cfg,
                     binary_pin=SimpleNamespace(claude_version="2.1.257"),
                     models=("claude-sonnet-4-6",),

@@ -17,8 +17,6 @@ CLAUDE_UNAVAILABLE_MESSAGE: str = (
 
 REQUIRED_CLOSED_GAPS_BEFORE_OPEN: tuple[str, ...] = (
     "Interactive Claude sign-in/enrollment wiring for the host-held subscription route.",
-    "Observed OpenCode 2.3.0 Claude Agent launch flags, environment constants, and initial NDJSON "
-    "frames aligned with oc_claude/t2c_launch.py and oc_claude/t2c_protocol.py.",
     "Production wiring and review of all remaining Claude runtime protections (egress, accounting, "
     "holds, preflight, and session guards).",
 )

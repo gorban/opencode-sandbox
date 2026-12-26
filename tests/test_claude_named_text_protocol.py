@@ -493,6 +493,7 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         )
         self.assertIn(f"--model={_T2C_REAL_SONNET}", argv)
         self.assertIn("--effort=medium", argv)
+        self.assertIn("--disable-slash-commands", argv)
         self.assertIn("--permission-mode=default", argv)
         self.assertNotIn("--permission-mode=dontAsk", argv)
         self.assertIn("--no-session-persistence", argv)
@@ -507,6 +508,7 @@ class TestClaudeT2cLaunch(unittest.TestCase):
             probe, executable_path="/run/oc-claude-bin/claude", holder_session_id=_T2C_UUID_B,
         )
         self.assertNotIn("--include-partial-messages", probe_argv)
+        self.assertIn("--disable-slash-commands", probe_argv)
         self.assertNotIn("--model=", " ".join(probe_argv))
 
         for bad_exec, bad_sid in (
@@ -553,8 +555,34 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         self.assertEqual(ms["forceLoginMethod"], "claudeai")
         self.assertEqual(ms["permissions"], {"deny": ["SendMessage", "ListAgents"]})
         self.assertEqual(ms["sandbox"], {"bwrapPath": "/usr/bin/bwrap"})
+        self.assertEqual(ms["extraKnownMarketplaces"], {})
+        self.assertEqual(ms["strictKnownMarketplaces"], [])
+        expected_plugins = {
+            "cc-plugin-agents-md": False,
+            "cc-plugin-agents-md@builtin": False,
+            "cc-plugin-flag": False,
+            "cc-plugin-flag@builtin": False,
+            "cc-plugin-flag-gate": False,
+            "cc-plugin-flag-gate@builtin": False,
+            "cc-plugin-plugin-authoring": False,
+            "cc-plugin-plugin-authoring@builtin": False,
+            "cc-plugin-privacy": False,
+            "cc-plugin-privacy@builtin": False,
+            "cc-plugin-sec-default": False,
+            "cc-plugin-sec-default@builtin": False,
+            "cc-plugin-verbs": False,
+            "cc-plugin-verbs@builtin": False,
+        }
+        self.assertEqual(ms["enabledPlugins"], expected_plugins)
         ms["sandbox"]["bwrapPath"] = "/tmp/mutated"
-        self.assertEqual(t2c_launch.managed_settings_payload()["sandbox"], {"bwrapPath": "/usr/bin/bwrap"})
+        ms["enabledPlugins"]["cc-plugin-flag"] = True
+        ms["extraKnownMarketplaces"]["evil"] = {"source": "git"}
+        ms["strictKnownMarketplaces"].append("evil")
+        fresh_ms = t2c_launch.managed_settings_payload()
+        self.assertEqual(fresh_ms["sandbox"], {"bwrapPath": "/usr/bin/bwrap"})
+        self.assertEqual(fresh_ms["enabledPlugins"], expected_plugins)
+        self.assertEqual(fresh_ms["extraKnownMarketplaces"], {})
+        self.assertEqual(fresh_ms["strictKnownMarketplaces"], [])
 
 
 class TestClaudeT2cProtocol(unittest.TestCase):
@@ -1019,7 +1047,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
                 "response": {
                     "commands": ["secret"],
                     "agents": ["a"],
-                    "account": {"email": "u@example.invalid", "organization": "org", "apiProvider": "firstParty", "tokenSource": "oauth"},
+                    "account": {"email": "secret-user@example.invalid", "organization": "org", "apiProvider": "firstParty", "subscriptionType": "Claude Max"},
                     "claude_code_version": "2.1.257",
                     "remote_control_available": False,
                     "remote_control_auto_enable": False,
@@ -1034,28 +1062,65 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         )
         body = redacted["response"]["response"]
         self.assertEqual(body["commands"], [])
-        self.assertEqual(body["account"], {"apiKeySource": "none", "apiProvider": "firstParty", "tokenSource": "oauth"})
+        self.assertEqual(body["account"], {"apiKeySource": "none", "apiProvider": "firstParty"})
+        serialized_redacted = json.dumps(redacted)
+        self.assertNotIn("secret-user@example.invalid", serialized_redacted)
+        self.assertNotIn("Claude Max", serialized_redacted)
+        self.assertNotIn("subscriptionType", serialized_redacted)
         valid_init_body = {
             "claude_code_version": "2.1.257",
-            "account": {"apiProvider": "firstParty", "tokenSource": "oauth"},
+            "account": {"apiProvider": "firstParty", "subscriptionType": "Claude Max"},
             "remote_control_available": False,
             "remote_control_auto_enable": False,
             "ide_rc_auto_enable_gate": False,
             "current_permission_mode": "default",
         }
+        for ok_sub in ("max", "pro", "Claude Max", "a" * 32):
+            ok_reply = {
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "r1", "response": {
+                    **valid_init_body,
+                    "account": {"email": "leak@example.invalid", "apiProvider": "firstParty", "subscriptionType": ok_sub},
+                }},
+            }
+            ok_out = t2c_proto.verify_and_redact_initialize_response(
+                ok_reply, expected_request_id="r1", pinned_claude_version="2.1.257", projected_models=[],
+            )
+            self.assertEqual(ok_out["response"]["response"]["account"], {"apiKeySource": "none", "apiProvider": "firstParty"})
         bad_init_cases = [
             {"type": "other", "response": {}},
             {"type": "control_response", "response": {"subtype": "error", "request_id": "r1", "error": "x"}},
             {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "pending_permission_requests": [{"id": "1"}], "response": dict(valid_init_body)}},
             {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "claude_code_version": "9.0"}}},
             {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": "bad"}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiKeySource": "env", "apiProvider": "firstParty", "tokenSource": "oauth"}}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiProvider": "bedrock", "tokenSource": "oauth"}}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiProvider": "firstParty", "tokenSource": "none"}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiKeySource": "env", "apiProvider": "firstParty", "subscriptionType": "Claude Max"}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiProvider": "bedrock", "subscriptionType": "Claude Max"}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiProvider": "firstParty"}}}},
             {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "current_permission_mode": "dontAsk"}}},
             {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "current_permission_mode": "bypassPermissions"}}},
             {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {k: v for k, v in valid_init_body.items() if k != "current_permission_mode"}}},
         ]
+        for bad_sub in (
+            None, 123, "", " ", " max", "max ", "Claude  Max", "max\t", "max\n", "max\x00",
+            "a" * 33, "max\u00e9", "none", "None", "NONE", "null", "NULL", "unknown", "Unknown", "free", "Free",
+        ):
+            bad_sub_reply = {
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "r1", "response": {
+                    **valid_init_body,
+                    "account": {"email": "private-email@example.invalid", "apiProvider": "firstParty", "subscriptionType": bad_sub},
+                }},
+            }
+            with self.assertRaises(t2c_launch.T2cRefusal) as sub_ctx:
+                t2c_proto.verify_and_redact_initialize_response(
+                    bad_sub_reply, expected_request_id="r1", pinned_claude_version="2.1.257", projected_models=[],
+                )
+            self.assertEqual(sub_ctx.exception.code, "missing_subscription_type")
+            self.assertEqual(sub_ctx.exception.field, "subscriptionType")
+            err_blob = str(sub_ctx.exception) + json.dumps(sub_ctx.exception.receipt())
+            self.assertNotIn("private-email@example.invalid", err_blob)
+            if isinstance(bad_sub, str) and len(bad_sub.strip()) >= 2:
+                self.assertNotIn(bad_sub, err_blob)
         for rc_key in ("remote_control_available", "remote_control_auto_enable", "ide_rc_auto_enable_gate"):
             bad_init_cases.append({"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {k: v for k, v in valid_init_body.items() if k != rc_key}}})
             for bad_rc_val in (True, 0, "false", None):
@@ -1105,9 +1170,9 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         sys_init = {
             "type": "system", "subtype": "init", "uuid": _T2C_UUID_A, "session_id": _T2C_UUID_B,
             "cwd": "/host/secret", "tools": ["mcp__opencode__read"],
-            "mcp_servers": [{"name": "opencode", "status": "connected"}],
+            "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
             "model": _T2C_REAL_SONNET, "permissionMode": "default",
-            "slash_commands": [], "plugins": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
+            "slash_commands": [], "plugins": [], "skills": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
         }
         clean_sys = t2c_proto.validate_system_frame(
             sys_init,
@@ -1118,11 +1183,11 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         self.assertEqual(clean_sys["session_id"], _T2C_UUID_A)
         self.assertEqual(clean_sys["model"], _T2C_OPAQUE_WORK)
         self.assertEqual(clean_sys["cwd"], "/sandbox")
-        # P2-2: apiKeySource omitted or None is also accepted on system/init (real OAuth mode)
-        sys_init_none_key = {k: v for k, v in sys_init.items() if k != "apiKeySource"}
+        self.assertEqual(clean_sys["mcp_servers"], [{"name": "opencode", "status": "connected"}])
+        # terminal_slash_commands: [] is also accepted on system/init
         self.assertEqual(
             t2c_proto.validate_system_frame(
-                sys_init_none_key,
+                {**sys_init, "terminal_slash_commands": []},
                 expected_holder_session=_T2C_UUID_B, session_alias=_T2C_UUID_A,
                 expected_real_model=_T2C_REAL_SONNET, opaque_model_id=_T2C_OPAQUE_WORK,
                 pinned_claude_version="2.1.257", expected_tools=frozenset({"read"}), expect_opencode_mcp=True, derived_cwd="/sandbox",
@@ -1134,8 +1199,23 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             {"type": "system", "subtype": ""},
             {**sys_init, "permissionMode": "dontAsk"},
             {**sys_init, "permissionMode": "bypassPermissions"},
+            {k: v for k, v in sys_init.items() if k != "apiKeySource"},
+            {**sys_init, "apiKeySource": None},
             {**sys_init, "apiKeySource": "env"},
+            {k: v for k, v in sys_init.items() if k != "skills"},
+            {**sys_init, "skills": ["builtin-skill"]},
+            {**sys_init, "terminal_slash_commands": ["help"]},
+            {**sys_init, "terminal_slash_commands": "[]"},
+            {**sys_init, "plugins": ["cc-plugin-flag"]},
+            {**sys_init, "slash_commands": ["/help"]},
             {**sys_init, "mcp_servers": []},
+            {**sys_init, "mcp_servers": [{"name": "opencode", "status": "connected"}]},
+            {**sys_init, "mcp_servers": [{"name": "opencode", "status": "connected", "source": "user"}]},
+            {**sys_init, "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk", "extra": "x"}]},
+            {**sys_init, "mcp_servers": [
+                {"name": "opencode", "status": "connected", "source": "sdk"},
+                {"name": "other", "status": "connected", "source": "sdk"},
+            ]},
             {**sys_init, "tools": ["Bash"]},
         ):
             with self.assertRaises(t2c_launch.T2cRefusal):
@@ -1797,8 +1877,8 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         # Recorded system/init + stream_event + assistant + PreToolUse + tools/call + PostToolUse + result
         t2c_proto.validate_system_frame(
             {"type": "system", "subtype": "init", "uuid": "a98415d8-68e3-446a-b2fd-e41decc5237b", "session_id": holder_sid, "cwd": "/tmp/scratch/work",
-             "tools": ["mcp__opencode__edit", "mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected"}],
-             "model": real_slug, "permissionMode": "default", "slash_commands": [], "plugins": [], "apiKeySource": "none", "claude_code_version": "2.1.257"},
+             "tools": ["mcp__opencode__edit", "mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
+             "model": real_slug, "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [], "apiKeySource": "none", "claude_code_version": "2.1.257"},
             expected_holder_session=holder_sid, session_alias=alias_sid, expected_real_model=real_slug, opaque_model_id=opaque,
             pinned_claude_version="2.1.257", expected_tools=tools, expect_opencode_mcp=True, derived_cwd="/sandbox/work",
         )

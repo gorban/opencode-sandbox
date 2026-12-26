@@ -530,7 +530,7 @@ def _c2_init_resp(req_id="init_1"):
             "response": {
                 "commands": ["secret"],
                 "agents": [],
-                "account": {"email": "u@example.invalid", "apiProvider": "firstParty", "tokenSource": "oauth"},
+                "account": {"email": "u@example.invalid", "apiProvider": "firstParty", "subscriptionType": "Claude Max"},
                 "claude_code_version": "2.1.257",
                 "remote_control_available": False,
                 "remote_control_auto_enable": False,
@@ -598,9 +598,9 @@ def _c2_handshake_primary(holder, child_lines, sandbox_lines):
         t2c_protocol.encode_t2c_line({
             "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
             "cwd": "/host/real", "tools": ["mcp__opencode__read"],
-            "mcp_servers": [{"name": "opencode", "status": "connected"}],
+            "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
             "model": _C2_REAL_SONNET, "permissionMode": "default",
-            "slash_commands": [], "plugins": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
+            "slash_commands": [], "plugins": [], "skills": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
         }),
         write_child=child_lines.append, write_sandbox=sandbox_lines.append,
     )
@@ -1884,7 +1884,7 @@ class TestClaudeT2cHolder(unittest.TestCase):
                 t2c_protocol.encode_t2c_line({
                     "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
                     "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
-                    "permissionMode": "default", "slash_commands": [], "plugins": [],
+                    "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
                     "apiKeySource": "none", "claude_code_version": "2.1.257",
                 }),
                 write_child=c.append, write_sandbox=s.append,
@@ -1903,7 +1903,7 @@ class TestClaudeT2cHolder(unittest.TestCase):
         ):
             bad_body = {
                 "commands": [], "agents": [],
-                "account": {"apiProvider": "firstParty", "tokenSource": "oauth"},
+                "account": {"apiProvider": "firstParty", "subscriptionType": "Claude Max"},
                 "claude_code_version": "2.1.257",
                 "remote_control_available": False, "remote_control_auto_enable": False,
                 "ide_rc_auto_enable_gate": False, "current_permission_mode": "default",
@@ -1922,7 +1922,7 @@ class TestClaudeT2cHolder(unittest.TestCase):
                 t2c_protocol.encode_t2c_line({
                     "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
                     "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
-                    "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                    "permissionMode": "dontAsk", "slash_commands": [], "plugins": [], "skills": [],
                     "apiKeySource": "none", "claude_code_version": "2.1.257",
                 }),
                 write_child=c.append, write_sandbox=s.append,
@@ -1971,7 +1971,7 @@ class TestClaudeT2cHolder(unittest.TestCase):
             t2c_protocol.encode_t2c_line({
                 "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
                 "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
-                "permissionMode": "default", "slash_commands": [], "plugins": [],
+                "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
                 "apiKeySource": "none", "claude_code_version": "2.1.257",
             }),
             write_child=c.append, write_sandbox=s.append,
@@ -1981,7 +1981,7 @@ class TestClaudeT2cHolder(unittest.TestCase):
             t2c_protocol.encode_t2c_line({
                 "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
                 "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
-                "permissionMode": "default", "slash_commands": [], "plugins": [],
+                "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
                 "apiKeySource": "none", "claude_code_version": "2.1.257",
             }),
             write_child=c.append, write_sandbox=s.append,
@@ -2025,7 +2025,7 @@ for line in sys.stdin:
             "type": "control_response",
             "response": {{"subtype": "success", "request_id": msg["request_id"], "response": {{
                 "commands": [], "agents": [],
-                "account": {{"apiProvider": "firstParty", "tokenSource": "oauth"}},
+                "account": {{"apiProvider": "firstParty", "subscriptionType": "Claude Max"}},
                 "claude_code_version": "2.1.257",
                 "remote_control_available": False,
                 "remote_control_auto_enable": False,
@@ -2048,7 +2048,7 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps({{
             "type": "system", "subtype": "init", "uuid": "{_C2_SYS_UUID}", "session_id": "{_C2_HOLDER_SID}",
             "cwd": "/host", "tools": [], "mcp_servers": [], "model": "{_C2_REAL_SONNET}",
-            "permissionMode": "default", "slash_commands": [], "plugins": [],
+            "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
             "apiKeySource": "none", "claude_code_version": "2.1.257",
         }}) + "\\n")
         sys.stdout.write(json.dumps({{
@@ -2579,7 +2579,7 @@ for line in sys.stdin:
             "import json, sys, time\n"
             "msg = json.loads(sys.stdin.readline())\n"
             "sys.stdout.write(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':msg['request_id'],"
-            "'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','tokenSource':'oauth'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}})+'\\n')\n"
+            "'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','subscriptionType':'Claude Max'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}})+'\\n')\n"
             "sys.stdout.flush(); time.sleep(10)\n"
         )
         self.assertEqual(_run_clock_case(init_responder, lambda sw: os.write(sw, _c2_init_req("ir1", with_mcp=False))).exit_reason, "first_message_timeout")
@@ -3255,3 +3255,158 @@ for line in sys.stdin:
             self.assertEqual([op for op, _ in captured], ["stop", "show", "kill", "show"])
             for _op, env_arg in captured:
                 self.assertEqual(env_arg, expected)
+
+    def test_cleanup_stale_oauth_refresh_lock_and_post_run_scan_notes(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = base / "cfg"
+            cfg.mkdir(mode=0o700)
+            cfg.chmod(0o700)
+
+            # 1. Clean empty config_dir -> no-op, returns ()
+            self.assertEqual(t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg), ())
+
+            # 2. Clean 0700 empty .oauth_refresh.lock dir + 0600 .oauth_refresh.lock.owner -> removed in order + fsync
+            lock_dir = cfg / ".oauth_refresh.lock"
+            owner_file = cfg / ".oauth_refresh.lock.owner"
+            lock_dir.mkdir(mode=0o700)
+            owner_file.write_text('{"pid":2}\n', encoding="ascii")
+            owner_file.chmod(0o600)
+
+            # First verify scan_post_run_state treats clean lock dir + owner as config_notes (no false hold!)
+            ws = base / "ws"
+            sc = base / "scratch"
+            ws.mkdir(mode=0o700)
+            for leaf in ("tmp", "runtime", "home"):
+                (sc / leaf).mkdir(parents=True, mode=0o700)
+            scan = t2c_namespace.scan_post_run_state(workspace_dir=ws, scratch_dir=sc, config_dir=cfg)
+            self.assertEqual(scan.anomalies, ())
+            self.assertIn("config_entry:.oauth_refresh.lock", scan.config_notes)
+            self.assertIn("config_entry:.oauth_refresh.lock.owner", scan.config_notes)
+
+            # Untrusted .oauth_refresh.lock (non-empty dir) or wide-mode .oauth_refresh.lock.owner MUST be anomalies in scan_post_run_state
+            (lock_dir / "bad_child").write_text("x", encoding="ascii")
+            owner_file.chmod(0o644)
+            bad_scan = t2c_namespace.scan_post_run_state(workspace_dir=ws, scratch_dir=sc, config_dir=cfg)
+            self.assertIn("unexpected_config_entry:.oauth_refresh.lock", bad_scan.anomalies)
+            self.assertIn("unexpected_config_entry:.oauth_refresh.lock.owner", bad_scan.anomalies)
+            (lock_dir / "bad_child").unlink()
+            owner_file.chmod(0o600)
+
+            ops: list[str] = []
+            real_unlink = os.unlink
+            real_rmdir = os.rmdir
+            real_fsync = os.fsync
+            def _trace_unlink(name, *, dir_fd=None):
+                ops.append(f"unlink:{name}")
+                return real_unlink(name, dir_fd=dir_fd)
+            def _trace_rmdir(name, *, dir_fd=None):
+                ops.append(f"rmdir:{name}")
+                return real_rmdir(name, dir_fd=dir_fd)
+            def _trace_fsync(fd):
+                ops.append("fsync")
+                return real_fsync(fd)
+            with patch.object(t2c_namespace.os, "unlink", side_effect=_trace_unlink), \
+                 patch.object(t2c_namespace.os, "rmdir", side_effect=_trace_rmdir), \
+                 patch.object(t2c_namespace.os, "fsync", side_effect=_trace_fsync):
+                removed = t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            self.assertEqual(removed, (".oauth_refresh.lock.owner", ".oauth_refresh.lock"))
+            self.assertEqual(ops, ["unlink:.oauth_refresh.lock.owner", "rmdir:.oauth_refresh.lock", "fsync"])
+            self.assertFalse(owner_file.exists())
+            self.assertFalse(lock_dir.exists())
+
+            # 3. Regular file .oauth_refresh.lock + owner, owner-only, lock-only (dir & reg)
+            lock_dir.write_text("stale", encoding="ascii")
+            lock_dir.chmod(0o600)
+            owner_file.write_text("2", encoding="ascii")
+            owner_file.chmod(0o600)
+            self.assertEqual(
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg),
+                (".oauth_refresh.lock.owner", ".oauth_refresh.lock"),
+            )
+            owner_file.write_text("2", encoding="ascii")
+            owner_file.chmod(0o600)
+            self.assertEqual(t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg), (".oauth_refresh.lock.owner",))
+            lock_dir.mkdir(mode=0o700)
+            self.assertEqual(t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg), (".oauth_refresh.lock",))
+
+            # 4. Non-empty .oauth_refresh.lock dir with valid owner -> refuses WITHOUT deleting either!
+            lock_dir.mkdir(mode=0o700)
+            (lock_dir / "nested").write_text("keep", encoding="ascii")
+            owner_file.write_text("2", encoding="ascii")
+            owner_file.chmod(0o600)
+            with self.assertRaises(t2c_launch.T2cRefusal) as ne_ctx:
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            self.assertEqual(ne_ctx.exception.code, "untrusted_oauth_refresh_lock")
+            self.assertTrue(owner_file.exists())
+            self.assertTrue((lock_dir / "nested").exists())
+            (lock_dir / "nested").unlink()
+            lock_dir.rmdir()
+            owner_file.unlink()
+
+            # 5. Symlink, dir-as-owner, hardlink, wide-mode, unreadable lock dir, wrong uid -> refuse & delete neither!
+            target = base / "outside"
+            target.write_text("secret", encoding="ascii")
+            owner_file.write_text("2", encoding="ascii")
+            owner_file.chmod(0o600)
+            lock_dir.symlink_to(target)
+            with self.assertRaises(t2c_launch.T2cRefusal) as sym_ctx:
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            self.assertEqual(sym_ctx.exception.code, "untrusted_oauth_refresh_lock")
+            self.assertTrue(owner_file.exists())
+            self.assertTrue(lock_dir.is_symlink())
+            lock_dir.unlink()
+            owner_file.unlink()
+
+            owner_file.mkdir(mode=0o700)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            owner_file.rmdir()
+
+            # Hardlink owner
+            hl_other = cfg / "hl_other"
+            owner_file.write_text("2", encoding="ascii")
+            owner_file.chmod(0o600)
+            os.link(owner_file, hl_other)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            self.assertTrue(owner_file.exists())
+            hl_other.unlink()
+            owner_file.unlink()
+
+            # Wide-mode owner & wide-mode lock dir & unreadable 0000 lock dir
+            owner_file.write_text("2", encoding="ascii")
+            owner_file.chmod(0o644)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            owner_file.unlink()
+
+            lock_dir.mkdir(mode=0o755)
+            lock_dir.chmod(0o755)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            lock_dir.chmod(0o000)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            lock_dir.chmod(0o700)
+            lock_dir.rmdir()
+
+            # Bad config_dir (missing, wide mode, wrong uid) & OS error branches (lstat, fsync)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(base / "missing-cfg")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg, uid=os.getuid() + 1)
+            cfg.chmod(0o755)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            cfg.chmod(0o700)
+            with patch.object(t2c_namespace.os, "lstat", side_effect=OSError("stat fail")):
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            owner_file.write_text("2", encoding="ascii")
+            owner_file.chmod(0o600)
+            with patch.object(t2c_namespace.os, "unlink", side_effect=OSError("unlink fail")):
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
+            self.assertTrue(owner_file.exists())
+            self.assertEqual(t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg), (".oauth_refresh.lock.owner",))

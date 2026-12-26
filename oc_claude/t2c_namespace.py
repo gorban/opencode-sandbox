@@ -1037,6 +1037,74 @@ def prepare_t2c_namespace(
 
 
 _RUN_OPEN_SUFFIX = "run-open"
+_OAUTH_REFRESH_LOCK_OWNER = ".oauth_refresh.lock.owner"
+_OAUTH_REFRESH_LOCK = ".oauth_refresh.lock"
+
+
+def _untrusted_oauth_lock() -> T2cRefusal:
+    return T2cRefusal(
+        "untrusted_oauth_refresh_lock",
+        direction=_DIR_HOST, message_type=_MSG_NS, field="oauth_refresh_lock", refusal_class="upstream",
+    )
+
+
+def _inspect_oauth_refresh_entry(cfg_fd: int, name: str, *, allow_dir: bool, uid: int) -> str | None:
+    try:
+        st = os.lstat(name, dir_fd=cfg_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise _untrusted_oauth_lock() from None
+    if stat.S_ISREG(st.st_mode):
+        if st.st_uid != uid or st.st_nlink != 1 or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise _untrusted_oauth_lock()
+        return "reg"
+    if allow_dir and stat.S_ISDIR(st.st_mode):
+        try:
+            lock_dfd = os.open(name, _OPEN_DIR, dir_fd=cfg_fd)
+        except OSError:
+            raise _untrusted_oauth_lock() from None
+        try:
+            lst = os.fstat(lock_dfd)
+            if lst.st_uid != uid or (stat.S_IMODE(lst.st_mode) & 0o077) != 0 or os.listdir(lock_dfd):
+                raise _untrusted_oauth_lock()
+        finally:
+            os.close(lock_dfd)
+        return "dir"
+    raise _untrusted_oauth_lock()
+
+
+def cleanup_stale_oauth_refresh_lock(config_dir: Path, *, uid: int | None = None) -> tuple[str, ...]:
+    """Safely remove stale Claude CLI .oauth_refresh.lock[.owner] under profile lock before launch."""
+    expected_uid = os.getuid() if uid is None else uid
+    try:
+        cfg_fd = os.open(config_dir, _OPEN_DIR)
+    except OSError:
+        raise _untrusted_oauth_lock() from None
+    try:
+        cfg_st = os.fstat(cfg_fd)
+        if cfg_st.st_uid != expected_uid or stat.S_IMODE(cfg_st.st_mode) != 0o700:
+            raise _untrusted_oauth_lock()
+        owner_kind = _inspect_oauth_refresh_entry(cfg_fd, _OAUTH_REFRESH_LOCK_OWNER, allow_dir=False, uid=expected_uid)
+        lock_kind = _inspect_oauth_refresh_entry(cfg_fd, _OAUTH_REFRESH_LOCK, allow_dir=True, uid=expected_uid)
+        removed: list[str] = []
+        try:
+            if owner_kind is not None:
+                os.unlink(_OAUTH_REFRESH_LOCK_OWNER, dir_fd=cfg_fd)
+                removed.append(_OAUTH_REFRESH_LOCK_OWNER)
+            if lock_kind == "dir":
+                os.rmdir(_OAUTH_REFRESH_LOCK, dir_fd=cfg_fd)
+                removed.append(_OAUTH_REFRESH_LOCK)
+            elif lock_kind == "reg":
+                os.unlink(_OAUTH_REFRESH_LOCK, dir_fd=cfg_fd)
+                removed.append(_OAUTH_REFRESH_LOCK)
+            if removed:
+                os.fsync(cfg_fd)
+        except OSError:
+            raise _untrusted_oauth_lock() from None
+        return tuple(removed)
+    finally:
+        os.close(cfg_fd)
 
 
 def profile_refresh_lock_filename(label: str) -> str:
@@ -1572,6 +1640,17 @@ def _scan_config_subdir_recursive(
         )
 
 
+def _scan_oauth_refresh_config_entry(
+    cfg_fd: int, name: str, *, uid: int, anomalies: list[str], config_notes: list[str],
+) -> None:
+    try:
+        _inspect_oauth_refresh_entry(cfg_fd, name, allow_dir=(name == _OAUTH_REFRESH_LOCK), uid=uid)
+    except T2cRefusal:
+        anomalies.append(f"unexpected_config_entry:{name}")
+    else:
+        config_notes.append(f"config_entry:{name}")
+
+
 def _scan_config_top_entry(
     cfg_fd: int,
     name: str,
@@ -1602,6 +1681,9 @@ def _scan_config_top_entry(
             or (stat.S_IMODE(st.st_mode) & 0o077) != 0
         ):
             anomalies.append(f"unexpected_config_entry:{name}")
+        return
+    if name in (_OAUTH_REFRESH_LOCK_OWNER, _OAUTH_REFRESH_LOCK):
+        _scan_oauth_refresh_config_entry(cfg_fd, name, uid=uid, anomalies=anomalies, config_notes=config_notes)
         return
     if stat.S_ISDIR(st.st_mode):
         config_notes.append(f"config_entry:{name}")

@@ -87,6 +87,7 @@ from .t2c_namespace import (
     _OPEN_DIR,
     _SCRATCH_MOUNT,
     check_profile_run_open_marker,
+    cleanup_stale_oauth_refresh_lock,
     create_profile_run_open_marker,
     make_unit_stopper,
     prepare_t2c_namespace,
@@ -1106,6 +1107,15 @@ class ClaudeT2cBroker:
             _send_framed_line(conn, _synthetic_error_line(ref.code, msg))
             return
         try:
+            cleanup_stale_oauth_refresh_lock(self._snapshot.config_dir)
+        except T2cRefusal as ref:
+            msg = (
+                f"Claude stale OAuth refresh lock refused ({ref.code}) for '{self._snapshot.label}'; "
+                f"run `oc-sandbox claude connect {self._snapshot.label}` to re-enroll a clean profile folder."
+            )
+            _send_framed_line(conn, _synthetic_error_line(ref.code, msg))
+            return
+        try:
             self._run_holder_session(conn, entrypoint, launch, initial_opaque, initial_real)
         except T2cRefusal as ref:
             if ref.code.startswith("billing_attestation_"):
@@ -1284,6 +1294,33 @@ class ClaudeT2cBroker:
                         sock.close()
             raise
 
+    def _spawn_with_run_marker(
+        self,
+        *,
+        entrypoint: Path,
+        holder_argv: Sequence[str],
+        holder_env: Mapping[str, str],
+        private_root: Path,
+        marker_state: list[bool],
+    ) -> SpawnedClaudeProcess:
+        """Create .run-open before spawn; mark ordinary pre-spawn Exception (never BaseException) safe to remove."""
+        create_profile_run_open_marker(
+            self._locks_dir, self._snapshot.label, launch_id=self._launch_id, wall_clock=self._wall_clock,
+        )
+        marker_state[0] = True
+        try:
+            return self._runner_factory(
+                snapshot=self._snapshot,
+                entrypoint=entrypoint,
+                holder_argv=holder_argv,
+                holder_env=holder_env,
+                derived_cwd=self._derived_cwd,
+                private_root=private_root,
+            )
+        except Exception:
+            marker_state[1] = True
+            raise
+
     def _run_holder_session(
         self,
         conn: socket.socket,
@@ -1351,21 +1388,14 @@ class ClaudeT2cBroker:
             in_started = False
             out_started = False
             retired = False
-            marker_created = False
+            marker_state = [False, False]
             try:
-                locks_dir = getattr(self, "_locks_dir", None)
-                if locks_dir is not None:
-                    create_profile_run_open_marker(
-                        locks_dir, self._snapshot.label, launch_id=self._launch_id, wall_clock=self._wall_clock,
-                    )
-                    marker_created = True
-                spawned = self._runner_factory(
-                    snapshot=self._snapshot,
+                spawned = self._spawn_with_run_marker(
                     entrypoint=entrypoint,
                     holder_argv=holder_argv,
                     holder_env=holder_env,
-                    derived_cwd=self._derived_cwd,
                     private_root=private_root,
+                    marker_state=marker_state,
                 )
                 holder = ClaudeT2cHolder(
                     cfg,
@@ -1396,7 +1426,7 @@ class ClaudeT2cBroker:
                 )
                 retired = outcome.route_retired
             finally:
-                can_remove_marker = spawned is None
+                can_remove_marker = marker_state[1]
                 if spawned is not None:
                     can_remove_marker = self._finalize_holder_post_run(
                         spawned,
@@ -1407,7 +1437,7 @@ class ClaudeT2cBroker:
                     if spawned.close_control is not None:
                         with suppress(OSError):
                             spawned.close_control()
-                if marker_created and can_remove_marker:
+                if marker_state[0] and can_remove_marker:
                     remove_profile_run_open_marker(self._locks_dir, self._snapshot.label)
                 with suppress(OSError):
                     os.close(out_w)
@@ -1709,7 +1739,10 @@ class ClaudeT2cSessionAdapter:
             return InstancePreflight(
                 spec=instance,
                 readiness=ReadinessState.NEEDS_VERIFY,
-                route_policy=f"Claude profile damaged ({self._damaged_labels[instance.label]}); disconnect and reconnect",
+                route_policy=(
+                    f"Claude profile damaged ({self._damaged_labels[instance.label]}); "
+                    f"run `oc-sandbox claude disconnect {instance.label}` before reconnecting."
+                ),
             )
         snap = profiles.get(instance.label)
         if snap is None:

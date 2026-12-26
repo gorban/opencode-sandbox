@@ -69,7 +69,7 @@ for raw in sys.stdin:
                     "subtype": "success", "request_id": rid,
                     "response": {
                         "commands": [], "agents": [],
-                        "account": {"apiProvider": "firstParty", "tokenSource": "oauth"},
+                        "account": {"email": "holder-secret@example.invalid", "apiProvider": "firstParty", "subscriptionType": "Claude Max"},
                         "claude_code_version": "2.1.257",
                         "remote_control_available": False,
                         "remote_control_auto_enable": False,
@@ -93,7 +93,7 @@ for raw in sys.stdin:
                     "uuid": "11111111-1111-4111-8111-111111111111",
                     "session_id": holder_sid, "cwd": "/sandbox/app",
                     "tools": [], "mcp_servers": [], "model": model,
-                    "permissionMode": "default", "slash_commands": [], "plugins": [],
+                    "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
                     "apiKeySource": "none", "claude_code_version": "2.1.257",
                 })
     elif mtype == "control_response":
@@ -105,9 +105,9 @@ for raw in sys.stdin:
                 "uuid": "11111111-1111-4111-8111-111111111111",
                 "session_id": holder_sid, "cwd": "/sandbox/app",
                 "tools": ["mcp__opencode__read"],
-                "mcp_servers": [{"name": "opencode", "status": "connected"}],
+                "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
                 "model": model, "permissionMode": "default",
-                "slash_commands": [], "plugins": [],
+                "slash_commands": [], "plugins": [], "skills": [],
                 "apiKeySource": "none", "claude_code_version": "2.1.257",
             })
         elif rid == "tc_req":
@@ -2419,8 +2419,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     "    m = json.loads(raw)\n"
                     "    if m.get('type') == 'control_request':\n"
                     "        rid = m['request_id']\n"
-                    "        print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','tokenSource':'oauth'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}}),flush=True)\n"
-                    "        print(json.dumps({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,'cwd':'/sandbox','tools':[],'mcp_servers':[],'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'}),flush=True)\n"
+                    "        print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','subscriptionType':'Claude Max'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}}),flush=True)\n"
+                    "        print(json.dumps({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,'cwd':'/sandbox','tools':[],'mcp_servers':[],'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'skills':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'}),flush=True)\n"
                     "    elif m.get('type') == 'user':\n"
                     f"        {emit}"
                 )
@@ -2647,8 +2647,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             "    m = json.loads(raw)\n"
             "    if m.get('type') == 'control_request':\n"
             "        rid = m['request_id']\n"
-            "        send({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','tokenSource':'oauth'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}})\n"
-            "        send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,'cwd':'/sandbox/app','tools':[],'mcp_servers':[],'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'})\n"
+            "        send({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','subscriptionType':'Claude Max'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}})\n"
+            "        send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,'cwd':'/sandbox/app','tools':[],'mcp_servers':[],'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'skills':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'})\n"
             "    elif m.get('type') == 'user':\n"
             "        send({'type':'assistant','session_id':sid,'message':{'id':'m1','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'text','text':'ok'}],'usage':{'input_tokens':10,'output_tokens':5}}})\n"
             "        send({'type':'result','subtype':'success','is_error':False,'result':'ok','session_id':sid,'stop_reason':'end_turn','usage':{'input_tokens':10,'output_tokens':5}})\n"
@@ -3288,8 +3288,8 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             "    m = json.loads(raw)\n"
             "    if m.get('type') == 'control_request':\n"
             "        rid = m['request_id']\n"
-            "        send({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','tokenSource':'oauth'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}})\n"
-            "        send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,'cwd':'/sandbox/app','tools':[],'mcp_servers':[],'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'})\n"
+            "        send({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','subscriptionType':'Claude Max'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}})\n"
+            "        send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,'cwd':'/sandbox/app','tools':[],'mcp_servers':[],'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'skills':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'})\n"
             "    elif m.get('type') == 'user':\n"
             "        send({'type':'assistant','session_id':sid,'message':{'id':'m1','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'text','text':'leak sk-ant-oat01-aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7bC9'}],'usage':{'input_tokens':10,'output_tokens':5}}})\n"
             "        break\n"
@@ -4193,6 +4193,293 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             with patch.object(t2c_namespace.os, "unlink", side_effect=OSError("unlink err")):
                 self.assertFalse(t2c_namespace.remove_profile_run_open_marker(good_lk, "work"))
             self.assertTrue(t2c_namespace.remove_profile_run_open_marker(good_lk, "work"))
+
+    def test_broker_stale_oauth_refresh_lock_cleanup_refusal_and_baseexception_marker(self):
+        """Real launch facts: broker cleans valid stale OAuth locks, refuses untrusted locks (0 spawns), and keeps .run-open on BaseException."""
+        with tempfile.TemporaryDirectory(prefix="oc-rlf-brk-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            sbox = base / "sbox"
+            state = base / "state"
+            pdir = state / "profiles" / "personal"
+            cfg_dir = pdir / "cfg-0123456789abcdef"
+            locks_dir = state / "locks"
+            holds_dir = state / "holds"
+            rolling_dir = state / "rolling"
+            for d in (sbox, state, pdir, cfg_dir, locks_dir, holds_dir, rolling_dir):
+                d.mkdir(parents=True, mode=0o700, exist_ok=True)
+            inst, pin = _make_fake_claude_install(base)
+            hold_store = OrdinaryHoldStore(holds_dir, "claude", require_scope_key=True, sandbox_root=sbox)
+            skey = hold_store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"rlf-broker-acct")
+            t2c_profiles.write_billing_attestation(
+                pdir,
+                t2c_profiles.prompt_billing_attestation(
+                    label="personal", account_hold_key=ak, prompt_fn=lambda _p: "y", ttl_days=7,
+                ),
+                sandbox_root=sbox,
+            )
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="personal", account_hold_key=ak, install_root=inst,
+                binary_pin=pin, observed_claude_version="2.1.257",
+                models=("claude-sonnet-4-6",), config_dir=cfg_dir,
+            )
+            opaque = "oc-claude-0000000000000001"
+            base_open_req = {
+                "argv": ["/run/oc-claude/shim", "--output-format", "stream-json", "--input-format", "stream-json",
+                         "--verbose", "--strict-mcp-config", "--no-session-persistence", f"--model={opaque}"],
+                "cwd": "/sandbox",
+                "env": dict(t2c_launch.EXPECTED_SDK_ENV_CONSTANTS),
+            }
+
+            # 1. Valid stale .oauth_refresh.lock dir + .oauth_refresh.lock.owner removed BEFORE spawn;
+            #    end-to-end initialize reply redacts email and subscriptionType before sandbox sees it.
+            (cfg_dir / ".oauth_refresh.lock").mkdir(mode=0o700)
+            (cfg_dir / ".oauth_refresh.lock.owner").write_text('{"pid":2}\n', encoding="ascii")
+            (cfg_dir / ".oauth_refresh.lock.owner").chmod(0o600)
+            saw_lock_at_spawn: list[bool] = []
+            saw_disable_slash: list[bool] = []
+
+            def _ok_runner(*, snapshot, entrypoint, holder_argv, holder_env, derived_cwd, private_root):
+                del snapshot, entrypoint, derived_cwd, private_root
+                saw_lock_at_spawn.append(
+                    (cfg_dir / ".oauth_refresh.lock").exists() or (cfg_dir / ".oauth_refresh.lock.owner").exists()
+                )
+                saw_disable_slash.append("--disable-slash-commands" in holder_argv)
+                p = subprocess.Popen(
+                    [sys.executable, "-B", str(inst / "claude"), *holder_argv[1:]],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=dict(holder_env),
+                )
+                return t2c_session_adapter.SpawnedClaudeProcess(proc=p, kill_fn=p.kill)
+
+            brk_ok = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=base / "ok.sock", relay_proof=b"a" * 32, worker_token="tok-ok",
+                allowed_opaque_models={opaque: "claude-sonnet-4-6"},
+                projected_models=({"value": opaque, "displayName": "Sonnet", "description": "S"},),
+                hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(rolling_dir),
+                request_budget=None, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    runner_factory=_ok_runner, locks_dir=locks_dir,
+                    profile_dir=pdir, sandbox_root=sbox,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+            )
+            def _read_frame(sock: socket.socket) -> bytes:
+                hdr = t2c_session_adapter._read_exact_deadline(sock, 4, time.monotonic() + 5.0)
+                flen = t2c_session_adapter._FRAME_HDR.unpack(hdr)[0]
+                return t2c_session_adapter._read_exact_deadline(sock, flen, time.monotonic() + 5.0)
+
+            c_s, b_s = socket.socketpair()
+            c_s.settimeout(5.0)
+            t = threading.Thread(target=brk_ok._handle_authenticated_stream, args=(b_s, base_open_req), daemon=True)
+            t.start()
+            try:
+                t2c_session_adapter._send_framed_line(c_s, t2c_protocol.encode_t2c_line({
+                    "type": "control_request", "request_id": "init_1",
+                    "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []},
+                }))
+                init_raw = _read_frame(c_s)
+                init_obj = json.loads(init_raw.decode("utf-8"))
+                self.assertEqual(init_obj["response"]["response"]["account"], {"apiKeySource": "none", "apiProvider": "firstParty"})
+                self.assertNotIn(b"holder-secret@example.invalid", init_raw)
+                self.assertNotIn(b"Claude Max", init_raw)
+            finally:
+                c_s.close()
+                t.join(timeout=5.0)
+                b_s.close()
+            self.assertEqual(saw_lock_at_spawn, [False])
+            self.assertEqual(saw_disable_slash, [True])
+            self.assertFalse((locks_dir / "personal.run-open").exists())
+
+            # 2. Untrusted (non-empty) .oauth_refresh.lock dir -> refused with untrusted_oauth_refresh_lock
+            #    naming `oc-sandbox claude connect personal`, 0 spawns, NEITHER entry deleted; then running
+            #    `cli_entry.run(["local", "connect", "personal", ...])` creates a clean cfg-* folder and the
+            #    next broker start on that refreshed profile succeeds!
+            import io
+            from types import SimpleNamespace
+            from oc_claude import cli_entry
+
+            home_c = base / "home-c"
+            sbox_c = home_c / "opencode-sandbox"
+            cfg_root_c = home_c / ".config" / "oc-sandbox"
+            state_c = home_c / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home_c, sbox_c, cfg_root_c, state_c):
+                d.mkdir(parents=True, mode=0o700, exist_ok=True)
+            mgr_c = t2c_profiles.ClaudeProfileManager(
+                home_dir=home_c, config_root=cfg_root_c, sandbox_root=sbox_c, state_root=state_c,
+                allow_closed_live_route_for_testing=True,
+            )
+
+            def _auth_c(_bin_dir: Path, _cfg_dir: Path) -> t2c_profiles.AuthStatusResult:
+                return t2c_profiles.AuthStatusResult(
+                    claude_version="2.1.257", entrypoint_relpath="claude",
+                    models=("claude-sonnet-4-6",), canonical_account_id="acct-uuid-rlf-wayout",
+                )
+
+            rec_c1 = mgr_c.connect("personal", install_root=inst, auth_runner=_auth_c, billing_prompt_fn=lambda _p: "y")
+            bad_cfg = rec_c1.config_dir
+            (bad_cfg / ".oauth_refresh.lock").mkdir(mode=0o700)
+            (bad_cfg / ".oauth_refresh.lock" / "keep").write_text("x", encoding="ascii")
+            (bad_cfg / ".oauth_refresh.lock.owner").write_text("2", encoding="ascii")
+            (bad_cfg / ".oauth_refresh.lock.owner").chmod(0o600)
+
+            hold_store_c = OrdinaryHoldStore(state_c / "holds", "claude", require_scope_key=True, sandbox_root=sbox_c)
+            rolling_c = t2c_accounting.DurableRollingLedger(state_c / "rolling")
+            snap_c1 = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="personal", account_hold_key=rec_c1.account_hold_key, install_root=rec_c1.install_root,
+                binary_pin=rec_c1.binary_pin, observed_claude_version=rec_c1.observed_claude_version,
+                models=rec_c1.models, config_dir=bad_cfg,
+            )
+            bad_spawns = [0]
+            brk_bad = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap_c1, socket_path=base / "bad.sock", relay_proof=b"b" * 32, worker_token="tok-bad",
+                allowed_opaque_models={opaque: "claude-sonnet-4-6"}, projected_models=(),
+                hold_store=hold_store_c, rolling_ledger=rolling_c,
+                request_budget=None, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    runner_factory=lambda **_kw: bad_spawns.__setitem__(0, bad_spawns[0] + 1),
+                    locks_dir=state_c / "locks", profile_dir=state_c / "profiles" / "personal", sandbox_root=sbox_c,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+            )
+            c2, b2 = socket.socketpair()
+            c2.settimeout(5.0)
+            brk_bad._handle_authenticated_stream(b2, base_open_req)
+            b2.close()
+            err_line = _read_frame(c2)
+            c2.close()
+            self.assertIn(b"untrusted_oauth_refresh_lock", err_line)
+            self.assertIn(b"oc-sandbox claude connect personal", err_line)
+            self.assertEqual(bad_spawns[0], 0)
+            self.assertTrue((bad_cfg / ".oauth_refresh.lock" / "keep").exists())
+            self.assertTrue((bad_cfg / ".oauth_refresh.lock.owner").exists())
+
+            # Now run the named recovery command via real cli_entry.run(["local", "connect", "personal", ...])
+            out_rc, err_rc = io.StringIO(), io.StringIO()
+            with (
+                patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
+                patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
+            ):
+                rc_conn = cli_entry.run(
+                    ["local", "connect", "personal", "--install-root", str(inst)],
+                    stdout=out_rc, stderr=err_rc,
+                    manager_factory=lambda: mgr_c,
+                    auth_runner=_auth_c,
+                    allow_closed_live_route_for_testing=True,
+                )
+            self.assertEqual(rc_conn, 0, err_rc.getvalue())
+            rec_c2 = next(r for r in mgr_c.load_records() if r.label == "personal")
+            self.assertNotEqual(rec_c2.config_dir, bad_cfg)
+            snap_c2 = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="personal", account_hold_key=rec_c2.account_hold_key, install_root=rec_c2.install_root,
+                binary_pin=rec_c2.binary_pin, observed_claude_version=rec_c2.observed_claude_version,
+                models=rec_c2.models, config_dir=rec_c2.config_dir,
+            )
+
+            # Next start on refreshed profile succeeds cleanly, AND if a killed holder leaves clean
+            # .oauth_refresh.lock (0700 empty dir) + .oauth_refresh.lock.owner (0600) + real CLI dirs
+            # (plugins, sessions), confirmed reap causes ZERO hold and removes .run-open!
+            (rec_c2.config_dir / "plugins").mkdir(mode=0o755)
+            (rec_c2.config_dir / "sessions").mkdir(mode=0o755)
+
+            def _ok_runner_c2(*, snapshot, entrypoint, holder_argv, holder_env, derived_cwd, private_root):
+                del snapshot, entrypoint, derived_cwd
+                ws_d = private_root / "ws-empty"
+                sc_d = private_root / "sc-clean"
+                ws_d.mkdir(mode=0o700)
+                for leaf in ("tmp", "runtime", "home"):
+                    (sc_d / leaf).mkdir(parents=True, mode=0o700)
+                (rec_c2.config_dir / ".oauth_refresh.lock").mkdir(mode=0o700, exist_ok=True)
+                (rec_c2.config_dir / ".oauth_refresh.lock.owner").write_text('{"pid":2}\n', encoding="ascii")
+                (rec_c2.config_dir / ".oauth_refresh.lock.owner").chmod(0o600)
+                p = subprocess.Popen(
+                    [sys.executable, "-B", str(rec_c2.install_root / "claude"), *holder_argv[1:]],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=dict(holder_env),
+                )
+                plan_c2 = SimpleNamespace(
+                    unit="oc-claude-t2c-0123456789abcdef01234567.service",
+                    workspace_dir=ws_d, scratch_dir=sc_d,
+                )
+                return t2c_session_adapter.SpawnedClaudeProcess(proc=p, namespace_plan=plan_c2, kill_fn=p.kill)
+
+            brk_c2 = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap_c2, socket_path=base / "c2.sock", relay_proof=b"e" * 32, worker_token="tok-c2",
+                allowed_opaque_models={opaque: "claude-sonnet-4-6"},
+                projected_models=({"value": opaque, "displayName": "Sonnet", "description": "S"},),
+                hold_store=hold_store_c, rolling_ledger=rolling_c,
+                request_budget=None, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    runner_factory=_ok_runner_c2, locks_dir=state_c / "locks",
+                    profile_dir=state_c / "profiles" / "personal", sandbox_root=sbox_c,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+            )
+            c2_ok, b2_ok = socket.socketpair()
+            c2_ok.settimeout(5.0)
+            t_c2 = threading.Thread(target=brk_c2._handle_authenticated_stream, args=(b2_ok, base_open_req), daemon=True)
+            t_c2.start()
+            try:
+                t2c_session_adapter._send_framed_line(c2_ok, t2c_protocol.encode_t2c_line({
+                    "type": "control_request", "request_id": "init_c2",
+                    "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []},
+                }))
+                init_c2 = json.loads(_read_frame(c2_ok).decode("utf-8"))
+                self.assertEqual(init_c2["response"]["response"]["account"], {"apiKeySource": "none", "apiProvider": "firstParty"})
+            finally:
+                c2_ok.close()
+                t_c2.join(timeout=5.0)
+                b2_ok.close()
+            self.assertFalse((state_c / "locks" / "personal.run-open").exists())
+            self.assertFalse(hold_store_c.inspect_account(rec_c2.account_hold_key).held)
+
+            # 3. P3-1 (claude-pkg2c-own): BaseException (KeyboardInterrupt) from _runner_factory keeps .run-open;
+            #    ordinary Exception (T2cRefusal) removes .run-open cleanly.
+            def _raise_refusal(**_kw):
+                raise t2c_launch.T2cRefusal("spawn_boom")
+
+            brk_exc = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=base / "exc.sock", relay_proof=b"c" * 32, worker_token="tok-exc",
+                allowed_opaque_models={opaque: "claude-sonnet-4-6"}, projected_models=(),
+                hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(rolling_dir),
+                request_budget=None, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    runner_factory=_raise_refusal, locks_dir=locks_dir,
+                    profile_dir=pdir, sandbox_root=sbox,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+            )
+            c3, b3 = socket.socketpair()
+            c3.settimeout(5.0)
+            brk_exc._handle_authenticated_stream(b3, base_open_req)
+            b3.close()
+            self.assertIn(b"spawn_boom", _read_frame(c3))
+            c3.close()
+            self.assertFalse((locks_dir / "personal.run-open").exists())
+
+            def _raise_kb_int(**_kw):
+                raise KeyboardInterrupt("interrupted mid-start")
+
+            brk_kb = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=base / "kb.sock", relay_proof=b"d" * 32, worker_token="tok-kb",
+                allowed_opaque_models={opaque: "claude-sonnet-4-6"}, projected_models=(),
+                hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(rolling_dir),
+                request_budget=None, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    runner_factory=_raise_kb_int, locks_dir=locks_dir,
+                    profile_dir=pdir, sandbox_root=sbox,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+            )
+            c4, b4 = socket.socketpair()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    brk_kb._handle_authenticated_stream(b4, base_open_req)
+            finally:
+                b4.close()
+                c4.close()
+            self.assertTrue((locks_dir / "personal.run-open").exists())
 
 
 if __name__ == "__main__":

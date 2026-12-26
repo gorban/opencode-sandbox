@@ -123,6 +123,9 @@ DROP_LISTED_SYSTEM_SUBTYPES = frozenset({"status", "retry", "compact_boundary", 
 _FORBIDDEN_SCHEMA_KEYWORDS = frozenset({"$id", "$dynamicRef", "$recursiveRef", "$vocabulary"})
 _TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z", re.ASCII)
 _SHORT_ID_RE = re.compile(r"[A-Za-z0-9._:/-]{1,128}\Z", re.ASCII)
+_SUBSCRIPTION_TYPE_RE = re.compile(r"[!-~]+(?: [!-~]+)*\Z", re.ASCII)
+_MAX_SUBSCRIPTION_TYPE_LEN = 32
+_DISALLOWED_SUBSCRIPTION_TYPES = frozenset({"none", "null", "unknown", "free"})
 _ALLOWED_STREAM_EVENTS = frozenset({
     "message_start", "content_block_start", "content_block_delta", "content_block_stop",
     "message_delta", "message_stop", _KEY_ERROR, "ping",
@@ -994,10 +997,15 @@ def _verify_and_redact_account(account: object) -> dict[str, str]:
         _refuse("unexpected_api_key_source", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="apiKeySource", refusal_class=_REFUSAL_UPSTREAM)
     if account.get("apiProvider") != _KEY_FIRST_PARTY:
         _refuse("unexpected_api_provider", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="apiProvider", refusal_class=_REFUSAL_UPSTREAM)
-    token_source = account.get("tokenSource")
-    if type(token_source) is not str or not token_source or token_source == _KEY_NONE_STR:
-        _refuse("missing_token_source", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="tokenSource", refusal_class=_REFUSAL_UPSTREAM)
-    return {"apiKeySource": _KEY_NONE_STR, "apiProvider": _KEY_FIRST_PARTY, "tokenSource": token_source}
+    sub_type = account.get("subscriptionType")
+    if (
+        type(sub_type) is not str
+        or not 1 <= len(sub_type) <= _MAX_SUBSCRIPTION_TYPE_LEN
+        or _SUBSCRIPTION_TYPE_RE.fullmatch(sub_type) is None
+        or sub_type.lower() in _DISALLOWED_SUBSCRIPTION_TYPES
+    ):
+        _refuse("missing_subscription_type", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="subscriptionType", refusal_class=_REFUSAL_UPSTREAM)
+    return {"apiKeySource": _KEY_NONE_STR, "apiProvider": _KEY_FIRST_PARTY}
 
 
 def _check_system_init_frame(
@@ -1009,10 +1017,17 @@ def _check_system_init_frame(
         and frame.get(_KEY_SESSION_ID) == expected_holder_session
         and frame.get(_KEY_MODEL) == expected_real_model
         and frame.get("permissionMode") == _KEY_DEFAULT
-        and frame.get("apiKeySource") in (None, _KEY_NONE_STR)
+        and frame.get("apiKeySource") == _KEY_NONE_STR
         and frame.get("claude_code_version") == pinned_claude_version
     )
-    if not basics_ok or frame.get("plugins") != [] or frame.get("slash_commands") != [] or frame.get("mcp_servers") != expected_servers:
+    if (
+        not basics_ok
+        or frame.get("plugins") != []
+        or frame.get("slash_commands") != []
+        or frame.get(_KEY_SKILLS) != []
+        or frame.get("terminal_slash_commands") not in (None, [])
+        or frame.get("mcp_servers") != expected_servers
+    ):
         _refuse("system_init_predicate_failed", direction=_DIR_H2S, message_type=_TYPE_SYSTEM, subtype=_SUB_INIT, refusal_class=_REFUSAL_UPSTREAM)
     tools = frame.get(_KEY_TOOLS)
     expected_prefixed = {f"{_KEY_MCP_PREFIX}{name}" for name in expected_tools}
@@ -1032,16 +1047,22 @@ def validate_system_frame(
     if sub != _SUB_INIT:
         _record_drop(drop_log, f"system:{sub}")
         return None
-    expected_servers = [{"name": _KEY_OPENCODE, "status": "connected"}] if expect_opencode_mcp else []
+    expected_incoming_servers = (
+        [{"name": _KEY_OPENCODE, "status": "connected", _KEY_SOURCE: "sdk"}]
+        if expect_opencode_mcp
+        else []
+    )
     _check_system_init_frame(
         frame, expected_holder_session=expected_holder_session, expected_real_model=expected_real_model,
-        pinned_claude_version=pinned_claude_version, expected_tools=expected_tools, expected_servers=expected_servers,
+        pinned_claude_version=pinned_claude_version, expected_tools=expected_tools,
+        expected_servers=expected_incoming_servers,
     )
+    outbound_servers = [{"name": _KEY_OPENCODE, "status": "connected"}] if expect_opencode_mcp else []
     return {
         _KEY_TYPE: _TYPE_SYSTEM, _KEY_SUBTYPE: _SUB_INIT, "uuid": frame["uuid"],
         _KEY_SESSION_ID: session_alias, "cwd": derived_cwd,
         _KEY_TOOLS: [f"{_KEY_MCP_PREFIX}{name}" for name in sorted(expected_tools)],
-        "mcp_servers": expected_servers, _KEY_MODEL: opaque_model_id,
+        "mcp_servers": outbound_servers, _KEY_MODEL: opaque_model_id,
         "permissionMode": _KEY_DEFAULT, "slash_commands": [], "plugins": [],
         "apiKeySource": _KEY_NONE_STR, "claude_code_version": pinned_claude_version,
     }
