@@ -2415,8 +2415,8 @@ class RemoteBuildSessionAndCliMatrixTests(unittest.TestCase):
                 )
             self.assertEqual(cm_d.exception.code, "image_build_disconnected")
 
-            fake_ssh.run_control_stream.side_effect = session._SessionStopRequested(2)
-            with self.assertRaises(session._SessionStopRequested):
+            fake_ssh.run_control_stream.side_effect = KeyboardInterrupt("signal 2")
+            with self.assertRaises(KeyboardInterrupt):
                 session._stream_remote_build_images(
                     ssh=fake_ssh, bundle=fake_bundle, profile=profile, remote_flag="--remote", rebuild=False, out_write=out_lines.append
                 )

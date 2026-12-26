@@ -45,6 +45,7 @@ from oc_openai.managed.relay import grant_record
 from oc_openai.session_relay import readiness_mac
 from oc_providers.catalog import (
     LaunchRefusedError,
+    LaunchTerminal,
     build_multi_provider_opencode_config,
     claude_opaque_model_id,
     plan_interactive_launch,
@@ -189,14 +190,6 @@ _PUSH_REPLY_TIMEOUT_S = 90.0
 _PUSH_WRITE_TOTAL_TIMEOUT_S = 1800.0
 
 
-class _SessionStopRequested(BaseException):
-    """Raised once on SIGINT/SIGTERM/SIGHUP so cleanup completes uninterrupted."""
-
-    def __init__(self, signum: int) -> None:
-        self.signum = signum
-        super().__init__(f"signal {signum}")
-
-
 class _RemoteSignalGuard:
     """Turn INT/TERM/HUP into one stop request and ignore further signals during cleanup."""
 
@@ -212,7 +205,7 @@ class _RemoteSignalGuard:
             return
         self.stop_signal = signum
         self._cleaning_up = True
-        raise _SessionStopRequested(signum)
+        raise KeyboardInterrupt(f"signal {signum}")
 
     def begin_cleanup(self) -> None:
         self._cleaning_up = True
@@ -1323,7 +1316,7 @@ def _run_attach_with_watchdog(
                     return rc, _STATE_DISCONNECTED
                 return rc, "normal_exit"
             time.sleep(0.05)
-    except _SessionStopRequested:
+    except KeyboardInterrupt:
         _revoke_and_close_slots(handles)
         terminate_process_group(attach_proc, grace_s=1.0)
         _close_proc_pipes(attach_proc)
@@ -1580,10 +1573,10 @@ def _format_general_remote_disclosure(remote_host: str) -> str:
     )
 
 
-class _RemoteDisclosureTerminal:
+class _RemoteDisclosureTerminal(LaunchTerminal):
     """Proxy LaunchTerminal emitting remote-admin custody disclosures right before launch confirmation."""
 
-    def __init__(self, base, *, has_claude: Callable[[], bool], remote_host: str = "") -> None:
+    def __init__(self, base: LaunchTerminal, *, has_claude: Callable[[], bool], remote_host: str = "") -> None:
         self._base = base
         self._has_claude = has_claude
         self._remote_host = sanitize_ascii(remote_host) if remote_host else ""
@@ -1591,10 +1584,16 @@ class _RemoteDisclosureTerminal:
         self.general_disclosed = False
         self.claude_disclosed = False
 
-    def write(self, message: str) -> None:
-        if _ADMITTED_CLAUDE_LINE_RE.match(message):
+    def attended(self) -> bool:
+        return bool(self._base.attended())
+
+    def write(self, text: str) -> None:
+        if _ADMITTED_CLAUDE_LINE_RE.match(text):
             self._admitted_claude = True
-        self._base.write(message)
+        self._base.write(text)
+
+    def error(self, text: str) -> None:
+        self._base.error(text)
 
     def confirm(self, prompt: str) -> bool:
         if prompt.startswith("Start interactive "):
@@ -1606,8 +1605,8 @@ class _RemoteDisclosureTerminal:
                 self._base.write(_REMOTE_CLAUDE_DISCLOSURE)
         return bool(self._base.confirm(prompt))
 
-    def __getattr__(self, name: str):
-        return getattr(self._base, name)
+    def choose(self, prompt: str, options: Sequence[str]) -> int | None:
+        return self._base.choose(prompt, options)
 
 
 def _configure_remote_claude_context(
@@ -2077,7 +2076,7 @@ def _stream_remote_build_images(
             f"SSH connection to {host} was lost during remote image build ({sanitize_ascii(str(exc))}); partial build was stopped",
             f"re-run 'oc-sandbox {remote_flag} --build-images'",
         ) from None
-    except _SessionStopRequested:
+    except KeyboardInterrupt:
         out_write(
             f"Remote image build aborted. Temporary build files were cleaned up; "
             f"run 'oc-sandbox {remote_flag} --build-images' when ready."
@@ -2471,8 +2470,10 @@ def run_remote_session(
                     terminal=terminal,
                     env=env,
                 )
-        except _SessionStopRequested as exc:
-            return 128 + exc.signum
+        except KeyboardInterrupt:
+            if sig_guard.stop_signal is None:
+                raise
+            return 128 + sig_guard.stop_signal
         except (
             RemoteSessionError,
             SshTransportError,

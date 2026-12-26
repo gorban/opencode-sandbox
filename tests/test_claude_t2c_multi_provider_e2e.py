@@ -36,6 +36,14 @@ from oc_providers.launch_limits import LaunchBudgetCoordinator
 from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
 
 
+@contextlib.contextmanager
+def _enter_patches(patches):
+    with contextlib.ExitStack() as stack:
+        for ctx in patches:
+            stack.enter_context(ctx)
+        yield
+
+
 FAKE_CLAUDE_SCRIPT = """#!/usr/bin/env python3
 import json, os, sys
 
@@ -4907,7 +4915,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 return None
 
             try:
-                with (
+                with _enter_patches([
                     patch.object(live_route, "LIVE_ROUTE_OPEN", True),
                     patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
                     patch.object(session_broker, "check_devbox"),
@@ -4933,7 +4941,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     patch.object(session_broker, "_verify_agent_hardening"),
                     patch.object(session_broker, "_attach_session_worker", side_effect=_fake_attach),
                     patch.object(session_broker._SessionSlotCoordinator, "teardown_all", autospec=True, side_effect=_fake_teardown),
-                ):
+                ]):
                     rc = session_admission.run_admission_session(channel, term)
             finally:
                 with suppress(OSError):

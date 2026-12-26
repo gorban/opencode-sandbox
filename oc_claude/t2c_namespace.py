@@ -798,34 +798,48 @@ def create_sealed_seccomp_memfd(bpf_bytes: bytes) -> int:
         ) from None
 
 
+def _inspect_system_lib_link(
+    root_fd: int, leaf: str, st: os.stat_result, *, allowed_uids: tuple[int, ...],
+) -> list[str]:
+    try:
+        target = os.readlink(leaf, dir_fd=root_fd)
+    except OSError:
+        raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream") from None
+    if st.st_uid not in allowed_uids or target not in (f"usr/{leaf}", f"/usr/{leaf}"):
+        raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream")
+    return ["--symlink", f"usr/{leaf}", f"/{leaf}"]
+
+
+def _inspect_system_lib_dir(root_fd: int, leaf: str, *, allowed_uids: tuple[int, ...]) -> list[str]:
+    try:
+        dfd = os.open(leaf, _OPEN_DIR, dir_fd=root_fd)
+    except OSError:
+        raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream") from None
+    try:
+        dst = os.fstat(dfd)
+    finally:
+        os.close(dfd)
+    if not _is_trusted_owner_and_mode(dst, allowed_uids=allowed_uids):
+        raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream")
+    return ["--ro-bind", f"/{leaf}", f"/{leaf}"]
+
+
 def _inspect_system_lib_entry(root_fd: int, leaf: str, *, allowed_uids: tuple[int, ...]) -> tuple[str, ...]:
+    mounts: list[str] = []
     try:
         st = os.lstat(leaf, dir_fd=root_fd)
     except FileNotFoundError:
-        return ()
+        st = None
     except OSError:
         raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream") from None
-    if stat.S_ISLNK(st.st_mode):
-        try:
-            target = os.readlink(leaf, dir_fd=root_fd)
-        except OSError:
-            raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream") from None
-        if st.st_uid not in allowed_uids or target not in (f"usr/{leaf}", f"/usr/{leaf}"):
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            mounts.extend(_inspect_system_lib_link(root_fd, leaf, st, allowed_uids=allowed_uids))
+        elif stat.S_ISDIR(st.st_mode):
+            mounts.extend(_inspect_system_lib_dir(root_fd, leaf, allowed_uids=allowed_uids))
+        else:
             raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream")
-        return ("--symlink", f"usr/{leaf}", f"/{leaf}")
-    if stat.S_ISDIR(st.st_mode):
-        try:
-            dfd = os.open(leaf, _OPEN_DIR, dir_fd=root_fd)
-        except OSError:
-            raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream") from None
-        try:
-            dst = os.fstat(dfd)
-        finally:
-            os.close(dfd)
-        if not _is_trusted_owner_and_mode(dst, allowed_uids=allowed_uids):
-            raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream")
-        return ("--ro-bind", f"/{leaf}", f"/{leaf}")
-    raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream")
+    return tuple(mounts)
 
 
 def _bwrap_readonly_root_mounts(*, sys_root: Path = Path("/"), include_ld_cache: bool = False) -> tuple[str, ...]:

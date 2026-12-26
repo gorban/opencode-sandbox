@@ -623,41 +623,53 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             base = Path(td)
             base.chmod(0o700)
             with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
-                t2c_egress_bridge.load_verified_launch_spec(Path("relative.json"), "0" * 64)
+                t2c_egress_bridge.load_verified_launch_spec(Path("relative.json"), "0" * 64, allowed_root=base)
             with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
-                t2c_egress_bridge.load_verified_launch_spec(base / "missing.json", "0" * 64)
-            spec_p = base / "spec.json"
+                t2c_egress_bridge.load_verified_launch_spec(
+                    base / "missing" / t2c_egress_bridge.LAUNCH_SPEC_NAME, "0" * 64, allowed_root=base,
+                )
+            spec_dir = base / "ok"
+            spec_dir.mkdir(mode=0o700)
+            spec_p = spec_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
             digest = t2c_egress_bridge._write_private_spec(spec_p, {"bwrap_argv": ["/usr/bin/bwrap"], "control_sock": "/x", "control_nonce": "0" * 64})
-            self.assertEqual(t2c_egress_bridge.load_verified_launch_spec(spec_p, digest)["control_sock"], "/x")
+            self.assertEqual(t2c_egress_bridge.load_verified_launch_spec(spec_p, digest, allowed_root=base)["control_sock"], "/x")
             with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
-                t2c_egress_bridge.load_verified_launch_spec(spec_p, "f" * 64)
+                t2c_egress_bridge.load_verified_launch_spec(spec_p, "f" * 64, allowed_root=base)
             spec_p.chmod(0o644)
             with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
-                t2c_egress_bridge.load_verified_launch_spec(spec_p, digest)
-            bad_j = base / "bad.json"
+                t2c_egress_bridge.load_verified_launch_spec(spec_p, digest, allowed_root=base)
+            bad_j_dir = base / "bad-j"
+            bad_j_dir.mkdir(mode=0o700)
+            bad_j = bad_j_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
             bad_j.write_bytes(b"{bad")
             bad_j.chmod(0o600)
             with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
-                t2c_egress_bridge.load_verified_launch_spec(bad_j, hashlib.sha256(b"{bad").hexdigest())
-            bad_s = base / "bads.json"
+                t2c_egress_bridge.load_verified_launch_spec(bad_j, hashlib.sha256(b"{bad").hexdigest(), allowed_root=base)
+            bad_s_dir = base / "bad-s"
+            bad_s_dir.mkdir(mode=0o700)
+            bad_s = bad_s_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
             bad_s.write_bytes(b'{"a":1}')
             bad_s.chmod(0o600)
             with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
-                t2c_egress_bridge.load_verified_launch_spec(bad_s, hashlib.sha256(b'{"a":1}').hexdigest())
-            big_s = base / "big.json"
+                t2c_egress_bridge.load_verified_launch_spec(bad_s, hashlib.sha256(b'{"a":1}').hexdigest(), allowed_root=base)
+            big_s_dir = base / "big-s"
+            big_s_dir.mkdir(mode=0o700)
+            big_s = big_s_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
             big_s.write_bytes(b"a" * (t2c_egress_bridge.SPEC_MAX_BYTES + 1))
             big_s.chmod(0o600)
             with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
-                t2c_egress_bridge.load_verified_launch_spec(big_s, "0" * 64)
+                t2c_egress_bridge.load_verified_launch_spec(big_s, "0" * 64, allowed_root=base)
             # Trigger total > SPEC_MAX_BYTES during read loop via patched fstat
-            small_s = base / "small.json"
+            small_s_dir = base / "small-s"
+            small_s_dir.mkdir(mode=0o700)
+            small_s = small_s_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
             small_s.write_bytes(b"a" * 100)
             small_s.chmod(0o600)
             with patch.object(t2c_egress_bridge, "SPEC_MAX_BYTES", 10), patch.object(
                 os, "fstat", return_value=type("ST", (), {"st_mode": 0o100600, "st_uid": os.getuid(), "st_nlink": 1, "st_size": 5})()
             ):
                 with self.assertRaises(t2c_egress_bridge.EgressBridgeError):
-                    t2c_egress_bridge.load_verified_launch_spec(small_s, "0" * 64)
+                    t2c_egress_bridge.load_verified_launch_spec(small_s, "0" * 64, allowed_root=base)
 
             # Control server + client full lifecycle: queued commands, turn_begin/end, egress_refused, revoke, EOF, bad auth, symlink
             sym_ctl = base / "sym.sock"
@@ -816,7 +828,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
         xdg = os.environ.get("XDG_RUNTIME_DIR", "")
         if not Path("/usr/bin/systemd-run").exists() or not Path("/usr/bin/bwrap").exists() or not (xdg and (Path(xdg) / "bus").exists()):
             self.skipTest("systemd-run --user bus or bwrap unavailable")
-        with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
+        with tempfile.TemporaryDirectory(prefix="oc-t2c-", dir=t2c_egress_bridge.DEFAULT_LAUNCH_SPEC_ROOT) as td:
             base = Path(td)
             base.chmod(0o700)
             install_root = base / "bin"
@@ -1543,12 +1555,14 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             (install_r / "claude").chmod(0o700)
 
             # 13. main() success path + __main__ / __package__ == "" path via runpy
-            spec_ok = base / "ok-spec.json"
+            spec_ok_dir = base / "ok-spec"
+            spec_ok_dir.mkdir(mode=0o700)
+            spec_ok = spec_ok_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
             sha_ok = t2c_egress_bridge._write_private_spec(
                 spec_ok, {"bwrap_argv": list(valid_st_bwrap), "control_sock": str(base / "x"), "control_nonce": nonce},
             )
             with patch.object(t2c_egress_bridge, "run_starter_session", return_value=0):
-                self.assertEqual(t2c_egress_bridge.main([str(spec_ok), sha_ok]), 0)
+                self.assertEqual(t2c_egress_bridge.main([str(spec_ok), sha_ok], allowed_root=base), 0)
             with patch.object(sys, "argv", ["t2c_egress_bridge.py"]), patch.object(sys, "stderr", io.StringIO()):
                 with self.assertRaises(SystemExit) as cm_ex:
                     runpy.run_path(str(Path(t2c_egress_bridge.__file__)), run_name="__main__")
@@ -1984,14 +1998,16 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                     patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run,
                     patch.object(sys, "stderr", err_buf),
                 ):
-                    rc = t2c_egress_bridge.main([str(spec_path), spec_sha])
+                    rc = t2c_egress_bridge.main([str(spec_path), spec_sha], allowed_root=base)
                 self.assertEqual(rc, 126)
                 self.assertIn("untrusted_bwrap_binary", err_buf.getvalue())
                 mock_run.assert_not_called()
 
             # 2. Tampered bwrap_argv[0] in signed spec is refused in main() BEFORE run_starter_session
             for bad_argv in (["/tmp/evil-bwrap", "--unshare-all"], [], "not-a-list"):
-                bad_spec = base / f"bad-{secrets.token_hex(4)}.json"
+                bad_dir = base / f"bad-{secrets.token_hex(4)}"
+                bad_dir.mkdir(mode=0o700)
+                bad_spec = bad_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
                 bad_sha = t2c_egress_bridge._write_private_spec(
                     bad_spec, {"bwrap_argv": bad_argv, "control_sock": str(ctl_sock), "control_nonce": ctl_nonce},
                 )
@@ -2000,7 +2016,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                     patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run2,
                     patch.object(sys, "stderr", err_buf2),
                 ):
-                    rc2 = t2c_egress_bridge.main([str(bad_spec), bad_sha])
+                    rc2 = t2c_egress_bridge.main([str(bad_spec), bad_sha], allowed_root=base)
                 self.assertEqual(rc2, 126)
                 self.assertIn("invalid_bwrap_argv", err_buf2.getvalue())
                 mock_run2.assert_not_called()
@@ -2316,7 +2332,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                     patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run,
                     patch.object(sys, "stderr", err_buf),
                 ):
-                    rc = t2c_egress_bridge.main([str(spec_path), spec_sha])
+                    rc = t2c_egress_bridge.main([str(spec_path), spec_sha], allowed_root=base)
                 self.assertEqual(rc, 126)
                 self.assertIn(ca_err.code, err_buf.getvalue())
                 mock_run.assert_not_called()
@@ -2352,7 +2368,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run_real,
                 patch.object(sys, "stderr", err_ca_real),
             ):
-                rc_real_ca = t2c_egress_bridge.main([str(spec_path), spec_sha])
+                rc_real_ca = t2c_egress_bridge.main([str(spec_path), spec_sha], allowed_root=base)
             self.assertEqual(rc_real_ca, 126)
             self.assertIn("untrusted_public_ca_bundle", err_ca_real.getvalue())
             mock_run_real.assert_not_called()
@@ -2372,7 +2388,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run_py,
                 patch.object(sys, "stderr", err_py_real),
             ):
-                rc_real_py = t2c_egress_bridge.main([str(spec_path), spec_sha])
+                rc_real_py = t2c_egress_bridge.main([str(spec_path), spec_sha], allowed_root=base)
             self.assertEqual(rc_real_py, 126)
             self.assertIn("untrusted_python_binary", err_py_real.getvalue())
             mock_run_py.assert_not_called()
@@ -2549,6 +2565,136 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             side_effect=t2c_launch.T2cRefusal("untrusted_bwrap_binary", direction="host", message_type="namespace"),
         ):
             self.assertEqual(t2c_egress_bridge.main(["/tmp/spec.json", "0" * 64]), 126)
+
+    def test_launch_spec_path_confinement_and_bridged_launch_roundtrip(self) -> None:
+        """Launch spec must stay under allowed_root, reject symlink/dotdot/wrong-name, and accept real launch argv."""
+        # 1. Real launch path round-trip: build_bridged_unit_launch -> main(unit_argv[-2:]) with default root
+        with tempfile.TemporaryDirectory(
+            prefix="oc-chat-",
+            dir=str(t2c_egress_bridge.DEFAULT_LAUNCH_SPEC_ROOT),
+        ) as real_td:
+            real_base = Path(real_td)
+            real_base.chmod(0o700)
+            inst = real_base / "bin"
+            cfg = real_base / "cfg"
+            ns_root = real_base / "ns"
+            for d in (inst, cfg, ns_root):
+                d.mkdir(mode=0o700)
+            exe = inst / "claude"
+            exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            exe.chmod(0o700)
+            parsed = t2c_launch.validate_launch_inputs(
+                ["/shim", "--no-session-persistence"],
+                "/sandbox",
+                {
+                    **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                    "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                },
+                expected_derived_cwd="/sandbox",
+                allowed_opaque_models={},
+            )
+            h_argv = t2c_launch.build_holder_argv(
+                parsed,
+                executable_path="/run/oc-claude-bin/claude",
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+            )
+            h_env = t2c_launch.build_holder_env(
+                pinned_bin_dir="/run/oc-claude-bin",
+                claude_config_dir="/run/oc-claude-cfg",
+                home_dir="/run/oc-holder-scratch/home",
+                tmp_dir="/run/oc-holder-scratch/tmp",
+                runtime_dir="/run/oc-holder-scratch/runtime",
+            )
+            plan = t2c_namespace.prepare_t2c_namespace(
+                ns_root,
+                pinned_tree_root=inst,
+                pinned_tree_sha256=t2c_pin.compute_tree_digest(inst),
+                entrypoint_relpath="claude",
+                claude_config_dir=cfg,
+                derived_workspace_path="/sandbox",
+                holder_argv=h_argv,
+                holder_env=h_env,
+                passwd_home="/home/tester",
+                egress_bridge_required=True,
+            )
+            unit_argv, spec_path, spec_sha, ctl_sock, ctl_nonce = t2c_egress_bridge.build_bridged_unit_launch(
+                ns_root, plan=plan,
+            )
+            _, real_bwrap_argv = t2c_egress_bridge._split_systemd_and_bwrap(plan.argv)
+            self.assertEqual(unit_argv[-2:], (str(spec_path), spec_sha))
+            with (
+                patch.dict(os.environ, {"TMPDIR": str(real_base / "ignored-env-root")}),
+                patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_real_run,
+            ):
+                self.assertEqual(t2c_egress_bridge.main(list(unit_argv[-2:])), 0)
+            mock_real_run.assert_called_once()
+            _, kw = mock_real_run.call_args
+            self.assertEqual(kw["control_sock"], ctl_sock)
+            self.assertEqual(kw["control_nonce"], ctl_nonce)
+
+            # 2. Path confinement checks with a dedicated test allowed_root
+            allowed = real_base / "allowed"
+            outside = real_base / "outside"
+            sibling = real_base / "allowed-evil"
+            for d in (allowed, outside, sibling):
+                d.mkdir(mode=0o700)
+
+            payload = {
+                "bwrap_argv": list(real_bwrap_argv),
+                "control_sock": str(allowed / t2c_egress_bridge.CONTROL_SOCK_NAME),
+                "control_nonce": secrets.token_hex(32),
+            }
+            sub = allowed / "ns"
+            sub.mkdir(mode=0o700)
+            valid_spec = sub / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            valid_sha = t2c_egress_bridge._write_private_spec(valid_spec, payload)
+
+            # Spec outside allowed_root (separate dir, sibling prefix collision, and parent symlink escape)
+            outside_spec = outside / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            outside_sha = t2c_egress_bridge._write_private_spec(outside_spec, payload)
+            sibling_spec = sibling / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            sibling_sha = t2c_egress_bridge._write_private_spec(sibling_spec, payload)
+            escape_link = allowed / "escape"
+            escape_link.symlink_to(outside)
+            escape_spec = escape_link / t2c_egress_bridge.LAUNCH_SPEC_NAME
+
+            for bad_path, bad_sha in (
+                (outside_spec, outside_sha),
+                (sibling_spec, sibling_sha),
+                (escape_spec, outside_sha),
+            ):
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "launch_spec_outside_root"):
+                    t2c_egress_bridge.load_verified_launch_spec(bad_path, bad_sha, allowed_root=allowed)
+                err = io.StringIO()
+                with patch.object(sys, "stderr", err):
+                    self.assertEqual(t2c_egress_bridge.main([str(bad_path), bad_sha], allowed_root=allowed), 126)
+                self.assertIn("launch_spec_outside_root", err.getvalue())
+
+            # Symlink spec leaf inside allowed_root, ".." path segment, and wrong filename
+            sym_dir = allowed / "sym"
+            sym_dir.mkdir(mode=0o700)
+            sym_spec = sym_dir / t2c_egress_bridge.LAUNCH_SPEC_NAME
+            sym_spec.symlink_to(valid_spec)
+            dotdot_spec = Path(f"{allowed}/ns/../ns/{t2c_egress_bridge.LAUNCH_SPEC_NAME}")
+            wrong_name_spec = sub / "other-spec.json"
+            wrong_name_sha = t2c_egress_bridge._write_private_spec(wrong_name_spec, payload)
+
+            for bad_path, bad_sha in (
+                (sym_spec, valid_sha),
+                (dotdot_spec, valid_sha),
+                (wrong_name_spec, wrong_name_sha),
+            ):
+                with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "launch_spec_path_invalid"):
+                    t2c_egress_bridge.load_verified_launch_spec(bad_path, bad_sha, allowed_root=allowed)
+                err = io.StringIO()
+                with patch.object(sys, "stderr", err):
+                    self.assertEqual(t2c_egress_bridge.main([str(bad_path), bad_sha], allowed_root=allowed), 126)
+                self.assertIn("launch_spec_path_invalid", err.getvalue())
+
+            # Custom allowed_root succeeds in main()
+            with patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run:
+                self.assertEqual(t2c_egress_bridge.main([str(valid_spec), valid_sha], allowed_root=allowed), 0)
+            mock_run.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()
