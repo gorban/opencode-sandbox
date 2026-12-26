@@ -1544,22 +1544,22 @@ for line in sys.stdin:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         settled4 = []
-        ticks = [0]
+        tripped = [False]
+        h4 = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(tools_enabled=False, exit_after_normal_result=True),
+            clock=lambda: now[0],
+            on_turn_settle=lambda res, ok: settled4.append(ok),
+        )
 
         def _fake_select(rlist, wlist, xlist, timeout):
-            ticks[0] += 1
-            if ticks[0] > 6:
-                now[0] += 400.0
+            if not tripped[0] and h4._post_interrupt_deadline is not None:
+                tripped[0] = True
+                now[0] = h4._post_interrupt_deadline + 1.0
                 return [], [], []
             return select.select(rlist, wlist, xlist, timeout)
 
         try:
             os.write(s_in_w, _c2_user_line("INTERRUPT_ONLY"))
-            h4 = t2c_holder.ClaudeT2cHolder(
-                _c2_holder_config(tools_enabled=False, exit_after_normal_result=True),
-                clock=lambda: now[0],
-                on_turn_settle=lambda res, ok: settled4.append(ok),
-            )
             h4._init_done = True
             h4._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
             out4 = h4.run_subprocess_session(proc4, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w, select_fn=_fake_select)

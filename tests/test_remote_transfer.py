@@ -96,9 +96,13 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
         # Workspace SELinux label verification
         self.assertEqual(transfer.verify_workspace_selinux_label(_VALID_WS_LABEL, "s0:c20,c10"), _VALID_WS_LABEL)
         for bad_label in (
+            "system_u:object_r:container_file_t",
+            "system_u:object_r:container_file_t:",
             "unconfined_u:object_r:container_file_t:s0:c10,c20",
+            "system_u:system_r:container_file_t:s0:c10,c20",
             "system_u:object_r:unconfined_t:s0:c10,c20",
             "system_u:object_r:container_file_t:s0:c30,c40",
+            "system_u:object_r:container_file_t:s0:c10,c20:extra",
             "short:label",
         ):
             with self.assertRaises(transfer.TransferError):
@@ -120,11 +124,11 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
 
     def test_trusted_dir_walk_silverblue_root_symlinks_sticky_tmp_and_custody(self):
         with self.assertRaises(transfer.TransferError):
-            transfer._walk_trusted_dir(Path("rel/dir"))
+            transfer._walk_checked_dir(Path("rel/dir"))
         with self.assertRaises(transfer.TransferError):
-            transfer._walk_trusted_dir(Path("/"))
+            transfer._walk_checked_dir(Path("/"))
         with self.assertRaises(transfer.TransferError):
-            transfer._walk_trusted_dir(Path(os.path.join("/", "tmp", "..", "etc")))
+            transfer._walk_checked_dir(Path(os.path.join("/", "tmp", "..", "etc")))
 
         # _check_ancestor_dir: non-dir, bad owner, writable, sticky /tmp uid=65534
         fake_file_st = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
@@ -144,28 +148,28 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="oc-tr-w-") as td:
             root = Path(td).resolve()
             with self.assertRaises(transfer.TransferError):
-                transfer._walk_trusted_dir(root / "missing")
+                transfer._walk_checked_dir(root / "missing")
             f = root / "file.txt"
             f.write_text("hi", encoding="ascii")
             with self.assertRaises(transfer.TransferError):
-                transfer._walk_trusted_dir(f)
+                transfer._walk_checked_dir(f)
             sym = root / "sym"
             sym.symlink_to(root)
             with self.assertRaises(transfer.TransferError):
-                transfer._walk_trusted_dir(sym)
+                transfer._walk_checked_dir(sym)
             # Group-writable leaf refused
             gw = root / "gw"
             gw.mkdir(mode=0o777)
             gw.chmod(0o770)
             with self.assertRaises(transfer.TransferError):
-                transfer._walk_trusted_dir(gw)
+                transfer._walk_checked_dir(gw)
             # 0755 leaf accepted when require_private_leaf=False, refused when True
             pub = root / "pub"
             pub.mkdir(mode=0o755)
             pub.chmod(0o755)
-            self.assertEqual(transfer._walk_trusted_dir(pub), pub)
+            self.assertEqual(transfer._walk_checked_dir(pub), pub)
             with self.assertRaises(transfer.TransferError):
-                transfer._walk_trusted_dir(pub, require_private_leaf=True)
+                transfer._walk_checked_dir(pub, require_private_leaf=True)
 
             # Root-owned intermediate symlink (mirroring Fedora Silverblue /home -> /var/home)
             real_home = root / "var-home"
@@ -175,7 +179,7 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
             sym_home.symlink_to(real_home)
             # User-owned intermediate symlink is refused
             with self.assertRaises(transfer.TransferError):
-                transfer._walk_trusted_dir(sym_home / "user" / "proj")
+                transfer._walk_checked_dir(sym_home / "user" / "proj")
             # Root-owned intermediate symlink is accepted and resolves to real_home/user/proj
             real_lstat = os.lstat
 
@@ -186,7 +190,7 @@ class TestRemoteWorkspaceTransfer(unittest.TestCase):
                 return st
 
             with patch.object(os, "lstat", side_effect=lstat_root_sym):
-                self.assertEqual(transfer._walk_trusted_dir(sym_home / "user" / "proj"), proj)
+                self.assertEqual(transfer._walk_checked_dir(sym_home / "user" / "proj"), proj)
 
     def test_pack_outbound_workspace_skips_nested_hooks_and_extract_into_prepared_ws(self):
         with tempfile.TemporaryDirectory(prefix="oc-tr-push-") as td:
