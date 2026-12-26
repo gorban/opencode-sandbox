@@ -21,7 +21,7 @@ image = 'docker.io/library/postgres:19'
 legacy_image = 'docker.io/library/postgres:17'
 helper_image = 'python:3.12-alpine'
 prefix = 'oc-pgtest-' + secrets.token_hex(8)
-password = 'fixture:password\\value'
+fixture_value = 'fixture:password\\value'
 user = db = 'pgtest'
 host = ['distrobox-host-exec'] if os.environ.get('CONTAINER_ID') else []
 checks = 0
@@ -72,7 +72,7 @@ def run(args, *, input=None, ok=True, timeout=30):
     r = subprocess.run(host + ['podman'] + args, input=input, text=True, stdin=subprocess.DEVNULL if input is None else None,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if ok and r.returncode:
-        raise RuntimeError(f'Podman {args[0]} failed (exit {r.returncode}): ' + r.stderr.replace(password, '<redacted>'))
+        raise RuntimeError(f'Podman {args[0]} failed (exit {r.returncode}): ' + r.stderr.replace(fixture_value, '<redacted>'))
     return r
 
 def check(label, result):
@@ -145,7 +145,7 @@ def main(scratch):
     check('actual pod mapping rejected without -p', validate(f'{port}:5432', '0') != 0)
     check('hidden actual pod mapping rejected', validate('', '1') != 0)
     good = prefix + '-host-good'; bad = prefix + '-host-bad'
-    esc = password.replace('\\', '\\\\').replace(':', '\\:')
+    esc = fixture_value.replace('\\', '\\\\').replace(':', '\\:')
     secret(good, f'127.0.0.1:{port}:{db}:{user}:{esc}\n')
     secret(bad, f'127.0.0.1:{port}:{db}:{user}:wrong-fixture-password\n')
     client = container(['--name', prefix + '-host-client', '--network', 'host',
@@ -423,7 +423,7 @@ agent_pg_passfile
     binding_file.chmod(0o600)
     pg_env_file = mig_conf / 'postgres.env'
     pg_env_file.write_text(
-        f"OC_PG_IMAGE={image}\nOC_PG_USER={user}\nOC_PG_DB={db}\nOC_PG_PASSWORD='{password}'\n",
+        f"OC_PG_IMAGE={image}\nOC_PG_USER={user}\nOC_PG_DB={db}\nOC_PG_PASSWORD='{fixture_value}'\n",
         encoding='utf-8',
     )
     pg_env_file.chmod(0o600)
@@ -434,7 +434,7 @@ agent_pg_passfile
                            stdin=subprocess.DEVNULL if input is None else None,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
         if ok and r.returncode:
-            raise RuntimeError(f'Isolated Podman {args[0]} failed (exit {r.returncode}): ' + r.stderr.replace(password, '<redacted>'))
+            raise RuntimeError(f'Isolated Podman {args[0]} failed (exit {r.returncode}): ' + r.stderr.replace(fixture_value, '<redacted>'))
         return r
     src_inst = 'pgt' + prefix[-6:] + 's'
     dst_plain_inst = 'pgt' + prefix[-6:] + 'p'
@@ -482,11 +482,11 @@ agent_pg_passfile
 
         def check_proc(label, proc, *, expect_zero=True):
             ok_rc = (proc.returncode == 0) if expect_zero else (proc.returncode != 0)
-            ok_pw = password not in proc.stdout and password not in proc.stderr
+            ok_pw = fixture_value not in proc.stdout and fixture_value not in proc.stderr
             if not (ok_rc and ok_pw):
                 print(f'FAIL DETAIL ({label}): rc={proc.returncode}',
-                      'stdout=' + proc.stdout.replace(password, '<redacted>'),
-                      'stderr=' + proc.stderr.replace(password, '<redacted>'), flush=True)
+                      'stdout=' + proc.stdout.replace(fixture_value, '<redacted>'),
+                      'stderr=' + proc.stderr.replace(fixture_value, '<redacted>'), flush=True)
             check(label, ok_rc and ok_pw)
 
         def iso_query(cid, sql, *, database=db):

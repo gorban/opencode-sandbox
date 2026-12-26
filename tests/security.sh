@@ -2671,7 +2671,6 @@ touch "$group_home/.config/oc-sandbox/providers.toml"
 printf '%s\n' group-signal > "$group_home/rollback-mode"
 group_signal_rollback() {
   life_run env HOME="$group_home" STUB_ROLLBACK=1 OC_CHROMIUM_MODE=headless     python3 -B - "$MANAGED_REPO/oc-sandbox" <<'PYCODE'
-import fcntl
 import os
 from pathlib import Path
 import signal
@@ -2688,41 +2687,64 @@ def wait_marker(marker, timeout):
         time.sleep(.02)
     assert (home / marker).exists(), f"missing {marker}"
 
+def child_holds(parent, path, mode):
+    """A direct child of parent holds this lock itself. The waiting launch shares
+    the lifecycle lock, so trying to take the lock would not show who has it."""
+    wanted = path.stat()
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if int((proc / "stat").read_text().rpartition(") ")[2].split()[1]) != parent:
+                continue
+            for entry in (proc / "fd").iterdir():
+                if not os.path.samestat(entry.stat(), wanted):
+                    continue
+                for line in (proc / "fdinfo" / entry.name).read_text().splitlines():
+                    fields = line.split()
+                    if fields[:1] == ["lock:"] and fields[2:6] == ["FLOCK", "ADVISORY", mode, proc.name]:
+                        return True
+        except (OSError, ValueError, IndexError):
+            continue
+    return False
+
+def assert_guards_held():
+    for path, mode in ((state / "lifecycle.lock", "READ"), (state / "worktrees/default.lock", "WRITE")):
+        assert child_holds(launch.pid, path, mode), f"guard released during cleanup: {path.name}"
+
 with (home / "launch.out").open("w") as log:
     launch = subprocess.Popen([sys.argv[1]], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                               start_new_session=True)
     launchers = [launch]
     try:
         wait_marker("chromium-started", 12)
-        os.killpg(launch.pid, signal.SIGTERM)
-        wait_marker("cleanup-started", 8)
-        for path in (state / "lifecycle.lock", state / "worktrees/default.lock"):
-            with path.open("rb") as guard:
-                try:
-                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue
-                raise RuntimeError(f"guard released during cleanup: {path.name}")
-        with (home / "same-launch.out").open("w") as same_log, (home / "other-launch.out").open("w") as other_log:
+        # The simulated cleanup below pauses for seven seconds only. The same launch goes
+        # through the complete shared setup first, so it starts while this one still holds
+        # the worktree lock; the simulated browser start keeps it there for 30 seconds.
+        with (home / "same-launch.out").open("w") as same_log:
             same = subprocess.Popen(
                 [sys.argv[1], "-n"], env={**os.environ, "STUB_SAME_INSTANCE": "1"},
                 stdin=subprocess.DEVNULL, stdout=same_log, stderr=same_log, start_new_session=True,
             )
-            launchers.append(same)
+        launchers.append(same)
+        deadline = time.monotonic() + 20
+        while "Waiting for worktree" not in (home / "same-launch.out").read_text():
+            assert same.poll() is None, f"same launch ended with status {same.returncode} before the worktree lock"
+            assert time.monotonic() < deadline, "same launch did not reach the worktree lock in time"
+            time.sleep(.02)
+        os.killpg(launch.pid, signal.SIGTERM)
+        wait_marker("cleanup-started", 8)
+        assert_guards_held()
+        with (home / "other-launch.out").open("w") as other_log:
             other = subprocess.Popen(
                 [sys.argv[1], "-n", "-i", "parallel"], stdin=subprocess.DEVNULL,
                 stdout=other_log, stderr=other_log, start_new_session=True,
             )
             launchers.append(other)
-            deadline = time.monotonic() + 6
-            while "Waiting for worktree" not in (home / "same-launch.out").read_text():
-                assert same.poll() is None and time.monotonic() < deadline, "same launch did not wait for rollback"
-                time.sleep(.02)
-            wait_marker("other-create-attempt", max(0, deadline - time.monotonic()))
+            wait_marker("other-create-attempt", 6)
             assert same.poll() is None
             assert not (home / "same-create-attempt").exists()
             assert (home / "stub-pods/oc.json").exists(), "rollback is no longer paused"
             os.kill(launch.pid, signal.SIGTERM)
+            assert_guards_held()
             (home / "cleanup-continue").touch()
             assert launch.wait(timeout=10) == 143
             assert same.wait(timeout=10) == 38
