@@ -193,12 +193,12 @@ class MetadataWorkflowTest(unittest.TestCase):
                 def commit(service, *_, **kwargs):
                     self.assertIs(service.retired, identity)
                     if case == "commit expired":
-                        clock.return_value = 281
+                        clock.return_value = 701
                     raise primary
 
                 def drain():
                     if case == "drain expired":
-                        clock.return_value = 281
+                        clock.return_value = 701
                     raise primary
 
                 def finish_auth():

@@ -150,8 +150,12 @@ class ProfileBackendTests(unittest.TestCase):
         backend.profiles.begin("personal")
         sent = len(self.transports[personal.directory].calls)
         self.assertTrue(backend.disconnect())
-        self.assertEqual(backend.status().saved, (
-            cli.SavedProfile("personal", True), cli.SavedProfile("work", False),
+        saved = backend.status().saved
+        self.assertEqual(len(saved), 2)
+        self.assertRegex(saved[0].last_renewed_date or "", r"^\d{4}-\d{2}-\d{2}$")
+        self.assertEqual(saved, (
+            cli.SavedProfile("personal", True, last_renewed_date=saved[0].last_renewed_date),
+            cli.SavedProfile("work", False),
         ))
         self.assertEqual(len(self.transports[personal.directory].calls), sent)
 
@@ -858,6 +862,9 @@ class ScriptedConnection:
     def status(self):
         return self._answer("status", "connected")
 
+    def require_prerequisites(self):
+        self._answer("require_prerequisites")
+
     def require_switchable(self, **_options):
         self._answer("require_switchable")
 
@@ -947,7 +954,7 @@ class ProfileBackendEdgeTests(unittest.TestCase):
         self.assertReason(cli.Reason.MANAGED_RETIREMENT, backend.status)
         del self.script["status"]
         self.script[(personal.directory.name, "binding")] = ConnectionError("openai_reconnect_required")
-        self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.select, "personal")
+        self.assertReason(cli.Reason.SIGN_IN_EXPIRED, backend.select, "personal")
         self.assertEqual(backend.active_label(), "work")
         self.script["require_switchable"] = ConnectionError("managed_retirement_incomplete")
         self.assertReason(cli.Reason.MANAGED_RETIREMENT, backend.select, "personal")
@@ -1134,3 +1141,232 @@ class ProfileBackendEdgeTests(unittest.TestCase):
                         backend.disconnect()
                 self.assertEqual((caught.exception.reason, len(passes)), expected)
                 self.assertEqual(hosts.call_count, len(passes))
+
+    def test_unpublished_profile_never_masks_hold_scope_retirement_or_corrupt_store(self):
+        from types import SimpleNamespace
+        from oc_providers.ordinary_holds import (
+            AccountHoldInspection,
+            OrdinaryHoldError,
+            OrdinaryHoldLockBusyError,
+        )
+
+        backend = self.backend()
+        with backend.profiles.connect_candidate("personal") as candidate:
+            profile = candidate.profile
+
+        class _StubConn:
+            def __init__(self, *, status="disconnected", uncertain=False, subject=None, err=None, has_subj=True):
+                self._status = status
+                self._uncertain = uncertain
+                self._subject = subject
+                self._err = err
+                if has_subj:
+                    self.saved_account_subject = self._saved_account_subject
+
+            def _saved_account_subject(self, *, expected_client=None):
+                del expected_client
+                if self._err is not None:
+                    raise self._err
+                return self._subject
+
+            def status(self):
+                return self._status
+
+            def revocation_unconfirmed(self):
+                return self._uncertain
+
+        # 1. Clean unpublished profile -> NOT_SIGNED_IN (with and without saved_account_subject)
+        for stub in (_StubConn(), _StubConn(has_subj=False)):
+            with patch.object(backend, "_connection", return_value=stub):
+                with self.assertRaises(cli.RouteUnavailable) as caught:
+                    backend.profile_connection("personal")
+                self.assertIs(caught.exception.reason, cli.Reason.NOT_SIGNED_IN)
+                self.assertEqual(caught.exception.label, "personal")
+
+        # 2. scope_missing -> ROUTE_SCOPE (not SIGN_IN_EXPIRED)
+        with patch.object(backend, "_connection", return_value=_StubConn(status="chatgpt_plan_scope_missing")):
+            with self.assertRaises(cli.RouteUnavailable) as caught:
+                backend.profile_connection("personal")
+            self.assertIs(caught.exception.reason, cli.Reason.ROUTE_SCOPE)
+            self.assertEqual(caught.exception.label, "personal")
+
+        # 3. revocation_unconfirmed / disconnecting -> MANAGED_RETIREMENT
+        for stub in (_StubConn(uncertain=True), _StubConn(status="disconnecting")):
+            with patch.object(backend, "_connection", return_value=stub):
+                with self.assertRaises(cli.RouteUnavailable) as caught:
+                    backend.profile_connection("personal")
+                self.assertIs(caught.exception.reason, cli.Reason.MANAGED_RETIREMENT)
+                self.assertEqual(caught.exception.label, "personal")
+
+        # 4. connected tokens on unpublished dir -> SIGN_IN_EXPIRED
+        with patch.object(backend, "_connection", return_value=_StubConn(status="connected")):
+            with self.assertRaises(cli.RouteUnavailable) as caught:
+                backend.profile_connection("personal")
+            self.assertIs(caught.exception.reason, cli.Reason.SIGN_IN_EXPIRED)
+            self.assertEqual(caught.exception.label, "personal")
+
+        # 5. Active hold, busy hold lock, and corrupt/untrusted hold store are never masked
+        with patch.object(backend, "_connection", return_value=_StubConn(subject="sub-held")):
+            with patch.object(
+                backend._ordinary_holds, "inspect_account",
+                return_value=AccountHoldInspection(held=True, reason="ambiguous_send_hold", recoverable=True),
+            ):
+                with self.assertRaises(cli.RouteUnavailable) as caught:
+                    backend.profile_connection("personal")
+                self.assertIs(caught.exception.reason, cli.Reason.ORDINARY_HOLD)
+                self.assertTrue(caught.exception.recoverable)
+                self.assertEqual(caught.exception.label, "personal")
+
+            with patch.object(
+                backend._ordinary_holds, "inspect_account",
+                side_effect=OrdinaryHoldLockBusyError("busy"),
+            ):
+                with self.assertRaises(cli.RouteUnavailable) as caught:
+                    backend.profile_connection("personal")
+                self.assertIs(caught.exception.reason, cli.Reason.HOLD_LOCK_BUSY)
+                self.assertEqual(caught.exception.label, "personal")
+
+            with patch.object(
+                backend._ordinary_holds, "inspect_account",
+                side_effect=OrdinaryHoldError("hold_store_untrusted", "corrupt"),
+            ):
+                with self.assertRaises(cli.RouteUnavailable) as caught:
+                    backend.profile_connection("personal")
+                self.assertIs(caught.exception.reason, cli.Reason.ORDINARY_HOLD)
+                self.assertFalse(caught.exception.recoverable)
+                self.assertEqual(caught.exception.label, "personal")
+
+            with patch.object(
+                backend._ordinary_holds, "inspect_account",
+                return_value=AccountHoldInspection(held=False),
+            ):
+                with self.assertRaises(cli.RouteUnavailable) as caught:
+                    backend.profile_connection("personal")
+                self.assertIs(caught.exception.reason, cli.Reason.NOT_SIGNED_IN)
+
+        # 6. ConnectionError during unpublished inspection maps cleanly with label
+        with patch.object(
+            backend, "_connection",
+            return_value=_StubConn(err=ConnectionError("invalid_connection_state")),
+        ):
+            with self.assertRaises(cli.RouteUnavailable) as caught:
+                backend.profile_connection("personal")
+            self.assertIs(caught.exception.reason, cli.Reason.PROOF_FAILED)
+            self.assertEqual(caught.exception.label, "personal")
+
+        # 7. Retiring unpublished profile -> PROFILE_NOT_FOUND; retiring saved profile -> CONNECTION_CHANGED
+        with patch.object(backend.profiles, "snapshot") as snap_mock:
+            snap_mock.return_value = SimpleNamespace(
+                saved=(), unpublished=(replace(profile, retiring=True),), active=None,
+            )
+            self.assertReason(cli.Reason.PROFILE_NOT_FOUND, backend.profile_connection, "personal")
+            snap_mock.return_value = SimpleNamespace(
+                saved=(replace(profile, retiring=True, client_id="c1"),), unpublished=(), active=None,
+            )
+            self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.profile_connection, "personal")
+
+    def test_connect_candidate_and_resolve_account_key_preserve_label_on_error(self):
+        from types import SimpleNamespace
+        backend = self.backend()
+        self.save(backend, "personal", "client-one")
+        with patch.object(
+            backend, "_connection",
+            return_value=SimpleNamespace(
+                saved_account_subject=lambda expected_client=None: (_ for _ in ()).throw(
+                    ConnectionError("chatgpt_plan_scope_missing")
+                )
+            ),
+        ):
+            with self.assertRaises(cli.RouteUnavailable) as caught:
+                backend.resolve_saved_account_key("personal")
+            self.assertIs(caught.exception.reason, cli.Reason.ROUTE_SCOPE)
+            self.assertEqual(caught.exception.label, "personal")
+            self.assertIn("oc-sandbox openai connect personal", cli._unavailable_message(caught.exception))
+
+        candidate = SimpleNamespace(profile=SimpleNamespace(label="work", directory=self.state / "x", host_id="h"))
+        with patch.object(
+            backend, "_connection",
+            return_value=SimpleNamespace(
+                saved_registration=lambda: None,
+                connect=lambda **_kw: (_ for _ in ()).throw(ConnectionError("chatgpt_plan_scope_missing")),
+            ),
+        ):
+            with self.assertRaises(cli.RouteUnavailable) as caught:
+                backend._connect_candidate(candidate, None)
+            self.assertIs(caught.exception.reason, cli.Reason.ROUTE_SCOPE)
+            self.assertEqual(caught.exception.label, "work")
+            self.assertIn("oc-sandbox openai connect work", cli._unavailable_message(caught.exception))
+            self.assertNotIn("<label>", cli._unavailable_message(caught.exception))
+
+    def test_profile_backend_helpers_preserve_profile_label_on_connection_error(self):
+        backend = self.backend()
+        personal = self.save(backend, "personal", "client-one")
+        work = self.save(backend, "work", "client-two")
+        conn = ScriptedConnection(work.directory, self.script)
+
+        # 1. session_lease enter & exit
+        self.script["lease_enter"] = ConnectionError("chatgpt_plan_scope_missing")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            backend.session_lease("work", work.epoch, "binding", "job").__enter__()
+        self.assertEqual(caught.exception.label, "work")
+        self.assertIn("oc-sandbox openai connect work", cli._unavailable_message(caught.exception))
+        del self.script["lease_enter"]
+
+        self.script["lease_exit"] = ConnectionError("chatgpt_plan_scope_missing")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            with backend.session_lease("work", work.epoch, "binding", "job"):
+                pass
+        self.assertEqual(caught.exception.label, "work")
+        self.assertIn("oc-sandbox openai connect work", cli._unavailable_message(caught.exception))
+        del self.script["lease_exit"]
+
+        # 2. canary_fenced_write
+        self.script["fenced_write"] = ConnectionError("chatgpt_plan_scope_missing")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            backend.canary_fenced_write("work", work.epoch, conn, "binding", Mock())
+        self.assertEqual(caught.exception.label, "work")
+        self.assertIn("oc-sandbox openai connect work", cli._unavailable_message(caught.exception))
+        del self.script["fenced_write"]
+
+        # 3. connect prerequisites
+        self.script["require_prerequisites"] = ConnectionError("chatgpt_plan_scope_missing")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            backend.connect("work")
+        self.assertEqual(caught.exception.label, "work")
+        self.assertIn("oc-sandbox openai connect work", cli._unavailable_message(caught.exception))
+        del self.script["require_prerequisites"]
+
+        # 4. status, _require_all_idle, _require_idle
+        self.script["status"] = ConnectionError("chatgpt_plan_scope_missing")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            backend.status()
+        self.assertEqual(caught.exception.label, "personal")
+        del self.script["status"]
+
+        self.script["require_switchable"] = ConnectionError("chatgpt_plan_scope_missing")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            backend._require_all_idle((personal,))
+        self.assertEqual(caught.exception.label, "personal")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            backend._require_idle(work, personal)
+        self.assertEqual(caught.exception.label, "work")
+        del self.script["require_switchable"]
+
+        # 5. disconnect (has_leases, begin_disconnect, finish_disconnect)
+        self.script[(personal.directory.name, "has_active_leases")] = ConnectionError("chatgpt_plan_scope_missing")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            backend.disconnect()
+        self.assertEqual(caught.exception.label, "personal")
+        del self.script[(personal.directory.name, "has_active_leases")]
+
+        self.script["begin_disconnect"] = ConnectionError("chatgpt_plan_scope_missing")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            backend.disconnect("personal")
+        self.assertEqual(caught.exception.label, "personal")
+        del self.script["begin_disconnect"]
+
+        self.script["finish_disconnect"] = ConnectionError("chatgpt_plan_scope_missing")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            backend.disconnect("personal")
+        self.assertEqual(caught.exception.label, "personal")
+        del self.script["finish_disconnect"]

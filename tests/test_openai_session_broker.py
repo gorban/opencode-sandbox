@@ -798,7 +798,7 @@ class SessionBrokerTests(unittest.TestCase):
                 (["--provider", "openai", "-n"], "cannot be combined"),
                 (["--provider", "openai", "-d"], "cannot be combined"),
                 (["--provider", "openai", "-x"], "cannot be combined"),
-                (["--provider", "claude"], "Claude is not available yet: sign-in and required protections are still missing."),
+                (["--provider", "claude"], "Claude is not available yet: required protections are still missing."),
                 (["--provider", "google/BAD_LABEL"], "invalid provider instance label"),
                 (["--provider", "bogus"], "unsupported provider"),
                 (["--provider", "openai", "--provider", "openai"], "only be specified once"),
@@ -2326,7 +2326,7 @@ class SessionBrokerTests(unittest.TestCase):
             (["--mini", "--no-mini"], "only be specified once"),
             (["--mini", "-n"], "cannot be combined"),
             (["--no-mini", "-d"], "cannot be combined"),
-            (["--provider", "claude/personal"], "Claude is not available yet: sign-in and required protections are still missing."),
+            (["--provider", "claude/personal"], "Claude is not available yet: required protections are still missing."),
             (["--provider", "openai/Bad_Label"], "invalid provider instance label"),
             (["-i", "relay-0", "-n"], "invalid instance name"),
             (["-P", "8416", "-n"], "refusing to publish pod port 8416"),
@@ -3204,7 +3204,9 @@ with os.fdopen(3) as requests:
         self.assertTrue(any(line.startswith("podman pod create --name oc ") for line in trace))
         chromium = next(line for line in trace if line.startswith("podman run -d --name oc-chromium "))
         self.assertIn("chromium-browser --headless ", chromium)
-        self.assertEqual(trace[-1], "supervisor CREATED")
+        self.assertIn("supervisor CREATED", trace)
+        after_created = trace[trace.index("supervisor CREATED") + 1:]
+        self.assertIn(after_created, ([], ["podman pod exists oc"]))
         request, placement = json.loads((home / "handoff.json").read_text())
         self.assertEqual(request["caller_cwd"], str(caller))
         self.assertEqual(request["workspace_mode"], "explicit")
@@ -3219,6 +3221,31 @@ with os.fdopen(3) as requests:
         }.items():
             self.assertEqual(request[key], value)
             self.assertEqual(placement["spec"][key], value)
+
+    def test_managed_launcher_nonzero_exit_prints_still_running_notice_only_when_pod_exists(self):
+        script, prepare_home, _ = self._managed_launcher_with_supervisor_fixture()
+        _, env_present = prepare_home("nonzero_present_home")
+        res_present = subprocess.run(
+            ["bash", str(script), "--provider", "openai/work"],
+            env={**env_present, "STUB_POD_PRESENT": "1"}, input="operator input\n",
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_present.returncode, 57, res_present.stderr)
+        self.assertIn(
+            f"The browser and services of 'default' are still running. To stop them: {script} -i default -d\n"
+            "This keeps your browser profile, conversations and files.\n",
+            res_present.stdout,
+        )
+
+        _, env_absent = prepare_home("nonzero_absent_home")
+        res_absent = subprocess.run(
+            ["bash", str(script), "--provider", "openai/work"],
+            env={**env_absent, "STUB_NEW_BROWSER": "1", "STUB_POD_EXISTS_RC": "1"},
+            input="operator input\n",
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res_absent.returncode, 57, res_absent.stderr)
+        self.assertNotIn("are still running", res_absent.stdout)
 
     def test_managed_launcher_admission_reuses_matching_chromium(self):
         script, prepare_home, podman_log = self._managed_launcher_with_supervisor_fixture()

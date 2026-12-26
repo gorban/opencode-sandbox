@@ -54,8 +54,9 @@ class FixtureBrowser:
         self.redirect = None
         self.mode = None
         self.referrer = None
-        self.callback_status = 200
+        self.callback_status = 303
         self.callback_body = None
+        self.callback_location = None
 
     def __call__(self, target):
         class Meta(HTMLParser):
@@ -101,8 +102,20 @@ class FixtureBrowser:
                 client.request("GET", address.path + "?" + urlencode(query))
                 response = client.getresponse()
                 self.callback_body = response.read()
+                self.callback_location = response.getheader("Location")
                 if response.status != self.callback_status:
                     raise AssertionError(f"unexpected callback status {response.status}")
+                if response.status == 303 and self.callback_location:
+                    if "?" in self.callback_location or "code=" in self.callback_location or "state=" in self.callback_location:
+                        raise AssertionError(f"callback redirect leaked query: {self.callback_location}")
+                    with contextlib.closing(http.client.HTTPConnection(
+                        address.hostname, address.port, timeout=2,
+                    )) as follow:
+                        follow.request("GET", self.callback_location)
+                        page = follow.getresponse()
+                        self.callback_body = page.read()
+                        if page.status != 200:
+                            raise AssertionError(f"unexpected follow status {page.status}")
         except BaseException as error:
             self.assertions = error
         finally:
@@ -261,7 +274,7 @@ class ConnectionTests(unittest.TestCase):
                 with patch("oc_openai.connection._check_browser_placement"):
                     worker, result = self.start(lambda: self.connection.connect(handoff=handoff))
                     self.assertTrue(ready.wait(2), result)
-                    self.assertEqual(len(list(self.state.glob(".browser-*.html"))), int(automatic))
+                    self.assertEqual(len(list(self.state.glob(".browser-*.html"))), int(opener == "started"))
                     start = link[0]
                     self.assertEqual((start.scheme, start.hostname, start.query, start.fragment),
                                      ("http", "127.0.0.1", "", ""))
@@ -285,7 +298,14 @@ class ConnectionTests(unittest.TestCase):
                     self.assertEqual(headers["Referrer-Policy"], "no-referrer")
                     self.browser.last = urlsplit(headers["Location"])
                     self.assertEqual(self.browser.last.geturl().split("?")[0], AUTHORIZE)
-                    self.assertNotIn("Location", self.request_start(start)[1])
+                    # A second open produces a fresh OAuth attempt (new state, nonce, PKCE challenge).
+                    status2, headers2, body2 = self.request_start(start, headers={"Sec-Fetch-Site": "none"})
+                    self.assertEqual((status2, body2), (303, b""))
+                    second_fields = parse_qs(urlsplit(headers2["Location"]).query)
+                    first_fields = parse_qs(self.browser.last.query)
+                    self.assertNotEqual(second_fields["state"], first_fields["state"])
+                    self.assertNotEqual(second_fields["nonce"], first_fields["nonce"])
+                    self.assertNotEqual(second_fields["code_challenge"], first_fields["code_challenge"])
                     self.browser.send()
                     worker.join(2)
                     self.assertIsNone(self.browser.assertions)
@@ -368,23 +388,52 @@ class ConnectionTests(unittest.TestCase):
         self.assertFalse(self.browser.ready.is_set())
         self.assertEqual(self.transport.calls, [])
 
-    def test_manual_and_automatic_handoff_reject_unqualified_workstation(self):
+    def _complete_via_start_link(self, start_uri: str) -> None:
+        parsed = urlsplit(start_uri)
+        with contextlib.closing(http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=2)) as client:
+            client.request("GET", parsed.path)
+            resp = client.getresponse()
+            resp.read()
+            assert resp.status == 303, f"expected 303 from start link, got {resp.status}"
+            dest = urlsplit(resp.getheader("Location"))
+        values = parse_qs(dest.query)
+        cb = urlsplit(values["redirect_uri"][0])
+        query = {"state": values["state"][0], "code": "first-use-code", "client_id": CLIENT}
+        with contextlib.closing(http.client.HTTPConnection(cb.hostname, cb.port, timeout=2)) as client:
+            client.request("GET", cb.path + "?" + urlencode(query))
+            resp = client.getresponse()
+            resp.read()
+            assert resp.status == 303, f"expected 303 from callback, got {resp.status}"
+            loc = resp.getheader("Location")
+            assert loc == "/auth/received"
+        with contextlib.closing(http.client.HTTPConnection(cb.hostname, cb.port, timeout=2)) as client:
+            client.request("GET", loc)
+            page = client.getresponse()
+            page.read()
+            assert page.status == 200
+
+    def test_manual_and_automatic_handoff_fall_back_gracefully_on_unqualified_opener(self):
         for automatic in (False, True):
             with self.subTest(automatic=automatic):
                 presented = []
+                launch_results = []
 
                 def handoff(uri, launch):
                     presented.append(uri)
                     if automatic:
-                        self.fail("unqualified automatic handoff could launch the browser")
-                    self.fail("unqualified manual handoff presented a link")
+                        launch_results.append(launch())
+                    threading.Thread(
+                        target=self._complete_via_start_link, args=(uri,), daemon=True,
+                    ).start()
 
                 error = ConnectionError("host_browser_placement_unavailable")
                 with patch("oc_openai.connection._check_browser_placement", side_effect=error):
-                    self.assert_code(error.code, lambda: self.connection.connect(handoff=handoff))
-                self.assertEqual(presented, [])
-                self.assertEqual(self.transport.calls, [])
-                self.assertFalse(self.state.exists())
+                    binding = self.connection.connect(handoff=handoff)
+                self.assertIsInstance(binding, Binding)
+                self.assertEqual(len(presented), 1)
+                if automatic:
+                    self.assertEqual(launch_results, [False])
+                self.connection.disconnect()
 
     def test_connect_catalog_and_responses(self):
         self.browser.invalid = True
@@ -1035,17 +1084,16 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(writes, [])
         del binding
 
-    def test_only_an_unavailable_host_browser_falls_back_to_the_link(self):
+    def test_browser_opener_errors_fall_back_to_the_link(self):
         from oc_openai.responses import Cancellation
 
         cancellation = Cancellation(time.monotonic() + 5)
-        for code, fallback in (("host_browser_unavailable", True), ("host_browser_placement_unavailable", False)):
+        for code in ("host_browser_unavailable", "host_browser_placement_unavailable"):
             with self.subTest(code=code):
                 self.connection._browser = unittest.mock.Mock(side_effect=ConnectionError(code))
-                if fallback:
-                    self.assertFalse(self.connection._try_browser("file:///target", cancellation))
-                else:
-                    self.assert_code(code, lambda: self.connection._try_browser("file:///target", cancellation))
+                self.assertFalse(self.connection._try_browser("file:///target", cancellation))
+        self.connection._browser = unittest.mock.Mock(side_effect=ConnectionError("connection_retired"))
+        self.assert_code("connection_retired", lambda: self.connection._try_browser("file:///target", cancellation))
 
     def test_operations_of_one_generation_are_tracked_until_the_last_ends(self):
         binding = self.auth()
@@ -1260,8 +1308,9 @@ class CallbackHandlerTests(unittest.TestCase):
         from oc_openai import connection
 
         handler = connection._Callback.__new__(connection._Callback)
-        server = server or type("Server", (), {"server_port": 4242, "state": "s" * 43, "result": None,
-                                               "failure": None, "observe_registration": None})()
+        server = server or type("Server", (), {"server_port": 4242, "attempts": connection._AttemptTable(),
+                                               "result": None, "failure": None, "observe_registration": None,
+                                               "notify": lambda line: None, "received_served": False})()
         handler.server = server
         handler.path = path
         handler.headers = email.message_from_string(f"Host: {host or '127.0.0.1:4242'}\n\n")
@@ -1276,30 +1325,31 @@ class CallbackHandlerTests(unittest.TestCase):
         from oc_openai.connection import CALLBACK
 
         state = "s" * 43
-        handler, server = self.handler("/")
+        handler, _server = self.handler("/")
         cases = (
-            (f"{CALLBACK}?state={state}&error=access_denied", ("denied", None, None)),
-            (f"{CALLBACK}?state={state}&code=abc&client_id={CLIENT}", ("ok", "abc", CLIENT)),
+            (f"{CALLBACK}?state={state}&error=access_denied", ("denied", state, None, None)),
+            (f"{CALLBACK}?state={state}&code=abc&client_id={CLIENT}", ("ok", state, "abc", CLIENT)),
         )
         for path, expected in cases:
             with self.subTest(path=path):
                 handler.path = path
-                self.assertEqual(handler._parse_callback_result(server, "127.0.0.1:4242"), expected)
+                self.assertEqual(handler._parse_callback_fields("127.0.0.1:4242"), expected)
         for path in (f"{CALLBACK}?state={state}&error=" + "x" * 129, f"{CALLBACK}?state={state}&code=" + "x" * 4097,
                      f"{CALLBACK}?state={state}&code=a%20b"):
             with self.subTest(path=path[:60]), self.assertRaises(ValueError):
                 handler.path = path
-                handler._parse_callback_result(server, "127.0.0.1:4242")
+                handler._parse_callback_fields("127.0.0.1:4242")
 
     def test_a_second_callback_or_an_unregistered_client_is_refused(self):
         from oc_openai.connection import CALLBACK
 
         state = "s" * 43
         handler, server = self.handler(f"{CALLBACK}?state={state}&code=abc&client_id={CLIENT}")
-        server.result = ("ok", "first", CLIENT)
+        server.result = ("ok", "first", CLIENT, None)
         handler.do_GET()
-        self.assertIn(b" 400 ", handler.wfile.getvalue().split(b"\r\n", 1)[0])
-        self.assertEqual(server.result, ("ok", "first", CLIENT))
+        self.assertIn(b" 303 ", handler.wfile.getvalue().split(b"\r\n", 1)[0])
+        self.assertIn(b"Location: /auth/expired\r\n", handler.wfile.getvalue())
+        self.assertEqual(server.result, ("ok", "first", CLIENT, None))
         observed = []
         handler, server = self.handler(f"{CALLBACK}?state={state}&code=abc&client_id=not-a-client")
         server.observe_registration = lambda: observed.append(1)
@@ -1328,6 +1378,221 @@ class CallbackHandlerTests(unittest.TestCase):
         client.settimeout(2)
         self.assertEqual(client.recv(1), b"")
         self.assertIsNone(server.handle_error(None, None))
+
+
+class ReusableSignInLinkTests(unittest.TestCase):
+    def setUp(self):
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-siwc-reuse-", dir=home))
+        self.state = Path(self.tmp) / "connection"
+        self.transport = FixtureTransport()
+        self.verifier = FixtureVerifier()
+        self.connection = Connection(
+            self.state, transport=self.transport, verifier=self.verifier,
+            browser=lambda target: None,
+            clock=lambda: 1_700_000_000.0,
+            host_probe=lambda: PhysicalHost("boot", "mount", "host", "root"),
+        )
+
+    @staticmethod
+    def _get(target, path=None, headers=None):
+        with contextlib.closing(http.client.HTTPConnection(target.hostname, target.port, timeout=2)) as client:
+            client.request("GET", path if path is not None else target.path, headers=headers or {})
+            resp = client.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read()
+
+    def _start_connect(self, notices):
+        ready = threading.Event()
+        link = []
+        result = []
+
+        def handoff(uri, launch):
+            link.append(urlsplit(uri))
+            ready.set()
+
+        handoff.notify = notices.append
+
+        def run():
+            try:
+                result.append(self.connection.connect(handoff=handoff))
+            except BaseException as exc:
+                result.append(exc)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        self.assertTrue(ready.wait(2), result)
+        return worker, link[0], result
+
+    def test_second_attempt_wins_with_exact_verifier_and_nonce_and_clean_redirect(self):
+        from oc_openai.connection import CALLBACK, _pkce
+
+        notices = []
+        worker, start, result = self._start_connect(notices)
+
+        # Before callback, /auth/received is gated (bare 404).
+        st_pre, _, _ = self._get(start, "/auth/received")
+        self.assertEqual(st_pre, 404)
+
+        # Prefetch / prerender does not consume an open or emit a notice.
+        for hdrs in (
+            {"Sec-Purpose": "prefetch;prerender"},
+            {"Purpose": "prefetch"},
+            {"X-Moz": "prefetch"},
+        ):
+            st_pf, h_pf, _ = self._get(start, headers=hdrs)
+            self.assertEqual(st_pf, 404)
+            self.assertEqual(h_pf.get("Cache-Control"), "no-store")
+            self.assertNotIn("Location", h_pf)
+        self.assertEqual(notices, [])
+
+        # Two real opens mint distinct attempts.
+        st1, h1, _ = self._get(start, headers={"Sec-Fetch-Site": "none"})
+        st2, h2, _ = self._get(start, headers={"Sec-Fetch-Site": "none"})
+        self.assertEqual((st1, st2), (303, 303))
+        f1 = parse_qs(urlsplit(h1["Location"]).query)
+        f2 = parse_qs(urlsplit(h2["Location"]).query)
+        self.assertNotEqual(f1["state"][0], f2["state"][0])
+        self.assertNotEqual(f1["nonce"][0], f2["nonce"][0])
+        self.assertNotEqual(f1["code_challenge"][0], f2["code_challenge"][0])
+
+        # Complete using the SECOND attempt; verify clean 303 redirect with zero code/state.
+        cb_q = urlencode({"state": f2["state"][0], "code": "code-from-second", "client_id": CLIENT})
+        st_cb, h_cb, _ = self._get(start, f"{CALLBACK}?{cb_q}")
+        self.assertEqual(st_cb, 303)
+        self.assertEqual(h_cb["Location"], "/auth/received")
+        self.assertNotIn("code", h_cb["Location"])
+        self.assertNotIn("state", h_cb["Location"])
+
+        # After winning callback, /start/<token> shows plain 410 expired page (never 303),
+        # while a second callback redirects to /auth/expired (410), and wrong path stays bare 404.
+        st_wrong, h_wrong, _ = self._get(start, "/start/wrong-token")
+        self.assertEqual(st_wrong, 404)
+        st_spent, h_spent, b_spent = self._get(start, headers={"Sec-Fetch-Site": "none"})
+        self.assertEqual(st_spent, 410)
+        self.assertIn(b"no longer in use", b_spent)
+        self.assertNotIn(start.path.encode(), b_spent)
+        self.assertEqual(h_spent.get("X-Content-Type-Options"), "nosniff")
+
+        cb_second = urlencode({"state": f1["state"][0], "code": "late-first", "client_id": CLIENT})
+        st_late, h_late, _ = self._get(start, f"{CALLBACK}?{cb_second}")
+        self.assertEqual(st_late, 303)
+        self.assertEqual(h_late["Location"], "/auth/expired")
+
+        # Follow /auth/received -> 200 OK truthful page (never claims verified success before verify).
+        st_rec, h_rec, b_rec = self._get(start, "/auth/received")
+        self.assertEqual(st_rec, 200)
+        self.assertIn(b"Authorization received", b_rec)
+        self.assertEqual(h_rec.get("Content-Security-Policy"), "default-src 'none'")
+
+        worker.join(3)
+        self.assertEqual(len(notices), 2)
+        self.assertTrue(all("Link opened at " in line for line in notices))
+        self.assertEqual(len(result), 1)
+        self.assertIsInstance(result[0], Binding)
+        # Token exchange used attempt 2's exact PKCE verifier (matching f2's challenge, NOT f1's).
+        token_form = self.transport.calls[0][2]
+        self.assertEqual(_pkce(token_form["code_verifier"][0]), f2["code_challenge"][0])
+        self.assertNotEqual(_pkce(token_form["code_verifier"][0]), f1["code_challenge"][0])
+        # ID token verification used attempt 2's exact nonce.
+        self.assertEqual(self.verifier.last[3], f2["nonce"][0])
+
+    def test_denied_consent_drops_only_one_attempt_and_fifo_eviction_and_total_cap(self):
+        from oc_openai.connection import CALLBACK
+
+        notices = []
+        worker, start, result = self._start_connect(notices)
+        # Open 9 times -> attempt 1 evicted (FIFO max 8), attempt 2..9 active.
+        states = []
+        for _ in range(9):
+            st, h, _ = self._get(start, headers={"Sec-Fetch-Site": "none"})
+            self.assertEqual(st, 303)
+            states.append(parse_qs(urlsplit(h["Location"]).query)["state"][0])
+
+        # Evicted attempt 1 callback is refused (400).
+        st_ev, _, _ = self._get(start, f"{CALLBACK}?{urlencode({'state': states[0], 'code': 'c1', 'client_id': CLIENT})}")
+        self.assertEqual(st_ev, 400)
+
+        # Denied consent on attempt 2 drops ONLY attempt 2 and redirects cleanly to /auth/cancelled.
+        st_den, h_den, _ = self._get(start, f"{CALLBACK}?{urlencode({'state': states[1], 'error': 'access_denied'})}")
+        self.assertEqual(st_den, 303)
+        self.assertEqual(h_den["Location"], "/auth/cancelled")
+        st_can, _, b_can = self._get(start, "/auth/cancelled")
+        self.assertEqual(st_can, 200)
+        self.assertIn(b"cancelled in this tab", b_can)
+        self.assertTrue(any("attempt was cancelled" in line for line in notices))
+        # Replay of attempt 2 is now refused (400).
+        st_den2, _, _ = self._get(start, f"{CALLBACK}?{urlencode({'state': states[1], 'code': 'c2', 'client_id': CLIENT})}")
+        self.assertEqual(st_den2, 400)
+
+        # Exhaust remaining opens up to 32 total, then 33rd open returns 410 plain expired page.
+        for _ in range(32 - 9):
+            st, h, _ = self._get(start, headers={"Sec-Fetch-Site": "none"})
+            self.assertEqual(st, 303)
+            states.append(parse_qs(urlsplit(h["Location"]).query)["state"][0])
+        st_cap, _, b_cap = self._get(start, headers={"Sec-Fetch-Site": "none"})
+        self.assertEqual(st_cap, 410)
+        self.assertIn(b"no longer in use", b_cap)
+
+        # Latest active attempt (32nd) still completes sign-in!
+        cb_q = urlencode({"state": states[-1], "code": "code-final", "client_id": CLIENT})
+        st_ok, h_ok, _ = self._get(start, f"{CALLBACK}?{cb_q}")
+        self.assertEqual(st_ok, 303)
+        self.assertEqual(h_ok["Location"], "/auth/received")
+        self._get(start, "/auth/received")
+        worker.join(3)
+        self.assertEqual(len(notices), 33)
+        self.assertEqual(len(result), 1)
+        self.assertIsInstance(result[0], Binding)
+
+    def test_opener_watcher_non_blocking_fallback_and_suppression_after_done(self):
+        from oc_openai import connection as conn_mod
+
+        class _Proc:
+            def __init__(self, rc):
+                self._rc = rc
+            def poll(self):
+                return self._rc
+
+        notices = []
+        done = threading.Event()
+        conn_mod._watch_opener_process(_Proc(1), done, notices.append)
+        self.assertEqual(notices, [conn_mod.OPENER_FALLBACK_LINE])
+
+        # Suppressed when connect already finished.
+        notices2 = []
+        done.set()
+        conn_mod._watch_opener_process(_Proc(1), done, notices2.append)
+        self.assertEqual(notices2, [])
+
+        # Wrong Host on callback returns bare 400 (no redirect); /auth/received bad Host returns 404.
+        cb_helper = CallbackHandlerTests()
+        handler_bad_host, _ = cb_helper.handler(
+            f"{conn_mod.CALLBACK}?state=abc&code=123", host="evil.example:4242",
+        )
+        handler_bad_host.do_GET()
+        self.assertIn(b" 400 ", handler_bad_host.wfile.getvalue().split(b"\r\n", 1)[0])
+        self.assertNotIn(b"Location:", handler_bad_host.wfile.getvalue())
+
+        handler_bad_page, _ = cb_helper.handler(conn_mod._RECEIVED_PATH, host="evil.example:4242")
+        handler_bad_page.do_GET()
+        self.assertIn(b" 404 ", handler_bad_page.wfile.getvalue().split(b"\r\n", 1)[0])
+
+        # Unmatched callback after attempts revoked redirects to /auth/expired.
+        handler_rev, srv_rev = cb_helper.handler(
+            f"{conn_mod.CALLBACK}?state=stale&code=123&client_id={CLIENT}",
+        )
+        srv_rev.attempts.revoke_all()
+        handler_rev.do_GET()
+        self.assertIn(b"Location: /auth/expired\r\n", handler_rev.wfile.getvalue())
+        handler_exp_page, _ = cb_helper.handler(conn_mod._EXPIRED_PATH, server=srv_rev)
+        handler_exp_page.do_GET()
+        self.assertIn(b" 410 ", handler_exp_page.wfile.getvalue().split(b"\r\n", 1)[0])
+
+        # Timeout during callback wait maps to openai_sign_in_timed_out.
+        with patch.object(conn_mod, "CONNECT_SECONDS", 0.05), patch.object(conn_mod, "POLL_SECONDS", 0.01):
+            with self.assertRaises(ConnectionError) as caught_to:
+                self.connection.connect(handoff=lambda uri, launch: None)
+        self.assertEqual(caught_to.exception.code, "openai_sign_in_timed_out")
 
 
 class HostBrowserTests(unittest.TestCase):
@@ -1597,6 +1862,431 @@ class ConnectionRecordTests(unittest.TestCase):
                 with self.assertRaises(ProfileError) as pe_snap:
                     backend.profile_connection("work")
                 self.assertEqual(pe_snap.exception.code, "profile_storage_unavailable")
+
+    def test_r2_prefetch_cap_blocking_410_opener_timeout_denied_prompt_and_date_bounds(self):
+        import email
+        import re
+        import socket
+        from types import SimpleNamespace
+        import oc_openai.connection as conn_mod
+        from oc_openai.connection import CALLBACK
+        from oc_providers.signin_ui import OPENER_FALLBACK_LINE, PAGE_CANCELLED, PAGE_EXPIRED
+
+        def _raw_http(port: int, payload: str) -> bytes:
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+                sock.sendall(payload.encode("ascii"))
+                chunks = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
+        # 1. P3-2: _parse_tokens stores int(now) for renewed_at; saved_renewed_date bounds years 1..9999
+        valid = {"access_token": "a", "refresh_token": "r", "scope": DIRECT_SCOPE, "token_type": "bearer",
+                 "expires_in": 60}
+        parsed = conn_mod._parse_tokens(valid, 1_700_000_000.75)
+        self.assertIs(type(parsed["renewed_at"]), int)
+        self.assertEqual(parsed["renewed_at"], 1_700_000_000)
+        with unittest.mock.patch.object(
+            self.connection._store, "read", return_value={"tokens": {"access": "a", "refresh": "r", "expiry": 1900000000}},
+        ):
+            self.assertIsNone(self.connection.saved_renewed_date())
+        with unittest.mock.patch.object(
+            self.connection._store, "read", return_value={"tokens": {"access": "a", "refresh": "r", "renewed_at": 1e14}},
+        ):
+            self.assertIsNone(self.connection.saved_renewed_date())
+        with unittest.mock.patch.object(
+            self.connection._store, "read", return_value={"tokens": {"access": "a", "refresh": "r", "renewed_at": 1700000000}},
+        ), unittest.mock.patch.object(conn_mod.time, "localtime", side_effect=OverflowError("huge")):
+            self.assertIsNone(self.connection.saved_renewed_date())
+
+        # 2. P2-4: _watch_opener_process emits OPENER_FALLBACK_LINE on timeout without killing proc
+        class _HangingProc:
+            def poll(self):
+                return None
+            def kill(self):
+                raise AssertionError("must not kill opener")
+            def terminate(self):
+                raise AssertionError("must not terminate opener")
+
+        notices = []
+        done = threading.Event()
+        with unittest.mock.patch.object(conn_mod, "_OPENER_TIMEOUT_SECONDS", 0.03):
+            conn_mod._watch_opener_process(_HangingProc(), done, notices.append)
+        self.assertEqual(notices, [OPENER_FALLBACK_LINE])
+        # Clean exit (rc == 0) emits zero fallback notices (branch 528->530)
+        ok_notices = []
+        conn_mod._watch_opener_process(SimpleNamespace(poll=lambda: 0), threading.Event(), ok_notices.append)
+        self.assertEqual(ok_notices, [])
+        # _try_browser spawns watcher thread when opener returns a Popen-like handle (line 1005)
+        watched_event = threading.Event()
+        watched_notices = []
+
+        def _record_watch_notice(msg):
+            watched_notices.append(msg)
+            watched_event.set()
+
+        watch_conn = Connection(
+            self.state, transport=self.transport, verifier=FixtureVerifier(),
+            browser=lambda _t: SimpleNamespace(poll=lambda: 1), clock=lambda: self.now,
+        )
+        self.assertTrue(
+            watch_conn._try_browser(
+                "file:///tmp/x", SimpleNamespace(check=lambda: None),
+                notify=_record_watch_notice, done_event=threading.Event(),
+            )
+        )
+        self.assertTrue(watched_event.wait(timeout=2.0))
+        self.assertEqual(watched_notices, [OPENER_FALLBACK_LINE])
+
+        # Cover remaining callback/handoff edge branches (301, 330-331, 362-364, 447, 1109, 1130, 1135-1137)
+        h_edge = conn_mod._Callback.__new__(conn_mod._Callback)
+        edge_writes = []
+        h_edge._write_raw = edge_writes.append
+        h_edge.headers = email.message_from_string("Host: 127.0.0.1:9999\n\n")
+        edge_attempts = conn_mod._AttemptTable()
+        h_edge.server = SimpleNamespace(
+            attempts=edge_attempts, result=None, failure=None,
+            observe_registration=None, notify=lambda _s: None,
+        )
+        # 301: both code and error present -> ValueError -> 400
+        h_edge.path = f"{CALLBACK}?state=abc&code=1&error=access_denied"
+        h_edge._handle_callback_get("127.0.0.1:9999")
+        self.assertIn(b"400 Bad Request", edge_writes[-1])
+        # 330-331 & 447: denied with unknown state -> match_and_remove returns None -> 400
+        h_edge.path = f"{CALLBACK}?state=unknown&error=access_denied"
+        h_edge._handle_callback_get("127.0.0.1:9999")
+        self.assertIn(b"400 Bad Request", edge_writes[-1])
+        # 362-364: attempt revoked inside observe_registration before match_and_remove -> 303 /auth/expired
+        a_race, _ = edge_attempts.mint(lambda a: "https://example.test")
+        h_edge.server.observe_registration = edge_attempts.revoke_all
+        h_edge.path = f"{CALLBACK}?state={a_race.state}&code=ok&client_id={CLIENT}"
+        h_edge._handle_callback_get("127.0.0.1:9999")
+        self.assertIn(b"Location: /auth/expired\r\n", edge_writes[-1])
+        # 1109, 1130, 1135-1137: _handoff_browser exhausted mint & browser_redirect OSError
+        revoked_srv = SimpleNamespace(attempts=conn_mod._AttemptTable())
+        revoked_srv.attempts.revoke_all()
+        dummy_cancel = SimpleNamespace(check=lambda: None)
+        with contextlib.ExitStack() as st_stack:
+            self.assert_code(
+                "connection_retired",
+                lambda: self.connection._handoff_browser(
+                    revoked_srv, st_stack, lambda a: "https://example.test",
+                    None, contextlib.nullcontext, lambda _r: None,
+                    dummy_cancel, lambda _s: None, threading.Event(),
+                ),
+            )
+            captured_launch = []
+            revoked_srv2 = SimpleNamespace(attempts=conn_mod._AttemptTable(), server_port=9999)
+            revoked_srv2.attempts.revoke_all()
+            self.connection._handoff_browser(
+                revoked_srv2, st_stack, lambda a: "https://example.test",
+                lambda _u, launch: captured_launch.append(launch),
+                contextlib.nullcontext, lambda _r: None,
+                dummy_cancel, lambda _s: None, threading.Event(),
+            )
+            with unittest.mock.patch.object(conn_mod, "_check_browser_placement", return_value=("/r", "/g", "/b")):
+                self.assertFalse(captured_launch[0]())
+            fresh_srv = SimpleNamespace(attempts=conn_mod._AttemptTable(), server_port=9999)
+            captured_launch2 = []
+            self.connection._handoff_browser(
+                fresh_srv, st_stack, lambda a: "https://example.test",
+                lambda _u, launch: captured_launch2.append(launch),
+                contextlib.nullcontext, lambda _r: None,
+                dummy_cancel, lambda _s: None, threading.Event(),
+            )
+            with (
+                unittest.mock.patch.object(conn_mod, "_check_browser_placement", return_value=("/r", "/g", "/b")),
+                unittest.mock.patch.object(self.connection._store, "browser_redirect", side_effect=OSError("disk")),
+            ):
+                self.assertFalse(captured_launch2[0]())
+            self.assertEqual(fresh_srv.attempts._active, [])
+
+        # 3. Prefetch check runs ONLY after path, host, and headers match; 65th valid-path prefetch fails closed.
+        attempts = conn_mod._AttemptTable()
+        bogus_errors = []
+        handler = conn_mod._Callback.__new__(conn_mod._Callback)
+        written = []
+        handler._write_raw = written.append
+        handler.send_error = bogus_errors.append
+        handler.request_version = "HTTP/1.1"
+        handler.server = SimpleNamespace(
+            browser_start=conn_mod._BrowserStart(
+                path="/start/abc",
+                authorize=contextlib.nullcontext,
+                build_destination=lambda a: "https://example.test",
+                attempts=attempts,
+                notify=lambda _s: None,
+            ),
+            failure=None,
+        )
+        # 70 wrong-path / cross-site prefetches must return 404 without counting against attempts or failing sign-in.
+        handler.path = "/start/wrong"
+        handler.requestline = "GET /start/wrong HTTP/1.1"
+        handler.headers = email.message_from_string("Host: evil.example:9999\nSec-Fetch-Site: cross-site\nSec-Purpose: prefetch\n\n")
+        for _ in range(conn_mod._MAX_PREFETCH_REJECTIONS + 6):
+            handler._start_browser("127.0.0.1:9999")
+        self.assertEqual(len(bogus_errors), conn_mod._MAX_PREFETCH_REJECTIONS + 6)
+        self.assertFalse(attempts.is_revoked())
+        self.assertIsNone(handler.server.failure)
+        # Same-path but cross-site prefetch is also refused with 404 before counting.
+        handler.path = "/start/abc"
+        handler.requestline = "GET /start/abc HTTP/1.1"
+        handler._start_browser("127.0.0.1:9999")
+        self.assertFalse(attempts.is_revoked())
+        self.assertIsNone(handler.server.failure)
+        # Now send 64 + 1 prefetches to the exact valid path/host/headers -> 65th fails closed with 410 Gone.
+        handler.headers = email.message_from_string("Host: 127.0.0.1:9999\nSec-Fetch-Site: none\nSec-Purpose: prefetch\n\n")
+        for _ in range(conn_mod._MAX_PREFETCH_REJECTIONS):
+            self.assertTrue(attempts.record_prefetch())
+        self.assertFalse(attempts.is_revoked())
+        handler._start_browser("127.0.0.1:9999")
+        self.assertTrue(attempts.is_revoked())
+        self.assertIsInstance(handler.server.failure, ConnectionError)
+        self.assertEqual(handler.server.failure.code, "connection_retired")
+        self.assertIn(b"410 Gone", written[-1])
+
+        # 4. P2-3(b): _start_browser writes 410 Gone AFTER restoring blocking timeout when mint() returns None
+        events = []
+
+        class _SpyConn:
+            def __init__(self):
+                self._blocking = True
+            def gettimeout(self):
+                return 5.0
+            def setblocking(self, flag):
+                self._blocking = flag
+                events.append(("setblocking", flag))
+            def settimeout(self, val):
+                self._blocking = (val != 0.0)
+                events.append(("settimeout", val))
+            def send(self, _data):
+                raise OSError("send failed")
+
+        cap_attempts = conn_mod._AttemptTable()
+        cap_attempts._total_opens = conn_mod._MAX_TOTAL_OPENS
+        h2 = conn_mod._Callback.__new__(conn_mod._Callback)
+        h2.path = "/start/tok"
+        h2.request_version = "HTTP/1.1"
+        h2.requestline = "GET /start/tok HTTP/1.1"
+        h2.headers = email.message_from_string("Host: 127.0.0.1:9999\nSec-Fetch-Site: none\n\n")
+        h2.connection = _SpyConn()
+        h2._write_raw = lambda data: events.append(("write_raw", h2.connection._blocking, data))
+        h2.server = SimpleNamespace(
+            browser_start=conn_mod._BrowserStart(
+                path="/start/tok",
+                authorize=contextlib.nullcontext,
+                build_destination=lambda a: "https://example.test",
+                attempts=cap_attempts,
+                notify=lambda _s: None,
+            ),
+            failure=None,
+        )
+        h2._start_browser("127.0.0.1:9999")
+        write_entries = [ev for ev in events if ev[0] == "write_raw"]
+        self.assertEqual(len(write_entries), 1)
+        self.assertTrue(write_entries[0][1], "410 write must happen after blocking timeout is restored")
+        self.assertIn(PAGE_EXPIRED.encode(), write_entries[0][2])
+
+        # Also cover send() OSError discard branch (lines 252-254)
+        err_attempts = conn_mod._AttemptTable()
+        h3 = conn_mod._Callback.__new__(conn_mod._Callback)
+        h3.path = "/start/tok"
+        h3.request_version = "HTTP/1.1"
+        h3.requestline = "GET /start/tok HTTP/1.1"
+        h3.headers = email.message_from_string("Host: 127.0.0.1:9999\nSec-Fetch-Site: none\n\n")
+        h3.connection = _SpyConn()
+        h3._write_raw = lambda _d: None
+        h3.server = SimpleNamespace(
+            browser_start=conn_mod._BrowserStart(
+                path="/start/tok",
+                authorize=contextlib.nullcontext,
+                build_destination=lambda a: "https://example.test",
+                attempts=err_attempts,
+                notify=lambda _s: None,
+            ),
+            failure=None,
+        )
+        h3._start_browser("127.0.0.1:9999")
+        self.assertEqual(err_attempts._active, [])
+
+        # 5. P3-2(b): _grace_serve_status breaks at remaining <= 0 before calling cancellation.check()
+        cancel_checked = []
+        fake_cancel = SimpleNamespace(
+            _deadline=time.monotonic() - 1.0,
+            check=lambda: cancel_checked.append(True),
+        )
+        self.connection._grace_serve_status(
+            SimpleNamespace(received_served=False), fake_cancel, flag="received_served",
+        )
+        self.assertEqual(cancel_checked, [])
+
+        # 6. P2-2 (review-2): Denied consent with handoff=None fails promptly with openai_consent_declined
+        #    (and serves 303 /auth/cancelled + 200 PAGE_CANCELLED) instead of hanging 600 s.
+        def _deny_browser(target):
+            import html as _html
+            doc = Path(unquote(urlsplit(target).path)).read_text(encoding="utf-8")
+            url = _html.unescape(re.search(r'url=([^"\']+)', doc).group(1))
+            q = parse_qs(urlsplit(url).query)
+            redirect_uri = q["redirect_uri"][0]
+            state = q["state"][0]
+            port = urlsplit(redirect_uri).port
+
+            def _send_deny():
+                r1 = _raw_http(port, f"GET {CALLBACK}?state={state}&error=access_denied HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                self.assertIn(b"303 See Other", r1)
+                self.assertIn(b"Location: /auth/cancelled\r\n", r1)
+                r2 = _raw_http(port, f"GET /auth/cancelled HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                self.assertIn(b"200 OK", r2)
+                self.assertIn(PAGE_CANCELLED.encode(), r2)
+
+            threading.Thread(target=_send_deny, daemon=True).start()
+
+        deny_dir = self.state.parent / "deny-none"
+        deny_conn = Connection(
+            deny_dir, transport=self.transport, verifier=FixtureVerifier(),
+            browser=_deny_browser, clock=lambda: self.now,
+            host_probe=lambda: conn_mod.PhysicalHost("boot", "mount", "host", "root"),
+        )
+        started = time.monotonic()
+        self.assert_code("openai_consent_declined", lambda: deny_conn.connect(handoff=None))
+        self.assertLess(time.monotonic() - started, 5.0)
+
+        # 7. P2-2 (review-2): Denied consent after _MAX_TOTAL_OPENS is exhausted also fails promptly.
+        def _exhaust_and_deny(start_url, _launch):
+            port = urlsplit(start_url).port
+            path = urlsplit(start_url).path
+
+            def _run():
+                last_state = None
+                for _ in range(conn_mod._MAX_TOTAL_OPENS):
+                    resp = _raw_http(
+                        port,
+                        f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: none\r\n\r\n",
+                    )
+                    loc = re.search(rb"Location: ([^\r\n]+)", resp).group(1).decode("ascii")
+                    last_state = parse_qs(urlsplit(loc).query)["state"][0]
+                # Active table holds at most _MAX_ACTIVE_ATTEMPTS; deny each remaining active attempt
+                # until can_retry is False -> prompt openai_consent_declined!
+                # First confirm open #33 gets 410 Gone
+                r_cap = _raw_http(
+                    port,
+                    f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: none\r\n\r\n",
+                )
+                self.assertIn(b"410 Gone", r_cap)
+                # Send denied on last_state; with _MAX_TOTAL_OPENS exhausted, wait exits once active empties.
+                _raw_http(
+                    port,
+                    f"GET {CALLBACK}?state={last_state}&error=access_denied HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+                )
+
+            threading.Thread(target=_run, daemon=True).start()
+
+        with unittest.mock.patch.object(conn_mod, "_MAX_ACTIVE_ATTEMPTS", 1), \
+                unittest.mock.patch.object(conn_mod, "_MAX_TOTAL_OPENS", 2):
+            deny_cap_dir = self.state.parent / "deny-cap"
+            deny_cap_conn = Connection(
+                deny_cap_dir, transport=self.transport, verifier=FixtureVerifier(),
+                browser=self.browser, clock=lambda: self.now,
+                host_probe=lambda: conn_mod.PhysicalHost("boot", "mount", "host", "root"),
+            )
+            started_cap = time.monotonic()
+            self.assert_code(
+                "openai_consent_declined",
+                lambda: deny_cap_conn.connect(handoff=_exhaust_and_deny),
+            )
+            self.assertLess(time.monotonic() - started_cap, 5.0)
+
+    def test_expired_link_410_explains_restart_while_wrong_path_bad_headers_and_prefetch_stay_bare_404(self):
+        import re
+        import socket
+        import oc_openai.connection as conn_mod
+        from oc_openai.connection import CALLBACK
+
+        restart_hint = b"To start again, run the sign-in command again in the terminal."
+
+        def _raw_http(port: int, payload: str) -> bytes:
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+                sock.sendall(payload.encode("ascii"))
+                chunks = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
+        observed: dict[str, bytes] = {}
+
+        def _probe_handoff(start_url, _launch):
+            port = urlsplit(start_url).port
+            path = urlsplit(start_url).path
+
+            def _run():
+                # 1. Wrong start path -> bare 404
+                observed["wrong_path"] = _raw_http(
+                    port,
+                    f"GET /start/wrong-token HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: none\r\n\r\n",
+                )
+                # 2. Failed header checks (bad Host, disallowed Sec-Fetch-Site) -> bare 404
+                observed["bad_host"] = _raw_http(
+                    port,
+                    f"GET {path} HTTP/1.1\r\nHost: evil.example:{port}\r\nSec-Fetch-Site: none\r\n\r\n",
+                )
+                observed["bad_sec_fetch"] = _raw_http(
+                    port,
+                    f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+                )
+                # 3. Browser prefetch -> bare 404
+                observed["prefetch"] = _raw_http(
+                    port,
+                    f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: none\r\nSec-Purpose: prefetch\r\n\r\n",
+                )
+                # 4. Valid open, exhaust _MAX_TOTAL_OPENS (patched to 1), then reopen valid link -> 410 Gone with restart sentence
+                r_first = _raw_http(
+                    port,
+                    f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: none\r\n\r\n",
+                )
+                loc = re.search(rb"Location: ([^\r\n]+)", r_first).group(1).decode("ascii")
+                state_tok = parse_qs(urlsplit(loc).query)["state"][0]
+                observed["expired_410"] = _raw_http(
+                    port,
+                    f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: none\r\n\r\n",
+                )
+                # Finish listener cleanly by denying the single active attempt.
+                _raw_http(
+                    port,
+                    f"GET {CALLBACK}?state={state_tok}&error=access_denied HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+                )
+
+            threading.Thread(target=_run, daemon=True).start()
+
+        with unittest.mock.patch.object(conn_mod, "_MAX_ACTIVE_ATTEMPTS", 1), \
+                unittest.mock.patch.object(conn_mod, "_MAX_TOTAL_OPENS", 1):
+            probe_dir = self.state.parent / "i4-probe"
+            probe_conn = Connection(
+                probe_dir, transport=self.transport, verifier=FixtureVerifier(),
+                browser=self.browser, clock=lambda: self.now,
+                host_probe=lambda: conn_mod.PhysicalHost("boot", "mount", "host", "root"),
+            )
+            self.assert_code("openai_consent_declined", lambda: probe_conn.connect(handoff=_probe_handoff))
+
+        for name in ("wrong_path", "bad_host", "bad_sec_fetch"):
+            with self.subTest(case=name):
+                resp = observed[name]
+                self.assertIn(b"404 Not Found\r\n", resp)
+                self.assertNotIn(restart_hint, resp)
+
+        resp_pf = observed["prefetch"]
+        self.assertIn(b"HTTP/1.1 404 Not Found\r\n", resp_pf)
+        self.assertTrue(resp_pf.endswith(b"\r\n\r\nNot found.\n"), resp_pf)
+        self.assertNotIn(restart_hint, resp_pf)
+
+        resp_410 = observed["expired_410"]
+        self.assertIn(b"HTTP/1.1 410 Gone\r\n", resp_410)
+        self.assertIn(restart_hint, resp_410)
 
 
 if __name__ == "__main__":

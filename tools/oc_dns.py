@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,47 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, TextIO
+
+if __package__:
+    from . import oc_elevate as _oc_elevate_mod
+else:
+    _oc_elevate_mod = None
+
+oc_elevate: Any = _oc_elevate_mod
+
+
+def _require_oc_elevate() -> Any:
+    """Return tools.oc_elevate, loading the verified sibling module lazily in CLI mode."""
+    global oc_elevate
+    if oc_elevate is not None:
+        return oc_elevate
+    self_path = Path(__file__).resolve()
+    self_st = os.lstat(self_path)
+    sibling = self_path.parent / "oc_elevate.py"
+    try:
+        fd = os.open(sibling, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise RouteTransactionError(f"cannot load sibling oc_elevate.py: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != self_st.st_uid
+            or st.st_nlink != 1
+            or (stat.S_IMODE(st.st_mode) & 0o022) != 0
+        ):
+            raise RouteTransactionError(f"refusing unsafe sibling helper: {sibling}")
+    finally:
+        os.close(fd)
+    spec = importlib.util.spec_from_file_location("_oc_elevate_sibling", sibling)
+    if spec is None or spec.loader is None:
+        raise RouteTransactionError(f"cannot load spec for {sibling}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    oc_elevate = mod
+    return mod
 
 DNS_SUFFIX = "oc-sandbox.internal"
 DEFAULT_BIND_HOST = "127.0.0.1"
@@ -36,8 +77,8 @@ PYTHON_BIN = "/usr/bin/python3"
 SYSTEMCTL_BIN = "/usr/bin/systemctl"
 IP_BIN = "/usr/bin/ip"
 RESOLVECTL_BIN = "/usr/bin/resolvectl"
-PKEXEC_BIN = "/usr/bin/pkexec"
-SUDO_BIN = "/usr/bin/sudo"
+PKEXEC_BIN = oc_elevate.PKEXEC_BIN if oc_elevate is not None else ""
+SUDO_BIN = oc_elevate.SUDO_BIN if oc_elevate is not None else ""
 
 PODMAN_TIMEOUT = 3.0
 UPSTREAM_TIMEOUT = 3.5
@@ -69,6 +110,27 @@ RUN_USER_ROOT = Path("/run/user")
 
 RECEIPT_VERSION = 2
 RECEIPT_FILENAME = "route-installed.json"
+DECLINED_VERSION = 1
+DECLINED_FILENAME = "route-declined.json"
+_DEFAULT_TTY_PATH = "/dev/tty"
+_DEFAULT_PROG = OC_DNS_DIR
+_DEFAULT_INSTANCE = "default"
+_KEY_DECLINED_AT = "declined_at_unix"
+_KEY_INTENDED_SHA256 = "intended_sha256"
+_KIND_INITIAL = "initial"
+_KIND_UPDATE = "update"
+_OUTCOME_DECLINED = "declined"
+_OUTCOME_NO_TTY = "no_tty"
+_OUTCOME_NO_AGENT = "no_agent"
+_OUTCOME_AUTH_FAILED = "auth_failed"
+_OUTCOME_TIMED_OUT = "timed_out"
+_STATUS_UPDATE_DECLINED = "update-declined"
+_STATUS_NO_TTY = "no-tty"
+_STATUS_NO_AGENT = "no-agent"
+_STATUS_AUTH_FAILED = "auth-failed"
+_STATUS_TIMED_OUT = "timed-out"
+_FLAG_ALLOW_DECLINE = "--allow-decline"
+_FLAG_FORCE_PROMPT = "--force-prompt"
 BACKUP_DIRNAME = "pending-backup"
 RECEIPT_LIMIT = 262_144
 
@@ -134,6 +196,7 @@ _KEY_UNIT = "unit"
 _HDR_FMT = "!HHHHHH"
 _SC_DAEMON_RELOAD = "daemon-reload"
 _SC_DISABLE = "disable"
+_SC_QUIET = "--quiet"
 _SC_USER = "--user"
 _SC_IS_ACTIVE = "is-active"
 _SC_ACTIVE = "active"
@@ -150,7 +213,7 @@ _ERR_REPLACE = "replace"
 _CMD_PRIV_APPLY = "--internal-priv-apply"
 _CMD_PRIV_TEARDOWN = "--internal-priv-teardown"
 _MAX_SOURCE_BYTES = 1_048_576
-_ELEVATED_TIMEOUT = 120.0
+_ELEVATED_TIMEOUT = float(oc_elevate.ELEVATED_TIMEOUT_SECONDS) if oc_elevate is not None else 120.0
 _SHA256_HEX_RE = re.compile(r"^[a-f\d]{64}$", re.ASCII)
 _SO_PEERCRED_FMT = "3i"
 _SO_PEERCRED_SIZE = struct.calcsize(_SO_PEERCRED_FMT)
@@ -167,6 +230,26 @@ class InventoryError(DnsError):
 
 class RouteTransactionError(DnsError):
     """Raised on fail-closed split-DNS route install, update, or teardown errors."""
+
+
+class ElevationDeclinedError(RouteTransactionError):
+    """Raised when the user declines (or cancels the dialog for) an elevated route step."""
+
+
+class ElevationNoTtyError(RouteTransactionError):
+    """Raised when no interactive terminal (or EOF) prevents confirming an elevated route step."""
+
+
+class ElevationNoAgentError(RouteTransactionError):
+    """Raised when no graphical polkit authentication agent is running to show a password window."""
+
+
+class ElevationAuthFailedError(RouteTransactionError):
+    """Raised when administrator authentication fails or the account is not authorized."""
+
+
+class ElevationTimedOutError(RouteTransactionError):
+    """Raised when the administrator password prompt times out."""
 
 
 @dataclass(frozen=True)
@@ -195,6 +278,9 @@ class RouteOptions:
     bind_addr: str = DEFAULT_BIND_HOST
     bind_port: int = DEFAULT_BIND_PORT
     route_paths: RoutePaths = RoutePaths()
+    prog: str = _DEFAULT_PROG
+    step: tuple[int | None, int | None] = (None, None)
+    instance: str = _DEFAULT_INSTANCE
 
 
 @dataclass(frozen=True)
@@ -764,19 +850,15 @@ def _run_cmd(
     *,
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
     timeout: float = CMD_TIMEOUT,
-    stdin_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     try:
-        kwargs: dict[str, Any] = {
-            "capture_output": True,
-            "timeout": timeout,
-            "check": False,
-        }
-        if stdin_bytes is None:
-            kwargs["stdin"] = subprocess.DEVNULL
-        else:
-            kwargs["input"] = stdin_bytes
-        return runner(list(argv), **kwargs)
+        return runner(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RouteTransactionError(f"command {argv[0]} failed: {exc}") from exc
 
@@ -1299,7 +1381,7 @@ def verify_user_responder(
         if not (MIN_DNS_PACKET <= rlen <= MAX_DNS_PACKET):
             raise RouteTransactionError(f"invalid self-check reply length: {rlen}")
         body, _ = _recv_exact_cred(sock, rlen, cfg.owner_uid, expected_pid=sender_pid)
-        if body[:2] != b"\x42\x42":
+        if not body.startswith(b"\x42\x42"):
             raise RouteTransactionError("self-check reply txid mismatch")
         _verify_selfcheck_responder_proc(sender_pid, cfg, pidfd_opener=pidfd_opener)
     except OSError as exc:
@@ -2083,7 +2165,7 @@ def _priv_rollback_apply(
     backups = payload["backups_b64"]
     if prev is None:
         _priv_stop_and_clear_fdstore(runner, clear_fdstore=True)
-        _systemctl_cleanup([_SC_DISABLE, UNIT_NAME], allow_absent=True, runner=runner, unit=UNIT_NAME)
+        _systemctl_cleanup([_SC_DISABLE, _SC_QUIET, UNIT_NAME], allow_absent=True, runner=runner, unit=UNIT_NAME)
         for key in ARTIFACT_KEYS:
             path_str = intended[key][_KEY_PATH]
             if path_str is not None:
@@ -2103,7 +2185,7 @@ def _priv_rollback_apply(
         )
     _systemctl_cleanup([_SC_DAEMON_RELOAD], allow_absent=False, runner=runner)
     _priv_reload_nm_if_active(runner)
-    _systemctl_cleanup(["enable", _SC_NOW, UNIT_NAME], allow_absent=False, runner=runner)
+    _systemctl_cleanup(["enable", _SC_QUIET, _SC_NOW, UNIT_NAME], allow_absent=False, runner=runner)
 
 
 def _validate_apply_payload(
@@ -2176,7 +2258,7 @@ def privileged_apply_payload(
             raise RouteTransactionError("systemctl daemon-reload failed")
         if prev is not None:
             _priv_stop_and_clear_fdstore(runner, clear_fdstore=bool(payload.get(_KEY_BIND_CHANGED)))
-        en = _run_cmd([SYSTEMCTL_BIN, "enable", _SC_NOW, UNIT_NAME], runner=runner)
+        en = _run_cmd([SYSTEMCTL_BIN, "enable", _SC_QUIET, _SC_NOW, UNIT_NAME], runner=runner)
         if en.returncode != 0:
             raise RouteTransactionError(f"systemctl enable --now {UNIT_NAME} failed")
         if not _verify_live_route_stage4(bind_addr, bind_port, runner=runner):
@@ -2325,13 +2407,224 @@ def commit_installed_transaction(
     return installed
 
 
+def _intended_digest(intended: dict[str, dict[str, Any]], bind_addr: str, bind_port: int) -> str:
+    """Compute deterministic SHA-256 digest of the wanted split-DNS route files and bind target."""
+    canonical = {
+        "bind_addr": bind_addr,
+        "bind_port": bind_port,
+        "artifacts": {
+            key: {"path": intended[key][_KEY_PATH], "sha256": intended[key][_KEY_SHA256]}
+            for key in ARTIFACT_KEYS
+        },
+    }
+    return sha256_bytes(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode(_ENC_UTF8))
+
+
+def _validate_declined_record(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise RouteTransactionError("invalid route-declined.json schema")
+    kind = data.get("kind")
+    if kind == _KIND_INITIAL:
+        expected_keys = {"version", "kind", _KEY_DECLINED_AT}
+    elif kind == _KIND_UPDATE:
+        expected_keys = {"version", "kind", _KEY_INTENDED_SHA256, _KEY_DECLINED_AT}
+    else:
+        raise RouteTransactionError("invalid route-declined.json kind")
+    if set(data.keys()) != expected_keys:
+        raise RouteTransactionError("invalid route-declined.json schema")
+    version = data["version"]
+    declined_at = data[_KEY_DECLINED_AT]
+    if isinstance(version, bool) or not isinstance(version, int) or version != DECLINED_VERSION:
+        raise RouteTransactionError("unsupported route-declined.json version")
+    if isinstance(declined_at, bool) or not isinstance(declined_at, int) or declined_at <= 0:
+        raise RouteTransactionError("invalid route-declined.json timestamp")
+    out: dict[str, Any] = {"version": version, "kind": kind, _KEY_DECLINED_AT: declined_at}
+    if kind == _KIND_UPDATE:
+        digest = data[_KEY_INTENDED_SHA256]
+        if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
+            raise RouteTransactionError("invalid route-declined.json intended_sha256")
+        out[_KEY_INTENDED_SHA256] = digest
+    return out
+
+
+def load_declined(dns_dir: Path, sandbox_home: Path) -> dict[str, Any] | None:
+    """Load and validate $STATE/dns/route-declined.json via pinned dir_fd + O_NOFOLLOW."""
+    _ensure_outside_sandbox(dns_dir, sandbox_home)
+    euid = os.geteuid()
+    try:
+        dir_fd, resolved_dir = _open_pinned_dir_fd(dns_dir, create=False, mode=None, expected_uids=(euid,))
+    except FileNotFoundError:
+        return None
+    try:
+        _ensure_outside_sandbox(resolved_dir, sandbox_home)
+        try:
+            fd = os.open(DECLINED_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise RouteTransactionError(f"unsafe {DECLINED_FILENAME}: {exc}") from exc
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != euid
+                or st.st_nlink != 1
+                or stat.S_IMODE(st.st_mode) != 0o600
+            ):
+                raise RouteTransactionError(f"unsafe permissions or ownership on {DECLINED_FILENAME}")
+            raw = fh.read(4097)
+        if len(raw) > 4096:
+            raise RouteTransactionError(f"{DECLINED_FILENAME} exceeds size limit")
+        try:
+            parsed = unique_json_loads(raw.decode(_ENC_UTF8))
+        except ValueError as exc:
+            raise RouteTransactionError(f"corrupt {DECLINED_FILENAME}: {exc}") from exc
+        return _validate_declined_record(parsed)
+    finally:
+        os.close(dir_fd)
+
+
+def save_declined(
+    dns_dir: Path,
+    sandbox_home: Path,
+    *,
+    kind: str = _KIND_INITIAL,
+    intended_sha256: str | None = None,
+    now: int | None = None,
+) -> None:
+    """Atomically write $STATE/dns/route-declined.json (0600, O_NOFOLLOW) outside $SB."""
+    ts = int(time.time()) if now is None else now
+    record: dict[str, Any] = {"version": DECLINED_VERSION, "kind": kind, _KEY_DECLINED_AT: ts}
+    if intended_sha256 is not None:
+        record[_KEY_INTENDED_SHA256] = intended_sha256
+    payload = _validate_declined_record(record)
+    raw = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode(_ENC_UTF8)
+    _ensure_trusted_dir(dns_dir, sandbox_home, mode=0o700)
+    _atomic_write_file(dns_dir / DECLINED_FILENAME, raw, 0o600, sandbox_home)
+
+
+def clear_declined(dns_dir: Path, sandbox_home: Path) -> None:
+    """Safely remove $STATE/dns/route-declined.json via pinned dir_fd + O_NOFOLLOW."""
+    _ensure_outside_sandbox(dns_dir, sandbox_home)
+    euid = os.geteuid()
+    try:
+        dir_fd, resolved_dir = _open_pinned_dir_fd(dns_dir, create=False, mode=None, expected_uids=(euid,))
+    except FileNotFoundError:
+        return
+    try:
+        _ensure_outside_sandbox(resolved_dir, sandbox_home)
+        try:
+            st = os.lstat(DECLINED_FILENAME, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != euid or st.st_nlink != 1:
+            raise RouteTransactionError(f"refusing to unlink unsafe {DECLINED_FILENAME}")
+        os.unlink(DECLINED_FILENAME, dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _sanitize_instance(raw: str | None) -> str:
+    if isinstance(raw, str) and INSTANCE_NAME_RE.fullmatch(raw):
+        return raw
+    return _DEFAULT_INSTANCE
+
+
+def _apply_route_notice(
+    route_paths: RoutePaths,
+    *,
+    is_update: bool,
+    prog: str = _DEFAULT_PROG,
+    step: tuple[int | None, int | None] = (None, None),
+    instance: str = _DEFAULT_INSTANCE,
+) -> Any:
+    elev = _require_oc_elevate()
+    safe_prog = elev.sanitize_prog(prog)
+    safe_inst = _sanitize_instance(instance)
+    headline = elev.format_step_headline("names for your sandboxes", is_update=is_update, step=step)
+    artifacts = (
+        str(route_paths.nm_conf_dir / NM_CONF_FILENAME),
+        str(route_paths.helper_path),
+        str(route_paths.unit_path),
+    )
+    if is_update:
+        return elev.ElevationNotice(
+            headline=headline,
+            purpose=f"With this, your browser keeps finding each sandbox by its name, for example {safe_inst}.{DNS_SUFFIX}.",
+            reason="It needs administrator rights because it updates the network settings of this computer:",
+            artifacts=artifacts,
+            decline_effect=(
+                f"Without it, your existing network files stay untouched and everything else works. "
+                f"Update later with: {safe_prog} dns setup"
+            ),
+            step_index=step[0],
+            step_total=step[1],
+        )
+    return elev.ElevationNotice(
+        headline=headline,
+        purpose=(
+            f"With this, your browser finds a sandbox by its name, for example {safe_inst}.{DNS_SUFFIX}.\n"
+            "Once set up, this question comes back only when these files change."
+        ),
+        reason="It needs administrator rights because it changes the network settings of this computer:",
+        artifacts=artifacts,
+        decline_effect=(
+            f"Without it, everything else works. You then use http://127.0.0.1:<port>. "
+            f"If you say no, later starts do not ask again; set it up later with: {safe_prog} dns setup"
+        ),
+        step_index=step[0],
+        step_total=step[1],
+    )
+
+
+def _reactivate_route_notice(
+    *,
+    prog: str = _DEFAULT_PROG,
+    step: tuple[int | None, int | None] = (None, None),
+) -> Any:
+    elev = _require_oc_elevate()
+    safe_prog = elev.sanitize_prog(prog)
+    headline = elev.format_step_headline(
+        "names for your sandboxes (restart stopped service)", is_update=False, step=step
+    )
+    return elev.ElevationNotice(
+        headline=headline,
+        purpose="The sandbox DNS service was already installed earlier, but it is currently stopped.",
+        reason="It needs administrator rights to start this system service:",
+        artifacts=(f"systemd unit {UNIT_NAME}",),
+        decline_effect=(
+            f"Without it, your existing files stay untouched and everything else works (use http://127.0.0.1:<port>). "
+            f"Start it later with: {safe_prog} dns setup"
+        ),
+        step_index=step[0],
+        step_total=step[1],
+    )
+
+
+def _teardown_route_notice(removals: Sequence[dict[str, Any]], *, prog: str = _DEFAULT_PROG) -> Any:
+    elev = _require_oc_elevate()
+    safe_prog = elev.sanitize_prog(prog)
+    paths = tuple(str(item[_KEY_PATH]) for item in removals if item.get(_KEY_PATH))
+    artifacts = (*paths, f"systemd unit {UNIT_NAME}")
+    return elev.ElevationNotice(
+        headline="Your password is needed: remove sandbox DNS names",
+        purpose="Remove the system network files and service installed by oc-sandbox during full teardown (-d -a).",
+        reason="It needs administrator rights because it removes network settings from this computer:",
+        artifacts=artifacts,
+        decline_effect=(
+            f"Full teardown stops without claiming DNS settings were removed and keeps state "
+            f"so you can retry with: {safe_prog} -d -a"
+        ),
+    )
+
+
 def _select_elevators() -> list[list[str]]:
-    elevators: list[list[str]] = []
-    if Path(PKEXEC_BIN).is_file():
-        elevators.append([PKEXEC_BIN])
-    if Path(SUDO_BIN).is_file() or not elevators:
-        elevators.append([SUDO_BIN])
-    return elevators
+    elev = _require_oc_elevate()
+    return elev.select_elevators(
+        pkexec_bin=PKEXEC_BIN or elev.PKEXEC_BIN,
+        sudo_bin=SUDO_BIN or elev.SUDO_BIN,
+    )
 
 
 def _select_elevator() -> list[str]:
@@ -2341,42 +2634,75 @@ def _select_elevator() -> list[str]:
 def _run_elevated_cmd(
     argv: Sequence[str],
     *,
+    notice: oc_elevate.ElevationNotice,
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
     elevator: Sequence[str] | None = None,
     stdin_bytes: bytes | None = None,
+    consent: oc_elevate.ConsentGrant | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    stream: TextIO | None = None,
+    tty_path: str = _DEFAULT_TTY_PATH,
 ) -> subprocess.CompletedProcess[bytes]:
-    prefixes = [list(elevator)] if elevator is not None else _select_elevators()
-    last_res = subprocess.CompletedProcess(list(argv), 127, b"", b"")
-    for idx, prefix in enumerate(prefixes):
-        has_fallback = idx + 1 < len(prefixes)
-        try:
-            res = _run_cmd([*prefix, *argv], runner=runner, timeout=_ELEVATED_TIMEOUT, stdin_bytes=stdin_bytes)
-        except RouteTransactionError as exc:
-            if has_fallback and prefix == [PKEXEC_BIN] and isinstance(exc.__cause__, FileNotFoundError):
-                continue
-            raise
-        last_res = res
-        if res.returncode == 0 or prefix != [PKEXEC_BIN] or res.returncode != 127:
-            return res
-    return last_res
+    elev = _require_oc_elevate()
+    res = elev.run_elevated(
+        argv,
+        notice,
+        stdin_bytes=stdin_bytes,
+        runner=runner,
+        elevator=elevator,
+        consent=consent,
+        input_fn=input_fn,
+        stream=stream,
+        tty_path=tty_path,
+        pkexec_bin=PKEXEC_BIN or elev.PKEXEC_BIN,
+        sudo_bin=SUDO_BIN or elev.SUDO_BIN,
+    )
+    if res.outcome == _OUTCOME_DECLINED:
+        raise ElevationDeclinedError("administrator step declined")
+    if res.outcome == _OUTCOME_NO_TTY:
+        raise ElevationNoTtyError("no interactive terminal available to confirm administrator step")
+    if res.outcome == _OUTCOME_NO_AGENT:
+        raise ElevationNoAgentError("no authentication agent available to show password window")
+    if res.outcome == _OUTCOME_AUTH_FAILED:
+        raise ElevationAuthFailedError("administrator authentication failed or not authorized")
+    if res.outcome == _OUTCOME_TIMED_OUT:
+        raise ElevationTimedOutError(f"administrator prompt timed out after {notice.timeout_seconds} s")
+    return subprocess.CompletedProcess(list(argv), res.returncode, res.stdout, res.stderr)
 
 
 def _run_elevated_python(
     action: str,
     payload: dict[str, Any],
     *,
+    notice: oc_elevate.ElevationNotice | None = None,
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
     elevator: Sequence[str] | None = None,
     script_path: Path | None = None,
+    consent: oc_elevate.ConsentGrant | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    stream: TextIO | None = None,
+    tty_path: str = _DEFAULT_TTY_PATH,
 ) -> None:
     subcmd = _CMD_PRIV_APPLY if action == "apply" else _CMD_PRIV_TEARDOWN
     target_script = Path(__file__).resolve() if script_path is None else script_path
     payload_bytes = json.dumps(payload).encode(_ENC_UTF8)
+    effective_notice = notice
+    if effective_notice is None:
+        effective_notice = (
+            _apply_route_notice(RoutePaths(), is_update=False)
+            if action == "apply"
+            else _teardown_route_notice(payload.get(_KEY_REMOVALS, ()))
+        )
     res = _run_elevated_cmd(
         [PYTHON_BIN, "-IB", str(target_script), subcmd],
+        notice=effective_notice,
         runner=runner,
         elevator=elevator,
         stdin_bytes=payload_bytes,
+        consent=consent,
+        input_fn=input_fn,
+        stream=stream,
+        tty_path=tty_path,
     )
     if res.returncode != 0:
         err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
@@ -2407,6 +2733,176 @@ def _is_bind_changed(existing: dict[str, Any] | None, target: tuple[str, int]) -
     return prev_bind is not None and prev_bind != target
 
 
+_ELEVATION_NON_APPROVED_EXC = (
+    ElevationDeclinedError,
+    ElevationNoTtyError,
+    ElevationNoAgentError,
+    ElevationAuthFailedError,
+    ElevationTimedOutError,
+)
+_NON_DECISION_STATUS: dict[str, str] = {
+    _OUTCOME_TIMED_OUT: _STATUS_TIMED_OUT,
+    _OUTCOME_NO_TTY: _STATUS_NO_TTY,
+    _OUTCOME_NO_AGENT: _STATUS_NO_AGENT,
+    _OUTCOME_AUTH_FAILED: _STATUS_AUTH_FAILED,
+}
+_OUTCOME_EXCEPTIONS: dict[str, tuple[type[RouteTransactionError], str]] = {
+    _OUTCOME_TIMED_OUT: (ElevationTimedOutError, "administrator prompt timed out"),
+    _OUTCOME_NO_TTY: (ElevationNoTtyError, "no interactive terminal available to confirm administrator step"),
+    _OUTCOME_NO_AGENT: (ElevationNoAgentError, "no authentication agent available to show password window"),
+    _OUTCOME_AUTH_FAILED: (ElevationAuthFailedError, "administrator authentication failed or not authorized"),
+    _OUTCOME_DECLINED: (ElevationDeclinedError, "administrator step declined"),
+}
+
+
+def _elevation_exception_outcome(exc: BaseException) -> str:
+    if isinstance(exc, ElevationTimedOutError):
+        return _OUTCOME_TIMED_OUT
+    if isinstance(exc, ElevationNoTtyError):
+        return _OUTCOME_NO_TTY
+    if isinstance(exc, ElevationNoAgentError):
+        return _OUTCOME_NO_AGENT
+    if isinstance(exc, ElevationAuthFailedError):
+        return _OUTCOME_AUTH_FAILED
+    return _OUTCOME_DECLINED
+
+
+def _reactivate_installed_route(
+    dns_dir: Path,
+    sandbox_home: Path,
+    options: RouteOptions,
+    *,
+    existing: dict[str, Any],
+    want_digest: str,
+    allow_decline: bool,
+    ignore_declined_cache: bool,
+    runner: Callable[..., subprocess.CompletedProcess[bytes]],
+    input_fn: Callable[[str], str] | None,
+    stream: TextIO | None,
+    tty_path: str,
+) -> str:
+    if _verify_live_route_stage4(options.bind_addr, options.bind_port, runner=runner):
+        clear_declined(dns_dir, sandbox_home)
+        return "already-active"
+    remembered = _remembered_decline_status(
+        dns_dir,
+        sandbox_home,
+        existing=existing,
+        want_digest=want_digest,
+        allow_decline=allow_decline,
+        ignore_declined_cache=ignore_declined_cache,
+    )
+    if remembered is not None:
+        return remembered
+    try:
+        res = _run_elevated_cmd(
+            [SYSTEMCTL_BIN, "start", UNIT_NAME],
+            notice=_reactivate_route_notice(prog=options.prog, step=options.step),
+            runner=runner,
+            input_fn=input_fn,
+            stream=stream,
+            tty_path=tty_path,
+        )
+    except _ELEVATION_NON_APPROVED_EXC as exc:
+        return _handle_non_approved_route(
+            dns_dir,
+            sandbox_home,
+            outcome=_elevation_exception_outcome(exc),
+            is_update=True,
+            want_digest=want_digest,
+            allow_decline=allow_decline,
+        )
+    if res.returncode != 0 or not _verify_live_route_stage4(options.bind_addr, options.bind_port, runner=runner):
+        raise RouteTransactionError(f"failed to reactivate {UNIT_NAME}")
+    clear_declined(dns_dir, sandbox_home)
+    return "reactivated"
+
+
+def _handle_non_approved_route(
+    dns_dir: Path,
+    sandbox_home: Path,
+    *,
+    outcome: str,
+    is_update: bool,
+    want_digest: str,
+    allow_decline: bool,
+) -> str:
+    if not allow_decline:
+        exc_cls, exc_msg = _OUTCOME_EXCEPTIONS.get(outcome, _OUTCOME_EXCEPTIONS[_OUTCOME_DECLINED])
+        raise exc_cls(exc_msg)
+    non_decision = _NON_DECISION_STATUS.get(outcome)
+    if non_decision is not None:
+        return non_decision
+    if is_update:
+        save_declined(dns_dir, sandbox_home, kind=_KIND_UPDATE, intended_sha256=want_digest)
+        return _STATUS_UPDATE_DECLINED
+    save_declined(dns_dir, sandbox_home, kind=_KIND_INITIAL)
+    return _OUTCOME_DECLINED
+
+
+def _remembered_decline_status(
+    dns_dir: Path,
+    sandbox_home: Path,
+    *,
+    existing: dict[str, Any] | None,
+    want_digest: str,
+    allow_decline: bool,
+    ignore_declined_cache: bool,
+) -> str | None:
+    if not allow_decline or ignore_declined_cache:
+        return None
+    declined = load_declined(dns_dir, sandbox_home)
+    if declined is None:
+        return None
+    if existing is None and declined["kind"] == _KIND_INITIAL:
+        return "declined-remembered"
+    if existing is not None and declined["kind"] == _KIND_UPDATE and declined[_KEY_INTENDED_SHA256] == want_digest:
+        return "update-declined-remembered"
+    return None
+
+
+def route_needs_elevation(
+    state_dir: Path,
+    owner_uid: int,
+    sandbox_home: Path,
+    helper_src: Path,
+    *,
+    options: RouteOptions = RouteOptions(),
+    runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+    allow_decline: bool = True,
+    ignore_declined_cache: bool = False,
+) -> bool:
+    """Return True iff ensure_route will need an administrator password prompt."""
+    _ensure_outside_sandbox(helper_src, sandbox_home)
+    helper_bytes = _read_bounded_regular_nofollow(helper_src)
+    dns_dir = state_dir / "dns"
+    receipt_path = dns_dir / RECEIPT_FILENAME
+    intended, _ = compute_intended_artifacts(
+        owner_uid,
+        helper_bytes,
+        bind_addr=options.bind_addr,
+        bind_port=options.bind_port,
+        route_paths=options.route_paths,
+    )
+    existing = load_receipt(receipt_path, sandbox_home, route_paths=options.route_paths)
+    if (
+        existing is not None
+        and _installed_matches_intended(existing, intended)
+        and _verify_live_route_stage4(options.bind_addr, options.bind_port, runner=runner)
+    ):
+        return False
+    want_digest = _intended_digest(intended, options.bind_addr, options.bind_port)
+    remembered = _remembered_decline_status(
+        dns_dir,
+        sandbox_home,
+        existing=existing,
+        want_digest=want_digest,
+        allow_decline=allow_decline,
+        ignore_declined_cache=ignore_declined_cache,
+    )
+    return remembered is None
+
+
 def ensure_route(
     state_dir: Path,
     verify_cfg: UserVerifyConfig,
@@ -2416,6 +2912,11 @@ def ensure_route(
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
     pidfd_opener: Callable[[int, int], int] = os.pidfd_open,
     elevate_fn: Callable[[str, dict[str, Any]], None] | None = None,
+    allow_decline: bool = False,
+    ignore_declined_cache: bool = False,
+    input_fn: Callable[[str], str] | None = None,
+    stream: TextIO | None = None,
+    tty_path: str = _DEFAULT_TTY_PATH,
 ) -> str:
     verify_user_responder(verify_cfg, runner=runner, pidfd_opener=pidfd_opener)
     _ensure_outside_sandbox(helper_src, verify_cfg.sandbox_home)
@@ -2430,14 +2931,56 @@ def ensure_route(
         bind_port=options.bind_port,
         route_paths=options.route_paths,
     )
+    want_digest = _intended_digest(intended, options.bind_addr, options.bind_port)
     existing = load_receipt(receipt_path, verify_cfg.sandbox_home, route_paths=options.route_paths)
     if existing is not None and _installed_matches_intended(existing, intended):
-        if _verify_live_route_stage4(options.bind_addr, options.bind_port, runner=runner):
-            return "already-active"
-        res = _run_elevated_cmd([SYSTEMCTL_BIN, "start", UNIT_NAME], runner=runner)
-        if res.returncode != 0 or not _verify_live_route_stage4(options.bind_addr, options.bind_port, runner=runner):
-            raise RouteTransactionError(f"failed to reactivate {UNIT_NAME}")
-        return "reactivated"
+        return _reactivate_installed_route(
+            dns_dir,
+            verify_cfg.sandbox_home,
+            options,
+            existing=existing,
+            want_digest=want_digest,
+            allow_decline=allow_decline,
+            ignore_declined_cache=ignore_declined_cache,
+            runner=runner,
+            input_fn=input_fn,
+            stream=stream,
+            tty_path=tty_path,
+        )
+    remembered = _remembered_decline_status(
+        dns_dir,
+        verify_cfg.sandbox_home,
+        existing=existing,
+        want_digest=want_digest,
+        allow_decline=allow_decline,
+        ignore_declined_cache=ignore_declined_cache,
+    )
+    if remembered is not None:
+        return remembered
+    is_update = existing is not None
+    notice = _apply_route_notice(
+        options.route_paths, is_update=is_update, prog=options.prog, step=options.step, instance=options.instance
+    )
+    consent: oc_elevate.ConsentGrant | None = None
+    if elevate_fn is None:
+        elev = _require_oc_elevate()
+        decision, consent = elev.request_elevation_consent(
+            notice,
+            pkexec_bin=PKEXEC_BIN or elev.PKEXEC_BIN,
+            sudo_bin=SUDO_BIN or elev.SUDO_BIN,
+            tty_path=tty_path,
+            stream=stream,
+            input_fn=input_fn,
+        )
+        if consent is None:
+            return _handle_non_approved_route(
+                dns_dir,
+                verify_cfg.sandbox_home,
+                outcome=decision,
+                is_update=is_update,
+                want_digest=want_digest,
+                allow_decline=allow_decline,
+            )
     pending = prepare_pending_transaction(
         receipt_path,
         backup_dir,
@@ -2460,16 +3003,29 @@ def ensure_route(
         _KEY_BIND_CHANGED: bind_changed,
     }
     run_priv = (
-        (lambda act, pl: _run_elevated_python(act, pl, runner=runner))
+        (lambda act, pl: _run_elevated_python(
+            act, pl, notice=notice, runner=runner, consent=consent, stream=stream,
+        ))
         if elevate_fn is None
         else elevate_fn
     )
     try:
         run_priv("apply", payload)
+    except _ELEVATION_NON_APPROVED_EXC as exc:
+        reconcile_failed_transaction(receipt_path, backup_dir, pending, verify_cfg.sandbox_home, runner=runner)
+        return _handle_non_approved_route(
+            dns_dir,
+            verify_cfg.sandbox_home,
+            outcome=_elevation_exception_outcome(exc),
+            is_update=is_update,
+            want_digest=want_digest,
+            allow_decline=allow_decline,
+        )
     except Exception:
         reconcile_failed_transaction(receipt_path, backup_dir, pending, verify_cfg.sandbox_home, runner=runner)
         raise
     commit_installed_transaction(receipt_path, backup_dir, pending, verify_cfg.sandbox_home)
+    clear_declined(dns_dir, verify_cfg.sandbox_home)
     return _STATE_INSTALLED
 
 
@@ -2571,7 +3127,7 @@ def _remove_user_dns_units(
                 f"refusing teardown: user DNS file was modified externally: {targets[key]}"
             )
     _systemctl_user_cleanup(
-        [_SC_DISABLE, _SC_NOW, USER_SOCKET_NAME], allow_absent=True, runner=runner, unit=USER_SOCKET_NAME
+        [_SC_DISABLE, _SC_QUIET, _SC_NOW, USER_SOCKET_NAME], allow_absent=True, runner=runner, unit=USER_SOCKET_NAME
     )
     _systemctl_user_cleanup(["stop", USER_SERVICE_NAME], allow_absent=True, runner=runner, unit=USER_SERVICE_NAME)
     _verify_unit_inactive_or_absent(runner, unit=USER_SOCKET_NAME, user=True)
@@ -2608,6 +3164,10 @@ def teardown_route(
     route_paths: RoutePaths = RoutePaths(),
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
     elevate_fn: Callable[[str, dict[str, Any]], None] | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    stream: TextIO | None = None,
+    tty_path: str = _DEFAULT_TTY_PATH,
+    prog: str = _DEFAULT_PROG,
 ) -> str:
     dns_dir = state_dir / "dns"
     receipt_path = dns_dir / RECEIPT_FILENAME
@@ -2616,10 +3176,14 @@ def teardown_route(
     if receipt is None:
         _verify_all_absent_without_receipt(route_paths, runner)
         removed_user = _remove_user_dns_units(state_dir, home, sandbox_home, runner=runner)
+        clear_declined(dns_dir, sandbox_home)
         return "removed" if removed_user else "absent"
     removals = _collect_teardown_removals(receipt, route_paths=route_paths)
+    notice = _teardown_route_notice(removals, prog=prog)
     run_priv = (
-        (lambda act, pl: _run_elevated_python(act, pl, runner=runner))
+        (lambda act, pl: _run_elevated_python(
+            act, pl, notice=notice, runner=runner, input_fn=input_fn, stream=stream, tty_path=tty_path,
+        ))
         if elevate_fn is None
         else elevate_fn
     )
@@ -2636,6 +3200,7 @@ def teardown_route(
         receipt_path.unlink()
     except FileNotFoundError:
         pass
+    clear_declined(dns_dir, sandbox_home)
     shutil.rmtree(backup_dir, ignore_errors=True)
     return "removed"
 
@@ -2654,11 +3219,18 @@ def _cmd_internal_priv(cmd: str) -> None:
         privileged_teardown_payload(payload)
 
 
+_BOOL_FLAGS = frozenset({_FLAG_ALLOW_DECLINE, _FLAG_FORCE_PROMPT})
+
+
 def _parse_kv_args(args: Sequence[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     idx = 0
     while idx < len(args):
         key = args[idx]
+        if key in _BOOL_FLAGS:
+            out[key] = "1"
+            idx += 1
+            continue
         if not key.startswith("--") or idx + 1 >= len(args):
             raise DnsError(f"invalid argument: {key}")
         out[key] = args[idx + 1]
@@ -2702,13 +3274,34 @@ def _cmd_manage(cmd: str, rest: Sequence[str]) -> None:
         verify_user_responder(cfg)
         return
     state_dir = Path(opts[_FLAG_STATE_DIR])
+    prog = opts.get("--prog", _DEFAULT_PROG)
+    if cmd == "route-needs-elevation":
+        needed = route_needs_elevation(
+            state_dir,
+            os.geteuid(),
+            sandbox_home,
+            Path(opts["--helper-src"]),
+            allow_decline=(_FLAG_ALLOW_DECLINE in opts or _FLAG_FORCE_PROMPT in opts),
+            ignore_declined_cache=(_FLAG_FORCE_PROMPT in opts),
+        )
+        print("yes" if needed else "no")
+        return
     if cmd == "ensure-route":
+        elev = _require_oc_elevate()
+        step = elev.parse_step_arg(opts.get("--step"))
         cfg = UserVerifyConfig(owner_uid=os.geteuid(), home=home, sandbox_home=sandbox_home)
-        result = ensure_route(state_dir, cfg, Path(opts["--helper-src"]))
+        result = ensure_route(
+            state_dir,
+            cfg,
+            Path(opts["--helper-src"]),
+            options=RouteOptions(prog=prog, step=step, instance=opts.get("--instance", _DEFAULT_INSTANCE)),
+            allow_decline=(_FLAG_ALLOW_DECLINE in opts or _FLAG_FORCE_PROMPT in opts),
+            ignore_declined_cache=(_FLAG_FORCE_PROMPT in opts),
+        )
         print(result)
         return
     if cmd == "teardown-route":
-        result = teardown_route(state_dir, home, sandbox_home)
+        result = teardown_route(state_dir, home, sandbox_home, prog=prog)
         print(result)
         return
     raise DnsError(f"unknown subcommand: {cmd!r}")

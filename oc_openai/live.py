@@ -31,10 +31,12 @@ _CONNECTION_REASONS = {
     "managed_retirement_incomplete": Reason.MANAGED_RETIREMENT,
     "host_browser_unavailable": Reason.BROWSER_REQUIRED,
     "host_browser_placement_unavailable": Reason.BROWSER_REQUIRED,
-    "openai_connection_required": Reason.CONNECTION_CHANGED,
+    "openai_connection_required": Reason.SIGN_IN_EXPIRED,
     "openai_jose_prerequisite_missing": Reason.PYJWT_REQUIRED,
     "openai_model_unavailable": Reason.MODEL_UNAVAILABLE,
-    "openai_reconnect_required": Reason.CONNECTION_CHANGED,
+    "openai_reconnect_required": Reason.SIGN_IN_EXPIRED,
+    "openai_sign_in_timed_out": Reason.SIGN_IN_TIMED_OUT,
+    "invalid_openai_identity": Reason.SIGN_IN_EXPIRED,
     "provider_network_error": Reason.PROVIDER_TRANSPORT,
     "provider_tls_close_timeout": Reason.PROVIDER_TRANSPORT,
     "provider_send_uncertain": Reason.PROVIDER_TRANSPORT,
@@ -117,8 +119,8 @@ def _slot(approval, phase):
     return Slot(approval.run_id, binding_digest(conn.registration_id, conn.generation, conn.selection_epoch), phase)
 
 
-def _mapped_connection_error(error):
-    return RouteUnavailable(_CONNECTION_REASONS.get(error.code, Reason.PROOF_FAILED))
+def _mapped_connection_error(error, *, label: str | None = None):
+    return RouteUnavailable(_CONNECTION_REASONS.get(error.code, Reason.PROOF_FAILED), label=label)
 
 
 class StreamRouteUnavailable(RouteUnavailable):
@@ -266,7 +268,7 @@ class WorkstationBackend:
                 moderation_trace=moderation_trace,
             )
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=self._label) from None
         except ExposureError as error:
             raise _mapped_exposure_error(error) from None
         return WorkstationBackend(
@@ -281,21 +283,29 @@ class WorkstationBackend:
         except ConnectionError as error:
             if error.code == "openai_connection_required":
                 return None
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=self._label) from None
         return ConnectionBinding(selected.profile, selected.generation, MODEL, self._label, self._selection_epoch)
 
-    def verify(self, *, catalog_capture=None):
+    def verify(self, *, catalog_capture=None, expected_client=None, check_subject=None):
         """Explicit, inference-free workstation probe checking active registration and model catalog."""
         from oc_providers.contracts import ReadinessState, VerifyResult
 
         try:
-            binding = self.connection_state.binding()
+            binding = (
+                self.connection_state.binding(expected_client=expected_client)
+                if expected_client is not None else self.connection_state.binding()
+            )
+            subject_fn = getattr(self.connection_state, "account_subject", None)
+            if callable(subject_fn):
+                subject = subject_fn(binding)
+                if check_subject is not None:
+                    check_subject(subject)
             options = {} if catalog_capture is None else {"catalog_capture": catalog_capture}
             models = self.connection_state.models(binding, **options)
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=self._label) from None
         if not models:
-            raise RouteUnavailable(Reason.MODEL_UNAVAILABLE)
+            raise RouteUnavailable(Reason.MODEL_UNAVAILABLE, label=self._label)
         return VerifyResult(
             provider="openai",
             label=self._label,
@@ -319,7 +329,7 @@ class WorkstationBackend:
             self._require_prerequisites()
             return ticket
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=self._label) from None
         except ExposureError as error:
             raise _mapped_exposure_error(error) from None
 
@@ -327,7 +337,7 @@ class WorkstationBackend:
         try:
             self.connection_state.require_prerequisites()
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=self._label) from None
         if require_worker and self._worker is None:
             from .worker import WorkerError, require_worker_prerequisites
             try:
@@ -413,7 +423,7 @@ class WorkstationBackend:
         except ConnectionError as error:
             if type(error) is StreamFailure and (self._recovery or (diagnostic is not None and diagnostic.stream)):
                 raise StreamRouteUnavailable(error) from None
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=self._label) from None
         except ExposureError as error:
             raise _mapped_exposure_error(error) from None
         raise RouteUnavailable(Reason.PROOF_FAILED)
@@ -446,7 +456,7 @@ class WorkstationBackend:
             evidence = self._run_worker_proof(binding, self._worker or run_worker, dispatch)
             return _verify_worker_evidence(evidence, dispatch, ManagedEvidence)
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=self._label) from None
         except ExposureError as error:
             raise _mapped_exposure_error(error) from None
         except WorkerCleanupError as error:
@@ -470,7 +480,7 @@ class WorkstationBackend:
         except StreamFailure as error:
             raise StreamRouteUnavailable(error) from None
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=self._label) from None
         except ExposureError as error:
             raise _mapped_exposure_error(error) from None
 

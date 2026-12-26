@@ -12,11 +12,10 @@ from __future__ import annotations
 LIVE_ROUTE_OPEN: bool = False
 
 CLAUDE_UNAVAILABLE_MESSAGE: str = (
-    "Claude is not available yet: sign-in and required protections are still missing."
+    "Claude is not available yet: required protections are still missing."
 )
 
 REQUIRED_CLOSED_GAPS_BEFORE_OPEN: tuple[str, ...] = (
-    "Interactive Claude sign-in/enrollment wiring for the host-held subscription route.",
     "Production wiring and review of all remaining Claude runtime protections (egress, accounting, "
     "holds, preflight, and session guards).",
 )

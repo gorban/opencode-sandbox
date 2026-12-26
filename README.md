@@ -30,6 +30,9 @@ before relying on the isolation.
   `/dev/net/tun` on the host.
 - From a Distrobox session with `CONTAINER_ID` set, the launcher uses `distrobox-host-exec` for
   Podman and systemd. Run `curl` against published ports from the host.
+- ChatGPT subscription sign-in (`oc-sandbox openai connect LABEL`) needs PyJWT with crypto support
+  in the workstation or devbox Python. On Fedora devbox, install it with:
+  `sudo dnf install --repo=fedora,updates python3-jwt+crypto`.
 - Host [`mise`](https://mise.jdx.dev) (version `2026.10.21` or newer) for local HTTPS host tools
   (`tools/mise.toml` pins `conda:nss` 3.118 and `conda:openssl` 3.5.9). `mise` is never installed
   automatically; if missing, local HTTPS helpers fail with an explicit prerequisite message.

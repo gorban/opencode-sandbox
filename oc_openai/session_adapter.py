@@ -25,11 +25,12 @@ from oc_providers.contracts import (
     is_valid_instance_label,
 )
 from oc_providers.ordinary_holds import (
+    OrdinaryHoldError,
     OrdinaryHoldLockBusyError,
     OrdinaryHoldStore,
     derive_openai_account_key,
 )
-from .cli import Reason, RouteUnavailable
+from .cli import PYJWT_INSTALL_CMD, Reason, RouteUnavailable, append_pyjwt_hint
 from .connection import ConnectionError
 from .exposure import ExposureError, ExposureLedger
 from .live import make_backend
@@ -45,12 +46,8 @@ from .session_broker import (
 
 _ERR_PROFILE_INTEGRITY = "OpenAI profile registry failed integrity checks."
 _ERR_STORE_INTEGRITY = "OpenAI credential store failed integrity checks."
-_STORE_INTEGRITY_CODES = frozenset({
-    "untrusted_connection_path",
-    "untrusted_connection_file",
-    "invalid_connection_state",
-    "connection_storage_unavailable",
-})
+_FALLBACK_LABEL = "<label>"
+_EXPIRED_SIGNIN_TEMPLATE = "Your ChatGPT sign-in has expired. Sign in again: oc-sandbox openai connect {label}"
 
 _INTEGRITY_REASONS = frozenset({
     Reason.EXPOSURE_UNAVAILABLE,
@@ -60,6 +57,79 @@ _INTEGRITY_REASONS = frozenset({
     Reason.PYJWT_REQUIRED,
     Reason.PLACEMENT,
 })
+
+_STORE_INTEGRITY_CODES = frozenset({
+    "untrusted_connection_path",
+    "untrusted_connection_file",
+    "invalid_connection_state",
+    "connection_storage_unavailable",
+})
+
+_CONNECT_CODES = frozenset({
+    "sign_in_expired",
+    "not_signed_in",
+    "openai_reconnect_required",
+    "openai_connection_required",
+    "invalid_openai_identity",
+    "route_scope",
+    "chatgpt_plan_scope_missing",
+    "chatgpt_auth_rejected",
+    "invalid_openai_token_response",
+    "openai_account_mismatch",
+})
+
+_NEEDS_VERIFY_TEMPLATES: dict[str, str] = {
+    "sign_in_expired": _EXPIRED_SIGNIN_TEMPLATE,
+    "not_signed_in": "Not signed in. Run: oc-sandbox openai connect {label}",
+    "openai_reconnect_required": _EXPIRED_SIGNIN_TEMPLATE,
+    "openai_connection_required": _EXPIRED_SIGNIN_TEMPLATE,
+    "invalid_openai_identity": "Saved ChatGPT account identity is missing. Sign in again: oc-sandbox openai connect {label}",
+    "route_scope": "Your ChatGPT sign-in lacks the required plan scope. Sign in again: oc-sandbox openai connect {label}",
+    "chatgpt_plan_scope_missing": "Your ChatGPT sign-in lacks the required plan scope. Sign in again: oc-sandbox openai connect {label}",
+    "chatgpt_auth_rejected": "ChatGPT rejected the saved sign-in. Sign in again: oc-sandbox openai connect {label}",
+    "invalid_openai_token_response": "OpenAI returned an unusable sign-in token. Sign in again: oc-sandbox openai connect {label}",
+    "openai_account_mismatch": "Saved ChatGPT account registration no longer matches. Sign in again: oc-sandbox openai connect {label}",
+    "hold_lock_busy": "Another hold check is in progress; try again",
+    "connection_storage_busy": "ChatGPT connection storage is busy; try again",
+    "profile_busy": "Another ChatGPT request is in progress; try again",
+    "profile_connect_busy": "A ChatGPT sign-in attempt is already active; try again",
+    "managed_retirement": "A previous ChatGPT disconnection is still finishing; try again",
+    "provider_network_error": "Could not reach OpenAI over the network; try again",
+    "provider_tls_close_timeout": "Connection to OpenAI timed out; try again",
+    "provider_send_uncertain": "Could not confirm the request to OpenAI; try again",
+    "openai_operation_timed_out": "OpenAI did not answer in time; try again",
+    "invalid_provider_http": "OpenAI returned an unreadable HTTP response; try again",
+    "provider_transport": "Could not reach OpenAI over the network; try again",
+    "openai_refresh_failed": "OpenAI could not renew the session right now; try again",
+    "openai_refresh_deferred": "OpenAI token renewal is temporarily deferred; try again",
+    "chatgpt_unavailable": "OpenAI is temporarily unavailable; try again",
+    "chatgpt_route_unavailable": "OpenAI is temporarily unavailable; try again",
+    "chatgpt_usage_limit": "OpenAI reported a ChatGPT plan usage limit; try again later",
+    "provider_limit": "OpenAI reported a ChatGPT plan usage limit; try again later",
+    "empty_model_catalog": "OpenAI returned no usable models; run oc-sandbox openai verify",
+    "model_unavailable": "OpenAI did not list the required model; run oc-sandbox openai verify",
+    "connection_changed": "The saved ChatGPT connection changed; run oc-sandbox openai verify",
+    "connection_retired": "The saved ChatGPT connection changed; run oc-sandbox openai verify",
+    "qualification": "The ChatGPT route is disabled pending qualification; run oc-sandbox openai verify",
+    "chatgpt_plan_ineligible": "This ChatGPT account is not eligible for the route; run oc-sandbox openai verify",
+    "chatgpt_access_refused": "OpenAI refused access to the model list; run oc-sandbox openai verify",
+    "chatgpt_request_unsupported": "OpenAI did not accept the model list request; run oc-sandbox openai verify",
+    "chatgpt_usage_unavailable": "OpenAI could not check ChatGPT plan access; run oc-sandbox openai verify",
+    "provider_response_failed": "OpenAI did not return a usable model list; run oc-sandbox openai verify",
+    "provider_rejected": "OpenAI rejected the model list request; run oc-sandbox openai verify",
+    "invalid_openai_models": "OpenAI returned an unusable model list; run oc-sandbox openai verify",
+    "invalid_provider_json": "OpenAI returned unreadable model data; run oc-sandbox openai verify",
+    "provider_response_too_large": "OpenAI returned an oversized model list; run oc-sandbox openai verify",
+}
+
+
+def _needs_verify_detail(code: str, label: str) -> str:
+    """Project a closed reason code into a static plain-English refusal with one next command."""
+    if code in _NEEDS_VERIFY_TEMPLATES:
+        safe_label = label if is_valid_instance_label(label) else _FALLBACK_LABEL
+        detail = f"{code}: {_NEEDS_VERIFY_TEMPLATES[code].format(label=safe_label)}"
+        return append_pyjwt_hint(detail) if code in _CONNECT_CODES else detail
+    return "verification_required: ChatGPT registration could not be verified; run oc-sandbox openai verify"
 
 
 @dataclass(frozen=True)
@@ -359,10 +429,15 @@ class OpenAISessionAdapter:
         try:
             insp = store.inspect_account(account_key)
         except OrdinaryHoldLockBusyError:
-            return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=_needs_verify_detail("hold_lock_busy", instance.label),
+            )
         if not insp.held:
             return None
-        recovery_cmd = f"oc-sandbox openai recover-hold {instance.label}" if insp.recoverable else ""
+        safe_label = instance.label if is_valid_instance_label(instance.label) else _FALLBACK_LABEL
+        recovery_cmd = f"oc-sandbox openai recover-hold {safe_label}" if insp.recoverable else ""
         detail = insp.detail
         if insp.reason == "hold_store_untrusted":
             detail = (
@@ -381,6 +456,63 @@ class OpenAISessionAdapter:
             ),
         )
 
+    def _held_preflight_for_route_unavailable(
+        self, backend, instance: ProviderInstanceSpec, exc: RouteUnavailable,
+    ) -> InstancePreflight:
+        resolve_fn = getattr(backend, "resolve_saved_account_key", None)
+        if callable(resolve_fn):
+            try:
+                account_key, _ = resolve_fn(instance.label)
+                held = self._inspect_ordinary_hold(backend, instance, account_key)
+                if held is not None:
+                    return held
+            except (RouteUnavailable, ProfileError, ConnectionError, OrdinaryHoldError):
+                pass
+        if not exc.recoverable:
+            raise ProviderIntegrityError(
+                "ordinary_hold_untrusted",
+                "OpenAI ordinary hold storage requires host inspection.",
+            ) from None
+        safe_label = instance.label if is_valid_instance_label(instance.label) else _FALLBACK_LABEL
+        return InstancePreflight(
+            spec=instance,
+            readiness=ReadinessState.HELD,
+            ordinary_hold=OrdinaryHoldSummary(
+                provider="openai",
+                reason="ordinary_hold",
+                digest="",
+                recovery_command=f"oc-sandbox openai recover-hold {safe_label}",
+                detail="active ordinary hold",
+            ),
+        )
+
+    def _preflight_from_route_unavailable(
+        self, backend, instance: ProviderInstanceSpec, exc: RouteUnavailable,
+    ) -> InstancePreflight:
+        if exc.reason in _INTEGRITY_REASONS:
+            if exc.reason is Reason.PYJWT_REQUIRED:
+                raise ProviderIntegrityError(
+                    exc.reason.value,
+                    "Sign in requires PyJWT with crypto support in the workstation Python. "
+                    f"Install it with: {PYJWT_INSTALL_CMD}",
+                ) from None
+            raise ProviderIntegrityError(exc.reason.value, f"OpenAI integrity check failed ({exc.reason.value}).") from None
+        if exc.reason is Reason.ORDINARY_HOLD:
+            return self._held_preflight_for_route_unavailable(backend, instance, exc)
+        if exc.reason is Reason.PROFILE_NOT_FOUND:
+            return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
+        if exc.reason is Reason.NOT_SIGNED_IN:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.DISCONNECTED,
+                route_policy=_needs_verify_detail("not_signed_in", instance.label),
+            )
+        return InstancePreflight(
+            spec=instance,
+            readiness=ReadinessState.NEEDS_VERIFY,
+            route_policy=_needs_verify_detail(exc.reason.value, instance.label),
+        )
+
     def preflight_for_admission(
         self, instance: ProviderInstanceSpec, *, deadline=None, cancelled=None
     ) -> InstancePreflight:
@@ -393,26 +525,33 @@ class OpenAISessionAdapter:
         except ProfileError as exc:
             raise ProviderIntegrityError(exc.code, _ERR_PROFILE_INTEGRITY) from None
         except RouteUnavailable as exc:
-            if exc.reason in _INTEGRITY_REASONS:
-                raise ProviderIntegrityError(exc.reason.value, f"OpenAI integrity check failed ({exc.reason.value}).") from None
-            if exc.reason is Reason.PROFILE_NOT_FOUND:
-                return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
-            return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
+            return self._preflight_from_route_unavailable(backend, instance, exc)
 
         try:
             account_key = self._resolve_account_key(conn, binding)
-        except ConnectionError:
-            return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
+        except ConnectionError as exc:
+            if exc.code in _STORE_INTEGRITY_CODES:
+                raise ProviderIntegrityError(exc.code, _ERR_STORE_INTEGRITY) from None
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=_needs_verify_detail(exc.code, instance.label),
+            )
         held_before = self._inspect_ordinary_hold(backend, instance, account_key)
         if held_before is not None:
             return held_before
 
         exposure_hold = self._inspect_shared_exposure(backend)
-        models, model_metadata, _error_code = self._preflight_models(
-            conn, binding, deadline=deadline, cancelled=cancelled
+        models, model_metadata, model_error = self._preflight_models(
+            conn, binding, deadline=deadline, cancelled=cancelled,
         )
         if not models:
-            return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
+            code = model_error if model_error is not None else "empty_model_catalog"
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=_needs_verify_detail(code, instance.label),
+            )
         if deadline is not None:
             # A hold can change while authenticated model discovery is in flight.
             exposure_hold = self._inspect_shared_exposure(backend)

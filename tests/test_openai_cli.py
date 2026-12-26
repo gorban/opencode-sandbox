@@ -241,8 +241,35 @@ class OpenAICommandTests(unittest.TestCase):
         terminal = FakeTerminal(True)
         self.assertEqual(self.call(terminal, "connect", "work"), 0)
         output = "\n".join(terminal.output)
-        self.assertLess(output.index(SIGN_IN_LINK), output.index("Could not start the default browser"))
+        self.assertLess(output.index(SIGN_IN_LINK), output.index("Could not open a browser. Copy the link above into the browser you want to use."))
         self.assertEqual(self.backend.browser_starts, 1)
+
+    def test_auto_open_browser_shows_signin_link_and_600s_end_time_window(self):
+        from oc_openai import connection as conn_mod
+        from oc_providers import signin_ui
+
+        self.assertEqual(signin_ui.SIGNIN_TIMEOUT_SECONDS, 600)
+        self.assertEqual(conn_mod.CONNECT_SECONDS, 600)
+        self.backend.browser_available = True
+        terminal = FakeTerminal(True)
+        prev_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            with patch.object(signin_ui.time, "time", return_value=1_700_000_000.0):
+                self.assertEqual(self.call(terminal, "connect", "work"), 0)
+        finally:
+            if prev_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = prev_tz
+            time.tzset()
+
+        output = "\n".join(terminal.output)
+        self.assertEqual(self.backend.browser_starts, 1)
+        self.assertIn(SIGN_IN_LINK, output)
+        self.assertIn("Valid for 10 minutes (until 22:23 UTC).", output)
+        self.assertNotIn(signin_ui.OPENER_FALLBACK_LINE, output)
 
     def test_lost_foreground_prevents_link_presentation_and_browser_start(self):
         terminal = FakeTerminal()
@@ -263,7 +290,7 @@ class OpenAICommandTests(unittest.TestCase):
         )
         terminal = FakeTerminal()
         self.assertEqual(self.call(terminal, "status"), 0)
-        self.assertEqual(terminal.output, ["personal (connected, active)", "work (disconnected)"])
+        self.assertEqual(terminal.output, ["personal (saved, not checked, active)", "work (disconnected)"])
         self.assertEqual(self.backend.calls, [])
         self.backend.local_status = ConnectionStatus((), None)
         self.assertEqual(self.call(terminal, "status"), 0)
@@ -284,7 +311,7 @@ class OpenAICommandTests(unittest.TestCase):
         terminal = FakeTerminal()
         self.assertEqual(self.call(terminal, "status"), 0)
         self.assertEqual(terminal.output, [
-            "personal (connected, active)",
+            "personal (saved, not checked, active)",
             "work (disconnected, remote revocation unconfirmed)",
             "pending (sign-in incomplete, remote revocation unconfirmed)",
         ])
@@ -408,7 +435,7 @@ class OrdinaryHoldRecoveryCliTests(unittest.TestCase):
         )
         term = FakeTerminal(attended=True)
         self.assertEqual(run(["status"], terminal=term, backend_factory=lambda: backend), 0)
-        self.assertTrue(any("work (connected, active, held (overage_hold))" in line for line in term.output))
+        self.assertTrue(any("work (saved, not checked, active, held (overage_hold))" in line for line in term.output))
         backend.local_status = ConnectionStatus((SavedProfile("other", False),), None)
         term_inact = FakeTerminal(attended=True)
         self.assertEqual(run(["status"], terminal=term_inact, backend_factory=lambda: backend), 0)
@@ -587,6 +614,302 @@ class OrdinaryHoldRecoveryCliTests(unittest.TestCase):
                 # Unknown label fails cleanly.
                 unk_term = FakeTerminal(True, attended=True)
                 self.assertEqual(run(["recover-hold", "nonexistent"], terminal=unk_term, backend_factory=lambda: real_backend), 1)
+
+
+class VerifyAndStatusHonestyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from pathlib import Path
+        import pwd
+        import tempfile
+
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
+        self._tmp = tempfile.TemporaryDirectory(dir=home)
+        self.state = Path(self._tmp.name)
+        os.chmod(self.state, 0o700)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _write_state(state_dir, record: dict) -> None:
+        from oc_openai.connection import Connection
+
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(state_dir, 0o700)
+        conn = Connection(state_dir)
+        with conn._store.locked(create=True) as directory:
+            conn._store.write(directory, record)
+
+    def test_no_acceptance_run_in_any_cli_message_and_distinct_expired_vs_changed(self):
+        from oc_openai import cli
+        from oc_openai.cli import PYJWT_INSTALL_CMD, report_failure
+
+        with patch.object(cli, "pyjwt_crypto_missing", return_value=False):
+            for reason in Reason:
+                term = FakeTerminal()
+                rc = report_failure(term, RouteUnavailable(reason, label="personal"))
+                self.assertEqual(rc, 1)
+                self.assertNotIn("acceptance run", "\n".join(term.output).lower())
+
+            term_exp = FakeTerminal()
+            report_failure(term_exp, RouteUnavailable(Reason.SIGN_IN_EXPIRED, label="personal"))
+            self.assertEqual(
+                term_exp.output,
+                ["Your ChatGPT sign-in has expired. Sign in again: oc-sandbox openai connect personal"],
+            )
+
+            term_chg = FakeTerminal()
+            report_failure(term_chg, RouteUnavailable(Reason.CONNECTION_CHANGED, label="personal"))
+            self.assertEqual(term_chg.output, ["The selected ChatGPT connection changed. Re-run the command."])
+
+            term_pyjwt = FakeTerminal()
+            report_failure(term_pyjwt, RouteUnavailable(Reason.PYJWT_REQUIRED))
+            self.assertIn(PYJWT_INSTALL_CMD, term_pyjwt.output[0])
+
+            term_scope = FakeTerminal()
+            report_failure(term_scope, RouteUnavailable(Reason.ROUTE_SCOPE, label="personal"))
+            self.assertIn("oc-sandbox openai connect personal", term_scope.output[0])
+
+            term_hold = FakeTerminal()
+            report_failure(term_hold, RouteUnavailable(Reason.ORDINARY_HOLD, label="personal", recoverable=True))
+            self.assertIn("oc-sandbox openai recover-hold personal", term_hold.output[0])
+
+            term_hold_unrec = FakeTerminal()
+            report_failure(term_hold_unrec, RouteUnavailable(Reason.ORDINARY_HOLD, label="personal", recoverable=False))
+            self.assertIn("host storage inspection", term_hold_unrec.output[0])
+
+        with patch.object(cli, "pyjwt_crypto_missing", return_value=True):
+            term_exp_missing = FakeTerminal()
+            report_failure(term_exp_missing, RouteUnavailable(Reason.SIGN_IN_EXPIRED, label="personal"))
+            self.assertIn(PYJWT_INSTALL_CMD, term_exp_missing.output[0])
+
+    def test_pyjwt_crypto_missing_checks_usable_id_token_library(self):
+        from oc_openai import cli, connection
+        from oc_openai.cli import PYJWT_INSTALL_CMD, append_pyjwt_hint
+        from oc_openai.connection import ConnectionError as OpenAIConnectionError
+
+        with patch.object(connection, "_usable_id_token_library", side_effect=OpenAIConnectionError("openai_jose_prerequisite_missing")):
+            self.assertTrue(cli.pyjwt_crypto_missing())
+            self.assertIn(PYJWT_INSTALL_CMD, append_pyjwt_hint("Sign in again"))
+        with patch.object(connection, "_usable_id_token_library", return_value=object()):
+            self.assertFalse(cli.pyjwt_crypto_missing())
+            self.assertEqual(append_pyjwt_hint("Sign in again"), "Sign in again")
+
+    def test_verify_refuses_missing_subject_and_ordinary_hold_like_launch(self):
+        from oc_openai import live
+        from oc_openai.connection import Connection
+        from oc_openai.profile_backend import ProfileBackend
+        from oc_openai.profiles import Profile
+        from oc_providers.ordinary_holds import (
+            AccountHoldInspection,
+            OrdinaryHoldError,
+            OrdinaryHoldLockBusyError,
+        )
+
+        conn_dir = self.state / "conn_no_sub"
+        self._write_state(conn_dir, {
+            "version": 1,
+            "generation": "gen-1",
+            "profile": "prof-1",
+            "client": "client-1",
+            "tokens": {"access": "tok", "refresh": "ref", "expiry": 4_000_000_000.0},
+        })
+        conn = Connection(conn_dir, clock=lambda: 1_700_000_000.0)
+        wb = live.WorkstationBackend(conn, None, label="personal", selection_epoch="e" * 43, placement_qualified=True)
+        with self.assertRaises(RouteUnavailable) as caught:
+            wb.verify()
+        self.assertIs(caught.exception.reason, Reason.SIGN_IN_EXPIRED)
+        self.assertEqual(caught.exception.label, "personal")
+
+        backend = ProfileBackend(self.state, reviewed=True)
+        unpublished = Profile(
+            label="personal", directory=conn_dir, host_id="h1", epoch="e" * 43, client_id=None, retiring=False,
+        )
+        with patch.object(backend.profiles, "selected", return_value=unpublished):
+            with self.assertRaises(RouteUnavailable) as caught_unpub:
+                backend.verify()
+            self.assertIs(caught_unpub.exception.reason, Reason.SIGN_IN_EXPIRED)
+            self.assertEqual(caught_unpub.exception.label, "personal")
+
+        conn_with_sub_dir = self.state / "conn_sub"
+        self._write_state(conn_with_sub_dir, {
+            "version": 1,
+            "generation": "gen-1",
+            "profile": "prof-1",
+            "client": "client-1",
+            "subject": "acct-subject-1",
+            "tokens": {"access": "tok", "refresh": "ref", "expiry": 4_000_000_000.0},
+        })
+        published = Profile(
+            label="personal", directory=conn_with_sub_dir, host_id="h1", epoch="e" * 43,
+            client_id="client-1", retiring=False,
+        )
+        models_called = False
+
+        class _NoNetConnection(Connection):
+            def models(self, binding, **kwargs):
+                nonlocal models_called
+                models_called = True
+                return ("gpt-5",)
+
+        backend_hold = ProfileBackend(self.state, connection=_NoNetConnection, reviewed=True)
+        held_insp = AccountHoldInspection(
+            held=True, reason="overage_hold", digest="abc123456789", recoverable=True, detail="overage",
+        )
+        with patch.object(backend_hold.profiles, "selected", return_value=published):
+            with patch.object(backend_hold._ordinary_holds, "inspect_account", return_value=held_insp):
+                with self.assertRaises(RouteUnavailable) as caught_hold:
+                    backend_hold.verify()
+            self.assertIs(caught_hold.exception.reason, Reason.ORDINARY_HOLD)
+            self.assertEqual(caught_hold.exception.label, "personal")
+            self.assertTrue(caught_hold.exception.recoverable)
+            self.assertFalse(models_called)
+
+            with patch.object(backend_hold._ordinary_holds, "inspect_account", side_effect=OrdinaryHoldLockBusyError("busy")):
+                with self.assertRaises(RouteUnavailable) as caught_busy:
+                    backend_hold.verify()
+            self.assertIs(caught_busy.exception.reason, Reason.HOLD_LOCK_BUSY)
+
+            with patch.object(backend_hold._ordinary_holds, "inspect_account", side_effect=OrdinaryHoldError("corrupt", "bad")):
+                with self.assertRaises(RouteUnavailable) as caught_err:
+                    backend_hold.verify()
+            self.assertIs(caught_err.exception.reason, Reason.ORDINARY_HOLD)
+            self.assertFalse(caught_err.exception.recoverable)
+
+            clear_insp = AccountHoldInspection(held=False, reason="", digest="", recoverable=False, detail="")
+            with patch.object(backend_hold._ordinary_holds, "inspect_account", return_value=clear_insp):
+                res = backend_hold.verify()
+            self.assertTrue(models_called)
+            self.assertEqual(res.label, "personal")
+            self.assertEqual(res.models, ("gpt-5",))
+
+    def test_status_shows_last_renewed_date_locally_without_contacting_openai(self):
+        import time
+        from oc_openai.connection import Connection
+        from oc_openai.connection_state import _valid_record
+
+        legacy_dir = self.state / "legacy"
+        self._write_state(legacy_dir, {
+            "version": 1,
+            "generation": "gen-1",
+            "profile": "prof-1",
+            "client": "client-1",
+            "tokens": {"access": "tok", "refresh": "ref", "expiry": 1764028800.0},
+        })
+        legacy_conn = Connection(legacy_dir, transport=object(), clock=lambda: 1764025200.0)
+        # Legacy records without renewed_at must return None (never the future expiry date).
+        self.assertIsNone(legacy_conn.saved_renewed_date())
+
+        renewed_dir = self.state / "renewed"
+        renewed_ts = 1764027000
+        rec = {
+            "version": 1,
+            "generation": "gen-2",
+            "profile": "prof-2",
+            "client": "client-2",
+            "tokens": {
+                "access": "tok",
+                "refresh": "ref",
+                "renewed_at": renewed_ts,
+                "expiry": 1764030600.0,
+            },
+        }
+        self.assertTrue(_valid_record(rec))
+        self._write_state(renewed_dir, rec)
+        renewed_conn = Connection(renewed_dir, transport=object(), clock=lambda: float(renewed_ts))
+        expected_local_date = time.strftime("%Y-%m-%d", time.localtime(renewed_ts))
+        self.assertEqual(renewed_conn.saved_renewed_date(), expected_local_date)
+
+        disconn_dir = self.state / "disconn"
+        self._write_state(disconn_dir, {"version": 1, "generation": "gen-3", "profile": "prof-3"})
+        self.assertIsNone(Connection(disconn_dir, transport=object()).saved_renewed_date())
+
+        term = FakeTerminal()
+        backend = FakeBackend()
+        backend.local_status = ConnectionStatus(
+            (
+                SavedProfile("personal", True, last_renewed_date="2025-11-24"),
+                SavedProfile("work", True, last_renewed_date=None),
+            ),
+            "personal",
+        )
+        self.assertEqual(run(["status"], terminal=term, backend_factory=lambda: backend), 0)
+        self.assertEqual(
+            term.output,
+            [
+                "personal (saved, last renewed on 2025-11-24, active)",
+                "work (saved, not checked)",
+            ],
+        )
+        self.assertNotIn("connected", "\n".join(term.output))
+
+        term_bad = FakeTerminal()
+        backend.local_status = ConnectionStatus(
+            (SavedProfile("personal", True, last_renewed_date="2025-11-24\x1b[31m"),), "personal",
+        )
+        self.assertEqual(run(["status"], terminal=term_bad, backend_factory=lambda: backend), 1)
+
+    def test_docs_include_fedora_scoped_pyjwt_install_command(self):
+        from pathlib import Path
+        from oc_openai.cli import PYJWT_INSTALL_CMD
+
+        root = Path(__file__).resolve().parent.parent
+        for rel in ("docs/openai-acceptance.md", "README.md"):
+            with self.subTest(doc=rel):
+                self.assertIn(PYJWT_INSTALL_CMD, (root / rel).read_text(encoding="utf-8"))
+
+    def test_connect_timeout_ctrl_c_and_unfinished_sign_in_messages(self):
+        from oc_openai import cli
+        from oc_openai.profile_backend import ProfileBackend
+        from oc_openai.profiles import Profile
+
+        class _TimeoutBackend(FakeBackend):
+            def connect(self, label, *, handoff=None):
+                raise RouteUnavailable(Reason.SIGN_IN_TIMED_OUT, label=label)
+
+        term_to = FakeTerminal(True, attended=True)
+        self.assertEqual(run(["connect", "personal"], terminal=term_to, backend_factory=_TimeoutBackend), 1)
+        self.assertIn("ChatGPT sign-in timed out. Start again: oc-sandbox openai connect personal", term_to.output)
+
+        class _InterruptBackend(FakeBackend):
+            def connect(self, label, *, handoff=None):
+                raise KeyboardInterrupt
+
+        term_int = FakeTerminal(True, attended=True)
+        self.assertEqual(run(["connect", "personal"], terminal=term_int, backend_factory=_InterruptBackend), 130)
+        self.assertIn("ChatGPT sign-in cancelled. Start again: oc-sandbox openai connect personal", term_int.output)
+
+        # D5: unfinished sign-in with clean state -> NOT_SIGNED_IN; with revocation_unconfirmed -> SIGN_IN_EXPIRED.
+        clean_dir = self.state / "unfinished_clean"
+        self._write_state(clean_dir, {"version": 1, "generation": "g1", "profile": "p1"})
+        dirty_dir = self.state / "unfinished_dirty"
+        self._write_state(dirty_dir, {"version": 1, "generation": "g2", "profile": "p2", "revocation_unconfirmed": True})
+        backend = ProfileBackend(self.state, reviewed=True)
+        clean_prof = Profile("personal", clean_dir, "h1", "e" * 43, None, False)
+        dirty_prof = Profile("personal", dirty_dir, "h1", "e" * 43, None, False)
+        with patch.object(backend.profiles, "selected", return_value=clean_prof):
+            with self.assertRaises(RouteUnavailable) as caught_clean:
+                backend.verify()
+            self.assertIs(caught_clean.exception.reason, Reason.NOT_SIGNED_IN)
+        with patch.object(backend.profiles, "selected", return_value=dirty_prof):
+            with self.assertRaises(RouteUnavailable) as caught_dirty:
+                backend.verify()
+            self.assertIs(caught_dirty.exception.reason, Reason.MANAGED_RETIREMENT)
+        with patch.object(cli, "pyjwt_crypto_missing", return_value=False):
+            term_nsi = FakeTerminal()
+            cli.report_failure(term_nsi, RouteUnavailable(Reason.NOT_SIGNED_IN, label="personal"))
+            self.assertEqual(term_nsi.output, ["Not signed in. Run: oc-sandbox openai connect personal"])
+
+        # _safe_terminal_write forwards normal output and suppresses OSError.
+        ok_term = FakeTerminal()
+        cli._safe_terminal_write(ok_term, "Link opened")
+        self.assertEqual(ok_term.output, ["Link opened"])
+
+        class _BrokenTerm(FakeTerminal):
+            def write(self, message):
+                raise OSError("broken pipe")
+
+        cli._safe_terminal_write(_BrokenTerm(), "ignored")
 
 
 if __name__ == "__main__":

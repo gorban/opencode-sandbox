@@ -635,6 +635,35 @@ class LiveEdgeTests(unittest.TestCase):
                     patch.dict(os.environ, {"HOME": value}):
                 self.assertReason(cli.Reason.PROOF_FAILED, live.make_backend)
 
+    def test_verify_without_check_subject_callback_succeeds(self):
+        conn = type(
+            "Conn",
+            (),
+            {
+                "binding": lambda self, expected_client=None: "binding",
+                "account_subject": lambda self, binding: "sub-123",
+                "models": lambda self, binding, **kw: ("gpt-5",),
+            },
+        )()
+        backend = live.WorkstationBackend(
+            conn, self.ledger, label="personal", selection_epoch=SELECTION_EPOCH,
+        )
+        result = backend.verify()
+        self.assertEqual(result.models, ("gpt-5",))
+
+        err_conn = type(
+            "ErrConn",
+            (),
+            {"binding": lambda self: (_ for _ in ()).throw(ConnectionError("chatgpt_plan_scope_missing"))},
+        )()
+        err_backend = live.WorkstationBackend(
+            err_conn, self.ledger, label="personal", selection_epoch=SELECTION_EPOCH,
+        )
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            err_backend.connection()
+        self.assertIs(caught.exception.reason, cli.Reason.ROUTE_SCOPE)
+        self.assertEqual(caught.exception.label, "personal")
+
 
 if __name__ == "__main__":
     unittest.main()

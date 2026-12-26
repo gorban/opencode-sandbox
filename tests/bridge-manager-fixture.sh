@@ -90,7 +90,7 @@ case $command in
     if [[ $unit == "${STUB_BRIDGE_PENDING:-}" ]]; then job=9; fi
     if [[ $unit == "${STUB_BRIDGE_DEPENDENCY:-}" ]]; then wanted=default.target; fi
     if [[ $unit == "${STUB_BRIDGE_UPHOLD_AFTER_DISABLE:-}" ]] &&
-       grep -Fqx 'systemctl --user disable oc-bridge.timer' "${OC_TEST_BRIDGE_LOG:-/dev/null}"; then
+       grep -Eq '^systemctl --user disable (--quiet )?oc-bridge\.timer$' "${OC_TEST_BRIDGE_LOG:-/dev/null}"; then
       upheld=fixture.target
     fi
     if [[ ${3:-} == --property=LoadState ]]; then

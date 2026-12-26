@@ -52,6 +52,9 @@ mid-session. Related: [prd_h](prd_h.md) (warm start: shared setup done once unde
       lookup or writable-volume precedence), verified opt-in 2.x updates (`OC_OPENCODE_VERSION`
       plus `OC_OPENCODE_SHA256`, executed via kernel-sealed `memfd` in `oc-opencode-run.py`), and
       explicit unverified compatibility mode (`OC_OPENCODE_VERSION=keep`).
+- [ ] Switch `postgresql17-client` to `postgresql19-client` in `Containerfile.agent` when the pinned
+      OpenCode base moves to Alpine 3.25+ with a native package (do not pull from Alpine `edge` or
+      third-party repositories).
 - [x] Qualification (`agy/target3-supply-chain-pins`, integrated with `5c69e91`): the 14-file
       runtime manifest (`0804998`, `oc-sandbox` SHA-256 `92de6c5f419cbb247fcc3d4c53ad0a8d0c3822d8fa80cb6b5c7e9aed6e0edb30`)
       passed all 48 headless parallel acceptance checks with verified cleanup in a clean

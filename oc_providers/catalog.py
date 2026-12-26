@@ -335,6 +335,8 @@ def _format_ordinary_hold_detail(hold: OrdinaryHoldSummary | None) -> str:
 def _not_ready_detail(checked: InstancePreflight) -> str:
     if checked.readiness in (ReadinessState.NEEDS_VERIFY, ReadinessState.DISCONNECTED) and checked.route_policy:
         return checked.route_policy
+    if checked.readiness is ReadinessState.READY:
+        return "empty_model_catalog: provider returned no valid models"
     return checked.readiness.value
 
 
@@ -714,6 +716,12 @@ def plan_interactive_launch(
 
     _report_excluded(excluded, terminal)
     if not candidates:
+        if excluded:
+            causes = "; ".join(f"{item.kind}/{item.label}: {item.detail}" for item in excluded)
+            raise LaunchRefusedError(
+                "no_admitted_providers",
+                f"No provider instances are ready ({causes}).",
+            )
         raise LaunchRefusedError(
             "no_admitted_providers",
             "No enabled, qualified provider instances are ready. Connect a provider (for example "

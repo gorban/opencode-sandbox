@@ -74,10 +74,11 @@ testing the fix.
   output, argv and child environments; and argument validation (ports, instance names, paths). The
   container tests need Podman and the `oc-agent` image; `OC_TEST_NO_PODMAN=1` skips them.
   `OC_TEST_AGENT_IMAGE=FULL_IMAGE_ID` can select a test-owned image containing Python and Git instead.
-- `tests/postgres-host.sh` checks publication, secret handling and legacy failure paths with Podman
-  stubbed. `tests/postgres-host-real.py` uses isolated, test-owned Podman resources and locally available
-  Postgres 17 and Python Alpine images to check SCRAM, existing volumes and host authentication; run it
-  only when no other test is using the shared Podman host.
+- `tests/postgres-host.sh` checks publication, secret handling, layout detection, volume safety and
+  legacy failure paths with Podman stubbed. `tests/postgres-host-real.py` uses isolated, test-owned
+  Podman resources and locally available Postgres 19, Postgres 17 and Python Alpine images to check
+  SCRAM, versioned PGDATA persistence, PG 17 volume refusal/compatibility and host authentication;
+  run it only when no other test is using the shared Podman host.
 - `python3 tests/parallel-isolated.py --run` runs the full real-host acceptance suite with headless
   Chromium. It verifies two concurrent agents and worktrees, per-instance DevTools navigation,
   loopback port mapping and isolation, Postgres, docker-in-docker, and instance removal. The suite

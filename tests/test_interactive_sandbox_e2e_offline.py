@@ -246,7 +246,14 @@ class _SyntheticOAuthBrowser:
                 conn.request("GET", f"{redirect.path}?{query}")
                 cb = conn.getresponse()
                 cb_body = cb.read()
-                assert cb.status == 200, f"Unexpected callback status {cb.status}: {cb_body!r}"
+                cb_loc = cb.getheader("Location")
+                assert cb.status == 303, f"Unexpected callback status {cb.status}: {cb_body!r}"
+                assert cb_loc == "/auth/received", f"Unexpected callback redirect: {cb_loc!r}"
+            with closing(http.client.HTTPConnection(redirect.hostname, redirect.port, timeout=3.0)) as conn:
+                conn.request("GET", cb_loc)
+                page = conn.getresponse()
+                page_body = page.read()
+                assert page.status == 200, f"Unexpected result page status {page.status}: {page_body!r}"
         except BaseException as exc:
             self.error = exc
 
@@ -1879,7 +1886,7 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                 InstancePreflight(
                     spec=claude_spec,
                     readiness=ReadinessState.UNQUALIFIED,
-                    route_policy="Claude is not available yet: sign-in and required protections are still missing.",
+                    route_policy="Claude is not available yet: required protections are still missing.",
                 ),
             )
 
@@ -2077,7 +2084,7 @@ class TestMainOcSandboxClaudeAndGeminiRefusalsOffline(unittest.TestCase):
                 self.assertEqual(proc.returncode, 2, f"Expected rc=2 refusal for --provider {target}")
                 self.assertEqual(
                     proc.stderr.strip(),
-                    "oc-sandbox: Claude is not available yet: sign-in and required protections are still missing.",
+                    "oc-sandbox: Claude is not available yet: required protections are still missing.",
                 )
             proc = subprocess.run(
                 ["/bin/bash", str(script), "claude", "connect", "work"],

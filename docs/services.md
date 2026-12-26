@@ -98,7 +98,7 @@ Use a throwaway password and review how the [agent can access Postgres](security
 
 ```ini
 # ~/.config/oc-sandbox/postgres.env
-OC_PG_IMAGE=docker.io/library/postgres:17   # trusted image with the official docker-entrypoint.sh interface
+OC_PG_IMAGE=docker.io/library/postgres:19   # trusted image with the official docker-entrypoint.sh interface (postgres:17 also supported)
 OC_PG_USER=app_owner                        # superuser created on first start
 OC_PG_PASSWORD=change-me                    # throwaway password
 OC_PG_DB=app_dev                            # initial database
@@ -141,8 +141,48 @@ directory on mount. See
   ```
 
   Launch the reset instance with `-p` again.
-- Changing only `OC_PG_IMAGE` keeps the data and recreates the container (a new major version of
-  Postgres will still refuse to open an old data directory).
+- `oc-sandbox` derives the data mount path from the resolved image's own `PG_MAJOR` and `PGDATA`
+  metadata rather than from the image tag: Postgres 17 and earlier mount `/var/lib/postgresql/data`,
+  while Postgres 18 and later mount `/var/lib/postgresql` (so `PGDATA` such as
+  `/var/lib/postgresql/19/docker` persists inside the volume). Images with an unknown or inconsistent
+  layout are refused before touching any volume or container.
+- New volumes record `oc.pg.major` and `oc.pg.layout`, and existing volumes are inspected read-only
+  under SELinux confinement before any container is replaced or started. Changing `OC_PG_IMAGE` within
+  the same major version keeps the data volume and recreates the container. Existing Postgres 17
+  volumes continue to work without data changes (upgrading `oc-sandbox` recreates a running `v3`
+  Postgres 17 container once into `v4` while keeping its data volume). Switching to a different major
+  version refuses before modifying the volume or stopping a running server, and prints exact commands
+  to stay on the old version, take a mode-`0600` backup outside `~/opencode-sandbox`, or restore into
+  a new volume while keeping the old volume intact by default.
+- **Guided major-version migration (`--migrate-postgres`):** To upgrade an existing Postgres volume
+  (for example from Postgres 17 to Postgres 19) into a brand-new target instance without removing the
+  old volume or writing plaintext SQL dumps to host disk, stop both instances and run:
+
+  ```bash
+  oc-sandbox --migrate-postgres \
+    --from-instance default \
+    --to-instance default-pg19 \
+    --from-image docker.io/library/postgres:17
+  ```
+
+  Add `--to-image <image>` if the target image differs from `OC_PG_IMAGE` in the target instance's
+  `postgres.env` / `postgres.<NAME>.env`, and `-y` to skip the interactive confirmation prompt.
+  The helper acquires both instance locks in sorted order, verifies free space and image/volume
+  compatibility, runs a single read-only preflight before creating any target volume (reporting all
+  blockers together: custom tablespaces, custom template databases, changed `template1`, logical
+  replication subscriptions, replication slots, `datallowconn=false` or newline-containing database
+  names, extensions or procedural languages missing from the target image, standalone C functions
+  outside extensions, secondary roles with legacy MD5 passwords, or custom `postgres` database
+  settings/privileges/limits/comments/sort order), streams roles and every non-template database
+  (preserving collation, locale provider, settings, ACLs, comments, extensions, and large objects
+  via `pg_dump --create`) inside an isolated `--network=none` pod over pod-local SCRAM loopback,
+  verifies database metadata/settings, roles, extensions, object counts per kind (`pg_class`),
+  large-object counts, and target TCP SCRAM-SHA-256 authentication (row counts are not compared),
+  shuts down the temporary source server cleanly (`podman stop -t 30`), and **never removes the old
+  volume**. No user data in the source volume is changed (`default_transaction_read_only=on`),
+  though starting and cleanly stopping the temporary source server still writes runtime/checkpoint
+  metadata (`postmaster.pid`/`pg_control`). Migrated data supersedes any `OC_PG_INIT_DIR` scripts on
+  the target instance.
 - Data persists across restarts and `oc-sandbox -d`. Use `-d -a` to remove the volume as part of teardown.
 - Postgres listens on `127.0.0.1` inside the pod and requires SCRAM-SHA-256 for **all TCP** clients,
   including localhost and any `-p -P 5432` host mapping. Unix-socket connections inside the Postgres
@@ -165,7 +205,14 @@ directory on mount. See
   hash keyed with a random file (`~/.local/share/oc-sandbox/pg-sig.key`, mode 0600), so it cannot be
   used to guess the password offline. Volumes made by older versions carry an unkeyed hash; they keep
   working, with a notice to recreate them.
-- The Postgres client (`psql`) is included in the agent image.
+- The Postgres client (`psql`, currently from Alpine's `postgresql17-client` package) is included in
+  the agent image until the pinned OpenCode base moves to Alpine 3.25+ with a native
+  `postgresql19-client` package. When connecting to a Postgres 19 server, interactive `psql` prints a
+  major-version warning (`psql (17.x, server 19.x)`): ordinary SQL queries and migrations work as
+  expected, while `pg_dump` and `pg_dumpall` from an older client refuse to dump a newer server. Run
+  backups inside the server container on the host instead (for example
+  `(umask 077 && podman exec <pg-container> pg_dump --clean --if-exists -h /var/run/postgresql -U <user> -d <db> > "$HOME/pg-backup.sql")`,
+  always outside `~/opencode-sandbox`; use `pg_dumpall` if you created extra roles or databases).
 - The container runs with only the extra capabilities the standard image's entrypoint needs
   (`CHOWN SETUID SETGID FOWNER DAC_OVERRIDE`).
 

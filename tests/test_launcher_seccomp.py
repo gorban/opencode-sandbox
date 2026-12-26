@@ -164,11 +164,24 @@ class LauncherOptionTests(unittest.TestCase):
 
     def test_agent_tree_safe_and_browser_runs_use_the_profile_and_no_core_dumps(self):
         for start in ('agent_id=$(pm create -it', "tree_run() {", "safe_run() {", "# >>>chromium-run",
-                      '  current=$(pm run --rm --network=none', "  pm run --rm --entrypoint sh --cap-drop=ALL"):
+                      '  current=$(pm run --rm --network=none', "  pm run --rm --entrypoint sh --cap-drop=ALL",
+                      "inspect_pg_volume_state() {"):
             with self.subTest(start=start):
                 text = self.block(start)
                 self.assertIn('--security-opt "seccomp=$SECCOMP"', text)
                 self.assertIn("--ulimit core=0", text)
+
+    def test_pg_volume_inspector_stays_confined_and_read_only(self):
+        text = self.block("inspect_pg_volume_state() {")
+        self.assertIn("--network=none", text)
+        self.assertIn("--read-only", text)
+        self.assertIn("--cap-drop=ALL --cap-add=DAC_READ_SEARCH", text)
+        self.assertIn("--security-opt=no-new-privileges", text)
+        self.assertIn('--security-opt "label=level:$inspect_level"', text)
+        self.assertIn("--pull=never", text)
+        self.assertIn('-v "$PGVOL":/vol:ro', text)
+        self.assertNotIn("label=disable", text)
+        self.assertNotIn(":Z", text)
 
     def test_helpers_derive_the_profile_before_running(self):
         for start in ("tree_run() {", "safe_run() {"):
@@ -189,8 +202,12 @@ class LauncherOptionTests(unittest.TestCase):
                 self.assertIn("--ulimit core=0", text)
 
     def test_reuse_labels_name_the_current_profile_and_core_limit(self):
-        # Derived before the label, so a reused sidecar matches only the profile it was started with.
-        self.assertIn('  ensure_seccomp || return 1\n  want_cfg="v3:scram:$sig:$PG_IMAGE:$HARDENING"\n', self.source)
+        # Derived before inspection and before the label, so a reused sidecar matches only the current profile.
+        pf_fn = self.source[self.source.index("preflight_postgres_compat() {"):self.source.index("\nensure_postgres() {")]
+        pg_fn = self.source[self.source.index("ensure_postgres() {"):self.source.index("\nurlenc() {")]
+        self.assertIn('  ensure_seccomp || return 1\n', pf_fn)
+        self.assertLess(pf_fn.index("ensure_seccomp || return 1"), pf_fn.index("verify_pg_volume_compat"))
+        self.assertIn('  ensure_seccomp || return 1\n  want_cfg="v4:scram:$sig:$PG_IMAGE:$pg_major:$pg_mount:$HARDENING"\n', pg_fn)
         self.assertIn('  ensure_seccomp || return 1\n  want="v2:$DIND_IMG:$HARDENING"\n', self.source)
         self.assertIn('HARDENING="seccomp-${digest:0:32}-core0"', self.source)
 
@@ -833,6 +850,173 @@ class ManagedSessionHardeningTests(unittest.TestCase):
         from_shared, shared_digest = shared_seccomp.derive_seccomp_profile(sample)
         self.assertEqual(from_shared, from_launcher)
         self.assertEqual(shared_digest, hashlib.sha256(from_launcher).hexdigest())
+
+
+class PostgresImageLayoutTests(unittest.TestCase):
+    """Image-driven Postgres major/PGDATA layout resolution fails closed on invalid metadata."""
+
+    def resolve(self, config, image_ref="docker.io/library/postgres:19"):
+        return run_python(embedded("PG_IMAGE_LAYOUT_PY"), image_ref, json.dumps(config))
+
+    def test_official_postgres_17_resolves_legacy_data_layout(self):
+        cfg = {
+            "Env": ["PG_MAJOR=17", "PGDATA=/var/lib/postgresql/data"],
+            "Volumes": {"/var/lib/postgresql/data": {}},
+        }
+        result = self.resolve(cfg, "docker.io/library/postgres:17")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["legacy-data", "17", "/var/lib/postgresql/data", "-"])
+
+    def test_official_postgres_19_resolves_versioned_root_layout(self):
+        cfg = {
+            "Env": ["PG_MAJOR=19", "PGDATA=/var/lib/postgresql/19/docker"],
+            "Volumes": {"/var/lib/postgresql": {}},
+        }
+        result = self.resolve(cfg, "docker.io/library/postgres:19")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["versioned-root", "19", "/var/lib/postgresql", "docker"])
+
+    def test_custom_postgres_18_leaf_resolves_versioned_root_layout(self):
+        cfg = {
+            "Env": ["PG_MAJOR=18", "PGDATA=/var/lib/postgresql/18/custom_db.1"],
+            "Volumes": {"/var/lib/postgresql": {}},
+        }
+        result = self.resolve(cfg, "localhost/custom-pg:latest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["versioned-root", "18", "/var/lib/postgresql", "custom_db.1"])
+
+    def test_invalid_or_inconsistent_layouts_fail_closed(self):
+        cases = [
+            {"Env": ["PG_MAJOR=19", "PGDATA=/var/lib/postgresql/19/.."], "Volumes": {"/var/lib/postgresql": {}}},
+            {"Env": ["PG_MAJOR=19", "PGDATA=/var/lib/postgresql/19/."], "Volumes": {"/var/lib/postgresql": {}}},
+            {"Env": ["PG_MAJOR=19", "PGDATA=/var/lib/postgresql/19/docker/"], "Volumes": {"/var/lib/postgresql": {}}},
+            {"Env": ["PG_MAJOR=19", "PGDATA=/var/lib/postgresql/19/bad leaf"], "Volumes": {"/var/lib/postgresql": {}}},
+            {"Env": ["PG_MAJOR=19", "PGDATA=/var/lib/postgresql/19/bad:leaf"], "Volumes": {"/var/lib/postgresql": {}}},
+            {"Env": ["PG_MAJOR=19", "PGDATA=/var/lib/postgresql/19/-bad"], "Volumes": {"/var/lib/postgresql": {}}},
+            {"Env": ["PG_MAJOR=19", "PGDATA=/var/lib/postgresql/19/docker"], "Volumes": {"/var/lib/postgresql/data": {}}},
+            {"Env": ["PG_MAJOR=19", "PGDATA=/var/lib/postgresql/18/docker"], "Volumes": {"/var/lib/postgresql": {}}},
+            {"Env": ["PG_MAJOR=17", "PGDATA=/var/lib/postgresql/17/docker"], "Volumes": {"/var/lib/postgresql": {}}},
+            {"Env": ["PG_MAJOR=0", "PGDATA=/var/lib/postgresql/data"], "Volumes": {}},
+            {"Env": ["PG_MAJOR=19.0", "PGDATA=/var/lib/postgresql/19/docker"], "Volumes": {"/var/lib/postgresql": {}}},
+            {"Env": ["PGDATA=/var/lib/postgresql/19/docker"], "Volumes": {"/var/lib/postgresql": {}}},
+        ]
+        for cfg in cases:
+            with self.subTest(cfg=cfg):
+                result = self.resolve(cfg)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+
+
+class PostgresVolumeInspectorTests(unittest.TestCase):
+    """On-disk PG_VERSION inspector rejects symlinks, FIFOs, oversized files, and ambiguous trees."""
+
+    def inspect_dir(self, root):
+        code = embedded("PG_VOL_INSPECT_PY").replace('os.open("/vol",', "os.open(sys.argv[1],", 1)
+        self.assertIn("os.open(sys.argv[1],", code)
+        return run_python(code, str(root))
+
+    def test_empty_legacy_and_versioned_directories(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            empty = base / "empty"
+            empty.mkdir()
+            r = self.inspect_dir(empty)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines(), ["empty", "-", "-"])
+
+            leg = base / "legacy17"
+            leg.mkdir()
+            (leg / "PG_VERSION").write_text("17\n", encoding="ascii")
+            (leg / "base").mkdir()
+            r = self.inspect_dir(leg)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines(), ["legacy-data", "17", "-"])
+
+            v19 = base / "v19"
+            (v19 / "19" / "docker").mkdir(parents=True)
+            (v19 / "19" / "docker" / "PG_VERSION").write_text("19\n", encoding="ascii")
+            r = self.inspect_dir(v19)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines(), ["versioned-root", "19", "docker"])
+
+            # Regular .psql_history in /var/lib/postgresql (postgres user $HOME) is tolerated.
+            (v19 / ".psql_history").write_text("SELECT 1;\n", encoding="ascii")
+            r = self.inspect_dir(v19)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines(), ["versioned-root", "19", "docker"])
+
+            custom = base / "v18custom"
+            (custom / "18" / "app_cluster").mkdir(parents=True)
+            (custom / "18" / "app_cluster" / "PG_VERSION").write_text("18\n", encoding="ascii")
+            r = self.inspect_dir(custom)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines(), ["versioned-root", "18", "app_cluster"])
+
+    def test_hostile_or_ambiguous_volume_trees_are_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            outside = base / "outside"
+            outside.write_text("19\n", encoding="ascii")
+
+            sym_file = base / "sym_file"
+            sym_file.mkdir()
+            (sym_file / "PG_VERSION").symlink_to(outside)
+
+            sym_major = base / "sym_major"
+            sym_major.mkdir()
+            real_sub = base / "real_sub"
+            (real_sub / "docker").mkdir(parents=True)
+            (real_sub / "docker" / "PG_VERSION").write_text("19\n", encoding="ascii")
+            (sym_major / "19").symlink_to(real_sub)
+
+            fifo_dir = base / "fifo_dir"
+            fifo_dir.mkdir()
+            os.mkfifo(fifo_dir / "PG_VERSION")
+
+            oversized = base / "oversized"
+            oversized.mkdir()
+            (oversized / "PG_VERSION").write_text("1" * 20 + "\n", encoding="ascii")
+
+            bad_ver = base / "bad_ver"
+            bad_ver.mkdir()
+            (bad_ver / "PG_VERSION").write_text("19\r\n", encoding="ascii")
+
+            disagree = base / "disagree"
+            (disagree / "19" / "docker").mkdir(parents=True)
+            (disagree / "19" / "docker" / "PG_VERSION").write_text("18\n", encoding="ascii")
+
+            multi_major = base / "multi_major"
+            (multi_major / "18" / "docker").mkdir(parents=True)
+            (multi_major / "18" / "docker" / "PG_VERSION").write_text("18\n", encoding="ascii")
+            (multi_major / "19" / "docker").mkdir(parents=True)
+            (multi_major / "19" / "docker" / "PG_VERSION").write_text("19\n", encoding="ascii")
+
+            multi_sub = base / "multi_sub"
+            (multi_sub / "19" / "a").mkdir(parents=True)
+            (multi_sub / "19" / "a" / "PG_VERSION").write_text("19\n", encoding="ascii")
+            (multi_sub / "19" / "b").mkdir(parents=True)
+            (multi_sub / "19" / "b" / "PG_VERSION").write_text("19\n", encoding="ascii")
+
+            mixed = base / "mixed"
+            mixed.mkdir()
+            (mixed / "PG_VERSION").write_text("17\n", encoding="ascii")
+            (mixed / "19").mkdir()
+
+            sym_hist = base / "sym_hist"
+            (sym_hist / "19" / "docker").mkdir(parents=True)
+            (sym_hist / "19" / "docker" / "PG_VERSION").write_text("19\n", encoding="ascii")
+            (sym_hist / ".psql_history").symlink_to(outside)
+
+            fifo_hist = base / "fifo_hist"
+            (fifo_hist / "19" / "docker").mkdir(parents=True)
+            (fifo_hist / "19" / "docker" / "PG_VERSION").write_text("19\n", encoding="ascii")
+            os.mkfifo(fifo_hist / ".psql_history")
+
+            for case in (sym_file, sym_major, fifo_dir, oversized, bad_ver, disagree, multi_major, multi_sub, mixed, sym_hist, fifo_hist):
+                with self.subTest(case=case.name):
+                    r = self.inspect_dir(case)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertEqual(r.stdout, "")
 
 
 if __name__ == "__main__":

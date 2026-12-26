@@ -85,8 +85,8 @@ flowchart LR
   `~/.config/oc-sandbox/`, verified via `trusted_path` + ancestor walk + `O_NOFOLLOW` fd-only byte
   capture + size cap per [prd_i4a](prd_i4a.md), zero TOCTOU).
 - **Recursive Capability DAG with `api-agent`-style `[local]` Conditional Acquisition:**
-  - Services (`service@1`) declare `provides` (e.g., `cap:db.postgres@17.4`), `requires` (e.g.,
-    `cap:db.postgres@^17`), `cardinality` (`singleton` | `named-instance`), `image` (digest-pinned
+  - Services (`service@1`) declare `provides` (e.g., `cap:db.postgres@19.0`), `requires` (e.g.,
+    `cap:db.postgres@^19`), `cardinality` (`singleton` | `named-instance`), `image` (digest-pinned
     `@sha256:<64hex>`), `readiness_probe`, `endpoints[]`, `volumes[]` (named volumes, `tmpfs`, or
     digest-pinned RO image mounts ONLY — **never** arbitrary host bind-mount paths in mutable
     declarative specs), `secret_slots[]`, `env` (strictly filtered, see M8), `resources` (`memory`,
@@ -94,7 +94,7 @@ flowchart LR
     `"desktop-wayland"` and `"elevated-nested"` are incomparable).
   - **Active-root `[local]` pruning, remote endpoint validation & remote read-only by default:**
     A tool or bundle declaring a `[local]` service branch (e.g., `myapp/api` requiring
-    `cap:db.postgres@^17`) adds `myapp/api` as a root only when its remote endpoint binding
+    `cap:db.postgres@^19`) adds `myapp/api` as a root only when its remote endpoint binding
     (`API_ENDPOINT`) is blank. When a remote endpoint is bound, that `[local]` root edge is omitted:
     shared transitive dependencies (e.g., `builtin/postgres`) remain active if another active root
     still requires them, and are pruned if unreachable from all active roots. Externally bound
@@ -139,7 +139,7 @@ flowchart LR
       an exposed endpoint absent from the primary, or relaxes `requires_auth = true` to `false`.
     - `cardinality = "named-instance"` services (e.g., `pg-primary`, `pg-analytics`) declare an
       explicit `instance_port` (bound in the Plan IR) and consumers bind explicitly via
-      `{capability = "cap:db.postgres@^17", instance = "pg-analytics"}` so pod ports never collide
+      `{capability = "cap:db.postgres@^19", instance = "pg-analytics"}` so pod ports never collide
       and wiring is unambiguous.
     - Cycles, unsatisfied capabilities, incompatible version diamonds, duplicate pod ports, and
       silent overwrites fail closed at compile time unless resolved explicitly via

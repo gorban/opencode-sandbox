@@ -27,7 +27,7 @@ class OpenAILauncherTests(unittest.TestCase):
         (self.checkout / "oc_providers").mkdir()
         for name in (
             "oc-sandbox", "oc-openai.py",
-            "oc_providers/__init__.py", "oc_providers/contracts.py",
+            "oc_providers/__init__.py", "oc_providers/contracts.py", "oc_providers/signin_ui.py",
             "oc_openai/__init__.py", "oc_openai/cli.py",
             "oc_openai/profiles.py", "oc_openai/connection_state.py", "oc_openai/exposure.py",
         ):
@@ -132,7 +132,7 @@ class OpenAILauncherTests(unittest.TestCase):
         )
         result = self.launch("openai", "status", path=link)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("work (connected, active)", result.stdout)
+        self.assertIn("work (saved, not checked, active)", result.stdout)
         result = self.launch("openai", "select", "work", path=link)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Selected ChatGPT registration work", result.stdout)
