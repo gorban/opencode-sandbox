@@ -50,7 +50,7 @@ from oc_openai.shell_cleanup_owner import (
     _run_podman,
 )
 from oc_providers.catalog import ResolvedLaunchPlan, _preflight_default_catalog
-from oc_providers.config import load_provider_config_with_digest
+from oc_providers.config import load_managed_provider_config_with_digest
 from oc_providers.contracts import format_model_name
 
 
@@ -1600,6 +1600,7 @@ def _build_preflight_plan(provider_config, preflight_adapter, scoped_id: str, co
         initial_model=config.model,
         ui_mode=config.ui_mode,
         ui_source="cli",
+        launch=provider_config.launch,
     )
     admitted = _select_admitted_item(plan, scoped_id, config.model)
     return plan, admitted, hold_notes
@@ -1625,7 +1626,7 @@ def run_openai_shell_live(config: ShellLiveConfig) -> ShellLiveResult:
         role="relay", image_id=config.relay_image_id, built_images_path=built_images_path,
     )
 
-    provider_config, providers_cfg_digest = load_provider_config_with_digest(config_dir=config_dir)
+    provider_config, providers_cfg_digest = load_managed_provider_config_with_digest(config_dir=config_dir)
     if provider_config is None or providers_cfg_digest is None:
         raise ShellDriverError("providers.toml is required for configuration-first live OpenAI shell e2e")
     backend = make_backend()

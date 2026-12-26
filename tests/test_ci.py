@@ -1611,6 +1611,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', 'tests/worktree_state_regressions.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_opencode_supervisor.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_opencode_update.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_opencode_launch_smoke.py'),
             ('bash', 'tests/postgres-host.sh'),
             ('python3', '-B', 'tests/parallel-isolated-test.py'),
             ('python3', '-B', 'tests/parallel-isolated.py'),
