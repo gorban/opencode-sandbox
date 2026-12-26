@@ -206,6 +206,7 @@ class RemoteBundleTests(unittest.TestCase):
                 "oc_openai/managed/relay.py",
                 "oc_providers/contracts.py",
                 "oc_remote/templates.py",
+                "oc_remote/transfer.py",
                 "oc-opencode-run.py",
                 "oc-opencode-update.py",
             ):

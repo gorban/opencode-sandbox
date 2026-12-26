@@ -32,6 +32,7 @@ _REPO_MODULES = (
     "oc_openai/managed/relay.py",
     "oc_providers/contracts.py",
     "oc_remote/templates.py",
+    "oc_remote/transfer.py",
 )
 _OPTIONAL_WORKER = "oc_remote/worker.py"
 _PACKAGE_INITS = (

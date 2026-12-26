@@ -9,7 +9,10 @@ import contextlib
 import ctypes
 from dataclasses import dataclass, field
 import fcntl
+import gzip
 import hashlib
+import importlib
+import io
 import json
 import os
 from pathlib import Path
@@ -22,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 import uuid
 
 
@@ -39,6 +43,10 @@ _RELAY_PORT_MAX = 8416
 _MAX_SLOTS = 16
 _MAX_TTL_SECONDS = 28_800
 _MAX_RPC_LINE_BYTES = 1_048_576
+_MAX_TRANSFER_BYTES = 256 * 1024 * 1024
+_MAX_PUSH_WIRE_BYTES = _MAX_TRANSFER_BYTES + 8 * 1024 * 1024
+_MAX_PULL_PATCH_WIRE_BYTES = 32 * 1024 * 1024 + 4 * 1024 * 1024 + 128
+_MAX_PODMAN_STDERR_BYTES = 4096
 _MAX_SECCOMP_BYTES = 2_097_152
 _MAX_RUNTIME_ROOT_BYTES = 45
 _MAX_REMOTE_SOCK_BYTES = 95
@@ -52,6 +60,8 @@ _AGENT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _SECCOMP_DEFAULT_PATH = Path("/usr/share/containers/seccomp.json")
 _DEFAULT_TMP_ROOT = Path("/", "tmp")
 _WORK_ROOT_NAME = "oc-sandbox-remote-work"
+_SECCOMP_FILENAME = "seccomp.json"
+_ACTIVE_JSON_NAME = "active.json"
 _SECCOMP_TOP_KEYS = frozenset({"archMap", "defaultAction", "defaultErrno", "defaultErrnoRet", "syscalls"})
 _SECCOMP_RULE_KEYS = frozenset({"names", "action", "args", "comment", "includes", "excludes", "errnoRet", "errno"})
 _BLOCKED_SYSCALLS = (
@@ -86,10 +96,15 @@ _ERR_PODMAN_BIN = "invalid_podman_bin"
 class WorkerError(RuntimeError):
     """Structured error returned over the workstation <-> worker JSON-lines channel."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, fatal: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.message = sanitize_ascii(message)
+        self.fatal = fatal
+
+
+def _load_transfer_module() -> Any:
+    return importlib.import_module("oc_remote.transfer")
 
 
 def sanitize_ascii(text: str, *, max_len: int = 240) -> str:
@@ -618,6 +633,90 @@ def _default_podman_run(podman_bin: str, args: Sequence[str], timeout_s: float =
     return proc.stdout
 
 
+def _read_podman_stdout(out_fd: int, out: bytearray, max_bytes: int) -> bool:
+    chunk = os.read(out_fd, min(65_536, max_bytes - len(out) + 1))
+    if not chunk:
+        return False
+    out.extend(chunk)
+    if len(out) > max_bytes:
+        raise WorkerError("podman_output_too_large", "Podman transfer output exceeds byte limit")
+    return True
+
+
+def _read_podman_stderr(err_fd: int, err: bytearray) -> bool:
+    chunk = os.read(err_fd, 65_536)
+    if not chunk:
+        return False
+    if len(err) < _MAX_PODMAN_STDERR_BYTES:
+        err.extend(chunk[: _MAX_PODMAN_STDERR_BYTES - len(err)])
+    return True
+
+
+def _drain_pipe_fds(
+    out_fd: int,
+    err_fd: int,
+    *,
+    deadline: float,
+    max_bytes: int,
+) -> tuple[bytes, bytes]:
+    out = bytearray()
+    err = bytearray()
+    open_fds = [out_fd, err_fd]
+    while open_fds:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise WorkerError("podman_timeout", "Podman transfer container timed out")
+        ready, _, _ = select.select(open_fds, [], [], min(0.05, rem))
+        if out_fd in ready and not _read_podman_stdout(out_fd, out, max_bytes):
+            open_fds.remove(out_fd)
+        if err_fd in ready and not _read_podman_stderr(err_fd, err):
+            open_fds.remove(err_fd)
+    return bytes(out), bytes(err)
+
+
+def _default_podman_run_bytes(
+    podman_bin: str,
+    args: Sequence[str],
+    *,
+    timeout_s: float = 35.0,
+    max_bytes: int = _MAX_PUSH_WIRE_BYTES,
+) -> bytes:
+    checked_bin = _validate_podman_bin(podman_bin)
+    try:
+        proc = subprocess.Popen(
+            [checked_bin, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_sanitized_podman_env(),
+        )
+    except OSError as exc:
+        raise WorkerError("podman_exec_failed", "Failed to execute podman") from exc
+    deadline = time.monotonic() + timeout_s
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        out_bytes, err_bytes = _drain_pipe_fds(
+            proc.stdout.fileno(),
+            proc.stderr.fileno(),
+            deadline=deadline,
+            max_bytes=max_bytes,
+        )
+        rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc.wait(timeout=2.0)
+        raise
+    finally:
+        proc.stdout.close()  # type: ignore[union-attr]
+        proc.stderr.close()  # type: ignore[union-attr]
+    if rc != 0:
+        msg = err_bytes.decode("utf-8", errors="replace").strip() or f"podman exited {rc}"
+        raise WorkerError("podman_error", msg)
+    return out_bytes
+
+
 def _default_read_xattr(path: Path) -> str:
     return os.getxattr(path, "security.selinux", follow_symlinks=False).rstrip(b"\0").decode("ascii")
 
@@ -671,7 +770,7 @@ def lookup_active_workspace(work_root: Path, instance: str) -> dict[str, str] | 
         except WorkerError:
             return None
         try:
-            raw = _read_bounded_regular_file(inst_fd, "active.json", 16_384)
+            raw = _read_bounded_regular_file(inst_fd, _ACTIVE_JSON_NAME, 16_384)
         finally:
             os.close(inst_fd)
     finally:
@@ -846,6 +945,10 @@ class RemoteSessionSupervisor:
     ssh_in_dir: Path | None = None
     seccomp_path: Path | None = None
     workspace_dir: Path | None = None
+    workspace_reused: bool = False
+    workspace_pushed: bool = False
+    previous_active_json: bytes | None = None
+    agent_create_attempted: bool = False
     agent_container_id: str = ""
     slots: list[_SlotRuntime] = field(default_factory=list)
     relays_inspected: bool = False
@@ -904,11 +1007,13 @@ class RemoteSessionSupervisor:
         agent_mcs, relay_mcs = levels[0], levels[1:]
 
         checked_work = _ensure_work_root(self.work_root)
-        inst_parent = _ensure_private_chain(checked_work, (instance,))
-        ws_dir = _ensure_private_chain(inst_parent, (f"ws-{uuid.uuid4().hex[:12]}",))
+        push_ws = params.get("push_workspace") is True
+        inst_parent, ws_dir, ws_reused, prev_active = _prepare_instance_workspace(
+            checked_work, instance, push_workspace=push_ws,
+        )
         # Store seccomp.json alongside active.json (never mounted into the agent) so post-disconnect
         # throwaway containers (pull-patch / pull-files) remain usable after session_dir cleanup.
-        seccomp_path = inst_parent / "seccomp.json"
+        seccomp_path = inst_parent / _SECCOMP_FILENAME
         seccomp_sha256 = self.seccomp_builder(seccomp_path)
 
         pod_name = f"oc-remote-{instance}-{sid12}"
@@ -929,7 +1034,7 @@ class RemoteSessionSupervisor:
             },
             sort_keys=True,
         ).encode("utf-8")
-        _atomic_write_bytes(inst_parent / "active.json", meta, mode=0o600)
+        _atomic_write_bytes(inst_parent / _ACTIVE_JSON_NAME, meta, mode=0o600)
 
         self.session_id = session_id
         self.sid12 = str(sid12)
@@ -946,12 +1051,15 @@ class RemoteSessionSupervisor:
         self.ssh_in_dir = ssh_in_dir
         self.seccomp_path = seccomp_path
         self.workspace_dir = ws_dir
+        self.workspace_reused = ws_reused
+        self.previous_active_json = prev_active
         return {
             "pod_id": pod_id,
             "seccomp_path": str(seccomp_path),
             "seccomp_sha256": seccomp_sha256,
             "runtime_root": str(rt_root),
             "workspace_dir": str(ws_dir),
+            "workspace_reused": ws_reused,
             "agent_mcs_level": agent_mcs,
             "relay_mcs_levels": list(relay_mcs),
             "remote_ssh_in_socks": remote_ssh_in_socks,
@@ -1170,6 +1278,7 @@ class RemoteSessionSupervisor:
         cfg_file = agent_cfg_dir / "opencode.json"
         _atomic_write_bytes(cfg_file, json.dumps(opencode_json, sort_keys=True).encode("utf-8"), mode=0o400)
 
+        self.agent_create_attempted = True
         cid = self._pm(
             "create", "-it", "--pull=never", "--name", f"{self.pod_name}-agent", "--pod", self.pod_id,
             _LABEL_OPT, _LABEL_SANDBOX, _LABEL_OPT, _LABEL_REMOTE,
@@ -1231,9 +1340,81 @@ class RemoteSessionSupervisor:
         if self.session_dir is not None:
             with contextlib.suppress(OSError, WorkerError):
                 _safe_rmtree_child(self.session_dir.parent, self.session_dir.name)
-        if purge_workspace and self.instance:
-            with contextlib.suppress(OSError, WorkerError):
-                _safe_rmtree_child(self.work_root, self.instance)
+        if self.workspace_reused and not self.agent_container_id:
+            self._reconcile_reused_active_json()
+        elif purge_workspace:
+            self._rollback_session_workspace()
+
+    def _live_label_matches_mcs(self, ws_dir: Path, mcs_level: str) -> bool:
+        transfer_mod = _load_transfer_module()
+        try:
+            live_label = self.read_xattr(ws_dir)
+            transfer_mod.verify_workspace_selinux_label(live_label, mcs_level)
+        except (transfer_mod.TransferError, OSError):
+            return False
+        return True
+
+    def _reconcile_reused_active_json(self) -> None:
+        if self.previous_active_json is None or self.workspace_dir is None or not self.instance:
+            return
+        if self.agent_create_attempted and self._live_label_matches_mcs(self.workspace_dir, self.agent_mcs_level):
+            return
+        inst_parent = self.work_root / self.instance
+        with contextlib.suppress(OSError, WorkerError):
+            _restore_active_json(inst_parent, self.previous_active_json)
+
+    def _rollback_session_workspace(self) -> None:
+        if self.workspace_reused or self.workspace_dir is None or not self.instance:
+            return
+        inst_parent = self.work_root / self.instance
+        if self.workspace_dir.parent != inst_parent or not _WS_CHILD_RE.fullmatch(self.workspace_dir.name):
+            return
+        with contextlib.suppress(OSError, WorkerError):
+            _safe_rmtree_child(inst_parent, self.workspace_dir.name)
+        with contextlib.suppress(OSError, WorkerError):
+            _restore_active_json(inst_parent, self.previous_active_json)
+
+    def _push_workspace_phase_refusal(self) -> str | None:
+        if not self.session_id or self.workspace_dir is None or self.retired:
+            return "Session not prepared for workspace push"
+        if self.workspace_reused:
+            return "Workspace push refused on reused workspace"
+        if self.agent_container_id:
+            return "Workspace push refused after agent creation"
+        if self.workspace_pushed:
+            return "Workspace already pushed for session"
+        return None
+
+    def op_push_workspace(self, params: Mapping[str, object], tar_stream: "_FixedLengthRpcStream") -> dict[str, object]:
+        raw_len = params.get("tar_bytes")
+        if type(raw_len) is not int or not (1 <= raw_len <= _MAX_PUSH_WIRE_BYTES):
+            self.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+            raise WorkerError(
+                "invalid_tar_bytes",
+                "tar_bytes must be a positive integer within transfer limit",
+                fatal=True,
+            )
+        refusal_msg = self._push_workspace_phase_refusal()
+        if refusal_msg is not None:
+            try:
+                tar_stream.drain_remaining()
+            except (WorkerError, OSError) as exc:
+                self.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+                raise WorkerError("workspace_push_desync", str(exc), fatal=True) from exc
+            raise WorkerError(_ERR_INVALID_PHASE, refusal_msg)
+        transfer_mod = _load_transfer_module()
+        try:
+            summary = transfer_mod.extract_into_prepared_workspace(tar_stream, workspace_dir=self.workspace_dir)
+            tar_stream.drain_remaining()
+        except (transfer_mod.TransferError, WorkerError, OSError) as exc:
+            self.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
+            raise WorkerError("workspace_push_failed", str(exc), fatal=True) from exc
+        self.workspace_pushed = True
+        return {
+            "workspace_dir": str(self.workspace_dir),
+            "file_count": summary.file_count,
+            "total_bytes": summary.total_bytes,
+        }
 
     def op_retire(self, params: Mapping[str, object]) -> dict[str, object]:
         purge = bool(params.get("purge_workspace", False))
@@ -1317,6 +1498,76 @@ def _next_rpc_line(
     return in_stream.readline(_MAX_RPC_LINE_BYTES + 1)  # type: ignore[attr-defined]
 
 
+class _FixedLengthRpcStream(io.RawIOBase):
+    """Exact-length binary reader over serve-session stdin with deadline enforcement."""
+
+    def __init__(
+        self,
+        in_stream: object,
+        fd: int | None,
+        total_bytes: int,
+        *,
+        deadline: float | None,
+        monotonic: Callable[[], float],
+    ) -> None:
+        self._in_stream = in_stream
+        self._fd = fd
+        self._remaining = total_bytes
+        self._deadline = deadline
+        self._monotonic = monotonic
+
+    def readable(self) -> bool:
+        return True
+
+    def _read_some(self, n: int) -> bytes:
+        if self._fd is not None:
+            while True:
+                timeout = _poll_fd_timeout(self._deadline, self._monotonic)
+                if timeout is None:
+                    raise WorkerError("workspace_push_timeout", "Timed out reading workspace tar stream")
+                ready, _, _ = select.select([self._fd], [], [], timeout)
+                if ready:
+                    return os.read(self._fd, n)
+        if self._deadline is not None and self._monotonic() >= self._deadline:
+            raise WorkerError("workspace_push_timeout", "Timed out reading workspace tar stream")
+        return self._in_stream.read(n)  # type: ignore[attr-defined]
+
+    def read(self, size: int = -1) -> bytes:
+        if self._remaining <= 0:
+            return b""
+        want = 65_536 if size is None or size < 0 else min(size, 65_536)
+        chunk = self._read_some(min(want, self._remaining))
+        if not chunk:
+            raise WorkerError("workspace_push_truncated", "Unexpected EOF reading workspace tar stream")
+        self._remaining -= len(chunk)
+        return chunk
+
+    def drain_remaining(self) -> None:
+        while self._remaining > 0:
+            self.read(min(65_536, self._remaining))
+
+
+def _dispatch_rpc_op(
+    supervisor: RemoteSessionSupervisor,
+    handlers: Mapping[str, Callable[[Mapping[str, object]], dict[str, object]]],
+    op: str,
+    params: Mapping[str, object],
+    *,
+    in_stream: object,
+    fd: int | None,
+    deadline: float | None,
+    monotonic: Callable[[], float],
+) -> dict[str, object]:
+    if op == "push-workspace":
+        raw_len = params.get("tar_bytes")
+        stream_len = raw_len if type(raw_len) is int and 1 <= raw_len <= _MAX_PUSH_WIRE_BYTES else 0
+        stream = _FixedLengthRpcStream(in_stream, fd, stream_len, deadline=deadline, monotonic=monotonic)
+        return supervisor.op_push_workspace(params, stream)
+    handler = handlers.get(op)
+    _require(handler is not None, "unknown_op", f"Unknown RPC op: {op}")
+    return handler(params)  # type: ignore[misc]
+
+
 def serve_session_loop(
     supervisor: RemoteSessionSupervisor,
     in_stream: object,
@@ -1343,9 +1594,10 @@ def serve_session_loop(
             req_id = 0
             try:
                 req_id, op, params = _parse_rpc_request(raw_line)
-                handler = handlers.get(op)
-                _require(handler is not None, "unknown_op", f"Unknown RPC op: {op}")
-                result = handler(params)
+                result = _dispatch_rpc_op(
+                    supervisor, handlers, op, params,
+                    in_stream=in_stream, fd=fd, deadline=deadline, monotonic=monotonic,
+                )
                 if op == "prepare-session" and supervisor.ttl_seconds > 0:
                     deadline = monotonic() + supervisor.ttl_seconds
                 _write_rpc_reply(out_stream, {"v": 1, "id": req_id, "ok": True, "result": result})
@@ -1356,9 +1608,70 @@ def serve_session_loop(
                     out_stream,
                     {"v": 1, "id": req_id, "ok": False, "error": {"code": exc.code, "message": exc.message}},
                 )
+                if exc.fatal or supervisor.retired:
+                    break
     finally:
         # On unexpected stdin EOF/drop or TTL expiry: revoke grants & stop relays immediately.
         supervisor.revoke_relays_fail_closed(remove_pod=False)
+
+
+def _read_active_json_bytes(inst_parent: Path) -> bytes | None:
+    inst_fd = _open_private_dir_fd(inst_parent)
+    try:
+        return _read_bounded_regular_file(inst_fd, _ACTIVE_JSON_NAME, 16_384)
+    finally:
+        os.close(inst_fd)
+
+
+def _prepare_instance_workspace(
+    checked_work: Path,
+    instance: str,
+    *,
+    push_workspace: bool,
+) -> tuple[Path, Path, bool, bytes | None]:
+    inst_parent = _ensure_private_chain(checked_work, (instance,))
+    prev_active = _read_active_json_bytes(inst_parent)
+    if not push_workspace:
+        prev_meta = lookup_active_workspace(checked_work, instance)
+        prev_ws = (prev_meta or {}).get("workspace_dir", "")
+        if _is_valid_workspace_child(checked_work, instance, prev_ws):
+            return inst_parent, Path(prev_ws), True, prev_active
+    ws_dir = _ensure_private_chain(inst_parent, (f"ws-{uuid.uuid4().hex[:12]}",))
+    return inst_parent, ws_dir, False, prev_active
+
+
+def _restore_active_json(inst_parent: Path, previous_active_json: bytes | None) -> None:
+    if previous_active_json is not None:
+        _atomic_write_bytes(inst_parent / _ACTIVE_JSON_NAME, previous_active_json, mode=0o600)
+        return
+    inst_fd = _open_private_dir_fd(inst_parent)
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(_ACTIVE_JSON_NAME, dir_fd=inst_fd)
+    finally:
+        os.close(inst_fd)
+
+
+def _count_instance_workspaces(root: Path, instance: str) -> int:
+    try:
+        rfd = _open_private_dir_fd(root)
+    except WorkerError:
+        return 0
+    try:
+        try:
+            ifd = _open_private_dir_fd(instance, parent_fd=rfd)
+        except WorkerError:
+            return 0
+        try:
+            with os.scandir(ifd) as entries:
+                return sum(
+                    1 for entry in entries
+                    if _WS_CHILD_RE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)
+                )
+        finally:
+            os.close(ifd)
+    finally:
+        os.close(rfd)
 
 
 def _merge_stopped_workspaces(root: Path, by_instance: dict[str, dict[str, object]]) -> None:
@@ -1382,6 +1695,7 @@ def _merge_stopped_workspaces(root: Path, by_instance: dict[str, dict[str, objec
             "state": "stopped",
             "workspace_present": ws_valid,
             "workspace_dir": ws_dir if ws_valid else "",
+            "workspace_count": _count_instance_workspaces(root, name),
             "agent_mcs_level": meta.get("agent_mcs_level", ""),
         }
 
@@ -1415,6 +1729,7 @@ def cmd_list_instances(
             "state": str(entry.get("Status", "unknown")).lower(),
             "workspace_present": ws_valid,
             "workspace_dir": ws_dir if ws_valid else "",
+            "workspace_count": _count_instance_workspaces(root, inst),
             "agent_mcs_level": (meta or {}).get("agent_mcs_level") or labels.get("oc.agent_mcs", ""),
         }
     _merge_stopped_workspaces(root, by_instance)
@@ -1525,9 +1840,134 @@ def run_attach_entry(
     exec_fn(argv[0], argv, _sanitized_attach_env())
 
 
+def _verify_seccomp_file(root: Path, instance: str, seccomp_path: str) -> str:
+    expected = str(root / instance / _SECCOMP_FILENAME)
+    _require(seccomp_path == expected, _ERR_SECCOMP_INVALID, "Workspace seccomp_path does not match instance record")
+    root_fd = _open_private_dir_fd(root)
+    try:
+        inst_fd = _open_private_dir_fd(instance, parent_fd=root_fd)
+        try:
+            raw = _read_bounded_regular_file(inst_fd, _SECCOMP_FILENAME, _MAX_SECCOMP_BYTES)
+        finally:
+            os.close(inst_fd)
+    finally:
+        os.close(root_fd)
+    _require(raw is not None, _ERR_SECCOMP_INVALID, "Recorded seccomp.json is missing or unsafe")
+    return seccomp_path
+
+
+def _resolve_pull_workspace_meta(
+    work_root: Path,
+    instance: str,
+    *,
+    read_xattr: Callable[[Path], str] | None = None,
+) -> tuple[Path, str, str, str, str]:
+    meta = lookup_active_workspace(work_root, instance)
+    _require(meta is not None, "workspace_not_found", f"No active workspace metadata for instance '{instance}'")
+    ws_dir_str = meta.get("workspace_dir", "")  # type: ignore[union-attr]
+    _require(_is_valid_workspace_child(work_root, instance, ws_dir_str), "workspace_invalid", "Invalid workspace_dir")
+    agent_mcs = meta.get("agent_mcs_level", "")  # type: ignore[union-attr]
+    agent_image_id = meta.get("agent_image_id", "")  # type: ignore[union-attr]
+    seccomp_path = _verify_seccomp_file(work_root, instance, meta.get("seccomp_path", ""))  # type: ignore[union-attr]
+    ws_path = Path(ws_dir_str)
+    transfer_mod = _load_transfer_module()
+    try:
+        ws_label = transfer_mod.read_workspace_selinux_label(ws_path) if read_xattr is None else read_xattr(ws_path)
+        transfer_mod.verify_workspace_selinux_label(ws_label, agent_mcs)
+    except (transfer_mod.TransferError, OSError) as exc:
+        raise WorkerError("workspace_label_mismatch", str(exc)) from exc
+    return ws_path, agent_image_id, agent_mcs, seccomp_path, ws_label
+
+
+def _write_stream_bytes(out_stream: object, data: bytes) -> None:
+    out_stream.write(data)  # type: ignore[attr-defined]
+    out_stream.flush()  # type: ignore[attr-defined]
+
+
+def cmd_pull_patch(
+    payload: Mapping[str, object],
+    *,
+    podman_bin: str = _DEFAULT_PODMAN_BIN,
+    work_root: Path | None = None,
+    podman_run: Callable[[str, Sequence[str]], str] = _default_podman_run,
+    podman_run_bytes: Callable[..., bytes] = _default_podman_run_bytes,
+    read_xattr: Callable[[Path], str] | None = None,
+    out_stream: object | None = None,
+) -> dict[str, object]:
+    """Run hardened throwaway :ro container git diff + untracked status from active.json."""
+    del podman_run
+    inst = validate_instance_name(payload.get("instance"))
+    root = (Path.home() / _WORK_ROOT_NAME) if work_root is None else work_root
+    ws_path, img_id, mcs, seccomp, ws_label = _resolve_pull_workspace_meta(root, inst, read_xattr=read_xattr)
+    transfer_mod = _load_transfer_module()
+    nonce = transfer_mod.new_pull_patch_nonce()
+    try:
+        argv = transfer_mod.build_pull_patch_container_argv(
+            podman_bin=podman_bin,
+            agent_image_id=img_id,
+            seccomp_path=seccomp,
+            agent_mcs_level=mcs,
+            workspace_dir=ws_path,
+            workspace_label=ws_label,
+            sentinel_nonce=nonce,
+        )
+    except transfer_mod.TransferError as exc:
+        raise WorkerError("pull_patch_refused", str(exc)) from exc
+    raw = podman_run_bytes(argv[0], argv[1:], timeout_s=35.0, max_bytes=_MAX_PULL_PATCH_WIRE_BYTES)
+    try:
+        patch_bytes, untracked_bytes = transfer_mod.split_pull_patch_output(raw, sentinel_nonce=nonce)
+        framed = transfer_mod.encode_pull_patch_frame(patch_bytes, untracked_bytes)
+    except transfer_mod.TransferError as exc:
+        raise WorkerError("pull_patch_invalid", str(exc)) from exc
+    _write_stream_bytes(sys.stdout.buffer if out_stream is None else out_stream, framed)
+    return {
+        "instance": inst,
+        "streamed": True,
+        "patch_bytes": len(patch_bytes),
+        "untracked_bytes": len(untracked_bytes),
+    }
+
+
+def cmd_pull_files(
+    payload: Mapping[str, object],
+    *,
+    podman_bin: str = _DEFAULT_PODMAN_BIN,
+    work_root: Path | None = None,
+    podman_run: Callable[[str, Sequence[str]], str] = _default_podman_run,
+    podman_run_bytes: Callable[..., bytes] = _default_podman_run_bytes,
+    read_xattr: Callable[[Path], str] | None = None,
+    out_stream: object | None = None,
+) -> dict[str, object]:
+    """Run hardened throwaway :ro container tar packer (no .git) from active.json."""
+    del podman_run
+    inst = validate_instance_name(payload.get("instance"))
+    compress = payload.get("compress") is True
+    root = (Path.home() / _WORK_ROOT_NAME) if work_root is None else work_root
+    ws_path, img_id, mcs, seccomp, ws_label = _resolve_pull_workspace_meta(root, inst, read_xattr=read_xattr)
+    transfer_mod = _load_transfer_module()
+    try:
+        argv = transfer_mod.build_pull_files_container_argv(
+            podman_bin=podman_bin,
+            agent_image_id=img_id,
+            seccomp_path=seccomp,
+            agent_mcs_level=mcs,
+            workspace_dir=ws_path,
+            workspace_label=ws_label,
+        )
+    except transfer_mod.TransferError as exc:
+        raise WorkerError("pull_files_refused", str(exc)) from exc
+    raw_tar = podman_run_bytes(argv[0], argv[1:], timeout_s=65.0, max_bytes=_MAX_PUSH_WIRE_BYTES)
+    out_bytes = gzip.compress(raw_tar, mtime=0) if compress else raw_tar
+    _require(len(out_bytes) <= transfer_mod.MAX_TRANSFER_BYTES, "pull_files_too_large", "Pulled archive exceeds byte cap")
+    _write_stream_bytes(sys.stdout.buffer if out_stream is None else out_stream, out_bytes)
+    return {"instance": inst, "streamed": True, "compressed": compress, "byte_size": len(out_bytes)}
+
+
 WORKER_COMMANDS: dict[str, Callable[..., dict[str, object]]] = {
     "list-instances": cmd_list_instances,
     "delete-instance": cmd_delete_instance,
+    "pull-patch": cmd_pull_patch,
+    "pull-files": cmd_pull_files,
 }
 
 
@@ -1538,10 +1978,23 @@ def dispatch_worker_command(
     podman_bin: str = _DEFAULT_PODMAN_BIN,
     work_root: Path | None = None,
     podman_run: Callable[[str, Sequence[str]], str] = _default_podman_run,
+    podman_run_bytes: Callable[..., bytes] = _default_podman_run_bytes,
+    read_xattr: Callable[[Path], str] | None = None,
+    out_stream: object | None = None,
 ) -> dict[str, object]:
     """Dispatch a one-shot remote worker command via WORKER_COMMANDS."""
     handler = WORKER_COMMANDS.get(command)
     _require(handler is not None, "unknown_command", f"Unknown worker command: {command}")
+    if command in ("pull-patch", "pull-files"):
+        return handler(  # type: ignore[misc]
+            payload,
+            podman_bin=podman_bin,
+            work_root=work_root,
+            podman_run=podman_run,
+            podman_run_bytes=podman_run_bytes,
+            read_xattr=read_xattr,
+            out_stream=out_stream,
+        )
     return handler(payload, podman_bin=podman_bin, work_root=work_root, podman_run=podman_run)  # type: ignore[misc]
 
 
@@ -1576,6 +2029,8 @@ def run_command(
     podman_bin: str | None = None,
     work_root: Path | None = None,
     podman_run: Callable[[str, Sequence[str]], str] = _default_podman_run,
+    podman_run_bytes: Callable[..., bytes] = _default_podman_run_bytes,
+    read_xattr: Callable[[Path], str] | None = None,
 ) -> int:
     """Unified remote bootstrap router invoked by the stdin bootstrap loader."""
     del bundle_dir
@@ -1602,6 +2057,9 @@ def run_command(
             podman_bin=resolved_bin,
             work_root=work_root,
             podman_run=podman_run,
+            podman_run_bytes=podman_run_bytes,
+            read_xattr=read_xattr,
+            out_stream=out,
         )
     except WorkerError as exc:
         err_reply = {
@@ -1611,8 +2069,9 @@ def run_command(
         out.write((json.dumps(err_reply, sort_keys=True) + "\n").encode("utf-8"))  # type: ignore[attr-defined]
         out.flush()  # type: ignore[attr-defined]
         return 1
-    out.write((json.dumps(result, sort_keys=True) + "\n").encode("utf-8"))  # type: ignore[attr-defined]
-    out.flush()  # type: ignore[attr-defined]
+    if result.get("streamed") is not True:
+        out.write((json.dumps(result, sort_keys=True) + "\n").encode("utf-8"))  # type: ignore[attr-defined]
+        out.flush()  # type: ignore[attr-defined]
     return 0
 
 

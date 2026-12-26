@@ -1173,9 +1173,14 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         )
         sup_err.instance = "gone"
         sup_err.pod_id = _POD_ID
-        (self.work_root / "gone").mkdir(mode=0o700)
+        gone_inst = self.work_root / "gone"
+        gone_inst.mkdir(mode=0o700)
+        ws_gone = gone_inst / "ws-111122223333"
+        ws_gone.mkdir(mode=0o700)
+        sup_err.workspace_dir = ws_gone
         sup_err.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
-        self.assertFalse((self.work_root / "gone").exists())
+        self.assertFalse(ws_gone.exists())
+        self.assertTrue(gone_inst.is_dir())
 
 
 if __name__ == "__main__":
