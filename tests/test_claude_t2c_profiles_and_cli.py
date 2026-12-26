@@ -6,6 +6,7 @@ Zero live Claude logins, zero real credentials, zero host probes while the live 
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import io
 import json
@@ -2750,21 +2751,28 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
                 patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
             ):
-                # 1. Single sparse file just below 1 GiB (1 GiB - 4096) passes real cli_entry connect
+                # 1. Every limit is exactly 1 GiB. An accepted file is copied in full, so the accepted case runs
+                #    with limits of 4 MiB: a file 4096 bytes below them passes the real cli_entry connect.
+                small = 4 * 1024 * 1024
+                limited = [(m, n) for m in (t2c_profiles, t2c_pin) for n in ("_MAX_FILE_BYTES", "_MAX_TREE_BYTES")]
+                self.assertEqual([getattr(m, n) for m, n in limited], [one_gib] * 4)
                 (base / "ok_src").mkdir(mode=0o700)
                 inst_ok = _make_fake_install(base / "ok_src")
                 near_limit = inst_ok / "payload.bin"
                 with open(near_limit, "wb") as fh:
-                    os.ftruncate(fh.fileno(), one_gib - 4096)
+                    os.ftruncate(fh.fileno(), small - 4096)
                 near_limit.chmod(0o600)
                 out_ok, err_ok = io.StringIO(), io.StringIO()
-                rc_ok = cli_entry.run(
-                    ["local", "connect", "near1g", "--install-root", str(inst_ok)],
-                    stdout=out_ok, stderr=err_ok,
-                    manager_factory=lambda: mgr,
-                    auth_runner=_fake_auth,
-                    allow_closed_live_route_for_testing=True,
-                )
+                with contextlib.ExitStack() as lowered:
+                    for module, name in limited:
+                        lowered.enter_context(patch.object(module, name, small))
+                    rc_ok = cli_entry.run(
+                        ["local", "connect", "near1g", "--install-root", str(inst_ok)],
+                        stdout=out_ok, stderr=err_ok,
+                        manager_factory=lambda: mgr,
+                        auth_runner=_fake_auth,
+                        allow_closed_live_route_for_testing=True,
+                    )
                 self.assertEqual(rc_ok, 0, err_ok.getvalue())
                 self.assertIn("Claude profile 'near1g' connected", out_ok.getvalue())
                 near_limit.unlink()
@@ -2790,13 +2798,14 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertIn("1 GiB", err_big.getvalue())
                 over_file.unlink()
 
-                # 3. Two 600 MiB sparse files fail whole-tree 1 GiB cap with total size & limit
+                # 3. A small file and a sparse one of exactly 1 GiB fail the whole-tree cap with total size & limit,
+                #    before the large one is copied
                 (base / "tree_src").mkdir(mode=0o700)
                 inst_tree = _make_fake_install(base / "tree_src")
-                for idx in range(2):
+                for idx, size in enumerate((8192, one_gib)):
                     pf = inst_tree / f"chunk{idx}.bin"
                     with open(pf, "wb") as fh:
-                        os.ftruncate(fh.fileno(), 600 * 1024 * 1024)
+                        os.ftruncate(fh.fileno(), size)
                     pf.chmod(0o600)
                 out_tree, err_tree = io.StringIO(), io.StringIO()
                 rc_tree = cli_entry.run(
@@ -2809,6 +2818,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertEqual(rc_tree, 1)
                 self.assertIn("1 GiB", err_tree.getvalue())
                 self.assertIn(str(one_gib), err_tree.getvalue())
+                self.assertIn(str(one_gib + 8192), err_tree.getvalue())
 
 
 

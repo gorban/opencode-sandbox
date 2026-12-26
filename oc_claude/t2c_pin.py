@@ -5,6 +5,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 import hmac
+import json
 import os
 from pathlib import Path
 import re
@@ -45,6 +46,10 @@ _MSG_PIN = "binary_pin"
 _DIR_HOST = "host"
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_EXEC_PROBE_FLAG = "--exec-probe"
+_PROBE_STDIN_FD = 0
+_MAX_PROBE_REQUEST = 32 * 1024
+_PROBE_REQUEST_TIMEOUT_S = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,6 +444,41 @@ def _harden_probe_child() -> None:
     os.umask(0o077)
 
 
+def _encode_probe_request(bpf_bytes: bytes, bwrap_argv: Sequence[str]) -> bytes:
+    return json.dumps({"argv": list(bwrap_argv), "seccomp": bpf_bytes.hex()}, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _decode_probe_request(raw: bytes) -> tuple[bytes, list[str]]:
+    """Return (seccomp program, bwrap argv); accept only the exact form that _encode_probe_request() writes."""
+    try:
+        if len(raw) > _MAX_PROBE_REQUEST:
+            raise ValueError("probe request is too long")
+        request = json.loads(raw)
+        bpf_bytes, argv = bytes.fromhex(request["seccomp"]), request["argv"]
+        if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+            raise ValueError("probe argv is not a list of strings")
+        if argv[0] != HOST_BWRAP_PATH or _encode_probe_request(bpf_bytes, argv) != raw:
+            raise ValueError("probe request is not canonical")
+    except (ValueError, TypeError, LookupError, RecursionError):
+        raise T2cRefusal("claude_version_probe_failed", direction=_DIR_HOST, message_type=_MSG_PIN, field="claude_version", refusal_class="upstream") from None
+    return bpf_bytes, argv
+
+
+def _filled_probe_pipe(request: bytes) -> int:
+    """Return the read end of a pipe that already holds the whole request; never wait for a reader."""
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(write_fd, False)
+        if len(request) > _MAX_PROBE_REQUEST or os.write(write_fd, request) != len(request):
+            raise OSError("probe request does not fit into a pipe")
+    except OSError:
+        os.close(read_fd)
+        raise
+    finally:
+        os.close(write_fd)
+    return read_fd
+
+
 def _run_bounded_probe_cmd(
     cmd: Sequence[str],
     *,
@@ -446,11 +486,12 @@ def _run_bounded_probe_cmd(
     timeout_s: float,
     pass_fds: tuple[int, ...] = (),
     harden_child: bool = False,
+    stdin: int = subprocess.DEVNULL,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run version probe reading at most _MAX_VERSION_PROBE_STDOUT + 1 bytes (never unbounded RAM)."""
     proc = subprocess.Popen(
         list(cmd),
-        stdin=subprocess.DEVNULL,
+        stdin=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=dict(env),
@@ -485,19 +526,20 @@ def _exec_version_probe_on_host(
     *,
     execve_fn: Callable[[str, Sequence[str], Mapping[str, str]], None] | None = None,
 ) -> None:
-    """Real-host entrypoint: verify /usr/bin/bwrap (UID 0 only), disable core dumps, seal seccomp memfd, execve."""
-    if len(argv) < 3 or argv[0] != "--exec-probe" or argv[2] != HOST_BWRAP_PATH:
+    """Real-host entrypoint: read the request from stdin, verify /usr/bin/bwrap (UID 0 only), disable core dumps, seal seccomp memfd, execve."""
+    if list(argv) != [_EXEC_PROBE_FLAG]:
         raise T2cRefusal("claude_version_probe_failed", direction=_DIR_HOST, message_type=_MSG_PIN, field="claude_version", refusal_class="upstream")
+    raw = _read_bounded_pipe(_PROBE_STDIN_FD, max_bytes=_MAX_PROBE_REQUEST, deadline=time.monotonic() + _PROBE_REQUEST_TIMEOUT_S)
+    bpf_bytes, bwrap_argv = _decode_probe_request(raw)
     verify_trusted_bwrap_binary(HOST_BWRAP_PATH, allow_nobody_uid=False)
-    try:
-        bpf_bytes = bytes.fromhex(argv[1])
-    except ValueError:
-        raise T2cRefusal("claude_version_probe_failed", direction=_DIR_HOST, message_type=_MSG_PIN, field="claude_version", refusal_class="upstream") from None
+    null_fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+    os.dup2(null_fd, _PROBE_STDIN_FD)
+    os.close(null_fd)
     _harden_probe_child()
     seccomp_fd = create_sealed_seccomp_memfd(bpf_bytes)
     os.set_inheritable(seccomp_fd, True)
     try:
-        (execve_fn or os.execve)(HOST_BWRAP_PATH, [HOST_BWRAP_PATH, "--seccomp", str(seccomp_fd), *argv[3:]], _PROBE_SCRUBBED_ENV)
+        (execve_fn or os.execve)(HOST_BWRAP_PATH, [HOST_BWRAP_PATH, "--seccomp", str(seccomp_fd), *bwrap_argv[1:]], _PROBE_SCRUBBED_ENV)
     except BaseException:
         os.close(seccomp_fd)
         raise
@@ -526,14 +568,17 @@ def _run_container_version_probe(
         "--property=UMask=0077",
         "--expand-environment=no",
         "--",
-        "/usr/bin/python3", "-IB", str(Path(__file__).resolve()),
-        "--exec-probe", bpf_bytes.hex(), *bwrap_base,
+        "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), _EXEC_PROBE_FLAG,
     ]
     try:
-        if run_cmd is None:
-            res = _run_bounded_probe_cmd(cmd, env=bus_env_fn(), timeout_s=timeout_s)
-        else:
-            res = run_cmd(cmd, env=bus_env_fn(), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_s, check=False)
+        request_fd = _filled_probe_pipe(_encode_probe_request(bpf_bytes, bwrap_base))
+        try:
+            if run_cmd is None:
+                res = _run_bounded_probe_cmd(cmd, env=bus_env_fn(), timeout_s=timeout_s, stdin=request_fd)
+            else:
+                res = run_cmd(cmd, env=bus_env_fn(), stdin=request_fd, capture_output=True, timeout=timeout_s, check=False)
+        finally:
+            os.close(request_fd)
     except (OSError, subprocess.SubprocessError):
         with suppress(T2cRefusal, OSError, subprocess.SubprocessError):
             stop_unit_fn(unit)

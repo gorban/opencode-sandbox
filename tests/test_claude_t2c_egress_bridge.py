@@ -1011,6 +1011,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                         "    seen.append((argv[2], kw.get('env')))",
                         "    return subprocess.CompletedProcess(argv, 0, stdout=(next(states) if 'show' in argv else b''), stderr=b'')",
                         "with patch.object(t2c_namespace, '_USER_RUNTIME_BASE', rt_base), \\",
+                        "     patch.object(t2c_namespace, '_verify_early_bwrap_binary', return_value=None), \\",
                         "     patch.object(t2c_egress_bridge, 'make_unit_stopper', side_effect=lambda u: t2c_namespace.make_unit_stopper(u, run_fn=_run)):",
                         "    _p, _pl, _ctl, kill_fn = t2c_egress_bridge.start_bridged_unit_process(",
                         "        ns_root=ns, pinned_tree_root=inst, pinned_tree_sha256=sha,",
@@ -1400,20 +1401,24 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             st_exe = st_tree / "claude"
             st_exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
             st_exe.chmod(0o755)
-            st_plan = t2c_namespace.prepare_t2c_namespace(
-                st_ns,
-                pinned_tree_root=st_tree,
-                pinned_tree_sha256=t2c_pin.compute_tree_digest(st_tree),
-                entrypoint_relpath="claude",
-                claude_config_dir=st_cfg,
-                derived_workspace_path="/sandbox",
-                holder_argv=("/run/oc-claude-bin/claude",),
-                holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin"},
-                passwd_home="/home/synthetic-holder",
-                egress_bridge_required=True,
-            )
+            with patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None):
+                st_plan = t2c_namespace.prepare_t2c_namespace(
+                    st_ns,
+                    pinned_tree_root=st_tree,
+                    pinned_tree_sha256=t2c_pin.compute_tree_digest(st_tree),
+                    entrypoint_relpath="claude",
+                    claude_config_dir=st_cfg,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=("/run/oc-claude-bin/claude",),
+                    holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin"},
+                    passwd_home="/home/synthetic-holder",
+                    egress_bridge_required=True,
+                )
             _, valid_st_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(st_plan.argv)
-            with patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=OSError("no bwrap")):
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=OSError("no bwrap")),
+            ):
                 with self.assertRaises(OSError):
                     t2c_egress_bridge.run_starter_session(
                         bwrap_argv=valid_st_bwrap,
@@ -1421,6 +1426,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                         control_nonce=nonce,
                     )
             with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
                 patch.object(t2c_egress_bridge.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: 1, kill=lambda: None, wait=lambda timeout=None: 1)),
                 patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", side_effect=t2c_egress_bridge.EgressBridgeError("bwrap_info_fd_timeout")),
             ):
@@ -1434,6 +1440,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             nr, nw = os.pipe()
             os.close(nw)
             with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
                 patch.object(t2c_egress_bridge.subprocess, "Popen", return_value=fake_bw_dead),
                 patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=123),
                 patch.object(t2c_egress_bridge, "_open_verified_child_netns", return_value=nr),
@@ -1450,6 +1457,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             os.close(nw2)
             fake_bw_alive = SimpleNamespace(poll=lambda: None, kill=lambda: None, wait=lambda timeout=None: 0)
             with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
                 patch.object(t2c_egress_bridge.subprocess, "Popen", return_value=fake_bw_alive),
                 patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=123),
                 patch.object(t2c_egress_bridge, "_open_verified_child_netns", return_value=nr2),
@@ -1490,6 +1498,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             t_sr.start()
             try:
                 with (
+                    patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
                     patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=_rev_popen),
                     patch.object(t2c_egress_bridge, "_read_bwrap_info_fd", return_value=123),
                     patch.object(t2c_egress_bridge, "_open_verified_child_netns", return_value=nr3),
@@ -1528,7 +1537,10 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 max_output_tokens=4096, model_max_output=4096,
             )
             stopped_units: list[str] = []
-            with patch.object(t2c_namespace, "_USER_RUNTIME_BASE", rt_base):
+            with (
+                patch.object(t2c_namespace, "_USER_RUNTIME_BASE", rt_base),
+                patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None),
+            ):
                 with patch.object(t2c_egress_bridge, "make_unit_stopper", side_effect=lambda u: lambda: stopped_units.append(u)):
                     p_ok, pl_ok, ctl_ok, k_ok = t2c_egress_bridge.start_bridged_unit_process(
                         ns_root=base / "ins-ok",
@@ -1569,7 +1581,10 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             sha_ok = t2c_egress_bridge._write_private_spec(
                 spec_ok, {"bwrap_argv": list(valid_st_bwrap), "control_sock": str(base / "x"), "control_nonce": nonce},
             )
-            with patch.object(t2c_egress_bridge, "run_starter_session", return_value=0):
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge, "run_starter_session", return_value=0),
+            ):
                 self.assertEqual(t2c_egress_bridge.main([str(spec_ok), sha_ok], allowed_root=base), 0)
             with patch.object(sys, "argv", ["t2c_egress_bridge.py"]), patch.object(sys, "stderr", io.StringIO()):
                 with self.assertRaises(SystemExit) as cm_ex:
@@ -2166,20 +2181,24 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             sec_exe = sec_tree / "claude"
             sec_exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
             sec_exe.chmod(0o755)
-            sec_plan = t2c_namespace.prepare_t2c_namespace(
-                sec_ns,
-                pinned_tree_root=sec_tree,
-                pinned_tree_sha256=t2c_pin.compute_tree_digest(sec_tree),
-                entrypoint_relpath="claude",
-                claude_config_dir=sec_cfg,
-                derived_workspace_path="/sandbox",
-                holder_argv=("/run/oc-claude-bin/claude",),
-                holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin"},
-                passwd_home="/home/synthetic-holder",
-                egress_bridge_required=True,
-            )
+            with patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None):
+                sec_plan = t2c_namespace.prepare_t2c_namespace(
+                    sec_ns,
+                    pinned_tree_root=sec_tree,
+                    pinned_tree_sha256=t2c_pin.compute_tree_digest(sec_tree),
+                    entrypoint_relpath="claude",
+                    claude_config_dir=sec_cfg,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=("/run/oc-claude-bin/claude",),
+                    holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin"},
+                    passwd_home="/home/synthetic-holder",
+                    egress_bridge_required=True,
+                )
             _, sec_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(sec_plan.argv)
-            with patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=_cap_popen):
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=_cap_popen),
+            ):
                 with self.assertRaisesRegex(RuntimeError, "stop-after-capture"):
                     t2c_egress_bridge.run_starter_session(
                         bwrap_argv=sec_bwrap,
@@ -2336,6 +2355,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             for ca_err in bad_ca_errors:
                 err_buf = io.StringIO()
                 with (
+                    patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
                     patch.object(t2c_egress_bridge, "resolve_trusted_public_ca_bundle", side_effect=ca_err),
                     patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run,
                     patch.object(sys, "stderr", err_buf),
@@ -2346,6 +2366,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 mock_run.assert_not_called()
 
                 with (
+                    patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
                     patch.object(t2c_egress_bridge, "resolve_trusted_public_ca_bundle", side_effect=ca_err),
                     patch.object(t2c_egress_bridge.subprocess, "Popen") as mock_popen,
                 ):
@@ -2372,6 +2393,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
 
             err_ca_real = io.StringIO()
             with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
                 patch.object(t2c_namespace.os, "fstat", side_effect=_bad_host_ca_fstat),
                 patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run_real,
                 patch.object(sys, "stderr", err_ca_real),
@@ -2392,6 +2414,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
 
             err_py_real = io.StringIO()
             with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
                 patch.object(t2c_namespace.os, "fstat", side_effect=_bad_host_py_fstat),
                 patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run_py,
                 patch.object(sys, "stderr", err_py_real),
@@ -2405,9 +2428,12 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             #    (a) Debian devbox spec (/etc/ssl/certs/ca-certificates.crt) on Fedora host -> rewritten to Fedora path
             #    (b) Fedora devbox spec (/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem) on Debian host -> rewritten to Debian path
             _, raw_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(plan.argv)
-            with patch.object(
-                t2c_egress_bridge, "resolve_trusted_public_ca_bundle",
-                return_value="/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(
+                    t2c_egress_bridge, "resolve_trusted_public_ca_bundle",
+                    return_value="/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                ),
             ):
                 fed_bwrap = t2c_egress_bridge._verify_host_bwrap_before_start(raw_bwrap)
             self.assertIn("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", fed_bwrap)
@@ -2418,9 +2444,12 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                     "--ro-bind", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/pki/tls/certs/ca-bundle.crt",
                 ),
             )
-            with patch.object(
-                t2c_egress_bridge, "resolve_trusted_public_ca_bundle",
-                return_value="/etc/ssl/certs/ca-certificates.crt",
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(
+                    t2c_egress_bridge, "resolve_trusted_public_ca_bundle",
+                    return_value="/etc/ssl/certs/ca-certificates.crt",
+                ),
             ):
                 deb_bwrap = t2c_egress_bridge._verify_host_bwrap_before_start(fed_bwrap)
             self.assertNotIn("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", deb_bwrap)
@@ -2444,7 +2473,10 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             for v_idx, (v_ro, v_env, v_cwd) in enumerate(zip(variant_mounts, variant_envs, variant_cwds + ("/sandbox/p3",))):
                 v_ns = base / f"v-ns-{v_idx}"
                 v_ns.mkdir(mode=0o700)
-                with patch.object(t2c_namespace, "_bwrap_readonly_root_mounts", return_value=v_ro):
+                with (
+                    patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None),
+                    patch.object(t2c_namespace, "_bwrap_readonly_root_mounts", return_value=v_ro),
+                ):
                     v_plan = t2c_namespace.prepare_t2c_namespace(
                         v_ns,
                         pinned_tree_root=tree,
@@ -2458,10 +2490,11 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                         egress_bridge_required=True,
                     )
                 _, v_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(v_plan.argv)
-                verified_v = t2c_egress_bridge._verify_host_bwrap_before_start(v_bwrap)
-                self.assertEqual(verified_v[0], t2c_launch.HOST_BWRAP_PATH)
-                # Idempotent re-verification succeeds too
-                self.assertEqual(t2c_egress_bridge._verify_host_bwrap_before_start(verified_v), verified_v)
+                with patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None):
+                    verified_v = t2c_egress_bridge._verify_host_bwrap_before_start(v_bwrap)
+                    self.assertEqual(verified_v[0], t2c_launch.HOST_BWRAP_PATH)
+                    # Idempotent re-verification succeeds too
+                    self.assertEqual(t2c_egress_bridge._verify_host_bwrap_before_start(verified_v), verified_v)
 
             # 7. Closed allowlist adversarial regressions (P1-1: //etc bypass, /etc/ssl/* & /etc/pki/* subpaths,
             #    --args FD smuggling, --overlay*, --file/--*-data/--tmpfs/--dev-bind, --setenv CA overrides,
@@ -2548,7 +2581,10 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 ("LD_PRELOAD", "/tmp/evil.so"),
             ):
                 bad_env_argv = _insert_before_sep(raw_bwrap, ("--setenv", env_k, env_v))
-                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_env:
+                with (
+                    patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                    self.assertRaises(t2c_launch.T2cRefusal) as ctx_env,
+                ):
                     t2c_egress_bridge._verify_host_bwrap_before_start(bad_env_argv)
                 self.assertEqual(ctx_env.exception.code, "forbidden_holder_env")
 
@@ -2613,18 +2649,19 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 tmp_dir="/run/oc-holder-scratch/tmp",
                 runtime_dir="/run/oc-holder-scratch/runtime",
             )
-            plan = t2c_namespace.prepare_t2c_namespace(
-                ns_root,
-                pinned_tree_root=inst,
-                pinned_tree_sha256=t2c_pin.compute_tree_digest(inst),
-                entrypoint_relpath="claude",
-                claude_config_dir=cfg,
-                derived_workspace_path="/sandbox",
-                holder_argv=h_argv,
-                holder_env=h_env,
-                passwd_home="/home/tester",
-                egress_bridge_required=True,
-            )
+            with patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None):
+                plan = t2c_namespace.prepare_t2c_namespace(
+                    ns_root,
+                    pinned_tree_root=inst,
+                    pinned_tree_sha256=t2c_pin.compute_tree_digest(inst),
+                    entrypoint_relpath="claude",
+                    claude_config_dir=cfg,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=h_argv,
+                    holder_env=h_env,
+                    passwd_home="/home/tester",
+                    egress_bridge_required=True,
+                )
             unit_argv, spec_path, spec_sha, ctl_sock, ctl_nonce = t2c_egress_bridge.build_bridged_unit_launch(
                 ns_root, plan=plan,
             )
@@ -2632,6 +2669,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             self.assertEqual(unit_argv[-2:], (str(spec_path), spec_sha))
             with (
                 patch.dict(os.environ, {"TMPDIR": str(real_base / "ignored-env-root")}),
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
                 patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_real_run,
             ):
                 self.assertEqual(t2c_egress_bridge.main(list(unit_argv[-2:])), 0)
@@ -2700,7 +2738,10 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 self.assertIn("launch_spec_path_invalid", err.getvalue())
 
             # Custom allowed_root succeeds in main()
-            with patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run:
+            with (
+                patch.object(t2c_egress_bridge, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run,
+            ):
                 self.assertEqual(t2c_egress_bridge.main([str(valid_spec), valid_sha], allowed_root=allowed), 0)
             mock_run.assert_called_once()
 
