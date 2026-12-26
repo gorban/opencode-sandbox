@@ -3800,13 +3800,16 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             fake_rh.mkdir(mode=0o700)
             stopped_units: list[str] = []
             seen_container_cmds: list[list[str]] = []
+            seen_requests: list[bytes] = []
+            bpf_ok = t2c_namespace.build_t2c_holder_seccomp_bpf()
             with (
                 patch.object(t2c_pin, "_bwrap_readonly_root_mounts", return_value=("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin")),
                 patch.object(t2c_pin, "_verify_early_bwrap_binary") as mock_early,
                 patch.object(t2c_pin, "_verify_early_python_binary") as mock_early_py,
             ):
-                def _timeout_cmd(cmd, **_kw):
+                def _timeout_cmd(cmd, **kw):
                     seen_container_cmds.append(list(cmd))
+                    seen_requests.append(os.read(kw["stdin"], 65536))
                     raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
                 with self.assertRaises(t2c_launch.T2cRefusal) as to_err:
                     t2c_pin.probe_pinned_claude_version(
@@ -3821,7 +3824,24 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 mock_early_py.assert_called_once_with(fake_rh)
             unit_arg = next(a for a in seen_container_cmds[0] if a.startswith("--unit="))
             self.assertEqual(stopped_units, [unit_arg.split("=", 1)[1]])
-            self.assertIn("--exec-probe", seen_container_cmds[0])
+            # The command line only names the entrypoint; the bwrap arguments travel through stdin
+            self.assertEqual(seen_container_cmds[0][-2:], [str(Path(t2c_pin.__file__).resolve()), "--exec-probe"])
+            sent_bpf, sent_argv = t2c_pin._decode_probe_request(seen_requests[0])
+            self.assertEqual(sent_bpf, bpf_ok)
+            self.assertEqual((sent_argv[0], sent_argv[-1]), (t2c_namespace.HOST_BWRAP_PATH, "--version"))
+            # A request that does not fit is refused before anything runs
+            with (
+                patch.object(t2c_pin, "_MAX_PROBE_REQUEST", 16),
+                patch.object(t2c_pin, "_bwrap_readonly_root_mounts", return_value=("--ro-bind", "/usr", "/usr")),
+                patch.object(t2c_pin, "_verify_early_bwrap_binary"),
+                patch.object(t2c_pin, "_verify_early_python_binary"),
+                self.assertRaises(t2c_launch.T2cRefusal) as big_err,
+            ):
+                t2c_pin.probe_pinned_claude_version(
+                    inst_dir, pin, run_cmd=lambda *_a, **_kw: self.fail("must not run"), run_host_root=fake_rh,
+                    bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"}, stop_unit_fn=lambda _u: None,
+                )
+            self.assertEqual(big_err.exception.code, "claude_version_probe_failed")
 
             # Non-zero exit also calls stop_unit_fn
             stopped_nz: list[str] = []
@@ -3841,10 +3861,20 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             self.assertEqual(len(stopped_nz), 1)
 
             # 3. Real-host entrypoint _exec_version_probe_on_host & main() verify HOST_BWRAP_PATH UID 0 only
+            probe_ok = t2c_pin._encode_probe_request(bpf_ok, [t2c_namespace.HOST_BWRAP_PATH, "--", "/bin/true"])
+
+            @contextlib.contextmanager
+            def _probe_stdin(raw):
+                fd = t2c_pin._filled_probe_pipe(raw)
+                try:
+                    with patch.object(t2c_pin, "_PROBE_STDIN_FD", fd):
+                        yield fd
+                finally:
+                    os.close(fd)
             with patch.object(t2c_pin, "verify_trusted_bwrap_binary", side_effect=t2c_launch.T2cRefusal("untrusted_bwrap_binary", direction="host", message_type="namespace")):
                 err_buf = io.StringIO()
-                with patch.object(sys, "stderr", err_buf):
-                    rc_bad = t2c_pin.main(["--exec-probe", "00" * 8, t2c_namespace.HOST_BWRAP_PATH, "--", "/bin/true"])
+                with patch.object(sys, "stderr", err_buf), _probe_stdin(probe_ok):
+                    rc_bad = t2c_pin.main(["--exec-probe"])
                 self.assertEqual(rc_bad, 126)
                 self.assertIn("untrusted_bwrap_binary", err_buf.getvalue())
 
@@ -3858,12 +3888,15 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 with (
                     patch.object(t2c_pin, "verify_trusted_bwrap_binary") as mock_host_vb,
                     patch.object(t2c_pin.os, "execve", side_effect=_fake_execve),
+                    _probe_stdin(probe_ok) as probe_fd,
                 ):
-                    rc_ok = t2c_pin.main(["--exec-probe", t2c_namespace.build_t2c_holder_seccomp_bpf().hex(), t2c_namespace.HOST_BWRAP_PATH, "--", "/bin/true"])
+                    rc_ok = t2c_pin.main(["--exec-probe"])
                     self.assertEqual(rc_ok, 0)
+                    self.assertTrue(os.path.samestat(os.fstat(probe_fd), os.stat(os.devnull)))
                     mock_host_vb.assert_called_once_with(t2c_namespace.HOST_BWRAP_PATH, allow_nobody_uid=False)
                 self.assertEqual(exec_seen[0][0], t2c_namespace.HOST_BWRAP_PATH)
-                self.assertIn("--seccomp", exec_seen[0][1])
+                self.assertEqual(exec_seen[0][1][:2], [t2c_namespace.HOST_BWRAP_PATH, "--seccomp"])
+                self.assertEqual(exec_seen[0][1][3:], ["--", "/bin/true"])
                 self.assertEqual(exec_seen[0][2], t2c_pin._PROBE_SCRUBBED_ENV)
                 # P3-2: setrlimit failure fails closed with claude_version_probe_failed!
                 with patch.object(t2c_pin.resource, "setrlimit", side_effect=OSError("rlimit denied")):
@@ -3882,12 +3915,28 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             with patch.object(t2c_pin, "verify_trusted_bwrap_binary"):
                 saved_u2 = os.umask(0o022)
                 try:
-                    with self.assertRaises(t2c_launch.T2cRefusal) as hex_err:
-                        t2c_pin._exec_version_probe_on_host(["--exec-probe", "zz-not-hex", t2c_namespace.HOST_BWRAP_PATH])
-                    self.assertEqual(hex_err.exception.code, "claude_version_probe_failed")
-                    with self.assertRaises(OSError):
+                    for bad_request in (
+                        b"", b"[]", b"{}", b"\xff", b"[" * 20000, b" " * 40000, probe_ok + b" ",
+                        b'{"argv":["/usr/bin/bwrap"],"seccomp":"zz-not-hex"}',
+                        b'{"argv":[],"seccomp":"00"}',
+                        b'{"argv":"/usr/bin/bwrap","seccomp":"00"}',
+                        b'{"argv":["/usr/bin/bwrap",1],"seccomp":"00"}',
+                        b'{"argv":["/bin/sh"],"seccomp":"00"}',
+                        b'{"argv":["/usr/bin/bwrap"],"extra":1,"seccomp":"00"}',
+                    ):
+                        with (
+                            self.subTest(bad_request=bad_request[:60]),
+                            patch.object(t2c_pin, "_read_bounded_pipe", return_value=bad_request),
+                            self.assertRaises(t2c_launch.T2cRefusal) as req_err,
+                        ):
+                            t2c_pin._exec_version_probe_on_host(["--exec-probe"], execve_fn=lambda *_a: self.fail("must not run"))
+                        self.assertEqual(req_err.exception.code, "claude_version_probe_failed")
+                    with self.assertRaises(t2c_launch.T2cRefusal) as extra_err:
+                        t2c_pin._exec_version_probe_on_host(["--exec-probe", "/bin/true"])
+                    self.assertEqual(extra_err.exception.code, "claude_version_probe_failed")
+                    with self.assertRaises(OSError), _probe_stdin(probe_ok):
                         t2c_pin._exec_version_probe_on_host(
-                            ["--exec-probe", t2c_namespace.build_t2c_holder_seccomp_bpf().hex(), t2c_namespace.HOST_BWRAP_PATH, "--", "/bin/true"],
+                            ["--exec-probe"],
                             execve_fn=lambda *_a: (_ for _ in ()).throw(OSError("execve-fail")),
                         )
                 finally:

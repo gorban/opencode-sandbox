@@ -188,7 +188,7 @@ def verify_workspace_selinux_label(label: str, expected_mcs_level: str) -> str:
     prefix = "system_u:object_r:container_file_t:"
     if not label.startswith(prefix):
         raise TransferError("workspace SELinux label must be system_u:object_r:container_file_t:<mcs>")
-    if parse_mcs_pair(label.removeprefix(prefix)) != expected_pair:
+    if parse_mcs_pair(label.removeprefix(prefix)).symmetric_difference(expected_pair):
         raise TransferError("workspace SELinux MCS level does not match agent MCS level")
     return label
 
