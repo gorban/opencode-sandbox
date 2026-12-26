@@ -83,6 +83,7 @@ export const RULE = {
   evidencePages: 'semantic.evidence.total_pages',
   evidenceApproving: 'semantic.evidence.approving_action',
   uniqueProjectId: 'semantic.unique.project_id',
+  uniqueNodeRef: 'semantic.unique.node_ref',
   sortedEffects: 'semantic.sorted.reachable_effects',
   invalidateKey: 'semantic.invalidates.key'
 } as const;
@@ -942,18 +943,26 @@ const evidenceRule: Rule = (value, at) => {
   return tooLarge && approving ? fail(RULE.evidenceApproving, `${at.path}/actions`) : null;
 };
 
-/** Ids are unique where a section says so: a project `id` in `workspace.tree` (H19, fixtures.md). The second use is the one reported. */
-const projectIdRule: Rule = (value, at) => {
-  const seen = new Set<JsonValue>();
-  for (const [index, project] of asArray(value).entries()) {
-    const id = asObject(project)['id']!;
-    if (seen.has(id)) {
-      return fail(RULE.uniqueProjectId, `${at.path}/${index}/id`);
+/** Ids are unique where a section says so. The second use is the one reported. Python ports must guard `type(node_ref) is not int`. */
+const uniqueFieldRule =
+  (field: string, rule: string): Rule =>
+  (value, at) => {
+    const seen = new Set<JsonValue>();
+    for (const [index, entry] of asArray(value).entries()) {
+      const key = asObject(entry)[field]!;
+      if (seen.has(key)) {
+        return fail(rule, `${at.path}/${index}/${field}`);
+      }
+      seen.add(key);
     }
-    seen.add(id);
-  }
-  return null;
-};
+    return null;
+  };
+
+/** Project `id` is unique in `workspace.tree` (H19, fixtures.md). */
+const projectIdRule: Rule = uniqueFieldRule('id', RULE.uniqueProjectId);
+
+/** Stage `node_ref` is unique in `workflow.definition` `stages[]` (1.3; non-contiguous allowed). */
+const stageNodeRefRule: Rule = uniqueFieldRule('node_ref', RULE.uniqueNodeRef);
 
 /** `reachable_effects[]` is sorted (by code unit) and without a repeat (1.3 lease card; 5, `prdn-resume-reachable-effects`). */
 const sortedEffectsRule: Rule = (value, at) => {
@@ -985,6 +994,7 @@ export const RULE_TABLE: ReadonlyMap<string, Rule> = new Map<string, Rule>([
   [`${QUERIES}inbox_get_code_review_closed/actions`, actionsRule],
   [`${QUERIES}inbox_get_code_review_normal`, evidenceRule], // 1.3 Evidence; V2
   [`${QUERIES}data_workspace_tree/projects`, projectIdRule], // 2.4 ids unique; H19
+  [`${QUERIES}data_workflow_definition/stages`, stageNodeRefRule], // 1.3 workflow.definition; stage node_ref unique
   [`${QUERIES}resume_run/reachable_effects`, sortedEffectsRule], // 5 (prdn-resume-reachable-effects)
   [`${QUERIES}approval_workflow_run_lease/kind_body/reachable_effects`, sortedEffectsRule] // 1.3 lease card; 3.4 (a)
 ]);

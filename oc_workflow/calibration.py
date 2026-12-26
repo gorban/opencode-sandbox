@@ -14,9 +14,13 @@ from typing import Any, Literal
 
 import oc_controller
 from oc_workflow.canonical import (
+    HOST_TIME_MS_LIMIT_LABEL,
+    MAX_HOST_TIME_MS,
     canonical_json_bytes,
     canonical_json_str,
     domain_sha256,
+    require_host_time_ms,
+    require_host_time_us,
     require_strict_int,
     validate_opaque_id,
 )
@@ -26,6 +30,7 @@ from oc_workflow.ports import (
     Principal,
     Role,
     SEMANTICS_VERSION_WAVE3_CALIBRATION_REPLAY,
+    read_host_wall_us,
 )
 from oc_workflow.store import WorkflowStore, append_audit_log_in_tx
 from oc_workflow.supervision_actions import frame_untrusted_excerpt
@@ -617,7 +622,11 @@ def calibration_examples_query(
         for row in page_rows
     ]
     if canary_hits:
-        audit_now_us = now_wall_us if now_wall_us is not None else (time.time_ns() // 1_000)
+        audit_now_us = require_host_time_us(
+            now_wall_us if now_wall_us is not None else (time.time_ns() // 1_000),
+            label="now_wall_us",
+            min_value=0,
+        )
         with store.write_tx() as wconn:
             for hit_sample_id in canary_hits:
                 append_audit_log_in_tx(
@@ -898,6 +907,7 @@ def build_calibration_replay_grant_body(
     grant_id: str | None = None,
 ) -> dict[str, Any]:
     """Validate proposal preconditions and construct the closed 23-key calibration_replay_grant body."""
+    require_host_time_ms(expires_at_ms, label="expires_at_ms", min_value=1)
     with store.read_conn() as conn:
         run_row = _authorize_run_for_caller(conn, caller, run_id)
         _assert_replay_run_not_revoked(conn, run_row, run_id)
@@ -971,6 +981,8 @@ def persist_approved_calibration_replay_grant(
     now_wall_us: int,
 ) -> str:
     """Persist an operator-approved calibration_replay_grant row in SQLite."""
+    require_host_time_us(now_wall_us, label="now_wall_us", min_value=0)
+    require_host_time_ms(body["expires_at_ms"], label="expires_at_ms", min_value=1)
     grant_id = str(body["grant_id"])
     with store.write_tx() as conn:
         conn.execute(
@@ -1322,6 +1334,12 @@ def _load_and_verify_replay_preconditions(
         if grant_row is None:
             raise WorkflowPolicyError("REPLAY_GRANT_NOT_FOUND", f"Unknown grant_id {grant_id!r}")
         grant = dict(grant_row)
+        if int(grant["expires_at_ms"]) > MAX_HOST_TIME_MS:
+            raise WorkflowPolicyError(
+                "REPLAY_GRANT_INVALID_OR_EXPIRED",
+                f"CalibrationReplayGrant {grant_id!r} expires_at_ms must be <= "
+                f"{MAX_HOST_TIME_MS} ({HOST_TIME_MS_LIMIT_LABEL})",
+            )
         if (
             grant["status"] != "active"
             or not hmac.compare_digest(str(grant["daemon_incarnation"]), daemon_incarnation)
@@ -1476,7 +1494,7 @@ def _maybe_run_anti_suppression_recheck(
 ) -> System1Verdict:
     route_id = str(grant["approved_decisions_route"])
     effort = str(grant["approved_model_effort"])
-    recheck_wall_us = runtime.clock.wall_us()
+    recheck_wall_us = read_host_wall_us(runtime.clock, label="now_wall_us")
     recheck_boot_us = runtime.clock.boottime_us()
     if (
         counters.calls_used >= int(grant["max_replay_calls"])
@@ -1692,7 +1710,7 @@ def execute_calibration_replay(
     """Single-use, zero-oracle, canary-scanned calibration replay with anti-suppression parity."""
     if runtime.is_degraded_fn():
         raise WorkflowPolicyError("COORD_DEGRADED", "Replay refused while store is degraded")
-    now_wall_us = runtime.clock.wall_us()
+    now_wall_us = read_host_wall_us(runtime.clock, label="now_wall_us")
     now_boot_us = runtime.clock.boottime_us()
     grant, cand, samples, cat = _load_and_verify_replay_preconditions(
         store=store,
@@ -1729,9 +1747,11 @@ def execute_calibration_replay(
     after_rows: list[dict[str, Any]] = []
     completed_cleanly = False
     halted_revoked = False
+    last_valid_wall_us = now_wall_us
     try:
         for sample in samples:
-            cur_wall_us = runtime.clock.wall_us()
+            cur_wall_us = read_host_wall_us(runtime.clock, label="now_wall_us")
+            last_valid_wall_us = cur_wall_us
             cur_boot_us = runtime.clock.boottime_us()
             if not _replay_still_authorized_in_db(
                 store,
@@ -1774,13 +1794,17 @@ def execute_calibration_replay(
             halted_revoked = True
         completed_cleanly = not halted_revoked
     finally:
+        try:
+            final_ts = read_host_wall_us(runtime.clock, label="now_wall_us")
+        except Exception:
+            final_ts = last_valid_wall_us
         _finalize_replay_grant_in_db(
             store=store,
             caller_principal=caller.caller_principal,
             grant_id=grant_id,
             run_id=run_id,
             completed_cleanly=completed_cleanly,
-            final_ts=runtime.clock.wall_us(),
+            final_ts=final_ts,
             counters=counters,
         )
 

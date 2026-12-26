@@ -6252,6 +6252,116 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
                 fwd._handle_inference_call(cap_nf, req)
             self.assertTrue(bytes(cap_nf.buf).startswith(b"HTTP/1.1 403"))
 
+    @staticmethod
+    def _send_framed_responses_raw(handle, token: str, prompt_text: str, *, port: int, relay_mod, request_length) -> bytes:
+        raw_body = json.dumps({
+            "model": "gemini-2.5-pro",
+            "tool_choice": "none",
+            "stream": True,
+            "store": False,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt_text}]}],
+        }).encode("utf-8")
+        req = (
+            f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + raw_body
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(5.0)
+            sock.connect(str(handle.relay_paths.provider_socket))
+            sock.sendall(relay_mod.PROOF_PREFIX + handle.job.relay_proof + request_length.pack(len(req)) + req)
+            buf = bytearray()
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            return bytes(buf)
+        finally:
+            sock.close()
+
+    def _assert_watcher_disconnect_race(
+        self,
+        *,
+        google_adapter,
+        pref_personal,
+        budget_personal,
+        slot_w,
+        send_fn,
+        send_raw_fn,
+        reg_lock: threading.Lock,
+        reg_status: dict[str, object],
+        active_personal_reg: object,
+        holder_calls: list[tuple[str, Path, str]],
+        revoked_slots: list[int],
+    ) -> None:
+        with reg_lock:
+            reg_status["personal"] = active_personal_reg
+        budget_personal._used = 0
+        slot_dir_p2 = self.root / "slot-gp-watch"
+        slot_dir_p2.mkdir(mode=0o700)
+        revoked_p2_ev = threading.Event()
+        peer_in_handler = threading.Event()
+
+        def _on_revoke_p2(idx: int) -> None:
+            revoked_slots.append(idx)
+            revoked_p2_ev.set()
+
+        with google_adapter.open_slot(
+            pref_personal,
+            slot_index=2,
+            slot_root=slot_dir_p2,
+            port=8414,
+            worker_token="tok-gp2",
+            acknowledged_exposure_digest=None,
+            on_revoke=_on_revoke_p2,
+            request_budget=budget_personal,
+        ) as slot_p2:
+            slot_p2.activate_route()
+            orig_read = slot_p2.broker._read_peer_request
+
+            def _gated_read(peer):
+                peer_in_handler.set()
+                revoked_p2_ev.wait(timeout=5.0)
+                return orig_read(peer)
+
+            slot_p2.broker._read_peer_request = _gated_read
+            calls_before = len(holder_calls)
+            outcome: dict[str, object] = {}
+
+            def _run_client() -> None:
+                try:
+                    outcome["raw"] = send_raw_fn(slot_p2, "tok-gp2", "after watcher disconnect", port=8414)
+                except OSError as exc:
+                    outcome["oserror"] = exc
+
+            client_thread = threading.Thread(target=_run_client, daemon=True)
+            try:
+                client_thread.start()
+                self.assertTrue(peer_in_handler.wait(timeout=5.0))
+                with reg_lock:
+                    reg_status["personal"] = None
+                self.assertTrue(revoked_p2_ev.wait(timeout=5.0))
+                client_thread.join(timeout=5.0)
+                self.assertFalse(client_thread.is_alive())
+            finally:
+                revoked_p2_ev.set()
+                slot_p2.broker._read_peer_request = orig_read
+
+            self.assertIn(2, revoked_slots)
+            self.assertTrue("oserror" in outcome or outcome.get("raw") == b"")
+            self.assertEqual(len(holder_calls), calls_before)
+
+            st_after, body_after = send_fn(slot_p2, "tok-gp2", "after watcher already revoked", port=8414)
+            self.assertEqual(st_after, 400)
+            self.assertIn(b"slot_closed", body_after)
+            self.assertEqual(len(holder_calls), calls_before)
+
+            st_w4, body_w4 = send_fn(slot_w, "tok-gw", "work still alive after watcher disconnect", port=8413)
+            self.assertEqual(st_w4, 200)
+            self.assertIn(b"holder:work:", body_w4)
+
     def test_two_enabled_google_accounts_with_gpt_in_one_picker_route_isolate_and_filter(self):
         from oc_google import session_adapter as sa
         from oc_google.live_acp_client import LiveAcpTurnResult
@@ -6296,14 +6406,23 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
                 profile_dir=prof_w, account_hold_key=acct_w,
             ),
         }
+        reg_lock = threading.Lock()
+        active_personal_reg = SimpleNamespace(
+            generation="gen-pers", phase=Phase.COLD_RETIREMENT_OBSERVED, build_digest=build_digest,
+        )
         reg_status: dict[str, object] = {
-            "personal": SimpleNamespace(
-                generation="gen-pers", phase=Phase.COLD_RETIREMENT_OBSERVED, build_digest=build_digest,
-            ),
+            "personal": active_personal_reg,
             "work": SimpleNamespace(
                 generation="gen-work", phase=Phase.COLD_RETIREMENT_OBSERVED, build_digest=build_digest,
             ),
         }
+        watch_sees_active: set[int] = set()
+
+        def _status_checker(label: str):
+            with reg_lock:
+                if label == "personal" and threading.get_ident() in watch_sees_active:
+                    return active_personal_reg
+                return reg_status.get(label)
 
         holder_calls: list[tuple[str, Path, str]] = []
         missing_usage_labels: set[str] = set()
@@ -6360,7 +6479,7 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
         google_adapter = sa.GoogleSessionAdapter(
             profile_loader=lambda: profiles,
             runner_factory=_IsolatedHolderRunner,
-            status_checker=lambda label: reg_status.get(label),
+            status_checker=_status_checker,
             expected_build_digest=lambda: build_digest,
             hold_state_dir=hold_state,
         )
@@ -6416,34 +6535,20 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
         slot_dir_w.mkdir(mode=0o700)
         pref_by_id = {item.spec.scoped_id: item for item in plan.admitted}
 
+        def _send_raw(handle, token, prompt_text, *, port):
+            return self._send_framed_responses_raw(
+                handle,
+                token,
+                prompt_text,
+                port=port,
+                relay_mod=_relay_mod,
+                request_length=REQUEST_LENGTH,
+            )
+
         def _send(handle, token, prompt_text, *, port):
-            raw_body = json.dumps({
-                "model": "gemini-2.5-pro",
-                "tool_choice": "none",
-                "stream": True,
-                "store": False,
-                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt_text}]}],
-            }).encode("utf-8")
-            req = (
-                f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
-                f"Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"
-                f"Content-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n"
-            ).encode("ascii") + raw_body
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                sock.settimeout(5.0)
-                sock.connect(str(handle.relay_paths.provider_socket))
-                sock.sendall(_relay_mod.PROOF_PREFIX + handle.job.relay_proof + REQUEST_LENGTH.pack(len(req)) + req)
-                buf = bytearray()
-                while True:
-                    chunk = sock.recv(65536)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                head, _, body = bytes(buf).partition(b"\r\n\r\n")
-                return int(head.split(b" ", 2)[1]), body
-            finally:
-                sock.close()
+            raw = _send_raw(handle, token, prompt_text, port=port)
+            head, _, body = raw.partition(b"\r\n\r\n")
+            return int(head.split(b" ", 2)[1]), body
 
         revoked_slots: list[int] = []
         with google_adapter.open_slot(
@@ -6512,21 +6617,50 @@ class GooglePr1c3SandboxToolsTests(unittest.TestCase):
             self.assertEqual(st_w_held, 200)
             self.assertIn(b"holder:work:", body_w_held)
 
-            # 4. Signing out / disconnecting google/personal retires personal while leaving google/work usable.
+            # 4a. Signing out / disconnecting google/personal (request observes retirement before watcher)
+            #     returns 400 slot_closed with zero further holder calls while leaving google/work usable.
             budget_p._used = 0
             budget_p._held_reason = None
             budget_p._coord._held_accounts.clear()
             hold_file_p = hold_state / "ordinary-holds" / acct_p / "ordinary-hold.json"
             if hold_file_p.exists():
                 hold_file_p.unlink()
-            reg_status["personal"] = None
-            st_p3, body_p3 = _send(slot_p, "tok-gp", "after disconnect", port=8412)
+            watch_ident = slot_p.broker._watch_thread.ident
+            self.assertIsNotNone(watch_ident)
+            calls_before_disconnect = len(holder_calls)
+            with reg_lock:
+                watch_sees_active.add(watch_ident)
+                reg_status["personal"] = None
+            try:
+                st_p3, body_p3 = _send(slot_p, "tok-gp", "after disconnect", port=8412)
+            finally:
+                with reg_lock:
+                    watch_sees_active.discard(watch_ident)
             self.assertEqual(st_p3, 400)
             self.assertIn(b"slot_closed", body_p3)
+            self.assertEqual(len(holder_calls), calls_before_disconnect)
+            self.assertIn(0, revoked_slots)
             st_w3, body_w3 = _send(slot_w, "tok-gw", "work still alive after personal disconnect", port=8413)
             self.assertEqual(st_w3, 200)
             self.assertIn(b"holder:work:", body_w3)
             self.assertEqual(budget_w._used, 4)
+
+            # 4b. Watcher observes retirement while a request is already accepted: closes without HTTP reply,
+            #     makes zero further holder calls, and leaves google/work usable.
+            self._assert_watcher_disconnect_race(
+                google_adapter=google_adapter,
+                pref_personal=pref_by_id["google--personal"],
+                budget_personal=budget_p,
+                slot_w=slot_w,
+                send_fn=_send,
+                send_raw_fn=_send_raw,
+                reg_lock=reg_lock,
+                reg_status=reg_status,
+                active_personal_reg=active_personal_reg,
+                holder_calls=holder_calls,
+                revoked_slots=revoked_slots,
+            )
+            self.assertEqual(budget_w._used, 5)
 
         # 5. --provider google/work leaves ONLY google--work admitted and configured.
         plan_only_work = plan_interactive_launch(

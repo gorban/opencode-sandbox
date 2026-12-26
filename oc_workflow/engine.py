@@ -19,9 +19,9 @@ from oc_workflow.canonical import (
     FIELD_RE,
     canonical_json_str,
     check_no_control_or_bidi,
-    compute_repinned_v2_if_valid_in_tx,
     compute_run_parameters_digest,
     domain_sha256,
+    require_host_time_us,
     require_strict_bool,
     require_strict_int,
     validate_daemon_incarnation,
@@ -80,6 +80,7 @@ from oc_workflow.ports import (
     WorkflowRunLeaseRequest,
     persisted_lease_expiry_reason,
     read_clock_bracket,
+    read_host_wall_us,
 )
 from oc_workflow.schema import (
     ALLOWED_WAVE1_AUTONOMY,
@@ -98,6 +99,8 @@ from oc_workflow.store import (
     WorkflowStore,
     append_audit_log_in_tx,
     append_workflow_event_in_tx,
+    escalate_awakeable_deadline_in_tx,
+    restore_paused_awakeables_in_tx,
     revoke_run_in_tx as store_revoke_run_in_tx,
     supersede_gate_in_tx,
 )
@@ -317,7 +320,7 @@ def _validate_display_confirmation(
             ERR_OPERATOR_RECONFIRM_REQUIRED,
             "OperatorDisplayConfirmation confirmed_by does not match actor",
         )
-    require_strict_int(display_confirmation.confirmed_at_us, label="confirmed_at_us", min_value=0)
+    require_host_time_us(display_confirmation.confirmed_at_us, label="confirmed_at_us", min_value=0)
     return display_confirmation, expected_limits_digest
 
 
@@ -592,18 +595,8 @@ def _restore_paused_awakeables_and_timers_in_tx(
     now_us: int,
     wake_grace_us: int = DEFAULT_WAKE_GRACE_US,
 ) -> None:
-    conn.execute(
-        """
-        UPDATE workflow_awakeables
-           SET expires_at_us = ? + paused_remaining_ttl_us,
-               paused_remaining_ttl_us = NULL
-         WHERE run_id = ?
-           AND consumed_at_us IS NULL
-           AND invalidated_at_us IS NULL
-           AND paused_remaining_ttl_us IS NOT NULL
-        """,
-        (now_us, run_id),
-    )
+    restore_paused_awakeables_in_tx(conn, run_id=run_id, now_us=now_us)
+    min_fire_us = require_host_time_us(now_us + wake_grace_us, label="fire_at_wall_us", min_value=0)
     conn.execute(
         """
         UPDATE workflow_timers
@@ -613,7 +606,7 @@ def _restore_paused_awakeables_and_timers_in_tx(
          WHERE run_id = ?
            AND status = 'suspended'
         """,
-        (now_us + wake_grace_us, run_id),
+        (min_fire_us, run_id),
     )
 
 
@@ -854,7 +847,7 @@ class WorkflowEngine:
         self.supervisor_epoch = require_strict_int(
             supervisor_epoch, label="supervisor_epoch", min_value=1
         )
-        self.wake_grace_us = require_strict_int(
+        self.wake_grace_us = require_host_time_us(
             wake_grace_us, label="wake_grace_us", min_value=0
         )
         self._digest_locks_guard = threading.Lock()
@@ -929,7 +922,7 @@ class WorkflowEngine:
                     ERR_PLAN_DIGEST_MISMATCH, "Displayed workflow_plan_digest does not match plan"
                 )
         params = validate_run_parameters_wave1(inputs)
-        require_strict_int(requested_ttl_us, label="requested_ttl_us", min_value=1)
+        require_host_time_us(requested_ttl_us, label="requested_ttl_us", min_value=1)
         params_digest = compute_run_parameters_digest(params)
         req = _build_lease_request(
             actor=actor,
@@ -972,7 +965,7 @@ class WorkflowEngine:
         if autonomy not in ALLOWED_WAVE1_AUTONOMY:
             raise WorkflowSchemaError("INVALID_AUTONOMY", f"Unsupported autonomy: {autonomy!r}")
         require_strict_bool(survives_restart, label="survives_restart")
-        require_strict_int(requested_ttl_us, label="requested_ttl_us", min_value=1)
+        require_host_time_us(requested_ttl_us, label="requested_ttl_us", min_value=1)
         params = validate_run_parameters_wave1(run_parameters)
         params_digest = compute_run_parameters_digest(params)
         _check_observe_only_allowlist(plan, autonomy=autonomy, actor=actor)
@@ -1226,7 +1219,7 @@ class WorkflowEngine:
     ) -> None:
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
-            fail_now_us = self.clock.wall_us()
+            fail_now_us = read_host_wall_us(self.clock, label="fail_now_us")
             cur = conn.execute(
                 """
                 UPDATE workflow_runs
@@ -1785,7 +1778,7 @@ class WorkflowEngine:
         try:
             with self.store.write_tx() as conn:
                 self.assert_store_not_degraded()
-                decision_now_us = self.clock.wall_us()
+                decision_now_us = read_host_wall_us(self.clock, label="decision_now_us")
                 dispatch, expired_detail = self._try_schedule_candidate_in_tx(
                     conn,
                     run_id=run_id,
@@ -2271,7 +2264,7 @@ class WorkflowEngine:
             check_no_control_or_bidi(failure_reason, label="failure_reason")
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
-            decision_now_us = self.clock.wall_us()
+            decision_now_us = read_host_wall_us(self.clock, label="decision_now_us")
             run, lane, step = self._verify_result_fence_in_tx(
                 conn,
                 run_id=run_id,
@@ -2571,7 +2564,7 @@ class WorkflowEngine:
         check_no_control_or_bidi(note, label="note", allow_newlines=True)
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
-            now_us = self.clock.wall_us()
+            now_us = read_host_wall_us(self.clock, label="now_us")
             run = conn.execute(_SQL_SELECT_RUN_BY_ID, (run_id,)).fetchone()
             step = conn.execute(_SQL_SELECT_STEP, (run_id, step_id)).fetchone()
             if run is None or step is None or str(step["status"]) != "uncertain_needs_reconcile":
@@ -2744,7 +2737,7 @@ class WorkflowEngine:
                 "consume_gate_in_tx must be called inside an active SQLite transaction",
             )
         self.assert_store_not_degraded()
-        require_strict_int(now_us, label="now_us", min_value=0)
+        require_host_time_us(now_us, label="now_us", min_value=0)
         validate_hex_sha256(awakeable_token_hash, label="awakeable_token_hash")
         if action_id not in GATE_ACTION_TO_WHEN:
             raise WorkflowSchemaError("INVALID_GATE_ACTION", f"Unsupported action_id: {action_id!r}")
@@ -2836,57 +2829,15 @@ class WorkflowEngine:
         run_id = str(aw["run_id"])
         lane_key = str(aw["lane_key"])
         step_id = str(aw["step_id"])
-        cur = conn.execute(
-            """
-            UPDATE workflow_awakeables
-               SET escalated_at_us = ?,
-                   expires_at_us = ?
-             WHERE token_hash = ?
-               AND escalated_at_us IS NULL
-               AND consumed_at_us IS NULL
-               AND invalidated_at_us IS NULL
-            """,
-            (now_us, new_expires_at_us, token_hash),
+        escalated, _ = escalate_awakeable_deadline_in_tx(
+            conn,
+            run_id=run_id,
+            token_hash=token_hash,
+            new_expires_at_us=new_expires_at_us,
+            now_us=now_us,
         )
-        if cur.rowcount != 1:
+        if not escalated:
             return False
-        open_items = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT * FROM human_inbox_items
-                 WHERE workflow_run_id = ?
-                   AND awakeable_ref = ?
-                   AND status = 'open'
-                """,
-                (run_id, token_hash),
-            ).fetchall()
-        ]
-        bumped = False
-        for item_row in open_items:
-            old_rev = int(item_row["item_revision"])
-            new_rev = old_rev + 1
-            new_pin = compute_repinned_v2_if_valid_in_tx(
-                conn, item_row, new_item_revision=new_rev
-            )
-            inbox_cur = conn.execute(
-                """
-                UPDATE human_inbox_items
-                   SET severity = CASE WHEN severity = 'critical' THEN 'critical' ELSE 'high' END,
-                       snooze_until_us = NULL,
-                       item_revision = ?,
-                       review_pin_v2_sha256 = ?,
-                       updated_at_us = ?
-                 WHERE item_id = ?
-                   AND item_revision = ?
-                   AND status = 'open'
-                """,
-                (new_rev, new_pin, now_us, str(item_row["item_id"]), old_rev),
-            )
-            if inbox_cur.rowcount > 0:
-                bumped = True
-        if bumped:
-            conn.execute("UPDATE human_inbox_seq SET last_seq = last_seq + 1 WHERE id = 1")
         append_workflow_event_in_tx(
             conn,
             run_id=run_id,
@@ -3038,7 +2989,7 @@ class WorkflowEngine:
         processed: list[str] = []
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
-            decision_now_us = self.clock.wall_us()
+            decision_now_us = read_host_wall_us(self.clock, label="decision_now_us")
             rows = conn.execute(
                 """
                 SELECT a.*
@@ -3119,7 +3070,7 @@ class WorkflowEngine:
         check_no_control_or_bidi(reason, label="reason", allow_newlines=False)
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
-            now_us = self.clock.wall_us()
+            now_us = read_host_wall_us(self.clock, label="now_us")
             run = conn.execute(
                 "SELECT status FROM workflow_runs WHERE run_id = ?", (run_id,)
             ).fetchone()

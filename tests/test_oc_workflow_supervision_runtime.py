@@ -1902,6 +1902,21 @@ max_reasoning_effort = "low"
                 )
                 self.assertEqual(act_down, "downgraded_advisory_inbox_cap_dropped")
                 self.assertIsNone(id_down)
+
+                # Year-9999 cap on Tier-B inbox writes (P2-4)
+                with self.assertRaises(WorkflowSchemaError):
+                    sup._upsert_tier_b_item(
+                        kind="advisory",
+                        severity="normal",
+                        dedupe_key="cap_check_tier_b",
+                        lane_key=None,
+                        target_addr=None,
+                        target_incarnation_id=None,
+                        title="Cap check",
+                        summary_md="Must refuse > year 9999.",
+                        evidence={},
+                        now_wall_us=253_402_300_799_999_999 + 1,
+                    )
             finally:
                 store.close()
 
@@ -6515,6 +6530,146 @@ class TestWave3ACalibrationDriftInspectionAndReplay(unittest.TestCase):
                 self.assertFalse(rep_brk.complete)
                 self.assertEqual(rep_brk.incomplete_notice_item_id, "tb_brk")
                 self.assertTrue(any(e.startswith("audit_log_failed:") for e in rep_brk.errors))
+
+                # 10. Year-9999 cap on calibration replay grant build & older-DB grant execution
+                MAX_HOST_TIME_MS = 253_402_300_799_999
+                HOST_TIME_MS_LIMIT_LABEL = "9999-12-31T23:59:59.999Z"
+
+                with self.assertRaises(WorkflowSchemaError) as ctx_cal_build:
+                    build_calibration_replay_grant_body(
+                        store=store,
+                        caller=op_ctx,
+                        run_id=run_id,
+                        active_plan=plan_w3,
+                        candidate=cand_reg,
+                        sample_ids=["reg_s1"],
+                        approved_decisions_route="decisions:haiku-fast",
+                        approved_model_effort="low",
+                        model_catalog=live_cat,
+                        max_replay_spend_microusd=10_000,
+                        expires_at_ms=MAX_HOST_TIME_MS + 1,
+                    )
+                self.assertEqual(ctx_cal_build.exception.code, "INT_OUT_OF_RANGE")
+                self.assertIn(HOST_TIME_MS_LIMIT_LABEL, ctx_cal_build.exception.detail)
+
+                # Older-DB grant row past year 9999 fails closed before consuming controller grant
+                with store.write_tx() as conn:
+                    conn.execute("DELETE FROM workflow_lease_revocations WHERE run_id = ?", (run_id,))
+                    conn.execute(
+                        "UPDATE calibration_replay_grants SET expires_at_ms = ? WHERE grant_id = ?",
+                        (MAX_HOST_TIME_MS + 1, gid_tomb),
+                    )
+                consumed_old = [False]
+
+                def _must_not_consume_old(rid: str) -> object:
+                    consumed_old[0] = True
+                    return _ok_consume(rid)
+
+                with self.assertRaises(WorkflowPolicyError) as ctx_cal_old:
+                    execute_calibration_replay(
+                        store=store,
+                        caller=op_ctx,
+                        grant_id=gid_tomb,
+                        run_id=run_id,
+                        candidate_spec_digest=cand_reg.candidate_spec_digest,
+                        sample_ids=["reg_s1"],
+                        active_plan=plan_w3,
+                        runtime=CalibrationReplayRuntime(
+                            decisions_evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                            quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                            canary_scanner=_CleanScanner(),
+                            model_catalog=live_cat,
+                            clock=clock,
+                            daemon_incarnation=daemon_inc,
+                            consume_controller_grant_fn=_must_not_consume_old,
+                        ),
+                    )
+                self.assertEqual(ctx_cal_old.exception.code, "REPLAY_GRANT_INVALID_OR_EXPIRED")
+                self.assertIn(HOST_TIME_MS_LIMIT_LABEL, ctx_cal_old.exception.detail)
+                self.assertFalse(consumed_old[0])
+
+                # 11. r2 P2-2: revoke_supervision_run_local_first under host clock > year 9999
+                # still calls on_local_fence and lease_port.revoke_lease, captures notice/db/audit errors.
+                from unittest import mock
+
+                lease_revoked_calls: list[str] = []
+                orig_revoke_lease = lease_port.revoke_lease
+
+                def _spy_revoke_lease(a: Principal, rid: str, rsn: str) -> object:
+                    lease_revoked_calls.append(rid)
+                    return orig_revoke_lease(a, rid, rsn)
+
+                def _boom_notice(*_a: object) -> str | None:
+                    raise RuntimeError("notice_boom")
+
+                saved_clk_us = clock._now_us
+                try:
+                    clock._now_us = 253_402_300_799_999_999 + 1
+                    fenced_bad: list[str] = []
+                    with mock.patch.object(lease_port, "revoke_lease", side_effect=_spy_revoke_lease):
+                        rep_clk = revoke_supervision_run_local_first(
+                            store=store,
+                            actor=op,
+                            run_id=run_id,
+                            reason="bad_clock_emergency",
+                            lease_port=lease_port,
+                            clock=clock,
+                            on_local_fence=fenced_bad.append,
+                            emit_incomplete_notice_fn=_boom_notice,
+                        )
+                    self.assertEqual(fenced_bad, [run_id])
+                    self.assertEqual(lease_revoked_calls, [run_id])
+                    self.assertFalse(rep_clk.complete)
+                    self.assertTrue(any(e.startswith("db_revoke_failed:") for e in rep_clk.errors))
+                    self.assertTrue(any(e.startswith("incomplete_notice_failed:") for e in rep_clk.errors))
+                    self.assertTrue(any(e.startswith("audit_log_failed:") for e in rep_clk.errors))
+                finally:
+                    clock._now_us = saved_clk_us
+
+                # 12. r2 P3-1: mid-replay clock jump > year 9999 still finalizes grant out of 'executing'
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE calibration_replay_grants SET status = 'active', expires_at_ms = ? WHERE grant_id = ?",
+                        (clock.wall_us() // 1_000 + 600_000, gid_tomb),
+                    )
+                base_wall = clock.wall_us()
+
+                class _JumpingClock(SupervisionFakeClock):
+                    def __init__(self, start_wall: int) -> None:
+                        super().__init__(start_us=start_wall)
+                        self._calls = 0
+
+                    def wall_us(self) -> int:
+                        self._calls += 1
+                        if self._calls >= 2:
+                            return 253_402_300_799_999_999 + 1
+                        return super().wall_us()
+
+                with self.assertRaises(WorkflowSchemaError):
+                    execute_calibration_replay(
+                        store=store,
+                        caller=op_ctx,
+                        grant_id=gid_tomb,
+                        run_id=run_id,
+                        candidate_spec_digest=cand_reg.candidate_spec_digest,
+                        sample_ids=["reg_s1"],
+                        active_plan=plan_w3,
+                        runtime=CalibrationReplayRuntime(
+                            decisions_evaluator=_FnEvaluator(lambda _r, _p: _decision("healthy")),
+                            quota_ledger=InMemoryQuotaLedger(total_budget_microusd=100_000),
+                            canary_scanner=_CleanScanner(),
+                            model_catalog=live_cat,
+                            clock=_JumpingClock(base_wall),
+                            daemon_incarnation=daemon_inc,
+                            consume_controller_grant_fn=_ok_consume,
+                        ),
+                    )
+                with store.read_conn() as conn:
+                    g_fin = conn.execute(
+                        "SELECT status FROM calibration_replay_grants WHERE grant_id = ?",
+                        (gid_tomb,),
+                    ).fetchone()
+                self.assertEqual(str(g_fin["status"]), "revoked")
             finally:
                 store.close()
 

@@ -38,4 +38,17 @@ static review complete (no established P1/P2). A separate shared/exclusive lifec
 per-instance worktree locks protect selection records. Lock files are retained to preserve one
 locking domain across teardown and restart.
 
-- [x] **Human review**: checked only when the user says so
+## Reopened: what the first launch shows
+
+Found on 2026-12-26 in the first launch after an update. Review was passed before and is open again.
+
+- [ ] Say before the shared setup starts which images are built, that this happens once per version, and
+      roughly how long it takes. Show one line per step, and the full output only on an error or on request.
+- [ ] A healthy first start prints no Python traceback. A missing seccomp profile is an expected answer
+      of its check, not an error. An unsafe file is still reported.
+- [ ] Replace the raw `systemctl` lines with one plain line about the background services.
+- [ ] A second start with nothing changed builds nothing and shows none of this.
+
+The password prompts of the first launch are tracked in [prd_d2](prd_d2.md).
+
+- [ ] **Human review**: checked only when the user says so

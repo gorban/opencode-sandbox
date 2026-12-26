@@ -13,6 +13,7 @@ from oc_workflow.canonical import (
     check_no_control_or_bidi,
     domain_sha256,
     is_contract_blank,
+    require_host_time_us,
     validate_git_sha40,
     validate_hex_sha256,
     validate_opaque_id,
@@ -278,18 +279,32 @@ def _parse_resolve_pins_from_frame(
     raise DashboardWireError(ERR_FRAME_INVALID, "code_review pin_state must be normal or anomaly")
 
 
+def _require_wire_host_time_us(value: object, *, label: str, min_value: int = 0) -> int:
+    try:
+        return require_host_time_us(value, label=label, min_value=min_value)
+    except WorkflowSchemaError as exc:
+        raise DashboardWireError(ERR_INTERNAL, exc.detail) from exc
+
+
 def resume_batch_card_to_wire(card: WorkflowResumeBatchCard) -> dict[str, Any]:
     """Project WorkflowResumeBatchCard into its canonical oc.dashboard@1 wire dict."""
+    card_expires_at_us = _require_wire_host_time_us(
+        card.card_expires_at_us, label="card_expires_at_us", min_value=1
+    )
     return {
         "card_digest": card.card_digest,
-        "card_expires_at_us": card.card_expires_at_us,
+        "card_expires_at_us": card_expires_at_us,
         "card_id": card.card_id,
         "daemon_incarnation": card.daemon_incarnation,
         "eligible_entries": [
             {
                 "allowed_orchestrator_signals": list(entry.allowed_orchestrator_signals),
                 "autonomy": entry.autonomy,
-                "fresh_lease_expires_at_us": entry.fresh_lease_expires_at_us,
+                "fresh_lease_expires_at_us": _require_wire_host_time_us(
+                    entry.fresh_lease_expires_at_us,
+                    label="fresh_lease_expires_at_us",
+                    min_value=1,
+                ),
                 "head_hash": entry.head_hash,
                 "instance_name": entry.instance_name,
                 "last_event_seq": entry.last_event_seq,
@@ -525,8 +540,12 @@ class DashboardWireAdapter:
             {
                 "card_id": r.card_id,
                 "grant_generation": r.grant_generation,
-                "lease_expires_at_us": r.lease_expires_at_us,
-                "resumed_at_us": r.resumed_at_us,
+                "lease_expires_at_us": _require_wire_host_time_us(
+                    r.lease_expires_at_us, label="lease_expires_at_us", min_value=1
+                ),
+                "resumed_at_us": _require_wire_host_time_us(
+                    r.resumed_at_us, label="resumed_at_us", min_value=0
+                ),
                 "run_id": r.run_id,
                 "state_version": r.state_version,
             }

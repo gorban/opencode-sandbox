@@ -64,6 +64,11 @@ const lease = (): O => frame('pl-lease-pending', 'query.approval.get:apr-pl-01')
 const resume = (): O => frame('pl-restart-paused', 'query.approval.get:apr-pl-02');
 const decision = (): O => frame('pl-decision-open', 'query.inbox.get:hi-pl-03');
 const tree = (): O => frame('design-triage', 'query.workspace.tree');
+const workflowDef = (): O => {
+  const f = frame('pl-change-review', 'query.workflow.definition:user/docs-lint');
+  for (const stage of f['data'].stages) if (stage.kind === 'terminal') stage.kind = 'deterministic';
+  return f;
+};
 const launch = (): O => frame('design-triage', 'query.approval.get:apr-a91d');
 /** A whole frame, as the schema requires it: a partial one is `semantic.unchecked`, since the walk checks `required`. */
 const SESSION = { read_session_id: `${'s'.repeat(31)}1`, session_generation: 1 };
@@ -582,6 +587,29 @@ describe('the walk over a real frame: one defect, the rule, the path and the cod
     const t = tree();
     t['data'].projects.push({ ...t['data'].projects[0] }, { ...t['data'].projects[1] });
     expect(checkSemanticAfterSchema(RES['query.workspace.tree']!, t as never)).toEqual(violation(RULE.uniqueProjectId, `/data/projects/${t['data'].projects.length - 2}/id`));
+  });
+
+  it('unique stage node_ref in workflow.definition: empty and non-contiguous accepted, only the second use reported', () => {
+    expect(checkSemanticAfterSchema(RES['query.workflow.definition']!, workflowDef() as never)).toEqual(ok);
+    const empty = workflowDef();
+    empty['data'].stages = [];
+    empty['data'].transitions = [];
+    expect(checkSemanticAfterSchema(RES['query.workflow.definition']!, empty as never)).toEqual(ok);
+    const nonContig = workflowDef();
+    nonContig['data'].stages[1].node_ref = 5;
+    nonContig['data'].stages[2].node_ref = 10;
+    nonContig['data'].transitions[0].to_ref = 5;
+    nonContig['data'].transitions[1].to_ref = 10;
+    expect(checkSemanticAfterSchema(RES['query.workflow.definition']!, nonContig as never)).toEqual(ok);
+    const adj = workflowDef();
+    adj['data'].stages[2].node_ref = 1;
+    expect(checkSemanticAfterSchema(RES['query.workflow.definition']!, adj as never)).toEqual(violation(RULE.uniqueNodeRef, '/data/stages/2/node_ref'));
+    const nonAdj = workflowDef();
+    nonAdj['data'].stages[2].node_ref = 0;
+    expect(checkSemanticAfterSchema(RES['query.workflow.definition']!, nonAdj as never)).toEqual(violation(RULE.uniqueNodeRef, '/data/stages/2/node_ref'));
+    const multi = workflowDef();
+    multi['data'].stages.push({ ...multi['data'].stages[0] }, { ...multi['data'].stages[1] });
+    expect(validateFrame(multi as never, RES['query.workflow.definition']!, undefined, () => true)).toEqual(violation(RULE.uniqueNodeRef, '/data/stages/3/node_ref'));
   });
 
   it('reachable_effects is sorted and without a repeat, on a lease card and on a resume entry', () => {

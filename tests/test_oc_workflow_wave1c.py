@@ -1095,7 +1095,13 @@ when = "gate_timeout_fail"
             self.h.operator_dash, owner_scope=f"run:{r9}", item_id=p9.item_id
         )
         self.assertEqual(v9["actions"], [])
-        self.assertIsNotNone(v9["recovery_line"])
+        expected_recovery_line = (
+            "No dashboard action is available. A gate timeout ends this wait "
+            "only while the run is running and its plan can be loaded. "
+            "Revoking a run by hand is not available yet."
+        )
+        self.assertEqual(v9["recovery_line"], expected_recovery_line)
+        self.assertNotIn("attended CLI", str(v9["recovery_line"]))
         a9_noplan = AnomalyPinAssertion(
             displayed_item_revision=1,
             displayed_content_digest=str(v9["content_digest"]),
@@ -2703,6 +2709,88 @@ class TestWave1BMigrationEdges(unittest.TestCase):
             self.assertEqual(detect_inbox_schema_mode(reopened.conn), "wave1c")
         finally:
             reopened.close()
+
+
+class TestHostTimeYear9999CapDashboardWire(unittest.TestCase):
+    """Host wire serializers fail closed with ERR_INTERNAL on year-10000 timestamps."""
+
+    def test_resume_card_and_receipt_wire_serializers_refuse_past_year_9999(self) -> None:
+        from dataclasses import replace
+        from oc_workflow.ports import (
+            EffectiveTargetScope,
+            WorkflowResumeBatchCard,
+            WorkflowResumeBatchEntry,
+        )
+        from oc_workflow.restart import ResumedRunReceipt
+
+        MAX_HOST_TIME_US = 253_402_300_799_999_999
+        HOST_TIME_US_LIMIT_LABEL = "9999-12-31T23:59:59.999999Z"
+
+        entry = WorkflowResumeBatchEntry(
+            run_id="wfrun_wire_1",
+            workflow_id="builtin/test",
+            spec_digest="a" * 64,
+            workflow_plan_digest="b" * 64,
+            semantics_version="wave1-statechart-v1",
+            route_kind="synthetic",
+            instance_name="inst-wire-1",
+            autonomy="observe_only",
+            started_by_role="operator",
+            state_version=1,
+            last_event_seq=1,
+            head_hash="c" * 64,
+            reserved_grant_generation=1,
+            target_scope=EffectiveTargetScope("launched_targets", (), False),
+            allowed_orchestrator_signals=(),
+            reachable_effects=(),
+            remaining_limits_json="{}",
+            fresh_lease_expires_at_us=MAX_HOST_TIME_US,
+        )
+        card_ok = WorkflowResumeBatchCard(
+            card_id="wfbatch_" + "1" * 32,
+            daemon_incarnation="d" * 64,
+            operator_session_id="sess_1",
+            card_expires_at_us=MAX_HOST_TIME_US,
+            eligible_entries=(entry,),
+            excluded_runs_with_reasons=(),
+            card_digest="e" * 64,
+        )
+        wired = resume_batch_card_to_wire(card_ok)
+        self.assertEqual(wired["card_expires_at_us"], MAX_HOST_TIME_US)
+
+        with self.assertRaises(DashboardWireError) as ctx_c:
+            resume_batch_card_to_wire(replace(card_ok, card_expires_at_us=MAX_HOST_TIME_US + 1))
+        self.assertEqual(ctx_c.exception.code, ERR_INTERNAL)
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_c.exception.detail)
+
+        with self.assertRaises(DashboardWireError) as ctx_e:
+            resume_batch_card_to_wire(
+                replace(
+                    card_ok,
+                    eligible_entries=(replace(entry, fresh_lease_expires_at_us=MAX_HOST_TIME_US + 1),),
+                )
+            )
+        self.assertEqual(ctx_e.exception.code, ERR_INTERNAL)
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_e.exception.detail)
+
+        with tempfile.TemporaryDirectory() as td:
+            h = _Wave1CHarness(td)
+            try:
+                bad_receipt = ResumedRunReceipt(
+                    card_id="wfbatch_" + "1" * 32,
+                    run_id="wfrun_wire_1",
+                    grant_generation=2,
+                    lease_expires_at_us=MAX_HOST_TIME_US + 1,
+                    resumed_at_us=1_000,
+                    state_version=2,
+                )
+                with mock.patch.object(h.restart, "approve_resume_batch", return_value=[bad_receipt]):
+                    with self.assertRaises(DashboardWireError) as ctx_r:
+                        h.adapter.approve_resume_batch_wire(h.op_session)
+                self.assertEqual(ctx_r.exception.code, ERR_INTERNAL)
+                self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_r.exception.detail)
+            finally:
+                h.close()
 
 
 if __name__ == "__main__":

@@ -478,6 +478,11 @@ capability gates keep the project-scoped overlay decision below open).
       qualification first. The views are:
       `Tier B Human Inbox` drawer (strictly separate from `Tier A Approval Inbox`), `Tier C Health
       Ribbon`, `Workflows` panel, and closed `oc-ui@1` Svelte component catalog with provenance pills.
+- [ ] **(open; not decided for a release)** Attended CLI `inbox list`, `inbox inspect` (including
+      terminal-safe inspection of stored unverified pins on anomaly items), and `inbox decide`
+      commands for Tier B human inbox items: no attended CLI inbox commands exist yet; design and
+      release scoping remain open pending Gate 1 review. Until shipped, host and dashboard copy must
+      not direct operators to an unavailable CLI command.
 - [x] Author minimal `builtin/prd-delivery-pipeline.toml` + `SKILL.md` (Wave 1: single `ship_lane`,
       one `safe_run` verification step, and one non-blocking `human_gate_async` gate; implemented
       in `oc_workflow/builtin_pipeline.py`, PR #126).
