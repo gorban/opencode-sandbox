@@ -2813,6 +2813,53 @@ check "-d -a: our build untagged and removed"   sh -c "grep -qx 'podman untag $A
 check "-d -a: foreign image on our tag kept"    ! grep -q "$B" <(grep -E 'untag|rmi' "$T/stub.log")
 check "-d -a: never removes images by force or by tag" ! grep -qE 'rmi -f|rmi .*oc-(agent|chromium)|image prune' "$T/stub.log"
 
+echo "remote CLI flag validation and early dispatch"
+remote_out=$(pathrun -- --remote -d -a)
+check "--remote refuses -d -a" grep -q -- '--remote does not support -d -a' <<<"$remote_out"
+check "--remote -d -a never touches local podman" ! grep -q '^podman ' "$T/stub.log"
+remote_out=$(pathrun -- --remote -d)
+check "--remote -d requires -i NAME" grep -q -- '--remote -d requires -i NAME' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --mini)
+check "--remote refuses --mini" grep -q -- '--remote does not support --mini' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -p)
+check "--remote refuses -p" grep -q -- '--remote does not support -p, -D, -P or -W' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -D)
+check "--remote refuses -D" grep -q -- '--remote does not support -p, -D, -P or -W' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -P 3000)
+check "--remote refuses -P" grep -q -- '--remote does not support -p, -D, -P or -W' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -W repo)
+check "--remote refuses -W" grep -q -- '--remote does not support -p, -D, -P or -W' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -n)
+check "--remote refuses -n" grep -q -- '--remote does not support -n, -k, -K, -r or -y' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --preflight -l)
+check "--remote refuses conflicting action flags" grep -q -- '--remote accepts at most one of --preflight, -l, -x or -d' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --preflight --provider openai)
+check "--remote --preflight refuses --provider" grep -q -- '--provider cannot be combined with --preflight' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --provider claude/work)
+check "--remote refuses --provider claude with clear message" bash -c 'grep -q "Claude is not available in a remote sandbox yet" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+remote_out=$(pathrun -- --remote -C app)
+check "--remote refuses -C until transfer wiring lands" grep -q -- '--remote does not support -C yet' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --preflight -C app)
+check "--remote --preflight refuses -C" grep -q -- '--remote does not support -C yet' <<<"$remote_out"
+remote_out=$(pathrun -- --purge-workspace -d)
+check "--purge-workspace requires --remote and -d" grep -q -- '--purge-workspace requires --remote and -d' <<<"$remote_out"
+remote_out=$(pathrun -- --preflight)
+check "--preflight requires --remote" grep -q -- '--preflight requires --remote' <<<"$remote_out"
+remote_out=$(pathrun -- --remote=)
+check "--remote= requires a profile name" grep -q -- '--remote= needs a profile name' <<<"$remote_out"
+remote_out=$(pathrun -- --remote=../bad)
+check "--remote= rejects traversal profile names" grep -q -- 'invalid --remote profile name' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --remote=work)
+check "--remote refuses duplicate specification" grep -q -- '--remote may only be specified once' <<<"$remote_out"
+remote_out=$(pathrun -- --remote --push-workspace app)
+check "--remote refuses --push-workspace until transfer wiring lands" grep -q -- '--push-workspace is not supported yet' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-patch)
+check "--remote refuses pull-patch until transfer wiring lands" grep -q -- '--remote does not support pull-patch yet' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -i dev1 pull-files)
+check "--remote refuses pull-files until transfer wiring lands" grep -q -- '--remote does not support pull-files yet' <<<"$remote_out"
+remote_out=$(pathrun -- --remote=work --preflight)
+check "--remote fails closed without falling back to local podman" bash -c 'grep -q "Remote SSH profile error" <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+
 echo "sandbox tree, worktrees and relabelling (in containers)"
 if [[ -n ${OC_TEST_NO_PODMAN:-} ]]; then echo "  skip  (OC_TEST_NO_PODMAN)"; else
   if [[ -n ${CONTAINER_ID:-} ]] && command -v distrobox-host-exec >/dev/null; then H=(distrobox-host-exec); else H=(); fi

@@ -515,6 +515,7 @@ PYTHON_FILES = (
     'oc_remote/bundle.py',
     'oc_remote/config.py',
     'oc_remote/preflight.py',
+    'oc_remote/session.py',
     'oc_remote/ssh.py',
     'oc_remote/templates.py',
     'oc_remote/transfer.py',

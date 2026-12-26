@@ -819,6 +819,133 @@ class SessionEntryPointTest(unittest.TestCase):
                 self.assertIn('could not disable core dumps', stderr.getvalue())
                 parent.assert_not_called()
 
+    def test_read_remote_intent_validates_size_and_json_object(self):
+        rfd, wfd = os.pipe()
+        os.write(wfd, b'{"action":"list","instance":"default"}\n')
+        os.close(wfd)
+        self.assertEqual(self.namespace['_read_remote_intent'](rfd), {'action': 'list', 'instance': 'default'})
+
+        rfd, wfd = os.pipe()
+        os.write(wfd, b'[]\n')
+        os.close(wfd)
+        with self.assertRaisesRegex(ValueError, 'JSON object'):
+            self.namespace['_read_remote_intent'](rfd)
+
+        rfd, wfd = os.pipe()
+        os.write(wfd, b'{"a":1}')
+        os.close(wfd)
+        self.assertEqual(self.namespace['_read_remote_intent'](rfd), {'a': 1})
+
+        oversized = BytesIO(b'x' * 70000)
+        with patch.object(self.namespace['os'], 'fdopen', return_value=oversized):
+            with self.assertRaisesRegex(ValueError, 'too large'):
+                self.namespace['_read_remote_intent'](99)
+
+    def test_main_remote_session_dispatches_and_handles_unavailable_bootstrap(self):
+        streams = SimpleNamespace(
+            flags=isolated_flags(),
+            argv=[str(SESSION), '--remote-session'],
+            stdin=StringIO(),
+            stdout=StringIO(),
+            stderr=StringIO(),
+        )
+        package = ModuleType('oc_openai')
+        cli = ModuleType('oc_openai.cli')
+        cli.StreamTerminal = Mock()
+        remote_pkg = ModuleType('oc_remote')
+        remote_session = ModuleType('oc_remote.session')
+        remote_session.run_remote_cli_intent = Mock(return_value=19)
+        load = Mock()
+        rparent = Mock(return_value=101)
+        rintent = Mock(return_value={'action': 'preflight'})
+        close_fd = Mock()
+        self.namespace.update(
+            sys=streams,
+            _admission_parent=rparent,
+            _read_remote_intent=rintent,
+            _load_package=load,
+        )
+        modules = {
+            'oc_openai': package,
+            'oc_openai.cli': cli,
+            'oc_remote': remote_pkg,
+            'oc_remote.session': remote_session,
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(self.namespace['os'], 'close', close_fd),
+            patch.object(signal, 'signal') as set_sig,
+        ):
+            self.assertEqual(self.namespace['main'](), 19)
+            close_fd.assert_called_once_with(4)
+            self.assertEqual(
+                load.call_args_list,
+                [call(name) for name in self.namespace['_REMOTE_PACKAGES']],
+            )
+            remote_session.run_remote_cli_intent.assert_called_once_with(
+                {'action': 'preflight'},
+                terminal=cli.StreamTerminal.return_value,
+            )
+            self.assertEqual(
+                set_sig.call_args_list,
+                [call(signal.SIGINT, signal.default_int_handler), call(signal.SIGQUIT, signal.SIG_DFL)],
+            )
+            load.reset_mock()
+            close_fd.reset_mock()
+            remote_session.run_remote_cli_intent.reset_mock()
+            load.side_effect = [None, None, None, None, None, ValueError('bad claude package')]
+            self.assertEqual(self.namespace['main'](), 1)
+            self.assertIn('trusted workstation supervisor unavailable', streams.stderr.getvalue())
+            remote_session.run_remote_cli_intent.assert_not_called()
+            load.reset_mock(side_effect=True)
+            close_fd.reset_mock()
+            rparent.side_effect = ValueError('bad remote parent')
+            self.assertEqual(self.namespace['main'](), 1)
+            self.assertIn('trusted workstation supervisor unavailable', streams.stderr.getvalue())
+            close_fd.assert_not_called()
+            load.assert_not_called()
+            remote_session.run_remote_cli_intent.assert_not_called()
+
+    def test_isolated_remote_packages_load_default_and_remote_adapters(self):
+        import json
+        import subprocess
+        import tempfile
+
+        script = (
+            "import importlib.util, json, sys\n"
+            "from pathlib import Path\n"
+            "from unittest import mock\n"
+            "session_path = Path(sys.argv[1])\n"
+            "spec = importlib.util.spec_from_file_location('oc_openai_session_probe', session_path)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "for name in mod._REMOTE_PACKAGES:\n"
+            "    mod._load_package(name)\n"
+            "from oc_providers.registry import UnqualifiedProviderAdapter, default_session_adapters\n"
+            "from oc_remote import session as remote_session\n"
+            "default_keys = sorted(default_session_adapters(backend_factory=lambda: object()))\n"
+            "with mock.patch('oc_openai.live.make_backend', return_value=object()):\n"
+            "    remote_adapters = remote_session._resolve_active_adapters(None)\n"
+            "print(json.dumps({\n"
+            "    'default_keys': default_keys,\n"
+            "    'remote_keys': sorted(remote_adapters),\n"
+            "    'remote_claude_unqualified': isinstance(remote_adapters['claude'], UnqualifiedProviderAdapter),\n"
+            "}))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix='oc-ib-remote-neutral-') as neutral:
+            res = subprocess.run(
+                ['/usr/bin/python3', '-IB', '-c', script, str(SESSION)],
+                cwd=neutral,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload['default_keys'], ['claude', 'google', 'openai'])
+        self.assertEqual(payload['remote_keys'], ['claude', 'google', 'openai'])
+        self.assertTrue(payload['remote_claude_unqualified'])
+
     def test_script_entry_refuses_an_unqualified_invocation(self):
         stderr = StringIO()
         with patch.object(sys, 'argv', [str(SESSION)]), redirect_stderr(stderr), \

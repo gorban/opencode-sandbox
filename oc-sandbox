@@ -66,6 +66,8 @@ RESERVED_NAMES=" agent chromium chrome postgres pg dind home openai-relay openai
 usage() {
   cat <<EOF
 Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n] [-p] [-D] [-K] [-P HOST:POD]... [-C DIR] [-W REPO[:BRANCH]]
+       ${0##*/} --remote[=NAME] [--provider KIND[/LABEL]] [-i NAME]
+       ${0##*/} --remote[=NAME] --preflight | -l | [-i NAME] -x | -i NAME -d [--purge-workspace]
        ${0##*/} [-i NAME] -x | -l | -k | [-i NAME] -d [-a] [-y] | -h
        ${0##*/} openai {connect LABEL [--no-browser]|select LABEL|status|verify|recover-hold LABEL|disconnect [LABEL]}
        ${0##*/} google {connect LABEL|status|recover-hold LABEL|disconnect LABEL}
@@ -80,7 +82,14 @@ Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n]
   --mini      Launch OpenCode Mini (built-in minimal UI on the pinned OpenCode binary) instead of full OpenCode.
   --no-mini   Launch full OpenCode even when [launch].mini = true in ~/.config/oc-sandbox/providers.toml.
   --provider KIND[/LABEL]
-              Restrict this launch to a single enabled, qualified provider instance (e.g. openai, openai/personal, google, or google/personal).
+              Restrict this launch to a single enabled, qualified provider instance (e.g. openai, openai/LABEL, google, or google/LABEL).
+  --remote[=NAME]
+              Run the OpenCode sandbox on a configured remote Linux host over hardened SSH while
+              keeping all provider credentials, OAuth sessions, and inference brokers on this workstation.
+              Uses ~/.config/oc-sandbox/remote-ssh.env (or remote-ssh.NAME.env).
+  --preflight With --remote, verify remote prerequisites (Podman, SELinux Enforcing, tunneling, disk).
+  --purge-workspace
+              With --remote -i NAME -d, also remove the remote workspace for that instance.
   -i NAME     Work on instance NAME (default: the "default" instance). Every instance has its own
               pod, Chromium (and profile), Postgres data and docker-in-docker storage, so several can
               run the same app on the same ports at once. Names: a-z, 0-9, '-'.
@@ -393,9 +402,36 @@ atomic_host_file() {  # destination, mode; contents on stdin
 DELETE=0 ALL=0 REBUILD=0 NOLAUNCH=0 YES=0 LISTKEYS=0 NOKEY=0 EXEC=0 PG=0 DIND=0 LIST=0
 INST="" INST_SET=0 CWD_ARG="" WT_ARG="" PORT_ARGS=() PROVIDER="" PROVIDER_SET=0
 CLI_UI_MODE="default" UI_MODE_SET=0
+REMOTE=0 REMOTE_NAME="" PURGE_WORKSPACE=0 REMOTE_PREFLIGHT=0 REMOTE_TRANSFER_UNSUPPORTED=0
 GETOPTS_ARGS=()
 while (( $# )); do
   case $1 in
+    --remote)
+      (( !REMOTE )) || die "--remote may only be specified once"
+      REMOTE=1 REMOTE_NAME=""
+      shift
+      ;;
+    --remote=*)
+      (( !REMOTE )) || die "--remote may only be specified once"
+      REMOTE=1 REMOTE_NAME=${1#--remote=}
+      [[ -n $REMOTE_NAME ]] || die "--remote= needs a profile name"
+      LC_ALL=C
+      [[ $REMOTE_NAME =~ ^[a-z0-9][a-z0-9._-]{0,31}$ && $REMOTE_NAME != *..* && $REMOTE_NAME != *. ]] ||
+        die "invalid --remote profile name '$REMOTE_NAME'"
+      shift
+      ;;
+    --purge-workspace)
+      PURGE_WORKSPACE=1
+      shift
+      ;;
+    --preflight)
+      REMOTE_PREFLIGHT=1
+      shift
+      ;;
+    --push-workspace|--push-workspace=*)
+      REMOTE_TRANSFER_UNSUPPORTED=1
+      shift
+      ;;
     --mini)
       (( !UI_MODE_SET )) || die "--mini and --no-mini may only be specified once"
       CLI_UI_MODE="mini" UI_MODE_SET=1
@@ -432,6 +468,18 @@ while (( $# )); do
       ;;
   esac
 done
+if (( REMOTE_TRANSFER_UNSUPPORTED )); then
+  die "--push-workspace is not supported yet; workspace push/pull arrives in a follow-up change"
+fi
+if (( REMOTE )); then
+  for arg in "${GETOPTS_ARGS[@]}"; do
+    case $arg in
+      pull-patch|pull-files)
+        die "--remote does not support $arg yet; workspace push/pull arrives in a follow-up change"
+        ;;
+    esac
+  done
+fi
 if [[ -n $PROVIDER ]]; then
   provider_kind=${PROVIDER%%/*}
   provider_inst=""
@@ -444,7 +492,12 @@ if [[ -n $PROVIDER ]]; then
   fi
   case $provider_kind in
     openai|google) ;;
-    claude) die "--provider $PROVIDER is not yet qualified for sandbox launch" ;;
+    claude)
+      if (( REMOTE )); then
+        die "--provider $PROVIDER: Claude is not available in a remote sandbox yet"
+      fi
+      die "--provider $PROVIDER is not yet qualified for sandbox launch"
+      ;;
     *) die "unsupported provider '$PROVIDER' (supported: openai, google)" ;;
   esac
 fi
@@ -469,6 +522,29 @@ fi
 if (( ALL && !DELETE )); then die "-a only makes sense with -d"; fi
 if (( DELETE || EXEC || LIST || LISTKEYS )) && { (( PG || DIND || ${#PORT_ARGS[@]} )) || [[ -n $CWD_ARG$WT_ARG ]]; }; then
   die "-p, -D, -P, -C and -W only apply when setting up or starting an instance"
+fi
+if (( PURGE_WORKSPACE )) && (( !REMOTE || !DELETE )); then
+  die "--purge-workspace requires --remote and -d"
+fi
+if (( REMOTE_PREFLIGHT )) && (( !REMOTE )); then
+  die "--preflight requires --remote"
+fi
+if (( REMOTE )); then
+  (( !ALL )) || die "--remote does not support -d -a; use --remote -i NAME -d --purge-workspace to remove one remote instance and its workspace"
+  (( !PG && !DIND && !${#PORT_ARGS[@]} )) && [[ -z $WT_ARG ]] ||
+    die "--remote does not support -p, -D, -P or -W"
+  (( !UI_MODE_SET )) || die "--remote does not support --mini or --no-mini"
+  (( !NOLAUNCH && !LISTKEYS && !NOKEY && !REBUILD && !YES )) ||
+    die "--remote does not support -n, -k, -K, -r or -y"
+  (( REMOTE_PREFLIGHT + LIST + DELETE + EXEC <= 1 )) ||
+    die "--remote accepts at most one of --preflight, -l, -x or -d"
+  if (( REMOTE_PREFLIGHT )) && [[ -n $PROVIDER ]]; then
+    die "--provider cannot be combined with --preflight"
+  fi
+  [[ -z $CWD_ARG ]] || die "--remote does not support -C yet; workspace push/pull arrives in a follow-up change"
+  if (( DELETE && !INST_SET )); then
+    die "--remote -d requires -i NAME (use -i default for the default instance)"
+  fi
 fi
 DNS_MODE=${OC_DNS_MODE-host}
 case $DNS_MODE in
@@ -564,7 +640,7 @@ PYCODE
 }
 
 MANAGED_MODE=0
-if (( !DELETE && !LIST && !EXEC && !LISTKEYS )) && detect_managed_mode; then
+if (( !REMOTE && !DELETE && !LIST && !EXEC && !LISTKEYS )) && detect_managed_mode; then
   MANAGED_MODE=1
 fi
 
@@ -599,6 +675,64 @@ if [[ -n $WT_ARG ]]; then
   WT_BRANCH=${WT_BRANCH:-$ILABEL}
   valid_relpath "$WT_REPO" || die "-W: '$WT_REPO' must be a plain relative path inside $SB"
   [[ $WT_BRANCH =~ ^[A-Za-z0-9._/@+-]+$ ]] || die "-W: invalid branch name '$WT_BRANCH'"
+fi
+
+run_remote_mode() {
+  local helper remote_intent remote_action=launch remote_cwd=/sandbox terminal_in terminal_out remote_pid remote_rfd remote_wfd rc=0
+  helper=$SCRIPT_DIR/oc-openai-session.py
+  verify_openai_helper "$helper"
+  case "$REMOTE_PREFLIGHT:$LIST:$DELETE:$EXEC" in
+    1:*) remote_action=preflight ;;
+    0:1:*) remote_action=list ;;
+    0:0:1:*) remote_action=delete ;;
+    0:0:0:1) remote_action=exec ;;
+  esac
+  [[ -z $CWD_ARG ]] || remote_cwd=/sandbox/$CWD_ARG
+  remote_intent=$(/usr/bin/python3 -IB -c '
+import json, sys
+print(json.dumps({
+    "remote_name": sys.argv[1] or None,
+    "instance": sys.argv[2],
+    "action": sys.argv[3],
+    "provider_filter": sys.argv[4],
+    "cwd": sys.argv[5],
+    "purge_workspace": sys.argv[6] == "1",
+    "agent_mem": sys.argv[7],
+    "script_dir": sys.argv[8],
+    "config_dir": sys.argv[9],
+    "state_dir": sys.argv[10],
+    "sandbox_root": sys.argv[11],
+}))
+' "$REMOTE_NAME" "$ILABEL" "$remote_action" "$PROVIDER" "$remote_cwd" "$PURGE_WORKSPACE" \
+  "$AGENT_MEM" "$SCRIPT_DIR" "$CONF_DIR" "$STATE" "$SB")
+  exec {terminal_in}<&0 {terminal_out}>&1
+  coproc OC_REMOTE_SESSION {
+    cd -- "$SCRIPT_DIR" || exit 2
+    exec /usr/bin/env -i HOME="$HOME" TERM="${TERM:-xterm-256color}" PATH=/usr/bin:/bin \
+      SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
+      /usr/bin/python3 -IB "$helper" --remote-session \
+      3<&0 4>&1 0<&"$terminal_in" 1>&"$terminal_out" {terminal_in}<&- {terminal_out}>&-
+  }
+  remote_pid=$!
+  remote_rfd=${OC_REMOTE_SESSION[0]}
+  remote_wfd=${OC_REMOTE_SESSION[1]}
+  exec {terminal_in}<&- {terminal_out}>&-
+  trap '' INT PIPE
+  trap 'kill -TERM "$remote_pid" 2>/dev/null || true' TERM
+  trap 'kill -HUP "$remote_pid" 2>/dev/null || true' HUP
+  printf '%s\n' "$remote_intent" >&"$remote_wfd" || true
+  IFS= read -r -u "$remote_rfd" _ || true
+  exec {remote_rfd}<&- {remote_wfd}>&- 2>/dev/null || true
+  while :; do
+    rc=0
+    wait "$remote_pid" && break || rc=$?
+    kill -0 "$remote_pid" 2>/dev/null || break
+  done
+  exit "$rc"
+}
+
+if (( REMOTE )); then
+  run_remote_mode
 fi
 
 # ---- run podman/systemctl on the host even when invoked from a distrobox ----

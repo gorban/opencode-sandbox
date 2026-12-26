@@ -1,0 +1,1642 @@
+"""Workstation multi-provider remote sandbox session supervisor and CLI lifecycle."""
+
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import fcntl
+import hmac
+import json
+import os
+from pathlib import Path
+import posixpath
+import re
+import secrets
+import select
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import NoReturn
+
+from oc_openai.managed.relay import grant_record
+from oc_openai.session_relay import readiness_mac
+from oc_providers.catalog import LaunchRefusedError, build_multi_provider_opencode_config, plan_interactive_launch
+from oc_providers.config import load_provider_config
+from oc_providers.contracts import (
+    RELAY_PORT_MAX,
+    RELAY_PORT_MIN,
+    ProviderIntegrityError,
+    ProviderSessionAdapter,
+    ReadinessState,
+    SlotHandle,
+)
+from oc_providers.registry import UnqualifiedProviderAdapter, default_session_adapters
+
+from .bundle import BundleError, RemoteBundle, build_remote_bundle, build_stdin_bootstrap
+from .config import (
+    RemoteConfigError,
+    RemoteProfile,
+    load_remote_profile,
+    validate_instance_name,
+    validate_remote_name,
+    walk_trusted_path,
+)
+from .preflight import PreflightError, PreflightResult, run_remote_preflight
+from .ssh import (
+    HardenedSshClient,
+    ManagedAgent,
+    SshTransportError,
+    attach_ssh_argv,
+    managed_ssh_agent,
+    resolve_and_pin_host_ip,
+    stripped_ssh_env,
+    terminate_process_group,
+)
+from .worker import WorkerError, sanitize_ascii
+
+
+_MAX_RPC_LINE = 1_048_576
+_MAX_TTL_SECONDS = 28_800
+_DEFAULT_TTL_SECONDS = 28_800
+_DEFAULT_AGENT_MEM = "4g"
+_MAX_SLOTS = RELAY_PORT_MAX - RELAY_PORT_MIN + 1
+_MAX_REMOTE_SOCK_BYTES = 95
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_MCS_RE = re.compile(r"\As0:c(\d{1,4}),c(\d{1,4})\Z", re.ASCII)
+_SANDBOX_DIR = "/sandbox"
+_SHORT_TMP_ROOT = Path("/", "tmp")
+_REQUIRED_AGENT_MOUNTS = frozenset({_SANDBOX_DIR, "/etc/opencode/opencode.json"})
+_FORBIDDEN_AGENT_ENV_PREFIXES = ("OPENAI_", "ANTHROPIC_", "GOOGLE_", "GEMINI_", "CLAUDE_", "SSH_AUTH_SOCK")
+_REQUIRED_RELAY_MOUNTS = frozenset({"/source", "/provider", "/grant", "/proof"})
+
+_NEXT_PREFLIGHT = "run --remote --preflight to verify remote host prerequisites"
+_REMOTE_CLAUDE_UNAVAILABLE = "Claude is not available in a remote sandbox yet."
+_REMOTE_CLAUDE_SKIPPED = "Claude is not available in a remote sandbox yet; starting with the other providers."
+_CLAUDE_KIND = "claude"
+_NEXT_CLEANUP = "inspect remote instances with --remote -l or clean up with --remote -i <INST> -d"
+_STATE_DISCONNECTED = "disconnected"
+_SESSIONS_SUBDIR = "remote-sessions"
+
+
+class _SessionStopRequested(BaseException):
+    """Raised once on SIGINT/SIGTERM/SIGHUP so cleanup completes uninterrupted."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        super().__init__(f"signal {signum}")
+
+
+class _RemoteSignalGuard:
+    """Turn INT/TERM/HUP into one stop request and ignore further signals during cleanup."""
+
+    _SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def __init__(self) -> None:
+        self.stop_signal: int | None = None
+        self._cleaning_up = False
+        self._previous: dict[int, object] = {}
+
+    def _handle(self, signum: int, _frame: object) -> None:
+        if self._cleaning_up or self.stop_signal is not None:
+            return
+        self.stop_signal = signum
+        self._cleaning_up = True
+        raise _SessionStopRequested(signum)
+
+    def begin_cleanup(self) -> None:
+        self._cleaning_up = True
+
+    def __enter__(self) -> "_RemoteSignalGuard":
+        for sig in self._SIGNALS:
+            self._previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, self._handle)
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        for sig, prev in self._previous.items():
+            signal.signal(sig, prev)  # type: ignore[arg-type]
+
+
+@dataclass
+class _LaunchState:
+    pod_id: str | None = None
+    agent_started: bool = False
+    tunnel_proc: subprocess.Popen[bytes] | None = None
+    attach_proc: subprocess.Popen[bytes] | None = None
+    workspace_dir: str = ""
+    workspace_reused: bool = False
+
+
+class _RevocationTracker:
+    """Track mid-session workstation slot revocations and signal when all slots are revoked."""
+
+    def __init__(self, total_slots: int, out_write: Callable[[str], None]) -> None:
+        self._total = total_slots
+        self._out_write = out_write
+        self._lock = threading.Lock()
+        self._revoked: set[int] = set()
+        self.all_revoked = threading.Event()
+
+    def on_slot_revoked(self, slot_index: int, display_id: str) -> None:
+        safe_id = sanitize_ascii(display_id)
+        with self._lock:
+            self._revoked.add(slot_index)
+            all_gone = len(self._revoked) >= self._total
+        if all_gone:
+            self.all_revoked.set()
+            self._out_write(
+                f"Provider account '{safe_id}' was revoked; all session accounts are revoked, ending session."
+            )
+        else:
+            self._out_write(
+                f"Provider account '{safe_id}' was revoked; remaining session accounts stay active."
+            )
+
+
+class RemoteSessionError(RuntimeError):
+    """Structured pre-start or runtime failure with cause and next step."""
+
+    def __init__(self, code: str, cause: str, next_step: str) -> None:
+        self.code = code
+        self.cause = sanitize_ascii(cause)
+        self.next_step = sanitize_ascii(next_step)
+        super().__init__(f"{self.cause}; {self.next_step}")
+
+
+def format_remote_error(exc: BaseException) -> str:
+    """Format any remote pre-start or runtime error as one plain cause + next-step sentence."""
+    if isinstance(exc, RemoteSessionError):
+        return f"Remote launch failed: {exc.cause}; {exc.next_step}."
+    if isinstance(exc, RemoteConfigError):
+        return (
+            f"Remote SSH profile error ({sanitize_ascii(str(exc))}); "
+            "check ~/.config/oc-sandbox/remote-ssh.env permissions (0600), keys, and known_hosts pin."
+        )
+    if isinstance(exc, SshTransportError):
+        return (
+            f"SSH transport failed ({sanitize_ascii(str(exc))}); "
+            "verify your SSH agent key and remote host reachability, then run --remote --preflight."
+        )
+    if isinstance(exc, PreflightError):
+        remediation = sanitize_ascii(exc.remediation) if exc.remediation else _NEXT_PREFLIGHT
+        return f"Remote preflight failed ({sanitize_ascii(str(exc))}); {remediation}."
+    if isinstance(exc, BundleError):
+        return (
+            f"Remote runner bundle failed ({sanitize_ascii(str(exc))}); "
+            "verify your local checkout integrity and re-run --remote --preflight."
+        )
+    if isinstance(exc, WorkerError):
+        if exc.code == "instance_already_active":
+            return (
+                f"Remote worker error ({sanitize_ascii(exc.message)}); "
+                "attach with --remote -i <INST> -x or remove it with --remote -i <INST> -d."
+            )
+        return f"Remote worker error ({sanitize_ascii(exc.message)}); {_NEXT_CLEANUP}."
+    return f"Remote session failed ({sanitize_ascii(str(exc))}); {_NEXT_PREFLIGHT}."
+
+
+def _atomic_write_private(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _mkdir_trusted_private(parent: Path, name: str, *, sandbox_root: Path) -> Path:
+    target = parent / name
+    try:
+        os.mkdir(target, 0o700)
+    except FileExistsError:
+        pass
+    trusted = walk_trusted_path(target, forbid_under=sandbox_root)
+    info = os.lstat(trusted)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise RemoteConfigError("Remote session state directory is not a user-owned directory")
+    os.chmod(trusted, 0o700)
+    return trusted
+
+
+def _ensure_session_dir(state_dir: Path, profile_key: str, *, sandbox_root: Path) -> Path:
+    trusted_state = walk_trusted_path(state_dir, forbid_under=sandbox_root)
+    base = _mkdir_trusted_private(trusted_state, _SESSIONS_SUBDIR, sandbox_root=sandbox_root)
+    return _mkdir_trusted_private(base, profile_key, sandbox_root=sandbox_root)
+
+
+@contextmanager
+def acquire_local_instance_lock(
+    state_dir: Path,
+    profile_key: str,
+    instance: str,
+    *,
+    sandbox_root: Path,
+) -> Iterator[Path]:
+    """Hold a non-blocking exclusive flock for (profile_key, instance) outside sandbox_root."""
+    inst = validate_instance_name(instance)
+    prof_dir = _ensure_session_dir(state_dir, profile_key, sandbox_root=sandbox_root)
+    lock_path = prof_dir / f"{inst}.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RemoteSessionError(
+                "instance_locked",
+                f"Remote instance '{inst}' already has an active launch on this workstation",
+                _NEXT_CLEANUP,
+            ) from exc
+        yield prof_dir / f"{inst}.json"
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def write_session_record(record_path: Path, payload: Mapping[str, object]) -> None:
+    raw = (json.dumps(dict(payload), sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_private(record_path, raw, mode=0o600)
+
+
+def clear_session_record(record_path: Path) -> None:
+    try:
+        dfd = os.open(record_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        os.unlink(record_path.name, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def _read_private_json(entry: Path) -> dict[str, object] | None:
+    try:
+        fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+            or (stat.S_IMODE(info.st_mode) & 0o077) != 0
+        ):
+            return None
+        data = json.loads(os.read(fd, 16_384).decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    return data if isinstance(data, dict) else None
+
+
+def read_local_session_records(
+    state_dir: Path,
+    profile_key: str,
+    *,
+    sandbox_root: Path | None = None,
+) -> dict[str, dict[str, object]]:
+    prof_dir = state_dir / _SESSIONS_SUBDIR / profile_key
+    if not prof_dir.exists() or prof_dir.is_symlink() or not prof_dir.is_dir():
+        return {}
+    if sandbox_root is not None:
+        prof_dir = walk_trusted_path(prof_dir, forbid_under=sandbox_root)
+    records: dict[str, dict[str, object]] = {}
+    for entry in sorted(prof_dir.glob("*.json")):
+        data = _read_private_json(entry)
+        if data is not None and isinstance(data.get("instance"), str):
+            records[str(data["instance"])] = data
+    return records
+
+
+class RemoteControlClient:
+    """Framed JSON-lines RPC client over a persistent control_ssh_argv process."""
+
+    def __init__(self, proc: subprocess.Popen[bytes], *, timeout_s: float = 30.0) -> None:
+        if proc.stdin is None or proc.stdout is None:
+            raise RemoteSessionError(
+                "control_pipes_missing",
+                "Control process requires stdin and stdout pipes",
+                _NEXT_PREFLIGHT,
+            )
+        self.proc = proc
+        self._stdin = proc.stdin
+        self._stdout = proc.stdout
+        self.timeout_s = timeout_s
+        self._next_id = 1
+
+    def send_bootstrap(self, bootstrap_line: bytes) -> None:
+        if not bootstrap_line.endswith(b"\n") or b"\n" in bootstrap_line[:-1] or len(bootstrap_line) > 131_072:
+            raise RemoteSessionError(
+                "invalid_bootstrap",
+                "Control bootstrap line violates single-line 128 KiB limit",
+                _NEXT_PREFLIGHT,
+            )
+        self._stdin.write(bootstrap_line)
+        self._stdin.flush()
+
+    def _wait_readable(self, fd: int, deadline: float) -> None:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RemoteSessionError("control_timeout", "Remote session supervisor timed out", _NEXT_CLEANUP)
+            ready, _, _ = select.select([fd], [], [], min(0.1, remaining))
+            if ready:
+                return
+            if self.proc.poll() is not None:
+                raise RemoteSessionError(
+                    "control_exited",
+                    "Remote session supervisor exited unexpectedly",
+                    _NEXT_CLEANUP,
+                )
+
+    def _read_reply_line(self) -> bytes:
+        fd = self._stdout.fileno()
+        deadline = time.monotonic() + self.timeout_s
+        buf = bytearray()
+        while True:
+            self._wait_readable(fd, deadline)
+            ch = os.read(fd, 1)
+            if not ch:
+                raise RemoteSessionError(
+                    "control_eof",
+                    "Remote session control channel closed unexpectedly",
+                    _NEXT_CLEANUP,
+                )
+            buf.extend(ch)
+            if len(buf) > _MAX_RPC_LINE:
+                raise RemoteSessionError(
+                    "control_oversized",
+                    "Remote supervisor reply exceeded 1 MiB limit",
+                    _NEXT_CLEANUP,
+                )
+            if ch == b"\n":
+                return bytes(buf)
+
+    def call(self, op: str, params: Mapping[str, object]) -> dict[str, object]:
+        req_id = self._next_id
+        self._next_id += 1
+        req = (json.dumps({"v": 1, "id": req_id, "op": op, "params": dict(params)}, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            self._stdin.write(req)
+            self._stdin.flush()
+        except OSError as exc:
+            raise RemoteSessionError(
+                "control_write_failed",
+                "Failed writing to remote session control channel",
+                _NEXT_CLEANUP,
+            ) from exc
+        raw = self._read_reply_line()
+        try:
+            reply = json.loads(raw.decode("utf-8"))
+        except ValueError as exc:
+            raise RemoteSessionError(
+                "control_bad_json",
+                "Remote supervisor returned malformed JSON",
+                _NEXT_CLEANUP,
+            ) from exc
+        return _parse_rpc_reply(reply, req_id)
+
+
+def _parse_rpc_reply(reply: object, req_id: int) -> dict[str, object]:
+    if not isinstance(reply, dict) or reply.get("v") != 1 or reply.get("id") != req_id:
+        raise RemoteSessionError(
+            "control_mismatch",
+            "Remote supervisor reply version or request ID did not match",
+            _NEXT_CLEANUP,
+        )
+    if not reply.get("ok"):
+        err = reply.get("error") if isinstance(reply.get("error"), dict) else {}
+        raise WorkerError(str(err.get("code", "worker_error")), str(err.get("message", "remote worker error")))
+    result = reply.get("result")
+    if not isinstance(result, dict):
+        raise RemoteSessionError("control_bad_result", "Remote supervisor result is not an object", _NEXT_CLEANUP)
+    return result
+
+
+def _inspect_item(raw: object) -> dict[str, object]:
+    if isinstance(raw, list) and raw and isinstance(raw[0], dict):
+        return raw[0]
+    if isinstance(raw, dict):
+        return raw
+    raise RemoteSessionError("invalid_inspect", "Malformed podman inspect payload", _NEXT_PREFLIGHT)
+
+
+def _fail_posture(detail: str) -> NoReturn:
+    raise RemoteSessionError(
+        "remote_posture_failed",
+        f"Remote container security inspection failed ({detail})",
+        _NEXT_PREFLIGHT,
+    )
+
+
+def _require_posture(condition: bool, detail: str) -> None:
+    if not condition:
+        _fail_posture(detail)
+
+
+def _has_zero_core_ulimit(ulimits: object) -> bool:
+    if not isinstance(ulimits, list):
+        return False
+    return any(
+        isinstance(u, dict) and u.get("Name") == "RLIMIT_CORE" and u.get("Hard") == 0 and u.get("Soft") == 0
+        for u in ulimits
+    )
+
+
+def _require_str_list(raw: object, detail: str) -> list[str]:
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        _fail_posture(detail)
+    return list(raw)
+
+
+def _parse_mcs_pair(raw: object, detail: str) -> tuple[int, int]:
+    if not isinstance(raw, str):
+        _fail_posture(detail)
+    match = _MCS_RE.fullmatch(raw)
+    if match is None:
+        _fail_posture(detail)
+    c1, c2 = int(match.group(1)), int(match.group(2))
+    _require_posture(0 <= c1 <= 1023 and 0 <= c2 <= 1023 and c1 != c2, detail)
+    return (c1, c2) if c1 < c2 else (c2, c1)
+
+
+def _require_distinct_mcs(levels: Sequence[object], detail: str) -> None:
+    pairs = [_parse_mcs_pair(lvl, detail) for lvl in levels]
+    _require_posture(len(set(pairs)) == len(pairs), detail)
+
+
+def _verify_empty_port_bindings(raw: object, detail: str) -> None:
+    if raw is None:
+        return
+    _require_posture(isinstance(raw, dict) and not raw, detail)
+
+
+def _verify_common_hardening(
+    hc: Mapping[str, object],
+    *,
+    seccomp_path: str,
+    expected_mcs: str,
+    label: str,
+) -> None:
+    _require_posture(hc.get("Privileged", False) is False, f"{label} Privileged must be false")
+    _require_posture(hc.get("PublishAllPorts", False) is False, f"{label} PublishAllPorts must be false")
+    _verify_empty_port_bindings(hc.get("PortBindings"), f"{label} PortBindings must be empty")
+    cap_add = hc.get("CapAdd")
+    _require_posture(cap_add is None or cap_add == [], f"{label} CapAdd must be empty")
+    devices = hc.get("Devices")
+    _require_posture(devices is None or devices == [], f"{label} Devices must be empty")
+    sec_opt = set(_require_str_list(hc.get("SecurityOpt"), f"{label} SecurityOpt malformed"))
+    expected_sec = {"no-new-privileges", f"seccomp={seccomp_path}", f"label=level:{expected_mcs}"}
+    _require_posture(
+        hc.get("CapDrop") == ["ALL"] and expected_sec.issubset(sec_opt) and _has_zero_core_ulimit(hc.get("Ulimits")),
+        f"{label} hardening check failed",
+    )
+
+
+def _verify_single_relay_mounts(mounts: object) -> None:
+    if not isinstance(mounts, list):
+        _fail_posture("relay mounts missing")
+    destinations: set[str] = set()
+    for m in mounts:
+        if not isinstance(m, dict):
+            _fail_posture("malformed relay mount entry")
+        raw_dest = m.get("Destination")
+        if not isinstance(raw_dest, str) or not raw_dest.startswith("/"):
+            _fail_posture("malformed relay mount destination")
+        dest = posixpath.normpath(raw_dest)
+        destinations.add(dest)
+        opts = set(_require_str_list(m.get("Options"), f"malformed relay mount options on {dest}"))
+        _require_posture(
+            m.get("RW") is False
+            and m.get("Propagation") == "rprivate"
+            and {"nosuid", "nodev", "noexec"}.issubset(opts),
+            f"unsafe relay mount options on {dest}",
+        )
+    _require_posture(destinations == _REQUIRED_RELAY_MOUNTS, "unexpected relay mount set")
+
+
+def _verify_single_relay_prestart(
+    idx: int,
+    entry: object,
+    *,
+    relay_image_id: str,
+    seccomp_path: str,
+    expected_mcs: str,
+) -> None:
+    if not isinstance(entry, dict) or entry.get("index") != idx:
+        _fail_posture("relay index mismatch")
+    item = _inspect_item(entry.get("inspect"))
+    _require_posture(item.get("Image") == relay_image_id, "relay image ID mismatch")
+    hc = item.get("HostConfig") if isinstance(item.get("HostConfig"), dict) else {}
+    cfg = item.get("Config") if isinstance(item.get("Config"), dict) else {}
+    _verify_common_hardening(hc, seccomp_path=seccomp_path, expected_mcs=expected_mcs, label=f"relay {idx}")
+    _require_posture(
+        hc.get("ReadonlyRootfs") is True
+        and hc.get("IpcMode") == "private"
+        and hc.get("PidMode") == "private"
+        and hc.get("CgroupnsMode") == "private"
+        and cfg.get("User") == "0:0"
+        and hc.get("PidsLimit") == 64
+        and hc.get("Memory") == 128 * 1024 * 1024,
+        f"relay {idx} isolation check failed",
+    )
+    _verify_single_relay_mounts(item.get("Mounts"))
+
+
+def verify_relays_prestart(
+    pre_inspect: Mapping[str, object],
+    *,
+    relay_image_id: str,
+    seccomp_path: str,
+    relay_mcs_levels: Sequence[str],
+) -> None:
+    """Phase A: verify pod PortBindings and every relay container's static posture before start."""
+    pod = _inspect_item(pre_inspect.get("pod"))
+    infra = pod.get("InfraConfig")
+    if not isinstance(infra, dict):
+        _fail_posture("pod InfraConfig missing")
+    _verify_empty_port_bindings(infra.get("PortBindings"), "non-empty pod InfraConfig PortBindings")
+    pod_hc = pod.get("HostConfig")
+    if isinstance(pod_hc, dict):
+        _verify_empty_port_bindings(pod_hc.get("PortBindings"), "non-empty pod HostConfig PortBindings")
+    _verify_empty_port_bindings(pod.get("PortBindings"), "non-empty pod PortBindings")
+    relays = pre_inspect.get("relays")
+    if not isinstance(relays, list) or len(relays) != len(relay_mcs_levels):
+        _fail_posture("relay inspect count mismatch")
+    for idx, entry in enumerate(relays):
+        _verify_single_relay_prestart(
+            idx,
+            entry,
+            relay_image_id=relay_image_id,
+            seccomp_path=seccomp_path,
+            expected_mcs=relay_mcs_levels[idx],
+        )
+
+
+def _verify_single_relay_poststart(
+    idx: int,
+    entry: object,
+    *,
+    meta: Mapping[str, object],
+    expected_mcs: str,
+) -> None:
+    if not isinstance(entry, dict) or entry.get("index") != idx:
+        _fail_posture("post-start relay index mismatch")
+    proc_label = entry.get("process_label")
+    ready_mac_hex = entry.get("ready_mac_hex")
+    mount_labels = entry.get("mount_labels")
+    expected_proc = f"system_u:system_r:container_t:{expected_mcs}"
+    expected_file = f"system_u:object_r:container_file_t:{expected_mcs}"
+    _require_posture(isinstance(proc_label, str) and proc_label == expected_proc, f"relay {idx} process label mismatch")
+    _require_posture(isinstance(ready_mac_hex, str), f"relay {idx} readiness MAC malformed")
+    if not isinstance(mount_labels, dict) or set(mount_labels) != _REQUIRED_RELAY_MOUNTS:
+        _fail_posture("mount labels incomplete")
+    for mname, mlabel in mount_labels.items():
+        _require_posture(isinstance(mlabel, str) and mlabel == expected_file, f"relay {idx} mount {mname} label mismatch")
+    active_rec = grant_record(str(meta["incarnation"]), int(meta["generation"]), True)
+    expected_mac = readiness_mac(
+        bytes(meta["relay_proof"]),  # type: ignore[arg-type]
+        active_rec,
+        int(meta["port"]),
+        str(proc_label).encode("ascii"),
+    ).hex()
+    _require_posture(hmac.compare_digest(str(ready_mac_hex), expected_mac), f"relay {idx} readiness MAC mismatch")
+
+
+def verify_relays_poststart(
+    post_relays: Mapping[str, object],
+    *,
+    slots_meta: Sequence[Mapping[str, object]],
+    relay_mcs_levels: Sequence[str],
+    agent_mcs_level: str,
+) -> None:
+    """Phase B: verify OC_RELAY_READY MACs, distinct MCS levels, and mount SELinux labels."""
+    relays = post_relays.get("relays")
+    if not isinstance(relays, list) or len(relays) != len(slots_meta):
+        _fail_posture("post-start relay count mismatch")
+    _require_distinct_mcs([agent_mcs_level, *relay_mcs_levels], "MCS level collision detected")
+    for idx, entry in enumerate(relays):
+        _verify_single_relay_poststart(idx, entry, meta=slots_meta[idx], expected_mcs=relay_mcs_levels[idx])
+
+
+def _verify_agent_mounts(mounts: object) -> None:
+    if not isinstance(mounts, list):
+        _fail_posture("agent mounts missing")
+    destinations: set[str] = set()
+    for m in mounts:
+        if not isinstance(m, dict):
+            _fail_posture("malformed agent mount entry")
+        raw_dest = m.get("Destination")
+        if not isinstance(raw_dest, str) or not raw_dest.startswith("/"):
+            _fail_posture("malformed agent mount destination")
+        dest = posixpath.normpath(raw_dest)
+        _require_posture(dest in _REQUIRED_AGENT_MOUNTS, f"unexpected agent mount {dest}")
+        opts = set(_require_str_list(m.get("Options"), f"malformed agent mount options on {dest}"))
+        if dest == "/etc/opencode/opencode.json":
+            _require_posture(
+                m.get("RW") is False and {"nosuid", "nodev", "noexec"}.issubset(opts),
+                "unsafe agent opencode.json mount options",
+            )
+        else:
+            _require_posture(
+                m.get("RW") is True and {"nosuid", "nodev"}.issubset(opts),
+                "unsafe agent /sandbox mount options",
+            )
+        destinations.add(dest)
+    _require_posture(destinations == _REQUIRED_AGENT_MOUNTS, "incomplete agent mount set")
+
+
+def verify_agent_inspection(
+    agent_inspect: Mapping[str, object],
+    *,
+    agent_image_id: str,
+    seccomp_path: str,
+    agent_mcs_level: str,
+) -> None:
+    """Phase C: verify agent container posture and zero relay-secret mounts or provider env vars."""
+    item = _inspect_item(agent_inspect.get("agent_inspect"))
+    _require_posture(item.get("Image") == agent_image_id, "agent image ID mismatch")
+    expected_proc = f"system_u:system_r:container_t:{agent_mcs_level}"
+    _require_posture(item.get("ProcessLabel") == expected_proc, "agent ProcessLabel mismatch")
+    hc = item.get("HostConfig") if isinstance(item.get("HostConfig"), dict) else {}
+    cfg = item.get("Config") if isinstance(item.get("Config"), dict) else {}
+    _verify_common_hardening(hc, seccomp_path=seccomp_path, expected_mcs=agent_mcs_level, label="agent")
+    pids = hc.get("PidsLimit")
+    mem = hc.get("Memory")
+    swap = hc.get("MemorySwap")
+    _require_posture(
+        type(pids) is int and 1 <= pids <= 4096 and type(mem) is int and mem > 0 and type(swap) is int and swap == mem,
+        "agent resource limits check failed",
+    )
+    _verify_agent_mounts(item.get("Mounts"))
+    env_entries = _require_str_list(cfg.get("Env"), "agent Env malformed")
+    for entry in env_entries:
+        key = entry.split("=", 1)[0]
+        _require_posture(
+            not any(key.startswith(pref) for pref in _FORBIDDEN_AGENT_ENV_PREFIXES),
+            f"forbidden provider env var {key} in agent",
+        )
+
+
+def _validate_prepare_result(
+    prep: Mapping[str, object],
+    slot_count: int,
+) -> tuple[str, str, str, list[str], list[str], str, bool]:
+    pod_id = prep.get("pod_id")
+    seccomp_path = prep.get("seccomp_path")
+    agent_mcs = prep.get("agent_mcs_level")
+    relay_mcs = _require_str_list(prep.get("relay_mcs_levels"), "invalid relay MCS levels")
+    remote_socks = _require_str_list(prep.get("remote_ssh_in_socks"), "invalid remote_ssh_in_socks")
+    _require_posture(isinstance(pod_id, str) and bool(_HEX64_RE.fullmatch(pod_id)), "invalid pod_id")
+    _require_posture(
+        isinstance(seccomp_path, str) and seccomp_path.startswith("/") and ".." not in Path(seccomp_path).parts,
+        "invalid remote seccomp_path",
+    )
+    _require_posture(len(relay_mcs) == slot_count, "invalid relay MCS count")
+    _require_distinct_mcs([agent_mcs, *relay_mcs], "duplicate or invalid MCS levels in prepare-session")
+    _require_posture(
+        len(remote_socks) == slot_count
+        and all(s.startswith("/") and len(s.encode("utf-8")) <= _MAX_REMOTE_SOCK_BYTES for s in remote_socks)
+        and len(set(remote_socks)) == slot_count,
+        "invalid remote_ssh_in_socks",
+    )
+    raw_ws = prep.get("workspace_dir", "")
+    ws_dir = raw_ws if isinstance(raw_ws, str) else ""
+    ws_reused = bool(prep.get("workspace_reused", False))
+    return (
+        str(pod_id),
+        str(seccomp_path),
+        str(agent_mcs),
+        relay_mcs,
+        remote_socks,
+        ws_dir,
+        ws_reused,
+    )
+
+
+def _read_proof_bytes(proof_file: Path) -> bytes:
+    try:
+        fd = os.open(proof_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        raise RemoteSessionError(
+            "slot_proof_missing",
+            "Workstation slot proof file is unavailable",
+            _NEXT_PREFLIGHT,
+        ) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise RemoteSessionError("slot_proof_unsafe", "Workstation slot proof file failed custody check", _NEXT_PREFLIGHT)
+        raw = os.read(fd, 65)
+    finally:
+        os.close(fd)
+    if len(raw) != 32:
+        raise RemoteSessionError("slot_proof_invalid", "Workstation slot proof must be 32 bytes", _NEXT_PREFLIGHT)
+    return raw
+
+
+def _slot_runtime_metadata(handle: SlotHandle, *, idx: int, port: int) -> dict[str, object]:
+    if handle.relay_paths is None:
+        raise RemoteSessionError("slot_paths_missing", "Provider slot did not expose relay mount paths", _NEXT_PREFLIGHT)
+    incarnation = getattr(handle.lease, "incarnation", None)
+    generation = getattr(handle.lease, "generation", None)
+    if not isinstance(incarnation, str) or not incarnation or type(generation) is not int or generation < 1:
+        raise RemoteSessionError("slot_lease_invalid", "Provider slot did not expose valid lease identity", _NEXT_PREFLIGHT)
+    proof = _read_proof_bytes(handle.relay_paths.proof_file)
+    return {
+        "index": idx,
+        "port": port,
+        "provider_socket": str(handle.relay_paths.provider_socket),
+        "incarnation": incarnation,
+        "generation": generation,
+        "relay_proof": proof,
+        "proof_hex": proof.hex(),
+    }
+
+
+def _revoke_and_close_slots(handles: Sequence[SlotHandle]) -> None:
+    for handle in handles:
+        if handle.revoke_grant is not None:
+            try:
+                handle.revoke_grant()
+            except Exception:
+                pass
+        if handle.close_broker is not None:
+            try:
+                handle.close_broker()
+            except Exception:
+                pass
+
+
+def _close_proc_pipes(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None:
+        return
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _run_attach_with_watchdog(
+    attach_proc: subprocess.Popen[bytes],
+    tunnel_proc: subprocess.Popen[bytes],
+    control_proc: subprocess.Popen[bytes],
+    handles: Sequence[SlotHandle],
+    *,
+    all_revoked: threading.Event | None = None,
+) -> tuple[int, str]:
+    """Wait for interactive attach while monitoring tunnel, control, and revocations; fail closed."""
+    try:
+        while True:
+            rc = attach_proc.poll()
+            if rc is not None:
+                return rc, "normal_exit"
+            if (
+                tunnel_proc.poll() is not None
+                or control_proc.poll() is not None
+                or (all_revoked is not None and all_revoked.is_set())
+            ):
+                _revoke_and_close_slots(handles)
+                terminate_process_group(attach_proc, grace_s=1.0)
+                _close_proc_pipes(attach_proc)
+                return 1, _STATE_DISCONNECTED
+            time.sleep(0.05)
+    except _SessionStopRequested:
+        _revoke_and_close_slots(handles)
+        terminate_process_group(attach_proc, grace_s=1.0)
+        _close_proc_pipes(attach_proc)
+        raise
+
+
+def _install_bundle_if_needed(ssh: HardenedSshClient, bundle: RemoteBundle) -> None:
+    bootstrap = build_stdin_bootstrap(
+        bundle_hash=bundle.bundle_hash,
+        command="install-bundle",
+        payload={},
+        tar_bytes=bundle.tar_bytes,
+    )
+    res = ssh.run_exec(stdin_bytes=bootstrap, timeout_s=60.0)
+    if res.returncode != 0:
+        raise RemoteSessionError(
+            "bundle_install_failed",
+            f"Remote bundle installation exited {res.returncode}",
+            _NEXT_PREFLIGHT,
+        )
+
+
+def _run_one_shot_worker(
+    ssh: HardenedSshClient,
+    bundle: RemoteBundle,
+    command: str,
+    payload: Mapping[str, object],
+) -> dict[str, object]:
+    bootstrap = build_stdin_bootstrap(
+        bundle_hash=bundle.bundle_hash,
+        command=command,
+        payload=dict(payload),
+    )
+    res = ssh.run_exec(stdin_bytes=bootstrap, timeout_s=30.0)
+    if res.returncode != 0:
+        try:
+            err_doc = json.loads(res.stdout.decode("utf-8"))
+        except ValueError:
+            err_doc = None
+        if isinstance(err_doc, dict) and err_doc.get("ok") is False and isinstance(err_doc.get("error"), dict):
+            err = err_doc["error"]
+            raise WorkerError(str(err.get("code", "worker_error")), str(err.get("message", "remote worker error")))
+        detail = sanitize_ascii(res.stderr.decode("utf-8", errors="ignore").strip() or f"exit {res.returncode}")
+        raise RemoteSessionError("remote_cmd_failed", f"Remote command '{command}' failed ({detail})", _NEXT_PREFLIGHT)
+    try:
+        out = json.loads(res.stdout.decode("utf-8"))
+    except ValueError as exc:
+        raise RemoteSessionError(
+            "remote_bad_json",
+            f"Remote command '{command}' returned non-JSON output",
+            _NEXT_PREFLIGHT,
+        ) from exc
+    if not isinstance(out, dict):
+        raise RemoteSessionError(
+            "remote_bad_result",
+            f"Remote command '{command}' returned invalid result",
+            _NEXT_PREFLIGHT,
+        )
+    return out
+
+
+@dataclass(frozen=True)
+class RemoteLaunchIntent:
+    """Validated remote CLI intent passed from oc-sandbox to oc_remote.session."""
+
+    remote_name: str | None
+    instance: str
+    action: str  # "launch" | "preflight" | "list" | "exec" | "delete"
+    provider_filter: str = ""
+    cwd: str = _SANDBOX_DIR
+    purge_workspace: bool = False
+    agent_mem: str = _DEFAULT_AGENT_MEM
+    ttl_seconds: int = _DEFAULT_TTL_SECONDS
+
+
+def _open_workstation_slots(
+    stack: ExitStack,
+    *,
+    plan,
+    adapters: Mapping[str, ProviderSessionAdapter],
+    slot_ports: Mapping[str, int],
+    slot_tokens: Mapping[str, str],
+    slots_root: Path,
+    revocations: _RevocationTracker,
+) -> list[tuple[SlotHandle, dict[str, object]]]:
+    opened: list[tuple[SlotHandle, dict[str, object]]] = []
+    for idx, item in enumerate(plan.admitted):
+        scoped_id = item.spec.scoped_id
+        adapter = adapters[item.spec.kind]
+        slot_root = slots_root / f"s{idx}"
+        slot_root.mkdir(mode=0o700)
+        ack_digest = plan.acknowledged_digests.get(item.exposure_hold.scope_id) if item.exposure_hold is not None else None
+        handle = stack.enter_context(
+            adapter.open_slot(
+                item,
+                slot_index=idx,
+                slot_root=slot_root,
+                port=slot_ports[scoped_id],
+                worker_token=slot_tokens[scoped_id],
+                acknowledged_exposure_digest=ack_digest,
+                on_revoke=lambda _i, slot_idx=idx, label=scoped_id: revocations.on_slot_revoked(slot_idx, label),
+            )
+        )
+        meta = _slot_runtime_metadata(handle, idx=idx, port=slot_ports[scoped_id])
+        opened.append((handle, meta))
+    return opened
+
+
+def _spawn_attach_process(
+    profile: RemoteProfile,
+    resolved_ip: str,
+    agent: ManagedAgent,
+    *,
+    home: Path,
+    bundle_hash: str,
+    subcmd: str,
+    target_id: str,
+    ssh_bin: str = "/usr/bin/ssh",
+) -> subprocess.Popen[bytes]:
+    argv = attach_ssh_argv(
+        profile,
+        resolved_ip,
+        bundle_hash=bundle_hash,
+        subcmd=subcmd,
+        target_id=target_id,
+        ssh_bin=ssh_bin,
+    )
+    return subprocess.Popen(
+        argv,
+        env=stripped_ssh_env(home=home, ssh_auth_sock=agent.ssh_auth_sock),
+    )
+
+
+def _format_instance_row(name: str, row: Mapping[str, object]) -> str:
+    state = sanitize_ascii(str(row.get("state", "unknown")))
+    pod_short = sanitize_ascii(str(row.get("pod_id", ""))[:12] or "-")
+    ws_present = bool(row.get("workspace_present"))
+    ws = "yes" if ws_present else "no"
+    raw_count = row.get("workspace_count")
+    if type(raw_count) is int and raw_count >= 0:
+        ws_count = raw_count
+    else:
+        ws_count = 1 if ws_present else 0
+    return f"{sanitize_ascii(name)}\tstate={state}\tpod={pod_short}\tworkspace={ws}\tworkspaces={ws_count}"
+
+
+def _format_list_lines(
+    remote_instances: object,
+    local_records: Mapping[str, Mapping[str, object]],
+) -> list[str]:
+    if not isinstance(remote_instances, list):
+        raise RemoteSessionError(
+            "invalid_worker_reply",
+            "Remote list-instances returned a non-list payload",
+            _NEXT_CLEANUP,
+        )
+    merged: dict[str, dict[str, object]] = {}
+    for entry in remote_instances:
+        if not isinstance(entry, Mapping):
+            raise RemoteSessionError(
+                "invalid_worker_reply",
+                "Remote list-instances returned a non-object entry",
+                _NEXT_CLEANUP,
+            )
+        name = str(entry.get("instance", ""))
+        if name:
+            merged[name] = dict(entry)
+    for name, rec in local_records.items():
+        if name not in merged:
+            merged[name] = {
+                "instance": name,
+                "state": rec.get("state", _STATE_DISCONNECTED),
+                "pod_id": rec.get("pod_id", ""),
+                "workspace_present": False,
+            }
+    if not merged:
+        return ["No remote sandbox instances found."]
+    return [_format_instance_row(name, merged[name]) for name in sorted(merged)]
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteSessionDeps:
+    """Injectable SSH, bundle, preflight, and attach dependencies for run_remote_session."""
+
+    ssh_bin: str = "/usr/bin/ssh"
+    ssh_keygen_bin: str = "/usr/bin/ssh-keygen"
+    ssh_add_bin: str = "/usr/bin/ssh-add"
+    ip_resolver: Callable[[str], str] = resolve_and_pin_host_ip
+    bundle_builder: Callable[[Path], RemoteBundle] = build_remote_bundle
+    preflight_runner: Callable[[HardenedSshClient, RemoteBundle], PreflightResult] = run_remote_preflight
+    attach_spawner: Callable[..., subprocess.Popen[bytes]] = _spawn_attach_process
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RemoteConnection:
+    """Active SSH connection, verified remote profile, and prepared bundle for one command."""
+
+    profile: RemoteProfile
+    resolved_ip: str
+    agent: ManagedAgent
+    ssh: HardenedSshClient
+    bundle: RemoteBundle
+
+
+@dataclass(frozen=True, slots=True)
+class _RemoteWorkstationPaths:
+    """Validated host directories used by a remote session command."""
+
+    script_dir: Path
+    config_dir: Path
+    state_dir: Path
+    sandbox_root: Path
+    home: Path
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _HandshakeSessionSpec:
+    """Session identity, pinned images, and resource limits for the remote handshake."""
+
+    session_id: str
+    instance: str
+    profile_key: str
+    agent_img: str
+    relay_img: str
+    agent_mem: str
+    ttl: int
+    podman_bin: str = "/usr/bin/podman"
+
+
+def _dispatch_non_launch_action(
+    *,
+    intent: RemoteLaunchIntent,
+    instance: str,
+    conn: _RemoteConnection,
+    paths: _RemoteWorkstationPaths,
+    out_write: Callable[[str], None],
+    deps: RemoteSessionDeps,
+) -> int:
+    if intent.action == "preflight":
+        pf = deps.preflight_runner(conn.ssh, conn.bundle)
+        out_write(
+            f"Remote preflight OK: podman={sanitize_ascii(pf.podman_version)} "
+            f"runtime={sanitize_ascii(pf.runtime_root)} free_gib={pf.disk_free_bytes // (1024**3)}"
+        )
+        return 0
+    if intent.action == "list":
+        _install_bundle_if_needed(conn.ssh, conn.bundle)
+        data = _run_one_shot_worker(conn.ssh, conn.bundle, "list-instances", {"podman_bin": conn.profile.podman_bin})
+        local_recs = read_local_session_records(paths.state_dir, conn.profile.profile_key, sandbox_root=paths.sandbox_root)
+        for line in _format_list_lines(data.get("instances", []), local_recs):
+            out_write(line)
+        return 0
+    if intent.action == "delete":
+        with acquire_local_instance_lock(
+            paths.state_dir, conn.profile.profile_key, instance, sandbox_root=paths.sandbox_root,
+        ) as record_path:
+            _install_bundle_if_needed(conn.ssh, conn.bundle)
+            res = _run_one_shot_worker(
+                conn.ssh,
+                conn.bundle,
+                "delete-instance",
+                {
+                    "instance": instance,
+                    "purge_workspace": intent.purge_workspace,
+                    "podman_bin": conn.profile.podman_bin,
+                },
+            )
+            clear_session_record(record_path)
+        out_write(
+            f"Remote instance '{instance}' removed={bool(res.get('removed'))} "
+            f"workspace_purged={bool(res.get('workspace_purged'))}."
+        )
+        return 0
+    if intent.action == "exec":
+        _install_bundle_if_needed(conn.ssh, conn.bundle)
+        proc = deps.attach_spawner(
+            conn.profile,
+            conn.resolved_ip,
+            conn.agent,
+            home=paths.home,
+            bundle_hash=conn.bundle.bundle_hash,
+            subcmd="attach-shell",
+            target_id=instance,
+            ssh_bin=deps.ssh_bin,
+        )
+        try:
+            return proc.wait()
+        finally:
+            terminate_process_group(proc, grace_s=1.0)
+            _close_proc_pipes(proc)
+    raise RemoteSessionError("invalid_action", f"Unsupported remote action '{intent.action}'", _NEXT_PREFLIGHT)
+
+
+def run_remote_session(
+    intent: RemoteLaunchIntent,
+    *,
+    script_dir: Path,
+    config_dir: Path,
+    state_dir: Path,
+    sandbox_root: Path,
+    home: Path | None = None,
+    out_write: Callable[[str], None] = print,
+    err_write: Callable[[str], None] = lambda msg: print(msg, file=sys.stderr),
+    adapters: Mapping[str, ProviderSessionAdapter] | None = None,
+    provider_config=None,
+    terminal=None,
+    deps: RemoteSessionDeps | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Execute one remote CLI action (preflight, list, exec, delete, or full multi-provider launch)."""
+    resolved_home = Path.home() if home is None else home
+    active_deps = deps if deps is not None else RemoteSessionDeps()
+    paths = _RemoteWorkstationPaths(
+        script_dir=script_dir,
+        config_dir=config_dir,
+        state_dir=state_dir,
+        sandbox_root=sandbox_root,
+        home=resolved_home,
+    )
+    with _RemoteSignalGuard() as sig_guard:
+        try:
+            validate_remote_name(intent.remote_name)
+            instance = validate_instance_name(intent.instance)
+            profile = load_remote_profile(
+                intent.remote_name,
+                config_dir=config_dir,
+                sandbox_root=sandbox_root,
+                ssh_keygen_bin=active_deps.ssh_keygen_bin,
+            )
+            resolved_ip = active_deps.ip_resolver(profile.host)
+            bundle = active_deps.bundle_builder(script_dir)
+            with managed_ssh_agent(profile, sandbox_root=sandbox_root, env=env, ssh_add_bin=active_deps.ssh_add_bin) as agent:
+                ssh = HardenedSshClient(profile, resolved_ip, agent, home=resolved_home, ssh_bin=active_deps.ssh_bin)
+                conn = _RemoteConnection(
+                    profile=profile,
+                    resolved_ip=resolved_ip,
+                    agent=agent,
+                    ssh=ssh,
+                    bundle=bundle,
+                )
+                if intent.action != "launch":
+                    return _dispatch_non_launch_action(
+                        intent=intent,
+                        instance=instance,
+                        conn=conn,
+                        paths=paths,
+                        out_write=out_write,
+                        deps=active_deps,
+                    )
+                return _execute_remote_launch(
+                    intent=intent,
+                    instance=instance,
+                    conn=conn,
+                    paths=paths,
+                    out_write=out_write,
+                    adapters=adapters,
+                    provider_config=provider_config,
+                    terminal=terminal,
+                    deps=active_deps,
+                    sig_guard=sig_guard,
+                )
+        except _SessionStopRequested as exc:
+            return 128 + exc.signum
+        except (
+            RemoteSessionError,
+            SshTransportError,
+            PreflightError,
+            BundleError,
+            WorkerError,
+            ProviderIntegrityError,
+            LaunchRefusedError,
+            ValueError,
+        ) as exc:
+            err_write(format_remote_error(exc))
+            return 1
+
+
+def _resolve_remote_adapters(
+    adapters: Mapping[str, ProviderSessionAdapter] | None,
+) -> tuple[dict[str, ProviderSessionAdapter], ProviderSessionAdapter | None]:
+    if adapters is None:
+        from oc_openai.live import make_backend
+
+        backend = make_backend()
+        raw: Mapping[str, ProviderSessionAdapter] = default_session_adapters(backend_factory=lambda: backend)
+    else:
+        raw = adapters
+    orig_claude = raw.get(_CLAUDE_KIND)
+    effective = dict(raw)
+    if _CLAUDE_KIND in effective:
+        effective[_CLAUDE_KIND] = UnqualifiedProviderAdapter(_CLAUDE_KIND)
+    return effective, orig_claude
+
+
+def _resolve_active_adapters(adapters: Mapping[str, ProviderSessionAdapter] | None) -> Mapping[str, ProviderSessionAdapter]:
+    return _resolve_remote_adapters(adapters)[0]
+
+
+def _valid_remote_models(models: object) -> bool:
+    return isinstance(models, tuple) and bool(models) and all(isinstance(slug, str) and bool(slug) for slug in models)
+
+
+def _remote_claude_is_ready(claude_adapter: ProviderSessionAdapter | None, cfg) -> bool:
+    if claude_adapter is None:
+        return False
+    if cfg is not None:
+        specs = tuple(spec for spec in cfg.instances if spec.kind == _CLAUDE_KIND and spec.enabled)
+    elif claude_adapter.is_qualified("subscription", "sandbox") is True:
+        specs = claude_adapter.discover_instances()
+    else:
+        return False
+    for spec in specs:
+        if claude_adapter.is_qualified(spec.auth_mode, "sandbox") is not True:
+            continue
+        checked = claude_adapter.preflight_instance(spec)
+        if checked.readiness is ReadinessState.READY and _valid_remote_models(checked.models):
+            return True
+    return False
+
+
+def _plan_remote_slots(
+    *,
+    intent: RemoteLaunchIntent,
+    instance: str,
+    config_dir: Path,
+    adapters: Mapping[str, ProviderSessionAdapter],
+    provider_config,
+    terminal,
+    claude_adapter: ProviderSessionAdapter | None = None,
+    out_write: Callable[[str], None] = print,
+) -> tuple[object, dict[str, int], dict[str, str], dict[str, object]]:
+    if intent.provider_filter == _CLAUDE_KIND or intent.provider_filter.startswith(f"{_CLAUDE_KIND}/"):
+        raise LaunchRefusedError("route_unqualified", _REMOTE_CLAUDE_UNAVAILABLE)
+    cfg = load_provider_config(config_dir=config_dir) if provider_config is None else provider_config
+    claude_ready = False if intent.provider_filter else _remote_claude_is_ready(claude_adapter, cfg)
+    saw_non_claude_ready = False
+
+    def _track_preflight(adapter: ProviderSessionAdapter, spec):
+        nonlocal saw_non_claude_ready
+        checked = adapter.preflight_instance(spec)
+        if checked.readiness is ReadinessState.READY and _valid_remote_models(checked.models):
+            saw_non_claude_ready = True
+        return checked
+
+    try:
+        plan = plan_interactive_launch(
+            instance_name=instance,
+            cwd=intent.cwd,
+            provider_filter=intent.provider_filter,
+            cli_ui_mode="full",
+            config=cfg,
+            adapters=adapters,
+            terminal=terminal,
+            preflight=_track_preflight,
+        )
+    except LaunchRefusedError as exc:
+        if claude_ready and exc.code == "no_admitted_providers" and not saw_non_claude_ready:
+            raise LaunchRefusedError("route_unqualified", _REMOTE_CLAUDE_UNAVAILABLE) from None
+        raise
+    if claude_ready:
+        out_write(_REMOTE_CLAUDE_SKIPPED)
+    if not plan.admitted or len(plan.admitted) > _MAX_SLOTS:
+        raise RemoteSessionError(
+            "invalid_slot_count",
+            f"Admitted provider slot count ({len(plan.admitted)}) must be between 1 and {_MAX_SLOTS}",
+            "configure between 1 and 16 qualified providers before launching",
+        )
+    slot_ports = {item.spec.scoped_id: RELAY_PORT_MIN + idx for idx, item in enumerate(plan.admitted)}
+    slot_tokens = {item.spec.scoped_id: secrets.token_urlsafe(32) for item in plan.admitted}
+    opencode_cfg = build_multi_provider_opencode_config(
+        plan=plan,
+        adapters=adapters,
+        slot_ports=slot_ports,
+        slot_tokens=slot_tokens,
+    )
+    return plan, slot_ports, slot_tokens, opencode_cfg
+
+
+def _run_remote_handshake(
+    *,
+    ctrl: RemoteControlClient,
+    ssh: HardenedSshClient,
+    bundle: RemoteBundle,
+    handles: Sequence[SlotHandle],
+    slots_meta: Sequence[Mapping[str, object]],
+    opencode_cfg: Mapping[str, object],
+    spec: _HandshakeSessionSpec,
+    record_path: Path,
+    launch_state: _LaunchState,
+) -> None:
+    ctrl.send_bootstrap(
+        build_stdin_bootstrap(
+            bundle_hash=bundle.bundle_hash,
+            command="serve-session",
+            payload={"podman_bin": spec.podman_bin},
+        )
+    )
+    prep = ctrl.call(
+        "prepare-session",
+        {
+            "session_id": spec.session_id,
+            "sid12": spec.session_id[:12],
+            "instance": spec.instance,
+            "slot_count": len(handles),
+            "ttl_seconds": spec.ttl,
+            "push_workspace": False,
+            "agent_image_id": spec.agent_img,
+            "relay_image_id": spec.relay_img,
+        },
+    )
+    pod_id, seccomp_path, agent_mcs, relay_mcs, remote_socks, ws_dir, ws_reused = _validate_prepare_result(
+        prep,
+        len(handles),
+    )
+    launch_state.pod_id = pod_id
+    launch_state.workspace_dir = ws_dir
+    launch_state.workspace_reused = ws_reused
+    write_session_record(
+        record_path,
+        {"session_id": spec.session_id, "pod_id": pod_id, "instance": spec.instance, "profile_key": spec.profile_key, "state": "starting"},
+    )
+    # Follow-up outbound workspace push hooks in between prepare-session / relay verification and Phase C agent start.
+    forwards = [(remote_socks[k], str(slots_meta[k]["provider_socket"])) for k in range(len(handles))]
+    launch_state.tunnel_proc = ssh.start_reverse_tunnel(forwards)
+    ctrl.call(
+        "bind-bridges-and-create-relays",
+        {
+            "slots": [
+                {
+                    "index": m["index"],
+                    "port": m["port"],
+                    "incarnation": m["incarnation"],
+                    "generation": m["generation"],
+                    "proof_hex": m["proof_hex"],
+                }
+                for m in slots_meta
+            ]
+        },
+    )
+    pre_inspect = ctrl.call("inspect-relays-prestart", {})
+    verify_relays_prestart(
+        pre_inspect,
+        relay_image_id=spec.relay_img,
+        seccomp_path=seccomp_path,
+        relay_mcs_levels=relay_mcs,
+    )
+    post_relays = ctrl.call("start-relays-and-verify", {})
+    verify_relays_poststart(
+        post_relays,
+        slots_meta=slots_meta,
+        relay_mcs_levels=relay_mcs,
+        agent_mcs_level=agent_mcs,
+    )
+    agent_res = ctrl.call(
+        "start-agent-and-activate-grants",
+        {"opencode_json": dict(opencode_cfg), "agent_mem": spec.agent_mem},
+    )
+    launch_state.agent_started = True
+    verify_agent_inspection(
+        agent_res,
+        agent_image_id=spec.agent_img,
+        seccomp_path=seccomp_path,
+        agent_mcs_level=agent_mcs,
+    )
+
+
+def _retire_after_session(
+    *,
+    ctrl: RemoteControlClient | None,
+    control_proc: subprocess.Popen[bytes] | None,
+    tunnel_proc: subprocess.Popen[bytes] | None,
+    attach_proc: subprocess.Popen[bytes] | None = None,
+    handles: Sequence[SlotHandle],
+    disconnect_reason: str,
+    pod_id: str | None,
+    record_path: Path,
+    session_id: str,
+    instance: str,
+    profile_key: str,
+    agent_started: bool = True,
+) -> None:
+    _revoke_and_close_slots(handles)
+    terminate_process_group(attach_proc, grace_s=1.0)
+    _close_proc_pipes(attach_proc)
+    terminate_process_group(tunnel_proc, grace_s=1.0)
+    _close_proc_pipes(tunnel_proc)
+    pre_agent_failure = pod_id is not None and not agent_started
+    should_retire = disconnect_reason == "normal_exit" or pre_agent_failure
+    retired_ok = False
+    if should_retire and ctrl is not None and control_proc is not None and control_proc.poll() is None:
+        try:
+            ctrl.call("retire", {"purge_workspace": pre_agent_failure})
+            retired_ok = True
+        except (OSError, WorkerError, RemoteSessionError):
+            retired_ok = False
+    if retired_ok:
+        clear_session_record(record_path)
+    elif pod_id is not None:
+        write_session_record(
+            record_path,
+            {
+                "session_id": session_id,
+                "pod_id": pod_id,
+                "instance": instance,
+                "profile_key": profile_key,
+                "state": _STATE_DISCONNECTED,
+            },
+        )
+    terminate_process_group(control_proc, grace_s=1.0)
+    _close_proc_pipes(control_proc)
+
+
+def _report_exit_workspace_summary(
+    *,
+    ssh: HardenedSshClient,
+    bundle: RemoteBundle,
+    profile: RemoteProfile,
+    instance: str,
+    workspace_dir: str,
+    workspace_reused: bool,
+    out_write: Callable[[str], None],
+) -> None:
+    if not workspace_dir:
+        return
+    ws_count = 1
+    try:
+        listing = _run_one_shot_worker(ssh, bundle, "list-instances", {"podman_bin": profile.podman_bin})
+        rows = listing.get("instances")
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, Mapping) and row.get("instance") == instance:
+                    raw_cnt = row.get("workspace_count")
+                    if type(raw_cnt) is int and raw_cnt >= 0:
+                        ws_count = raw_cnt
+                    break
+    except (OSError, WorkerError, RemoteSessionError, SshTransportError):
+        pass
+    reuse_note = "reused existing workspace" if workspace_reused else "new workspace"
+    out_write(
+        f"Remote workspace kept on {sanitize_ascii(profile.host)} at {sanitize_ascii(workspace_dir)} "
+        f"({reuse_note}; {ws_count} workspace(s) kept for instance '{instance}')."
+    )
+
+
+def _activate_slot_routes(handles: Sequence[SlotHandle]) -> None:
+    for handle in handles:
+        if handle.activate_route is not None:
+            handle.activate_route()
+
+
+def _execute_remote_launch(
+    *,
+    intent: RemoteLaunchIntent,
+    instance: str,
+    conn: _RemoteConnection,
+    paths: _RemoteWorkstationPaths,
+    out_write: Callable[[str], None],
+    adapters: Mapping[str, ProviderSessionAdapter] | None,
+    provider_config,
+    terminal,
+    deps: RemoteSessionDeps,
+    sig_guard: _RemoteSignalGuard,
+) -> int:
+    with acquire_local_instance_lock(
+        paths.state_dir, conn.profile.profile_key, instance, sandbox_root=paths.sandbox_root,
+    ) as record_path:
+        pf = deps.preflight_runner(conn.ssh, conn.bundle)
+        agent_img = pf.image_ids.get("agent", "")
+        relay_img = pf.image_ids.get("relay", "")
+        if not agent_img or not relay_img:
+            raise RemoteSessionError(
+                "missing_remote_images",
+                "Remote preflight did not provide pinned agent and relay image IDs",
+                _NEXT_PREFLIGHT,
+            )
+        _install_bundle_if_needed(conn.ssh, conn.bundle)
+        active_adapters, orig_claude = _resolve_remote_adapters(adapters)
+        plan, slot_ports, slot_tokens, opencode_cfg = _plan_remote_slots(
+            intent=intent,
+            instance=instance,
+            config_dir=paths.config_dir,
+            adapters=active_adapters,
+            provider_config=provider_config,
+            terminal=terminal,
+            claude_adapter=orig_claude,
+            out_write=out_write,
+        )
+        session_id = secrets.token_hex(16)
+        ttl = max(1, min(intent.ttl_seconds, _MAX_TTL_SECONDS))
+        disconnect_reason = "error"
+        control_proc: subprocess.Popen[bytes] | None = None
+        ctrl: RemoteControlClient | None = None
+        launch_state = _LaunchState()
+        handles: list[SlotHandle] = []
+        revocations = _RevocationTracker(len(plan.admitted), out_write)
+
+        with ExitStack() as stack:
+            slots_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="oc-rs-", dir=str(_SHORT_TMP_ROOT))))
+            os.chmod(slots_root, 0o700)
+            opened = _open_workstation_slots(
+                stack,
+                plan=plan,
+                adapters=active_adapters,
+                slot_ports=slot_ports,
+                slot_tokens=slot_tokens,
+                slots_root=slots_root,
+                revocations=revocations,
+            )
+            handles = [h for h, _ in opened]
+            slots_meta = [m for _, m in opened]
+            try:
+                control_proc = conn.ssh.open_control_process()
+                ctrl = RemoteControlClient(control_proc)
+                _run_remote_handshake(
+                    ctrl=ctrl,
+                    ssh=conn.ssh,
+                    bundle=conn.bundle,
+                    handles=handles,
+                    slots_meta=slots_meta,
+                    opencode_cfg=opencode_cfg,
+                    spec=_HandshakeSessionSpec(
+                        session_id=session_id,
+                        instance=instance,
+                        profile_key=conn.profile.profile_key,
+                        agent_img=agent_img,
+                        relay_img=relay_img,
+                        agent_mem=intent.agent_mem,
+                        ttl=ttl,
+                        podman_bin=conn.profile.podman_bin,
+                    ),
+                    record_path=record_path,
+                    launch_state=launch_state,
+                )
+                _activate_slot_routes(handles)
+                write_session_record(
+                    record_path,
+                    {
+                        "session_id": session_id,
+                        "pod_id": launch_state.pod_id,
+                        "instance": instance,
+                        "profile_key": conn.profile.profile_key,
+                        "state": "active",
+                    },
+                )
+                launch_state.attach_proc = deps.attach_spawner(
+                    conn.profile,
+                    conn.resolved_ip,
+                    conn.agent,
+                    home=paths.home,
+                    bundle_hash=conn.bundle.bundle_hash,
+                    subcmd="attach-tui",
+                    target_id=session_id,
+                    ssh_bin=deps.ssh_bin,
+                )
+                assert launch_state.tunnel_proc is not None
+                rc, disconnect_reason = _run_attach_with_watchdog(
+                    launch_state.attach_proc,
+                    launch_state.tunnel_proc,
+                    control_proc,
+                    handles,
+                    all_revoked=revocations.all_revoked,
+                )
+                if disconnect_reason == _STATE_DISCONNECTED:
+                    out_write(
+                        f"SSH connection lost; workstation inference revoked. "
+                        f"Inspect with --remote -l, shell with --remote -i {instance} -x, "
+                        f"or clean up with --remote -i {instance} -d."
+                    )
+                return rc
+            finally:
+                sig_guard.begin_cleanup()
+                _retire_after_session(
+                    ctrl=ctrl,
+                    control_proc=control_proc,
+                    tunnel_proc=launch_state.tunnel_proc,
+                    attach_proc=launch_state.attach_proc,
+                    handles=handles,
+                    disconnect_reason=disconnect_reason,
+                    pod_id=launch_state.pod_id,
+                    record_path=record_path,
+                    session_id=session_id,
+                    instance=instance,
+                    profile_key=conn.profile.profile_key,
+                    agent_started=launch_state.agent_started,
+                )
+                if disconnect_reason == "normal_exit":
+                    _report_exit_workspace_summary(
+                        ssh=conn.ssh,
+                        bundle=conn.bundle,
+                        profile=conn.profile,
+                        instance=instance,
+                        workspace_dir=launch_state.workspace_dir,
+                        workspace_reused=launch_state.workspace_reused,
+                        out_write=out_write,
+                    )
+
+
+def run_remote_cli_intent(intent_dict: Mapping[str, object], *, terminal=None) -> int:
+    """Entrypoint invoked by oc-openai-session.py --remote-session."""
+    raw_remote = intent_dict.get("remote_name")
+    intent = RemoteLaunchIntent(
+        remote_name=raw_remote if isinstance(raw_remote, str) and raw_remote else None,
+        instance=str(intent_dict.get("instance", "default")),
+        action=str(intent_dict.get("action", "launch")),
+        provider_filter=str(intent_dict.get("provider_filter", "")),
+        cwd=str(intent_dict.get("cwd", _SANDBOX_DIR)),
+        purge_workspace=bool(intent_dict.get("purge_workspace", False)),
+        agent_mem=str(intent_dict.get("agent_mem", _DEFAULT_AGENT_MEM)),
+    )
+    return run_remote_session(
+        intent,
+        script_dir=Path(str(intent_dict["script_dir"])),
+        config_dir=Path(str(intent_dict["config_dir"])),
+        state_dir=Path(str(intent_dict["state_dir"])),
+        sandbox_root=Path(str(intent_dict["sandbox_root"])),
+        terminal=terminal,
+    )
