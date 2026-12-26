@@ -4086,7 +4086,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         preflight_fn=preflight_fn or (lambda paths, sandbox_root: None),
                         probe_version_fn=lambda b, p, **kw: ("2.1.355", p.tree_sha256),
                         start_bridged_fn=_start,
-                        read_secret_fn=lambda *a, **kw: bytearray(b"code-1"),
+                        read_secret_fn=lambda *a, **kw: bytearray(b"code-1#state-1"),
                         passwd_home_fn=lambda: str(base),
                         runtime_tmp_root=short_base,
                     )
@@ -4313,7 +4313,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     with patch.object(t2c_connect.selectors.DefaultSelector, "select", _intr_lsel):
                         u_seen, _ob, _eb = t2c_connect._run_login_relay_loop(
                             proc=fake_l_proc, control_srv=_Ctrl(), kill_fn=lambda: None, tty_fd=s_fd,  # type: ignore[arg-type]
-                            read_secret_fn=lambda *a, **kw: bytearray(b"x"),
+                            read_secret_fn=lambda *a, **kw: bytearray(b"x#y"),
                         )
                     self.assertIsNone(u_seen)
                 finally:
@@ -4562,6 +4562,586 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 patch.object(t2c_preflight.os, "readlink", return_value="var/home"),
             ):
                 self.assertTrue(t2c_preflight._has_user_symlink_component(host_twin_leaf, run_host_root=run_host))
+
+    def test_paste_code_shape_validation_retry_progress_and_zeroing(self) -> None:
+        import pty
+        import select
+        from types import SimpleNamespace
+        from oc_claude import t2c_connect
+
+        # 1. Pure shape & prompt-line validators
+        for bad_raw in (
+            b"",
+            b"a",
+            b"a#",
+            b"#a",
+            b"nohash",
+            b"a#b#c",
+            b"a #b",
+            b"a#\tb",
+            b"a\x01#b",
+            b"a\x7f#b",
+            "caf\u00e9#state".encode("utf-8"),
+        ):
+            self.assertFalse(t2c_connect.is_valid_paste_code_shape(bytearray(bad_raw)), bad_raw)
+        for good_raw in (b"a#b", b"CODE_123-abc#STATE_456.xyz"):
+            self.assertTrue(t2c_connect.is_valid_paste_code_shape(bytearray(good_raw)), good_raw)
+        self.assertTrue(t2c_connect.is_code_prompt_line("Paste code here if prompted > "))
+        self.assertTrue(t2c_connect.is_code_prompt_line("\x1b[32mPaste code here if prompted > \x1b[0m"))
+        self.assertFalse(t2c_connect.is_code_prompt_line("That doesn't look like the full code."))
+        self.assertFalse(t2c_connect.is_code_prompt_line("Working..."))
+
+        # Cover close_stdin=True branch in _send_paste_code_to_child
+        closed_flag = [False]
+
+        class _CloseStdin:
+            def write(self, _d):
+                return len(_d)
+
+            def flush(self):
+                return None
+
+            def close(self):
+                closed_flag[0] = True
+
+        cb_close = bytearray(b"c1#s1")
+        t2c_connect._send_paste_code_to_child(
+            SimpleNamespace(stdin=_CloseStdin()), cb_close, close_stdin=True  # type: ignore[arg-type]
+        )
+        self.assertTrue(closed_flag[0])
+        self.assertEqual(bytes(cb_close), b"\x00" * 5)
+
+        class _Ctrl:
+            def consume_egress_refusal(self):
+                return None
+
+            def close(self):
+                return None
+
+        def _drain_fd(fd: int) -> bytes:
+            out = bytearray()
+            while select.select([fd], [], [], 0.02)[0]:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out.extend(chunk)
+            return bytes(out)
+
+        # 2. Malformed codes rejected locally (never sent, zeroed immediately) + silent check never reprompts
+        m_fd, s_fd = pty.openpty()
+        try:
+            # Direct call without on_text callback covers default on_text=None path on plain lines
+            t2c_connect._handle_complete_login_line(
+                b"plain info line", pending_url_lines=[], tracker=t2c_connect.AuthUrlTracker(), tty_fd=s_fd
+            )
+            _drain_fd(m_fd)
+            script_shape_and_silence = (
+                "import sys, time\n"
+                "sys.stdout.write('https://claude.ai/oauth/authorize?opaque123\\n')\n"
+                "sys.stdout.write('Paste code here if prompted > ')\n"
+                "sys.stdout.flush()\n"
+                "line = sys.stdin.readline().strip()\n"
+                "assert line == 'GOOD1#STATE1', f'unexpected:{line!r}'\n"
+                "time.sleep(0.35)\n"
+                "sys.stdout.write('Done\\n')\n"
+                "sys.stdout.flush()\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-IB", "-c", script_shape_and_silence],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                b1 = bytearray(b"missinghash")
+                b2 = bytearray(b"has space#state")
+                b3 = bytearray(b"GOOD1#STATE1")
+                supplied = [b1, b2, b3]
+                calls = [0]
+
+                def _read_seq(*_a, **_kw):
+                    idx = calls[0]
+                    calls[0] += 1
+                    return supplied[idx]
+
+                seen_url, out_t, err_t = t2c_connect._run_login_relay_loop(
+                    proc=proc, control_srv=_Ctrl(), kill_fn=proc.kill, tty_fd=s_fd,  # type: ignore[arg-type]
+                    read_secret_fn=_read_seq, timeout_s=10.0,
+                )
+                self.assertEqual(proc.wait(timeout=3.0), 0)
+            finally:
+                t2c_connect._close_proc_pipes(proc)
+            tty_out = _drain_fd(m_fd)
+            self.assertEqual(seen_url, "https://claude.ai/oauth/authorize?opaque123")
+            self.assertEqual(calls[0], 3)
+            self.assertEqual(bytes(b1), b"\x00" * len(b1))
+            self.assertEqual(bytes(b2), b"\x00" * len(b2))
+            self.assertEqual(bytes(b3), b"\x00" * len(b3))
+            self.assertEqual(
+                tty_out.count(b"That is not the whole code. Copy all of it, including the # in the middle."),
+                2,
+            )
+            self.assertEqual(tty_out.count(b"Checking the code with Claude ..."), 1)
+            for secret_b in (b"missinghash", b"has space#state", b"GOOD1#STATE1"):
+                self.assertNotIn(secret_b, tty_out)
+                self.assertNotIn(secret_b, out_t)
+                self.assertNotIn(secret_b, err_t)
+
+            # 3. Child reprompts with partial prompt line (no trailing newline), then accepts 2nd code
+            script_reprompt_ok = (
+                "import sys\n"
+                "sys.stdout.write('https://claude.ai/oauth/authorize?opaque456\\n')\n"
+                "sys.stdout.write('Paste code here if prompted > ')\n"
+                "sys.stdout.flush()\n"
+                "first = sys.stdin.readline().strip()\n"
+                "assert first == 'TRY1#ST1', first\n"
+                "sys.stdout.write('Invalid code. Try again.\\n')\n"
+                "sys.stdout.write('Paste code here if prompted > ')\n"
+                "sys.stdout.flush()\n"
+                "second = sys.stdin.readline().strip()\n"
+                "assert second == 'TRY2#ST2', second\n"
+                "sys.stdout.write('Signed in\\n')\n"
+                "sys.stdout.flush()\n"
+            )
+            proc2 = subprocess.Popen(
+                [sys.executable, "-IB", "-c", script_reprompt_ok],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                r1 = bytearray(b"TRY1#ST1")
+                r2 = bytearray(b"TRY2#ST2")
+                r_seq = [r1, r2]
+                r_calls = [0]
+
+                def _read_r(*_a, **_kw):
+                    idx = r_calls[0]
+                    r_calls[0] += 1
+                    return r_seq[idx]
+
+                t2c_connect._run_login_relay_loop(
+                    proc=proc2, control_srv=_Ctrl(), kill_fn=proc2.kill, tty_fd=s_fd,  # type: ignore[arg-type]
+                    read_secret_fn=_read_r, timeout_s=10.0,
+                )
+                self.assertEqual(proc2.wait(timeout=3.0), 0)
+            finally:
+                t2c_connect._close_proc_pipes(proc2)
+            tty_out2 = _drain_fd(m_fd)
+            self.assertEqual(r_calls[0], 2)
+            self.assertEqual(bytes(r1), b"\x00" * len(r1))
+            self.assertEqual(bytes(r2), b"\x00" * len(r2))
+            self.assertEqual(tty_out2.count(b"Checking the code with Claude ..."), 2)
+            for secret_b in (b"TRY1#ST1", b"TRY2#ST2"):
+                self.assertNotIn(secret_b, tty_out2)
+
+            # 4. End-to-end connect() rollback after 3 codes when child asks a 4th time (complete line with \n)
+            with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory(prefix="oc-st-", dir="/tmp") as st_td:
+                base = Path(td)
+                os.chmod(base, 0o700)
+                short_base = Path(st_td)
+                os.chmod(short_base, 0o700)
+                sb = base / "sandbox"
+                sb.mkdir(mode=0o700)
+                inst = base / "install"
+                inst.mkdir(mode=0o700)
+                (inst / "claude").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(inst / "claude", 0o755)
+                mgr = t2c_profiles.ClaudeProfileManager(
+                    home_dir=base, state_root=base / "state", sandbox_root=sb, allow_closed_live_route_for_testing=True,
+                )
+                script_exhaust = (
+                    "import sys\n"
+                    "sys.stdout.write('https://claude.ai/oauth/authorize?opaque789\\n')\n"
+                    "sys.stdout.write('Paste code here if prompted > \\n')\n"
+                    "sys.stdout.flush()\n"
+                    "for _ in range(3):\n"
+                    "    _ = sys.stdin.readline()\n"
+                    "    sys.stdout.write('Code rejected.\\nPaste code here if prompted > \\n')\n"
+                    "    sys.stdout.flush()\n"
+                    "sys.stdin.readline()\n"
+                )
+                e_bufs = [bytearray(b"BAD1#ST1"), bytearray(b"BAD2#ST2"), bytearray(b"BAD3#ST3")]
+                e_calls = [0]
+
+                def _read_e(*_a, **_kw):
+                    idx = e_calls[0]
+                    e_calls[0] += 1
+                    return e_bufs[idx]
+
+                def _start_exhaust(**kw):
+                    ns_root, cfg_dir = kw["ns_root"], kw["claude_config_dir"]
+                    ws, ms, et, sc = ns_root / "empty", ns_root / "managed", ns_root / "etc", ns_root / "scratch"
+                    for d in (ws, ms, et, sc, sc / "tmp", sc / "runtime", sc / "home"):
+                        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    plan = t2c_namespace.T2cNamespacePlan(
+                        unit=t2c_namespace.reserve_t2c_unit(), description="test",
+                        argv=("/usr/bin/systemd-run", "--property=UMask=0077", "--", "/usr/bin/bwrap"),
+                        workspace_dir=ws, managed_settings_dir=ms, etc_dir=et, scratch_dir=sc,
+                        config_lock_path=cfg_dir / "refresh.lock", post_execve_dumpable_note="test",
+                    )
+                    p_ex = subprocess.Popen(
+                        [sys.executable, "-IB", "-c", script_exhaust],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    )
+
+                    def _kill_ex():
+                        if p_ex.poll() is None:
+                            p_ex.kill()
+                            p_ex.wait(timeout=3.0)
+
+                    return p_ex, plan, _Ctrl(), _kill_ex
+
+                deps_ex = t2c_connect.SigninRuntimeDeps(
+                    open_tty_fn=lambda: os.dup(s_fd),
+                    preflight_fn=lambda _paths, sandbox_root: None,
+                    probe_version_fn=lambda _b, p, **_kw: ("2.1.355", p.tree_sha256),
+                    start_bridged_fn=_start_exhaust,
+                    read_secret_fn=_read_e,
+                    passwd_home_fn=lambda: str(base),
+                    runtime_tmp_root=short_base,
+                )
+                runner_ex = t2c_connect.make_interactive_auth_runner(
+                    label="exhaust3", state_root=mgr.state_root, sandbox_root=mgr.sandbox_root,
+                    allow_closed_live_route_for_testing=True, deps=deps_ex,
+                )
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_ex:
+                    mgr.connect("exhaust3", install_root=inst, auth_runner=runner_ex, stream=io.StringIO())
+                self.assertEqual(e_ex.exception.code, "signin_code_attempts_exhausted")
+                self.assertIn("3 confirmation code attempts", str(e_ex.exception))
+                self.assertEqual(e_calls[0], 3)
+                for b in e_bufs:
+                    self.assertEqual(bytes(b), b"\x00" * len(b))
+                self.assertFalse((mgr.profiles_root / "exhaust3").exists())
+                tty_out3 = _drain_fd(m_fd)
+                self.assertEqual(tty_out3.count(b"Checking the code with Claude ..."), 3)
+                for secret_b in (b"BAD1#ST1", b"BAD2#ST2", b"BAD3#ST3"):
+                    self.assertNotIn(secret_b, tty_out3)
+                    self.assertNotIn(secret_b.decode("ascii"), str(e_ex.exception))
+        finally:
+            os.close(m_fd)
+            os.close(s_fd)
+
+    def test_paste_code_r2_pre_send_drain_late_prompt_and_url_block(self) -> None:
+        import pty
+        import select
+        from types import SimpleNamespace
+        from oc_claude import t2c_connect
+
+        class _Ctrl:
+            def consume_egress_refusal(self):
+                return None
+
+        def _drain_fd(fd: int) -> bytes:
+            out = bytearray()
+            while select.select([fd], [], [], 0.02)[0]:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out.extend(chunk)
+            return bytes(out)
+
+        # Zeroing still runs even when proc.stdin is None (assert inside try)
+        zb = bytearray(b"s1#s2")
+        with self.assertRaises(AssertionError):
+            t2c_connect._send_paste_code_to_child(SimpleNamespace(stdin=None), zb)  # type: ignore[arg-type]
+        self.assertEqual(bytes(zb), b"\x00" * len(zb))
+
+        m_fd, s_fd = pty.openpty()
+        try:
+            # (a) Late initial prompt (> URL_SETTLE_DELAY_S) arrives while user is in read_secret_fn ->
+            # pre-send drain clears it so valid 1st code succeeds with calls == 1 and child_rc == 0.
+            script_a = (
+                "import sys, time\n"
+                "sys.stdout.write('https://claude.ai/oauth/authorize?opaqueA\\n')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(0.35)\n"
+                "sys.stdout.write('Paste code here if prompted > ')\n"
+                "sys.stdout.flush()\n"
+                "code = sys.stdin.readline().strip()\n"
+                "assert code == 'GOODA#STATEA', code\n"
+                "time.sleep(0.25)\n"
+                "sys.stdout.write('Login successful\\n')\n"
+                "sys.stdout.flush()\n"
+            )
+            proc_a = subprocess.Popen(
+                [sys.executable, "-IB", "-c", script_a],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                calls_a = [0]
+                buf_a = bytearray(b"GOODA#STATEA")
+
+                def _read_a(*_a, **kw):
+                    calls_a[0] += 1
+                    if calls_a[0] == 1:
+                        time.sleep(0.45)
+                        return buf_a
+                    while not kw["is_child_done"]():
+                        time.sleep(0.02)
+                    raise AssertionError("spurious second prompt")
+
+                seen_a, out_a, _err_a = t2c_connect._run_login_relay_loop(
+                    proc=proc_a, control_srv=_Ctrl(), kill_fn=proc_a.kill, tty_fd=s_fd,  # type: ignore[arg-type]
+                    read_secret_fn=_read_a, timeout_s=10.0,
+                )
+                self.assertEqual(proc_a.wait(timeout=3.0), 0)
+            finally:
+                t2c_connect._close_proc_pipes(proc_a)
+            _drain_fd(m_fd)
+            self.assertEqual(seen_a, "https://claude.ai/oauth/authorize?opaqueA")
+            self.assertEqual(calls_a[0], 1)
+            self.assertEqual(bytes(buf_a), b"\x00" * len(buf_a))
+            self.assertIn(b"Login successful", out_a)
+
+            # (b) Prompt arrives right AFTER code #1 is written, triggering real read_secret_code_from_tty
+            # for prompt #2; child exits 0 after 1.0s without needing a 2nd code -> no error, no rollback.
+            script_b = (
+                "import sys, time\n"
+                "sys.stdout.write('https://claude.ai/oauth/authorize?opaqueB\\n')\n"
+                "sys.stdout.write('Paste code here if prompted > ')\n"
+                "sys.stdout.flush()\n"
+                "code = sys.stdin.readline().strip()\n"
+                "assert code == 'GOODB#STATEB', code\n"
+                "sys.stdout.write('Paste code here if prompted > ')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(1.0)\n"
+                "sys.stdout.write('Signed in cleanly\\n')\n"
+                "sys.stdout.flush()\n"
+            )
+            proc_b = subprocess.Popen(
+                [sys.executable, "-IB", "-c", script_b],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            stop_b = threading.Event()
+            sent_b = [False]
+            seen_pty_b = bytearray()
+
+            def _feed_once_b():
+                while not stop_b.is_set():
+                    if select.select([m_fd], [], [], 0.02)[0]:
+                        chunk = os.read(m_fd, 4096)
+                        if chunk:
+                            seen_pty_b.extend(chunk)
+                            if (not sent_b[0]) and b"(input hidden) and press Enter: " in seen_pty_b:
+                                sent_b[0] = True
+                                os.write(m_fd, b"GOODB#STATEB\n")
+
+            feeder_b = threading.Thread(target=_feed_once_b, daemon=True)
+            feeder_b.start()
+            try:
+                seen_b, out_b, _err_b = t2c_connect._run_login_relay_loop(
+                    proc=proc_b, control_srv=_Ctrl(), kill_fn=proc_b.kill, tty_fd=s_fd,  # type: ignore[arg-type]
+                    read_secret_fn=t2c_connect.read_secret_code_from_tty, timeout_s=10.0,
+                )
+                self.assertEqual(proc_b.wait(timeout=3.0), 0)
+            finally:
+                stop_b.set()
+                feeder_b.join(timeout=3.0)
+                t2c_connect._close_proc_pipes(proc_b)
+            _drain_fd(m_fd)
+            self.assertEqual(seen_b, "https://claude.ai/oauth/authorize?opaqueB")
+            self.assertIn(b"Signed in cleanly", out_b)
+            self.assertNotIn(b"GOODB#STATEB", seen_pty_b)
+
+            # (c) Forbidden URL emitted while user is entering code -> pre-send drain refuses,
+            # code is NEVER sent to stdin, and code_buf is zeroed.
+            with tempfile.TemporaryDirectory() as td_c:
+                marker_c = Path(td_c) / "received.txt"
+                script_c = (
+                    "import pathlib, select, sys, time\n"
+                    "sys.stdout.write('https://claude.ai/oauth/authorize?opaqueC\\n')\n"
+                    "sys.stdout.write('Paste code here if prompted > \\n')\n"
+                    "sys.stdout.flush()\n"
+                    "time.sleep(0.30)\n"
+                    "sys.stdout.write('https://evil.example/phish\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "if select.select([sys.stdin], [], [], 0.4)[0]:\n"
+                    "    data = sys.stdin.readline()\n"
+                    "    if data:\n"
+                    f"        pathlib.Path({str(marker_c)!r}).write_text(data, encoding='utf-8')\n"
+                )
+                proc_c = subprocess.Popen(
+                    [sys.executable, "-IB", "-c", script_c],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                buf_c = bytearray(b"SECRETC#STATEC")
+                read_c_called = [0]
+                try:
+                    def _read_c(*_a, **_kw):
+                        read_c_called[0] += 1
+                        time.sleep(0.45)
+                        return buf_c
+
+                    with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_c:
+                        t2c_connect._run_login_relay_loop(
+                            proc=proc_c, control_srv=_Ctrl(), kill_fn=proc_c.kill, tty_fd=s_fd,  # type: ignore[arg-type]
+                            read_secret_fn=_read_c, timeout_s=10.0,
+                        )
+                    self.assertEqual(e_c.exception.code, "disallowed_auth_url")
+                    proc_c.wait(timeout=3.0)
+                finally:
+                    if proc_c.poll() is None:
+                        proc_c.kill()
+                        proc_c.wait(timeout=3.0)
+                    t2c_connect._close_proc_pipes(proc_c)
+                _drain_fd(m_fd)
+                self.assertEqual(read_c_called[0], 1)
+                self.assertEqual(bytes(buf_c), b"\x00" * len(buf_c))
+                self.assertFalse(marker_c.exists(), "Secret code must not be sent after forbidden URL")
+
+            # (d) Post-send reprompt emitted immediately after a URL line (_flush_pending_url_block)
+            script_d = (
+                "import sys\n"
+                "sys.stdout.write('https://claude.ai/oauth/authorize?opaqueD\\n')\n"
+                "sys.stdout.write('Paste code here if prompted > ')\n"
+                "sys.stdout.flush()\n"
+                "first = sys.stdin.readline().strip()\n"
+                "assert first == 'D1#S1', first\n"
+                "sys.stdout.write('https://claude.ai/oauth/authorize?opaqueD\\nPaste code here if prompted > \\n')\n"
+                "sys.stdout.flush()\n"
+                "second = sys.stdin.readline().strip()\n"
+                "assert second == 'D2#S2', second\n"
+                "sys.stdout.write('OK-D\\n')\n"
+                "sys.stdout.flush()\n"
+            )
+            proc_d = subprocess.Popen(
+                [sys.executable, "-IB", "-c", script_d],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                d_bufs = [bytearray(b"D1#S1"), bytearray(b"D2#S2")]
+                d_calls = [0]
+
+                def _read_d(*_a, **_kw):
+                    idx = d_calls[0]
+                    d_calls[0] += 1
+                    return d_bufs[idx]
+
+                _u_d, out_d, _e_d = t2c_connect._run_login_relay_loop(
+                    proc=proc_d, control_srv=_Ctrl(), kill_fn=proc_d.kill, tty_fd=s_fd,  # type: ignore[arg-type]
+                    read_secret_fn=_read_d, timeout_s=10.0,
+                )
+                self.assertEqual(proc_d.wait(timeout=3.0), 0)
+            finally:
+                t2c_connect._close_proc_pipes(proc_d)
+            _drain_fd(m_fd)
+            self.assertEqual(d_calls[0], 2)
+            self.assertIn(b"OK-D", out_d)
+            for b in d_bufs:
+                self.assertEqual(bytes(b), b"\x00" * len(b))
+
+            # (e) Edge branches for pre-send drain: child exits before code #1, child exits during
+            # pre-send drain on prompt #2, and max_reads cap.
+            script_e1 = (
+                "import sys, time\n"
+                "sys.stdout.write('https://claude.ai/oauth/authorize?opaqueE1\\n')\n"
+                "sys.stdout.write('Paste code here if prompted > \\n')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(0.30)\n"
+            )
+            proc_e1 = subprocess.Popen(
+                [sys.executable, "-IB", "-c", script_e1],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            buf_e1 = bytearray(b"E1#S1")
+            try:
+                def _read_e1(*_a, **_kw):
+                    time.sleep(0.45)
+                    return buf_e1
+
+                with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_e1:
+                    t2c_connect._run_login_relay_loop(
+                        proc=proc_e1, control_srv=_Ctrl(), kill_fn=proc_e1.kill, tty_fd=s_fd,  # type: ignore[arg-type]
+                        read_secret_fn=_read_e1, timeout_s=10.0,
+                    )
+                self.assertEqual(e_e1.exception.code, "signin_failed")
+            finally:
+                if proc_e1.poll() is None:
+                    proc_e1.kill()
+                proc_e1.wait(timeout=3.0)
+                t2c_connect._close_proc_pipes(proc_e1)
+            self.assertEqual(bytes(buf_e1), b"\x00" * len(buf_e1))
+
+            script_e2 = (
+                "import sys, time\n"
+                "sys.stdout.write('https://claude.ai/oauth/authorize?opaqueE2\\n')\n"
+                "sys.stdout.write('Paste code here if prompted > \\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.stdin.readline()\n"
+                "sys.stdout.write('Paste code here if prompted > ')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(0.25)\n"
+            )
+            proc_e2 = subprocess.Popen(
+                [sys.executable, "-IB", "-c", script_e2],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            e2_bufs = [bytearray(b"E2A#S1"), bytearray(b"E2B#S2")]
+            e2_calls = [0]
+            try:
+                def _read_e2(*_a, **_kw):
+                    idx = e2_calls[0]
+                    e2_calls[0] += 1
+                    if idx == 1:
+                        time.sleep(0.45)
+                    return e2_bufs[idx]
+
+                t2c_connect._run_login_relay_loop(
+                    proc=proc_e2, control_srv=_Ctrl(), kill_fn=proc_e2.kill, tty_fd=s_fd,  # type: ignore[arg-type]
+                    read_secret_fn=_read_e2, timeout_s=10.0,
+                )
+            finally:
+                if proc_e2.poll() is None:
+                    proc_e2.kill()
+                proc_e2.wait(timeout=3.0)
+                t2c_connect._close_proc_pipes(proc_e2)
+            self.assertEqual(proc_e2.returncode, 0)
+            for b in e2_bufs:
+                self.assertEqual(bytes(b), b"\x00" * len(b))
+
+            # Direct _drain_pre_send_child_output max_reads cap branch
+            r_cap, w_cap = os.pipe()
+            os.write(w_cap, b"line1\n")
+            sel_cap = t2c_connect.selectors.DefaultSelector()
+            sel_cap.register(r_cap, t2c_connect.selectors.EVENT_READ, data="out")
+            try:
+                st_cap = t2c_connect._LoginRelayState(
+                    t2c_connect._StreamLineState(t2c_connect.TerminalOutputSanitizer(), bytearray(), [], bytearray()),
+                    t2c_connect._StreamLineState(t2c_connect.TerminalOutputSanitizer(), bytearray(), [], bytearray()),
+                    t2c_connect.AuthUrlTracker(),
+                )
+                io_cap = t2c_connect._LoginRelayIO(
+                    proc=SimpleNamespace(poll=lambda: None), control_srv=_Ctrl(), kill_fn=lambda: None,  # type: ignore[arg-type]
+                    tty_fd=s_fd, read_secret_fn=lambda *_a, **_k: bytearray(), deadline=time.monotonic() + 10.0,
+                )
+                self.assertTrue(
+                    t2c_connect._drain_pre_send_child_output(sel_cap, state=st_cap, io_ctx=io_cap, max_reads=1)
+                )
+            finally:
+                sel_cap.close()
+                os.close(r_cap)
+                os.close(w_cap)
+            # First prompt still treats pre-entry child exit as child-done (allow_child_exit=False)
+            seen_first_exit = [False]
+
+            def _read_first_exit(_tty_fd, _prompt, *, is_child_done, **_kw):
+                seen_first_exit[0] = bool(is_child_done())
+                raise t2c_profiles.ClaudeProfileError("signin_failed", "child exited before first code")
+
+            io_first_exit = t2c_connect._LoginRelayIO(
+                proc=SimpleNamespace(poll=lambda: 1), control_srv=_Ctrl(), kill_fn=lambda: None,  # type: ignore[arg-type]
+                tty_fd=s_fd, read_secret_fn=_read_first_exit, deadline=time.monotonic() + 10.0,
+            )
+            with self.assertRaises(t2c_profiles.ClaudeProfileError):
+                t2c_connect._read_valid_paste_code(io_first_exit, allow_child_exit=False)
+            self.assertTrue(seen_first_exit[0])
+            _drain_fd(m_fd)
+        finally:
+            os.close(m_fd)
+            os.close(s_fd)
 
 
 if __name__ == "__main__":

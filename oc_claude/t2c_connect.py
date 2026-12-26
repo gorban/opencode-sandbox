@@ -66,6 +66,8 @@ LOGIN_TIMEOUT_S = 300.0
 AUTH_STATUS_TIMEOUT_S = 30.0
 RELAY_POLL_INTERVAL_S = 0.05
 URL_SETTLE_DELAY_S = 0.15
+MAX_PASTE_CODE_ATTEMPTS = 3
+_MAX_PRE_SEND_DRAIN_READS = 64
 
 ALLOWED_AUTH_URL_HOST = "claude.ai"
 ALLOWED_AUTH_URL_PATH = "/oauth/authorize"
@@ -97,7 +99,16 @@ _ERR_EGRESS_REFUSED = "claude_egress_refused"
 _ERR_UNTRUSTED_CFG_DIR = "untrusted_cfg_dir"
 _ERR_SIGNIN_CANCELLED = "signin_cancelled"
 _ERR_SIGNIN_FAILED = "signin_failed"
+_ERR_SIGNIN_TIMEOUT = "signin_timeout"
+_ERR_CODE_ATTEMPTS_EXHAUSTED = "signin_code_attempts_exhausted"
 _MSG_SIGNIN_CANCELLED = "Claude sign-in was cancelled."
+_MSG_SIGNIN_TIMEOUT = "Claude sign-in timed out; staged files were removed."
+_MSG_PASTE_PROMPT = b"Paste the Claude confirmation code (input hidden) and press Enter: "
+_MSG_INVALID_CODE_SHAPE = b"That is not the whole code. Copy all of it, including the # in the middle.\n"
+_MSG_CHECKING_CODE = b"Checking the code with Claude ...\n"
+_MSG_CODE_ATTEMPTS_EXHAUSTED = (
+    "Claude sign-in failed after 3 confirmation code attempts; staged files were removed."
+)
 _SUBJECT_SIGNIN = "Claude sign-in"
 
 _SGR_RE = re.compile(r"^\x1b\[[0-9;]{0,32}m\Z", re.ASCII)
@@ -106,6 +117,7 @@ _ANY_URL_RE = re.compile(r"https?://[^\s\"'<>)\]]+", re.ASCII | re.IGNORECASE)
 _URL_CONT_RE = re.compile(r"^[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+\Z", re.ASCII)
 _SCHEME_PREFIX_RE = re.compile(r"^https?://", re.ASCII | re.IGNORECASE)
 _INVALID_GRANT_RE = re.compile(r"\binvalid_grant\b", re.ASCII | re.IGNORECASE)
+_CODE_PROMPT_RE = re.compile(r"\bpaste\s+code\b", re.ASCII | re.IGNORECASE)
 _SEMVER_PREFIX_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[A-Za-z0-9._-]{1,32})?\Z", re.ASCII)
 
 _ST_NORMAL = 0
@@ -137,6 +149,32 @@ def _append_bounded_tail(buf: bytearray, data: bytes, *, cap: int = MAX_LOGIN_ST
 def is_invalid_grant_output(text: str) -> bool:
     """Return True when redacted error text reports an OAuth invalid_grant failure."""
     return _INVALID_GRANT_RE.search(text) is not None
+
+
+def is_valid_paste_code_shape(code_buf: bytearray | bytes) -> bool:
+    """Return True iff code_buf is printable ASCII without spaces with one '#' and non-empty sides."""
+    n = len(code_buf)
+    if n < 3:
+        return False
+    hash_index = -1
+    for idx, byte_val in enumerate(code_buf):
+        if byte_val < 0x21 or byte_val > 0x7E:
+            return False
+        if byte_val == 0x23:
+            if hash_index != -1:
+                return False
+            hash_index = idx
+    return 0 < hash_index < n - 1
+
+
+def is_code_prompt_line(text: str) -> bool:
+    """Return True when sanitized child output asks to paste the confirmation code."""
+    cleaned = _SGR_INLINE_RE.sub("", text).strip()
+    return cleaned.endswith(">") and _CODE_PROMPT_RE.search(cleaned) is not None
+
+
+class _ChildExitedWhilePrompting(Exception):
+    """Internal signal that the child exited during a post-send reprompt."""
 
 
 def format_invalid_grant_message(label: str) -> str:
@@ -398,7 +436,7 @@ def _check_tty_poll_guards(
         _raise_egress_refusal(_SUBJECT_SIGNIN, refusal[0])
     if time.monotonic() >= deadline:
         on_abort()
-        raise ClaudeProfileError("signin_timeout", "Claude sign-in timed out; staged files were removed.")
+        raise ClaudeProfileError(_ERR_SIGNIN_TIMEOUT, _MSG_SIGNIN_TIMEOUT)
     if is_child_done():
         raise ClaudeProfileError(_ERR_SIGNIN_FAILED, "Claude sign-in exited before confirmation code was entered.")
 
@@ -896,10 +934,14 @@ def _flush_pending_url_block(
     pending_lines: list[str],
     tracker: AuthUrlTracker,
     tty_fd: int,
+    on_text: Callable[[str], None] | None = None,
 ) -> None:
     unwrapped = unwrap_wrapped_urls("\n".join(pending_lines))
     pending_lines.clear()
     tracker.inspect_text(unwrapped)
+    if on_text is not None:
+        for line in unwrapped.split("\n"):
+            on_text(line)
     _write_all_fd(tty_fd, (unwrapped + "\n").encode("utf-8"))
 
 
@@ -909,18 +951,26 @@ def _handle_complete_login_line(
     pending_url_lines: list[str],
     tracker: AuthUrlTracker,
     tty_fd: int,
+    on_text: Callable[[str], None] | None = None,
 ) -> None:
     line_text = raw_line.decode("utf-8", errors="replace")
     if pending_url_lines:
         pending_url_lines.append(line_text)
         joined = unwrap_wrapped_urls("\n".join(pending_url_lines))
         if not _line_ends_with_url(joined.split("\n")[-1]):
-            _flush_pending_url_block(pending_lines=pending_url_lines, tracker=tracker, tty_fd=tty_fd)
+            _flush_pending_url_block(
+                pending_lines=pending_url_lines,
+                tracker=tracker,
+                tty_fd=tty_fd,
+                on_text=on_text,
+            )
         return
     if _line_ends_with_url(_SGR_INLINE_RE.sub("", line_text)):
         pending_url_lines.append(line_text)
         return
     tracker.inspect_text(line_text)
+    if on_text is not None:
+        on_text(line_text)
     _write_all_fd(tty_fd, raw_line + b"\n")
 
 
@@ -930,19 +980,32 @@ def _flush_partial_login_tail(
     pending_url_lines: list[str],
     tracker: AuthUrlTracker,
     tty_fd: int,
+    on_text: Callable[[str], None] | None = None,
 ) -> None:
     if line_buf:
         tail_text = bytes(line_buf).decode("utf-8", errors="replace")
         line_buf.clear()
         if pending_url_lines:
             pending_url_lines.append(tail_text)
-            _flush_pending_url_block(pending_lines=pending_url_lines, tracker=tracker, tty_fd=tty_fd)
+            _flush_pending_url_block(
+                pending_lines=pending_url_lines,
+                tracker=tracker,
+                tty_fd=tty_fd,
+                on_text=on_text,
+            )
             return
         tracker.inspect_text(tail_text)
+        if on_text is not None:
+            on_text(tail_text)
         _write_all_fd(tty_fd, tail_text.encode("utf-8"))
         return
     if pending_url_lines:
-        _flush_pending_url_block(pending_lines=pending_url_lines, tracker=tracker, tty_fd=tty_fd)
+        _flush_pending_url_block(
+            pending_lines=pending_url_lines,
+            tracker=tracker,
+            tty_fd=tty_fd,
+            on_text=on_text,
+        )
 
 
 def _flush_login_lines(
@@ -952,6 +1015,7 @@ def _flush_login_lines(
     tracker: AuthUrlTracker,
     tty_fd: int,
     flush_partial: bool,
+    on_text: Callable[[str], None] | None = None,
 ) -> None:
     while b"\n" in line_buf:
         raw_line, rest = bytes(line_buf).split(b"\n", 1)
@@ -961,6 +1025,7 @@ def _flush_login_lines(
             pending_url_lines=pending_url_lines,
             tracker=tracker,
             tty_fd=tty_fd,
+            on_text=on_text,
         )
     if flush_partial:
         _flush_partial_login_tail(
@@ -968,12 +1033,18 @@ def _flush_login_lines(
             pending_url_lines=pending_url_lines,
             tracker=tracker,
             tty_fd=tty_fd,
+            on_text=on_text,
         )
 
 
-def _send_paste_code_to_child(proc: subprocess.Popen[bytes], code_buf: bytearray) -> None:
-    assert proc.stdin is not None
+def _send_paste_code_to_child(
+    proc: subprocess.Popen[bytes],
+    code_buf: bytearray,
+    *,
+    close_stdin: bool = False,
+) -> None:
     try:
+        assert proc.stdin is not None
         proc.stdin.write(memoryview(code_buf))
         proc.stdin.write(b"\n")
         proc.stdin.flush()
@@ -981,8 +1052,9 @@ def _send_paste_code_to_child(proc: subprocess.Popen[bytes], code_buf: bytearray
         raise ClaudeProfileError(_ERR_SIGNIN_FAILED, "Claude sign-in closed before accepting confirmation code.") from None
     finally:
         zero_bytearray(code_buf)
-        with suppress(OSError):
-            proc.stdin.close()
+        if close_stdin and proc.stdin is not None:
+            with suppress(OSError):
+                proc.stdin.close()
 
 
 @dataclass(slots=True)
@@ -1017,7 +1089,8 @@ class _LoginRelayState:
     out_stream: _StreamLineState
     err_stream: _StreamLineState
     tracker: AuthUrlTracker
-    code_sent: bool = False
+    codes_sent: int = 0
+    reprompt_requested: bool = False
     url_seen_at: float | None = None
 
 
@@ -1073,6 +1146,8 @@ def _flush_stream_state(
     has_events: bool,
     streams_open: bool,
     force_partial: bool = False,
+    detect_prompt: bool = False,
+    on_text: Callable[[str], None] | None = None,
 ) -> None:
     pending_settled = bool(
         stream.pending_url_lines
@@ -1080,29 +1155,137 @@ def _flush_stream_state(
         and stream.url_pending_at is not None
         and time.monotonic() - stream.url_pending_at >= URL_SETTLE_DELAY_S
     )
+    prompt_tail = bool(
+        detect_prompt
+        and not has_events
+        and not stream.pending_url_lines
+        and stream.line_buf
+        and is_code_prompt_line(bytes(stream.line_buf).decode("utf-8", errors="replace"))
+    )
     _flush_login_lines(
         line_buf=stream.line_buf,
         pending_url_lines=stream.pending_url_lines,
         tracker=tracker,
         tty_fd=tty_fd,
-        flush_partial=force_partial or (not streams_open) or pending_settled,
+        flush_partial=force_partial or (not streams_open) or pending_settled or prompt_tail,
+        on_text=on_text,
     )
     stream.url_pending_at = (
         (stream.url_pending_at or time.monotonic()) if stream.pending_url_lines else None
     )
 
 
+def _select_events(
+    sel: selectors.BaseSelector,
+    timeout: float,
+) -> list[tuple[selectors.SelectorKey, int]] | None:
+    try:
+        return sel.select(timeout=timeout)
+    except InterruptedError:
+        return None
+
+
+def _drain_pre_send_child_output(
+    sel: selectors.BaseSelector,
+    *,
+    state: _LoginRelayState,
+    io_ctx: _LoginRelayIO,
+    max_reads: int = _MAX_PRE_SEND_DRAIN_READS,
+) -> bool:
+    """Drain buffered pre-send child output under URL/egress guards without triggering stale reprompts."""
+    reads = 0
+    while sel.get_map() and reads < max_reads:
+        _check_stream_poll_guards(
+            control_srv=io_ctx.control_srv,
+            kill_fn=io_ctx.kill_fn,
+            deadline=io_ctx.deadline,
+            subject=_SUBJECT_SIGNIN,
+            timeout_code=_ERR_SIGNIN_TIMEOUT,
+            timeout_msg=_MSG_SIGNIN_TIMEOUT,
+        )
+        pre_events = _select_events(sel, 0.0)
+        if not pre_events:
+            break
+        reads += 1
+        _process_login_events(sel, pre_events, state)
+        streams_open = bool(sel.get_map())
+        for stream in (state.out_stream, state.err_stream):
+            _flush_stream_state(
+                stream,
+                tracker=state.tracker,
+                tty_fd=io_ctx.tty_fd,
+                has_events=False,
+                streams_open=streams_open,
+                force_partial=True,
+            )
+    for stream in (state.out_stream, state.err_stream):
+        _flush_stream_state(
+            stream,
+            tracker=state.tracker,
+            tty_fd=io_ctx.tty_fd,
+            has_events=False,
+            streams_open=bool(sel.get_map()),
+            force_partial=True,
+        )
+    return bool(sel.get_map())
+
+
+def _read_valid_paste_code(
+    io_ctx: _LoginRelayIO,
+    *,
+    allow_child_exit: bool = False,
+) -> bytearray | None:
+    """Prompt until a structurally valid CODE#STATE paste code is entered; zero invalid buffers immediately."""
+    def _is_child_done() -> bool:
+        if io_ctx.proc.poll() is not None:
+            if allow_child_exit:
+                raise _ChildExitedWhilePrompting()
+            return True
+        return False
+
+    while True:
+        try:
+            code_buf = io_ctx.read_secret_fn(
+                io_ctx.tty_fd,
+                _MSG_PASTE_PROMPT,
+                deadline=io_ctx.deadline,
+                consume_egress_refusal=io_ctx.control_srv.consume_egress_refusal,
+                is_child_done=_is_child_done,
+                on_abort=io_ctx.kill_fn,
+            )
+        except _ChildExitedWhilePrompting:
+            _write_all_fd(io_ctx.tty_fd, b"\n")
+            return None
+        valid = False
+        try:
+            valid = is_valid_paste_code_shape(code_buf)
+        finally:
+            if not valid:
+                zero_bytearray(code_buf)
+        if valid:
+            return code_buf
+        _write_all_fd(io_ctx.tty_fd, _MSG_INVALID_CODE_SHAPE)
+
+
 def _maybe_prompt_paste_code(
     *,
+    sel: selectors.BaseSelector,
     state: _LoginRelayState,
     io_ctx: _LoginRelayIO,
     events: list[tuple[selectors.SelectorKey, int]],
     streams_open: bool,
 ) -> None:
-    if state.code_sent or state.url_seen_at is None or events:
+    if state.url_seen_at is None or events:
         return
-    if streams_open and time.monotonic() - state.url_seen_at < URL_SETTLE_DELAY_S:
+    if state.codes_sent == 0:
+        if streams_open and time.monotonic() - state.url_seen_at < URL_SETTLE_DELAY_S:
+            return
+    elif not streams_open or not state.reprompt_requested:
         return
+    elif state.codes_sent >= MAX_PASTE_CODE_ATTEMPTS:
+        state.reprompt_requested = False
+        io_ctx.kill_fn()
+        raise ClaudeProfileError(_ERR_CODE_ATTEMPTS_EXHAUSTED, _MSG_CODE_ATTEMPTS_EXHAUSTED)
     for stream in (state.out_stream, state.err_stream):
         _flush_stream_state(
             stream,
@@ -1112,16 +1295,24 @@ def _maybe_prompt_paste_code(
             streams_open=streams_open,
             force_partial=True,
         )
-    code_buf = io_ctx.read_secret_fn(
-        io_ctx.tty_fd,
-        b"Paste the Claude confirmation code (input hidden) and press Enter: ",
-        deadline=io_ctx.deadline,
-        consume_egress_refusal=io_ctx.control_srv.consume_egress_refusal,
-        is_child_done=lambda: io_ctx.proc.poll() is not None,
-        on_abort=io_ctx.kill_fn,
-    )
-    _send_paste_code_to_child(io_ctx.proc, code_buf)
-    state.code_sent = True
+    allow_child_exit = state.codes_sent > 0
+    code_buf = _read_valid_paste_code(io_ctx, allow_child_exit=allow_child_exit)
+    if code_buf is None:
+        state.reprompt_requested = False
+        return
+    try:
+        still_open = _drain_pre_send_child_output(sel, state=state, io_ctx=io_ctx)
+        if not still_open:
+            if allow_child_exit:
+                state.reprompt_requested = False
+                return
+            raise ClaudeProfileError(_ERR_SIGNIN_FAILED, "Claude sign-in closed before accepting confirmation code.")
+        _send_paste_code_to_child(io_ctx.proc, code_buf)
+    finally:
+        zero_bytearray(code_buf)
+    _write_all_fd(io_ctx.tty_fd, _MSG_CHECKING_CODE)
+    state.codes_sent += 1
+    state.reprompt_requested = False
 
 
 def _run_login_relay_loop(
@@ -1147,6 +1338,11 @@ def _run_login_relay_loop(
         read_secret_fn=read_secret_fn,
         deadline=time.monotonic() + timeout_s,
     )
+
+    def _on_login_text(text: str) -> None:
+        if state.codes_sent > 0 and is_code_prompt_line(text):
+            state.reprompt_requested = True
+
     sel = selectors.DefaultSelector()
     sel.register(proc.stdout.fileno(), selectors.EVENT_READ, data="out")
     sel.register(proc.stderr.fileno(), selectors.EVENT_READ, data="err")
@@ -1157,12 +1353,11 @@ def _run_login_relay_loop(
                 kill_fn=kill_fn,
                 deadline=io_ctx.deadline,
                 subject=_SUBJECT_SIGNIN,
-                timeout_code="signin_timeout",
-                timeout_msg="Claude sign-in timed out; staged files were removed.",
+                timeout_code=_ERR_SIGNIN_TIMEOUT,
+                timeout_msg=_MSG_SIGNIN_TIMEOUT,
             )
-            try:
-                events = sel.select(timeout=RELAY_POLL_INTERVAL_S)
-            except InterruptedError:
+            events = _select_events(sel, RELAY_POLL_INTERVAL_S)
+            if events is None:
                 continue
             _process_login_events(sel, events, state)
             streams_open = bool(sel.get_map())
@@ -1173,10 +1368,13 @@ def _run_login_relay_loop(
                     tty_fd=tty_fd,
                     has_events=bool(events),
                     streams_open=streams_open,
+                    detect_prompt=state.codes_sent > 0,
+                    on_text=_on_login_text,
                 )
             if state.tracker.seen_url is not None and state.url_seen_at is None:
                 state.url_seen_at = time.monotonic()
             _maybe_prompt_paste_code(
+                sel=sel,
                 state=state,
                 io_ctx=io_ctx,
                 events=events,
@@ -1184,6 +1382,9 @@ def _run_login_relay_loop(
             )
     finally:
         sel.close()
+        if proc.stdin is not None:
+            with suppress(OSError):
+                proc.stdin.close()
     return state.tracker.seen_url, bytes(state.out_stream.tail_capture), bytes(state.err_stream.tail_capture)
 
 
