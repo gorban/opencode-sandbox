@@ -36,6 +36,14 @@ from oc_providers.launch_limits import LaunchBudgetCoordinator
 from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
 
 
+@contextlib.contextmanager
+def _enter_patches(patches):
+    with contextlib.ExitStack() as stack:
+        for ctx in patches:
+            stack.enter_context(ctx)
+        yield
+
+
 FAKE_CLAUDE_SCRIPT = """#!/usr/bin/env python3
 import json, os, sys
 
@@ -345,6 +353,7 @@ def _run_shim_turn(*, routes_path: Path, opaque_model: str, cwd: str, prompt: st
     })
 
     frames: list[dict] = []
+    init_failed = False
     with os.fdopen(out_r, "rb") as reader:
         for raw in reader:
             frame = json.loads(raw)
@@ -382,12 +391,15 @@ def _run_shim_turn(*, routes_path: Path, opaque_model: str, cwd: str, prompt: st
                 and isinstance(frame.get("response"), dict)
                 and frame["response"].get("request_id") == "init1"
             ):
-                _write_line({
-                    "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
-                    "parent_tool_use_id": None, "client_composed": True,
-                    "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
-                })
-            elif ftype in ("result", "holder_error"):
+                if frame["response"].get("subtype") == "success":
+                    _write_line({
+                        "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
+                        "parent_tool_use_id": None, "client_composed": True,
+                        "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+                    })
+                else:
+                    init_failed = True
+            elif ftype in ("result", "holder_error") and not init_failed:
                 break
     os.close(in_w)
     thread.join(timeout=5.0)
@@ -556,15 +568,15 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     # Turn 1 on claude/personal -> reaches ONLY personal's config_dir, budget, and rolling ledger!
                     frames_p = _run_shim_turn(routes_path=mounts.routes_path, opaque_model=oid_p, cwd="/sandbox/app", prompt="hello-personal")
                     res_p = [f for f in frames_p if f.get("type") == "result"]
-                    self.assertEqual(len(res_p), 1)
-                    self.assertFalse(res_p[0]["is_error"])
+                    self.assertEqual(len(res_p), 1, frames_p)
+                    self.assertFalse(res_p[0]["is_error"], frames_p)
                     self.assertIn("claude-cfg-personal:claude-sonnet-4-6:sandbox-tool-ok:hello-personal", res_p[0]["result"])
 
                     # Turn 2 on claude/work -> reaches ONLY work's config_dir, budget, and rolling ledger!
                     frames_w = _run_shim_turn(routes_path=mounts.routes_path, opaque_model=oid_w, cwd="/sandbox/app", prompt="hello-work")
                     res_w = [f for f in frames_w if f.get("type") == "result"]
-                    self.assertEqual(len(res_w), 1)
-                    self.assertFalse(res_w[0]["is_error"])
+                    self.assertEqual(len(res_w), 1, frames_w)
+                    self.assertFalse(res_w[0]["is_error"], frames_w)
                     self.assertIn("claude-cfg-work:claude-opus-4-6:sandbox-tool-ok:hello-work", res_w[0]["result"])
 
                     # Separate rolling ledger files exist for personal and work
@@ -575,18 +587,18 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
                     # Exhausting claude/personal (max_requests=2 already spent) refuses personal while claude/work stays usable!
                     frames_p_exhausted = _run_shim_turn(routes_path=mounts.routes_path, opaque_model=oid_p, cwd="/sandbox/app", prompt="second-personal")
-                    self.assertTrue(any(f.get("type") == "holder_error" and f.get("code") == "launch_budget_refused" for f in frames_p_exhausted))
+                    self.assertTrue(any(f.get("type") == "holder_error" and f.get("code") == "launch_budget_refused" for f in frames_p_exhausted), frames_p_exhausted)
 
                     frames_w2 = _run_shim_turn(routes_path=mounts.routes_path, opaque_model=oid_w, cwd="/sandbox/app", prompt="second-work")
                     res_w2 = [f for f in frames_w2 if f.get("type") == "result"]
-                    self.assertEqual(len(res_w2), 1)
-                    self.assertFalse(res_w2[0]["is_error"])
+                    self.assertEqual(len(res_w2), 1, frames_w2)
+                    self.assertFalse(res_w2[0]["is_error"], frames_w2)
                     self.assertIn("claude-cfg-work:claude-opus-4-6:sandbox-tool-ok:second-work", res_w2[0]["result"])
 
                     # Fail-when-removed proof #1: TokenShapeTripwire wired into live holder kills leaked token and latches durable hold!
                     frames_leak = _run_shim_turn(routes_path=mounts.routes_path, opaque_model=oid_w, cwd="/sandbox/app", prompt="LEAK_TOKEN")
                     self.assertFalse(any("LEAKEDCANARY" in json.dumps(f) for f in frames_leak))
-                    self.assertTrue(any(f.get("type") == "holder_error" and f.get("code") == "credential_shape_leaked" for f in frames_leak))
+                    self.assertTrue(any(f.get("type") == "holder_error" and f.get("code") == "credential_shape_leaked" for f in frames_leak), frames_leak)
                 finally:
                     rel_stop_p.set()
                     rel_stop_w.set()
@@ -1172,12 +1184,13 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     patch.object(_t2c_ns.os, "lstat", side_effect=lambda p, dir_fd=None: _map(real_lstat_pf(p) if dir_fd is None else real_lstat_pf(p, dir_fd=dir_fd))),
                 )
 
-            # Real host /usr/bin/bwrap + /usr/bin/python3 pass custody check without stat mocking
-            t2c_preflight.verify_workstation_claude_host(
-                bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
-                run_cmd=ok_sys,
-                run_host_root=base / "no-run-host",
-            )
+            # Real host /usr/bin/bwrap + /usr/bin/python3 pass custody check without stat mocking when bwrap is installed
+            if os.path.exists("/usr/bin/bwrap"):
+                t2c_preflight.verify_workstation_claude_host(
+                    bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                    run_cmd=ok_sys,
+                    run_host_root=base / "no-run-host",
+                )
             # Non-root /tmp binary is refused without stat mocking (claude_host_binary_untrusted)
             with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_untrusted_bin:
                 t2c_preflight.verify_workstation_claude_host(
@@ -2270,9 +2283,10 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     )
 
             # Direct host mode (run_host_root absent) passes sealed memfd to /usr/bin/bwrap
-            ver_h, dig_h = t2c_pin.probe_pinned_claude_version(
-                inst_dir, pin, run_cmd=_ok_probe, run_host_root=base / "no-run-host",
-            )
+            with patch.object(t2c_pin, "verify_trusted_bwrap_binary", return_value=None):
+                ver_h, dig_h = t2c_pin.probe_pinned_claude_version(
+                    inst_dir, pin, run_cmd=_ok_probe, run_host_root=base / "no-run-host",
+                )
             self.assertEqual((ver_h, dig_h), ("2.1.257", pin.tree_sha256))
             self.assertEqual(seen_cmds[1][0], "/usr/bin/bwrap")
             self.assertIn("--seccomp", seen_cmds[1])
@@ -2284,18 +2298,19 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     inst_dir, bad_pin, run_cmd=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not exec")),
                 )
             self.assertEqual(dig_err.exception.code, "binary_tree_digest_mismatch")
-            with self.assertRaises(t2c_launch.T2cRefusal):
-                t2c_pin.probe_pinned_claude_version(
-                    inst_dir, pin,
-                    run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, b"", b""),
-                    run_host_root=base / "no-run-host",
-                )
-            with self.assertRaises(t2c_launch.T2cRefusal):
-                t2c_pin.probe_pinned_claude_version(
-                    inst_dir, pin,
-                    run_cmd=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("exec err")),
-                    run_host_root=base / "no-run-host",
-                )
+            with patch.object(t2c_pin, "verify_trusted_bwrap_binary", return_value=None):
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_pin.probe_pinned_claude_version(
+                        inst_dir, pin,
+                        run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, b"", b""),
+                        run_host_root=base / "no-run-host",
+                    )
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_pin.probe_pinned_claude_version(
+                        inst_dir, pin,
+                        run_cmd=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("exec err")),
+                        run_host_root=base / "no-run-host",
+                    )
             missing_ep_pin = t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", pin.tree_sha256, "missing")
             with self.assertRaises(t2c_launch.T2cRefusal) as mep_err:
                 t2c_pin.probe_pinned_claude_version(inst_dir, missing_ep_pin)
@@ -2330,11 +2345,12 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 return orig_digest(*a, **kw)
             live_ver = ["2.1.257"]
             def _live_probe(r, p):
-                return t2c_pin.probe_pinned_claude_version(
-                    r, p,
-                    run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, f"{live_ver[0]} (Claude Code)\n".encode("ascii"), b""),
-                    run_host_root=base / "no-run-host",
-                )
+                with patch.object(t2c_pin, "verify_trusted_bwrap_binary", return_value=None):
+                    return t2c_pin.probe_pinned_claude_version(
+                        r, p,
+                        run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, f"{live_ver[0]} (Claude Code)\n".encode("ascii"), b""),
+                        run_host_root=base / "no-run-host",
+                    )
             ad_p12 = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 home_dir=base, config_root=cfg_root, sandbox_root=sbox, state_root=state_root,
                 mounted_homes=(sbox,), allow_closed_live_route_for_testing=True,
@@ -3784,13 +3800,16 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             fake_rh.mkdir(mode=0o700)
             stopped_units: list[str] = []
             seen_container_cmds: list[list[str]] = []
+            seen_requests: list[bytes] = []
+            bpf_ok = t2c_namespace.build_t2c_holder_seccomp_bpf()
             with (
                 patch.object(t2c_pin, "_bwrap_readonly_root_mounts", return_value=("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin")),
                 patch.object(t2c_pin, "_verify_early_bwrap_binary") as mock_early,
                 patch.object(t2c_pin, "_verify_early_python_binary") as mock_early_py,
             ):
-                def _timeout_cmd(cmd, **_kw):
+                def _timeout_cmd(cmd, **kw):
                     seen_container_cmds.append(list(cmd))
+                    seen_requests.append(os.read(kw["stdin"], 65536))
                     raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
                 with self.assertRaises(t2c_launch.T2cRefusal) as to_err:
                     t2c_pin.probe_pinned_claude_version(
@@ -3805,7 +3824,24 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 mock_early_py.assert_called_once_with(fake_rh)
             unit_arg = next(a for a in seen_container_cmds[0] if a.startswith("--unit="))
             self.assertEqual(stopped_units, [unit_arg.split("=", 1)[1]])
-            self.assertIn("--exec-probe", seen_container_cmds[0])
+            # The command line only names the entrypoint; the bwrap arguments travel through stdin
+            self.assertEqual(seen_container_cmds[0][-2:], [str(Path(t2c_pin.__file__).resolve()), "--exec-probe"])
+            sent_bpf, sent_argv = t2c_pin._decode_probe_request(seen_requests[0])
+            self.assertEqual(sent_bpf, bpf_ok)
+            self.assertEqual((sent_argv[0], sent_argv[-1]), (t2c_namespace.HOST_BWRAP_PATH, "--version"))
+            # A request that does not fit is refused before anything runs
+            with (
+                patch.object(t2c_pin, "_MAX_PROBE_REQUEST", 16),
+                patch.object(t2c_pin, "_bwrap_readonly_root_mounts", return_value=("--ro-bind", "/usr", "/usr")),
+                patch.object(t2c_pin, "_verify_early_bwrap_binary"),
+                patch.object(t2c_pin, "_verify_early_python_binary"),
+                self.assertRaises(t2c_launch.T2cRefusal) as big_err,
+            ):
+                t2c_pin.probe_pinned_claude_version(
+                    inst_dir, pin, run_cmd=lambda *_a, **_kw: self.fail("must not run"), run_host_root=fake_rh,
+                    bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"}, stop_unit_fn=lambda _u: None,
+                )
+            self.assertEqual(big_err.exception.code, "claude_version_probe_failed")
 
             # Non-zero exit also calls stop_unit_fn
             stopped_nz: list[str] = []
@@ -3825,10 +3861,20 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             self.assertEqual(len(stopped_nz), 1)
 
             # 3. Real-host entrypoint _exec_version_probe_on_host & main() verify HOST_BWRAP_PATH UID 0 only
+            probe_ok = t2c_pin._encode_probe_request(bpf_ok, [t2c_namespace.HOST_BWRAP_PATH, "--", "/bin/true"])
+
+            @contextlib.contextmanager
+            def _probe_stdin(raw):
+                fd = t2c_pin._filled_probe_pipe(raw)
+                try:
+                    with patch.object(t2c_pin, "_PROBE_STDIN_FD", fd):
+                        yield fd
+                finally:
+                    os.close(fd)
             with patch.object(t2c_pin, "verify_trusted_bwrap_binary", side_effect=t2c_launch.T2cRefusal("untrusted_bwrap_binary", direction="host", message_type="namespace")):
                 err_buf = io.StringIO()
-                with patch.object(sys, "stderr", err_buf):
-                    rc_bad = t2c_pin.main(["--exec-probe", "00" * 8, t2c_namespace.HOST_BWRAP_PATH, "--", "/bin/true"])
+                with patch.object(sys, "stderr", err_buf), _probe_stdin(probe_ok):
+                    rc_bad = t2c_pin.main(["--exec-probe"])
                 self.assertEqual(rc_bad, 126)
                 self.assertIn("untrusted_bwrap_binary", err_buf.getvalue())
 
@@ -3842,12 +3888,15 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 with (
                     patch.object(t2c_pin, "verify_trusted_bwrap_binary") as mock_host_vb,
                     patch.object(t2c_pin.os, "execve", side_effect=_fake_execve),
+                    _probe_stdin(probe_ok) as probe_fd,
                 ):
-                    rc_ok = t2c_pin.main(["--exec-probe", t2c_namespace.build_t2c_holder_seccomp_bpf().hex(), t2c_namespace.HOST_BWRAP_PATH, "--", "/bin/true"])
+                    rc_ok = t2c_pin.main(["--exec-probe"])
                     self.assertEqual(rc_ok, 0)
+                    self.assertTrue(os.path.samestat(os.fstat(probe_fd), os.stat(os.devnull)))
                     mock_host_vb.assert_called_once_with(t2c_namespace.HOST_BWRAP_PATH, allow_nobody_uid=False)
                 self.assertEqual(exec_seen[0][0], t2c_namespace.HOST_BWRAP_PATH)
-                self.assertIn("--seccomp", exec_seen[0][1])
+                self.assertEqual(exec_seen[0][1][:2], [t2c_namespace.HOST_BWRAP_PATH, "--seccomp"])
+                self.assertEqual(exec_seen[0][1][3:], ["--", "/bin/true"])
                 self.assertEqual(exec_seen[0][2], t2c_pin._PROBE_SCRUBBED_ENV)
                 # P3-2: setrlimit failure fails closed with claude_version_probe_failed!
                 with patch.object(t2c_pin.resource, "setrlimit", side_effect=OSError("rlimit denied")):
@@ -3866,12 +3915,28 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             with patch.object(t2c_pin, "verify_trusted_bwrap_binary"):
                 saved_u2 = os.umask(0o022)
                 try:
-                    with self.assertRaises(t2c_launch.T2cRefusal) as hex_err:
-                        t2c_pin._exec_version_probe_on_host(["--exec-probe", "zz-not-hex", t2c_namespace.HOST_BWRAP_PATH])
-                    self.assertEqual(hex_err.exception.code, "claude_version_probe_failed")
-                    with self.assertRaises(OSError):
+                    for bad_request in (
+                        b"", b"[]", b"{}", b"\xff", b"[" * 20000, b" " * 40000, probe_ok + b" ",
+                        b'{"argv":["/usr/bin/bwrap"],"seccomp":"zz-not-hex"}',
+                        b'{"argv":[],"seccomp":"00"}',
+                        b'{"argv":"/usr/bin/bwrap","seccomp":"00"}',
+                        b'{"argv":["/usr/bin/bwrap",1],"seccomp":"00"}',
+                        b'{"argv":["/bin/sh"],"seccomp":"00"}',
+                        b'{"argv":["/usr/bin/bwrap"],"extra":1,"seccomp":"00"}',
+                    ):
+                        with (
+                            self.subTest(bad_request=bad_request[:60]),
+                            patch.object(t2c_pin, "_read_bounded_pipe", return_value=bad_request),
+                            self.assertRaises(t2c_launch.T2cRefusal) as req_err,
+                        ):
+                            t2c_pin._exec_version_probe_on_host(["--exec-probe"], execve_fn=lambda *_a: self.fail("must not run"))
+                        self.assertEqual(req_err.exception.code, "claude_version_probe_failed")
+                    with self.assertRaises(t2c_launch.T2cRefusal) as extra_err:
+                        t2c_pin._exec_version_probe_on_host(["--exec-probe", "/bin/true"])
+                    self.assertEqual(extra_err.exception.code, "claude_version_probe_failed")
+                    with self.assertRaises(OSError), _probe_stdin(probe_ok):
                         t2c_pin._exec_version_probe_on_host(
-                            ["--exec-probe", t2c_namespace.build_t2c_holder_seccomp_bpf().hex(), t2c_namespace.HOST_BWRAP_PATH, "--", "/bin/true"],
+                            ["--exec-probe"],
                             execve_fn=lambda *_a: (_ for _ in ()).throw(OSError("execve-fail")),
                         )
                 finally:
@@ -4124,17 +4189,18 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     executable_path=f"{t2c_namespace._BIN_MOUNT}/claude",
                     holder_session_id="22222222-2222-4222-8222-222222222222",
                 )
-                um_plan = t2c_namespace.prepare_t2c_namespace(
-                    runtime_root=um_ns_root,
-                    pinned_tree_root=um_inst,
-                    pinned_tree_sha256=um_sha,
-                    entrypoint_relpath="claude",
-                    claude_config_dir=um_cfg,
-                    derived_workspace_path="/sandbox",
-                    holder_argv=um_argv,
-                    holder_env=um_env,
-                    passwd_home=_pwd.getpwuid(os.getuid()).pw_dir,
-                )
+                with patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None):
+                    um_plan = t2c_namespace.prepare_t2c_namespace(
+                        runtime_root=um_ns_root,
+                        pinned_tree_root=um_inst,
+                        pinned_tree_sha256=um_sha,
+                        entrypoint_relpath="claude",
+                        claude_config_dir=um_cfg,
+                        derived_workspace_path="/sandbox",
+                        holder_argv=um_argv,
+                        holder_env=um_env,
+                        passwd_home=_pwd.getpwuid(os.getuid()).pw_dir,
+                    )
                 self.assertIn("--property=UMask=0077", um_plan.argv)
                 # Run _PRE_EXEC_TRAMPOLINE directly with inherited umask 0022 (direct-host path):
                 # trampoline sets os.umask(0o077) before exec -> default-mode creates pass strict scan!
@@ -4907,7 +4973,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 return None
 
             try:
-                with (
+                with _enter_patches([
                     patch.object(live_route, "LIVE_ROUTE_OPEN", True),
                     patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
                     patch.object(session_broker, "check_devbox"),
@@ -4933,7 +4999,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     patch.object(session_broker, "_verify_agent_hardening"),
                     patch.object(session_broker, "_attach_session_worker", side_effect=_fake_attach),
                     patch.object(session_broker._SessionSlotCoordinator, "teardown_all", autospec=True, side_effect=_fake_teardown),
-                ):
+                ]):
                     rc = session_admission.run_admission_session(channel, term)
             finally:
                 with suppress(OSError):
@@ -5462,6 +5528,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 home_dir=home,
                 mounted_homes=(sbox,),
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=lambda _r, p: (p.claude_version, p.tree_sha256),
             )
             spec = ProviderInstanceSpec(kind="claude", label="work", auth_mode="subscription", enabled=True)
             pf = adapter.preflight_instance(spec)
@@ -5561,166 +5628,197 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 sandbox_root=sbox_root,
                 allow_closed_live_route_for_testing=True,
             )
-            mgr.connect(
-                "work",
-                install_root=inst_src,
-                auth_runner=lambda _b, c: (
-                    (c / ".credentials.json").write_text('{"ok":true}', encoding="utf-8"),
-                    os.chmod(c / ".credentials.json", 0o600),
-                    t2c_profiles.AuthStatusResult("2.1.257", "claude", "11111111-1111-4111-8111-111111111111"),
-                )[-1],
-                stream=io.StringIO(),
-                billing_prompt_fn=lambda _p: "y",
-            )
-            ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
-                home_dir=home_dir,
-                config_root=cfg_root,
-                sandbox_root=sbox_root,
-                state_root=state_root,
-                mounted_homes=(sbox_root,),
-                runner_factory=_fake_runner_factory,
-                allow_closed_live_route_for_testing=True,
-                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
-            )
-            spec = ProviderInstanceSpec(
-                kind="claude", label="work", auth_mode="subscription", enabled=True, tools="on",
-            )
-            cfg = ProviderConfig(
-                instances=(spec,),
-                provider_defaults={"claude": "work"},
-                launch=LaunchDefaults(default_provider=("claude", "work"), default_model="claude-sonnet-4-6"),
-            )
-            plan = plan_interactive_launch(
-                instance_name="default",
-                cwd="app",
-                provider_filter="",
-                cli_ui_mode="full",
-                config=cfg,
-                adapters={"claude": ad},
-                terminal=_AutoTerminal(),
-            )
-            pf = plan.admitted[0]
-            self.assertEqual(pf.readiness, ReadinessState.READY)
-            slot_root = base / "slot"
-            slot_root.mkdir(mode=0o700)
-            os.chmod(slot_root, 0o700)
-            tok = "tok-m1-e2e-0123456789abcdef012345"
-            budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
-            ad.configure_launch_context(derived_cwd="/sandbox/app", foreign_model_labels={}, claude_slot_count=1)
-            with ad.open_slot(
-                pf,
-                slot_index=0,
-                slot_root=slot_root,
-                port=0,
-                worker_token=tok,
-                acknowledged_exposure_digest="",
-                on_revoke=lambda: None,
-                request_budget=budget,
-            ) as handle:
-                rel_stop = threading.Event()
-                bound: list[int] = []
-                ready = threading.Event()
-                t_rel = threading.Thread(
-                    target=t2c_relay.serve,
-                    kwargs=dict(
-                        lease_status=lambda: "terminal" if rel_stop.is_set() else "active",
-                        lease_active=lambda: not rel_stop.is_set(),
-                        active_record=b"inc_w 1 active\n",
-                        proof=handle.job.relay_proof,
-                        provider_socket_path=handle.job.provider_socket,
-                        port=0,
-                        on_bound=lambda p: (bound.append(p), ready.set()),
-                    ),
-                    daemon=True,
+            def _run_on_profile_slot(label: str, account_id: str, slot_tag: str, tok: str, run_fn) -> None:
+                mgr.connect(
+                    label,
+                    install_root=inst_src,
+                    auth_runner=lambda _b, c: (
+                        (c / ".credentials.json").write_text('{"ok":true}', encoding="utf-8"),
+                        os.chmod(c / ".credentials.json", 0o600),
+                        t2c_profiles.AuthStatusResult("2.1.257", "claude", account_id),
+                    )[-1],
+                    stream=io.StringIO(),
+                    billing_prompt_fn=lambda _p: "y",
                 )
-                t_rel.start()
-                self.assertTrue(ready.wait(timeout=3.0))
-                handle.activate_route()
-                try:
-                    mounts = t2c_session_adapter.prepare_claude_agent_mounts(
-                        base / "launch",
-                        plan=plan,
-                        slot_ports={"claude--work": bound[0]},
-                        slot_tokens={"claude--work": tok},
-                    )
-                    opaque_sonnet = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
-
-                    # 1. Measured M1 default: manifest supplied, ZERO tools/list on wire, full tool_call succeeds!
-                    m1_frames = _run_shim_turn(
-                        routes_path=mounts.routes_path,
-                        opaque_model=opaque_sonnet,
-                        prompt="m1-no-tools-list",
-                        cwd="/sandbox/app",
-                    )
-                    m1_methods = [
-                        fr["request"]["message"]["method"]
-                        for fr in m1_frames
-                        if fr.get("type") == "control_request"
-                        and isinstance(fr.get("request"), dict)
-                        and fr["request"].get("subtype") == "mcp_message"
-                    ]
-                    self.assertNotIn("tools/list", m1_methods)
-                    self.assertIn("tools/call", m1_methods)
-                    m1_result = next(fr for fr in m1_frames if fr.get("type") == "result")
-                    self.assertFalse(m1_result.get("is_error"), m1_result)
-                    self.assertIn("sandbox-tool-ok:m1-no-tools-list", str(m1_result.get("result", "")))
-
-                    # 2. Separate M3 case: tools/list before system/init also succeeds!
-                    m3_frames = _run_shim_turn(
-                        routes_path=mounts.routes_path,
-                        opaque_model=opaque_sonnet,
-                        prompt="M3_TOOLS_LIST",
-                        cwd="/sandbox/app",
-                    )
-                    m3_methods = [
-                        fr["request"]["message"]["method"]
-                        for fr in m3_frames
-                        if fr.get("type") == "control_request"
-                        and isinstance(fr.get("request"), dict)
-                        and fr["request"].get("subtype") == "mcp_message"
-                    ]
-                    self.assertIn("tools/list", m3_methods)
-                    self.assertIn("tools/call", m3_methods)
-                    m3_result = next(fr for fr in m3_frames if fr.get("type") == "result")
-                    self.assertFalse(m3_result.get("is_error"), m3_result)
-                    self.assertIn("sandbox-tool-ok:M3_TOOLS_LIST", str(m3_result.get("result", "")))
-
-                    # 3. Additional tool in system/init -> refused!
-                    extra_frames = _run_shim_turn(
-                        routes_path=mounts.routes_path,
-                        opaque_model=opaque_sonnet,
-                        prompt="EXTRA_INIT_TOOL",
-                        cwd="/sandbox/app",
-                    )
-                    self.assertTrue(
-                        any(
-                            (fr.get("type") == "result" and fr.get("is_error") is True)
-                            or fr.get("type") == "holder_error"
-                            for fr in extra_frames
+                ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                    home_dir=home_dir,
+                    config_root=cfg_root,
+                    sandbox_root=sbox_root,
+                    state_root=state_root,
+                    mounted_homes=(sbox_root,),
+                    runner_factory=_fake_runner_factory,
+                    allow_closed_live_route_for_testing=True,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                )
+                scoped = f"claude--{label}"
+                spec = ProviderInstanceSpec(
+                    kind="claude", label=label, auth_mode="subscription", enabled=True, tools="on",
+                )
+                cfg = ProviderConfig(
+                    instances=(spec,),
+                    provider_defaults={"claude": label},
+                    launch=LaunchDefaults(default_provider=("claude", label), default_model="claude-sonnet-4-6"),
+                )
+                plan = plan_interactive_launch(
+                    instance_name="default",
+                    cwd="app",
+                    provider_filter="",
+                    cli_ui_mode="full",
+                    config=cfg,
+                    adapters={"claude": ad},
+                    terminal=_AutoTerminal(),
+                )
+                pf = plan.admitted[0]
+                self.assertEqual(pf.readiness, ReadinessState.READY)
+                slot_root = base / f"slot-{slot_tag}"
+                slot_root.mkdir(mode=0o700)
+                os.chmod(slot_root, 0o700)
+                budget = LaunchBudgetCoordinator().budget_for(scoped, f"claude/{label}")
+                ad.configure_launch_context(derived_cwd="/sandbox/app", foreign_model_labels={}, claude_slot_count=1)
+                with ad.open_slot(
+                    pf,
+                    slot_index=0,
+                    slot_root=slot_root,
+                    port=0,
+                    worker_token=tok,
+                    acknowledged_exposure_digest="",
+                    on_revoke=lambda: None,
+                    request_budget=budget,
+                ) as handle:
+                    rel_stop = threading.Event()
+                    bound: list[int] = []
+                    ready = threading.Event()
+                    t_rel = threading.Thread(
+                        target=t2c_relay.serve,
+                        kwargs=dict(
+                            lease_status=lambda: "terminal" if rel_stop.is_set() else "active",
+                            lease_active=lambda: not rel_stop.is_set(),
+                            active_record=b"inc_w 1 active\n",
+                            proof=handle.job.relay_proof,
+                            provider_socket_path=handle.job.provider_socket,
+                            port=0,
+                            on_bound=lambda p: (bound.append(p), ready.set()),
                         ),
-                        f"expected refusal on extra init tool, got {extra_frames}",
+                        daemon=True,
                     )
-                    self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in extra_frames))
+                    t_rel.start()
+                    self.assertTrue(ready.wait(timeout=3.0))
+                    handle.activate_route()
+                    try:
+                        mounts = t2c_session_adapter.prepare_claude_agent_mounts(
+                            base / f"launch-{slot_tag}",
+                            plan=plan,
+                            slot_ports={scoped: bound[0]},
+                            slot_tokens={scoped: tok},
+                        )
+                        opaque_sonnet = t2c_session_adapter.claude_opaque_model_id(scoped, "claude-sonnet-4-6", tok)
+                        run_fn(mounts.routes_path, opaque_sonnet)
+                    finally:
+                        rel_stop.set()
+                        t_rel.join(timeout=3.0)
 
-                    # 4. Missing tool in system/init -> refused!
-                    missing_frames = _run_shim_turn(
-                        routes_path=mounts.routes_path,
-                        opaque_model=opaque_sonnet,
-                        prompt="MISSING_INIT_TOOL",
-                        cwd="/sandbox/app",
-                    )
-                    self.assertTrue(
-                        any(
-                            (fr.get("type") == "result" and fr.get("is_error") is True)
-                            or fr.get("type") == "holder_error"
-                            for fr in missing_frames
-                        ),
-                        f"expected refusal on missing init tool, got {missing_frames}",
-                    )
-                    self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in missing_frames))
-                finally:
-                    rel_stop.set()
-                    t_rel.join(timeout=3.0)
+            def _run_work_turns(routes_path: Path, opaque_sonnet: str) -> None:
+                # 1. Measured M1 default: manifest supplied, ZERO tools/list on wire, full tool_call succeeds!
+                m1_frames = _run_shim_turn(
+                    routes_path=routes_path,
+                    opaque_model=opaque_sonnet,
+                    prompt="m1-no-tools-list",
+                    cwd="/sandbox/app",
+                )
+                m1_results = [fr for fr in m1_frames if fr.get("type") == "result"]
+                self.assertEqual(len(m1_results), 1, m1_frames)
+                m1_result = m1_results[0]
+                self.assertFalse(m1_result.get("is_error"), m1_frames)
+                m1_methods = [
+                    fr["request"]["message"]["method"]
+                    for fr in m1_frames
+                    if fr.get("type") == "control_request"
+                    and isinstance(fr.get("request"), dict)
+                    and fr["request"].get("subtype") == "mcp_message"
+                ]
+                self.assertNotIn("tools/list", m1_methods)
+                self.assertIn("tools/call", m1_methods)
+                self.assertIn("sandbox-tool-ok:m1-no-tools-list", str(m1_result.get("result", "")))
+
+                # 2. Separate M3 case: tools/list before system/init also succeeds!
+                m3_frames = _run_shim_turn(
+                    routes_path=routes_path,
+                    opaque_model=opaque_sonnet,
+                    prompt="M3_TOOLS_LIST",
+                    cwd="/sandbox/app",
+                )
+                m3_results = [fr for fr in m3_frames if fr.get("type") == "result"]
+                self.assertEqual(len(m3_results), 1, m3_frames)
+                m3_result = m3_results[0]
+                self.assertFalse(m3_result.get("is_error"), m3_frames)
+                m3_methods = [
+                    fr["request"]["message"]["method"]
+                    for fr in m3_frames
+                    if fr.get("type") == "control_request"
+                    and isinstance(fr.get("request"), dict)
+                    and fr["request"].get("subtype") == "mcp_message"
+                ]
+                self.assertIn("tools/list", m3_methods)
+                self.assertIn("tools/call", m3_methods)
+                self.assertIn("sandbox-tool-ok:M3_TOOLS_LIST", str(m3_result.get("result", "")))
+
+                # 3. Additional tool in system/init -> refused with exact code and latches ambiguous_send_hold
+                extra_frames = _run_shim_turn(
+                    routes_path=routes_path,
+                    opaque_model=opaque_sonnet,
+                    prompt="EXTRA_INIT_TOOL",
+                    cwd="/sandbox/app",
+                )
+                self.assertTrue(
+                    any(
+                        fr.get("type") == "holder_error"
+                        and fr.get("code") == "system_init_tools_predicate_failed"
+                        for fr in extra_frames
+                    ),
+                    f"expected system_init_tools_predicate_failed on extra init tool, got {extra_frames}",
+                )
+                self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in extra_frames))
+                self.assertFalse(any(fr.get("type") == "result" for fr in extra_frames))
+
+                # 3b. Follow-up turn on the same held profile refuses with a single result frame carrying ambiguous_send_hold
+                held_frames = _run_shim_turn(
+                    routes_path=routes_path,
+                    opaque_model=opaque_sonnet,
+                    prompt="AFTER_EXTRA_HOLD",
+                    cwd="/sandbox/app",
+                )
+                self.assertEqual(len(held_frames), 1, held_frames)
+                self.assertEqual(held_frames[0].get("type"), "result", held_frames)
+                self.assertTrue(held_frames[0].get("is_error"), held_frames)
+                self.assertEqual(held_frames[0].get("errors"), ["ambiguous_send_hold"], held_frames)
+                self.assertIn("ambiguous_send_hold", str(held_frames[0].get("result", "")), held_frames)
+                self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in held_frames))
+
+            def _run_missing_tool_turn(routes_path: Path, opaque_sonnet: str) -> None:
+                # 4. Missing tool in system/init on a fresh unheld profile and slot -> refused with exact code!
+                missing_frames = _run_shim_turn(
+                    routes_path=routes_path,
+                    opaque_model=opaque_sonnet,
+                    prompt="MISSING_INIT_TOOL",
+                    cwd="/sandbox/app",
+                )
+                self.assertTrue(
+                    any(
+                        fr.get("type") == "holder_error"
+                        and fr.get("code") == "system_init_tools_predicate_failed"
+                        for fr in missing_frames
+                    ),
+                    f"expected system_init_tools_predicate_failed on missing init tool, got {missing_frames}",
+                )
+                self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in missing_frames))
+                self.assertFalse(any(fr.get("type") == "result" for fr in missing_frames))
+
+            _run_on_profile_slot(
+                "work", "11111111-1111-4111-8111-111111111111", "work", "tok-m1-e2e-0123456789abcdef012345", _run_work_turns,
+            )
+            _run_on_profile_slot(
+                "work2", "22222222-2222-4222-8222-222222222222", "work2", "tok-m1-e2e-fedcba9876543210fedcba", _run_missing_tool_turn,
+            )
 
     def test_full_chain_measured_flush_hooks_and_interrupt_cancelled_tool_recovery(self):
         """Full chain: PreToolUse/tools/call/cancelled with flush=True, PostToolUse without flush, interrupt + late reply + next turn."""
@@ -5998,7 +6096,12 @@ for raw in sys.stdin:
                                 seen.append(fr)
                                 self.assertNotIn("flush", fr)
                                 ft = fr.get("type")
-                                if ft == "control_response" and isinstance(fr.get("response"), dict) and fr["response"].get("request_id") == "init1":
+                                if (
+                                    ft == "control_response"
+                                    and isinstance(fr.get("response"), dict)
+                                    and fr["response"].get("request_id") == "init1"
+                                    and fr["response"].get("subtype") == "success"
+                                ):
                                     _w({
                                         "type": "user", "uuid": "22222222-2222-4222-8222-222222222221",
                                         "parent_tool_use_id": None, "client_composed": True,

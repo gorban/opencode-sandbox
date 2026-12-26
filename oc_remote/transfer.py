@@ -185,10 +185,10 @@ def parse_mcs_pair(level: str) -> frozenset[int]:
 def verify_workspace_selinux_label(label: str, expected_mcs_level: str) -> str:
     """Verify a workspace SELinux xattr is container_file_t with the exact expected MCS pair."""
     expected_pair = parse_mcs_pair(expected_mcs_level)
-    parts = label.split(":", 3)
-    if len(parts) != 4 or parts[:3] != ["system_u", "object_r", "container_file_t"]:
+    prefix = "system_u:object_r:container_file_t:"
+    if not label.startswith(prefix):
         raise TransferError("workspace SELinux label must be system_u:object_r:container_file_t:<mcs>")
-    if parse_mcs_pair(parts[3]) != expected_pair:
+    if parse_mcs_pair(label.removeprefix(prefix)).symmetric_difference(expected_pair):
         raise TransferError("workspace SELinux MCS level does not match agent MCS level")
     return label
 
@@ -199,7 +199,7 @@ def read_workspace_selinux_label(
     getxattr: Callable[[int, bytes], bytes] = os.getxattr,
 ) -> str:
     """Read security.selinux xattr from a verified non-symlink workspace directory fd."""
-    ws_real = _walk_trusted_dir(workspace_dir)
+    ws_real = _walk_checked_dir(workspace_dir)
     fd = os.open(ws_real, _OPEN_DIR)
     try:
         raw = getxattr(fd, b"security.selinux")
@@ -257,7 +257,7 @@ def _walk_dir_components(path: Path, *, allow_root_symlinks: bool) -> None:
             raise TransferError(f"non-directory target refused: {cur}")
 
 
-def _walk_trusted_dir(path: Path, *, require_private_leaf: bool = False) -> Path:
+def _walk_checked_dir(path: Path, *, require_private_leaf: bool = False) -> Path:
     """Validate directory ancestors allowing root-owned intermediate symlinks (e.g. /home -> /var/home)."""
     if not path.is_absolute() or len(path.parts) < 2:
         raise TransferError(f"path must be a non-root absolute path: {path}")
@@ -391,8 +391,8 @@ def validate_outbound_workspace(
     sandbox_root: Path,
 ) -> Path:
     """Validate an outbound --push-workspace directory locally without packing files."""
-    sb_real = _walk_trusted_dir(sandbox_root)
-    sub_real = _walk_trusted_dir(subdir)
+    sb_real = _walk_checked_dir(sandbox_root)
+    sub_real = _walk_checked_dir(subdir)
     if sub_real == sb_real or not sub_real.is_relative_to(sb_real):
         raise TransferError("outbound workspace must be a strict subdirectory of sandbox_root")
     bridge_dir = sb_real / ".bridge"
@@ -535,7 +535,7 @@ def _extract_regular_member(
 
 
 def _extract_tar_into_root_fd(
-    stream: BinaryIO,
+    stream: io.RawIOBase,
     root_fd: int,
     *,
     max_files: int,
@@ -669,7 +669,7 @@ class _BoundedGzipReader(io.RawIOBase):
 
 
 def _open_empty_prepared_workspace_fd(workspace_dir: Path) -> int:
-    ws_real = _walk_trusted_dir(workspace_dir, require_private_leaf=True)
+    ws_real = _walk_checked_dir(workspace_dir, require_private_leaf=True)
     if not _WS_DIR_RE.fullmatch(ws_real.name):
         raise TransferError("workspace_dir name must match ws-<12 hex>")
     parent_fd = os.open(ws_real.parent, _OPEN_DIR)
@@ -975,8 +975,8 @@ def validate_and_store_patch(
         raise TransferError(_ERR_UNTRACKED_TOO_LARGE)
     patch_text = _validate_patch_text(patch_bytes, max_bytes=max_bytes)
 
-    sb_real = _walk_trusted_dir(sandbox_root)
-    imp_real = _walk_trusted_dir(imports_root, require_private_leaf=True)
+    sb_real = _walk_checked_dir(sandbox_root)
+    imp_real = _walk_checked_dir(imports_root, require_private_leaf=True)
     if imp_real == sb_real or imp_real.is_relative_to(sb_real):
         raise TransferError("imports_root must not reside inside sandbox_root")
 
@@ -1053,7 +1053,7 @@ def validate_pull_files_dest(
         raise TransferError("pull-files --dest has an invalid target directory name")
     if dest.exists() or dest.is_symlink():
         raise TransferError("pull-files --dest must not already exist")
-    parent_real = _walk_trusted_dir(dest.parent)
+    parent_real = _walk_checked_dir(dest.parent)
     target = parent_real / dest.name
     _check_home_and_forbidden(target, home_dir=home_dir, forbidden_roots=forbidden_roots)
     return target
@@ -1078,7 +1078,7 @@ def extract_pulled_files(
         root_fd = _create_empty_private_dir_fd(parent_fd, target.name)
         wire = _BoundedWireReader(wire_stream, max_wire_bytes)
         gz_reader = _BoundedGzipReader(wire, max_expanded_bytes=max_expanded_bytes, max_ratio=max_ratio) if compressed else None
-        stream: BinaryIO = gz_reader if gz_reader is not None else wire
+        stream: io.RawIOBase = gz_reader if gz_reader is not None else wire
         try:
             summary = _extract_tar_into_root_fd(
                 stream,
