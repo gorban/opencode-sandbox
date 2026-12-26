@@ -59,7 +59,7 @@ class SessionLeaseTests(unittest.TestCase):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
         self.transport = FixtureTransport()

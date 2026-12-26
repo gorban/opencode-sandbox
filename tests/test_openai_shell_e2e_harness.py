@@ -1934,7 +1934,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
         from oc_providers.contracts import SlotHandle
         from test_openai_connection import FixtureBrowser, FixtureTransport, FixtureVerifier
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with (
             tempfile.TemporaryDirectory(prefix="oc-lease-p2-", dir=str(home)) as td_raw,
             tempfile.TemporaryDirectory(prefix="oc-chat-", dir="/tmp") as slot_a_raw,
@@ -2192,7 +2192,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
         from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
         from test_openai_connection import FixtureBrowser, FixtureTransport, FixtureVerifier
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with (
             tempfile.TemporaryDirectory(prefix="oc-g2-fence-", dir=str(home)) as td_raw,
             tempfile.TemporaryDirectory(prefix="oc-chat-", dir="/tmp") as slot_raw,
@@ -2314,7 +2314,7 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
         from oc_providers.contracts import InstancePreflight, ProviderInstanceSpec, ReadinessState
         from test_openai_connection import FixtureBrowser, FixtureTransport, FixtureVerifier
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with (
             tempfile.TemporaryDirectory(prefix="oc-g2-cutover-", dir=str(home)) as td_raw,
             tempfile.TemporaryDirectory(prefix="oc-chat-", dir="/tmp") as disc_raw,

@@ -171,7 +171,7 @@ def _ok_events(model: str = "gpt-6.2-sol", *, resp_id: str = "resp_ok_1", text: 
 class CanaryLedgerTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-canary-test-", dir=home)))
         self.state = self.scratch / "state"
         self.state.mkdir(mode=0o700)
@@ -479,7 +479,7 @@ class CanaryLedgerTests(unittest.TestCase):
 class CanaryProtocolAndBrokerTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-canary-proto-", dir=home)))
         self.state = self.scratch / "state"
         self.state.mkdir(mode=0o700)
@@ -1330,7 +1330,7 @@ class CanaryTransportAndPlacementTests(unittest.TestCase):
             },
         }
         suppressed_wire = _chunked(c_line + f"data: {json.dumps(mod_evt)}\n\n".encode("ascii") + ok_line)
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with (tempfile.TemporaryDirectory(prefix="oc-canary-tls-supp-", dir=home) as tmp,
               self._local_tls_server(server_ctx, suppressed_wire, clean_tls=True) as addrs,
               patch("oc_openai.responses._address_list", return_value=addrs),

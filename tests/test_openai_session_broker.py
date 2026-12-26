@@ -1495,7 +1495,7 @@ class SessionBrokerTests(unittest.TestCase):
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
 
@@ -1643,7 +1643,7 @@ class SessionBrokerTests(unittest.TestCase):
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
@@ -1709,7 +1709,7 @@ class SessionBrokerTests(unittest.TestCase):
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
@@ -1984,7 +1984,7 @@ class SessionBrokerTests(unittest.TestCase):
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
@@ -2110,7 +2110,7 @@ class SessionBrokerTests(unittest.TestCase):
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
 
@@ -2358,7 +2358,7 @@ class SessionBrokerTests(unittest.TestCase):
         from oc_providers.catalog import plan_interactive_launch
         from oc_providers.contracts import ProviderIntegrityError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "corrupt_state_profiles")
         backend.connect("personal")
@@ -2409,7 +2409,7 @@ class SessionBrokerTests(unittest.TestCase):
         from oc_openai.session_adapter import OpenAISessionAdapter
         from oc_providers.contracts import ProviderIntegrityError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "legacy_label_profiles")
         # Simulate a pre-existing legacy registration with uppercase + underscore (valid before I4d).
@@ -2438,7 +2438,7 @@ class SessionBrokerTests(unittest.TestCase):
         from oc_providers.config import LaunchDefaults, ProviderConfig
         from oc_providers.contracts import ProviderInstanceSpec, SelectionState
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "tri_state_profiles")
         adapter = OpenAISessionAdapter(backend)
@@ -3322,7 +3322,7 @@ with os.fdopen(3) as requests:
         def _forbid_host_browser(url):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
 
@@ -3458,7 +3458,7 @@ with os.fdopen(3) as requests:
         from oc_openai.session_adapter import OpenAISessionAdapter
         from oc_providers.contracts import ProviderInstanceSpec
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "durable_lease_profiles")
         backend.connect("personal")
@@ -3508,7 +3508,7 @@ with os.fdopen(3) as requests:
         from oc_openai.session_adapter import OpenAISessionAdapter
         from oc_providers.contracts import ProviderInstanceSpec
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "exposure_retire_profiles")
         backend.connect("personal")
@@ -3682,7 +3682,7 @@ esac
         from oc_openai.session_adapter import OpenAISessionAdapter
         from oc_providers.contracts import ProviderInstanceSpec
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "ack_settle_profiles")
         backend.connect("personal")
@@ -3843,7 +3843,7 @@ esac
         from oc_openai.session_adapter import OpenAISessionAdapter
         from oc_providers.contracts import ProviderInstanceSpec
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "create_race_profiles")
         backend.connect("personal")
@@ -3929,7 +3929,7 @@ esac
         from oc_providers.catalog import ResolvedLaunchPlan
         from oc_providers.contracts import ProviderInstanceSpec
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / "exists_timeout_profiles")
         backend.connect("personal")
@@ -3998,7 +3998,7 @@ esac
         import pwd
         from oc_openai.connection import PhysicalHost
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         backend = self._make_real_profile_backend(scratch / label)
         backend.connect("personal")
@@ -4846,7 +4846,7 @@ class LaunchLimitsBrokerAndAdapterTests(unittest.TestCase):
 class OrdinaryHoldsBrokerAndAdapterTests(unittest.TestCase):
     def _make_scratch(self) -> Path:
         import pwd
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=home)))
         root.chmod(0o700)
         return root

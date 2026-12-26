@@ -195,7 +195,7 @@ class FixtureTransport:
 
 class ConnectionTests(unittest.TestCase):
     def setUp(self):
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-siwc-test-", dir=home))
         self.state = Path(self.tmp) / "local"
         self.transport = FixtureTransport()
@@ -1306,7 +1306,7 @@ class HostBrowserTests(unittest.TestCase):
 
 class ConnectionRecordTests(unittest.TestCase):
     def setUp(self):
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-siwc-edge-", dir=home))
         self.state = Path(self.tmp) / "local"
         self.transport = FixtureTransport()

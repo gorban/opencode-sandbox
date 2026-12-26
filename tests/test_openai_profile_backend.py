@@ -47,7 +47,7 @@ class ProfileBackendTests(unittest.TestCase):
             raise AssertionError(f"unit test attempted to open host browser: {url}")
 
         self.enterContext(patch("oc_openai.connection._open_host_browser", side_effect=_forbid_host_browser))
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-i4a-profile-", dir=home)))
         self.transports = {}
         self.transport_type = FixtureTransport
@@ -457,7 +457,7 @@ class MetadataTransport:
 
 class HistoricalCatalogTests(unittest.TestCase):
     def setUp(self):
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-history-", dir=home)))
         self.transport = MetadataTransport()
         self.clock = lambda: 100
@@ -892,7 +892,7 @@ class ScriptedConnection:
 
 class ProfileBackendEdgeTests(unittest.TestCase):
     def setUp(self):
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-i4a-profile-", dir=home)))
         self.script = {}
 

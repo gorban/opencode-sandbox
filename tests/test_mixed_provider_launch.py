@@ -2183,7 +2183,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from dataclasses import replace
         from oc_openai.connection import Connection
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         orig_join = threading.Thread.join
 
         def _fast_join(thread_self, timeout=None):
@@ -2253,7 +2253,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         import pwd
         from oc_openai.connection import Connection
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for fail_step in ("final_broker_close", "final_job_revoke"):
             with self.subTest(fail_step=fail_step):
                 with tempfile.TemporaryDirectory(prefix="oc-mix-close-", dir=home) as home_raw:
@@ -2596,7 +2596,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         import pwd
         from oc_openai.connection import Connection
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         orig_join = threading.Thread.join
 
         def _fast_join(thread_self, timeout=None):
@@ -2764,7 +2764,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.proof_gate import ProofGate, _normalize_instructions, compute_exposure_history_digest
         from oc_openai.session_broker import SessionBroker, SessionPolicy
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         home_td = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-mix-preacc-", dir=home))
         os.chmod(home_td, 0o700)
         sb_root = self.root / "pre_accept_prod"
@@ -2963,7 +2963,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.proof_gate import ProofGate, _normalize_instructions, compute_exposure_history_digest
         from oc_openai.session_broker import SessionBroker, SessionPolicy
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         home_td = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-mix-kenq-", dir=home))
         os.chmod(home_td, 0o700)
         sb_root = self.root / "kernel_enq_prod"
@@ -3076,7 +3076,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai import connection_state as cs_mod
         from oc_openai.connection import Connection, ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         orig_join = threading.Thread.join
 
         def _fast_join(thread_self, timeout=None):
@@ -3324,7 +3324,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         self.assertEqual(recorder, [])
 
         # Part B: production ProofGate.arm() and ProofGate.mark_relay_verified() rollback on failed rotation
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         home_td = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-mix-rotf-", dir=home))
         os.chmod(home_td, 0o700)
         exp_dir = Path(home_td) / "exp"
@@ -3470,7 +3470,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="oc-mix-prehold-", dir=home) as home_raw:
             home_scratch = Path(home_raw)
             os.chmod(home_scratch, 0o700)
@@ -3557,7 +3557,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
 
         # Case 1: Coordinated teardown path.
         with tempfile.TemporaryDirectory(prefix="oc-mix-clrsyn-", dir=home) as home_raw:
@@ -3686,7 +3686,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="oc-mix-matchhold-", dir=home) as home_raw:
             home_scratch = Path(home_raw)
             os.chmod(home_scratch, 0o700)
@@ -3761,7 +3761,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         import pwd
         from oc_openai import connection_state as cs_mod
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for mode in ("joined", "synchronous"):
             with self.subTest(mode=mode):
                 with tempfile.TemporaryDirectory(prefix=f"oc-r7-dag-{mode}-", dir=home) as home_raw:
@@ -3903,7 +3903,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection_state import ConnectionError as ConnError
         from oc_openai.session_adapter import _SlotReleaseGate
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
 
         # Part A: Pre-claim denial during os.fsync(tmp_fd) — coordinated AND standalone.
         for path_kind in ("coordinated", "standalone_gate", "standalone_callable"):
@@ -4059,7 +4059,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="oc-r7-coll-", dir=home) as home_raw:
             home_scratch = Path(home_raw)
             os.chmod(home_scratch, 0o700)
@@ -4116,7 +4116,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         import pwd
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for scenario in ("missing_hold", "mutated_hold", "existing_settled"):
             with self.subTest(scenario=scenario):
                 with tempfile.TemporaryDirectory(prefix=f"oc-r7-prepub-{scenario}-", dir=home) as home_raw:
@@ -4191,7 +4191,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for mode in ("joined", "synchronous", "standalone"):
             with self.subTest(mode=mode):
                 with tempfile.TemporaryDirectory(prefix=f"oc-r7-eio-{mode}-", dir=home) as home_raw:
@@ -4299,7 +4299,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai import connection_state as cs_mod
         from oc_openai.connection import Connection
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
 
         # Path 1: Caller Step 2 GC under hold-delete dir-fsync EIO.
         with tempfile.TemporaryDirectory(prefix="oc-r7-gc-caller-", dir=home) as home_raw:
@@ -4410,7 +4410,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError, Store
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
 
         # 1. Clean first connection (non-existent dir & empty 0o700 dir) vs missing state.lock with hold.
         with tempfile.TemporaryDirectory(prefix="oc-r7-neg-", dir=home) as home_raw:
@@ -4586,7 +4586,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection import Connection
         from oc_openai.connection_state import ConnectionError as ConnError
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="oc-r8-bound-", dir=home) as home_raw:
             home_scratch = Path(home_raw)
             os.chmod(home_scratch, 0o700)
@@ -4682,7 +4682,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai import connection_state as cs_mod
         from oc_openai.connection import Connection
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for timing in ("hold_before_exit", "hold_after_absent_before_finalize", "clean_absent_no_hold"):
             with self.subTest(timing=timing):
                 with tempfile.TemporaryDirectory(prefix=f"oc-r8-abs-{timing}-", dir=home) as home_raw:
@@ -4771,7 +4771,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection_job import PhysicalHost
         from oc_openai.profile_backend import ProfileBackend
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
 
         with tempfile.TemporaryDirectory(prefix="oc-r9-disc-", dir=home) as home_raw:
@@ -4870,7 +4870,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.connection_job import PhysicalHost
         from oc_openai.profile_backend import ProfileBackend
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         host = PhysicalHost("a" * 64, "11111111-2222-3333-4444-555555555555")
 
         with tempfile.TemporaryDirectory(prefix="oc-r10-ret-", dir=home) as home_raw:
@@ -4964,7 +4964,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         from oc_openai.proof_gate import ProofGate, _normalize_instructions, compute_exposure_history_digest
         from oc_openai.session_broker import SessionBroker, SessionPolicy
 
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         home_td = self.enterContext(tempfile.TemporaryDirectory(prefix="oc-mix-evfail-", dir=home))
         os.chmod(home_td, 0o700)
         exp_dir = Path(home_td) / "exp"
@@ -6301,7 +6301,7 @@ class MixedVersionCompatibilityTests(unittest.TestCase):
         from oc_openai import session_broker
         from oc_providers import config as cfg_mod
 
-        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         with tempfile.TemporaryDirectory(prefix="oc-mv-home-", dir=real_home) as tmp_root:
             os.chmod(tmp_root, 0o700)
             home_dir = Path(tmp_root) / "home"

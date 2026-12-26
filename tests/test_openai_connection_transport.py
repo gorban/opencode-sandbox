@@ -136,7 +136,7 @@ class WireTests(unittest.TestCase):
         from test_openai_live import Terminal, SELECTION_EPOCH
 
         canary = b"must-not-appear-in-terminal"
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
         for length in (len(canary), MAX_JSON + 1):
             with self.subTest(length=length), tempfile.TemporaryDirectory(dir=home) as scratch:
                 state = Path(scratch)
@@ -505,7 +505,7 @@ class WireTests(unittest.TestCase):
 
         wire = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\n"
         hold = threading.Event()
-        home = pwd.getpwuid(os.getuid()).pw_dir
+        home = str(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True))
         with tempfile.TemporaryDirectory(dir=home) as scratch, self.response(wire, hold=hold):
             connection = Connection(Path(scratch))
             started = time.monotonic()
