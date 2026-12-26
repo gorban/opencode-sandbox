@@ -17,7 +17,7 @@ from .config import (
     MAX_PROFILE_SET_MODELS_PER_MEMBER,
     ProviderConfig,
 )
-from .launch_limits import resolve_effective_instance_limits
+from .launch_limits import CLAUDE_MAX_CONCURRENT_REQUESTS, resolve_effective_instance_limits
 from .contracts import (
     AUTH_MODES,
     AuthMode,
@@ -654,10 +654,23 @@ def _write_launch_limits_disclosure(
     )
     for item in admitted:
         eff_req, eff_conc, eff_tok = resolve_effective_instance_limits(launch_defaults, item.spec)
-        if (eff_req, eff_conc, eff_tok) != default_tuple:
+        raw_conc = (
+            item.spec.max_concurrent_requests
+            if item.spec.max_concurrent_requests is not None
+            else launch_defaults.max_concurrent_requests
+        )
+        uncapped_conc = min(raw_conc, eff_req, launch_defaults.max_total_requests_per_launch)
+        claude_capped = item.spec.kind == "claude" and uncapped_conc > CLAUDE_MAX_CONCURRENT_REQUESTS
+        if (eff_req, eff_conc, eff_tok) != default_tuple or claude_capped:
+            conc_text = (
+                f"{eff_conc} concurrent (serialized for single-use token safety; "
+                f"Claude ceiling is {CLAUDE_MAX_CONCURRENT_REQUESTS} live spawn)"
+                if claude_capped
+                else f"{eff_conc} concurrent"
+            )
             terminal.write(
                 f"Per-launch limits override for {item.spec.qualified_name}: "
-                f"up to {eff_req} req, {eff_conc} concurrent, {eff_tok:,} tokens."
+                f"up to {eff_req} req, {conc_text}, {eff_tok:,} tokens."
             )
         if item.spec.kind == "claude":
             _write_claude_policy_disclosure(terminal, item)

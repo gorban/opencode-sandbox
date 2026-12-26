@@ -50,6 +50,7 @@ from .t2c_accounting import (
     format_hold_message,
     format_spawn_busy_message,
     reconcile_orphaned_reservations,
+    resolve_claude_max_live_spawns,
 )
 from .t2c_correlator import JobStrikeTracker
 from .t2c_egress import (
@@ -571,14 +572,23 @@ class ClaudeT2cBroker:
         self._stopped = threading.Event()
         self._revoked = threading.Event()
         self._admissions_closed = threading.Event()
-        self._spawn_limiter = opts.spawn_limiter or SpawnRateLimiter(
-            is_aborted=lambda: (
-                self._stopped.is_set()
-                or self._revoked.is_set()
-                or self._admissions_closed.is_set()
-                or not self._lease_active()
-            ),
-        )
+        effective_max_live = resolve_claude_max_live_spawns(request_budget)
+        if opts.spawn_limiter is not None:
+            if opts.spawn_limiter.max_live > effective_max_live:
+                raise ValueError(
+                    f"spawn_limiter.max_live ({opts.spawn_limiter.max_live}) exceeds effective limit ({effective_max_live})"
+                )
+            self._spawn_limiter = opts.spawn_limiter
+        else:
+            self._spawn_limiter = SpawnRateLimiter(
+                max_live=effective_max_live,
+                is_aborted=lambda: (
+                    self._stopped.is_set()
+                    or self._revoked.is_set()
+                    or self._admissions_closed.is_set()
+                    or not self._lease_active()
+                ),
+            )
         self._work_root = opts.work_root if opts.work_root is not None else self.socket_path.parent
         self._host_home = Path(opts.host_home) if opts.host_home is not None else _account_home()
         self._handshake_timeout_s = opts.handshake_timeout_s
@@ -642,16 +652,19 @@ class ClaudeT2cBroker:
     def close_new_admissions(self) -> None:
         """Block new spawns/streams while a verdict is pending without tearing down active peers."""
         self._admissions_closed.set()
+        self._spawn_limiter.wake_waiters()
 
     def revoke(self) -> None:
         if not self._revoked.is_set():
             self._revoked.set()
+            self._spawn_limiter.wake_waiters()
             on_revoke = getattr(self, "_on_revoke", None)
             if on_revoke is not None:
                 on_revoke()
 
     def close(self) -> None:
         self._stopped.set()
+        self._spawn_limiter.wake_waiters()
         deadline = time.monotonic() + self._close_join_timeout_s
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -852,7 +865,13 @@ class ClaudeT2cBroker:
         try:
             self._spawn_limiter.acquire()
         except T2cRefusal as ref:
-            _send_framed_line(conn, _synthetic_error_line(ref.code, format_spawn_busy_message(ref.code)))
+            busy_msg = format_spawn_busy_message(
+                ref.code,
+                max_live=self._spawn_limiter.max_live,
+                max_waiters=self._spawn_limiter.max_waiters,
+                max_wait_s=self._spawn_limiter.max_wait_s,
+            )
+            _send_framed_line(conn, _synthetic_error_line(ref.code, busy_msg))
             return
         try:
             self._run_holder_session(conn, entrypoint, launch, initial_opaque, initial_real)

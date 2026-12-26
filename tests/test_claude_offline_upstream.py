@@ -3819,3 +3819,319 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                     t2c_session_adapter._home_spellings(Path("/var/home/missing")),
                     ("/var/home/missing",),
                 )
+
+    def test_p16_single_holder_serialization_multi_waiter_wakeup_and_real_entry_disclosure(self):
+        """Point 16: <=1 live holder per profile, multi-waiter close/revoke/admissions wakeup, P3-1..P3-3."""
+        import io
+        import secrets
+        import select
+        import socket
+        import struct
+        import threading
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from oc_claude import t2c_accounting, t2c_launch, t2c_pin, t2c_session_adapter
+        from oc_openai import session_admission as admission
+        from oc_openai import session_broker as broker_mod
+        from oc_openai.cli import StreamTerminal
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+        from oc_providers.contracts import ProviderInstanceSpec
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
+
+        with tempfile.TemporaryDirectory(prefix="oc-p16-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            sbox = base / "sandbox"
+            (sbox / "construct").mkdir(parents=True)
+            state = base / "state"
+            holds_dir = state / "holds"
+            inst_dir = base / "bin"
+            cfg_dir = base / "cfg"
+            for d in (state, holds_dir, inst_dir, cfg_dir):
+                d.mkdir(parents=True, mode=0o700, exist_ok=True)
+            try:
+                ep = inst_dir / "claude"
+                ep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                ep.chmod(0o500)
+                inst_dir.chmod(0o500)
+                pin = t2c_pin.ClaudeBinaryPin(
+                    sdk_version=t2c_pin.PINNED_SDK_VERSION,
+                    claude_version="2.1.257",
+                    tree_sha256=t2c_pin.compute_tree_digest(inst_dir),
+                    entrypoint_relpath="claude",
+                )
+            except BaseException:
+                inst_dir.chmod(0o700)
+                raise
+            self.addCleanup(lambda: inst_dir.exists() and inst_dir.chmod(0o700))
+            hold_store = OrdinaryHoldStore(holds_dir, "claude", require_scope_key=True, sandbox_root=sbox)
+            skey = hold_store.load_or_create_scope_key()
+            ak = derive_keyed_account_key("claude", skey, b"p16-acct")
+            pdir = state / "profiles" / "work"
+            pdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            (state / "profiles").chmod(0o700)
+            pdir.chmod(0o700)
+            now_u = int(time.time())
+            att_file = pdir / "billing-attestation.json"
+            att_file.write_text(
+                json.dumps({
+                    "version": 1, "label": "work", "account_hold_key": ak,
+                    "extra_usage_enabled": False, "allow_extra_usage_overage": False,
+                    "attested_at_unix": now_u, "expires_at_unix": now_u + 86_400,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            att_file.chmod(0o600)
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work", account_hold_key=ak, install_root=inst_dir,
+                config_dir=cfg_dir, binary_pin=pin, observed_claude_version="2.1.257",
+                models=("claude-sonnet-4-6",),
+            )
+            tok = "tok-p16"
+            oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+            good_open = json.dumps({
+                "worker_token": tok,
+                "argv": ["shim"],
+                "cwd": "/sandbox",
+                "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+            }).encode("ascii")
+
+            def _send_open(sock_path: Path, proof: bytes) -> bytes:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                    c.settimeout(5.0)
+                    c.connect(str(sock_path))
+                    c.sendall(t2c_session_adapter.PROOF_PREFIX + proof + struct.pack("!I", len(good_open)) + good_open)
+                    chunks: list[bytes] = []
+                    while True:
+                        try:
+                            data = c.recv(4096)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        chunks.append(data)
+                    return b"".join(chunks)
+
+            # 1. P3-1: Explicit oversized spawn_limiter (max_live=2) rejected with ValueError
+            bud4 = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work", max_concurrent=4)
+            with self.assertRaises(ValueError):
+                t2c_session_adapter.ClaudeT2cBroker(
+                    snapshot=snap, socket_path=base / "bad.sock", relay_proof=b"a" * 32,
+                    worker_token=tok, allowed_opaque_models={oid: "claude-sonnet-4-6"},
+                    projected_models=(), hold_store=hold_store,
+                    rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-bad"),
+                    request_budget=bud4, tools_enabled=False,
+                    options=t2c_session_adapter.ClaudeBrokerOptions(spawn_limiter=SimpleNamespace(max_live=2)),
+                )
+
+            # 2. Single-holder serialization (<=1 live holder even when budget requests 4): Call 2 waits cleanly for Call 1
+            live_lock = threading.Lock()
+            live_now = [0]
+            max_live_seen = [0]
+            call1_started = threading.Event()
+            release_call1 = threading.Event()
+            calls_completed = [0]
+
+            def _serial_holder(self_brk, conn, *_a, **_kw):
+                with live_lock:
+                    live_now[0] += 1
+                    max_live_seen[0] = max(max_live_seen[0], live_now[0])
+                    idx = calls_completed[0] + 1
+                try:
+                    if idx == 1:
+                        call1_started.set()
+                        release_call1.wait(timeout=5.0)
+                    with live_lock:
+                        calls_completed[0] += 1
+                    t2c_session_adapter._send_framed_line(conn, json.dumps({"type": "result", "idx": idx}).encode("utf-8"))
+                finally:
+                    with live_lock:
+                        live_now[0] -= 1
+
+            proof1 = secrets.token_bytes(32)
+            sock1 = base / "s1.sock"
+            brk1 = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=sock1, relay_proof=proof1, worker_token=tok,
+                allowed_opaque_models={oid: "claude-sonnet-4-6"}, projected_models=(),
+                hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-1"),
+                request_budget=bud4, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(profile_dir=pdir, sandbox_root=sbox),
+            )
+            self.assertEqual(brk1._spawn_limiter.max_live, 1)
+            brk1.start()
+            try:
+                with unittest.mock.patch.object(t2c_session_adapter.ClaudeT2cBroker, "_run_holder_session", _serial_holder):
+                    res: list[bytes] = [b"", b""]
+                    t1 = threading.Thread(target=lambda: res.__setitem__(0, _send_open(sock1, proof1)))
+                    t2 = threading.Thread(target=lambda: res.__setitem__(1, _send_open(sock1, proof1)))
+                    t1.start()
+                    self.assertTrue(call1_started.wait(timeout=3.0))
+                    t2.start()
+                    time.sleep(0.05)
+                    self.assertEqual(max_live_seen[0], 1)
+                    release_call1.set()
+                    t1.join(timeout=3.0)
+                    t2.join(timeout=3.0)
+                self.assertEqual(max_live_seen[0], 1)
+                self.assertEqual(calls_completed[0], 2)
+                self.assertIn(b'"result"', res[0])
+                self.assertIn(b'"result"', res[1])
+            finally:
+                brk1.close()
+
+            # 3. Queue-full refusal reports live values ("1 live, 0 waiting") cleanly
+            proof_q = secrets.token_bytes(32)
+            sock_q = base / "sq.sock"
+            q_started = threading.Event()
+            q_release = threading.Event()
+
+            def _hold_q(self_brk, conn, *_a, **_kw):
+                q_started.set()
+                q_release.wait(timeout=5.0)
+                t2c_session_adapter._send_framed_line(conn, json.dumps({"type": "result"}).encode("utf-8"))
+
+            brk_q = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=sock_q, relay_proof=proof_q, worker_token=tok,
+                allowed_opaque_models={oid: "claude-sonnet-4-6"}, projected_models=(),
+                hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-q"),
+                request_budget=bud4, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    spawn_limiter=t2c_accounting.SpawnRateLimiter(max_live=1, max_waiters=0),
+                    profile_dir=pdir, sandbox_root=sbox,
+                ),
+            )
+            brk_q.start()
+            try:
+                with unittest.mock.patch.object(t2c_session_adapter.ClaudeT2cBroker, "_run_holder_session", _hold_q):
+                    t_hold = threading.Thread(target=lambda: _send_open(sock_q, proof_q))
+                    t_hold.start()
+                    self.assertTrue(q_started.wait(timeout=3.0))
+                    raw_full = _send_open(sock_q, proof_q)
+                    self.assertIn(b"spawn_queue_full", raw_full)
+                    self.assertIn(b"1 live, 0 waiting", raw_full)
+                    q_release.set()
+                    t_hold.join(timeout=3.0)
+            finally:
+                brk_q.close()
+
+            # 4. P2-1: Multi-waiter immediate wakeup on close(), revoke(), and close_new_admissions()
+            for action in ("close", "revoke", "close_new_admissions"):
+                proof_w = secrets.token_bytes(32)
+                sock_w = base / f"sw-{action}.sock"
+                active_ev = threading.Event()
+                unblock_active = threading.Event()
+
+                def _park_holder(self_brk, conn, *_a, **_kw):
+                    active_ev.set()
+                    unblock_active.wait(timeout=5.0)
+
+                brk_w = t2c_session_adapter.ClaudeT2cBroker(
+                    snapshot=snap, socket_path=sock_w, relay_proof=proof_w, worker_token=tok,
+                    allowed_opaque_models={oid: "claude-sonnet-4-6"}, projected_models=(),
+                    hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / f"led-{action}"),
+                    request_budget=bud4, tools_enabled=False,
+                    options=t2c_session_adapter.ClaudeBrokerOptions(profile_dir=pdir, sandbox_root=sbox),
+                )
+                brk_w.start()
+                try:
+                    with unittest.mock.patch.object(t2c_session_adapter.ClaudeT2cBroker, "_run_holder_session", _park_holder):
+                        w_out: list[bytes] = [b"", b""]
+                        ta = threading.Thread(target=lambda: _send_open(sock_w, proof_w))
+                        tw1 = threading.Thread(target=lambda: w_out.__setitem__(0, _send_open(sock_w, proof_w)))
+                        tw2 = threading.Thread(target=lambda: w_out.__setitem__(1, _send_open(sock_w, proof_w)))
+                        ta.start()
+                        self.assertTrue(active_ev.wait(timeout=3.0))
+                        tw1.start()
+                        tw2.start()
+                        # Wait until both waiters are queued inside SpawnRateLimiter (30s wait)
+                        wait_dl = time.monotonic() + 3.0
+                        while brk_w._spawn_limiter._waiters < 2 and time.monotonic() < wait_dl:
+                            time.sleep(0.01)
+                        self.assertEqual(brk_w._spawn_limiter._waiters, 2)
+                        t0 = time.monotonic()
+                        if action == "close":
+                            # Delay active holder exit slightly so queued waiters MUST wake from close()'s wake_waiters()
+                            unblock_timer = threading.Timer(0.15, unblock_active.set)
+                            unblock_timer.start()
+                            try:
+                                brk_w.close()
+                            finally:
+                                unblock_timer.cancel()
+                            tw1.join(timeout=2.0)
+                            tw2.join(timeout=2.0)
+                            ta.join(timeout=2.0)
+                            elapsed = time.monotonic() - t0
+                            self.assertLess(elapsed, 2.0, f"{action} took {elapsed:.2f}s waiting on queued waiters")
+                            # Clean live-lock release unlinked live-*.lock
+                            acct_dir = holds_dir / ak
+                            live_files = list(acct_dir.glob("live-*.lock")) if acct_dir.exists() else []
+                            self.assertEqual(live_files, [])
+                        else:
+                            if action == "revoke":
+                                brk_w.revoke()
+                            else:
+                                brk_w.close_new_admissions()
+                            # Join BOTH queued waiters BEFORE unblocking active holder: proves wake_waiters() wakes them immediately!
+                            tw1.join(timeout=1.5)
+                            tw2.join(timeout=1.5)
+                            elapsed = time.monotonic() - t0
+                            self.assertFalse(tw1.is_alive(), f"{action} waiter 1 stayed parked while active holder ran")
+                            self.assertFalse(tw2.is_alive(), f"{action} waiter 2 stayed parked while active holder ran")
+                            self.assertLess(elapsed, 1.5, f"{action} took {elapsed:.2f}s waiting on queued waiters")
+                            unblock_active.set()
+                            ta.join(timeout=3.0)
+                            for idx, raw in enumerate(w_out):
+                                self.assertIn(b"spawn_aborted", raw, f"{action} waiter {idx}: {raw!r}")
+                                self.assertIn(b"closing or revoked", raw, f"{action} waiter {idx}: {raw!r}")
+                finally:
+                    unblock_active.set()
+                    brk_w.close()
+
+            # 5. Real-entry local launch through run_admission_session() discloses Claude concurrency=1 ceiling
+            spec = ProviderInstanceSpec("claude", "work", True, "subscription")
+            prov_cfg = ProviderConfig((spec,), {}, LaunchDefaults())
+            adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=base, config_root=base, sandbox_root=sbox, state_root=state,
+                mounted_homes=(sbox,),
+                profile_loader=lambda: {"work": snap},
+                scan_credentials=False,
+                allow_closed_live_route_for_testing=True,
+            )
+            intent = {
+                "instance": "default", "cwd": "construct", "provider_filter": "claude/work",
+                "cli_ui_mode": "mini", "workspace_mode": "automatic", "caller_cwd": "/tmp/work",
+                "lifecycle_dir": str(state), "sandbox": str(sbox),
+                "worktree_repo": "", "worktree_branch": "",
+            }
+            req_fd, send_fd = os.pipe()
+            recv_fd, reply_fd = os.pipe()
+            channel = admission.AdmissionChannel(req_fd, reply_fd, os.getppid())
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            term = StreamTerminal(io.StringIO("n\n"), out_buf, err_buf)
+            os.write(send_fd, json.dumps(intent).encode("ascii") + b"\n")
+            try:
+                with (
+                    unittest.mock.patch.object(admission.AdmissionTerminal, "confirm", return_value=False),
+                    unittest.mock.patch.object(broker_mod, "_qualify_session", return_value=0),
+                    unittest.mock.patch.object(admission, "load_managed_provider_config_with_digest", return_value=(prov_cfg, "d" * 64)),
+                    unittest.mock.patch.object(broker_mod, "_resolve_adapters_and_lock_dir", return_value=({"claude": adapter}, state)),
+                    unittest.mock.patch.object(admission, "_lifecycle_guard", return_value=nullcontext()),
+                    unittest.mock.patch.object(admission, "_report_prepared_workspace"),
+                    unittest.mock.patch.object(broker_mod, "_run_admitted_session") as run_sess,
+                ):
+                    rc = admission.run_admission_session(channel, term)
+                self.assertEqual(rc, 1)
+                run_sess.assert_not_called()
+                self.assertEqual(select.select([recv_fd], [], [], 0)[0], [])
+                self.assertIn(
+                    "1 concurrent (serialized for single-use token safety; Claude ceiling is 1 live spawn)",
+                    out_buf.getvalue(),
+                )
+            finally:
+                channel.finish()
+                for fd in (req_fd, send_fd, reply_fd, recv_fd):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass

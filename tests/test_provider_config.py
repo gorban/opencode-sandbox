@@ -634,6 +634,19 @@ max_usage_tokens_per_instance = 50000000
         self.assertIn("8 concurrent", override_lines[0])
         self.assertIn("2,000,000,000 tokens", override_lines[0])
 
+        # Claude per-profile concurrency is clamped to CLAUDE_MAX_CONCURRENT_REQUESTS (1)
+        from oc_providers.launch_limits import CLAUDE_MAX_CONCURRENT_REQUESTS, resolve_effective_instance_limits
+        self.assertEqual(CLAUDE_MAX_CONCURRENT_REQUESTS, 1)
+        cl_default = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+        cl_ovr = ProviderInstanceSpec(
+            kind="claude", label="work", enabled=True, auth_mode="subscription",
+            max_concurrent_requests=6,
+        )
+        self.assertEqual(resolve_effective_instance_limits(LaunchDefaults(), cl_default)[1], 1)
+        self.assertEqual(resolve_effective_instance_limits(LaunchDefaults(max_concurrent_requests=6), cl_default)[1], 1)
+        self.assertEqual(resolve_effective_instance_limits(LaunchDefaults(), cl_ovr)[1], 1)
+        self.assertEqual(resolve_effective_instance_limits(LaunchDefaults(max_requests_per_instance=1), cl_default)[1], 1)
+
 
 class OrdinaryHoldsAndCatalogTests(unittest.TestCase):
     def _make_state(self):

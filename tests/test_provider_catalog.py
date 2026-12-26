@@ -4945,3 +4945,42 @@ class ClaudeCatalogIntegrationTests(unittest.TestCase):
             build_multi_provider_opencode_config(
                 plan=plan, adapters={"claude": _BadClaudeAdapter("claude")}, slot_ports=ports, slot_tokens=tokens,
             )
+
+    def test_claude_concurrency_ceiling_disclosure_parity(self):
+        from oc_providers.launch_limits import CLAUDE_MAX_CONCURRENT_REQUESTS
+
+        self.assertEqual(CLAUDE_MAX_CONCURRENT_REQUESTS, 1)
+        cl_default = _spec("claude", "work")
+        cl_ovr6 = ProviderInstanceSpec(
+            kind="claude", label="work", enabled=True, auth_mode="subscription",
+            max_concurrent_requests=6,
+        )
+        cl_req1 = ProviderInstanceSpec(
+            kind="claude", label="work", enabled=True, auth_mode="subscription",
+            max_requests_per_instance=1,
+        )
+        for spec_i, cfg, expect_ceiling in (
+            (cl_default, ProviderConfig((cl_default,), {}, LaunchDefaults()), True),
+            (cl_default, ProviderConfig((cl_default,), {}, LaunchDefaults(max_concurrent_requests=6)), True),
+            (cl_ovr6, ProviderConfig((cl_ovr6,), {}, LaunchDefaults()), True),
+            (cl_ovr6, ProviderConfig((cl_ovr6,), {}, LaunchDefaults(max_concurrent_requests=1)), True),
+            (cl_req1, ProviderConfig((cl_req1,), {}, LaunchDefaults()), False),
+            (cl_default, ProviderConfig((cl_default,), {}, LaunchDefaults(max_concurrent_requests=1)), False),
+        ):
+            adapter = _FakeAdapter(
+                "claude",
+                preflights={"work": InstancePreflight(spec_i, ReadinessState.READY, ("claude-sonnet-4-6",), route_policy="sub")},
+            )
+            term = _FakeTerminal(confirms=[True])
+            plan_interactive_launch(
+                instance_name="default", cwd="proj", provider_filter="claude/work",
+                cli_ui_mode="default", config=cfg, adapters={"claude": adapter}, terminal=term,
+            )
+            joined = "\n".join(term.lines)
+            if expect_ceiling:
+                self.assertIn(
+                    "1 concurrent (serialized for single-use token safety; Claude ceiling is 1 live spawn)",
+                    joined,
+                )
+            else:
+                self.assertNotIn("Claude ceiling is", joined)

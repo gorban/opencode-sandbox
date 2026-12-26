@@ -2123,15 +2123,45 @@ class TestClaudeT2cAccounting(unittest.TestCase):
                 acct.DurableRollingLedger(bad_dir, wall_clock=lambda: now[0]).check_headroom(1)
 
     def test_spawn_rate_limiter_queue_timeout_abort_and_caps(self):
+        from types import SimpleNamespace
         from oc_claude import t2c_accounting as acct, t2c_launch
+        from oc_providers.launch_limits import CLAUDE_MAX_CONCURRENT_REQUESTS
+
+        self.assertEqual(CLAUDE_MAX_CONCURRENT_REQUESTS, acct.MAX_LIVE_SPAWNS)
+        self.assertEqual(acct.MAX_LIVE_SPAWNS, 1)
+
+        # Bounds checks on SpawnRateLimiter, resolve_claude_max_live_spawns, and format_spawn_busy_message
+        for bad_kw in (
+            {"max_live": -1}, {"max_live": True}, {"max_live": 2},
+            {"max_waiters": -1}, {"max_waiters": False},
+            {"max_wait_s": 0}, {"max_wait_s": -1.0}, {"max_wait_s": float("nan")},
+            {"max_wait_s": float("inf")}, {"max_wait_s": True},
+            {"max_per_hour": 0}, {"max_per_hour": True},
+            {"max_per_job": 0}, {"max_per_job": False},
+        ):
+            with self.assertRaises(ValueError, msg=str(bad_kw)):
+                acct.SpawnRateLimiter(**bad_kw)
+
+        self.assertEqual(acct.resolve_claude_max_live_spawns(None), 1)
+        self.assertEqual(acct.resolve_claude_max_live_spawns(SimpleNamespace(max_concurrent=True)), 1)
+        self.assertEqual(acct.resolve_claude_max_live_spawns(SimpleNamespace(max_concurrent=0)), 1)
+        self.assertEqual(acct.resolve_claude_max_live_spawns(SimpleNamespace(max_concurrent=1)), 1)
+        self.assertEqual(acct.resolve_claude_max_live_spawns(SimpleNamespace(max_concurrent=4)), 1)
+
+        self.assertIn("1 live, 2 waiting", acct.format_spawn_busy_message("spawn_queue_full", max_live=1, max_waiters=2))
+        self.assertIn("(5s)", acct.format_spawn_busy_message("spawn_queue_timeout", max_wait_s=5.0))
+        self.assertIn("(1.5s)", acct.format_spawn_busy_message("spawn_queue_timeout", max_wait_s=1.5))
+        self.assertIn("(30s)", acct.format_spawn_busy_message("spawn_queue_timeout", max_wait_s=float("nan")))
+        self.assertIn("closing or revoked", acct.format_spawn_busy_message("spawn_aborted"))
+        self.assertIn("rate limit", acct.format_spawn_busy_message("spawn_hourly_cap_reached"))
 
         now = [100.0]
         aborted = [False]
         lim = acct.SpawnRateLimiter(
-            max_live=2, max_waiters=1, max_wait_s=5.0, max_per_hour=3, max_per_job=4,
+            max_live=1, max_waiters=1, max_wait_s=5.0, max_per_hour=2, max_per_job=3,
             clock=lambda: now[0], is_aborted=lambda: aborted[0],
         )
-        lim.acquire()
+        self.assertEqual((lim.max_live, lim.max_waiters, lim.max_wait_s), (1, 1, 5.0))
         lim.acquire()
         # Fake wait_fn advances clock past 5s timeout -> spawn_queue_timeout
         with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
@@ -2145,6 +2175,17 @@ class TestClaudeT2cAccounting(unittest.TestCase):
         with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
             lim.acquire(wait_fn=_abort_wait)
         self.assertEqual(ctx.exception.code, "spawn_aborted")
+        aborted[0] = False
+
+        # Abort racing with slot release (post-wait check MUST still refuse spawn_aborted!)
+        def _release_and_abort(_rem: float) -> None:
+            lim._live = 0
+            aborted[0] = True
+
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
+            lim.acquire(wait_fn=_release_and_abort)
+        self.assertEqual(ctx.exception.code, "spawn_aborted")
+        lim._live = 1
         aborted[0] = False
 
         # Real threading Condition wait + notify when slot released
@@ -2168,21 +2209,21 @@ class TestClaudeT2cAccounting(unittest.TestCase):
         t.join(timeout=2.0)
         self.assertTrue(done.is_set())
 
-        # Hourly cap (3/hr reached)
-        lim.release()
+        # Hourly cap (2/hr reached)
         lim.release()
         lim.release()  # extra release when live == 0 is no-op
         with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
             lim.acquire()
         self.assertEqual(ctx.exception.code, "spawn_hourly_cap_reached")
 
-        # Advance past 1 hour -> 4th spawn succeeds, 5th hits job cap (4/job)
+        # Advance past 1 hour -> 3rd spawn succeeds, 4th hits job cap (3/job)
         now[0] += 3601.0
         lim.acquire()
         lim.release()
         with self.assertRaises(t2c_launch.T2cRefusal) as ctx:
             lim.acquire()
         self.assertEqual(ctx.exception.code, "spawn_job_cap_reached")
+        lim.wake_waiters()
 
         # Abort when live < max_live
         aborted[0] = True
