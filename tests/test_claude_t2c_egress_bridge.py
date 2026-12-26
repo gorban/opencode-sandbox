@@ -1930,6 +1930,24 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             os.close(nr)
             os.close(nw)
 
+    def test_half_close_waits_for_the_buffer_and_closes_only_the_write_side(self):
+        half_close = t2c_egress_bridge._maybe_half_close
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            for sock in (ours, theirs):
+                sock.settimeout(5.0)
+            self.assertFalse(half_close(ours, peer_open=True, out_buf=bytearray(), already_shut=False))
+            self.assertFalse(half_close(ours, peer_open=False, out_buf=bytearray(b"rest"), already_shut=False))
+            ours.sendall(b"rest")
+            self.assertEqual(theirs.recv(16), b"rest")
+            self.assertTrue(half_close(ours, peer_open=False, out_buf=bytearray(), already_shut=False))
+            self.assertEqual(theirs.recv(16), b"")
+            theirs.sendall(b"answer")
+            self.assertEqual(ours.recv(16), b"answer")
+        # Both sockets are closed now: a second shutdown would fail, and an error must not escape.
+        self.assertTrue(half_close(ours, peer_open=False, out_buf=bytearray(), already_shut=True))
+        self.assertTrue(half_close(ours, peer_open=False, out_buf=bytearray(), already_shut=False))
+
     def test_deterministic_accept_timeout_stop_after_hello_and_idle_splice_close(self):
         """Deterministically cover _accept_loop TimeoutError, stop after ClientHello, and idle splice close."""
         import contextlib
