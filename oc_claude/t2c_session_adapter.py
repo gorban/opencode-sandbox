@@ -483,6 +483,23 @@ def _default_namespace_runner(
     return SpawnedClaudeProcess(proc=proc, kill_fn=make_unit_stopper(plan.unit), namespace_plan=plan)
 
 
+@dataclass(frozen=True, slots=True)
+class ClaudeBrokerOptions:
+    """Optional settings of one ClaudeT2cBroker; every default is the behaviour without the setting."""
+
+    derived_cwd: str = "/sandbox"
+    exit_after_normal_result: bool = False
+    foreign_model_labels: Mapping[str, str] | None = None
+    on_revoke: Callable[[], None] | None = None
+    runner_factory: Callable[..., SpawnedClaudeProcess] | None = None
+    spawn_limiter: SpawnRateLimiter | None = None
+    lease_active: Callable[[], bool] | None = None
+    work_root: Path | None = None
+    host_home: Path | None = None
+    handshake_timeout_s: float = HANDSHAKE_TIMEOUT_S
+    close_join_timeout_s: float = 15.0
+
+
 class ClaudeT2cBroker:
     """Host-side UDS broker mediating framed T2c sessions for one admitted Claude slot."""
 
@@ -499,18 +516,9 @@ class ClaudeT2cBroker:
         rolling_ledger: DurableRollingLedger,
         request_budget,
         tools_enabled: bool,
-        derived_cwd: str = "/sandbox",
-        exit_after_normal_result: bool = False,
-        foreign_model_labels: Mapping[str, str] = (),
-        on_revoke: Callable[[], None] | None = None,
-        runner_factory: Callable[..., SpawnedClaudeProcess] | None = None,
-        spawn_limiter: SpawnRateLimiter | None = None,
-        lease_active: Callable[[], bool] | None = None,
-        work_root: Path | None = None,
-        host_home: Path | None = None,
-        handshake_timeout_s: float = HANDSHAKE_TIMEOUT_S,
-        close_join_timeout_s: float = 15.0,
+        options: ClaudeBrokerOptions | None = None,
     ) -> None:
+        opts = options if options is not None else ClaudeBrokerOptions()
         self._snapshot = snapshot
         self.socket_path = Path(socket_path)
         self._proof = relay_proof
@@ -521,16 +529,16 @@ class ClaudeT2cBroker:
         self._rolling_ledger = rolling_ledger
         self._request_budget = request_budget
         self._tools_enabled = bool(tools_enabled)
-        self._derived_cwd = derived_cwd
-        self._exit_after_normal_result = bool(exit_after_normal_result)
-        self._foreign_labels = dict(foreign_model_labels)
-        self._on_revoke = on_revoke
-        self._runner_factory = runner_factory or _default_namespace_runner
-        self._lease_active = lease_active or (lambda: True)
+        self._derived_cwd = opts.derived_cwd
+        self._exit_after_normal_result = bool(opts.exit_after_normal_result)
+        self._foreign_labels = dict(opts.foreign_model_labels or {})
+        self._on_revoke = opts.on_revoke
+        self._runner_factory = opts.runner_factory or _default_namespace_runner
+        self._lease_active = opts.lease_active or (lambda: True)
         self._stopped = threading.Event()
         self._revoked = threading.Event()
         self._admissions_closed = threading.Event()
-        self._spawn_limiter = spawn_limiter or SpawnRateLimiter(
+        self._spawn_limiter = opts.spawn_limiter or SpawnRateLimiter(
             is_aborted=lambda: (
                 self._stopped.is_set()
                 or self._revoked.is_set()
@@ -538,10 +546,10 @@ class ClaudeT2cBroker:
                 or not self._lease_active()
             ),
         )
-        self._work_root = work_root if work_root is not None else self.socket_path.parent
-        self._host_home = Path(host_home) if host_home is not None else _account_home()
-        self._handshake_timeout_s = handshake_timeout_s
-        self._close_join_timeout_s = close_join_timeout_s
+        self._work_root = opts.work_root if opts.work_root is not None else self.socket_path.parent
+        self._host_home = Path(opts.host_home) if opts.host_home is not None else _account_home()
+        self._handshake_timeout_s = opts.handshake_timeout_s
+        self._close_join_timeout_s = opts.close_join_timeout_s
 
         self._launch_id = secrets.token_hex(16)
         self._strikes = JobStrikeTracker()
@@ -1209,14 +1217,16 @@ class ClaudeT2cSessionAdapter:
             rolling_ledger=rolling_ledger,
             request_budget=request_budget,
             tools_enabled=preflight.spec.tools == "on",
-            derived_cwd=self._derived_cwd,
-            exit_after_normal_result=self._multi_instance,
-            foreign_model_labels={k: v for k, v in self._foreign_labels.items() if k not in allowed_opaque},
-            on_revoke=lambda: on_revoke(slot_index),
-            runner_factory=self._runner_factory,
-            lease_active=job.lease.active,
-            work_root=slot_root,
-            host_home=_home,
+            options=ClaudeBrokerOptions(
+                derived_cwd=self._derived_cwd,
+                exit_after_normal_result=self._multi_instance,
+                foreign_model_labels={k: v for k, v in self._foreign_labels.items() if k not in allowed_opaque},
+                on_revoke=lambda: on_revoke(slot_index),
+                runner_factory=self._runner_factory,
+                lease_active=job.lease.active,
+                work_root=slot_root,
+                host_home=_home,
+            ),
         )
         broker.start()
         try:

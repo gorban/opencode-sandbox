@@ -2397,7 +2397,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                     worker_token="t", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
                     projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-h"),
                     request_budget=LaunchBudgetCoordinator().budget_for("claude--hang", "claude/hang"),
-                    tools_enabled=False, close_join_timeout_s=0.15,
+                    tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(close_join_timeout_s=0.15),
                 )
                 brk_hang.start()
                 slot_id_hang = brk_hang._live_lock.slot_live_id
@@ -2657,9 +2657,11 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 worker_token="tok-b", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
                 projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-b"),
                 request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
-                tools_enabled=False, on_revoke=lambda: revoked_cb.__setitem__(0, True),
-                runner_factory=lambda **kw: spawns.__setitem__(0, spawns[0] + 1),
-                host_home=base / "real-host-home",
+                tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(
+                    on_revoke=lambda: revoked_cb.__setitem__(0, True),
+                    runner_factory=lambda **kw: spawns.__setitem__(0, spawns[0] + 1),
+                    host_home=base / "real-host-home",
+                ),
             )
             brk.start()
             try:
@@ -3005,7 +3007,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 snapshot=snap_d, socket_path=base / "disc.sock", relay_proof=b"p" * 32,
                 worker_token="td", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
                 projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-d"),
-                request_budget=None, tools_enabled=False, on_revoke=lambda: rev_d.__setitem__(0, True),
+                request_budget=None, tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(on_revoke=lambda: rev_d.__setitem__(0, True)),
             )
             # Before start (_slot_live_id == ""): still revokes without crashing; _make_accountant() returns None
             self.assertIsNone(brk_d._make_accountant())
@@ -3033,7 +3035,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 snapshot=snap_d, socket_path=base / "full.sock", relay_proof=b"p" * 32,
                 worker_token="tf", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
                 projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-f"),
-                request_budget=bud_f, tools_enabled=False, on_revoke=lambda: rev_f.__setitem__(0, True),
+                request_budget=bud_f, tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(on_revoke=lambda: rev_f.__setitem__(0, True)),
             )
             brk_f.start()
             try:
@@ -3489,10 +3491,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 worker_token="tok-r5", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
                 projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led"),
                 request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
-                tools_enabled=False, on_revoke=lambda: rev_calls.append(1),
-                runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
+                tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(on_revoke=lambda: rev_calls.append(1), runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
                     proc=type("P", (), {})(), kill_fn=lambda: None, namespace_plan=None,
-                ),
+                )),
             )
             brk.start()
             try:
@@ -3517,10 +3518,9 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 worker_token="tok-r5", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
                 projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led2"),
                 request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
-                tools_enabled=False, on_revoke=lambda: rev_calls.append(2),
-                runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
+                tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(on_revoke=lambda: rev_calls.append(2), runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
                     proc=type("P", (), {})(), kill_fn=lambda: None, namespace_plan=None,
-                ),
+                )),
             )
             launch_obj = t2c_launch.validate_launch_inputs(
                 ["shim", "--model=oc-claude-0000000000000001"],
@@ -3753,8 +3753,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 rolling_ledger=None,  # type: ignore[arg-type]
                 request_budget=None,
                 tools_enabled=False,
-                work_root=base / "work",
-                host_home=linked_home,
+                options=t2c_session_adapter.ClaudeBrokerOptions(work_root=base / "work", host_home=linked_home),
             )
             priv_root = linked_home / "work" / "spawn-0123456789abcdef"
             hp = broker._build_holder_private_paths(priv_root)

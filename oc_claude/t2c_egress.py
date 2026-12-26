@@ -217,8 +217,7 @@ class TokenShapeTripwire:
             if type(cur) is str:
                 self.record_sandbox_text(cur)
             elif type(cur) is dict:
-                for v in cur.values():
-                    stack.append(v)
+                stack.extend(cur.values())
             elif type(cur) in (list, tuple):
                 stack.extend(cur)
 
