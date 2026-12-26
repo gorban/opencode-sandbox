@@ -82,7 +82,7 @@ def _usage(stderr) -> int:
     return 2
 
 
-def _default_stage0_auth_runner(_bin_dir: Path, _cfg_dir: Path):
+def _default_closed_auth_runner(_bin_dir: Path, _cfg_dir: Path):
     from oc_claude.live_route import CLAUDE_UNAVAILABLE_MESSAGE
     from oc_claude.t2c_profiles import ClaudeProfileError
 
@@ -135,7 +135,7 @@ def run(
         return _usage(stderr)
 
     manager = t2c_profiles.ClaudeProfileManager() if manager_factory is None else manager_factory()
-    runner = _default_stage0_auth_runner if auth_runner is None else auth_runner
+    runner = _default_closed_auth_runner if auth_runner is None else auth_runner
     try:
         return _dispatch(
             argv[1], list(argv[2:]),

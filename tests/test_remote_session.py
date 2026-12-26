@@ -1960,34 +1960,10 @@ class RemoteSessionTests(unittest.TestCase):
         work_dir: Path,
         labels: Sequence[str] = ("work",),
         runner_factory=None,
-        remote_authorized: bool = True,
-        authorized: bool = True,
         allow_closed_live_route_for_testing: bool = True,
     ):
-        from oc_claude import t2c_launch, t2c_pin, t2c_preflight, t2c_session_adapter
+        from oc_claude import t2c_launch, t2c_pin, t2c_session_adapter
         from oc_providers.ordinary_holds import OrdinaryHoldStore, derive_keyed_account_key
-
-        if Path("/").stat().st_uid == 65534 and not getattr(self, "_bwrap_root_patched", False):
-            import stat as _stat
-
-            self._bwrap_root_patched = True
-
-            def _userns_ancestors_trusted(resolved_dir: Path, *, uid: int) -> bool:
-                for anc in (resolved_dir, *resolved_dir.parents):
-                    st = anc.stat()
-                    if not _stat.S_ISDIR(st.st_mode):
-                        return False
-                    if anc == Path("/") and st.st_uid == 65534 and not (_stat.S_IMODE(st.st_mode) & 0o022):
-                        continue
-                    if anc == Path("/tmp") and st.st_uid in (0, 65534) and bool(st.st_mode & _stat.S_ISVTX):
-                        continue
-                    if st.st_uid not in (0, uid) or (_stat.S_IMODE(st.st_mode) & 0o022):
-                        return False
-                return True
-
-            self._stack.enter_context(
-                mock.patch.object(t2c_preflight, "_check_ancestors_trusted", side_effect=_userns_ancestors_trusted)
-            )
 
         work_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         os.chmod(work_dir, 0o700)
@@ -2003,13 +1979,6 @@ class RemoteSessionTests(unittest.TestCase):
         exe = inst_root / "claude"
         exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
         exe.chmod(0o700)
-        stage0 = cfg_root / "claude-stage0.toml"
-        if authorized and remote_authorized:
-            stage0.write_text("authorized = true\nremote_authorized = true\n", encoding="ascii")
-            stage0.chmod(0o600)
-        elif authorized:
-            stage0.write_text("authorized = true\n", encoding="ascii")
-            stage0.chmod(0o600)
         store = OrdinaryHoldStore(state_root / "holds", "claude", require_scope_key=True, sandbox_root=sbox_root)
         skey = store.load_or_create_scope_key()
         digest = t2c_pin.compute_tree_digest(inst_root)
@@ -2041,7 +2010,7 @@ class RemoteSessionTests(unittest.TestCase):
         )
         return ad, snaps, store
 
-    def test_rc2_offline_first_stage0_disclosure_lock_order_and_prepared_grant_refusal(self):
+    def test_rc2_offline_first_live_route_disclosure_lock_order_and_prepared_grant_refusal(self):
         from oc_claude import t2c_session_adapter
         from oc_providers.contracts import ProviderIntegrityError
         from oc_providers.ordinary_holds import OrdinaryHoldRecord
@@ -2053,65 +2022,11 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertEqual(default_ads["claude"]._placement, "remote")
         self.assertFalse(default_ads["claude"]._allow_closed_live_route_for_testing)
 
-        # 1b. With LIVE_ROUTE_OPEN = False, even BOTH `authorized = true` and `remote_authorized = true`
-        #     + a ready Claude profile MUST omit Claude quietly on unfiltered `--remote` (0 disclosure, 0 DNS/SSH)
-        #     and refuse `--remote --provider claude/work` offline (0 DNS/SSH)!
+        # 1b. With LIVE_ROUTE_OPEN = False, a ready Claude profile MUST omit Claude quietly on unfiltered `--remote`
+        #     (0 disclosure, 0 DNS/SSH) and refuse `--remote --provider claude[/work]` offline (0 DNS/SSH)!
         ad_prod_closed, _, _ = self._make_real_claude_adapter(
             work_dir=self.root / "live-closed-remote",
-            authorized=True,
-            remote_authorized=True,
             allow_closed_live_route_for_testing=False,
-        )
-        oa_closed = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
-        cfg_closed = ProviderConfig(
-            instances=(
-                ProviderInstanceSpec(kind="openai", label="main", enabled=True, auth_mode="subscription"),
-                ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription"),
-            ),
-            launch=LaunchDefaults(mini=False),
-            provider_defaults={},
-        )
-        term_closed = _FakeTerminal()
-        active_closed = sess_mod._resolve_remote_adapters({"openai": oa_closed, "claude": ad_prod_closed})
-        plan_closed, _, _, _, routes_closed = sess_mod._plan_remote_slots(
-            intent=RemoteLaunchIntent(None, "dev1", "launch"),
-            instance="dev1",
-            config_dir=self.cfg_dir,
-            adapters=active_closed,
-            provider_config=cfg_closed,
-            terminal=term_closed,
-        )
-        self.assertEqual([i.spec.scoped_id for i in plan_closed.admitted], ["openai--main"])
-        self.assertIsNone(routes_closed)
-        self.assertFalse(any("Remote Claude custody disclosure" in line for line in term_closed.messages))
-        closed_dns = [0]
-        closed_errs: list[str] = []
-        rc_closed = run_remote_session(
-            RemoteLaunchIntent(None, "dev1", "launch", provider_filter="claude/work"),
-            script_dir=self.root,
-            config_dir=self.cfg_dir,
-            state_dir=self.state_dir,
-            sandbox_root=self.sb_dir,
-            home=self.home,
-            err_write=closed_errs.append,
-            adapters={"openai": oa_closed, "claude": ad_prod_closed},
-            provider_config=cfg_closed,
-            terminal=_FakeTerminal(),
-            deps=sess_mod.RemoteSessionDeps(
-                ip_resolver=lambda _h: (closed_dns.__setitem__(0, closed_dns[0] + 1), "10.0.0.1")[1],
-                ssh_keygen_bin=str(self.fake_keygen),
-                ssh_add_bin=str(self.fake_ssh_add),
-            ),
-        )
-        self.assertEqual(rc_closed, 1)
-        self.assertEqual(closed_dns[0], 0)
-        self.assertTrue(closed_errs)
-
-        # 2. Local-only Stage 0 (`authorized = true`, no `remote_authorized`):
-        #    - `--provider claude` / `claude/work` refused OFFLINE (0 DNS/SSH/Keeper/Podman)
-        #    - Unfiltered `--remote` silently omits Claude (0 skip notice, admits OpenAI only)
-        ad_local_only, _, _ = self._make_real_claude_adapter(
-            work_dir=self.root / "stage0-local", authorized=True, remote_authorized=False,
         )
         oa = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
         cfg_both = ProviderConfig(
@@ -2122,18 +2037,32 @@ class RemoteSessionTests(unittest.TestCase):
             launch=LaunchDefaults(mini=False),
             provider_defaults={},
         )
+        term_closed = _FakeTerminal()
+        active_closed = sess_mod._resolve_remote_adapters({"openai": oa, "claude": ad_prod_closed})
+        plan_closed, _, _, _, routes_closed = sess_mod._plan_remote_slots(
+            intent=RemoteLaunchIntent(None, "dev1", "launch"),
+            instance="dev1",
+            config_dir=self.cfg_dir,
+            adapters=active_closed,
+            provider_config=cfg_both,
+            terminal=term_closed,
+        )
+        self.assertEqual([i.spec.scoped_id for i in plan_closed.admitted], ["openai--main"])
+        self.assertIsNone(routes_closed)
+        self.assertFalse(any("Remote Claude custody disclosure" in line for line in term_closed.messages))
+        self.assertFalse(any("not available in a remote sandbox" in line for line in term_closed.messages))
         dns_hits = [0]
         for filt in ("claude", "claude/work"):
-            errs: list[str] = []
-            rc = run_remote_session(
+            closed_errs: list[str] = []
+            rc_closed = run_remote_session(
                 RemoteLaunchIntent(None, "dev1", "launch", provider_filter=filt),
                 script_dir=self.root,
                 config_dir=self.cfg_dir,
                 state_dir=self.state_dir,
                 sandbox_root=self.sb_dir,
                 home=self.home,
-                err_write=errs.append,
-                adapters={"openai": oa, "claude": ad_local_only},
+                err_write=closed_errs.append,
+                adapters={"openai": oa, "claude": ad_prod_closed},
                 provider_config=cfg_both,
                 terminal=_FakeTerminal(),
                 deps=sess_mod.RemoteSessionDeps(
@@ -2142,29 +2071,13 @@ class RemoteSessionTests(unittest.TestCase):
                     ssh_add_bin=str(self.fake_ssh_add),
                 ),
             )
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc_closed, 1)
             self.assertEqual(dns_hits[0], 0)
-            self.assertTrue(errs)
+            self.assertTrue(closed_errs)
 
-        # Unfiltered with local-only Stage 0 omits Claude silently and emits NO disclosure
-        term_unfilt = _FakeTerminal()
-        active_lo = sess_mod._resolve_remote_adapters({"openai": oa, "claude": ad_local_only})
-        plan_lo, _, _, _, routes_lo = sess_mod._plan_remote_slots(
-            intent=RemoteLaunchIntent(None, "dev1", "launch"),
-            instance="dev1",
-            config_dir=self.cfg_dir,
-            adapters=active_lo,
-            provider_config=cfg_both,
-            terminal=term_unfilt,
-        )
-        self.assertEqual([i.spec.scoped_id for i in plan_lo.admitted], ["openai--main"])
-        self.assertIsNone(routes_lo)
-        self.assertFalse(any("Remote Claude custody disclosure" in line for line in term_unfilt.messages))
-        self.assertFalse(any("not available in a remote sandbox" in line for line in term_unfilt.messages))
-
-        # 3. HELD Claude profile surfaces `oc-sandbox claude recover-hold work` OFFLINE (0 DNS/SSH)
+        # 2. HELD Claude profile surfaces `oc-sandbox claude recover-hold work` OFFLINE (0 DNS/SSH)
         ad_held, snaps_held, store_held = self._make_real_claude_adapter(
-            work_dir=self.root / "stage0-held", authorized=True, remote_authorized=True,
+            work_dir=self.root / "remote-held",
         )
         store_held.settle_pending_send(
             snaps_held["work"].account_hold_key,
@@ -2216,7 +2129,7 @@ class RemoteSessionTests(unittest.TestCase):
 
         # 4. --provider openai with READY Claude emits NO disclosure & mounts zero Claude paths
         ad_ready, _, _ = self._make_real_claude_adapter(
-            work_dir=self.root / "stage0-ready", authorized=True, remote_authorized=True,
+            work_dir=self.root / "remote-ready",
         )
         term_oa = _FakeTerminal()
         active_ready = sess_mod._resolve_remote_adapters({"openai": oa, "claude": ad_ready})

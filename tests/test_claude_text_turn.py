@@ -2527,116 +2527,6 @@ class TestClaudeT2cAccounting(unittest.TestCase):
 
 
 class TestClaudeT2cPreflight(unittest.TestCase):
-    def test_stage0_authorization_gate_strict_and_zero_probes(self):
-        from oc_claude import t2c_preflight as pre
-
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            cfg = base / "cfg"
-            sbox = base / "opencode-sandbox"
-            cfg.mkdir(mode=0o700)
-            sbox.mkdir(mode=0o700)
-
-            # Absent -> False, stage0_absent
-            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox), pre.Stage0Status(False, "stage0_absent"))
-            self.assertEqual(pre.check_stage0_authorization(base / "nonexistent", sandbox_root=sbox).reason, "stage0_absent")
-            self.assertEqual(pre.check_stage0_authorization(Path("relative"), sandbox_root=sbox).reason, "invalid_stage0_root")
-            self.assertEqual(pre.check_stage0_authorization(sbox / "cfg", sandbox_root=sbox).reason, "stage0_inside_sandbox")
-
-            f = cfg / pre.STAGE0_FILENAME
-            f.write_text("authorized = true\n", encoding="ascii")
-            f.chmod(0o600)
-            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox), pre.Stage0Status(True, "stage0_authorized"))
-
-            # Wrong mode (0o644) -> refused
-            f.chmod(0o644)
-            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, "stage0_insecure_mode")
-            f.chmod(0o600)
-
-            # Extra key / false / invalid TOML / oversized -> refused
-            for bad_txt, exp_reason in (
-                ("authorized = false\n", "stage0_not_authorized"),
-                ("authorized = true\nextra = 1\n", "stage0_not_authorized"),
-                ("not valid = [toml", "stage0_invalid_toml"),
-                ("x = '" + "a" * (pre.MAX_STAGE0_FILE_BYTES + 10) + "'\n", "stage0_untrusted_file"),
-            ):
-                f.write_text(bad_txt, encoding="ascii")
-                self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, exp_reason)
-
-            # Symlinked config_root & world-writable ancestor directory MUST be refused
-            cfg_link = base / "cfg_link"
-            os.symlink(cfg, cfg_link)
-            self.assertEqual(pre.check_stage0_authorization(cfg_link, sandbox_root=sbox).reason, "stage0_untrusted_parent")
-            cfg_link.unlink()
-            ww_parent = base / "ww_parent"
-            ww_parent.mkdir(mode=0o777)
-            ww_parent.chmod(0o777)
-            ww_cfg = ww_parent / "oc-sandbox"
-            ww_cfg.mkdir(mode=0o700)
-            ww_f = ww_cfg / pre.STAGE0_FILENAME
-            ww_f.write_text("authorized = true\n", encoding="ascii")
-            ww_f.chmod(0o600)
-            self.assertEqual(pre.check_stage0_authorization(ww_cfg, sandbox_root=sbox).reason, "stage0_untrusted_parent")
-            self.assertFalse(pre._check_ancestors_trusted(base / "nonexistent_anc", uid=os.getuid()))
-            not_dir_anc = base / "file_anc"
-            not_dir_anc.write_text("x", encoding="ascii")
-            self.assertFalse(pre._check_ancestors_trusted(not_dir_anc, uid=os.getuid()))
-
-            # Symlink & unreadable parent & group-writable parent -> refused
-            f.unlink()
-            os.symlink("/etc/passwd", f)
-            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, "stage0_untrusted_file")
-            f.unlink()
-            cfg.chmod(0o775)
-            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, "stage0_untrusted_parent")
-            cfg.chmod(0o700)
-            file_as_dir = base / "not_a_dir"
-            file_as_dir.write_text("x", encoding="ascii")
-            self.assertEqual(pre.check_stage0_authorization(file_as_dir, sandbox_root=sbox).reason, "stage0_untrusted_parent")
-            # Cover file growing between fstat and read
-            f.write_text("authorized = true\n", encoding="ascii")
-            f.chmod(0o600)
-            with patch.object(pre.os, "read", return_value=b"x" * (pre.MAX_STAGE0_FILE_BYTES + 1)):
-                self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox).reason, "stage0_file_too_large")
-
-            # Type annotations on Stage 0 helpers must resolve eagerly (Python 3.12 compatibility)
-            import typing as _typing
-            self.assertIn("parsed", _typing.get_type_hints(pre._validate_stage0_parsed))
-
-            # Remote Stage 0 placement requires BOTH authorized = true AND remote_authorized = true
-            self.assertEqual(
-                pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="bogus").reason,
-                "invalid_stage0_placement",
-            )
-            f.write_text("authorized = true\n", encoding="ascii")
-            f.chmod(0o600)
-            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="sandbox").reason, "stage0_authorized")
-            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="remote").reason, "stage0_remote_not_authorized")
-
-            f.write_text("authorized = true\nremote_authorized = false\n", encoding="ascii")
-            f.chmod(0o600)
-            self.assertTrue(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="sandbox").authorized)
-            self.assertEqual(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="remote").reason, "stage0_remote_not_authorized")
-
-            f.write_text("authorized = true\nremote_authorized = true\n", encoding="ascii")
-            f.chmod(0o600)
-            self.assertTrue(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="sandbox").authorized)
-            st_rem = pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="remote")
-            self.assertTrue(st_rem.authorized)
-            self.assertEqual(st_rem.reason, "stage0_remote_authorized")
-
-            # Unknown keys and non-bool values refused for both placements
-            for bad_toml in (
-                "authorized = true\nremote_authorized = true\nextra = true\n",
-                "authorized = true\nremote_authorized = 1\n",
-                "authorized = 1\nremote_authorized = true\n",
-                "remote_authorized = true\n",
-            ):
-                f.write_text(bad_toml, encoding="ascii")
-                f.chmod(0o600)
-                self.assertFalse(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="sandbox").authorized)
-                self.assertFalse(pre.check_stage0_authorization(cfg, sandbox_root=sbox, placement="remote").authorized)
-
     def test_l3_competing_credential_scanner_fifo_safe_and_complete(self):
         from oc_claude import t2c_preflight as pre
 
@@ -2768,6 +2658,38 @@ class TestClaudeT2cPreflight(unittest.TestCase):
             self.assertIn("malformed_cred_candidate:claude_settings_json", findings2)
             self.assertIn("malformed_cred_candidate:opencode_auth_json", findings2)
             (home / ".claude" / ".credentials.json").unlink()
+
+            # Symlinked candidate file, growing file (> max_bytes during read), and explicit-dir parent edge cases
+            os.symlink("/etc/passwd", home / ".claude" / ".credentials.json")
+            self.assertIn("untrusted_cred_candidate:claude_credentials_json", pre.scan_competing_credentials(home_dir=home))
+            (home / ".claude" / ".credentials.json").unlink()
+
+            clean_home = Path(tmp) / "clean_home"
+            (clean_home / ".claude").mkdir(parents=True, mode=0o700)
+            (clean_home / ".claude" / "settings.json").write_text("{}", encoding="ascii")
+            with patch.object(pre.os, "read", return_value=b"x" * (pre.MAX_CRED_CANDIDATE_BYTES + 1)):
+                self.assertIn(
+                    "untrusted_cred_candidate:claude_settings_json",
+                    pre.scan_competing_credentials(home_dir=clean_home),
+                )
+            not_a_dir = Path(tmp) / "not_a_dir"
+            not_a_dir.write_text("x", encoding="ascii")
+            self.assertEqual(
+                pre.scan_competing_credentials(home_dir=clean_home, extra_claude_config_dirs=(Path(tmp) / "missing_extra",)),
+                (),
+            )
+            self.assertIn(
+                "untrusted_cred_candidate:extra_claude_config_0_credentials_json",
+                pre.scan_competing_credentials(home_dir=clean_home, extra_claude_config_dirs=(not_a_dir,)),
+            )
+            self.assertIn(
+                "untrusted_cred_candidate:extra_claude_config_0_credentials_json",
+                pre.scan_competing_credentials(
+                    home_dir=clean_home,
+                    extra_claude_config_dirs=(extra_dir,),
+                    expected_uid=os.getuid() + 1,
+                ),
+            )
 
     def test_l3_scanner_rejects_duplicate_json_keys_non_finite_and_scans_cwd_ancestors(self):
         from oc_claude import t2c_preflight as pre

@@ -2855,7 +2855,7 @@ chmod 755 "$stage0_broken/oc-sandbox"
 printf 'raise RuntimeError("boom")\n' > "$stage0_broken/oc_claude/live_route.py"
 remote_broken=$(HOME=$stage0_home XDG_CONFIG_HOME=$stage0_home/.config XDG_DATA_HOME=$stage0_home/.local/share PATH=$T/bin:/usr/bin:/bin \
   "$stage0_broken/oc-sandbox" --remote --provider claude/work 2>&1 || true)
-check "--remote distinguishes broken live-route check from closed refusal" bash -c 'grep -q "authorization check failed" <<<"$1" && ! grep -q "Claude is not available yet" <<<"$1" && ! grep -q "RuntimeError" <<<"$1"' _ "$remote_broken"
+check "--remote distinguishes broken live-route check from closed refusal" bash -c 'grep -q "availability check failed" <<<"$1" && ! grep -q "Claude is not available yet" <<<"$1" && ! grep -q "RuntimeError" <<<"$1"' _ "$remote_broken"
 check "run_remote_mode uses env -i without forwarding XDG_RUNTIME_DIR or DBUS_SESSION_BUS_ADDRESS" bash -c '
   body=$(sed -n "/^run_remote_mode()/,/^}\$/p" "$1")
   grep -q "/usr/bin/env -i " <<<"$body" && ! grep -qE "XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS" <<<"$body"

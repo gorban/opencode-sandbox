@@ -532,30 +532,18 @@ if [[ -n $PROVIDER ]]; then
   case $provider_kind in
     openai|google) ;;
     claude)
-      stage0_placement=sandbox
-      (( REMOTE )) && stage0_placement=remote
-      stage0_rc=0
+      claude_route_rc=0
       /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
         /usr/bin/python3 -IB -c '
-import pathlib, sys
+import sys
 sys.path.insert(0, sys.argv[1])
 from oc_claude.live_route import is_live_route_open
-if not is_live_route_open():
-    raise SystemExit(3)
-from oc_claude.t2c_preflight import check_stage0_authorization
-res = check_stage0_authorization(
-    pathlib.Path(sys.argv[2]),
-    sandbox_root=pathlib.Path(sys.argv[3]),
-    placement=sys.argv[4],
-)
-raise SystemExit(0 if res.authorized else 2)
-' "$SCRIPT_DIR" "$CONF_DIR" "$SB" "$stage0_placement" 2>/dev/null || stage0_rc=$?
-      if (( stage0_rc == 3 )); then
+raise SystemExit(0 if is_live_route_open() else 3)
+' "$SCRIPT_DIR" 2>/dev/null || claude_route_rc=$?
+      if (( claude_route_rc == 3 )); then
         die "Claude is not available yet: sign-in and required protections are still missing."
-      elif (( stage0_rc == 2 )); then
-        die "--provider $PROVIDER is not yet qualified for sandbox launch"
-      elif (( stage0_rc != 0 )); then
-        die "--provider $PROVIDER authorization check failed"
+      elif (( claude_route_rc != 0 )); then
+        die "--provider $PROVIDER availability check failed"
       fi
       ;;
     *) die "unsupported provider '$PROVIDER' (supported: openai, google)" ;;

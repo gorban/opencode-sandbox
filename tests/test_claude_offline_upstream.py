@@ -1034,28 +1034,15 @@ class TestClaudeT2cEgressAndTextOnlyMedia(unittest.TestCase):
         self.assertIsNone(h2.consume_step_usage())
 
 
-    def test_t2c_relay_disable_core_dumps_refusals_and_sticky_tmp_preflight(self):
-        import ctypes, resource, stat
-        from oc_claude import t2c_preflight, t2c_relay
+    def test_t2c_relay_disable_core_dumps_refusals(self):
+        import ctypes, resource
+        from oc_claude import t2c_relay
 
         with patch.object(resource, "setrlimit"), patch.object(resource, "getrlimit", return_value=(1, 1)):
             self.assertEqual(t2c_relay.main(["t2c_relay.py"]), 2)
         fake_libc = type("L", (), {"prctl": staticmethod(lambda *_a: -1)})()
         with patch.object(resource, "setrlimit"), patch.object(resource, "getrlimit", return_value=(0, 0)), patch.object(ctypes, "CDLL", return_value=fake_libc):
             self.assertEqual(t2c_relay.main(["t2c_relay.py"]), 2)
-        sticky_stat = os.stat_result((stat.S_IFDIR | stat.S_ISVTX | 0o777, 1, 1, 2, 0, 0, 0, 0, 0, 0))
-        root_stat = os.stat_result((stat.S_IFDIR | 0o755, 2, 1, 2, 0, 0, 0, 0, 0, 0))
-        real_stat = Path.stat
-
-        def _fake_stat(self_p, *a, **k):
-            if self_p == t2c_preflight._STICKY_TMP:
-                return sticky_stat
-            if self_p in (Path("/"), t2c_preflight._STICKY_TMP / "sub"):
-                return root_stat
-            return real_stat(self_p, *a, **k)
-
-        with patch.object(Path, "stat", _fake_stat):
-            self.assertTrue(t2c_preflight._check_ancestors_trusted(t2c_preflight._STICKY_TMP / "sub", uid=0))
 
 if __name__ == "__main__":
     unittest.main()
@@ -1738,12 +1725,26 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             )
             self.assertEqual(json.loads(env_i_probe.stdout), expected_bus_env)
 
-            # Stage 0 absent -> unqualified, zero probes!
+            # Closed live route -> unqualified, zero probes!
             probed = [False]
             def _load():
                 probed[0] = True
                 return {"work": snap}
             stub_runner = lambda **kw: None
+            ad_closed = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
+                profile_loader=_load, runner_factory=stub_runner,
+            )
+            self.assertFalse(ad_closed.is_qualified("api_key", "sandbox"))
+            self.assertFalse(ad_closed.is_qualified("subscription", "sandbox"))
+            self.assertIsNone(ad_closed.active_label())
+            self.assertEqual(ad_closed.selection_state().state, SelectionState.UNSET)
+            self.assertEqual(ad_closed.discover_instances(), ())
+            spec_work = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on")
+            self.assertEqual(ad_closed.preflight_instance(spec_work).readiness, ReadinessState.UNQUALIFIED)
+            self.assertFalse(probed[0])
+
+            # Offline test opt-in exercises qualified discovery & preflight
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=_load, runner_factory=stub_runner,
@@ -1756,19 +1757,11 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 allow_closed_live_route_for_testing=True,
             )
             self.assertFalse(ad.is_qualified("api_key", "sandbox"))
-            self.assertFalse(ad.is_qualified("subscription", "sandbox"))
-            self.assertIsNone(ad.active_label())
-            self.assertEqual(ad.selection_state().state, SelectionState.UNSET)
-            self.assertEqual(ad.discover_instances(), ())
-            spec_work = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on")
-            self.assertEqual(ad.preflight_instance(spec_work).readiness, ReadinessState.UNQUALIFIED)
-            self.assertFalse(probed[0])
-
-            # Enable Stage 0
-            s0 = cfg_root / "claude-stage0.toml"
-            s0.write_text("authorized = true\n", encoding="ascii")
-            s0.chmod(0o600)
             self.assertTrue(ad.is_qualified("subscription", "sandbox"))
+            self.assertEqual(
+                ad.preflight_instance(ProviderInstanceSpec(kind="claude", label="work", enabled=False, auth_mode="subscription")).readiness,
+                ReadinessState.UNQUALIFIED,
+            )
             self.assertEqual(ad.active_label(), "work")
             self.assertEqual(ad.selection_state().state, SelectionState.SELECTED)
             self.assertEqual(len(ad.discover_instances()), 1)
@@ -1808,7 +1801,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             (op_claude / ".credentials.json").write_text("{}", encoding="ascii")
             (home_dir / ".claude.json").write_text("{}", encoding="ascii")
             self.assertEqual(ad.preflight_instance(spec_work).readiness, ReadinessState.READY)
-            # With the egress bridge attached as default runner, preflight is READY once Stage 0 is enabled
+            # With the egress bridge attached as default runner, preflight is READY when the test opt-in is set
             pf_bridged = ad_no_bridge.preflight_instance(spec_work)
             self.assertEqual(pf_bridged.readiness, ReadinessState.READY)
 
@@ -2027,6 +2020,13 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 slot_ports={"openai--o": 8401, "claude--p": 8402, "claude--work": 8403},
                 slot_tokens={"openai--o": "t0", "claude--p": "t1", "claude--work": "t2"},
             )
+            bad_mount_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                with patch.object(t2c_session_adapter.os, "geteuid", return_value=os.geteuid() + 1):
+                    with self.assertRaisesRegex(ValueError, "unsafe Claude mount directory owner"):
+                        t2c_session_adapter._open_private_dir_fd(bad_mount_fd, "stage_mounts2", mode=0o700)
+            finally:
+                os.close(bad_mount_fd)
 
             ad_noscan = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
@@ -3243,8 +3243,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             inst = root / f"inst-{secrets.token_hex(8)}"
             for p in (cfg_dir, sbox, state_dir, state_dir / "holds", slot_root, inst):
                 p.mkdir(mode=0o700)
-            (cfg_dir / "claude-stage0.toml").write_text("authorized = true\n", encoding="ascii")
-            (cfg_dir / "claude-stage0.toml").chmod(0o600)
             # Fake claude child: handles initialize, streams 5-char split of ws_tok, pauses 0.25 s while pending, then sends content_block_stop!
             fake_claude = inst / "claude"
             fake_claude.write_text(
@@ -3590,9 +3588,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             home_dir = base / "home"
             for d in (cfg_root, sbox_root, state_root, home_dir):
                 d.mkdir(mode=0o700)
-            s0 = cfg_root / "claude-stage0.toml"
-            s0.write_text("authorized = true\n", encoding="ascii")
-            s0.chmod(0o600)
             holds_root = state_root / "holds"
             holds_root.mkdir(mode=0o700)
             hold_store = OrdinaryHoldStore(holds_root, "claude", require_scope_key=True, sandbox_root=sbox_root)
@@ -3705,42 +3700,6 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             held_after = hold_store.inspect_account(ak)
             self.assertTrue(held_after.held)
             self.assertEqual(held_after.reason, "ambiguous_send_hold")
-
-    def test_stage0_is_inside_matches_bind_mounted_sandbox_by_dev_and_ino(self):
-        """Bind-mounted home spellings (/home vs /var/home in devbox) must be refused by (st_dev, st_ino)."""
-        from oc_claude import t2c_preflight
-
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td).resolve()
-            real_sbox = base / "var_home" / "u" / "opencode-sandbox"
-            alias_sbox = base / "home" / "u" / "opencode-sandbox"
-            alias_cfg = alias_sbox / "cfg"
-            outside_cfg = base / "home" / "u" / "outside"
-            real_sbox.mkdir(parents=True, mode=0o700)
-            alias_cfg.mkdir(parents=True, mode=0o700)
-            outside_cfg.mkdir(parents=True, mode=0o700)
-            f = alias_cfg / t2c_preflight.STAGE0_FILENAME
-            f.write_text("authorized = true\n", encoding="ascii")
-            f.chmod(0o600)
-
-            real_os_stat = os.stat
-            sbox_st = real_os_stat(real_sbox)
-
-            def _bind_mount_stat(p, *args, **kwargs):
-                if Path(p) == alias_sbox:
-                    return sbox_st
-                return real_os_stat(p, *args, **kwargs)
-
-            with unittest.mock.patch.object(t2c_preflight.os, "stat", side_effect=_bind_mount_stat):
-                res = t2c_preflight.check_stage0_authorization(alias_cfg, sandbox_root=real_sbox)
-                self.assertFalse(res.authorized)
-                self.assertEqual(res.reason, "stage0_inside_sandbox")
-                # Non-existent leaf under bind-mounted sandbox is still caught via parent ancestor match
-                self.assertTrue(t2c_preflight._is_inside(alias_sbox / "missing" / "leaf", real_sbox))
-                # Path genuinely outside the sandbox is NOT inside
-                self.assertFalse(t2c_preflight._is_inside(outside_cfg, real_sbox))
-            # Missing sandbox_root returns False without raising
-            self.assertFalse(t2c_preflight._is_inside(outside_cfg, base / "no-such-sandbox"))
 
     def test_holder_private_paths_catches_linked_and_bind_mounted_home_spellings(self):
         """HolderPrivatePaths must scrub and tripwire both spellings of a linked or bind-mounted host home."""

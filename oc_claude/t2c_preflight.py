@@ -1,58 +1,22 @@
-"""Stage 0 host-trusted gate and L3 hop-by-hop O_NOFOLLOW competing-credential scanner for Claude T2c."""
+"""L3 hop-by-hop O_NOFOLLOW competing-credential scanner for Claude T2c."""
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 import os
 from pathlib import Path
 import stat
-import tomllib
 
 from .t2c_launch import _strict_parse_settings_json
 from .t2c_protocol import MAX_JSON_DEPTH
 
 
-STAGE0_FILENAME = "claude-stage0.toml"
-_STAGE0_ALLOWED_KEYS = frozenset({"authorized", "remote_authorized"})
-_STAGE0_PLACEMENTS = frozenset({"sandbox", "remote"})
-MAX_STAGE0_FILE_BYTES = 4 * 1024
 MAX_CRED_CANDIDATE_BYTES = 1 * 1024 * 1024
 _READ_CHUNK = 65_536
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_STICKY_TMP = Path("/", "tmp")
 _COMPETING_SETTINGS_TOP_KEYS = ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper")
 _COMPETING_SETTINGS_ENV_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_OAUTH_", "CLAUDE_CODE_USE_")
 _COMPETING_PROVIDER_NAMES = frozenset({"anthropic", "claude-agent", "claude-code"})
 _COMPETING_OPTION_KEYS = ("apiKey", "api_key", "authToken", "token", "oauthToken", "headers")
-
-
-@dataclass(frozen=True, slots=True)
-class Stage0Status:
-    """Result of checking the single host-trusted Stage 0 authorization file."""
-
-    authorized: bool
-    reason: str
-
-
-def _is_inside(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
-        pass
-    try:
-        parent_st = os.stat(parent)
-    except OSError:
-        return False
-    target_id = (parent_st.st_dev, parent_st.st_ino)
-    for ancestor in (path, *path.parents):
-        try:
-            anc_st = os.stat(ancestor)
-        except OSError:
-            continue
-        if (anc_st.st_dev, anc_st.st_ino) == target_id:
-            return True
-    return False
 
 
 def _read_bounded_fd(fd: int, max_bytes: int) -> tuple[bytes | None, str]:
@@ -68,23 +32,8 @@ def _read_bounded_fd(fd: int, max_bytes: int) -> tuple[bytes | None, str]:
         chunks.append(chunk)
 
 
-def _check_ancestors_trusted(resolved_dir: Path, *, uid: int) -> bool:
-    for ancestor in (resolved_dir, *resolved_dir.parents):
-        try:
-            st = ancestor.stat()
-        except OSError:
-            return False
-        if not stat.S_ISDIR(st.st_mode):
-            return False
-        if ancestor == _STICKY_TMP and st.st_uid in (0, 65534) and bool(st.st_mode & stat.S_ISVTX):
-            continue
-        if st.st_uid not in (0, uid) or (stat.S_IMODE(st.st_mode) & 0o022):
-            return False
-    return True
-
-
 def _open_file_under_dir_fd(
-    dir_fd: int, name: str, *, uid: int, max_bytes: int, require_0600: bool,
+    dir_fd: int, name: str, *, uid: int, max_bytes: int,
 ) -> tuple[bytes | None, str]:
     try:
         fd = os.open(name, _OPEN_FILE, dir_fd=dir_fd)
@@ -96,8 +45,6 @@ def _open_file_under_dir_fd(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > max_bytes:
             return None, "untrusted_file"
-        if require_0600 and (stat.S_IMODE(st.st_mode) & 0o077):
-            return None, "insecure_mode"
         return _read_bounded_fd(fd, max_bytes)
     finally:
         os.close(fd)
@@ -124,7 +71,7 @@ def _open_rel_dir_nofollow(anchor_fd: int, rel_parts: Sequence[str], *, uid: int
 
 
 def _open_regular_nofollow(
-    parent_dir: Path, name: str, *, uid: int, max_bytes: int, require_0600: bool,
+    parent_dir: Path, name: str, *, uid: int, max_bytes: int,
 ) -> tuple[bytes | None, str]:
     """FIFO-safe, symlink-safe bounded file reader for a direct trusted parent directory."""
     try:
@@ -135,59 +82,11 @@ def _open_regular_nofollow(
         return None, "untrusted_parent"
     try:
         dir_st = os.fstat(dir_fd)
-        if dir_st.st_uid != uid or (require_0600 and (stat.S_IMODE(dir_st.st_mode) & 0o022)):
+        if dir_st.st_uid != uid:
             return None, "untrusted_parent"
-        return _open_file_under_dir_fd(dir_fd, name, uid=uid, max_bytes=max_bytes, require_0600=require_0600)
+        return _open_file_under_dir_fd(dir_fd, name, uid=uid, max_bytes=max_bytes)
     finally:
         os.close(dir_fd)
-
-
-def _validate_stage0_parsed(parsed: Mapping[str, object], *, placement: str) -> Stage0Status:
-    if (
-        not parsed
-        or not set(parsed).issubset(_STAGE0_ALLOWED_KEYS)
-        or any(type(v) is not bool for v in parsed.values())
-        or parsed.get("authorized") is not True
-    ):
-        return Stage0Status(False, "stage0_not_authorized")
-    if placement == "remote":
-        if parsed.get("remote_authorized") is not True:
-            return Stage0Status(False, "stage0_remote_not_authorized")
-        return Stage0Status(True, "stage0_remote_authorized")
-    return Stage0Status(True, "stage0_authorized")
-
-
-def check_stage0_authorization(
-    config_root: Path,
-    *,
-    sandbox_root: Path,
-    expected_uid: int | None = None,
-    placement: str = "sandbox",
-) -> Stage0Status:
-    """Check ~/.config/oc-sandbox/claude-stage0.toml with zero extra host probes when absent."""
-    uid = os.getuid() if expected_uid is None else expected_uid
-    if placement not in _STAGE0_PLACEMENTS:
-        return Stage0Status(False, "invalid_stage0_placement")
-    if not isinstance(config_root, Path) or not config_root.is_absolute() or not isinstance(sandbox_root, Path) or not sandbox_root.is_absolute():
-        return Stage0Status(False, "invalid_stage0_root")
-    if config_root.is_symlink():
-        return Stage0Status(False, "stage0_untrusted_parent")
-    resolved_cfg = config_root.resolve(strict=False)
-    resolved_sbox = sandbox_root.resolve(strict=False)
-    if _is_inside(resolved_cfg, resolved_sbox):
-        return Stage0Status(False, "stage0_inside_sandbox")
-    raw, status = _open_regular_nofollow(
-        config_root, STAGE0_FILENAME, uid=uid, max_bytes=MAX_STAGE0_FILE_BYTES, require_0600=True,
-    )
-    if raw is None:
-        return Stage0Status(False, "stage0_absent" if status == "missing" else f"stage0_{status}")
-    if not _check_ancestors_trusted(resolved_cfg, uid=uid):
-        return Stage0Status(False, "stage0_untrusted_parent")
-    try:
-        parsed = tomllib.loads(raw.decode("utf-8", errors="strict"))
-    except ValueError:
-        return Stage0Status(False, "stage0_invalid_toml")
-    return _validate_stage0_parsed(parsed, placement=placement)
 
 
 _JSONC_LINE_TERMS = ("\n", "\r", "\u2028", "\u2029")
@@ -318,7 +217,7 @@ def _inspect_rel_candidate(
         return None if status == "missing" else f"untrusted_cred_candidate:{label}"
     try:
         raw, fstatus = _open_file_under_dir_fd(
-            dir_fd, filename, uid=uid, max_bytes=MAX_CRED_CANDIDATE_BYTES, require_0600=False,
+            dir_fd, filename, uid=uid, max_bytes=MAX_CRED_CANDIDATE_BYTES,
         )
     finally:
         os.close(dir_fd)
@@ -352,7 +251,7 @@ def _inspect_explicit_dir_candidate(
         if _has_user_symlink_component(parent):
             return f"untrusted_cred_candidate:{label}"
         raw, status = _open_regular_nofollow(
-            parent, filename, uid=uid, max_bytes=MAX_CRED_CANDIDATE_BYTES, require_0600=False,
+            parent, filename, uid=uid, max_bytes=MAX_CRED_CANDIDATE_BYTES,
         )
         return _classify_candidate_bytes(raw, status, label=label, predicate=predicate, allow_jsonc=allow_jsonc)
     return _inspect_rel_candidate(home_fd, rel.parts, filename, label=label, uid=uid, predicate=predicate, allow_jsonc=allow_jsonc)

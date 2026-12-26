@@ -39,7 +39,6 @@ from .t2c_pin import (
     compute_tree_digest,
     verify_pinned_installation,
 )
-from .t2c_preflight import check_stage0_authorization
 
 
 APPROVED_CLAUDE_MODELS: tuple[str, ...] = (
@@ -944,12 +943,6 @@ class ClaudeProfileManager:
             raise ClaudeProfileError("claude_live_route_closed", CLAUDE_UNAVAILABLE_MESSAGE)
         if not is_valid_instance_label(label):
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
-        s0 = check_stage0_authorization(self._config_root, sandbox_root=self._sandbox_root)
-        if not s0.authorized:
-            raise ClaudeProfileError(
-                "stage0_unauthorized",
-                "Claude is closed behind Stage 0 authorization; no live sign-in or enrollment is permitted.",
-            )
 
     def connect(
         self,
@@ -960,7 +953,7 @@ class ClaudeProfileManager:
         stream=None,
         allow_closed_live_route_for_testing: bool = False,
     ) -> LoadedProfileRecord:
-        """Enroll or re-verify a Claude label behind Stage 0 using a 3-state journal and immutable bin copy."""
+        """Enroll or re-verify a Claude label using a 3-state journal and immutable bin copy."""
         self._check_connect_preconditions(
             label, allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
         )
@@ -1036,12 +1029,10 @@ class ClaudeProfileManager:
         return f" [HELD: {insp.reason}]", damaged
 
     def status(self, *, stream=None) -> int:
-        """Print redacted status for all Claude labels (works without Stage 0; returns 1 on damaged state)."""
+        """Print redacted status for all Claude labels (works while live route is closed; returns 1 on damaged state)."""
         out = sys.stdout if stream is None else stream
         if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
             out.write(f"{CLAUDE_UNAVAILABLE_MESSAGE}\n")
-        s0 = check_stage0_authorization(self._config_root, sandbox_root=self._sandbox_root)
-        out.write(f"Claude Stage 0 authorization: {'enabled' if s0.authorized else 'closed'}\n")
         records = self.load_records()
         if not records:
             out.write("No Claude profiles registered.\n")
@@ -1093,7 +1084,7 @@ class ClaudeProfileManager:
         confirm_fn: Callable[[str], bool] = _default_attended_prompt,
         stream=None,
     ) -> int:
-        """Two-phase TOCTOU-safe attended hold recovery (works without Stage 0; 0 prompt if unheld)."""
+        """Two-phase TOCTOU-safe attended hold recovery (works while live route is closed; 0 prompt if unheld)."""
         if not is_valid_instance_label(label):
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
         out = sys.stdout if stream is None else stream
@@ -1160,7 +1151,7 @@ class ClaudeProfileManager:
             os.close(ldfd)
 
     def disconnect(self, label: str, *, stream=None) -> int:
-        """Delete credentials first via O_NOFOLLOW (works without Stage 0 and on damaged profiles); keep holds/rolling."""
+        """Delete credentials first via O_NOFOLLOW (works while live route is closed and on damaged profiles); keep holds/rolling."""
         if not is_valid_instance_label(label):
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
         uid = os.getuid()

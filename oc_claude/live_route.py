@@ -16,7 +16,7 @@ CLAUDE_UNAVAILABLE_MESSAGE: str = (
 )
 
 REQUIRED_CLOSED_GAPS_BEFORE_OPEN: tuple[str, ...] = (
-    "Interactive Claude sign-in/enrollment wiring and operator route choice (API key vs subscription).",
+    "Interactive Claude sign-in/enrollment wiring for the host-held subscription route.",
     "Local competing-credential scan wiring: oc_providers/registry.py constructs "
     "ClaudeT2cSessionAdapter() without mounted_homes, so scan_competing_credentials() never runs locally.",
     "Observed OpenCode 2.3.0 Claude Agent launch flags, environment constants, and initial NDJSON "

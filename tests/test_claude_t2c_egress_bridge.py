@@ -1,6 +1,6 @@
 """Offline tests and real-host bwrap/systemd-run TLS proofs for Claude T2c egress bridge.
 
-Strictly offline under Stage 0: uses fake `claude` and fake local TLS 1.3 responders only.
+Strictly offline: uses fake `claude` and fake local TLS 1.3 responders only.
 Zero live Claude logins, zero real credentials, zero external network traffic.
 """
 

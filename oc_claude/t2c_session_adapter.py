@@ -78,7 +78,7 @@ from .t2c_namespace import (
     prepare_t2c_namespace,
 )
 from .t2c_pin import ClaudeBinaryPin, verify_pinned_installation
-from .t2c_preflight import check_stage0_authorization, scan_competing_credentials
+from .t2c_preflight import scan_competing_credentials
 from .t2c_protocol import HolderPrivatePaths, _has_random_path_segment, encode_t2c_line
 from .t2c_relay import MAX_FRAME_BYTES, PROOF_PREFIX, PROOF_SIZE
 from .t2c_shim import MAX_OPEN_PAYLOAD_BYTES
@@ -205,7 +205,7 @@ def authorize_claude_egress_connection(
             allowed = ", ".join(f"{host}:443" for host in sorted(ANTHROPIC_ALLOWED_HOSTS))
             raise ProviderIntegrityError(
                 "claude_egress_host_refused",
-                f"Claude tried to connect to disallowed host '{hostname}'; only {allowed} is permitted under Stage 0.",
+                f"Claude tried to connect to disallowed host '{hostname}'; only {allowed} is permitted.",
             ) from None
         raise ProviderIntegrityError(
             "claude_egress_refused",
@@ -990,12 +990,12 @@ class ClaudeT2cBroker:
 
 
 def _default_claude_profile_loader() -> dict[str, ClaudeProfileSnapshot]:
-    """Offline Stage 0 default loader: zero host filesystem probes unless Stage 0 is enabled."""
+    """Offline default loader: zero host filesystem probes while live Claude is closed."""
     return {}
 
 
 class ClaudeT2cSessionAdapter:
-    """ProviderSessionAdapter for Claude T2c (placement b, tools off/on, Stage 0 gated)."""
+    """ProviderSessionAdapter for Claude T2c (placement b, tools off/on, closed-route gated)."""
 
     kind: ProviderId = "claude"
     requires_prepared_grant: bool = False
@@ -1076,11 +1076,7 @@ class ClaudeT2cSessionAdapter:
     def is_qualified(self, auth_mode: str, placement: str) -> bool:
         if not is_live_route_open(allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing):
             return False
-        if auth_mode != "subscription" or placement not in ("sandbox", "remote"):
-            return False
-        effective_placement = "remote" if self._placement == "remote" else placement
-        _home, cfg, sbox, _state = self._resolved_roots()
-        return check_stage0_authorization(cfg, sandbox_root=sbox, placement=effective_placement).authorized
+        return auth_mode == "subscription" and placement in ("sandbox", "remote")
 
     def _safe_load_profiles(self) -> dict[str, ClaudeProfileSnapshot]:
         self._store_load_error = ""

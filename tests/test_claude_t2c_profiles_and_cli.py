@@ -1,7 +1,7 @@
 """Offline tests for Claude T2c workstation profiles, key transitions, CLI entry, and oc-sandbox dispatcher.
 
-Strictly offline under Stage 0: fake `claude` installs and scratch `HOME` with stubbed `podman` only.
-Zero live Claude logins, zero real credentials, zero host probes when Stage 0 is absent.
+Strictly offline: fake `claude` installs and scratch `HOME` with stubbed `podman` only.
+Zero live Claude logins, zero real credentials, zero host probes while the live route is closed.
 """
 
 from __future__ import annotations
@@ -46,13 +46,6 @@ def _make_fake_install(root: Path, name: str = "src-install") -> Path:
     return inst
 
 
-def _enable_stage0(cfg_root: Path) -> None:
-    cfg_root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    p = cfg_root / "claude-stage0.toml"
-    p.write_text("authorized = true\n", encoding="ascii")
-    p.chmod(0o600)
-
-
 def _latch_hold(store: OrdinaryHoldStore, account_key: str, reason: str = "overage_hold") -> None:
     op_id = secrets.token_hex(16)
     carried = reason if reason in ("overage_hold", "telemetry_missing_hold") else "ambiguous_send_hold"
@@ -93,20 +86,20 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 allow_closed_live_route_for_testing=True,
             )
 
-            # 1. Stage 0 absent -> connect fails closed with 0 spawns and 0 writes
+            # 1. Closed live route -> connect fails closed with 0 spawns and 0 writes
             called = [0]
             def _auth_shared(_bin, _cfg):
                 called[0] += 1
                 return t2c_profiles.AuthStatusResult(claude_version="2.1.257", entrypoint_relpath="claude", canonical_account_id=None)
 
-            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_s0:
-                mgr.connect("work", install_root=inst, auth_runner=_auth_shared)
-            self.assertEqual(e_s0.exception.code, "stage0_unauthorized")
+            closed_mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+            )
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_closed:
+                closed_mgr.connect("work", install_root=inst, auth_runner=_auth_shared)
+            self.assertEqual(e_closed.exception.code, "claude_live_route_closed")
             self.assertEqual(called[0], 0)
             self.assertFalse(mgr.profiles_root.exists())
-
-            # Enable Stage 0
-            _enable_stage0(cfg)
 
             # 2. Connect in shared_unverified mode -> RO immutable bin copy, providers.toml untouched!
             out_buf = io.StringIO()
@@ -214,7 +207,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertEqual(e_cap.exception.code, "install_tree_too_many_files")
 
     def test_status_recover_hold_toctou_damaged_disconnect_and_adapter_fault_isolation(self):
-        """Stage-0-independent status/recover-hold/disconnect, TOCTOU digest check, refresh.lock & live-slot refusals,
+        """Closed-route status/recover-hold/disconnect, TOCTOU digest check, refresh.lock & live-slot refusals,
         damaged profile disconnect, and per-label NEEDS_VERIFY fault isolation in ClaudeT2cSessionAdapter."""
         with tempfile.TemporaryDirectory(prefix="oc-t2c-") as td:
             base = Path(td)
@@ -225,7 +218,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             state = home / ".local" / "state" / "oc-sandbox" / "claude"
             for d in (home, cfg, sbox):
                 d.mkdir(parents=True, mode=0o700)
-            _enable_stage0(cfg)
             inst = _make_fake_install(base)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
@@ -235,14 +227,18 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             rec_a = mgr.connect("alpha", install_root=inst, auth_runner=auth_sh, stream=io.StringIO())
             rec_b = mgr.connect("beta", install_root=inst, auth_runner=auth_sh, stream=io.StringIO())
 
-            # Remove Stage 0 -> status, recover-hold, and disconnect MUST ALL still work!
-            (cfg / "claude-stage0.toml").unlink()
-
-            # status discloses shared-fallback-key and returns 0 when clean
+            # status discloses shared-fallback-key without any Stage 0 line and returns 0 when clean
             st_buf = io.StringIO()
             self.assertEqual(mgr.status(stream=st_buf), 0)
             self.assertIn("shared-fallback-key", st_buf.getvalue())
-            self.assertIn("closed", st_buf.getvalue())
+            self.assertNotIn("Stage 0", st_buf.getvalue())
+            closed_st = io.StringIO()
+            closed_mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+            )
+            self.assertEqual(closed_mgr.status(stream=closed_st), 0)
+            self.assertIn("Claude is not available yet", closed_st.getvalue())
+            self.assertNotIn("Stage 0", closed_st.getvalue())
 
             # recover-hold with NO active hold -> 0 prompt, exit 0!
             prompted = [0]
@@ -310,7 +306,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertIn("- alpha: ready", st_dmg.getvalue())
 
             # ClaudeT2cSessionAdapter default loader isolates damaged 'beta' -> NEEDS_VERIFY while 'alpha' stays READY!
-            _enable_stage0(cfg)
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
                 allow_closed_live_route_for_testing=True,
@@ -324,7 +319,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertIn("damaged", pf_beta.route_policy)
 
             # Damaged 'beta' disconnect refuses while ANY Claude live slot is active, then succeeds once released!
-            (cfg / "claude-stage0.toml").unlink()
             live2 = store.acquire_live_slot(rec_a.account_hold_key)
             try:
                 with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_dmg_live:
@@ -385,7 +379,8 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 out = io.StringIO()
                 err = io.StringIO()
                 self.assertEqual(cli_entry.run(["local", "status"], stdout=out, stderr=err, manager_factory=lambda: mgr), 0)
-                self.assertIn("closed", out.getvalue())
+                self.assertIn("Claude is not available yet", out.getvalue())
+                self.assertNotIn("Stage 0", out.getvalue())
                 self.assertEqual(cli_entry.run(["badmode", "status"], stdout=out, stderr=err, manager_factory=lambda: mgr), 2)
                 self.assertEqual(cli_entry.run(["local", "bogus"], stdout=out, stderr=err, manager_factory=lambda: mgr), 2)
                 self.assertEqual(
@@ -411,13 +406,14 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 "PATH": f"{stub_bin}:/usr/bin:/bin",
                 "LC_ALL": "C",
             }
-            # 1. `oc-sandbox claude status` works offline without Stage 0 and creates 0 podman calls!
+            # 1. `oc-sandbox claude status` works offline while live route is closed and creates 0 podman calls!
             r_st = subprocess.run(
                 [str(REPO_ROOT / "oc-sandbox"), "claude", "status"],
                 env=env_cli, capture_output=True, text=True, timeout=10.0,
             )
             self.assertEqual(r_st.returncode, 0, r_st.stderr)
-            self.assertIn("Stage 0 authorization: closed", r_st.stdout)
+            self.assertIn("Claude is not available yet: sign-in and required protections are still missing.", r_st.stdout)
+            self.assertNotIn("Stage 0", r_st.stdout)
             self.assertFalse(podman_log.exists())
 
             # 2. `oc-sandbox claude connect work --install-root /tmp/x` fails closed while live route is closed (0 podman calls)
@@ -442,7 +438,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertNotEqual(r_flag.returncode, 0)
 
             # 4. `oc-sandbox --provider claude` & `--provider claude/work` (local & --remote) fail closed on LIVE_ROUTE_OPEN
-            #    FIRST before checking claude-stage0.toml, DNS, SSH, key store, or Podman!
+            #    offline before any DNS, SSH, key store, or Podman call!
             unavail = "Claude is not available yet: sign-in and required protections are still missing."
             for extra_args in ((), ("--remote",)):
                 for prov in ("claude", "claude/work"):
@@ -455,24 +451,8 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     self.assertNotIn("claude connect", r_p.stderr.lower())
                     self.assertFalse(podman_log.exists())
 
-            # 4b. Even with `authorized = true` AND `remote_authorized = true` in claude-stage0.toml,
-            #     local and `--remote --provider claude/work` STILL refuse on LIVE_ROUTE_OPEN (0 Podman calls).
-            stage0_file = cfg / "claude-stage0.toml"
-            for body in ("authorized = true\n", "authorized = true\nremote_authorized = true\n"):
-                stage0_file.write_text(body, encoding="ascii")
-                stage0_file.chmod(0o600)
-                for extra_args in ((), ("--remote",)):
-                    r_rem = subprocess.run(
-                        [str(REPO_ROOT / "oc-sandbox"), *extra_args, "--provider", "claude/work"],
-                        env=env_cli, capture_output=True, text=True, timeout=10.0,
-                    )
-                    self.assertNotEqual(r_rem.returncode, 0)
-                    self.assertIn(unavail, r_rem.stderr)
-                    self.assertFalse(podman_log.exists())
-            stage0_file.unlink()
-
-            # 4b2. Broken live-route check reports a distinct fixed failure sentence (never mislabeled)
-            broken_dir = base / "broken-stage0-script"
+            # 4b. Broken live-route check reports a distinct fixed failure sentence (never mislabeled)
+            broken_dir = base / "broken-live-route-script"
             broken_dir.mkdir(mode=0o700)
             broken_oc = broken_dir / "oc-sandbox"
             shutil.copy2(REPO_ROOT / "oc-sandbox", broken_oc)
@@ -485,7 +465,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 env=env_cli, capture_output=True, text=True, timeout=10.0,
             )
             self.assertNotEqual(r_broken.returncode, 0)
-            self.assertIn("authorization check failed", r_broken.stderr)
+            self.assertIn("availability check failed", r_broken.stderr)
             self.assertNotIn("Claude is not available yet", r_broken.stderr)
             self.assertNotIn("RuntimeError", r_broken.stderr)
             self.assertFalse(podman_log.exists())
@@ -493,33 +473,23 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             # 4c. ClaudeT2cSessionAdapter placement validation, for_remote_placement(), and build_claude_routes_payload()
             with self.assertRaises(ValueError):
                 t2c_session_adapter.ClaudeT2cSessionAdapter(placement="bogus")
-            # Default production adapter stays closed for BOTH local and remote even with both Stage 0 flags on!
+            # Default production adapter stays closed for BOTH local and remote
             ad_closed = t2c_session_adapter.ClaudeT2cSessionAdapter(config_root=cfg, sandbox_root=sbox, home_dir=home)
             ad_closed_rem = ad_closed.for_remote_placement()
-            stage0_file.write_text("authorized = true\nremote_authorized = true\n", encoding="ascii")
-            stage0_file.chmod(0o600)
             self.assertFalse(ad_closed.is_qualified("subscription", "sandbox"))
             self.assertFalse(ad_closed.is_qualified("subscription", "remote"))
             self.assertFalse(ad_closed_rem.is_qualified("subscription", "sandbox"))
-            stage0_file.unlink()
-            # Offline test opt-in exercises placement-aware Stage 0 logic
+            # Offline test opt-in qualifies subscription + sandbox/remote without any config file
             ad_local = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg, sandbox_root=sbox, home_dir=home, allow_closed_live_route_for_testing=True,
             )
             ad_rem = ad_local.for_remote_placement()
             self.assertFalse(ad_local.is_qualified("subscription", "bogus"))
-            self.assertFalse(ad_local.is_qualified("subscription", "remote"))
-            self.assertFalse(ad_rem.is_qualified("subscription", "sandbox"))
-            stage0_file.write_text("authorized = true\n", encoding="ascii")
-            stage0_file.chmod(0o600)
+            self.assertFalse(ad_local.is_qualified("api_key", "sandbox"))
             self.assertTrue(ad_local.is_qualified("subscription", "sandbox"))
-            self.assertFalse(ad_local.is_qualified("subscription", "remote"))
-            self.assertFalse(ad_rem.is_qualified("subscription", "sandbox"))
-            stage0_file.write_text("authorized = true\nremote_authorized = true\n", encoding="ascii")
-            stage0_file.chmod(0o600)
             self.assertTrue(ad_local.is_qualified("subscription", "remote"))
             self.assertTrue(ad_rem.is_qualified("subscription", "sandbox"))
-            stage0_file.unlink()
+            self.assertTrue(ad_rem.is_qualified("subscription", "remote"))
             empty_plan = type("Plan", (), {"admitted": (), "initial_provider_id": ""})()
             self.assertIsNone(
                 t2c_session_adapter.build_claude_routes_payload(plan=empty_plan, slot_ports={}, slot_tokens={})
@@ -621,7 +591,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             state = home / ".local" / "state" / "oc-sandbox" / "claude"
             for d in (home, cfg, sbox):
                 d.mkdir(parents=True, mode=0o700)
-            _enable_stage0(cfg)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
                 allow_closed_live_route_for_testing=True,
@@ -912,7 +881,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     l_a.export_origins_state()
 
             # 4. oc_claude/cli_entry.py complete coverage: recursive verify_package, _repo_root, _verified_spec,
-            # _load_package, load_cli, _default_stage0_auth_runner, connect returning 0, main(), and __main__
+            # _load_package, load_cli, _default_closed_auth_runner, connect returning 0, main(), and __main__
             pkg_root = base / "pkgroot"
             pkg_dir = pkg_root / "scratch_c6_pkg"
             (pkg_dir / "sub").mkdir(parents=True, mode=0o700)
@@ -938,7 +907,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertIs(mod_tp, t2c_profiles)
                 self.assertEqual(mock_lp.call_count, 3)
             with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "Claude is not available yet"):
-                cli_entry._default_stage0_auth_runner(base, base)
+                cli_entry._default_closed_auth_runner(base, base)
             ok_mgr = SimpleNamespace(connect=lambda *a, **kw: None)
             with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
                 self.assertEqual(
@@ -977,7 +946,6 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             state = home / ".local" / "state" / "oc-sandbox" / "claude"
             for d in (home, cfg, sbox):
                 d.mkdir(parents=True, mode=0o700)
-            _enable_stage0(cfg)
             inst = _make_fake_install(base)
             mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
@@ -1490,10 +1458,9 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             state = home / ".local" / "state" / "oc-sandbox" / "claude"
             for d in (home, cfg, sbox):
                 d.mkdir(parents=True, mode=0o700)
-            _enable_stage0(cfg)
             inst = _make_fake_install(base)
 
-            # 2. `connect` with Stage 0 enabled refuses BEFORE creating state_root or account-scope.key!
+            # 2. `connect` while live route is closed refuses BEFORE creating state_root or account-scope.key!
             prod_mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
             )
@@ -1508,7 +1475,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertNotIn("claude connect", str(e_conn.exception).lower())
             self.assertFalse(state.exists(), "connect must not create state dir or account-scope.key when closed")
 
-            # Also via cli_entry.run AND real stubbed `./oc-sandbox claude connect` with Stage 0 enabled
+            # Also via cli_entry.run AND real stubbed `./oc-sandbox claude connect` while live route is closed
             err_cli = io.StringIO()
             with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
                 rc_cli = cli_entry.run(
@@ -1530,7 +1497,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertNotIn("claude connect", r_sh.stderr.lower())
             self.assertFalse(state.exists())
 
-            # 3. Complete copied ready profile with Stage 0 enabled -> production adapter still refuses!
+            # 3. Complete copied ready profile while live route is closed -> production adapter still refuses!
             test_mgr = t2c_profiles.ClaudeProfileManager(
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
                 allow_closed_live_route_for_testing=True,
@@ -1610,7 +1577,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertEqual(popen_calls, [])
             self.assertFalse(ns_bridge.exists())
 
-            # 5. Launch with OpenAI + Google + Claude all enabled (and Stage 0 on + copied ready profile)
+            # 5. Launch with OpenAI + Google + Claude all enabled (and copied ready profile)
             #    still succeeds cleanly with OpenAI and Google, excluding Claude!
             oa_adapter = _StubHttpProviderAdapter("openai", "main", ("gpt-5.4",))
             gg_adapter = _StubHttpProviderAdapter("google", "main", ("gemini-2.5-pro",))
@@ -1642,6 +1609,199 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             for name, value in values.items():
                 with self.subTest(cls=cls.__name__, field=name):
                     self.assertNotIn(value, shown)
+
+    def _populate_leftover_stage0(self, target: Path, kind: str) -> None:
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        if kind == "valid":
+            target.write_text("authorized = true\nremote_authorized = true\n", encoding="ascii")
+            target.chmod(0o600)
+        elif kind == "corrupt":
+            target.write_text("not = [valid toml", encoding="ascii")
+            target.chmod(0o600)
+        elif kind == "broken_symlink":
+            os.symlink(target.parent / "does-not-exist", target)
+        else:
+            os.mkfifo(target)
+
+    def _assert_in_process_paths_ignore_stage0(
+        self,
+        *,
+        home: Path,
+        cfg: Path,
+        sbox: Path,
+        state: Path,
+        inst: Path,
+        unavail: str,
+    ) -> None:
+        from oc_providers.catalog import LaunchRefusedError, plan_interactive_launch
+        from oc_providers.config import LaunchDefaults, ProviderConfig
+        from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
+        from oc_remote import session as remote_session
+        from tests.test_claude_t2c_multi_provider_e2e import _AutoTerminal, _StubHttpProviderAdapter
+
+        claude_spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+        oa_spec = ProviderInstanceSpec(kind="openai", label="main", enabled=True, auth_mode="subscription")
+        both_cfg = ProviderConfig(
+            instances=(oa_spec, claude_spec),
+            provider_defaults={"openai": "main", "claude": "work"},
+            launch=LaunchDefaults(default_provider=("openai", "main"), default_model="gpt-5.4"),
+        )
+        oa_stub = _StubHttpProviderAdapter("openai", "main", ("gpt-5.4",))
+        term = _AutoTerminal()
+
+        ad_local = t2c_session_adapter.ClaudeT2cSessionAdapter(
+            home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+        )
+        ad_remote = ad_local.for_remote_placement()
+        self.assertFalse(ad_local.is_qualified("subscription", "sandbox"))
+        self.assertFalse(ad_local.is_qualified("subscription", "remote"))
+        self.assertFalse(ad_remote.is_qualified("subscription", "sandbox"))
+        self.assertFalse(ad_remote.is_qualified("subscription", "remote"))
+        for ad in (ad_local, ad_remote):
+            pf = ad.preflight_instance(claude_spec)
+            self.assertEqual(pf.readiness, ReadinessState.UNQUALIFIED)
+            self.assertEqual(pf.route_policy, unavail)
+
+        local_plan = plan_interactive_launch(
+            instance_name="default",
+            cwd="app",
+            provider_filter="",
+            cli_ui_mode="full",
+            config=both_cfg,
+            adapters={"openai": oa_stub, "claude": ad_local},
+            terminal=term,
+        )
+        self.assertEqual([i.spec.scoped_id for i in local_plan.admitted], ["openai--main"])
+        with self.assertRaises(LaunchRefusedError) as e_loc_f:
+            plan_interactive_launch(
+                instance_name="default",
+                cwd="app",
+                provider_filter="claude/work",
+                cli_ui_mode="full",
+                config=both_cfg,
+                adapters={"openai": oa_stub, "claude": ad_local},
+                terminal=term,
+            )
+        self.assertEqual(e_loc_f.exception.code, "route_unqualified")
+
+        rem_plan, _, _, _, rem_routes = remote_session._plan_remote_slots(
+            intent=remote_session.RemoteLaunchIntent(None, "dev1", "launch"),
+            instance="dev1",
+            config_dir=cfg,
+            adapters={"openai": oa_stub, "claude": ad_remote},
+            provider_config=both_cfg,
+            terminal=term,
+        )
+        self.assertEqual([i.spec.scoped_id for i in rem_plan.admitted], ["openai--main"])
+        self.assertIsNone(rem_routes)
+        with self.assertRaises(LaunchRefusedError) as e_rem_f:
+            remote_session._plan_remote_slots(
+                intent=remote_session.RemoteLaunchIntent(None, "dev1", "launch", provider_filter="claude/work"),
+                instance="dev1",
+                config_dir=cfg,
+                adapters={"openai": oa_stub, "claude": ad_remote},
+                provider_config=both_cfg,
+                terminal=term,
+            )
+        self.assertEqual(e_rem_f.exception.code, "route_unqualified")
+
+        mgr = t2c_profiles.ClaudeProfileManager(
+            home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+        )
+        st_out = io.StringIO()
+        self.assertEqual(mgr.status(stream=st_out), 0)
+        self.assertIn(unavail, st_out.getvalue())
+        self.assertNotIn("Stage 0", st_out.getvalue())
+        with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_cn:
+            mgr.connect(
+                "work",
+                install_root=inst,
+                auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude"),
+            )
+        self.assertEqual(e_cn.exception.code, "claude_live_route_closed")
+        with patch.object(cli_entry, "load_cli", return_value=t2c_profiles):
+            cli_out = io.StringIO()
+            cli_err = io.StringIO()
+            self.assertEqual(cli_entry.run(["local", "status"], stdout=cli_out, stderr=cli_err, manager_factory=lambda: mgr), 0)
+            self.assertIn(unavail, cli_out.getvalue())
+            self.assertNotIn("Stage 0", cli_out.getvalue())
+            self.assertEqual(
+                cli_entry.run(["local", "connect", "work", "--install-root", str(inst)], stdout=cli_out, stderr=cli_err, manager_factory=lambda: mgr),
+                1,
+            )
+            self.assertIn(unavail, cli_err.getvalue())
+
+    def test_leftover_claude_stage0_file_is_never_read_and_opens_nothing(self) -> None:
+        """A leftover claude-stage0.toml (valid, corrupt, symlink, or FIFO) is never read and opens nothing."""
+        import builtins
+        from oc_claude import live_route
+
+        unavail = live_route.CLAUDE_UNAVAILABLE_MESSAGE
+        real_os_open = os.open
+        real_open = builtins.open
+
+        def _assert_not_stage0(path_arg) -> None:
+            text = os.fsdecode(path_arg) if isinstance(path_arg, (bytes, str, os.PathLike)) else ""
+            if "claude-stage0.toml" in text:
+                raise AssertionError(f"unexpected open of leftover file: {text}")
+
+        def _spy_os_open(path, *args, **kwargs):
+            _assert_not_stage0(path)
+            return real_os_open(path, *args, **kwargs)
+
+        def _spy_open(file, *args, **kwargs):
+            _assert_not_stage0(file)
+            return real_open(file, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory(prefix="oc-leftover-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg, sbox):
+                d.mkdir(parents=True, mode=0o700)
+            inst = _make_fake_install(base)
+            leftover = cfg / "claude-stage0.toml"
+
+            stub_bin = base / "stub-bin"
+            stub_bin.mkdir(mode=0o700)
+            podman_log = base / "podman.log"
+            podman_stub = stub_bin / "podman"
+            podman_stub.write_text(f"#!/bin/sh\necho \"$@\" >> {podman_log}\nexit 99\n", encoding="ascii")
+            podman_stub.chmod(0o700)
+            env_cli = {"HOME": str(home), "PATH": f"{stub_bin}:/usr/bin:/bin", "LC_ALL": "C"}
+
+            for kind in ("valid", "corrupt", "broken_symlink", "fifo"):
+                self._populate_leftover_stage0(leftover, kind)
+                with (
+                    patch.object(os, "open", side_effect=_spy_os_open),
+                    patch.object(builtins, "open", side_effect=_spy_open),
+                ):
+                    self._assert_in_process_paths_ignore_stage0(
+                        home=home, cfg=cfg, sbox=sbox, state=state, inst=inst, unavail=unavail,
+                    )
+                for cli_args in (
+                    ("--provider", "claude/work"),
+                    ("--remote", "--provider", "claude/work"),
+                    ("claude", "connect", "work", "--install-root", str(inst)),
+                ):
+                    res = subprocess.run(
+                        [str(REPO_ROOT / "oc-sandbox"), *cli_args],
+                        env=env_cli, capture_output=True, text=True, timeout=10.0,
+                    )
+                    self.assertNotEqual(res.returncode, 0, (kind, cli_args))
+                    self.assertIn(unavail, res.stderr, (kind, cli_args))
+                res_st = subprocess.run(
+                    [str(REPO_ROOT / "oc-sandbox"), "claude", "status"],
+                    env=env_cli, capture_output=True, text=True, timeout=10.0,
+                )
+                self.assertEqual(res_st.returncode, 0, (kind, res_st.stderr))
+                self.assertIn(unavail, res_st.stdout)
+                self.assertNotIn("Stage 0", res_st.stdout)
+                self.assertFalse(podman_log.exists())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """Offline multi-provider E2E for Claude T2c: GPT + Gemini + TWO Claude instances with sandbox tools.
 
-Strictly offline under Stage 0: uses a fake `claude` Python executable and loopback TCP/UDS only.
+Strictly offline: uses a fake `claude` Python executable and loopback TCP/UDS only.
 Zero live logins, zero real credentials, zero external network calls.
 """
 
@@ -369,9 +369,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             home_dir = base / "home"
             for d in (cfg_root, sbox_root, state_root, home_dir):
                 d.mkdir(mode=0o700)
-            stage0 = cfg_root / "claude-stage0.toml"
-            stage0.write_text("authorized = true\n", encoding="ascii")
-            stage0.chmod(0o600)
 
             install_root, pin = _make_fake_claude_install(base)
             cfg_personal = base / "claude-cfg-personal"
