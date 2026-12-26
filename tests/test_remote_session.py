@@ -725,10 +725,15 @@ class RemoteSessionTests(unittest.TestCase):
                                     u.sendall(data)
                                     c.sendall(u.recv(65_536))
 
-                threading.Thread(target=forward_loop, daemon=True).start()
+                ft = threading.Thread(target=forward_loop, daemon=True)
+                ft.start()
+                forward_threads.append(ft)
             return _FakeTunnelProc()
 
+        forward_threads: list[threading.Thread] = []
+        attach_procs: list[_FakeAttachProc] = []
         tool_results: list[str] = []
+        agent_errors: list[BaseException] = []
 
         class _FakeAttachProc:
             stdin = None
@@ -740,7 +745,9 @@ class RemoteSessionTests(unittest.TestCase):
                 sim_pm.agent_started = True
                 self._done = threading.Event()
                 self._rc = 0
-                threading.Thread(target=self._run_remote_agent, daemon=True).start()
+                self._thread = threading.Thread(target=self._run_remote_agent, daemon=True)
+                attach_procs.append(self)
+                self._thread.start()
 
             def terminate(self) -> None:
                 self._done.set()
@@ -759,12 +766,17 @@ class RemoteSessionTests(unittest.TestCase):
             def _run_remote_agent(self) -> None:
                 try:
                     wait_end = time.monotonic() + 5.0
-                    while not (sup.slots and all(b"active" in (s.slot_dir / "grant" / "state").read_bytes() for s in sup.slots)) and time.monotonic() < wait_end:
-                        time.sleep(0.01)
+                    while (
+                        not self._done.is_set()
+                        and not (sup.slots and all(b"active" in (s.slot_dir / "grant" / "state").read_bytes() for s in sup.slots))
+                        and time.monotonic() < wait_end
+                    ):
+                        self._done.wait(0.01)
+                    if self._done.is_set():
+                        return
                     if cut_tunnel:
-                        time.sleep(0.05)
                         tunnel_alive[0] = False
-                        time.sleep(0.3)
+                        self._done.wait(timeout=5.0)
                         return
                     assert sup.workspace_dir is not None
                     providers_cfg = sim_pm.agent_opencode_cfg["providers"]
@@ -775,13 +787,15 @@ class RemoteSessionTests(unittest.TestCase):
                         slot_idx = port - 8401
                         model_id = next(iter(entry["models"]))  # type: ignore[arg-type]
                         r1 = self._send_slot_turn(slot_idx, {"step": "prompt", "model": model_id, "prompt": f"use {scoped_id}"})
-                        assert r1["ok"] is True
+                        assert r1["ok"] is True, f"slot {slot_idx} turn 1 failed: {r1!r}"
                         tc = r1["tool_call"]
                         out_file = sup.workspace_dir / tc["args"]["file"]
                         out_file.write_text(tc["args"]["text"], encoding="utf-8")
                         r2 = self._send_slot_turn(slot_idx, {"step": "tool_result", "tool_result": out_file.read_text(encoding="utf-8")})
-                        assert r2["ok"] is True
+                        assert r2["ok"] is True, f"slot {slot_idx} turn 2 failed: {r2!r}"
                         tool_results.append(str(r2["final_answer"]))
+                except BaseException as exc:
+                    agent_errors.append(exc)
                 finally:
                     self._done.set()
 
@@ -841,9 +855,14 @@ class RemoteSessionTests(unittest.TestCase):
                     ),
                 )
         finally:
+            for ap in attach_procs:
+                ap.terminate()
+                ap._thread.join(timeout=2.0)
             for srv, ev in tunnel_bridges:
                 ev.set()
                 srv.close()
+            for ft in forward_threads:
+                ft.join(timeout=2.0)
             if ctrl_proc_box:
                 ctrl_proc_box[0].wait(timeout=2.0)
 
@@ -854,6 +873,7 @@ class RemoteSessionTests(unittest.TestCase):
             "opencode_cfg": sim_pm.agent_opencode_cfg,
             "agent_env": sim_pm.agent_env,
             "tool_results": tool_results,
+            "agent_errors": agent_errors,
             "workspace_dir": sup.workspace_dir,
             "openai_brokers": openai_adapter.opened_brokers,
             "google_brokers": google_adapter.opened_brokers,
@@ -862,6 +882,7 @@ class RemoteSessionTests(unittest.TestCase):
 
     def test_multi_provider_e2e_picker_model_switching_tool_calls_and_tunnel_cut(self) -> None:
         res = self._run_multi_provider_e2e()
+        self.assertEqual(res["agent_errors"], [])
         self.assertEqual(res["err"], [])
         self.assertEqual(res["rc"], 0)
         providers_cfg = res["opencode_cfg"]["providers"]  # type: ignore[index]
@@ -5033,6 +5054,71 @@ class RemoteSessionTests(unittest.TestCase):
                 agent_image_id=_IMG_AGENT,
             )
         self.assertIn("container ID mismatch", e_id.exception.cause)
+
+
+    def test_workstation_routes_activate_before_remote_grants_and_revoke_on_grant_error(self) -> None:
+        """Deterministic forced-order test: workstation routes must be active before activate-grants runs."""
+        events: list[str] = []
+        orig_activate = sess_mod._activate_slot_routes
+        orig_call = sess_mod.RemoteControlClient.call
+
+        def spy_activate(handles: Sequence[SlotHandle]) -> None:
+            events.append("activate_slot_routes")
+            orig_activate(handles)
+
+        def spy_call(ctrl_self, op: str, params=None, **kwargs):
+            if op == "activate-grants":
+                events.append("activate_grants")
+            return orig_call(ctrl_self, op, params, **kwargs)
+
+        with (
+            mock.patch.object(sess_mod, "_activate_slot_routes", side_effect=spy_activate),
+            mock.patch.object(sess_mod.RemoteControlClient, "call", spy_call),
+        ):
+            res = self._run_multi_provider_e2e(provider_filter="google/research")
+        self.assertEqual(res["agent_errors"], [])
+        self.assertEqual(res["rc"], 0)
+        self.assertEqual(events, ["activate_slot_routes", "activate_grants"])
+
+        # Failure in activate-grants after _activate_slot_routes still revokes and closes all brokers
+        def fail_grants(ctrl_self, op: str, params=None, **kwargs):
+            if op == "activate-grants":
+                raise WorkerError("grant_failed", "simulated activate-grants failure")
+            return orig_call(ctrl_self, op, params, **kwargs)
+
+        with mock.patch.object(sess_mod.RemoteControlClient, "call", fail_grants):
+            failed = self._run_multi_provider_e2e(provider_filter="google/research")
+        self.assertEqual(failed["rc"], 1)
+        for b in (*failed["openai_brokers"], *failed["google_brokers"]):  # type: ignore[misc]
+            self.assertTrue(b.revoked)
+            self.assertTrue(b.closed)
+
+    def test_watchdog_classifies_simultaneous_transport_loss_and_attach_exit_as_disconnected(self) -> None:
+        """Deterministic forced-order test: tunnel/control loss or all_revoked beats attach rc=0 on the same poll."""
+        cases = (
+            ("tunnel_dead", 1, None, False),
+            ("control_dead", None, 1, False),
+            ("all_revoked", None, None, True),
+        )
+        for label, tun_rc, ctrl_rc, revoked_flag in cases:
+            with self.subTest(case=label):
+                rev_events: list[str] = []
+                handle = SlotHandle(
+                    0, "openai--a", "a", 8401, object(), object(), _FakeLease("i", 1), lambda _d: [],
+                    revoke_grant=lambda ev=rev_events: ev.append("revoke"),
+                    close_broker=lambda ev=rev_events: ev.append("close"),
+                )
+                att = mock.MagicMock(pid=999931, poll=mock.Mock(return_value=0), stdin=None, stdout=None, stderr=None)
+                tun = mock.MagicMock(pid=999932, poll=mock.Mock(return_value=tun_rc))
+                ctrl = mock.MagicMock(pid=999933, poll=mock.Mock(return_value=ctrl_rc))
+                all_rev = threading.Event()
+                if revoked_flag:
+                    all_rev.set()
+                with mock.patch.object(sess_mod, "terminate_process_group") as term_mock:
+                    rc, reason = sess_mod._run_attach_with_watchdog(att, tun, ctrl, [handle], all_revoked=all_rev)
+                self.assertEqual((rc, reason), (1, sess_mod._STATE_DISCONNECTED))
+                self.assertEqual(rev_events, ["revoke", "close"])
+                term_mock.assert_called_once()
 
 
 class PrintedFormTests(unittest.TestCase):

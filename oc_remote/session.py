@@ -1307,12 +1307,6 @@ def _run_attach_with_watchdog(
     """Wait for interactive attach while monitoring tunnel, control, and revocations; fail closed."""
     try:
         while True:
-            rc = attach_proc.poll()
-            if rc is not None:
-                if rc == 255:
-                    _revoke_and_close_slots(handles)
-                    return rc, _STATE_DISCONNECTED
-                return rc, "normal_exit"
             if (
                 tunnel_proc.poll() is not None
                 or control_proc.poll() is not None
@@ -1322,6 +1316,12 @@ def _run_attach_with_watchdog(
                 terminate_process_group(attach_proc, grace_s=1.0)
                 _close_proc_pipes(attach_proc)
                 return 1, _STATE_DISCONNECTED
+            rc = attach_proc.poll()
+            if rc is not None:
+                if rc == 255:
+                    _revoke_and_close_slots(handles)
+                    return rc, _STATE_DISCONNECTED
+                return rc, "normal_exit"
             time.sleep(0.05)
     except _SessionStopRequested:
         _revoke_and_close_slots(handles)
@@ -3115,9 +3115,9 @@ def _execute_remote_launch(
                     expected_agent_container_id=prestart.agent_container_id,
                     agent_image_id=agent_img,
                 )
+                _activate_slot_routes(handles)
                 ctrl.call("activate-grants", {"agent_container_id": prestart.agent_container_id})
                 launch_state.agent_started = True
-                _activate_slot_routes(handles)
                 write_session_record(
                     record_path,
                     {
