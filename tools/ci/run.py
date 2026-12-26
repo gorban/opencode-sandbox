@@ -516,6 +516,7 @@ PYTHON_FILES = (
     'oc_remote/preflight.py',
     'oc_remote/ssh.py',
     'oc_remote/templates.py',
+    'oc_remote/worker.py',
     'oc_workflow/__init__.py',
     'oc_workflow/builtin_pipeline.py',
     'oc_workflow/builtin_supervisor.py',
