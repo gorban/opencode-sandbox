@@ -978,6 +978,9 @@ class PublicCliConfigEntryTests(unittest.TestCase):
                 dst = checkout / sibling
                 shutil.copy2(src, dst)
                 dst.chmod(0o644)
+        (checkout / "oc_remote").mkdir(mode=0o700, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "oc_remote" / "templates.py", checkout / "oc_remote" / "templates.py")
+        (checkout / "oc_remote" / "templates.py").chmod(0o644)
         # These CLI tests exercise provider handoff, with no real launch receipt.
         # Keep the recovery helper confined to this scratch checkout so a test
         # cannot reach host Podman through the production recovery dispatcher.

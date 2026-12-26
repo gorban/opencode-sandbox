@@ -2992,6 +2992,9 @@ esac
                 dst.unlink()
             shutil.copyfile(SOURCE / fname, dst)
             dst.chmod(0o755 if fname == "oc-sandbox" else 0o644)
+        (relay_checkout / "oc_remote").mkdir(mode=0o700, exist_ok=True)
+        shutil.copyfile(SOURCE / "oc_remote" / "templates.py", relay_checkout / "oc_remote" / "templates.py")
+        (relay_checkout / "oc_remote" / "templates.py").chmod(0o644)
         (relay_checkout / "tools").mkdir(mode=0o700, exist_ok=True)
         oc_net_p = relay_checkout / "tools" / "oc_net.py"
         oc_net_p.write_text(
@@ -3053,6 +3056,9 @@ esac
             "oc-opencode-update.py", "oc-opencode-run.py", "oc-launch-recovery.py",
         ):
             shutil.copyfile(SOURCE / filename, checkout / filename)
+        (checkout / "oc_remote").mkdir(mode=0o700, exist_ok=True)
+        shutil.copyfile(SOURCE / "oc_remote" / "templates.py", checkout / "oc_remote" / "templates.py")
+        (checkout / "oc_remote" / "templates.py").chmod(0o644)
         recovery = checkout / "oc-launch-recovery.py"
         (checkout / "tools").mkdir(mode=0o700, exist_ok=True)
         oc_net_stub = checkout / "tools" / "oc_net.py"

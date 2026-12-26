@@ -2418,137 +2418,27 @@ finally:
     for fd in reversed(fds): os.close(fd)
 sys.exit(bool(bad))'
 
+emit_template() {  # name destination mode
+  local helper tmp rc=0
+  helper=$(trusted_file "$SCRIPT_DIR/oc_remote/templates.py") || die "missing or unsafe oc_remote/templates.py"
+  tmp=$(mktemp "${2%/*}/.oc-write.XXXXXXXX") || return 1
+  if chmod "$3" "$tmp" && /usr/bin/python3 -IB "$helper" emit "$1" > "$tmp"; then
+    mv -f -- "$tmp" "$2" || rc=$?
+  else
+    rc=$?
+  fi
+  [[ ! -e $tmp ]] || rm -f -- "$tmp"
+  return "$rc"
+}
+
 # ---- build context ------------------------------------------------------------
 for helper in oc-opencode-update.py oc-opencode-run.py; do
   helper_path=$(trusted_file "$SCRIPT_DIR/$helper") || die "missing or unsafe $helper"
   atomic_host_file "$BUILD/$helper" 0644 < "$helper_path"
 done
-atomic_host_file "$BUILD/Containerfile.agent" 0644 <<'EOF'
-FROM ghcr.io/anomalyco/opencode:2.3.0@sha256:998e3e184c650e603d8bacb5cbeaeb090837078262c25521a7136b0375d2b652
-ARG OHMYZSH_DIR=oh-my-zsh-pinned
-RUN apk add --no-cache nodejs npm git zsh vim tmux jq curl less ripgrep fd ncurses \
-      build-base make perl xz python3 py3-pip postgresql17-client \
-      bash tar unzip docker-cli docker-cli-compose
-RUN curl -fsSL --proto =https --tlsv1.2 \
-      https://registry.npmjs.org/chrome-devtools-mcp/-/chrome-devtools-mcp-1.14.0.tgz \
-      -o /tmp/chrome-devtools-mcp.tgz \
- && printf '%s  /tmp/chrome-devtools-mcp.tgz\n' \
-      'b0eec6626aa7be68d0d25f638aebf0d83c8fc62de70404c56f1bcd53c02b6a960e51713bf73e9f6e280ab836c9f3f8ec8bfe0e0373af1e51aaf379872f07a618' \
-      | sha512sum -c - \
- && printf '%s  /tmp/chrome-devtools-mcp.tgz\n' \
-      '6c2eb2bdfc4dd0ed762804fe08689b8dc217bb935a583e0237c9cc347cdecf8a' \
-      | sha256sum -c - \
- && mkdir -p /opt/chrome-devtools-mcp \
- && tar --no-same-owner --no-same-permissions -xzf /tmp/chrome-devtools-mcp.tgz \
-      --strip-components=1 -C /opt/chrome-devtools-mcp \
- && rm -f /tmp/chrome-devtools-mcp.tgz \
- && /usr/bin/python3 -IB -c 'import json, pathlib, subprocess; p = json.loads(pathlib.Path("/opt/chrome-devtools-mcp/package.json").read_text()); assert p["version"] == "1.14.0" and p["bin"]["chrome-devtools-mcp"] == "./out/Default/gen/src/bin/chrome-devtools-mcp.js" and not p.get("dependencies") and not p.get("optionalDependencies"); major, minor = (int(x) for x in subprocess.check_output(["node", "-v"], text=True).strip().lstrip("v").split(".")[:2]); assert (major == 20 and minor >= 19) or (major == 22 and minor >= 12) or major >= 23' \
- && chmod 0755 /opt/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js \
- && ln -s /opt/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js /usr/local/bin/chrome-devtools-mcp \
- && /usr/local/bin/chrome-devtools-mcp --version
-COPY ${OHMYZSH_DIR} /opt/oh-my-zsh
-ARG OHMYZSH_FETCH_URL
-ARG OHMYZSH_FETCH_COMMIT
-ARG ZSH_VI_MODE_FETCH_URL
-ARG ZSH_VI_MODE_FETCH_COMMIT
-RUN set -eu; \
-    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0; \
-    pinned_git() { git -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always "$@"; }; \
-    fetch_checkout() { \
-      url=$1; commit=$2; dest=$3; \
-      mkdir -p "${dest%/*}"; \
-      mkdir "$dest"; \
-      pinned_git init -q "$dest"; \
-      pinned_git -C "$dest" fetch -q --no-tags --depth 1 "$url" "$commit"; \
-      test "$(pinned_git -C "$dest" rev-parse --verify FETCH_HEAD)" = "$commit"; \
-      pinned_git -C "$dest" checkout -q --detach "$commit"; \
-      test "$(pinned_git -C "$dest" rev-parse --verify HEAD)" = "$commit"; \
-      rm -rf "$dest/.git"; \
-    }; \
-    if [ -n "${OHMYZSH_FETCH_COMMIT:-}" ]; then \
-      rmdir /opt/oh-my-zsh; \
-      fetch_checkout "$OHMYZSH_FETCH_URL" "$OHMYZSH_FETCH_COMMIT" /opt/oh-my-zsh; \
-    fi; \
-    if [ -n "${ZSH_VI_MODE_FETCH_COMMIT:-}" ]; then \
-      test ! -L /opt/oh-my-zsh/custom; \
-      test ! -L /opt/oh-my-zsh/custom/plugins; \
-      fetch_checkout "$ZSH_VI_MODE_FETCH_URL" "$ZSH_VI_MODE_FETCH_COMMIT" /opt/oh-my-zsh/custom/plugins/zsh-vi-mode; \
-    fi
-COPY zshrc /opt/zsh/.zshrc
-COPY gitconfig /etc/gitconfig
-COPY gitignore_global /etc/gitignore_global
-COPY bridge-open /usr/local/bin/bridge-open
-COPY opencode-sandbox.json /etc/opencode/oc-sandbox.json
-COPY oc-opencode-update.py /usr/local/bin/oc-opencode-update
-COPY oc-opencode-run.py /usr/local/bin/oc-opencode-run
-ENTRYPOINT ["python3", "-IB", "/usr/local/bin/oc-opencode-run"]
-RUN chmod +x /usr/local/bin/bridge-open \
- && ln -s bridge-open /usr/local/bin/code \
- && ln -s bridge-open /usr/local/bin/bcompare
-# PATH: default execution uses only the digest-pinned baked OpenCode binary; verified opt-in updates
-# are loaded by oc-opencode-run via a kernel-sealed memfd.
-# TAR_OPTIONS: skip ownership restore when extracting without CHOWN.
-# OPENCODE_CONFIG: extra config (Chromium DevTools MCP) merged with your global and project configs.
-ENV OC_SANDBOX=1 ZDOTDIR=/opt/zsh LANG=en_US.UTF-8 TAR_OPTIONS=--no-same-owner \
-    OPENCODE_CONFIG=/etc/opencode/oc-sandbox.json \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-EOF
-
-atomic_host_file "$BUILD/opencode-sandbox.json" 0644 <<'EOF'
-{
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "chrome-devtools": {
-      "type": "local",
-      "command": ["/usr/local/bin/chrome-devtools-mcp",
-                  "--browserUrl", "http://127.0.0.1:9222"]
-    }
-  }
-}
-EOF
-
-atomic_host_file "$BUILD/Containerfile.chromium" 0644 <<'EOF'
-FROM registry.fedoraproject.org/fedora:45@sha256:1bd80cd53c142fe07d25dac925494e02fa7aec33534ea30440e74f85014359a1
-RUN dnf install -y chromium curl && dnf clean all
-# Hide the "unsupported command-line flag: --no-sandbox" bar (the container is the sandbox here).
-# This policy only affects that warning; it does not turn the Chromium sandbox back on.
-RUN mkdir -p /etc/chromium/policies/managed \
- && printf '{"CommandLineFlagSecurityWarningsEnabled": false}\n' > /etc/chromium/policies/managed/oc.json
-EOF
-
-atomic_host_file "$BUILD/zshrc" 0644 <<'EOF'
-export ZSH=/opt/oh-my-zsh
-ZSH_THEME="robbyrussell"
-DISABLE_AUTO_UPDATE=true
-ZSH_DISABLE_COMPFIX=true
-plugins=(git zsh-vi-mode)        # system-clipboard omitted: no display in this container
-HISTFILE=/root/.zsh_history; HISTSIZE=10000; SAVEHIST=10000
-bindkey -v
-source $ZSH/oh-my-zsh.sh
-# make it obvious this is the sandbox (and which instance), not your host or distrobox
-PROMPT="%B%F{red}[sandbox${OC_INSTANCE:+:$OC_INSTANCE}]%f%b $PROMPT"
-EOF
-
-atomic_host_file "$BUILD/bridge-open" 0644 <<'EOF'
-#!/bin/sh
-tool=$(basename "$0"); base=/sandbox/.bridge
-[ -d "$base/requests" ] || { echo "$tool: $base/requests missing (is /sandbox mounted?)" >&2; exit 1; }
-# copies of files from outside /sandbox (made below) are dropped after 7 days
-find "$base/files" -mindepth 1 -maxdepth 1 -mtime +6 -exec rm -rf {} + 2>/dev/null
-id=$(date +%s)-$$-$(od -An -N4 -tx1 /dev/urandom | tr -d ' ')
-tmp="$base/tmp/$id"; printf '%s\n' "$tool" > "$tmp"
-for a in "$@"; do
-  case "$a" in -*) continue;; esac
-  p=$(realpath "$a" 2>/dev/null) || continue
-  case "$p" in
-    /sandbox/*) ;;
-    *) mkdir -p "$base/files/$id"; cp -a "$p" "$base/files/$id/" 2>/dev/null || continue
-       p="$base/files/$id/$(basename "$p")";;
-  esac
-  printf '%s\n' "$p" >> "$tmp"
+for tpl in Containerfile.agent opencode-sandbox.json Containerfile.chromium zshrc bridge-open; do
+  emit_template "$tpl" "$BUILD/$tpl" 0644
 done
-mv "$tmp" "$base/requests/$id.req"
-EOF
 
 # Host Git must never discover the agent-controlled caller repository, even for --file.
 # Drop inherited Git overrides while retaining the normal host HOME and PATH.
@@ -2841,9 +2731,7 @@ PULL=(); (( REBUILD )) && PULL=(--pull=always)
 ensure_image "$AGENT_IMG"  Containerfile.agent    "$agent_hash"  agent --build-arg "OHMYZSH_DIR=$OHMYZSH_BUILD_DIR" "${agent_build_args[@]}"
 ensure_image "$CHROME_IMG" Containerfile.chromium "$chrome_hash" chromium
 if (( MANAGED_MODE )); then
-  atomic_host_file "$BUILD/Containerfile.relay" 0644 <<'EOF'
-FROM docker.io/library/python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
-EOF
+  emit_template Containerfile.relay "$BUILD/Containerfile.relay" 0644
   relay_hash=$(cd "$BUILD" && sha256sum Containerfile.relay | cut -d' ' -f1)
   ensure_image "$RELAY_IMG" Containerfile.relay "$relay_hash" relay
 fi

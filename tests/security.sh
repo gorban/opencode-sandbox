@@ -2274,7 +2274,8 @@ LIFE_REPO=$(mktemp -d /tmp/oc-life-sec.XXXXXX) || exit 2
 cp "$SCRIPT" "$LIFE_REPO/oc-sandbox"
 chmod +x "$LIFE_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$LIFE_REPO/"
-mkdir -p "$LIFE_REPO/tools"
+mkdir -p "$LIFE_REPO/tools" "$LIFE_REPO/oc_remote"
+cp "$REPO/oc_remote/templates.py" "$LIFE_REPO/oc_remote/"
 cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$LIFE_REPO/tools/"
 write_dns_stub "$LIFE_REPO/tools"
 python3 -B - "$LIFE_REPO/tools/oc_net.py" "$T/stub/podman" <<'PYCODE'
@@ -2368,7 +2369,8 @@ sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISP
   "$SCRIPT" > "$MANAGED_REPO/oc-sandbox"
 chmod +x "$MANAGED_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$MANAGED_REPO/"
-mkdir -p "$MANAGED_REPO/tools"
+mkdir -p "$MANAGED_REPO/tools" "$MANAGED_REPO/oc_remote"
+cp "$REPO/oc_remote/templates.py" "$MANAGED_REPO/oc_remote/"
 cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$MANAGED_REPO/tools/"
 write_dns_stub "$MANAGED_REPO/tools"
 python3 -B - "$MANAGED_REPO/tools/oc_net.py" "$T/stub/podman" <<'PYCODE'
@@ -2972,8 +2974,17 @@ sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-1
 cp "$SCRIPT" "$NET_REPO/oc-sandbox"
 chmod +x "$NET_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$NET_REPO/"
-mkdir -p "$NET_REPO/tools"
+mkdir -p "$NET_REPO/tools" "$NET_REPO/oc_remote"
 write_dns_stub "$NET_REPO/tools"
+ln -s "$NET_HOME/opencode-sandbox/templates.py" "$NET_REPO/oc_remote/templates.py"
+: > "$NET_HOME/opencode-sandbox/templates.py"
+tpl_sandbox_rc=0
+tpl_sandbox_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$NET_HOME" PATH="$T/stub:$PATH" \
+  OC_CHROMIUM_MODE=headless OC_OPENCODE_VERSION=keep STUB_SETUP=1 STUB_SETUP_DIR="$T/net-lifecycle" \
+  "$NET_REPO/oc-sandbox" -n -K -i tplbad 2>&1 </dev/null) || tpl_sandbox_rc=$?
+check "sandbox-linked oc_remote/templates.py refused" bash -c '[ "$1" -ne 0 ] && grep -q "missing or unsafe oc_remote/templates.py" <<<"$2"' _ "$tpl_sandbox_rc" "$tpl_sandbox_out"
+rm -f "$NET_REPO/oc_remote/templates.py" "$NET_HOME/opencode-sandbox/templates.py"
+cp "$REPO/oc_remote/templates.py" "$NET_REPO/oc_remote/"
 ln -s "$NET_HOME/opencode-sandbox/oc_net.py" "$NET_REPO/tools/oc_net.py"
 : > "$NET_HOME/opencode-sandbox/oc_net.py"
 net_sandbox_rc=0
@@ -3541,7 +3552,8 @@ sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-1
 cp "$SCRIPT" "$DNS_REPO/oc-sandbox"
 chmod +x "$DNS_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$DNS_REPO/"
-mkdir -p "$DNS_REPO/tools"
+mkdir -p "$DNS_REPO/tools" "$DNS_REPO/oc_remote"
+cp "$REPO/oc_remote/templates.py" "$DNS_REPO/oc_remote/"
 cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$DNS_REPO/tools/"
 : > "$DNS_BAD_HOME/opencode-sandbox/oc_dns.py"
 ln -s "$DNS_BAD_HOME/opencode-sandbox/oc_dns.py" "$DNS_REPO/tools/oc_dns.py"

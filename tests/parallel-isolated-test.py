@@ -72,7 +72,7 @@ def environment(distro, desktop=False):
         assert 'runroot="'+str(runtime_base/'runroot')+'"' in (base/'storage.conf').read_text()
         assert 'DISPLAY' not in env and 'DBUS_SESSION_BUS_ADDRESS' not in env
         assert env['OC_DNS_MODE'] == 'isolated'
-        for rel in ('tools/oc_net.py', 'tools/oc_dns.py', 'tools/oc_dns_route.py'):
+        for rel in ('tools/oc_net.py', 'tools/oc_dns.py', 'tools/oc_dns_route.py', 'oc_remote/templates.py'):
             assert (base/'source'/rel).is_file(), 'missing copied helper: ' + rel
         sc_probe = subprocess.run([str(base/'bin/systemctl'), 'is-active', '-q', 'oc-sandbox-dns-route.service'],
                                   env=env, capture_output=True, timeout=5)

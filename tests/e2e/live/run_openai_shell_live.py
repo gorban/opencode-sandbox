@@ -38,6 +38,7 @@ _ROOT_MANIFEST_FILES: tuple[str, ...] = (
     "tools/oc_dns.py",
     "tools/oc_dns_route.py",
     "tools/oc_net.py",
+    "oc_remote/templates.py",
     "tests/e2e/live/conftest.py",
     _SELF_RELPATH,
     "tests/e2e/live/openai_shell_driver.py",
