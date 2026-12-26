@@ -92,15 +92,16 @@ class _FakeLease:
 class _FakeTerminal:
     """Offline LaunchTerminal stub capturing picker options and confirming launches."""
 
-    def __init__(self, *, choice: int = 0, confirm_ok: bool = True) -> None:
+    def __init__(self, *, choice: int | None = 0, confirm_ok: bool = True, is_attended: bool = True) -> None:
         self.choice = choice
         self.confirm_ok = confirm_ok
+        self.is_attended = is_attended
         self.messages: list[str] = []
         self.errors: list[str] = []
         self.choices_seen: list[tuple[str, tuple[str, ...]]] = []
 
     def attended(self) -> bool:
-        return True
+        return self.is_attended
 
     def write(self, text: str) -> None:
         self.messages.append(text)
@@ -1540,41 +1541,70 @@ class RemoteSessionTests(unittest.TestCase):
         retire_ctrl.call.assert_called_once_with("retire", {"purge_workspace": True})
         self.assertFalse(rec_pre.exists())
 
-        # _RemoteSignalGuard converts INT/TERM/HUP into one _SessionStopRequested and ignores subsequent signals
+        # _RemoteSignalGuard converts INT/TERM/HUP into one KeyboardInterrupt and ignores subsequent signals
         with sess_mod._RemoteSignalGuard() as sg:
-            with self.assertRaises(sess_mod._SessionStopRequested) as sig_exc:
+            with self.assertRaises(KeyboardInterrupt):
                 sg._handle(signal.SIGTERM, None)
-            self.assertEqual(sig_exc.exception.signum, signal.SIGTERM)
+            self.assertEqual(sg.stop_signal, signal.SIGTERM)
             # Second signal during cleanup is silently ignored
             sg._handle(signal.SIGINT, None)
             self.assertEqual(sg.stop_signal, signal.SIGTERM)
 
-        # _run_attach_with_watchdog revokes slots BEFORE terminating attach_proc on _SessionStopRequested
+        # _run_attach_with_watchdog revokes slots BEFORE terminating attach_proc on KeyboardInterrupt
         events: list[str] = []
         h_ord = SlotHandle(
             0, "openai--a", "a", 8401, object(), object(), _FakeLease("i", 1), lambda _d: [],
             revoke_grant=lambda: events.append("revoke"),
             close_broker=lambda: events.append("close"),
         )
-        ap = mock.MagicMock(pid=999914, poll=mock.Mock(side_effect=sess_mod._SessionStopRequested(signal.SIGINT)))
+        ap = mock.MagicMock(pid=999914, poll=mock.Mock(side_effect=KeyboardInterrupt("signal 2")))
         tp = mock.MagicMock(pid=999915, poll=mock.Mock(return_value=None))
         cp = mock.MagicMock(pid=999916, poll=mock.Mock(return_value=None))
         with mock.patch.object(sess_mod, "terminate_process_group", side_effect=lambda *_a, **_k: events.append("term_attach")):
-            with self.assertRaises(sess_mod._SessionStopRequested):
+            with self.assertRaises(KeyboardInterrupt):
                 sess_mod._run_attach_with_watchdog(ap, tp, cp, [h_ord])
         self.assertEqual(events, ["revoke", "close", "term_attach"])
 
-        # run_remote_session returns 128 + signum on _SessionStopRequested
-        with mock.patch.object(sess_mod, "load_remote_profile", side_effect=sess_mod._SessionStopRequested(signal.SIGHUP)):
-            rc_sig = run_remote_session(
-                RemoteLaunchIntent(None, "dev1", "preflight"),
-                script_dir=self.root,
-                config_dir=self.cfg_dir,
-                state_dir=self.state_dir,
-                sandbox_root=self.sb_dir,
-                home=self.home,
-            )
-        self.assertEqual(rc_sig, 128 + signal.SIGHUP)
+        # run_remote_session returns 128 + signum for INT/TERM/HUP handled by _RemoteSignalGuard
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with mock.patch.object(
+                sess_mod,
+                "load_remote_profile",
+                side_effect=lambda *_a, _s=sig, **_k: signal.raise_signal(_s),
+            ):
+                rc_sig = run_remote_session(
+                    RemoteLaunchIntent(None, "dev1", "preflight"),
+                    script_dir=self.root,
+                    config_dir=self.cfg_dir,
+                    state_dir=self.state_dir,
+                    sandbox_root=self.sb_dir,
+                    home=self.home,
+                )
+            self.assertEqual(rc_sig, 128 + sig)
+
+        # An unguarded KeyboardInterrupt (not triggered by _RemoteSignalGuard) propagates unchanged
+        with mock.patch.object(sess_mod, "load_remote_profile", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                run_remote_session(
+                    RemoteLaunchIntent(None, "dev1", "preflight"),
+                    script_dir=self.root,
+                    config_dir=self.cfg_dir,
+                    state_dir=self.state_dir,
+                    sandbox_root=self.sb_dir,
+                    home=self.home,
+                )
+
+        # A KeyboardInterrupt raised before _RemoteSignalGuard is active propagates unchanged
+        with mock.patch.object(sess_mod, "_RemoteWorkstationPaths", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                run_remote_session(
+                    RemoteLaunchIntent(None, "dev1", "preflight"),
+                    script_dir=self.root,
+                    config_dir=self.cfg_dir,
+                    state_dir=self.state_dir,
+                    sandbox_root=self.sb_dir,
+                    home=self.home,
+                )
         err_ctrl = mock.MagicMock()
         err_ctrl.call.side_effect = WorkerError("retire", "gone")
         harmless_ctrl_proc = mock.MagicMock(
@@ -1889,7 +1919,7 @@ class RemoteSessionTests(unittest.TestCase):
             pty_dir / "real-sup.py",
             f"#!{sys.executable}\n"
             f"import os, signal, subprocess, sys, time\nsys.path.insert(0, {str(repo_root)!r})\n"
-            "from oc_remote.session import _RemoteSignalGuard, _SessionStopRequested\n"
+            "from oc_remote.session import _RemoteSignalGuard\n"
             "from oc_remote.ssh import terminate_process_group\n"
             "log_path, phase = sys.argv[1], sys.argv[2]\n"
             "def log(msg): open(log_path, 'a', encoding='utf-8').write(msg + '\\n')\n"
@@ -1902,9 +1932,11 @@ class RemoteSessionTests(unittest.TestCase):
             "    try:\n"
             "        log('READY')\n"
             "        time.sleep(10)\n"
-            "    except _SessionStopRequested as exc:\n"
-            "        rc = 128 + exc.signum\n"
-            "        log(f'STOP {exc.signum}')\n"
+            "    except KeyboardInterrupt:\n"
+            "        if sg.stop_signal is None:\n"
+            "            raise\n"
+            "        rc = 128 + sg.stop_signal\n"
+            "        log(f'STOP {sg.stop_signal}')\n"
             "    finally:\n"
             "        sg.begin_cleanup()\n"
             "        log('REVOKE')\n"
@@ -1965,8 +1997,9 @@ class RemoteSessionTests(unittest.TestCase):
                     exit_code = os.waitstatus_to_exitcode(status)
                     self.assertEqual(exit_code, expected_rc, f"{phase}/{sig_name}: {log_f.read_text(encoding='utf-8')}")
                     final_log = log_f.read_text(encoding="utf-8").splitlines()
-                    self.assertIn("REVOKE", final_log)
-                    self.assertIn("CLEANUP_DONE", final_log)
+                    self.assertEqual(final_log.count(f"STOP {expected_rc - 128}"), 1)
+                    self.assertEqual(final_log.count("REVOKE"), 1)
+                    self.assertEqual(final_log.count("CLEANUP_DONE"), 1)
                     self.assertLess(final_log.index("REVOKE"), final_log.index("CLEANUP_DONE"))
                     for role, child_pid in pid_map.items():
                         if child_pid > 0:
@@ -2335,9 +2368,32 @@ class RemoteSessionTests(unittest.TestCase):
         unit_paths = sess_mod._claude_unit_paths_for_plan(mixed_plan, script_dir=self.root)
         self.assertIn(snaps_held["work"].install_root, unit_paths)
         self.assertIn(snaps_held["work"].config_dir, unit_paths)
-        # _RemoteDisclosureTerminal proxies unknown attributes
-        proxy_t = sess_mod._RemoteDisclosureTerminal(_FakeTerminal(), has_claude=lambda: False)
-        self.assertEqual(proxy_t.choose("p", ["a"]), 0)
+        # _RemoteDisclosureTerminal explicitly implements LaunchTerminal methods and emits disclosure once before confirm
+        from oc_providers.catalog import LaunchTerminal as _LT
+        self.assertIn(_LT, sess_mod._RemoteDisclosureTerminal.__mro__)
+        att_base = _FakeTerminal(choice=1, confirm_ok=True, is_attended=True)
+        proxy_t = sess_mod._RemoteDisclosureTerminal(att_base, has_claude=lambda: True)
+        self.assertIs(proxy_t.attended(), True)
+        proxy_t.error("boom")
+        self.assertEqual(att_base.errors, ["boom"])
+        self.assertEqual(proxy_t.choose("p", ["a", "b"]), 1)
+        self.assertEqual(att_base.choices_seen, [("p", ("a", "b"))])
+        proxy_t.write("Provider Claude [claude--work]: auth=ok")
+        self.assertTrue(proxy_t.confirm("Start interactive session?"))
+        self.assertTrue(proxy_t.confirm("Start interactive session?"))
+        self.assertEqual(att_base.messages.count(sess_mod._REMOTE_CLAUDE_DISCLOSURE), 1)
+        self.assertLess(
+            att_base.messages.index(sess_mod._REMOTE_CLAUDE_DISCLOSURE),
+            att_base.messages.index("Start interactive session?"),
+        )
+        unatt_base = _FakeTerminal(choice=None, confirm_ok=False, is_attended=False)
+        proxy_unatt = sess_mod._RemoteDisclosureTerminal(unatt_base, has_claude=lambda: False)
+        self.assertIs(proxy_unatt.attended(), False)
+        self.assertIsNone(proxy_unatt.choose("p", ["a"]))
+        self.assertEqual(unatt_base.choices_seen, [("p", ("a",))])
+        self.assertFalse(proxy_unatt.confirm("Start interactive session?"))
+        self.assertEqual(unatt_base.messages.count(sess_mod._REMOTE_CLAUDE_DISCLOSURE), 0)
+        self.assertFalse(hasattr(proxy_t, "unexpected_attr"))
 
         # Declined Claude exposure hold must NOT emit remote Claude custody disclosure when only OpenAI is admitted
         from oc_providers.config import LaunchDefaults as _LD, ProviderConfig as _PC
@@ -3316,9 +3372,11 @@ class RemoteSessionTests(unittest.TestCase):
                 plain_frames = tool_outcome[0]["plain_frames"]
                 assert isinstance(mcp_frames, list) and isinstance(plain_frames, list)
                 self.assertFalse(any(f.get("type") == "control_request" for f in mcp_frames))
-                self.assertTrue(
-                    any(f.get("type") == "holder_error" for f in mcp_frames)
-                    or not any(f.get("type") == "result" for f in mcp_frames),
+                self.assertFalse(any(f.get("type") == "result" for f in mcp_frames), msg=f"mcp_frames={mcp_frames}")
+                err_frames = [f for f in mcp_frames if f.get("type") == "holder_error"]
+                self.assertEqual(
+                    [f.get("code") for f in err_frames],
+                    ["mcp_disallowed_under_tools_off"],
                     msg=f"mcp_frames={mcp_frames}",
                 )
                 self.assertFalse(any(f.get("type") == "control_request" for f in plain_frames))

@@ -6,6 +6,7 @@ Zero live Claude logins, zero real credentials, zero host probes while the live 
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import io
 import json
@@ -2789,21 +2790,28 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
                 patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
             ):
-                # 1. Single sparse file just below 1 GiB (1 GiB - 4096) passes real cli_entry connect
+                # 1. Every limit is exactly 1 GiB. An accepted file is copied in full, so the accepted case runs
+                #    with limits of 4 MiB: a file 4096 bytes below them passes the real cli_entry connect.
+                small = 4 * 1024 * 1024
+                limited = [(m, n) for m in (t2c_profiles, t2c_pin) for n in ("_MAX_FILE_BYTES", "_MAX_TREE_BYTES")]
+                self.assertEqual([getattr(m, n) for m, n in limited], [one_gib] * 4)
                 (base / "ok_src").mkdir(mode=0o700)
                 inst_ok = _make_fake_install(base / "ok_src")
                 near_limit = inst_ok / "payload.bin"
                 with open(near_limit, "wb") as fh:
-                    os.ftruncate(fh.fileno(), one_gib - 4096)
+                    os.ftruncate(fh.fileno(), small - 4096)
                 near_limit.chmod(0o600)
                 out_ok, err_ok = io.StringIO(), io.StringIO()
-                rc_ok = cli_entry.run(
-                    ["local", "connect", "near1g", "--install-root", str(inst_ok)],
-                    stdout=out_ok, stderr=err_ok,
-                    manager_factory=lambda: mgr,
-                    auth_runner=_fake_auth,
-                    allow_closed_live_route_for_testing=True,
-                )
+                with contextlib.ExitStack() as lowered:
+                    for module, name in limited:
+                        lowered.enter_context(patch.object(module, name, small))
+                    rc_ok = cli_entry.run(
+                        ["local", "connect", "near1g", "--install-root", str(inst_ok)],
+                        stdout=out_ok, stderr=err_ok,
+                        manager_factory=lambda: mgr,
+                        auth_runner=_fake_auth,
+                        allow_closed_live_route_for_testing=True,
+                    )
                 self.assertEqual(rc_ok, 0, err_ok.getvalue())
                 self.assertIn("Claude profile 'near1g' connected", out_ok.getvalue())
                 near_limit.unlink()
@@ -2829,13 +2837,14 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertIn("1 GiB", err_big.getvalue())
                 over_file.unlink()
 
-                # 3. Two 600 MiB sparse files fail whole-tree 1 GiB cap with total size & limit
+                # 3. A small file and a sparse one of exactly 1 GiB fail the whole-tree cap with total size & limit,
+                #    before the large one is copied
                 (base / "tree_src").mkdir(mode=0o700)
                 inst_tree = _make_fake_install(base / "tree_src")
-                for idx in range(2):
+                for idx, size in enumerate((8192, one_gib)):
                     pf = inst_tree / f"chunk{idx}.bin"
                     with open(pf, "wb") as fh:
-                        os.ftruncate(fh.fileno(), 600 * 1024 * 1024)
+                        os.ftruncate(fh.fileno(), size)
                     pf.chmod(0o600)
                 out_tree, err_tree = io.StringIO(), io.StringIO()
                 rc_tree = cli_entry.run(
@@ -2848,6 +2857,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertEqual(rc_tree, 1)
                 self.assertIn("1 GiB", err_tree.getvalue())
                 self.assertIn(str(one_gib), err_tree.getvalue())
+                self.assertIn(str(one_gib + 8192), err_tree.getvalue())
 
     def test_signin_r2_sanitizer_url_tty_custody_auth_status_and_invalid_grant(self) -> None:
         """Unit tests for t2c_connect sanitizer (BiDi/CR/OSC/CSI), Decision 1 URL rules, TTY secret input, lstat-only custody, auth status, version floor, and helpers."""
@@ -3322,6 +3332,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
 
     def test_signin_r2_real_runtime_deps_and_standin_return_shape_parity(self) -> None:
         """Exercise EVERY REAL function in SigninRuntimeDeps and verify stand-in return shapes match real return shapes."""
+        from contextlib import nullcontext
         import pty
         import subprocess
         from oc_claude import t2c_connect, t2c_egress_bridge, t2c_namespace, t2c_pin, t2c_preflight
@@ -3408,14 +3419,20 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     os.close(m_fd)
                     os.close(s_fd)
 
-                # 5. REAL verify_workstation_claude_preflight -> None (mocking only systemctl subprocess)
+                # 5. REAL verify_workstation_claude_preflight -> None (mocking only systemctl subprocess, plus bwrap check if absent)
                 fake_systemd_ok = subprocess.CompletedProcess(["systemctl"], 0, b"Version=255\n", b"")
-                real_pre_ret = t2c_preflight.verify_workstation_claude_preflight(
-                    (Path(t2c_egress_bridge.__file__).resolve(), bin_dir, cfg_dir, ns_root),
-                    sandbox_root=sb,
-                    run_cmd=lambda *a, **kw: fake_systemd_ok,
-                    bus_env_fn=lambda: {"PATH": "/usr/bin:/bin"},
+                preflight_bin_ctx = (
+                    nullcontext()
+                    if os.path.exists(t2c_namespace.HOST_BWRAP_PATH)
+                    else patch.object(t2c_preflight, "_check_host_exec_binary", side_effect=lambda bd, name, **_kw: str(bd / name))
                 )
+                with preflight_bin_ctx:
+                    real_pre_ret = t2c_preflight.verify_workstation_claude_preflight(
+                        (Path(t2c_egress_bridge.__file__).resolve(), bin_dir, cfg_dir, ns_root),
+                        sandbox_root=sb,
+                        run_cmd=lambda *a, **kw: fake_systemd_ok,
+                        bus_env_fn=lambda: {"PATH": "/usr/bin:/bin"},
+                    )
                 self.assertIsNone(real_pre_ret)
 
                 # 6. REAL probe_pinned_claude_version -> tuple[str, str] (P1-1 regression! Fails on r1!)
@@ -3425,25 +3442,27 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     tree_sha256=tree_sha,
                     entrypoint_relpath="claude",
                 )
-                real_probe_out = t2c_pin.probe_pinned_claude_version(
-                    bin_dir,
-                    probe_pin,
-                    expected_uid=os.getuid(),
-                    run_cmd=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, b"2.1.355 (Claude Code)\n", b""),
-                )
+                with patch.object(t2c_pin, "verify_trusted_bwrap_binary", return_value=None):
+                    real_probe_out = t2c_pin.probe_pinned_claude_version(
+                        bin_dir,
+                        probe_pin,
+                        expected_uid=os.getuid(),
+                        run_cmd=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, b"2.1.355 (Claude Code)\n", b""),
+                    )
                 self.assertIs(type(real_probe_out), tuple)
                 self.assertEqual(len(real_probe_out), 2)
                 self.assertEqual(real_probe_out, ("2.1.355", tree_sha))
                 # Passing the REAL probe_pinned_claude_version into verify_signin_claude_version succeeds!
-                verified_ver = t2c_connect.verify_signin_claude_version(
-                    bin_dir,
-                    tree_sha256=tree_sha,
-                    entrypoint_relpath="claude",
-                    uid=os.getuid(),
-                    probe_version_fn=lambda b, p, **kw: t2c_pin.probe_pinned_claude_version(
-                        b, p, run_cmd=lambda *a, **k: subprocess.CompletedProcess(a[0], 0, b"2.1.355 (Claude Code)\n", b""), **kw
-                    ),
-                )
+                with patch.object(t2c_pin, "verify_trusted_bwrap_binary", return_value=None):
+                    verified_ver = t2c_connect.verify_signin_claude_version(
+                        bin_dir,
+                        tree_sha256=tree_sha,
+                        entrypoint_relpath="claude",
+                        uid=os.getuid(),
+                        probe_version_fn=lambda b, p, **kw: t2c_pin.probe_pinned_claude_version(
+                            b, p, run_cmd=lambda *a, **k: subprocess.CompletedProcess(a[0], 0, b"2.1.355 (Claude Code)\n", b""), **kw
+                        ),
+                    )
                 self.assertEqual(verified_ver, "2.1.355")
 
                 # 7. REAL start_bridged_unit_process -> 4-tuple (Popen, T2cNamespacePlan, BrokerControlServer, Callable)
@@ -3457,6 +3476,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     )
                 with (
+                    patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None),
                     patch.object(t2c_egress_bridge, "systemd_user_bus_env", return_value={"PATH": "/usr/bin:/bin"}),
                     patch.object(t2c_egress_bridge, "make_unit_stopper", return_value=lambda: None),
                 ):
@@ -3523,7 +3543,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         """P1-2 & P2-4 regression: 32-char label + /var/home/<8>-length & symlinked /home->var/home binds real AF_UNIX control.sock and cleans 0500/0000 scratch."""
         import pty
         import subprocess
-        from oc_claude import t2c_connect, t2c_egress_bridge, t2c_pin
+        from oc_claude import t2c_connect, t2c_egress_bridge, t2c_namespace, t2c_pin
 
         label_32 = "claude-max-label-0123456789abcde"
         self.assertEqual(len(label_32), 32)
@@ -3595,6 +3615,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                         )
                     return _make_script_proc(script)
                 with (
+                    patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None),
                     patch.object(t2c_egress_bridge, "systemd_user_bus_env", return_value={"PATH": "/usr/bin:/bin"}),
                     patch.object(t2c_egress_bridge, "make_unit_stopper", return_value=lambda: None),
                 ):
@@ -3622,6 +3643,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 )
                 out, err = io.StringIO(), io.StringIO()
                 with (
+                    patch.object(t2c_pin, "verify_trusted_bwrap_binary", return_value=None),
                     patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
                     patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
                 ):

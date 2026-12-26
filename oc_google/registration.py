@@ -3141,7 +3141,13 @@ def mark_generation_fresh(account_hold_key: str, generation: str, *, state_root:
         if existing is None or generation in existing.revoked_generations or generation in existing.cleared_generations:
             return
         cleared = (*existing.cleared_generations, generation)[-_MAX_TRACKED_GENERATIONS:]
-        updated = replace(existing, cleared_generations=cleared)
+        updated = AccountRevocationState(
+            state=existing.state,
+            trigger_label=existing.trigger_label,
+            revoked_at_ns=existing.revoked_at_ns,
+            revoked_generations=existing.revoked_generations,
+            cleared_generations=cleared,
+        )
         _write_account_revocation_in_dir(revoked_dir, account_hold_key, updated)
 
 
@@ -3362,6 +3368,19 @@ def _token_matches_any_registered_profile(candidate: RefreshTokenBuffer) -> tupl
         return "no_match", ()
 
 
+def _profile_token_match(profiles: _Directory, generation: str, candidate: RefreshTokenBuffer) -> str:
+    stored = None
+    try:
+        stored = _read_profile_dir_token(profiles.fd, generation, None)
+        matched = stored is not None and candidate.matches(stored)
+    except (OSError, ProviderConfigError, RegistrationUnavailable):
+        return "unknown"
+    finally:
+        if stored is not None:
+            stored.clear()
+    return "match" if matched else "no_match"
+
+
 def _label_profile_matches_token(
     registrations: _Directory, profiles: _Directory | None, label: str, candidate: RefreshTokenBuffer,
 ) -> str:
@@ -3378,17 +3397,7 @@ def _label_profile_matches_token(
             generation = keys[0] if len(keys) == 1 else None
         if generation is None or profiles is None:
             return "unknown"
-        reg_tok = None
-        try:
-            reg_tok = _read_profile_dir_token(profiles.fd, generation, None)
-            if reg_tok is None:
-                return "no_match"
-            return "match" if candidate.matches(reg_tok) else "no_match"
-        except (OSError, ProviderConfigError, RegistrationUnavailable):
-            return "unknown"
-        finally:
-            if reg_tok is not None:
-                reg_tok.clear()
+        return _profile_token_match(profiles, generation, candidate)
 
 
 @dataclass(frozen=True)
