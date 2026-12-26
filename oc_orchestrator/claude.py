@@ -100,7 +100,8 @@ def seed(root):
         directory.mkdir(mode=0o700)
     (config_dir / "opencode.jsonc").write_text(json.dumps(config()))
     target = program / "opencode"
-    binary = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache/oc-sandbox/fixtures/opencode-2.3.0"
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
+    binary = home / ".cache/oc-sandbox/fixtures/opencode-2.3.0"
     fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as source, target.open("xb") as output:
         if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):

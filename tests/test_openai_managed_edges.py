@@ -1524,6 +1524,26 @@ class RuntimeModuleTests(unittest.TestCase):
                     self.assertRaisesRegex(runtime.JobRuntimeError, 'failed or timed out'):
                 runtime.host_command('cat', 'f')
 
+    def test_account_home_and_host_command_resolve_linked_home_once(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            real_home = root / 'var-home' / 'u'
+            real_home.mkdir(parents=True, mode=0o700)
+            sym_parent = root / 'home'
+            sym_parent.symlink_to(root / 'var-home')
+            sym_home = sym_parent / 'u'
+            entry = types.SimpleNamespace(pw_dir=str(sym_home))
+            with patch.object(runtime.pwd, 'getpwuid', return_value=entry), \
+                    patch.object(runtime.subprocess, 'run', return_value=_done(b'ok')) as run:
+                self.assertEqual(runtime.account_home(), real_home)
+                runtime.host_command('cat', 'f')
+            self.assertIn(f'HOME={real_home}', run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs['env']['HOME'], str(real_home))
+            missing = types.SimpleNamespace(pw_dir=str(root / 'missing-home'))
+            with patch.object(runtime.pwd, 'getpwuid', return_value=missing), \
+                    self.assertRaises(FileNotFoundError):
+                runtime.account_home()
+
     def test_host_output_podman_and_inspection_reject_failures(self):
         with patch.object(runtime, 'host_command', return_value=_done(returncode=1)):
             with self.assertRaisesRegex(runtime.JobRuntimeError, r'cat check failed \(1\)'):

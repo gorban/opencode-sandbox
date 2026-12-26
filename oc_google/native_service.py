@@ -91,7 +91,9 @@ def _spawn(namespace):
     uid = os.getuid()
     runtime = f"/run/user/{uid}"
     environment = {
-        "PATH": "/usr/bin:/bin", "HOME": pwd.getpwuid(uid).pw_dir, "LANG": "C.UTF-8",
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(Path(pwd.getpwuid(uid).pw_dir).resolve(strict=True)),
+        "LANG": "C.UTF-8",
         "XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
     }
     if get_host_mode() == "local":

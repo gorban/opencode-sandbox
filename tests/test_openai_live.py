@@ -635,6 +635,28 @@ class LiveEdgeTests(unittest.TestCase):
                     patch.dict(os.environ, {"HOME": value}):
                 self.assertReason(cli.Reason.PROOF_FAILED, live.make_backend)
 
+    def test_linked_home_resolves_at_entry_while_connection_directory_stays_strict(self):
+        from oc_openai import connection_state
+
+        base = Path(live.pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-live-link-", dir=base))).resolve()
+        real_home = root / "var-home" / "u"
+        real_home.mkdir(parents=True, mode=0o700)
+        os.chmod(root / "var-home", 0o700)
+        sym_parent = root / "home"
+        sym_parent.symlink_to(root / "var-home")
+        sym_home = sym_parent / "u"
+        account = type("Account", (), {"pw_dir": str(sym_home)})
+        with patch.object(live.pwd, "getpwuid", return_value=account), \
+                patch.dict(os.environ, {"HOME": str(sym_home)}):
+            backend = live.make_backend()
+        expected = real_home / ".config" / "oc-sandbox" / "openai"
+        self.assertEqual(backend._state, expected)
+        fd = connection_state._directory(backend._state, create=True)
+        os.close(fd)
+        with self.assertRaises(OSError):
+            connection_state._directory(sym_home / ".config" / "oc-sandbox" / "openai")
+
 
 if __name__ == "__main__":
     unittest.main()

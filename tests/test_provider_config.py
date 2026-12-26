@@ -45,6 +45,29 @@ class ProviderConfigTests(unittest.TestCase):
             load_provider_config(config_dir=self.tmp / "does-not-exist", sandbox_dir=self.sandbox)
         )
 
+    def test_linked_home_resolves_at_entry_while_open_trusted_dir_stays_strict(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-cfg-link-"))).resolve()
+        real_home = root / "var-home" / "u"
+        cfg_real = real_home / ".config" / "oc-sandbox"
+        cfg_real.mkdir(parents=True, mode=0o700)
+        os.chmod(root / "var-home", 0o700)
+        os.chmod(real_home, 0o700)
+        os.chmod(real_home / ".config", 0o700)
+        sym_parent = root / "home"
+        sym_parent.symlink_to(root / "var-home")
+        sym_home = sym_parent / "u"
+        account = SimpleNamespace(pw_dir=str(sym_home))
+        with patch.object(provider_config.pwd, "getpwuid", return_value=account), \
+                patch.dict(os.environ, {"HOME": str(sym_home)}):
+            resolved = default_config_dir()
+        self.assertEqual(resolved, cfg_real)
+        sandbox = real_home / "opencode-sandbox"
+        fd = provider_config._open_trusted_dir(resolved, sandbox=sandbox)
+        self.assertIsNotNone(fd)
+        os.close(fd)
+        with self.assertRaises(ProviderConfigError):
+            provider_config._open_trusted_dir(sym_home / ".config" / "oc-sandbox", sandbox=sandbox)
+
     def test_parser_nesting_limit_is_reported_as_invalid_config(self):
         _write_toml(self.cfg_dir, "[providers]\n")
         with patch("oc_providers.config.tomllib.loads", side_effect=RecursionError):

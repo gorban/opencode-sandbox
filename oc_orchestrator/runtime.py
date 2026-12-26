@@ -58,9 +58,15 @@ def configure_host_mode(mode: str) -> None:
     _HOST_MODE = mode
 
 
+def _account_home_paths(uid):
+    raw = Path(pwd.getpwuid(uid).pw_dir)
+    return raw, raw.resolve(strict=True)
+
+
 def host(program, *args, timeout=12, check=True):
     uid = os.getuid()
-    home = pwd.getpwuid(uid).pw_dir
+    _, resolved_home = _account_home_paths(uid)
+    home = str(resolved_home)
     bus = f"/run/user/{uid}/bus"
     env = {"PATH": "/usr/bin:/bin", "HOME": home, "LC_ALL": "C",
            "XDG_RUNTIME_DIR": f"/run/user/{uid}", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}"}
@@ -280,9 +286,11 @@ class Placement:
             if ((worker_ns == relay_ns) != (kind == "net")
                     or host("readlink", path).stdout.strip() in (worker_ns, relay_ns)):
                 raise Failure(f"unexpected {kind} namespace placement")
+        raw_home, resolved_home = _account_home_paths(os.getuid())
         podman("exec", worker, CONTAINER_SHELL, "-ec",
                'test ! -e /fixture && test ! -e /sandbox && test ! -e /run/host && test ! -e /run/user'
-               ' && test ! -e /var/run/docker.sock && test ! -e "$1"', "fixture", pwd.getpwuid(os.getuid()).pw_dir)
+               ' && test ! -e /var/run/docker.sock && test ! -e "$1" && test ! -e "$2"',
+               "fixture", str(raw_home), str(resolved_home))
         podman("exec", relay, CONTAINER_SHELL, "-ec", 'test -S /fixture/provider.sock && test -r /fixture/proof')
 
     def close(self):
