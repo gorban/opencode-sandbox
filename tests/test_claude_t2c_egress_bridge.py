@@ -817,7 +817,20 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             install_root = base / "bin"
             install_root.mkdir(mode=0o700)
             claude_bin = install_root / "claude"
-            claude_bin.write_text("#!/bin/sh\necho READY\nsleep 30\n", encoding="utf-8")
+            claude_bin.write_text(
+                "#!/usr/bin/python3\n"
+                "import os, signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "cfg = os.environ['CLAUDE_CONFIG_DIR']\n"
+                "os.mkdir(os.path.join(cfg, 'backups'))\n"
+                "open(os.path.join(cfg, 'backups', '.claude.json.backup.1'), 'w').write('{}')\n"
+                "open(os.path.join(cfg, '.claude.json'), 'w').write('{}')\n"
+                "open(os.path.join(cfg, '.oauth_refresh.lock'), 'w').write('1')\n"
+                "sys.stdout.write('READY\\n')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
             claude_bin.chmod(0o500)
             install_root.chmod(0o500)
             tree_sha = t2c_pin.compute_tree_digest(install_root)
@@ -863,6 +876,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 runtime_max_sec=30,
                 allow_closed_live_route_for_testing=True,
             )
+            self.assertIn("--property=UMask=0077", plan.argv)
             try:
                 assert proc.stdout is not None
                 line = proc.stdout.readline()
@@ -884,6 +898,15 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                             s.close()
                     install_root.chmod(0o700)
                     claude_bin.chmod(0o700)
+            import stat as _stat
+            self.assertEqual(_stat.S_IMODE((cfg_dir / "backups").lstat().st_mode), 0o700)
+            self.assertEqual(_stat.S_IMODE((cfg_dir / "backups" / ".claude.json.backup.1").lstat().st_mode), 0o600)
+            self.assertEqual(_stat.S_IMODE((cfg_dir / ".claude.json").lstat().st_mode), 0o600)
+            self.assertEqual(_stat.S_IMODE((cfg_dir / ".oauth_refresh.lock").lstat().st_mode), 0o600)
+            real_scan = t2c_namespace.scan_post_run_state(
+                workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg_dir,
+            )
+            self.assertEqual(real_scan.anomalies, ())
 
     def test_egress_bridge_complete_branch_and_error_coverage(self) -> None:
         """Exhaustive error-path & edge-branch coverage for t2c_egress_bridge, holder on_turn_state, namespace CA, and broker close_control."""
@@ -1973,6 +1996,172 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 allow_nobody_uid=False,
             )
 
+    def test_pkg2_point9_seccomp_bpf_sealed_memfd_real_bwrap_and_point10_platform_idle(self):
+        import ctypes
+        import fcntl
+        import shutil
+        from oc_claude import t2c_launch
+
+        # 1. cBPF compilation for x86_64, aarch64, and unsupported arch refusal
+        bpf_x86 = t2c_namespace.build_t2c_holder_seccomp_bpf(machine="x86_64")
+        bpf_arm = t2c_namespace.build_t2c_holder_seccomp_bpf(machine="aarch64")
+        self.assertEqual(len(bpf_x86) % 8, 0)
+        self.assertEqual(len(bpf_arm) % 8, 0)
+        self.assertGreater(len(bpf_x86), 80)
+        self.assertGreater(len(bpf_arm), 80)
+        with self.assertRaises(t2c_launch.T2cRefusal) as arch_err:
+            t2c_namespace.build_t2c_holder_seccomp_bpf(machine="riscv64")
+        self.assertEqual(arch_err.exception.code, "unsupported_seccomp_arch")
+
+        # 2. Sealed memfd creation, offset 0, F_GET_SEALS=0x0F, and OSError fail-closed cleanup
+        mfd = t2c_namespace.create_sealed_seccomp_memfd(bpf_x86)
+        try:
+            self.assertEqual(os.lseek(mfd, 0, os.SEEK_CUR), 0)
+            self.assertEqual(fcntl.fcntl(mfd, 1034) & 0x0F, 0x0F)
+            self.assertEqual(os.read(mfd, len(bpf_x86) + 8), bpf_x86)
+        finally:
+            os.close(mfd)
+        with patch.object(t2c_namespace.os, "memfd_create", side_effect=OSError("no memfd")):
+            with self.assertRaises(t2c_launch.T2cRefusal) as mfd_err:
+                t2c_namespace.create_sealed_seccomp_memfd(bpf_x86)
+        self.assertEqual(mfd_err.exception.code, "seccomp_memfd_failed")
+        with patch.object(t2c_namespace.os, "write", side_effect=OSError("write err")):
+            with self.assertRaises(t2c_launch.T2cRefusal) as mfd_err2:
+                t2c_namespace.create_sealed_seccomp_memfd(bpf_x86)
+        self.assertEqual(mfd_err2.exception.code, "seccomp_memfd_failed")
+
+        # 3. _bwrap_readonly_root_mounts covers symlink lib, real dir lib, missing lib64, and ld.so.cache
+        with tempfile.TemporaryDirectory(prefix="oc-pkg2-sys-") as td:
+            sr = Path(td)
+            (sr / "lib").mkdir(mode=0o700)
+            (sr / "lib64").symlink_to("usr/lib64")
+            (sr / "etc").mkdir(mode=0o700)
+            (sr / "etc" / "ld.so.cache").write_bytes(b"cache")
+            m_full = t2c_namespace._bwrap_readonly_root_mounts(sys_root=sr, include_ld_cache=True)
+            self.assertIn("--ro-bind", m_full)
+            self.assertIn("/lib", m_full)
+            self.assertIn("usr/lib64", m_full)
+            self.assertIn("/etc/ld.so.cache", m_full)
+            (sr / "etc" / "ld.so.cache").unlink()
+            (sr / "lib").rmdir()
+            (sr / "lib").write_text("file", encoding="ascii")
+            m_min = t2c_namespace._bwrap_readonly_root_mounts(sys_root=sr, include_ld_cache=True)
+            self.assertNotIn("/etc/ld.so.cache", m_min)
+            self.assertNotIn("/lib", m_min)
+
+        # 4. Real-entry run_starter_session passes --seccomp <sealed_memfd> in argv and pass_fds
+        captured: dict[str, object] = {}
+
+        def _cap_popen(argv, **kw):
+            captured["argv"] = list(argv)
+            captured["pass_fds"] = tuple(kw.get("pass_fds", ()))
+            idx = argv.index("--seccomp")
+            sfd = int(argv[idx + 1])
+            captured["seccomp_fd"] = sfd
+            captured["offset"] = os.lseek(sfd, 0, os.SEEK_CUR)
+            captured["seals"] = fcntl.fcntl(sfd, 1034)
+            captured["bytes"] = os.read(sfd, 65536)
+            raise RuntimeError("stop-after-capture")
+
+        with patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=_cap_popen):
+            with self.assertRaisesRegex(RuntimeError, "stop-after-capture"):
+                t2c_egress_bridge.run_starter_session(
+                    bwrap_argv=("/usr/bin/bwrap", "--", "/bin/true"),
+                    control_sock=Path("/tmp/unused-ctl.sock"),
+                    control_nonce="a" * 64,
+                )
+        self.assertIn("--seccomp", captured["argv"])
+        self.assertIn(captured["seccomp_fd"], captured["pass_fds"])
+        self.assertEqual(captured["offset"], 0)
+        self.assertEqual(int(captured["seals"]) & 0x0F, 0x0F)
+        self.assertEqual(captured["bytes"], t2c_namespace.build_t2c_holder_seccomp_bpf())
+
+        # 5. Real bwrap probe verifying Seccomp: 2 and denied/allowed syscalls inside holder confinement
+        bwrap_bin = shutil.which("bwrap") or ("/usr/bin/bwrap" if os.path.exists("/usr/bin/bwrap") else None)
+        if bwrap_bin is not None:
+            probe_code = (
+                "import ctypes, errno, json, os, socket\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "status = open('/proc/self/status').read()\n"
+                "seccomp = [l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('Seccomp:')][0]\n"
+                "libc.unshare.restype = ctypes.c_int\n"
+                "ctypes.set_errno(0)\n"
+                "rc_unshare = libc.unshare(0x10000000)\n"
+                "err_unshare = ctypes.get_errno()\n"
+                "nr_keyctl = 250 if os.uname().machine == 'x86_64' else 219\n"
+                "ctypes.set_errno(0)\n"
+                "rc_keyctl = libc.syscall(nr_keyctl, 0, 0, 0, 0, 0)\n"
+                "err_keyctl = ctypes.get_errno()\n"
+                "try:\n"
+                "    socket.socketpair(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "    sp_inet_err = 0\n"
+                "except OSError as exc:\n"
+                "    sp_inet_err = exc.errno\n"
+                "a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "a.close(); b.close()\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "s.close()\n"
+                "print(json.dumps({'seccomp': seccomp, 'err_unshare': err_unshare, 'err_keyctl': err_keyctl, 'sp_inet_err': sp_inet_err}))\n"
+            )
+            sfd = t2c_namespace.create_sealed_seccomp_memfd(t2c_namespace.build_t2c_holder_seccomp_bpf())
+            try:
+                res = subprocess.run(
+                    [
+                        bwrap_bin,
+                        "--unshare-all", "--unshare-user", "--disable-userns",
+                        "--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv",
+                        *t2c_namespace._bwrap_readonly_root_mounts(include_ld_cache=True),
+                        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                        "--seccomp", str(sfd),
+                        "--", "/usr/bin/python3", "-IBS", "-c", probe_code,
+                    ],
+                    pass_fds=(sfd,), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0, check=False,
+                )
+            finally:
+                os.close(sfd)
+            if res.returncode == 0:
+                import errno
+                out = json.loads(res.stdout)
+                self.assertEqual(out["seccomp"], "2")
+                self.assertEqual(out["err_unshare"], errno.EPERM)
+                self.assertEqual(out["err_keyctl"], errno.ENOSYS)
+                self.assertEqual(out["sp_inet_err"], errno.EAFNOSUPPORT)
+
+        # 6. Point 10 + P3-2: platform.claude.com closes after platform_idle_timeout_s EVEN WHEN is_turn_active() is True
+        bridge_plat = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_FakeHostView(),
+            idle_silence_timeout_s=1860.0,
+            platform_idle_timeout_s=15.0,
+        )
+        bridge_plat.begin_turn()
+        self.assertTrue(bridge_plat.is_turn_active())
+        st_idle = t2c_egress_bridge._SpliceState(
+            to_upstream=bytearray(), to_client=bytearray(), total_bytes=100, started_at=0.0, last_activity_at=10.0,
+        )
+        self.assertFalse(bridge_plat._should_idle_close(st_idle, 24.0, expected_host="platform.claude.com"))
+        self.assertTrue(bridge_plat._should_idle_close(st_idle, 25.0, expected_host="platform.claude.com"))
+        self.assertFalse(bridge_plat._should_idle_close(st_idle, 100.0, expected_host="api.anthropic.com"))
+
+        # Cover non-regular /etc/ld.so.cache branch in _bwrap_readonly_root_mounts.
+        with tempfile.TemporaryDirectory(prefix="oc-pkg2-ldc-") as ldc_td:
+            fake_sys = Path(ldc_td)
+            (fake_sys / "etc").mkdir(mode=0o700)
+            (fake_sys / "etc" / "ld.so.cache").symlink_to(fake_sys / "nowhere")
+            ro_args = t2c_namespace._bwrap_readonly_root_mounts(sys_root=fake_sys, include_ld_cache=True)
+            self.assertNotIn("/etc/ld.so.cache", ro_args)
+
+        # P3-2: Verify Linux 5.2+ mount API + kcmp/pidfd_getfd/memfd_secret/process_mrelease are in seccomp eperm tables
+        for arch_name, kcmp_nr in (("x86_64", 312), ("aarch64", 272)):
+            eperm = t2c_namespace._SECCOMP_ARCH_TABLES[arch_name]["eperm"]
+            for nr in (kcmp_nr, 428, 429, 430, 431, 432, 433, 438, 442, 447, 448):
+                self.assertIn(nr, eperm)
+
+        # P3-4: t2c_egress_bridge.main() catches T2cRefusal cleanly and exits 126
+        with patch.object(
+            t2c_egress_bridge, "load_verified_launch_spec",
+            side_effect=t2c_launch.T2cRefusal("untrusted_bwrap_binary", direction="host", message_type="namespace"),
+        ):
+            self.assertEqual(t2c_egress_bridge.main(["/tmp/spec.json", "0" * 64]), 126)
 
 if __name__ == "__main__":
     unittest.main()

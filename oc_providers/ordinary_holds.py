@@ -33,6 +33,8 @@ ORDINARY_HOLD_REASONS: frozenset[str] = frozenset({
     "telemetry_missing_hold",
     "unsettled_crash_hold",
     "ambiguous_send_hold",
+    "post_run_state_anomaly",
+    "previous_run_not_finished",
 })
 MAX_HOLD_BYTES = 64 * 1024
 MAX_PENDING_ENTRIES = 64
@@ -1053,7 +1055,12 @@ class OrdinaryHoldStore:
 
     @staticmethod
     def _resolve_hold_reason(settlement_outcome: str, *, hold_on_ambiguity: bool) -> str | None:
-        if settlement_outcome in ("overage_hold", "telemetry_missing_hold"):
+        if settlement_outcome in (
+            "overage_hold",
+            "telemetry_missing_hold",
+            "post_run_state_anomaly",
+            "previous_run_not_finished",
+        ):
             return settlement_outcome
         if settlement_outcome == "uncertain_charged" and hold_on_ambiguity:
             return "ambiguous_send_hold"

@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import fcntl
 import json
 import os
@@ -11,6 +12,7 @@ import pwd
 import re
 import secrets
 import stat
+import struct
 import subprocess
 import time
 
@@ -38,6 +40,10 @@ _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _OPEN_RO_NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _RUN_HOST_ROOT = Path("/run/host")
 _OVERFLOW_NOBODY_UID = 65534
+_PROFILE_LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z", re.ASCII)
+_REAL_CLI_MODE_NOTE_DIRS: frozenset[str] = frozenset({
+    "plugins", "sessions", "dev-mods", "rm-guard", "seed-admin",
+})
 _CLAUDE_BACKUP_NAME_RE = re.compile(r"^\.claude\.json\.backup\.\d{1,20}\Z", re.ASCII)
 _MAX_SCAN_DEPTH = 16
 _MAX_SCAN_ENTRIES = 4096
@@ -68,6 +74,7 @@ _PRE_EXEC_TRAMPOLINE = """
 import ctypes, hashlib, hmac, os, resource, socket, stat, struct, sys
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+os.umask(0o077)
 try:
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
 except OSError:
@@ -95,8 +102,10 @@ if req_bridge:
     if os.path.exists("/proc/net/tcp6") and _listen_addrs("/proc/net/tcp6"):
         raise SystemExit(126)
     with open("/proc/self/status", "r", encoding="ascii") as fh:
-        cap_eff = next((l.split(":", 1)[1].strip() for l in fh if l.startswith("CapEff:")), "")
-    if cap_eff != "0000000000000000":
+        status_lines = fh.read().splitlines()
+    cap_eff = next((l.split(":", 1)[1].strip() for l in status_lines if l.startswith("CapEff:")), "")
+    seccomp_mode = next((l.split(":", 1)[1].strip() for l in status_lines if l.startswith("Seccomp:")), "")
+    if cap_eff != "0000000000000000" or seccomp_mode != "2":
         raise SystemExit(126)
     with open("/proc/net/dev", "r", encoding="ascii") as fh:
         ifaces = {l.split(":", 1)[0].strip() for l in fh.read().splitlines()[2:] if ":" in l}
@@ -331,6 +340,183 @@ def validate_holder_env_for_bwrap(holder_env: Mapping[str, str]) -> None:
 _validate_holder_env_for_bwrap = validate_holder_env_for_bwrap
 
 
+_BPF_LD_W_ABS = 0x20
+_BPF_JMP_JEQ_K = 0x15
+_BPF_JMP_JGE_K = 0x35
+_BPF_JMP_JSET_K = 0x45
+_BPF_RET_K = 0x06
+
+_SECCOMP_RET_KILL_PROCESS = 0x80000000
+_SECCOMP_RET_ERRNO = 0x00050000
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+
+_AUDIT_ARCH_X86_64 = 0xC000003E
+_AUDIT_ARCH_AARCH64 = 0xC00000B7
+_X32_SYSCALL_BIT = 0x40000000
+
+# CLONE_NEWTIME (0x80) | CLONE_NEWNS (0x20000) | CLONE_NEWCGROUP (0x2000000) | CLONE_NEWUTS (0x4000000)
+# | CLONE_NEWIPC (0x8000000) | CLONE_NEWUSER (0x10000000) | CLONE_NEWPID (0x20000000) | CLONE_NEWNET (0x40000000)
+_CLONE_NAMESPACE_MASK = 0x7E020080
+
+_AF_UNIX = 1
+_AF_INET = 2
+_AF_INET6 = 10
+
+# Linux ABI memfd seal constants (explicit integers for Python 3.12 + 3.15 compatibility).
+_F_ADD_SEALS = 1033
+_F_SEAL_ALL = 0x0001 | 0x0002 | 0x0004 | 0x0008
+
+_SECCOMP_ARCH_TABLES: dict[str, dict[str, object]] = {
+    "x86_64": {
+        "audit_arch": _AUDIT_ARCH_X86_64,
+        "reject_x32": True,
+        "enosys": (248, 249, 250, 425, 426, 427, 435),
+        "eperm": (
+            101, 155, 161, 165, 166, 175, 176, 246, 272, 298,
+            303, 304, 308, 310, 311, 312, 313, 320, 321, 323,
+            428, 429, 430, 431, 432, 433, 438, 442, 447, 448,
+        ),
+        "clone": 56,
+        "socket": 41,
+        "socketpair": 53,
+    },
+    "aarch64": {
+        "audit_arch": _AUDIT_ARCH_AARCH64,
+        "reject_x32": False,
+        "enosys": (217, 218, 219, 425, 426, 427, 435),
+        "eperm": (
+            39, 40, 41, 51, 97, 104, 105, 106, 117, 241,
+            264, 265, 268, 270, 271, 272, 273, 280, 282, 294,
+            428, 429, 430, 431, 432, 433, 438, 442, 447, 448,
+        ),
+        "clone": 220,
+        "socket": 198,
+        "socketpair": 199,
+    },
+}
+
+
+def _assemble_cbpf(ops: Sequence[tuple[object, ...]]) -> bytes:
+    """Two-pass assembler turning labelled cBPF ops into host-endian struct sock_filter bytes."""
+    labels: dict[str, int] = {}
+    insns: list[tuple[object, ...]] = []
+    for op in ops:
+        if op[0] == "label":
+            labels[str(op[1])] = len(insns)
+        else:
+            insns.append(op)
+    out = bytearray()
+    for idx, op in enumerate(insns):
+        kind = op[0]
+        if kind in ("ld", "ret"):
+            code = _BPF_LD_W_ABS if kind == "ld" else _BPF_RET_K
+            out.extend(struct.pack("=HBBI", code, 0, 0, int(op[1])))
+            continue
+        code, val, jt_lbl, jf_lbl = int(op[1]), int(op[2]), op[3], op[4]
+        jt = 0 if jt_lbl is None else (labels[str(jt_lbl)] - idx - 1)
+        jf = 0 if jf_lbl is None else (labels[str(jf_lbl)] - idx - 1)
+        out.extend(struct.pack("=HBBI", code, jt, jf, val))
+    return bytes(out)
+
+
+def build_t2c_holder_seccomp_bpf(*, machine: str | None = None) -> bytes:
+    """Compile host-endian cBPF seccomp filter for the bwrap T2c holder (x86_64 and aarch64)."""
+    arch = os.uname().machine if machine is None else machine
+    table = _SECCOMP_ARCH_TABLES.get(arch)
+    if table is None:
+        raise T2cRefusal(
+            "unsupported_seccomp_arch",
+            direction=_DIR_HOST, message_type=_MSG_NS, field="machine", refusal_class="upstream",
+        )
+    ops: list[tuple[object, ...]] = [
+        ("ld", 4),
+        ("jmp", _BPF_JMP_JEQ_K, table["audit_arch"], None, "kill"),
+        ("ld", 0),
+    ]
+    if table["reject_x32"]:
+        ops.append(("jmp", _BPF_JMP_JGE_K, _X32_SYSCALL_BIT, "kill", None))
+    ops.extend(("jmp", _BPF_JMP_JEQ_K, nr, "enosys", None) for nr in table["enosys"])  # type: ignore[union-attr]
+    ops.extend(("jmp", _BPF_JMP_JEQ_K, nr, "eperm", None) for nr in table["eperm"])  # type: ignore[union-attr]
+    ops.extend([
+        ("jmp", _BPF_JMP_JEQ_K, table["clone"], "check_clone", None),
+        ("jmp", _BPF_JMP_JEQ_K, table["socket"], "check_socket", None),
+        ("jmp", _BPF_JMP_JEQ_K, table["socketpair"], "check_socketpair", None),
+        ("ret", _SECCOMP_RET_ALLOW),
+        ("label", "check_clone"),
+        ("ld", 20),
+        ("jmp", _BPF_JMP_JEQ_K, 0, None, "eperm"),
+        ("ld", 16),
+        ("jmp", _BPF_JMP_JSET_K, _CLONE_NAMESPACE_MASK, "eperm", "allow"),
+        ("label", "check_socket"),
+        ("ld", 20),
+        ("jmp", _BPF_JMP_JEQ_K, 0, None, "eafnosupport"),
+        ("ld", 16),
+        ("jmp", _BPF_JMP_JEQ_K, _AF_UNIX, "allow", None),
+        ("jmp", _BPF_JMP_JEQ_K, _AF_INET, "allow", None),
+        ("jmp", _BPF_JMP_JEQ_K, _AF_INET6, "allow", "eafnosupport"),
+        ("label", "check_socketpair"),
+        ("ld", 20),
+        ("jmp", _BPF_JMP_JEQ_K, 0, None, "eafnosupport"),
+        ("ld", 16),
+        ("jmp", _BPF_JMP_JEQ_K, _AF_UNIX, "allow", "eafnosupport"),
+        ("label", "allow"),
+        ("ret", _SECCOMP_RET_ALLOW),
+        ("label", "enosys"),
+        ("ret", _SECCOMP_RET_ERRNO | errno.ENOSYS),
+        ("label", "eperm"),
+        ("ret", _SECCOMP_RET_ERRNO | errno.EPERM),
+        ("label", "eafnosupport"),
+        ("ret", _SECCOMP_RET_ERRNO | errno.EAFNOSUPPORT),
+        ("label", "kill"),
+        ("ret", _SECCOMP_RET_KILL_PROCESS),
+    ])
+    return _assemble_cbpf(ops)
+
+
+def create_sealed_seccomp_memfd(bpf_bytes: bytes) -> int:
+    """Create a sealed, seekable memfd rewound to offset 0 for bwrap --seccomp <fd>."""
+    fd = -1
+    try:
+        fd = os.memfd_create("oc-claude-seccomp", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        view = memoryview(bpf_bytes)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.lseek(fd, 0, os.SEEK_SET)
+        fcntl.fcntl(fd, _F_ADD_SEALS, _F_SEAL_ALL)
+        return fd
+    except OSError:
+        if fd >= 0:
+            os.close(fd)
+        raise T2cRefusal(
+            "seccomp_memfd_failed",
+            direction=_DIR_HOST, message_type=_MSG_NS, field="seccomp", refusal_class="upstream",
+        ) from None
+
+
+def _bwrap_readonly_root_mounts(*, sys_root: Path = Path("/"), include_ld_cache: bool = False) -> tuple[str, ...]:
+    """Build minimal vetted read-only system mounts shared by holder and version-probe bwrap invocations."""
+    args: list[str] = ["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin"]
+    for leaf in ("lib", "lib64"):
+        target = sys_root / leaf
+        try:
+            st = os.lstat(target)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            args.extend(["--symlink", f"usr/{leaf}", f"/{leaf}"])
+        elif stat.S_ISDIR(st.st_mode):
+            args.extend(["--ro-bind", f"/{leaf}", f"/{leaf}"])
+    if include_ld_cache:
+        ld_cache = sys_root / "etc" / "ld.so.cache"
+        try:
+            if stat.S_ISREG(os.lstat(ld_cache).st_mode):
+                args.extend(["--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"])
+        except OSError:
+            pass
+    return tuple(args)
+
+
 def _validate_namespace_inputs(
     *, pinned_tree_root: Path, pinned_tree_sha256: str, entrypoint_relpath: str, runtime_max_sec: int,
     holder_argv: Sequence[str], holder_env: Mapping[str, str], passwd_home: str, seccomp_fd: int | None, uid: int,
@@ -479,15 +665,14 @@ def prepare_t2c_namespace(
         "--property=TimeoutStopSec=3s",
         "--property=NoNewPrivileges=yes",
         "--property=LimitCORE=0",
+        "--property=UMask=0077",
         "--expand-environment=no",
         "--",
         HOST_BWRAP_PATH,
         "--unshare-all", "--unshare-user", "--disable-userns",
         "--cap-drop", "ALL", "--new-session", "--die-with-parent",
         "--clearenv", *setenv_args,
-        "--ro-bind", "/usr", "/usr",
-        "--symlink", "usr/bin", "/bin",
-        "--symlink", "usr/lib64", "/lib64",
+        *_bwrap_readonly_root_mounts(),
         "--proc", "/proc",
         "--dev", "/dev",
         "--bind", str(scratch_dir / "tmp"), _TMP_MOUNT,
@@ -521,24 +706,229 @@ def prepare_t2c_namespace(
     )
 
 
-@contextmanager
-def shared_config_refresh_lock(claude_config_dir: Path) -> Iterator[Path]:
-    """Serialize single-use OAuth token refreshes across up to 4 concurrent holder processes."""
-    uid = os.getuid()
-    _require_private_dir(claude_config_dir, uid=uid, field="claude_config_dir")
-    lock_path = claude_config_dir / _REFRESH_LOCK
+_RUN_OPEN_SUFFIX = "run-open"
+
+
+def profile_refresh_lock_filename(label: str) -> str:
+    """Return the validated per-profile lock filename stored in host-only state outside config_dir."""
+    if type(label) is not str or _PROFILE_LABEL_RE.fullmatch(label) is None:
+        raise T2cRefusal("untrusted_refresh_lock", direction=_DIR_HOST, message_type=_MSG_NS, field=_REFRESH_LOCK, refusal_class="upstream")
+    return f"{label}.{_REFRESH_LOCK}"
+
+
+def profile_run_open_marker_filename(label: str) -> str:
+    """Return the validated per-profile write-ahead run-open marker filename stored beside the profile lock."""
+    if type(label) is not str or _PROFILE_LABEL_RE.fullmatch(label) is None:
+        raise T2cRefusal("untrusted_run_marker", direction=_DIR_HOST, message_type=_MSG_NS, field=_RUN_OPEN_SUFFIX, refusal_class="upstream")
+    return f"{label}.{_RUN_OPEN_SUFFIX}"
+
+
+def _open_verified_locks_dir_fd(locks_dir: Path, *, uid: int, refusal_code: str) -> int:
+    try:
+        dfd = os.open(locks_dir, _OPEN_DIR)
+    except OSError:
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=_RUN_OPEN_SUFFIX, refusal_class="upstream") from None
+    info = os.fstat(dfd)
+    if info.st_uid != uid or (stat.S_IMODE(info.st_mode) & 0o077):
+        os.close(dfd)
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=_RUN_OPEN_SUFFIX, refusal_class="upstream")
+    return dfd
+
+
+def _is_trusted_marker_stat(info: os.stat_result, *, uid: int) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1 and (stat.S_IMODE(info.st_mode) & 0o077) == 0
+
+
+def check_profile_run_open_marker(locks_dir: Path, label: str, *, uid: int | None = None) -> bool:
+    """Check via dir_fd + O_NOFOLLOW whether <label>.run-open exists; fail closed on untrusted entries."""
+    marker_name = profile_run_open_marker_filename(label)
+    expected_uid = os.getuid() if uid is None else uid
+    try:
+        dfd = os.open(locks_dir, _OPEN_DIR)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise T2cRefusal("untrusted_run_marker", direction=_DIR_HOST, message_type=_MSG_NS, field=_RUN_OPEN_SUFFIX, refusal_class="upstream") from None
+    try:
+        dir_info = os.fstat(dfd)
+        if dir_info.st_uid != expected_uid or (stat.S_IMODE(dir_info.st_mode) & 0o077):
+            raise T2cRefusal("untrusted_run_marker", direction=_DIR_HOST, message_type=_MSG_NS, field=_RUN_OPEN_SUFFIX, refusal_class="upstream")
+        try:
+            st = os.lstat(marker_name, dir_fd=dfd)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise T2cRefusal("untrusted_run_marker", direction=_DIR_HOST, message_type=_MSG_NS, field=_RUN_OPEN_SUFFIX, refusal_class="upstream") from None
+        if not _is_trusted_marker_stat(st, uid=expected_uid):
+            raise T2cRefusal("untrusted_run_marker", direction=_DIR_HOST, message_type=_MSG_NS, field=_RUN_OPEN_SUFFIX, refusal_class="upstream")
+        return True
+    finally:
+        os.close(dfd)
+
+
+def create_profile_run_open_marker(
+    locks_dir: Path,
+    label: str,
+    *,
+    launch_id: str,
+    uid: int | None = None,
+    wall_clock: Callable[[], float] = time.time,
+) -> Path:
+    """Create 0600 O_EXCL O_NOFOLLOW <label>.run-open under locks_dir with file+dir fsync before spawn."""
+    marker_name = profile_run_open_marker_filename(label)
+    expected_uid = os.getuid() if uid is None else uid
+    dfd = _open_verified_locks_dir_fd(locks_dir, uid=expected_uid, refusal_code="run_marker_write_failed")
+    try:
+        payload = (
+            json.dumps({"created_at_unix": int(wall_clock()), "launch_id": launch_id}, sort_keys=True, separators=(",", ":"))
+            + "\n"
+        ).encode("ascii")
+        try:
+            mfd = os.open(marker_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+        except OSError:
+            raise T2cRefusal("run_marker_write_failed", direction=_DIR_HOST, message_type=_MSG_NS, field=_RUN_OPEN_SUFFIX, refusal_class="upstream") from None
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(mfd, view)
+                view = view[written:]
+            os.fsync(mfd)
+        except OSError:
+            raise T2cRefusal("run_marker_write_failed", direction=_DIR_HOST, message_type=_MSG_NS, field=_RUN_OPEN_SUFFIX, refusal_class="upstream") from None
+        finally:
+            os.close(mfd)
+        try:
+            os.fsync(dfd)
+        except OSError:
+            raise T2cRefusal("run_marker_write_failed", direction=_DIR_HOST, message_type=_MSG_NS, field=_RUN_OPEN_SUFFIX, refusal_class="upstream") from None
+        return locks_dir / marker_name
+    finally:
+        os.close(dfd)
+
+
+def remove_profile_run_open_marker(locks_dir: Path, label: str, *, uid: int | None = None) -> bool:
+    """Remove trusted <label>.run-open via dir_fd + fsync(dir_fd); return False on any failure or untrusted entry."""
+    marker_name = profile_run_open_marker_filename(label)
+    expected_uid = os.getuid() if uid is None else uid
+    try:
+        dfd = _open_verified_locks_dir_fd(locks_dir, uid=expected_uid, refusal_code="untrusted_run_marker")
+    except T2cRefusal:
+        return False
+    try:
+        try:
+            st = os.lstat(marker_name, dir_fd=dfd)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if not _is_trusted_marker_stat(st, uid=expected_uid):
+            return False
+        try:
+            os.unlink(marker_name, dir_fd=dfd)
+            os.fsync(dfd)
+        except OSError:
+            return False
+        return True
+    finally:
+        os.close(dfd)
+
+
+def _open_trusted_lock_file(lock_dir: Path, lock_filename: str, *, uid: int, create_dir: bool) -> tuple[int, Path, os.stat_result]:
+    if type(lock_filename) is not str or not lock_filename or "/" in lock_filename or "\x00" in lock_filename or lock_filename in (".", ".."):
+        raise T2cRefusal("untrusted_refresh_lock", direction=_DIR_HOST, message_type=_MSG_NS, field=_REFRESH_LOCK, refusal_class="upstream")
+    if create_dir:
+        try:
+            os.mkdir(lock_dir, 0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            raise T2cRefusal("untrusted_refresh_lock", direction=_DIR_HOST, message_type=_MSG_NS, field=_REFRESH_LOCK, refusal_class="upstream") from None
+    _require_private_dir(lock_dir, uid=uid, field="refresh_lock_dir")
+    lock_path = lock_dir / lock_filename
     try:
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError:
         raise T2cRefusal("untrusted_refresh_lock", direction=_DIR_HOST, message_type=_MSG_NS, field=_REFRESH_LOCK, refusal_class="upstream") from None
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or (stat.S_IMODE(info.st_mode) & 0o077):
+        os.close(fd)
+        raise T2cRefusal("untrusted_refresh_lock", direction=_DIR_HOST, message_type=_MSG_NS, field=_REFRESH_LOCK, refusal_class="upstream")
+    return fd, lock_path, info
+
+
+def _acquire_refresh_flock(
+    fd: int,
+    *,
+    deadline: float,
+    poll_interval_s: float,
+    clock: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+    is_aborted: Callable[[], bool] | None,
+    abort_event=None,
+) -> None:
+    while True:
+        if is_aborted is not None and is_aborted():
+            raise T2cRefusal("spawn_aborted", direction=_DIR_HOST, message_type=_MSG_NS, field=_REFRESH_LOCK, refusal_class="limit")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            remaining = deadline - clock()
+            if remaining <= 0.0:
+                raise T2cRefusal(
+                    "claude_profile_busy",
+                    direction=_DIR_HOST, message_type=_MSG_NS, field=_REFRESH_LOCK, refusal_class="limit",
+                ) from None
+            wait_s = min(poll_interval_s, remaining)
+            if abort_event is not None:
+                abort_event.wait(wait_s)
+            else:
+                sleep_fn(wait_s)
+    if is_aborted is not None and is_aborted():
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        raise T2cRefusal("spawn_aborted", direction=_DIR_HOST, message_type=_MSG_NS, field=_REFRESH_LOCK, refusal_class="limit")
+
+
+@contextmanager
+def shared_config_refresh_lock(
+    claude_config_dir: Path,
+    *,
+    lock_filename: str = _REFRESH_LOCK,
+    timeout_s: float = 30.0,
+    poll_interval_s: float = 0.05,
+    clock: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    deadline_monotonic: float | None = None,
+    is_aborted: Callable[[], bool] | None = None,
+    abort_event=None,
+    create_dir: bool = False,
+) -> Iterator[Path]:
+    """Serialize live holder, connect, disconnect, and recover-hold access to one Claude profile."""
+    uid = os.getuid()
+    fd, lock_path, info = _open_trusted_lock_file(claude_config_dir, lock_filename, uid=uid, create_dir=create_dir)
+    locked = False
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+        deadline = clock() + max(0.0, timeout_s) if deadline_monotonic is None else deadline_monotonic
+        _acquire_refresh_flock(
+            fd,
+            deadline=deadline,
+            poll_interval_s=poll_interval_s,
+            clock=clock,
+            sleep_fn=sleep_fn,
+            is_aborted=is_aborted,
+            abort_event=abort_event,
+        )
+        locked = True
+        try:
+            path_st = os.lstat(lock_path)
+        except OSError:
+            raise T2cRefusal("untrusted_refresh_lock", direction=_DIR_HOST, message_type=_MSG_NS, field=_REFRESH_LOCK, refusal_class="upstream") from None
+        if not os.path.samestat(info, path_st):
             raise T2cRefusal("untrusted_refresh_lock", direction=_DIR_HOST, message_type=_MSG_NS, field=_REFRESH_LOCK, refusal_class="upstream")
-        fcntl.flock(fd, fcntl.LOCK_EX)
         yield lock_path
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        if locked:
+            fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
 
@@ -777,6 +1167,125 @@ def _scan_config_backups_dir(cfg_fd: int, *, uid: int, anomalies: list[str]) -> 
         os.close(bk_fd)
 
 
+def _record_config_wide_mode(
+    rel: str, *, top_dir: str, anomalies: list[str], config_notes: list[str],
+) -> None:
+    if top_dir in _REAL_CLI_MODE_NOTE_DIRS:
+        config_notes.append(f"config_wide_mode:{rel}")
+    else:
+        anomalies.append(f"unexpected_config_mode:{rel}")
+
+
+def _scan_config_subdir_entry(
+    dir_fd: int,
+    name: str,
+    rel: str,
+    *,
+    uid: int,
+    top_dir: str,
+    depth: int,
+    seen: list[int],
+    anomalies: list[str],
+    config_notes: list[str],
+) -> None:
+    st = os.lstat(name, dir_fd=dir_fd)
+    mode = st.st_mode
+    if stat.S_ISDIR(mode):
+        if st.st_uid != uid:
+            anomalies.append(f"unexpected_config_entry:{rel}")
+            return
+        if (stat.S_IMODE(mode) & 0o077) != 0:
+            _record_config_wide_mode(rel, top_dir=top_dir, anomalies=anomalies, config_notes=config_notes)
+        try:
+            sub_fd = os.open(name, _OPEN_DIR, dir_fd=dir_fd)
+        except OSError:
+            anomalies.append(f"unexpected_config_entry:{rel}")
+            return
+        try:
+            _scan_config_subdir_recursive(
+                sub_fd, rel, uid=uid, top_dir=top_dir, depth=depth + 1,
+                seen=seen, anomalies=anomalies, config_notes=config_notes,
+            )
+        finally:
+            os.close(sub_fd)
+        return
+    if not stat.S_ISREG(mode) or st.st_uid != uid or st.st_nlink != 1:
+        anomalies.append(f"unexpected_config_entry:{rel}")
+        return
+    if (stat.S_IMODE(mode) & 0o077) != 0:
+        _record_config_wide_mode(rel, top_dir=top_dir, anomalies=anomalies, config_notes=config_notes)
+
+
+def _scan_config_subdir_recursive(
+    dir_fd: int,
+    rel_prefix: str,
+    *,
+    uid: int,
+    top_dir: str,
+    depth: int,
+    seen: list[int],
+    anomalies: list[str],
+    config_notes: list[str],
+) -> None:
+    if depth > _MAX_SCAN_DEPTH:
+        anomalies.append(f"scan_depth_exceeded:config/{rel_prefix}")
+        return
+    for name in sorted(os.listdir(dir_fd)):
+        seen[0] += 1
+        if seen[0] > _MAX_SCAN_ENTRIES:
+            anomalies.append("scan_entry_cap_exceeded:config")
+            return
+        rel = f"{rel_prefix}/{name}"
+        _scan_config_subdir_entry(
+            dir_fd, name, rel, uid=uid, top_dir=top_dir, depth=depth,
+            seen=seen, anomalies=anomalies, config_notes=config_notes,
+        )
+
+
+def _scan_config_top_entry(
+    cfg_fd: int,
+    name: str,
+    *,
+    uid: int,
+    allowed_config_files: frozenset[str],
+    seen: list[int],
+    anomalies: list[str],
+    config_notes: list[str],
+) -> None:
+    st = os.lstat(name, dir_fd=cfg_fd)
+    if name == _REFRESH_LOCK and name in allowed_config_files:
+        # Legacy refresh.lock from pre-host-lock profiles is ignored (never trusted as the active lock
+        # and never deleted here) as long as it remains a regular, single-link, owner-only file.
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != uid
+            or st.st_nlink != 1
+            or (stat.S_IMODE(st.st_mode) & 0o077) != 0
+        ):
+            anomalies.append(f"unexpected_config_entry:{name}")
+        return
+    if name in allowed_config_files:
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != uid
+            or st.st_nlink != 1
+            or (stat.S_IMODE(st.st_mode) & 0o077) != 0
+        ):
+            anomalies.append(f"unexpected_config_entry:{name}")
+        return
+    if stat.S_ISDIR(st.st_mode):
+        config_notes.append(f"config_entry:{name}")
+        _scan_config_subdir_entry(
+            cfg_fd, name, name, uid=uid, top_dir=name, depth=0,
+            seen=seen, anomalies=anomalies, config_notes=config_notes,
+        )
+        return
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:
+        anomalies.append(f"unexpected_config_entry:{name}")
+        return
+    config_notes.append(f"config_entry:{name}")
+
+
 def _scan_config_dir(
     config_dir: Path, *, uid: int, allowed_config_files: frozenset[str],
     anomalies: list[str], config_notes: list[str],
@@ -787,18 +1296,24 @@ def _scan_config_dir(
         anomalies.append("untrusted_config_dir")
         return
     try:
-        for name in sorted(os.listdir(cfg_fd)):
-            st = os.lstat(name, dir_fd=cfg_fd)
+        cfg_st = os.fstat(cfg_fd)
+        if cfg_st.st_uid != uid or stat.S_IMODE(cfg_st.st_mode) != 0o700:
+            anomalies.append("untrusted_config_dir_mode")
+        names = sorted(os.listdir(cfg_fd))
+        if "backups" in names:
+            _scan_config_backups_dir(cfg_fd, uid=uid, anomalies=anomalies)
+        seen = [0]
+        for name in names:
             if name == "backups":
-                _scan_config_backups_dir(cfg_fd, uid=uid, anomalies=anomalies)
                 continue
-            if name in allowed_config_files:
-                if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:
-                    anomalies.append(f"unexpected_config_entry:{name}")
-                continue
-            if stat.S_ISLNK(st.st_mode) or stat.S_ISSOCK(st.st_mode) or (not stat.S_ISREG(st.st_mode) and not stat.S_ISDIR(st.st_mode)):
-                anomalies.append(f"unexpected_config_entry:{name}")
-            config_notes.append(f"config_entry:{name}")
+            seen[0] += 1
+            if seen[0] > _MAX_SCAN_ENTRIES:
+                anomalies.append("scan_entry_cap_exceeded:config")
+                return
+            _scan_config_top_entry(
+                cfg_fd, name, uid=uid, allowed_config_files=allowed_config_files,
+                seen=seen, anomalies=anomalies, config_notes=config_notes,
+            )
     finally:
         os.close(cfg_fd)
 
@@ -810,11 +1325,23 @@ def scan_post_run_state(
     config_dir: Path,
     allowed_config_files: frozenset[str] = frozenset({_REFRESH_LOCK, ".credentials.json", ".claude.json"}),
 ) -> PostRunScan:
-    """Post-run fd-relative O_NOFOLLOW sentinel scan (I10/I12). Never opens .credentials.json."""
+    """Post-run fd-relative O_NOFOLLOW sentinel scan (I10/I12). Never opens .credentials.json.
+
+    Depth (_MAX_SCAN_DEPTH=16) or entry-count (_MAX_SCAN_ENTRIES=4096) overflow appends a hard
+    scan_*_exceeded anomaly so the caller fails closed and latches a durable hold.
+    """
     anomalies: list[str] = []
     config_notes: list[str] = []
-    if any(workspace_dir.iterdir()):
-        anomalies.append("workspace_dir_non_empty")
+    try:
+        wfd = os.open(workspace_dir, _OPEN_DIR)
+    except OSError:
+        anomalies.append("untrusted_workspace_dir")
+    else:
+        try:
+            if os.listdir(wfd):
+                anomalies.append("workspace_dir_non_empty")
+        finally:
+            os.close(wfd)
     for leaf in ("tmp", "runtime", "home"):
         leaf_dir = scratch_dir / leaf
         try:

@@ -1133,6 +1133,7 @@ class TestClaudeT2cNamespace(unittest.TestCase):
             os.symlink("/etc/passwd", nested_sub / "bad.lnk")
             os.mkfifo(nested_sub / "bad.fifo")
             (cfg / "refresh.lock").write_text("", encoding="ascii")
+            (cfg / "refresh.lock").chmod(0o600)
             (cfg / "unexpected.json").write_text("{}", encoding="ascii")
             sock_path = plan.scratch_dir / "runtime" / "peer.sock"
             nested_sock_path = nested_sub / "inbox.sock"

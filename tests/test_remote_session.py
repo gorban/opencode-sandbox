@@ -2018,6 +2018,7 @@ class RemoteSessionTests(unittest.TestCase):
             home_dir=home_dir,
             profile_loader=lambda: dict(snaps),
             runner_factory=runner_factory,
+            version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             scan_credentials=False,
             allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
         )

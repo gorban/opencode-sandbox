@@ -1757,11 +1757,14 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             self.assertFalse(probed[0])
 
             # Offline test opt-in exercises qualified discovery & preflight
+            def _stub_ver_probe(r, _p):
+                return "2.1.257", t2c_pin.compute_tree_digest(r)
             ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 mounted_homes=(sbox_root,),
                 profile_loader=_load, runner_factory=stub_runner,
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             # Without a local offline runner_factory, live preflight reports NEEDS_VERIFY until an egress bridge is attached
             ad_no_bridge = t2c_session_adapter.ClaudeT2cSessionAdapter(
@@ -1769,6 +1772,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 mounted_homes=(sbox_root,),
                 profile_loader=_load,
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             self.assertFalse(ad.is_qualified("api_key", "sandbox"))
             self.assertTrue(ad.is_qualified("subscription", "sandbox"))
@@ -1796,9 +1800,15 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             )
             self.assertEqual(ad_bad.preflight_instance(spec_work).readiness, ReadinessState.NEEDS_VERIFY)
 
+            mismatch_pin = t2c_pin.ClaudeBinaryPin(
+                sdk_version=pin.sdk_version,
+                claude_version="9.9.9",
+                tree_sha256=pin.tree_sha256,
+                entrypoint_relpath=pin.entrypoint_relpath,
+            )
             mismatch_snap = t2c_session_adapter.ClaudeProfileSnapshot(
                 label="work", account_hold_key=ak, install_root=inst_dir,
-                binary_pin=pin, observed_claude_version="9.9.9", models=("claude-sonnet-4-6",), config_dir=cfg_acct,
+                binary_pin=mismatch_pin, observed_claude_version="9.9.9", models=("claude-sonnet-4-6",), config_dir=cfg_acct,
             )
             ad_mis = t2c_session_adapter.ClaudeT2cSessionAdapter(
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
@@ -1827,6 +1837,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 home_dir=home_dir, mounted_homes=(mounted_home,),
                 profile_loader=_load, runner_factory=stub_runner,
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             pf_mounted = ad_mounted.preflight_instance(spec_work)
             self.assertEqual(pf_mounted.readiness, ReadinessState.NEEDS_VERIFY)
@@ -1839,6 +1850,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 home_dir=home_dir, mounted_homes=(clean_mounted,),
                 profile_loader=_load, runner_factory=stub_runner,
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             self.assertEqual(ad_clean_mounted.preflight_instance(spec_work).readiness, ReadinessState.READY)
             (clean_mounted / "a" / ".claude").mkdir(mode=0o700)
@@ -1922,17 +1934,16 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 # Good handshake but pin mismatch on broker (after route activation)
                 h_d.activate_route()
                 h_d.broker._snapshot = mismatch_snap
-                b_ok = json.dumps({"worker_token": "tok-d", "argv": ["shim"], "cwd": "/sandbox", "env": {}}).encode("ascii")
-                self.assertIn(b"pin mismatch", _raw_send(prf + struct.pack("!I", len(b_ok)) + b_ok))
-                h_d.broker._snapshot = snap
-                # Spawn limiter busy
-                h_d.broker._spawn_limiter = t2c_accounting.SpawnRateLimiter(max_live=0, max_waiters=0)
                 b_good_env = json.dumps({
                     "worker_token": "tok-d",
                     "argv": ["shim"],
                     "cwd": "/sandbox",
                     "env": {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
                 }).encode("ascii")
+                self.assertIn(b"pin mismatch", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
+                h_d.broker._snapshot = snap
+                # Spawn limiter busy
+                h_d.broker._spawn_limiter = t2c_accounting.SpawnRateLimiter(max_live=0, max_waiters=0)
                 self.assertIn(b"spawn_queue_full", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
                 # Empty EOF during handshake (covers EOFError handler cleanly)
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c_eof:
@@ -2046,6 +2057,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": snap}, runner_factory=stub_runner, scan_credentials=False,
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             with patch.object(OrdinaryHoldStore, "inspect_account", return_value=type("I", (), {"held": True, "reason": "overage_hold", "digest": "d" * 64, "recoverable": True})()):
                 self.assertEqual(ad_noscan.preflight_instance(spec_work).readiness, ReadinessState.HELD)
@@ -2065,6 +2077,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 mounted_homes=(sbox_root,),
                 profile_loader=lambda: {"work": snap_live}, runner_factory=_fake_runner_factory,
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             ad_live.configure_launch_context(derived_cwd="/sandbox/app", claude_slot_count=2)
             pf_live = ad_live.preflight_instance(spec_work)
@@ -3316,6 +3329,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 mounted_homes=(sbox,),
                 profile_loader=lambda: {"personal": snap}, runner_factory=_runner,
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             stop_event = threading.Event()
             coordinator = session_broker._SessionSlotCoordinator(stop_event)
@@ -3572,7 +3586,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 worker_token="tok-r5", allowed_opaque_models={"oc-claude-0000000000000001": "claude-sonnet-4-6"},
                 projected_models=(), hold_store=store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led2"),
                 request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
-                tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(on_revoke=lambda: rev_calls.append(2), runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
+                tools_enabled=False, options=t2c_session_adapter.ClaudeBrokerOptions(locks_dir=base / "locks", on_revoke=lambda: rev_calls.append(2), runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
                     proc=type("P", (), {})(), kill_fn=lambda: None, namespace_plan=None,
                 )),
             )
@@ -3591,6 +3605,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 self_h._on_verdict_pending()
                 raise RuntimeError("unexpected_holder_crash")
             try:
+                brk2._locks_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
                 with patch.object(t2c_holder.ClaudeT2cHolder, "run_subprocess_session", _boom):
                     with self.assertRaises(RuntimeError):
                         brk2._run_holder_session(s_a, ex, launch_obj, "oc-claude-0000000000000001", "claude-sonnet-4-6")
@@ -3671,6 +3686,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 mounted_homes=(sbox_root,),
                 profile_loader=lambda: {"work": snap}, runner_factory=_leaking_runner,
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             from oc_claude import t2c_profiles as _t2c_prof_leak
             (state_root / "profiles" / "work").mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -3958,7 +3974,10 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 allowed_opaque_models={oid: "claude-sonnet-4-6"}, projected_models=(),
                 hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / "led-1"),
                 request_budget=bud4, tools_enabled=False,
-                options=t2c_session_adapter.ClaudeBrokerOptions(profile_dir=pdir, sandbox_root=sbox),
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    profile_dir=pdir, sandbox_root=sbox,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
             )
             self.assertEqual(brk1._spawn_limiter.max_live, 1)
             brk1.start()
@@ -4001,6 +4020,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 options=t2c_session_adapter.ClaudeBrokerOptions(
                     spawn_limiter=t2c_accounting.SpawnRateLimiter(max_live=1, max_waiters=0),
                     profile_dir=pdir, sandbox_root=sbox,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
                 ),
             )
             brk_q.start()
@@ -4033,7 +4053,10 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                     allowed_opaque_models={oid: "claude-sonnet-4-6"}, projected_models=(),
                     hold_store=hold_store, rolling_ledger=t2c_accounting.DurableRollingLedger(base / f"led-{action}"),
                     request_budget=bud4, tools_enabled=False,
-                    options=t2c_session_adapter.ClaudeBrokerOptions(profile_dir=pdir, sandbox_root=sbox),
+                    options=t2c_session_adapter.ClaudeBrokerOptions(
+                        profile_dir=pdir, sandbox_root=sbox,
+                        version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                    ),
                 )
                 brk_w.start()
                 try:
@@ -4098,6 +4121,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 mounted_homes=(sbox,),
                 profile_loader=lambda: {"work": snap},
                 scan_credentials=False,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
                 allow_closed_live_route_for_testing=True,
             )
             intent = {

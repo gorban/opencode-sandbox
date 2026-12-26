@@ -347,6 +347,7 @@ class ClaudeT2cHolder:
         self._keepalive = KeepAliveTracker()
         self._tripwire = PrivatePathTripwire(config.private_paths)
         self._token_tripwire = TokenShapeTripwire(canaries=token_canaries)
+        self._stderr_tripwire = TokenShapeTripwire(canaries=token_canaries)
         self._on_turn_claim = on_turn_claim
         self._on_mid_dispatch_recheck = on_mid_dispatch_recheck
         self._on_turn_settle = on_turn_settle
@@ -1271,11 +1272,16 @@ class ClaudeT2cHolder:
         if io.sandbox_wfd in w_ready and io.to_sandbox:
             self._flush_sandbox_pipe(io, now)
 
+    def _ingest_stderr_chunk(self, chunk: bytes) -> None:
+        self._stderr.append(chunk)
+        text = chunk.decode("utf-8", errors="replace")
+        self._stderr_tripwire.check_text(text, message_type="stderr", field="stderr", streaming=True)
+
     def _service_reads(self, io: _LoopIO, r_ready: Sequence[int]) -> bool:
         if io.c_err_fd in r_ready:
             chunk, eof = _read_nonblocking(io.c_err_fd, 4096)
             if chunk:
-                self._stderr.append(chunk)
+                self._ingest_stderr_chunk(chunk)
             if eof:
                 io.c_err_open = False
         if io.c_out_fd in r_ready and not self._read_child_stdout(io):
@@ -1351,7 +1357,7 @@ class ClaudeT2cHolder:
         while io.c_err_open:
             chunk, eof = _read_nonblocking(io.c_err_fd, 4096)
             if chunk:
-                self._stderr.append(chunk)
+                self._ingest_stderr_chunk(chunk)
             if eof or not chunk:
                 io.c_err_open = not eof
                 break

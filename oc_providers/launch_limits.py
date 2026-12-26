@@ -164,6 +164,13 @@ class BudgetExceededError(RuntimeError):
                 f"{self.scope_label} is closed for the rest of this launch after {MAX_CONSECUTIVE_MISSING_USAGE} "
                 f"consecutive completed responses without readable usage. {switch_hint}"
             ),
+            "post_run_state_anomaly": (
+                f"{self.scope_label} is closed because a post-run safety check detected an unexpected state "
+                f"or unconfirmed process exit. {switch_hint}"
+            ),
+            "previous_run_not_finished": (
+                f"{self.scope_label} is closed because a previous run did not finish cleanly. {switch_hint}"
+            ),
         }
         return messages.get(self.code, f"Request refused by launch budget ({self.code}). {launch_hint}")
 

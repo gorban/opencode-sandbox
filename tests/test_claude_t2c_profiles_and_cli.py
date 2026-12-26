@@ -293,8 +293,9 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertFalse(store.inspect_account(rec_a.account_hold_key).held)
             self.assertFalse(led.has_reservations())
 
-            # refresh.lock held -> disconnect refuses!
-            rlock = rec_a.config_dir / t2c_namespace._REFRESH_LOCK
+            # Host-only profile lock held -> disconnect refuses!
+            mgr.locks_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+            rlock = mgr.locks_root / t2c_namespace.profile_refresh_lock_filename("alpha")
             rfd = os.open(rlock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             fcntl.flock(rfd, fcntl.LOCK_EX)
             try:
@@ -317,6 +318,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
                 mounted_homes=(sbox,),
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             )
             self.assertEqual(
                 ad.preflight_instance(ProviderInstanceSpec(kind="claude", label="alpha", enabled=True, auth_mode="subscription")).readiness,
@@ -559,11 +561,13 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 options=t2c_session_adapter.ClaudeBrokerOptions(
                     on_revoke=lambda: revoked.__setitem__(0, revoked[0] + 1),
                     runner_factory=lambda **_kw: t2c_session_adapter.SpawnedClaudeProcess(
-                        proc=type("P", (), {})(), kill_fn=lambda: None, namespace_plan=None,
+                        proc=type("P", (), {"poll": lambda self: 0})(), kill_fn=lambda: None, namespace_plan=None,
                     ),
                     sandbox_root=sbox,
+                    locks_dir=base / "locks",
                 ),
             )
+            brk._locks_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
             launch_obj = t2c_launch.validate_launch_inputs(
                 ["shim", "--model=oc-claude-0000000000000001"],
                 "/sandbox",
@@ -1075,17 +1079,24 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             )
             self.assertNotEqual(r_dot.returncode, 0)
 
-            # 5. Symlinked/untrusted refresh.lock and holds dirs fail closed
-            cfg_l = base / "cfg-lock"
-            cfg_l.mkdir(mode=0o700)
-            (cfg_l / "refresh.lock").symlink_to(base / "target")
-            with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "untrusted"):
-                t2c_profiles._is_refresh_lock_busy(cfg_l)
-            (cfg_l / "refresh.lock").unlink()
-            (cfg_l / "refresh.lock").write_text("", encoding="ascii")
-            (cfg_l / "refresh.lock").chmod(0o644)
+            # 5. Symlinked/untrusted host-only profile lock and holds dirs fail closed
+            mgr_l = t2c_profiles.ClaudeProfileManager(
+                home_dir=base, config_root=base / "cfg-l", sandbox_root=base / "sb-l", state_root=base / "st-l",
+            )
+            mgr_l.locks_root.mkdir(parents=True, mode=0o700)
+            (base / "st-l").chmod(0o700)
+            lock_l = mgr_l.locks_root / t2c_namespace.profile_refresh_lock_filename("alpha")
+            lock_l.symlink_to(base / "target")
+            with self.assertRaises(t2c_profiles.ClaudeProfileError) as e_sym:
+                with mgr_l._hold_profile_lock("alpha", action="disconnect", uid=os.getuid()):
+                    pass
+            self.assertEqual(e_sym.exception.code, "untrusted_refresh_lock")
+            lock_l.unlink()
+            lock_l.write_text("", encoding="ascii")
+            lock_l.chmod(0o644)
             with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "ownership/mode"):
-                t2c_profiles._is_refresh_lock_busy(cfg_l)
+                with mgr_l._hold_profile_lock("alpha", action="disconnect", uid=os.getuid()):
+                    pass
 
             holds_sym = base / "holds-sym"
             holds_sym.mkdir(mode=0o700)
@@ -1266,7 +1277,8 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "refusing connect"):
                     mgr_c3.connect("first", install_root=inst, auth_runner=_auth(u1), stream=io.StringIO())
             self.assertTrue(r_ki.config_dir.is_dir())
-            rlock_p = r_ki.config_dir / "refresh.lock"
+            mgr_c3.locks_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+            rlock_p = mgr_c3.locks_root / "first.refresh.lock"
             rlock_p.write_text("", encoding="ascii")
             rlock_p.chmod(0o600)
             rfd = os.open(rlock_p, os.O_RDWR)
@@ -2323,6 +2335,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 sandbox_root=sbox,
                 wall_clock=lambda: wall_now[0],
                 monotonic_clock=lambda: mono_now[0],
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
             ),
         )
         brk.start()
@@ -2442,6 +2455,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
                 mounted_homes=(sbox,),
                 profile_loader=lambda: {"work": snap},
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
                 allow_closed_live_route_for_testing=True,
             )
             spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription", tools="on")
@@ -2606,6 +2620,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
                     mounted_homes=(sbox,),
                     profile_loader=lambda: {"work": snap},
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
                     allow_closed_live_route_for_testing=True,
                 )
 

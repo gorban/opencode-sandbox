@@ -45,6 +45,8 @@ from oc_claude.t2c_launch import HOST_BWRAP_PATH, T2cRefusal
 from oc_claude.t2c_namespace import (
     DEFAULT_RUNTIME_MAX_SEC,
     T2cNamespacePlan,
+    build_t2c_holder_seccomp_bpf,
+    create_sealed_seccomp_memfd,
     make_unit_stopper,
     prepare_t2c_namespace,
     systemd_user_bus_env,
@@ -58,6 +60,8 @@ CLIENT_HELLO_TIMEOUT_S = 5.0
 DEFAULT_IDLE_BYTE_LIMIT = 64 * 1024 * 1024
 DEFAULT_IDLE_AGE_LIMIT_S = 1800.0
 DEFAULT_IDLE_SILENCE_TIMEOUT_S = 1860.0
+DEFAULT_PLATFORM_IDLE_TIMEOUT_S = 15.0
+_PLATFORM_HOST = "platform.claude.com"
 INFO_FD_MAX_BYTES = 4096
 INFO_FD_TIMEOUT_S = 5.0
 HELPER_WAIT_TIMEOUT_S = 5.0
@@ -252,6 +256,7 @@ class ClaudeEgressBridge:
         idle_byte_limit: int = DEFAULT_IDLE_BYTE_LIMIT,
         idle_age_limit_s: float = DEFAULT_IDLE_AGE_LIMIT_S,
         idle_silence_timeout_s: float = DEFAULT_IDLE_SILENCE_TIMEOUT_S,
+        platform_idle_timeout_s: float = DEFAULT_PLATFORM_IDLE_TIMEOUT_S,
         client_hello_timeout_s: float = CLIENT_HELLO_TIMEOUT_S,
         connect_timeout_s: float = 5.0,
         clock: Callable[[], float] = time.monotonic,
@@ -266,6 +271,7 @@ class ClaudeEgressBridge:
         self._idle_byte_limit = idle_byte_limit
         self._idle_age_limit_s = idle_age_limit_s
         self._idle_silence_timeout_s = idle_silence_timeout_s
+        self._platform_idle_timeout_s = platform_idle_timeout_s
         self._client_hello_timeout_s = client_hello_timeout_s
         self._connect_timeout_s = connect_timeout_s
         self._clock = clock
@@ -412,7 +418,7 @@ class ClaudeEgressBridge:
             except OSError:
                 self._record_refusal(expected_host, "upstream_send_failed")
                 return
-            self._splice_bidirectional(client, upstream, initial_bytes=len(raw_records))
+            self._splice_bidirectional(client, upstream, initial_bytes=len(raw_records), expected_host=expected_host)
         finally:
             self._registry.unregister_and_close(upstream)
 
@@ -448,7 +454,14 @@ class ClaudeEgressBridge:
         finally:
             self._registry.unregister_and_close(client)
 
-    def _should_idle_close(self, state: _SpliceState, now: float) -> bool:
+    def _should_idle_close(self, state: _SpliceState, now: float, *, expected_host: str = "") -> bool:
+        if (
+            expected_host == _PLATFORM_HOST
+            and not state.to_upstream
+            and not state.to_client
+            and (now - state.last_activity_at) >= self._platform_idle_timeout_s
+        ):
+            return True
         if self.is_turn_active():
             return False
         if state.total_bytes >= self._idle_byte_limit or (now - state.started_at) >= self._idle_age_limit_s:
@@ -476,7 +489,7 @@ class ClaudeEgressBridge:
         return rlist, wlist
 
     def _splice_bidirectional(
-        self, client: socket.socket, upstream: socket.socket, *, initial_bytes: int,
+        self, client: socket.socket, upstream: socket.socket, *, initial_bytes: int, expected_host: str = "",
     ) -> None:
         client.setblocking(False)
         upstream.setblocking(False)
@@ -494,7 +507,7 @@ class ClaudeEgressBridge:
             except (OSError, ValueError):
                 break
             now = self._clock()
-            if self._should_idle_close(state, now):
+            if self._should_idle_close(state, now, expected_host=expected_host):
                 break
             if not r_ready and not w_ready:
                 continue
@@ -502,7 +515,7 @@ class ClaudeEgressBridge:
             if moved > 0:
                 state.total_bytes += moved
                 state.last_activity_at = now
-                if self._should_idle_close(state, now):
+                if self._should_idle_close(state, now, expected_host=expected_host):
                     break
 
     @staticmethod
@@ -901,10 +914,13 @@ def _verify_host_bwrap_before_start(bwrap_argv: object) -> Sequence[str]:
     return bwrap_argv
 
 
-def _inject_bwrap_control_fds(bwrap_argv: Sequence[str], *, info_w: int, block_r: int) -> list[str]:
+def _inject_bwrap_control_fds(
+    bwrap_argv: Sequence[str], *, info_w: int, block_r: int, seccomp_fd: int | None = None,
+) -> list[str]:
     if not bwrap_argv or bwrap_argv[0] != HOST_BWRAP_PATH:
         raise EgressBridgeError("invalid_bwrap_argv")
-    return [HOST_BWRAP_PATH, "--info-fd", str(info_w), "--block-fd", str(block_r), *bwrap_argv[1:]]
+    seccomp_args = ["--seccomp", str(seccomp_fd)] if seccomp_fd is not None else []
+    return [HOST_BWRAP_PATH, "--info-fd", str(info_w), "--block-fd", str(block_r), *seccomp_args, *bwrap_argv[1:]]
 
 
 def _open_verified_child_netns(child_pid: int, bwrap_proc: subprocess.Popen[bytes]) -> int:
@@ -937,20 +953,25 @@ def run_starter_session(
     bridge_factory: Callable[..., ClaudeEgressBridge] = ClaudeEgressBridge,
     bind_fn: Callable[[int], list[tuple[str, socket.socket]]] = _bind_listeners_in_child_netns,
 ) -> int:
-    """Spawn bwrap with --info-fd/--block-fd, inject per-host :443 listeners, wire control.sock, and run."""
+    """Spawn bwrap with --info-fd/--block-fd/--seccomp, inject per-host :443 listeners, wire control.sock, and run."""
     _verify_host_bwrap_before_start(bwrap_argv)
-    info_r, info_w = os.pipe()
-    block_r, block_w = os.pipe()
-    os.set_inheritable(info_r, False)
-    os.set_inheritable(block_w, False)
-    full_argv = _inject_bwrap_control_fds(bwrap_argv, info_w=info_w, block_r=block_r)
+    seccomp_fd = create_sealed_seccomp_memfd(build_t2c_holder_seccomp_bpf())
+    opened_fds: list[int] = [seccomp_fd]
     try:
-        bwrap_proc = subprocess.Popen(full_argv, close_fds=True, pass_fds=(info_w, block_r))
+        info_r, info_w = os.pipe()
+        opened_fds.extend((info_r, info_w))
+        block_r, block_w = os.pipe()
+        opened_fds.extend((block_r, block_w))
+        os.set_inheritable(info_r, False)
+        os.set_inheritable(block_w, False)
+        full_argv = _inject_bwrap_control_fds(bwrap_argv, info_w=info_w, block_r=block_r, seccomp_fd=seccomp_fd)
+        bwrap_proc = subprocess.Popen(full_argv, close_fds=True, pass_fds=(info_w, block_r, seccomp_fd))
     except BaseException:
-        for fd in (info_r, info_w, block_r, block_w):
+        for fd in opened_fds:
             with suppress(OSError):
                 os.close(fd)
         raise
+    os.close(seccomp_fd)
     os.close(info_w)
     os.close(block_r)
 
@@ -1105,7 +1126,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             control_sock=Path(str(spec["control_sock"])),
             control_nonce=str(spec["control_nonce"]),
         )
-    except (EgressBridgeError, OSError, ValueError) as exc:
+    except (EgressBridgeError, OSError, ValueError) as exc:  # includes T2cRefusal (ValueError subclass)
         sys.stderr.write(f"oc-claude egress bridge error: {exc}\n")
         return 126
 

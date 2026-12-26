@@ -33,13 +33,19 @@ from oc_providers.ordinary_holds import (
 from .live_route import CLAUDE_UNAVAILABLE_MESSAGE, is_live_route_open
 from .t2c_accounting import DurableRollingLedger, _reconcile_reservations_under_recovery_fence
 from .t2c_launch import PINNED_SDK_VERSION, T2cRefusal, _strict_parse_settings_json
-from .t2c_namespace import _REFRESH_LOCK
+from .t2c_namespace import (
+    check_profile_run_open_marker,
+    profile_refresh_lock_filename,
+    remove_profile_run_open_marker,
+    shared_config_refresh_lock,
+)
 from .t2c_pin import (
     ClaudeBinaryPin,
     _MAX_FILE_BYTES,
     _MAX_TREE_BYTES,
     _MAX_TREE_FILES,
     compute_tree_digest,
+    read_observed_feature_flags,
     verify_pinned_installation,
 )
 
@@ -841,6 +847,46 @@ def _save_history(state_root: Path, history: Mapping[str, Mapping[str, str]]) ->
     _atomic_write_json(state_root, _HISTORY_FILE, dict(history))
 
 
+_PRESERVED_CARRY_REASONS: frozenset[str] = frozenset({
+    "overage_hold",
+    "telemetry_missing_hold",
+    "post_run_state_anomaly",
+    "previous_run_not_finished",
+})
+
+
+def _latch_previous_run_hold(hold_store: OrdinaryHoldStore, account_key: str) -> bool:
+    """Persist a durable previous_run_not_finished hold; return True iff safely on disk."""
+    op_id = secrets.token_hex(16)
+    rec = OrdinaryHoldRecord(
+        provider="claude",
+        account_key=account_key,
+        reason="previous_run_not_finished",
+        created_at_unix=int(time.time()),
+        launch_id=secrets.token_hex(16),
+        slot_live_id=secrets.token_hex(16),
+        operation_id=op_id,
+        model=APPROVED_CLAUDE_MODELS[0],
+        worst_case_input=200_000,
+        worst_case_output=32_768,
+        worst_case_units=232_768,
+        observed_input=None,
+        observed_output=None,
+        consecutive_missing_usage=0,
+    )
+    try:
+        hold_store.settle_pending_send(
+            account_key,
+            operation_id=op_id,
+            settlement_outcome="previous_run_not_finished",
+            hold_on_ambiguity=True,
+            hold_record=rec,
+        )
+        return True
+    except (OSError, OrdinaryHoldError):
+        return False
+
+
 def _carry_over_hold_and_rolling(
     *,
     hold_store: OrdinaryHoldStore,
@@ -856,8 +902,8 @@ def _carry_over_hold_and_rolling(
         dest_insp = hold_store.inspect_account(dest_key)
         if not dest_insp.held:
             op_id = secrets.token_hex(16)
-            carried_reason = src_insp.reason if src_insp.reason in ("overage_hold", "telemetry_missing_hold") else "ambiguous_send_hold"
-            outcome = carried_reason if carried_reason in ("overage_hold", "telemetry_missing_hold") else "uncertain_charged"
+            carried_reason = src_insp.reason if src_insp.reason in _PRESERVED_CARRY_REASONS else "ambiguous_send_hold"
+            outcome = carried_reason if carried_reason in _PRESERVED_CARRY_REASONS else "uncertain_charged"
             rec = OrdinaryHoldRecord(
                 provider="claude",
                 account_key=dest_key,
@@ -954,28 +1000,6 @@ def _has_live_slot_for_account(holds_root: Path, account_key: str) -> bool:
         os.close(base_fd)
 
 
-def _is_refresh_lock_busy(cfg_dir: Path) -> bool:
-    lock_path = cfg_dir / _REFRESH_LOCK
-    try:
-        fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        raise ClaudeProfileError("untrusted_refresh_lock", "Claude refresh lock is untrusted or unreadable.") from None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or (info.st_mode & 0o077):
-            raise ClaudeProfileError("untrusted_refresh_lock", "Claude refresh lock failed ownership/mode checks.")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
-
-
 def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedProfileRecord:
     pfile = label_dir / _PROFILE_FILE
     try:
@@ -1004,6 +1028,11 @@ def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedPro
     entry_rel = obj.get("entrypoint_relpath")
     cver = obj.get("claude_version")
     models_raw = obj.get("models")
+    flags_raw = obj.get("feature_flag_state", {})
+    flags_ok = (
+        type(flags_raw) is dict
+        and all(type(k) is str and type(v) in (str, bool, int) for k, v in flags_raw.items())
+    )
     if (
         state not in (_STATE_ENROLLING, _STATE_READY, _STATE_DISCONNECTING)
         or type(ak) is not str or _HEX64_RE.fullmatch(ak) is None
@@ -1014,6 +1043,7 @@ def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedPro
         or type(entry_rel) is not str or not entry_rel or entry_rel.startswith("/") or ".." in entry_rel.split("/")
         or type(cver) is not str or _VERSION_RE.fullmatch(cver) is None
         or type(models_raw) is not list or not models_raw or not all(m in APPROVED_CLAUDE_MODELS for m in models_raw)
+        or not flags_ok
     ):
         return LoadedProfileRecord(
             label=label, state="damaged", account_hold_key="", identity_mode="",
@@ -1026,6 +1056,7 @@ def _parse_profile_record(label: str, label_dir: Path, *, uid: int) -> LoadedPro
         claude_version=cver,
         tree_sha256=tree_sha,
         entrypoint_relpath=entry_rel,
+        feature_flag_state=dict(flags_raw),
     )
     return LoadedProfileRecord(
         label=label, state=state, account_hold_key=ak, identity_mode=id_mode,
@@ -1138,6 +1169,70 @@ class ClaudeProfileManager:
     @property
     def profiles_root(self) -> Path:
         return self._state_root / "profiles"
+
+    @property
+    def locks_root(self) -> Path:
+        return self._state_root / "locks"
+
+    @contextmanager
+    def _hold_profile_lock(self, label: str, *, action: str, uid: int) -> Iterator[Path]:
+        locks_dir = _ensure_private_dir(self.locks_root, sandbox_root=self._sandbox_root, uid=uid)
+        lock_name = profile_refresh_lock_filename(label)
+        try:
+            cm = shared_config_refresh_lock(locks_dir, lock_filename=lock_name, timeout_s=0.0)
+            lock_path = cm.__enter__()
+        except T2cRefusal as ref:
+            if ref.code == "claude_profile_busy":
+                raise ClaudeProfileError(
+                    "refresh_lock_busy",
+                    f"Cannot {action} '{label}' while a Claude session or refresh is active.",
+                ) from None
+            raise ClaudeProfileError(
+                "untrusted_refresh_lock",
+                "Claude profile lock failed ownership/mode checks.",
+            ) from None
+        try:
+            yield lock_path
+        finally:
+            cm.__exit__(None, None, None)
+
+    def _check_trusted_marker_present(self, label: str, *, uid: int) -> bool:
+        try:
+            return check_profile_run_open_marker(self.locks_root, label, uid=uid)
+        except T2cRefusal:
+            raise ClaudeProfileError(
+                "untrusted_run_marker",
+                f"Unfinished-run marker for '{label}' failed custody checks; inspect host locks directory.",
+            ) from None
+
+    def _check_run_open_marker_for_profile(
+        self,
+        label: str,
+        rec: LoadedProfileRecord | None,
+        *,
+        action: str,
+        hold_store: OrdinaryHoldStore,
+        uid: int,
+    ) -> bool:
+        """Check <label>.run-open under profile lock; latch hold & refuse ready profiles, allow disconnect escape on damaged."""
+        if not self._check_trusted_marker_present(label, uid=uid):
+            return False
+        if rec is not None and rec.state == _STATE_READY and rec.account_hold_key:
+            if _latch_previous_run_hold(hold_store, rec.account_hold_key):
+                raise ClaudeProfileError(
+                    "previous_run_not_finished",
+                    f"Previous run for '{label}' did not finish cleanly; run `oc-sandbox claude recover-hold {label}`.",
+                )
+            raise ClaudeProfileError(
+                "hold_storage_unavailable",
+                f"Previous run for '{label}' did not finish cleanly and host hold storage is not writable; marker remains in place.",
+            )
+        if action == "disconnect":
+            return True
+        raise ClaudeProfileError(
+            "previous_run_not_finished",
+            f"Profile '{label}' is damaged with an unfinished-run marker; run `oc-sandbox claude disconnect {label}` before reconnecting.",
+        )
 
     @property
     def holds_root(self) -> Path:
@@ -1394,6 +1489,7 @@ class ClaudeProfileManager:
             uid=storage.uid,
         )
         target.billing_written_flag[0] = True
+        feature_flags = read_observed_feature_flags(cfg_dir, expected_uid=storage.uid)
         _atomic_write_json(target.label_dir, _PROFILE_FILE, {
             "state": _STATE_READY,
             "account_hold_key": account_key,
@@ -1404,6 +1500,7 @@ class ClaudeProfileManager:
             "entrypoint_relpath": auth_res.entrypoint_relpath,
             "claude_version": auth_res.claude_version,
             "models": list(models),
+            "feature_flag_state": feature_flags,
         })
         return identity_mode, models
 
@@ -1465,10 +1562,13 @@ class ClaudeProfileManager:
         shared_key = derive_keyed_account_key("claude", scope_key, SHARED_UNVERIFIED_ACCOUNT_SEED)
 
         out = sys.stdout if stream is None else stream
-        with _registration_lock(profiles_dir, uid=uid):
+        with _registration_lock(profiles_dir, uid=uid), self._hold_profile_lock(label, action="connect", uid=uid):
             history = _load_history(state_dir, uid=uid)
             orig_history = dict(history)
             label_dir, existing = self._prepare_label_dir_for_connect(profiles_dir, label, uid=uid)
+            self._check_run_open_marker_for_profile(
+                label, existing, action="connect", hold_store=hold_store, uid=uid,
+            )
             prior_billing = self._snapshot_existing_billing(label_dir, uid=uid) if existing is not None else None
             if existing is not None:
                 self._sweep_orphan_entries(
@@ -1629,6 +1729,47 @@ class ClaudeProfileManager:
         except (OrdinaryHoldError, T2cRefusal) as exc:
             raise ClaudeProfileError("recovery_failed", str(exc)) from None
 
+    def _recover_hold_locked(
+        self,
+        label: str,
+        *,
+        uid: int,
+        confirm_fn: Callable[[str], bool],
+        out,
+    ) -> tuple[int, tuple[str, ...]]:
+        records = self.load_records()
+        target = next((r for r in records if r.label == label), None)
+        if target is None or target.state != _STATE_READY:
+            raise ClaudeProfileError("profile_unavailable", f"Claude profile '{label}' is not ready.")
+        account_key = target.account_hold_key
+        if _has_live_slot_for_account(self.holds_root, account_key):
+            raise ClaudeProfileError("live_slot_active", f"Cannot recover hold for '{label}' while a live Claude slot is active.")
+        has_marker = self._check_trusted_marker_present(label, uid=uid)
+        co_affected = tuple(sorted(r.label for r in records if r.state == _STATE_READY and r.account_hold_key == account_key))
+        hold_store = self._make_hold_store()
+        rolling_dir = self.rolling_root / account_key
+        rolling_ledger = DurableRollingLedger(rolling_dir) if rolling_dir.is_dir() else None
+        plan = self._prepare_recovery_plan(hold_store, account_key, co_affected)
+        has_orphans = rolling_ledger is not None and rolling_ledger.has_reservations()
+        if plan is None and not has_orphans and not has_marker:
+            out.write(f"Claude profile '{label}' has no active hold.\n")
+            return 0, ()
+        fallback_reason = "previous_run_not_finished" if has_marker else "orphan_reservations"
+        reason_label = plan.reason if plan is not None else fallback_reason
+        summary = (
+            f"Claude hold recovery for '{label}'\n"
+            f"  Co-affected labels: {', '.join(co_affected)}\n"
+            f"  Reason: {reason_label}\n"
+            f"Clear this hold? [y/N] "
+        )
+        if not confirm_fn(summary):
+            out.write("Recovery cancelled.\n")
+            return 1, ()
+        self._execute_recovery_phase2(hold_store, plan, rolling_ledger, account_key=account_key)
+        if has_marker and not remove_profile_run_open_marker(self.locks_root, label, uid=uid):
+            raise ClaudeProfileError("recovery_failed", f"Could not remove unfinished-run marker for '{label}'.")
+        return 0, co_affected
+
     def recover_hold(
         self,
         label: str,
@@ -1639,35 +1780,16 @@ class ClaudeProfileManager:
         """Two-phase TOCTOU-safe attended hold recovery (works while live route is closed; 0 prompt if unheld)."""
         if not is_valid_instance_label(label):
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
+        uid = os.getuid()
         out = sys.stdout if stream is None else stream
-        records = self.load_records()
-        target = next((r for r in records if r.label == label), None)
-        if target is None or target.state != _STATE_READY:
+        _verify_trusted_ancestor_walk(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
+        if not self.profiles_root.is_dir():
             raise ClaudeProfileError("profile_unavailable", f"Claude profile '{label}' is not ready.")
-        account_key = target.account_hold_key
-        if _has_live_slot_for_account(self.holds_root, account_key):
-            raise ClaudeProfileError("live_slot_active", f"Cannot recover hold for '{label}' while a live Claude slot is active.")
-        co_affected = tuple(sorted(r.label for r in records if r.state == _STATE_READY and r.account_hold_key == account_key))
-        hold_store = self._make_hold_store()
-        rolling_dir = self.rolling_root / account_key
-        rolling_ledger = DurableRollingLedger(rolling_dir) if rolling_dir.is_dir() else None
-        plan = self._prepare_recovery_plan(hold_store, account_key, co_affected)
-        has_orphans = rolling_ledger is not None and rolling_ledger.has_reservations()
-        if plan is None and not has_orphans:
-            out.write(f"Claude profile '{label}' has no active hold.\n")
-            return 0
-        summary = (
-            f"Claude hold recovery for '{label}'\n"
-            f"  Co-affected labels: {', '.join(co_affected)}\n"
-            f"  Reason: {plan.reason if plan is not None else 'orphan_reservations'}\n"
-            f"Clear this hold? [y/N] "
-        )
-        if not confirm_fn(summary):
-            out.write("Recovery cancelled.\n")
-            return 1
-        self._execute_recovery_phase2(hold_store, plan, rolling_ledger, account_key=account_key)
-        out.write(f"Recovered Claude hold for '{label}' (co-affected: {', '.join(co_affected)}).\n")
-        return 0
+        with _registration_lock(self.profiles_root, uid=uid), self._hold_profile_lock(label, action="recover-hold", uid=uid):
+            rc, co_affected = self._recover_hold_locked(label, uid=uid, confirm_fn=confirm_fn, out=out)
+        if co_affected:
+            out.write(f"Recovered Claude hold for '{label}' (co-affected: {', '.join(co_affected)}).\n")
+        return rc
 
     def _assert_disconnect_allowed(
         self, label: str, label_dir: Path, rec: LoadedProfileRecord, *, action: str = "disconnect",
@@ -1685,8 +1807,6 @@ class ClaudeProfileManager:
                 continue
             if child.is_symlink():
                 raise ClaudeProfileError("untrusted_cfg_dir", f"Refusing symlinked credential directory '{child.name}'.")
-            if child.is_dir() and _is_refresh_lock_busy(child):
-                raise ClaudeProfileError("refresh_lock_busy", f"Cannot {action} '{label}' while an OAuth refresh is in progress.")
 
     @staticmethod
     def _wipe_label_dir_credentials_first(label_dir: Path) -> None:
@@ -1702,7 +1822,13 @@ class ClaudeProfileManager:
         finally:
             os.close(ldfd)
 
-    def disconnect(self, label: str, *, stream=None) -> int:
+    def disconnect(
+        self,
+        label: str,
+        *,
+        confirm_fn: Callable[[str], bool] = _default_attended_prompt,
+        stream=None,
+    ) -> int:
         """Delete credentials first via O_NOFOLLOW (works while live route is closed and on damaged profiles); keep holds/rolling."""
         if not is_valid_instance_label(label):
             raise ClaudeProfileError("invalid_label", f"Invalid Claude label '{label}'.")
@@ -1711,12 +1837,24 @@ class ClaudeProfileManager:
         _verify_trusted_ancestor_walk(self._state_root, sandbox_root=self._sandbox_root, uid=uid)
         if not self.profiles_root.is_dir():
             raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
-        with _registration_lock(self.profiles_root, uid=uid):
+        hold_store = self._make_hold_store()
+        with _registration_lock(self.profiles_root, uid=uid), self._hold_profile_lock(label, action="disconnect", uid=uid):
             label_dir = self.profiles_root / label
             if not label_dir.exists() or label_dir.is_symlink():
                 raise ClaudeProfileError("profile_not_found", f"Claude profile '{label}' is not registered.")
             rec = _parse_profile_record(label, label_dir, uid=uid)
             self._assert_disconnect_allowed(label, label_dir, rec)
+            damaged_with_marker = self._check_run_open_marker_for_profile(
+                label, rec, action="disconnect", hold_store=hold_store, uid=uid,
+            )
+            if damaged_with_marker:
+                prompt = (
+                    f"Claude profile '{label}' is damaged and has an unfinished-run marker.\n"
+                    f"Disconnect and remove the damaged profile and marker? [y/N] "
+                )
+                if not confirm_fn(prompt):
+                    out.write("Disconnect cancelled.\n")
+                    return 1
             if rec.state == _STATE_READY:
                 _atomic_write_json(label_dir, _PROFILE_FILE, {
                     "state": _STATE_DISCONNECTING,
@@ -1733,7 +1871,10 @@ class ClaudeProfileManager:
             pdfd = os.open(self.profiles_root, _OPEN_DIR)
             try:
                 os.rmdir(label, dir_fd=pdfd)
+                os.fsync(pdfd)
             finally:
                 os.close(pdfd)
+            if damaged_with_marker and not remove_profile_run_open_marker(self.locks_root, label, uid=uid):
+                raise ClaudeProfileError("run_marker_remove_failed", f"Could not remove unfinished-run marker for '{label}'.")
         out.write(f"Disconnected Claude profile '{label}'. {_DISCONNECT_REVOCATION_NOTE}\n")
         return 0

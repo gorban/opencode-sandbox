@@ -101,6 +101,11 @@ def format_spawn_busy_message(
     max_wait_s: float = MAX_SPAWN_QUEUE_WAIT_S,
 ) -> str:
     """Return a clear one-sentence non-strike busy/rate-cap message."""
+    if code == "claude_profile_busy":
+        return (
+            "Another Claude turn is currently active for this profile; retry once it finishes "
+            "(concurrent sessions stay serialized at 1 until concurrent token-refresh safety is verified)."
+        )
     if code == "spawn_queue_full":
         return (
             f"Claude spawn queue is full ({max_live} live, {max_waiters} waiting); "
@@ -643,41 +648,58 @@ class SpawnRateLimiter:
         if len(self._hour_timestamps) >= self._max_per_hour:
             raise T2cRefusal("spawn_hourly_cap_reached", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
 
-    def acquire(self, *, wait_fn: Callable[[float], None] | None = None) -> None:
-        """Acquire one live spawn slot, waiting in bounded queue if all 4 slots are busy."""
+    def acquire(
+        self,
+        *,
+        wait_fn: Callable[[float], None] | None = None,
+        deadline_monotonic: float | None = None,
+        is_aborted: Callable[[], bool] | None = None,
+    ) -> None:
+        """Acquire one live spawn slot, waiting in bounded queue if the live slot limit is busy."""
         with self._cond:
-            deadline = self._clock() + self._max_wait_s
-            self._wait_for_live_slot_locked(deadline, wait_fn=wait_fn)
+            deadline = self._clock() + self._max_wait_s if deadline_monotonic is None else deadline_monotonic
+            self._wait_for_live_slot_locked(deadline, wait_fn=wait_fn, is_aborted=is_aborted)
             now = self._clock()
             self._check_rates_locked(now)
             self._live += 1
             self._job_spawns += 1
             self._hour_timestamps.append(now)
 
-    def _check_aborted_locked(self, *, notify: bool = False) -> None:
-        if self._is_aborted is not None and self._is_aborted():
+    def _check_aborted_locked(
+        self, *, notify: bool = False, is_aborted: Callable[[], bool] | None = None,
+    ) -> None:
+        aborted = (self._is_aborted is not None and self._is_aborted()) or (
+            is_aborted is not None and is_aborted()
+        )
+        if aborted:
             if notify:
                 self._cond.notify_all()
             raise T2cRefusal("spawn_aborted", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
 
-    def _wait_for_live_slot_locked(self, deadline: float, *, wait_fn: Callable[[float], None] | None) -> None:
+    def _wait_for_live_slot_locked(
+        self,
+        deadline: float,
+        *,
+        wait_fn: Callable[[float], None] | None,
+        is_aborted: Callable[[], bool] | None = None,
+    ) -> None:
         if self._live < self._max_live:
-            self._check_aborted_locked()
+            self._check_aborted_locked(is_aborted=is_aborted)
             return
         if self._waiters >= self._max_waiters:
             raise T2cRefusal("spawn_queue_full", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
         self._waiters += 1
         try:
             while self._live >= self._max_live:
-                self._check_aborted_locked(notify=True)
+                self._check_aborted_locked(notify=True, is_aborted=is_aborted)
                 remaining = deadline - self._clock()
                 if remaining <= 0:
                     raise T2cRefusal("spawn_queue_timeout", direction=_DIR_HOST, message_type=_MSG_ACCT, refusal_class=_REFUSAL_LIMIT)
                 if wait_fn is not None:
                     wait_fn(remaining)
                 else:
-                    self._cond.wait(timeout=remaining)
-            self._check_aborted_locked(notify=True)
+                    self._cond.wait(timeout=min(0.05, remaining))
+            self._check_aborted_locked(notify=True, is_aborted=is_aborted)
         finally:
             self._waiters -= 1
 
