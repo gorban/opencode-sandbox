@@ -3425,12 +3425,18 @@ class GoogleStandaloneStatusAndDisconnectEdgeTests(unittest.TestCase):
                 connect.disconnect_for("crashedref", runtime_parent=self.runtime)
 
             # Once LOCK_SH is released, disconnect_for inspects refresh-custody.json unit and cleans up cleanly!
+            from oc_google.metadata_destination import RevokeOutcome
+            mock_revoke = Mock(return_value=RevokeOutcome.ACCEPTED)
             with (
                 patch.object(connect, "_attended_owner", return_value=nullcontext(owner)),
                 patch.object(connect, "_check_unit_inactive") as mock_unit,
             ):
-                self.assertEqual(connect.disconnect_for("crashedref", runtime_parent=self.runtime), 0)
+                self.assertEqual(
+                    connect.disconnect_for("crashedref", runtime_parent=self.runtime, _revoke=mock_revoke),
+                    0,
+                )
             mock_unit.assert_called_once_with(unit)
+            mock_revoke.assert_called_once()
             self.assertFalse(reg_info["reg_dir"].exists())
 
         # 4. Real on-disk legacy v2 registration WITH cold-custody.json & cold-invocation.json reports ready + v2 hint!

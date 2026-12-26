@@ -627,29 +627,7 @@ def _parse_volume_scan_output(res: subprocess.CompletedProcess) -> tuple[str, ..
     return tuple(sorted(f"home_vol:{item}" for item in parsed))
 
 
-def scan_podman_volume_competing_credentials(
-    volume_name: str,
-    *,
-    relay_image: str,
-    run_podman: Callable[..., subprocess.CompletedProcess],
-    selinux_level: str | None = None,
-    timeout_s: int = 15,
-) -> tuple[str, ...]:
-    """Scan a Podman home_vol (/root) read-only via a self-contained stdin script with zero repo bind mounts."""
-    if (
-        not _is_valid_volume_name(volume_name)
-        or not _is_valid_relay_image(relay_image)
-        or (selinux_level is not None and not _is_valid_selinux_level(selinux_level))
-    ):
-        return ("untrusted_cred_candidate:home_vol_invalid_spec",)
-    try:
-        exists = run_podman("volume", "exists", volume_name, timeout=min(timeout_s, 10), check=False)
-    except Exception:
-        return ("untrusted_cred_candidate:home_vol_probe_failed",)
-    if exists.returncode == 1:
-        return ()
-    if exists.returncode != 0:
-        return ("untrusted_cred_candidate:home_vol_probe_failed",)
+def _build_volume_scan_args(volume_name: str, *, relay_image: str, selinux_level: str | None) -> list[str]:
     args = [
         "run", "--rm", "-i",
         "--pull=never",
@@ -667,16 +645,55 @@ def scan_podman_volume_competing_credentials(
         "--entrypoint", _RELAY_IMAGE_PYTHON,
         relay_image, "-IB", "-",
     ])
+    return args
+
+
+def _probe_podman_volume_exists(
+    volume_name: str,
+    *,
+    run_podman: Callable[..., subprocess.CompletedProcess],
+    timeout_s: int,
+) -> int | None:
     try:
-        res = run_podman(
-            *args,
-            timeout=timeout_s,
-            check=False,
-            input_data=_VOLUME_SCAN_SCRIPT.encode("ascii"),
-        )
+        return run_podman("volume", "exists", volume_name, timeout=min(timeout_s, 10), check=False).returncode
     except Exception:
-        return (_HOME_VOL_SCAN_FAILED,)
-    return _parse_volume_scan_output(res)
+        return None
+
+
+def scan_podman_volume_competing_credentials(
+    volume_name: str,
+    *,
+    relay_image: str,
+    run_podman: Callable[..., subprocess.CompletedProcess],
+    selinux_level: str | None = None,
+    timeout_s: int = 15,
+) -> tuple[str, ...]:
+    """Scan a Podman home_vol (/root) read-only via a self-contained stdin script with zero repo bind mounts."""
+    findings: list[str] = []
+    if (
+        not _is_valid_volume_name(volume_name)
+        or not _is_valid_relay_image(relay_image)
+        or (selinux_level is not None and not _is_valid_selinux_level(selinux_level))
+    ):
+        findings.append("untrusted_cred_candidate:home_vol_invalid_spec")
+    else:
+        rc = _probe_podman_volume_exists(volume_name, run_podman=run_podman, timeout_s=timeout_s)
+        if rc == 0:
+            args = _build_volume_scan_args(volume_name, relay_image=relay_image, selinux_level=selinux_level)
+            try:
+                res = run_podman(
+                    *args,
+                    timeout=timeout_s,
+                    check=False,
+                    input_data=_VOLUME_SCAN_SCRIPT.encode("ascii"),
+                )
+            except Exception:
+                findings.append(_HOME_VOL_SCAN_FAILED)
+            else:
+                findings.extend(_parse_volume_scan_output(res))
+        elif rc != 1:
+            findings.append("untrusted_cred_candidate:home_vol_probe_failed")
+    return tuple(findings)
 
 
 def _is_real_dir_nofollow(path: Path) -> bool:

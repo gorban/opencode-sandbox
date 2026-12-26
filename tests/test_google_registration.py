@@ -2513,8 +2513,12 @@ class RevocationStateAndCleanupTest(unittest.TestCase):
         toctou_dir.mkdir(mode=0o700)
         scan2 = registration.scan_cleanup_targets(check_unit_inactive=lambda _u: None, runtime_parent=self.rt_parent)
         target_t = [t for t in scan2.targets if t.name == toctou_gen][0]
+        old_ino = toctou_dir.stat().st_ino
+        swap_dir = state / "profiles" / f".swap-{toctou_gen}"
+        swap_dir.mkdir(mode=0o700)
         toctou_dir.rmdir()
-        toctou_dir.mkdir(mode=0o700)
+        swap_dir.rename(toctou_dir)
+        self.assertNotEqual(toctou_dir.stat().st_ino, old_ino)
         with self.assertRaisesRegex(registration.RegistrationUnavailable, "changed during confirmation"):
             registration.execute_cleanup_target(
                 target_t, local_only=True, revoke_fn=lambda _t: "no_token",
