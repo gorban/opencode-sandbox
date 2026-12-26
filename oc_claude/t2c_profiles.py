@@ -970,6 +970,7 @@ def _carry_over_hold_and_rolling(
                 observed_input=None,
                 observed_output=None,
                 consecutive_missing_usage=0,
+                finding_kind=getattr(getattr(src_insp, "record", None), "finding_kind", None),
             )
             hold_store.settle_pending_send(
                 dest_key,
@@ -1753,7 +1754,9 @@ class ClaudeProfileManager:
         if not insp.held:
             return "", False
         damaged = insp.digest == "corrupt" or insp.reason in _DAMAGED_HOLD_REASONS
-        return f" [HELD: {insp.reason}]", damaged
+        kind = getattr(getattr(insp, "record", None), "finding_kind", None)
+        reason_text = f"{insp.reason}: {kind}" if kind else insp.reason
+        return f" [HELD: {reason_text}]", damaged
 
     def status(self, *, stream=None) -> int:
         """Print redacted status for all Claude labels (works while live route is closed; returns 1 on damaged state)."""
@@ -1804,6 +1807,13 @@ class ClaudeProfileManager:
         except (OrdinaryHoldError, T2cRefusal) as exc:
             raise ClaudeProfileError("recovery_failed", str(exc)) from None
 
+    @staticmethod
+    def _format_recovery_reason(plan, fallback_reason: str) -> str:
+        if plan is None:
+            return fallback_reason
+        kind = getattr(getattr(plan, "hold_record", None), "finding_kind", None)
+        return f"{plan.reason}: {kind}" if kind else plan.reason
+
     def _recover_hold_locked(
         self,
         label: str,
@@ -1830,7 +1840,7 @@ class ClaudeProfileManager:
             out.write(f"Claude profile '{label}' has no active hold.\n")
             return 0, ()
         fallback_reason = "previous_run_not_finished" if has_marker else "orphan_reservations"
-        reason_label = plan.reason if plan is not None else fallback_reason
+        reason_label = self._format_recovery_reason(plan, fallback_reason)
         summary = (
             f"Claude hold recovery for '{label}'\n"
             f"  Co-affected labels: {', '.join(co_affected)}\n"

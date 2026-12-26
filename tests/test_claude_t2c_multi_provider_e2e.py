@@ -5198,6 +5198,311 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     self.assertIn("nested Claude subagents", sub_msg)
                     self.assertIn("only one Claude turn", sub_msg)
 
+    def test_post_run_inbox_socket_reaped_no_hold_cleanup_and_finding_kind_surfacing(self):
+        import io
+        import socket as sock_mod
+        from oc_claude import t2c_accounting, t2c_namespace, t2c_profiles
+        from oc_claude.t2c_session_adapter import (
+            ClaudeBrokerOptions,
+            ClaudeT2cBroker,
+            ClaudeT2cSessionAdapter,
+            SpawnedClaudeProcess,
+        )
+        from oc_providers import ordinary_holds
+        from oc_providers.contracts import (
+            InstancePreflight,
+            ProviderInstanceSpec,
+            ProviderIntegrityError,
+            ReadinessState,
+        )
+
+        def _bind_sock(path: Path, mode: int = 0o600) -> None:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(path.parent, 0o700)
+            srv = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            try:
+                srv.bind(str(path))
+            finally:
+                srv.close()
+            os.chmod(path, mode)
+
+        def _make_plan(sc: Path, ws: Path) -> t2c_namespace.T2cNamespacePlan:
+            for d in (ws, sc, sc / "tmp", sc / "runtime", sc / "home"):
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
+            return t2c_namespace.T2cNamespacePlan(
+                unit="oc-claude-t2c-0123456789abcdef01234567.service",
+                description="test-holder",
+                argv=("true",),
+                workspace_dir=ws,
+                managed_settings_dir=sc,
+                etc_dir=sc,
+                scratch_dir=sc,
+                config_lock_path=sc / "refresh.lock",
+                post_execve_dumpable_note="ok",
+            )
+
+        class _FakeProc:
+            def __init__(self, rc: int | None = 0) -> None:
+                self._rc = rc
+                self.stdin = None
+                self.stdout = None
+                self.stderr = None
+
+            def poll(self):
+                return self._rc
+
+            def wait(self, timeout=None):
+                del timeout
+                return self._rc
+
+        with tempfile.TemporaryDirectory(prefix="oc-prs-") as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+            home = root / "home"
+            cfg_root = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg_root, sbox, state):
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
+
+            mgr = t2c_profiles.ClaudeProfileManager(
+                state_root=state, sandbox_root=sbox, allow_closed_live_route_for_testing=True,
+            )
+            install = root / "inst"
+            install.mkdir(mode=0o700)
+            (install / "claude").write_text("#!/bin/sh\necho 2.1.257\n", encoding="ascii")
+            os.chmod(install / "claude", 0o700)
+
+            def _auth_ok(_bin_dir, cfg_dir):
+                (cfg_dir / ".credentials.json").write_text("{}", encoding="ascii")
+                os.chmod(cfg_dir / ".credentials.json", 0o600)
+                (cfg_dir / ".claude.json").write_text("{}", encoding="ascii")
+                os.chmod(cfg_dir / ".claude.json", 0o600)
+                return t2c_profiles.AuthStatusResult(
+                    "2.1.257", "claude", "11111111-1111-4111-8111-111111111111",
+                )
+
+            rec = mgr.connect(
+                "work",
+                install_root=install,
+                auth_runner=_auth_ok,
+                stream=io.StringIO(),
+                billing_prompt_fn=lambda _p: "y",
+            )
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label="work",
+                account_hold_key=rec.account_hold_key,
+                install_root=rec.install_root,
+                binary_pin=rec.binary_pin,
+                observed_claude_version=rec.observed_claude_version,
+                models=rec.models,
+                config_dir=rec.config_dir,
+            )
+
+            hold_store = mgr._make_hold_store()
+            ledger = t2c_accounting.DurableRollingLedger(state / "rolling" / snap.account_hold_key)
+
+            def _make_broker(tag: str) -> ClaudeT2cBroker:
+                brk = ClaudeT2cBroker(
+                    snapshot=snap,
+                    socket_path=root / f"brk-{tag}.sock",
+                    relay_proof=b"p" * 32,
+                    worker_token="t" * 32,
+                    allowed_opaque_models={"m" * 16: "claude-sonnet-4-6"},
+                    projected_models=(),
+                    hold_store=hold_store,
+                    rolling_ledger=ledger,
+                    request_budget=None,
+                    tools_enabled=False,
+                    options=ClaudeBrokerOptions(
+                        profile_dir=state / "profiles" / "work",
+                        sandbox_root=sbox,
+                    ),
+                )
+                brk._slot_live_id = tag[0] * 32
+                return brk
+
+            broker = _make_broker("a")
+
+            # 1. Known runtime/cc-socks/2.sock after confirmed reap: NO hold + _cleanup_holder_scratch unlinks socket!
+            sc1 = root / "sc1"
+            ws1 = root / "ws1"
+            priv1 = root / "priv1"
+            priv1.mkdir(mode=0o700)
+            plan1 = _make_plan(sc1, ws1)
+            sock1 = sc1 / "runtime" / "cc-socks" / "2.sock"
+            _bind_sock(sock1, 0o600)
+            sp1 = SpawnedClaudeProcess(proc=_FakeProc(0), kill_fn=lambda: None, namespace_plan=plan1)
+            r1, w1 = os.pipe()
+            try:
+                safe1 = broker._finalize_holder_post_run(sp1, out_w=w1, model="claude-sonnet-4-6")
+            finally:
+                os.close(w1)
+                data1 = os.read(r1, 4096)
+                os.close(r1)
+            self.assertTrue(safe1)
+            self.assertEqual(data1, b"")
+            self.assertFalse(hold_store.inspect_account(snap.account_hold_key).held)
+            cleaned = t2c_session_adapter._cleanup_holder_scratch(priv1, plan1)
+            self.assertTrue(cleaned)
+            self.assertFalse(sock1.exists())
+            self.assertFalse(sc1.exists())
+            self.assertFalse(priv1.exists())
+
+            # 2. Same socket with UNCONFIRMED reap -> HOLDS with finding_kind=holder_termination_unconfirmed
+            sc2 = root / "sc2"
+            ws2 = root / "ws2"
+            plan2 = _make_plan(sc2, ws2)
+            _bind_sock(sc2 / "runtime" / "cc-socks" / "2.sock", 0o600)
+            sp2 = SpawnedClaudeProcess(proc=_FakeProc(None), kill_fn=lambda: None, namespace_plan=plan2)
+            r2, w2 = os.pipe()
+            try:
+                with patch.object(ClaudeT2cBroker, "_ensure_holder_reaped", return_value=False):
+                    persisted2 = broker._finalize_holder_post_run(sp2, out_w=w2, model="claude-sonnet-4-6")
+            finally:
+                os.close(w2)
+                msg2 = os.read(r2, 4096).decode("utf-8")
+                os.close(r2)
+            self.assertTrue(persisted2)
+            self.assertIn("holder_termination_unconfirmed", msg2)
+            insp2 = hold_store.inspect_account(snap.account_hold_key)
+            self.assertTrue(insp2.held)
+            self.assertEqual(insp2.reason, "post_run_state_anomaly")
+            self.assertIsNotNone(insp2.record)
+            self.assertEqual(insp2.record.finding_kind, "holder_termination_unconfirmed")
+            rec_plan2 = hold_store.prepare_recovery(snap.account_hold_key, affected_labels=("work",))
+            self.assertIsNotNone(rec_plan2)
+            hold_store.execute_recovery(rec_plan2)
+
+            # 3. Disallowed socket runtime/cc-socks/secret-child-name.sock -> HOLDS with finding_kind=unexpected_socket
+            #    and surfaces closed-set kind everywhere WITHOUT leaking raw filename!
+            broker3 = _make_broker("c")
+            sc3 = root / "sc3"
+            ws3 = root / "ws3"
+            plan3 = _make_plan(sc3, ws3)
+            _bind_sock(sc3 / "runtime" / "cc-socks" / "secret-child-name.sock", 0o600)
+            sp3 = SpawnedClaudeProcess(proc=_FakeProc(0), kill_fn=lambda: None, namespace_plan=plan3)
+            r3, w3 = os.pipe()
+            try:
+                persisted3 = broker3._finalize_holder_post_run(sp3, out_w=w3, model="claude-sonnet-4-6")
+            finally:
+                os.close(w3)
+                msg3 = os.read(r3, 4096).decode("utf-8")
+                os.close(r3)
+            self.assertTrue(persisted3)
+            self.assertIn("unexpected_socket", msg3)
+            self.assertNotIn("secret-child-name", msg3)
+
+            insp3 = hold_store.inspect_account(snap.account_hold_key)
+            self.assertTrue(insp3.held)
+            self.assertEqual(insp3.reason, "post_run_state_anomaly")
+            self.assertEqual(insp3.record.finding_kind, "unexpected_socket")
+
+            # Verify on-disk ordinary-hold.json contains finding_kind and never raw filename
+            hold_json_path = state / "holds" / "ordinary-holds" / snap.account_hold_key / "ordinary-hold.json"
+            hold_raw = hold_json_path.read_text(encoding="utf-8")
+            self.assertEqual(json.loads(hold_raw)["finding_kind"], "unexpected_socket")
+            self.assertNotIn("secret-child-name", hold_raw)
+
+            # Verify status, recover-hold prompt, preflight_instance, open_slot, live broker check, and carry-over
+            status_buf = io.StringIO()
+            self.assertEqual(mgr.status(stream=status_buf), 0)
+            self.assertIn("[HELD: post_run_state_anomaly: unexpected_socket]", status_buf.getvalue())
+
+            prompts: list[str] = []
+            rec_buf = io.StringIO()
+            self.assertEqual(
+                mgr.recover_hold("work", confirm_fn=lambda p: (prompts.append(p), False)[1], stream=rec_buf),
+                1,
+            )
+            self.assertIn("Reason: post_run_state_anomaly: unexpected_socket", prompts[0])
+
+            adapter = ClaudeT2cSessionAdapter(
+                config_root=cfg_root,
+                sandbox_root=sbox,
+                state_root=state,
+                home_dir=home,
+                mounted_homes=(sbox,),
+                allow_closed_live_route_for_testing=True,
+            )
+            spec = ProviderInstanceSpec(kind="claude", label="work", auth_mode="subscription", enabled=True)
+            pf = adapter.preflight_instance(spec)
+            self.assertEqual(pf.readiness, ReadinessState.HELD)
+            self.assertIn("post_run_state_anomaly: unexpected_socket", pf.ordinary_hold.detail)
+
+            broker_check = _make_broker("e")
+            admit_refusal = broker_check._pre_spawn_refusal()
+            self.assertIsNotNone(admit_refusal)
+            self.assertIn("post_run_state_anomaly: unexpected_socket", admit_refusal[1])
+
+            # open_slot also surfaces finding_kind when hold is latched after READY preflight
+            ready_pf = InstancePreflight(spec=spec, readiness=ReadinessState.READY, handle=snap)
+            slot_dir = root / "slot-held"
+            slot_dir.mkdir(mode=0o700)
+            with self.assertRaises(ProviderIntegrityError) as open_err:
+                with adapter.open_slot(
+                    ready_pf,
+                    slot_root=slot_dir,
+                    slot_index=0,
+                    port=41001,
+                    worker_token="w" * 32,
+                    acknowledged_exposure_digest="",
+                    on_revoke=lambda: None,
+                    request_budget=object(),
+                ):
+                    pass
+            self.assertIn("post_run_state_anomaly: unexpected_socket", str(open_err.exception))
+
+            # Carry-over preserves finding_kind across account keys
+            dest_key = "9" * 64
+            t2c_profiles._carry_over_hold_and_rolling(
+                hold_store=hold_store,
+                rolling_root=state / "rolling",
+                source_key=snap.account_hold_key,
+                dest_key=dest_key,
+            )
+            dest_insp = hold_store.inspect_account(dest_key)
+            self.assertTrue(dest_insp.held)
+            self.assertEqual(dest_insp.record.finding_kind, "unexpected_socket")
+
+            # 4. OrdinaryHoldRecord schema validation for finding_kind (encode invalid, corrupt on disk, legacy v1)
+            bad_rec = ordinary_holds.OrdinaryHoldRecord(
+                provider="claude",
+                account_key=snap.account_hold_key,
+                reason="post_run_state_anomaly",
+                created_at_unix=1,
+                launch_id="a" * 32,
+                slot_live_id="b" * 32,
+                operation_id="c" * 32,
+                model="claude-sonnet-4-6",
+                worst_case_input=10,
+                worst_case_output=10,
+                worst_case_units=20,
+                observed_input=None,
+                observed_output=None,
+                consecutive_missing_usage=0,
+                finding_kind="not_in_closed_set",
+            )
+            with self.assertRaises(ValueError):
+                ordinary_holds._encode_hold_record(bad_rec)
+
+            parsed = json.loads(hold_raw)
+            for bad_val in ("evil_raw_name", 123, None):
+                tampered = dict(parsed)
+                tampered["finding_kind"] = bad_val
+                with self.assertRaises(ordinary_holds.OrdinaryHoldError):
+                    ordinary_holds._validate_hold_payload(
+                        tampered, expected_provider="claude", expected_account_key=snap.account_hold_key,
+                    )
+            legacy = dict(parsed)
+            legacy.pop("finding_kind")
+            leg_rec = ordinary_holds._validate_hold_payload(
+                legacy, expected_provider="claude", expected_account_key=snap.account_hold_key,
+            )
+            self.assertIsNone(leg_rec.finding_kind)
+
 
 if __name__ == "__main__":
     unittest.main()

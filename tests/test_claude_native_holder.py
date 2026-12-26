@@ -3410,3 +3410,197 @@ for line in sys.stdin:
                     t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg)
             self.assertTrue(owner_file.exists())
             self.assertEqual(t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg), (".oauth_refresh.lock.owner",))
+
+    def test_post_run_known_inbox_socket_strict_allowlist_and_stale_claude_json_cleanup(self):
+        import socket as sock_mod
+        from oc_claude import t2c_launch, t2c_namespace
+
+        def _bind_sock(path: Path, mode: int = 0o600) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            srv = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            try:
+                srv.bind(str(path))
+            finally:
+                srv.close()
+            os.chmod(path, mode)
+
+        def _fresh_layout(parent: Path) -> tuple[Path, Path, Path]:
+            ws = parent / "w"
+            sc = parent / "s"
+            cfg = parent / "c"
+            for d in (ws, sc, sc / "tmp", sc / "runtime", sc / "home", cfg):
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
+            return ws, sc, cfg
+
+        with tempfile.TemporaryDirectory(prefix="oc-sk-") as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+
+            # 1. Exact measured socket runtime/cc-socks/2.sock: strict by default, note when opted in
+            ws, sc, cfg = _fresh_layout(root / "a")
+            cc_dir = sc / "runtime" / "cc-socks"
+            cc_dir.mkdir(mode=0o700)
+            os.chmod(cc_dir, 0o700)
+            sock2 = cc_dir / "2.sock"
+            _bind_sock(sock2, 0o600)
+
+            default_scan = t2c_namespace.scan_post_run_state(workspace_dir=ws, scratch_dir=sc, config_dir=cfg)
+            self.assertEqual(default_scan.anomalies, ("unexpected_socket:runtime/cc-socks/2.sock",))
+            self.assertEqual(default_scan.config_notes, ())
+
+            opted_scan = t2c_namespace.scan_post_run_state(
+                workspace_dir=ws, scratch_dir=sc, config_dir=cfg, allow_known_inbox_socket=True,
+            )
+            self.assertEqual(opted_scan.anomalies, ())
+            self.assertEqual(opted_scan.config_notes, ("known_inbox_socket:runtime/cc-socks/2.sock",))
+
+            # Socket mode 0700 (no group/other bits) is also allowed; wide mode 0644/0660 is rejected
+            os.chmod(sock2, 0o700)
+            self.assertEqual(
+                t2c_namespace.scan_post_run_state(
+                    workspace_dir=ws, scratch_dir=sc, config_dir=cfg, allow_known_inbox_socket=True,
+                ).anomalies,
+                (),
+            )
+            for bad_mode in (0o644, 0o660, 0o604):
+                os.chmod(sock2, bad_mode)
+                bad_scan = t2c_namespace.scan_post_run_state(
+                    workspace_dir=ws, scratch_dir=sc, config_dir=cfg, allow_known_inbox_socket=True,
+                )
+                self.assertEqual(bad_scan.anomalies, ("unexpected_socket:runtime/cc-socks/2.sock",))
+            os.chmod(sock2, 0o600)
+
+            # 2. Second socket in same run stays an anomaly
+            sock3 = cc_dir / "3.sock"
+            _bind_sock(sock3, 0o600)
+            two_scan = t2c_namespace.scan_post_run_state(
+                workspace_dir=ws, scratch_dir=sc, config_dir=cfg, allow_known_inbox_socket=True,
+            )
+            self.assertEqual(two_scan.anomalies, ("unexpected_socket:runtime/cc-socks/3.sock",))
+            self.assertEqual(two_scan.config_notes, ("known_inbox_socket:runtime/cc-socks/2.sock",))
+            sock3.unlink()
+
+            # 3. Hard-linked socket (st_nlink == 2) is rejected
+            hard_sock = cc_dir / "9.sock"
+            os.link(sock2, hard_sock)
+            hl_scan = t2c_namespace.scan_post_run_state(
+                workspace_dir=ws, scratch_dir=sc, config_dir=cfg, allow_known_inbox_socket=True,
+            )
+            self.assertEqual(
+                hl_scan.anomalies,
+                ("unexpected_socket:runtime/cc-socks/2.sock", "unexpected_socket:runtime/cc-socks/9.sock"),
+            )
+            hard_sock.unlink()
+
+            # 4. Wide parent/ancestor modes (cc-socks, runtime, scratch_dir) all reject
+            for ancestor in (cc_dir, sc / "runtime", sc):
+                os.chmod(ancestor, 0o750)
+                anc_scan = t2c_namespace.scan_post_run_state(
+                    workspace_dir=ws, scratch_dir=sc, config_dir=cfg, allow_known_inbox_socket=True,
+                )
+                self.assertEqual(anc_scan.anomalies, ("unexpected_socket:runtime/cc-socks/2.sock",))
+                os.chmod(ancestor, 0o700)
+            sock2.unlink()
+
+            # 5. Wrong places and wrong names all reject
+            bad_rel_paths = (
+                sc / "runtime" / "2.sock",
+                sc / "runtime" / "cc-socks" / "sub" / "2.sock",
+                sc / "runtime" / "other" / "2.sock",
+                sc / "tmp" / "cc-socks" / "2.sock",
+                sc / "home" / "cc-socks" / "2.sock",
+                sc / "runtime" / "cc-socks" / "0.sock",
+                sc / "runtime" / "cc-socks" / "foo.sock",
+                sc / "runtime" / "cc-socks" / "12345678.sock",
+            )
+            for idx, bad_path in enumerate(bad_rel_paths):
+                ws_i, sc_i, cfg_i = _fresh_layout(root / f"b{idx}")
+                rel_from_sc = bad_path.relative_to(sc)
+                target = sc_i / rel_from_sc
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                for p in (target.parent, target.parent.parent):
+                    if p != sc_i and p.is_dir():
+                        os.chmod(p, 0o700)
+                _bind_sock(target, 0o600)
+                res_i = t2c_namespace.scan_post_run_state(
+                    workspace_dir=ws_i, scratch_dir=sc_i, config_dir=cfg_i, allow_known_inbox_socket=True,
+                )
+                self.assertEqual(res_i.anomalies, (f"unexpected_socket:{rel_from_sc.as_posix()}",))
+
+            # 6. Symlink or FIFO at runtime/cc-socks/2.sock and missing scratch_dir itself
+            ws_s, sc_s, cfg_s = _fresh_layout(root / "sym")
+            (sc_s / "runtime" / "cc-socks").mkdir(mode=0o700)
+            os.chmod(sc_s / "runtime" / "cc-socks", 0o700)
+            os.symlink("/nonexistent", sc_s / "runtime" / "cc-socks" / "2.sock")
+            self.assertEqual(
+                t2c_namespace.scan_post_run_state(
+                    workspace_dir=ws_s, scratch_dir=sc_s, config_dir=cfg_s, allow_known_inbox_socket=True,
+                ).anomalies,
+                ("unexpected_symlink:runtime/cc-socks/2.sock",),
+            )
+            (sc_s / "runtime" / "cc-socks" / "2.sock").unlink()
+            os.mkfifo(sc_s / "runtime" / "cc-socks" / "2.sock", 0o600)
+            self.assertEqual(
+                t2c_namespace.scan_post_run_state(
+                    workspace_dir=ws_s, scratch_dir=sc_s, config_dir=cfg_s, allow_known_inbox_socket=True,
+                ).anomalies,
+                ("unexpected_special:runtime/cc-socks/2.sock",),
+            )
+            missing_sc = t2c_namespace.scan_post_run_state(
+                workspace_dir=ws_s, scratch_dir=root / "no-such-scratch", config_dir=cfg_s,
+                allow_known_inbox_socket=True,
+            )
+            self.assertEqual(
+                missing_sc.anomalies,
+                ("missing_scratch_leaf:home", "missing_scratch_leaf:runtime", "missing_scratch_leaf:tmp"),
+            )
+
+            # 7. classify_post_run_anomalies: closed-set tokens only, never raw filenames/contents
+            self.assertEqual(
+                t2c_namespace.classify_post_run_anomalies([
+                    "unexpected_socket:runtime/cc-socks/secret-name.sock",
+                    "workspace_dir_non_empty",
+                    "unexpected_socket:tmp/another-secret.sock",
+                ]),
+                ("unexpected_socket", "workspace_dir_non_empty"),
+            )
+            self.assertEqual(t2c_namespace.classify_post_run_anomalies(["totally_unknown:secret"]), ("unknown_anomaly",))
+            self.assertEqual(t2c_namespace.classify_post_run_anomalies([]), ("unknown_anomaly",))
+
+            # 8. Stale .claude.json.lock and .claude.json.tmp.<pid>.<hex> cleanup + tamper refusals
+            cfg_cl = root / "cfg-clean"
+            cfg_cl.mkdir(mode=0o700)
+            os.chmod(cfg_cl, 0o700)
+            (cfg_cl / ".claude.json").write_text("{}", encoding="ascii")
+            os.chmod(cfg_cl / ".claude.json", 0o600)
+            (cfg_cl / ".credentials.json").write_text("{}", encoding="ascii")
+            os.chmod(cfg_cl / ".credentials.json", 0o600)
+            jlock = cfg_cl / ".claude.json.lock"
+            jlock.mkdir(mode=0o700)
+            os.chmod(jlock, 0o700)
+            tmp1 = cfg_cl / ".claude.json.tmp.2.66d0414b2248"
+            tmp2 = cfg_cl / ".claude.json.tmp.42.abcdef12"
+            for f in (tmp1, tmp2):
+                f.write_text("{}", encoding="ascii")
+                os.chmod(f, 0o600)
+            removed = t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg_cl)
+            self.assertEqual(removed, (".claude.json.lock", ".claude.json.tmp.2.66d0414b2248", ".claude.json.tmp.42.abcdef12"))
+            self.assertFalse(jlock.exists())
+            self.assertFalse(tmp1.exists())
+            self.assertFalse(tmp2.exists())
+            self.assertTrue((cfg_cl / ".claude.json").is_file())
+            self.assertTrue((cfg_cl / ".credentials.json").is_file())
+
+            # Regular .claude.json.lock is also cleaned; tampered tmp/lock fails closed
+            jlock.write_text("2", encoding="ascii")
+            os.chmod(jlock, 0o600)
+            self.assertEqual(t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg_cl), (".claude.json.lock",))
+            os.symlink("/etc/passwd", cfg_cl / ".claude.json.tmp.2.deadbeef")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg_cl)
+            (cfg_cl / ".claude.json.tmp.2.deadbeef").unlink()
+            (cfg_cl / ".claude.json.tmp.2.deadbeef").mkdir(mode=0o700)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg_cl)
+            (cfg_cl / ".claude.json.tmp.2.deadbeef").rmdir()

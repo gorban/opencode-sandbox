@@ -87,6 +87,7 @@ from .t2c_namespace import (
     _OPEN_DIR,
     _SCRATCH_MOUNT,
     check_profile_run_open_marker,
+    classify_post_run_anomalies,
     cleanup_stale_oauth_refresh_lock,
     create_profile_run_open_marker,
     make_unit_stopper,
@@ -892,14 +893,15 @@ class ClaudeT2cBroker:
             )
         insp = self._hold_store.inspect_account(self._snapshot.account_hold_key)
         if insp.held:
-            return (insp.reason, format_hold_message(self._snapshot.label, insp.reason))
+            kind = getattr(getattr(insp, "record", None), "finding_kind", None)
+            return (insp.reason, format_hold_message(self._snapshot.label, insp.reason, finding_kind=kind))
         try:
             self._check_billing_attestation()
         except T2cRefusal as ref:
             return (ref.code, format_billing_refusal_message(self._snapshot.label, ref.code))
         return None
 
-    def _latch_durable_slot_hold(self, model: str, *, reason: str) -> bool:
+    def _latch_durable_slot_hold(self, model: str, *, reason: str, finding_kind: str | None = None) -> bool:
         """Revoke and latch in-memory FIRST, then persist durable ordinary hold; return True iff persisted."""
         self.revoke()
         if self._request_budget is not None:
@@ -936,6 +938,7 @@ class ClaudeT2cBroker:
             observed_input=None,
             observed_output=None,
             consecutive_missing_usage=0,
+            finding_kind=finding_kind,
         )
         try:
             self._hold_store.settle_pending_send(
@@ -976,14 +979,15 @@ class ClaudeT2cBroker:
         *,
         out_w: int,
         message: str,
+        finding_kind: str,
     ) -> bool:
-        persisted = self._latch_durable_slot_hold(model, reason="post_run_state_anomaly")
+        persisted = self._latch_durable_slot_hold(model, reason="post_run_state_anomaly", finding_kind=finding_kind)
         emitted_msg = (
             message
             if persisted
             else (
                 f"Claude safety hold could not be written for '{self._snapshot.label}' "
-                f"(host hold folder may not be writable); unfinished-run marker remains in place."
+                f"({finding_kind}; host hold folder may not be writable); unfinished-run marker remains in place."
             )
         )
         with suppress(OSError):
@@ -1003,7 +1007,11 @@ class ClaudeT2cBroker:
             return self._latch_post_run_hold(
                 model,
                 out_w=out_w,
-                message=f"Claude holder termination could not be confirmed; run `oc-sandbox claude recover-hold {self._snapshot.label}`.",
+                finding_kind="holder_termination_unconfirmed",
+                message=(
+                    f"Claude holder termination could not be confirmed (holder_termination_unconfirmed); "
+                    f"run `oc-sandbox claude recover-hold {self._snapshot.label}`."
+                ),
             )
         plan = spawned.namespace_plan
         if plan is None:
@@ -1016,15 +1024,21 @@ class ClaudeT2cBroker:
                     workspace_dir=plan.workspace_dir,
                     scratch_dir=plan.scratch_dir,
                     config_dir=self._snapshot.config_dir,
+                    allow_known_inbox_socket=True,
                 )
                 anomalies = scan.anomalies
             except (OSError, T2cRefusal):
                 anomalies = ("post_run_scan_error",)
         if anomalies:
+            kinds = classify_post_run_anomalies(anomalies)
             return self._latch_post_run_hold(
                 model,
                 out_w=out_w,
-                message=f"Claude post-run sentinel scan detected an unexpected workspace or scratch artifact; run `oc-sandbox claude recover-hold {self._snapshot.label}`.",
+                finding_kind=kinds[0],
+                message=(
+                    f"Claude post-run sentinel scan detected an unexpected workspace or scratch artifact "
+                    f"({', '.join(kinds)}); run `oc-sandbox claude recover-hold {self._snapshot.label}`."
+                ),
             )
         return not leak_unpersisted
 
@@ -1632,6 +1646,7 @@ class ClaudeT2cSessionAdapter:
         if not insp.held:
             return None
         recovery_cmd = f"oc-sandbox claude recover-hold {instance.label}" if insp.recoverable else ""
+        kind = getattr(getattr(insp, "record", None), "finding_kind", None)
         return InstancePreflight(
             spec=instance,
             readiness=ReadinessState.HELD,
@@ -1640,7 +1655,7 @@ class ClaudeT2cSessionAdapter:
                 reason=insp.reason,
                 digest=insp.digest,
                 recovery_command=recovery_cmd,
-                detail=format_hold_message(instance.label, insp.reason),
+                detail=format_hold_message(instance.label, insp.reason, finding_kind=kind),
             ),
         )
 
@@ -1840,7 +1855,8 @@ class ClaudeT2cSessionAdapter:
         hold_store = self._make_hold_store()
         insp = hold_store.inspect_account(snap.account_hold_key)
         if insp.held:
-            raise ProviderIntegrityError(insp.reason, format_hold_message(snap.label, insp.reason))
+            kind = getattr(getattr(insp, "record", None), "finding_kind", None)
+            raise ProviderIntegrityError(insp.reason, format_hold_message(snap.label, insp.reason, finding_kind=kind))
         bind = getattr(request_budget, "bind_account_key", None)
         if callable(bind):
             bind(snap.account_hold_key)

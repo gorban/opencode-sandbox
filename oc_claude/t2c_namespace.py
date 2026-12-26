@@ -16,6 +16,8 @@ import struct
 import subprocess
 import time
 
+from oc_providers.ordinary_holds import POST_RUN_ANOMALY_FINDING_KINDS
+
 from .t2c_launch import (
     HOST_BWRAP_PATH,
     T2cRefusal,
@@ -1039,6 +1041,11 @@ def prepare_t2c_namespace(
 _RUN_OPEN_SUFFIX = "run-open"
 _OAUTH_REFRESH_LOCK_OWNER = ".oauth_refresh.lock.owner"
 _OAUTH_REFRESH_LOCK = ".oauth_refresh.lock"
+_CLAUDE_JSON_LOCK = ".claude.json.lock"
+_CLAUDE_JSON_TMP_RE = re.compile(r"\.claude\.json\.tmp\.[1-9]\d{0,6}\.[0-9a-f]{4,32}\Z", re.ASCII)
+_INBOX_SOCK_LEAF = "runtime"
+_INBOX_SOCK_DIR = "cc-socks"
+_INBOX_SOCK_NAME_RE = re.compile(r"[1-9]\d{0,6}\.sock\Z", re.ASCII)
 
 
 def _untrusted_oauth_lock() -> T2cRefusal:
@@ -1074,8 +1081,17 @@ def _inspect_oauth_refresh_entry(cfg_fd: int, name: str, *, allow_dir: bool, uid
     raise _untrusted_oauth_lock()
 
 
+def _remove_verified_lock_entry(cfg_fd: int, name: str, kind: str | None, removed: list[str]) -> None:
+    if kind == "dir":
+        os.rmdir(name, dir_fd=cfg_fd)
+        removed.append(name)
+    elif kind == "reg":
+        os.unlink(name, dir_fd=cfg_fd)
+        removed.append(name)
+
+
 def cleanup_stale_oauth_refresh_lock(config_dir: Path, *, uid: int | None = None) -> tuple[str, ...]:
-    """Safely remove stale Claude CLI .oauth_refresh.lock[.owner] under profile lock before launch."""
+    """Safely remove stale Claude CLI lock/temp entries under profile lock before launch."""
     expected_uid = os.getuid() if uid is None else uid
     try:
         cfg_fd = os.open(config_dir, _OPEN_DIR)
@@ -1087,17 +1103,21 @@ def cleanup_stale_oauth_refresh_lock(config_dir: Path, *, uid: int | None = None
             raise _untrusted_oauth_lock()
         owner_kind = _inspect_oauth_refresh_entry(cfg_fd, _OAUTH_REFRESH_LOCK_OWNER, allow_dir=False, uid=expected_uid)
         lock_kind = _inspect_oauth_refresh_entry(cfg_fd, _OAUTH_REFRESH_LOCK, allow_dir=True, uid=expected_uid)
+        json_lock_kind = _inspect_oauth_refresh_entry(cfg_fd, _CLAUDE_JSON_LOCK, allow_dir=True, uid=expected_uid)
+        tmp_names = [
+            name for name in sorted(os.listdir(cfg_fd))
+            if _CLAUDE_JSON_TMP_RE.fullmatch(name) is not None
+        ]
+        for tmp_name in tmp_names:
+            _inspect_oauth_refresh_entry(cfg_fd, tmp_name, allow_dir=False, uid=expected_uid)
         removed: list[str] = []
         try:
-            if owner_kind is not None:
-                os.unlink(_OAUTH_REFRESH_LOCK_OWNER, dir_fd=cfg_fd)
-                removed.append(_OAUTH_REFRESH_LOCK_OWNER)
-            if lock_kind == "dir":
-                os.rmdir(_OAUTH_REFRESH_LOCK, dir_fd=cfg_fd)
-                removed.append(_OAUTH_REFRESH_LOCK)
-            elif lock_kind == "reg":
-                os.unlink(_OAUTH_REFRESH_LOCK, dir_fd=cfg_fd)
-                removed.append(_OAUTH_REFRESH_LOCK)
+            _remove_verified_lock_entry(cfg_fd, _OAUTH_REFRESH_LOCK_OWNER, owner_kind, removed)
+            _remove_verified_lock_entry(cfg_fd, _OAUTH_REFRESH_LOCK, lock_kind, removed)
+            _remove_verified_lock_entry(cfg_fd, _CLAUDE_JSON_LOCK, json_lock_kind, removed)
+            for tmp_name in tmp_names:
+                os.unlink(tmp_name, dir_fd=cfg_fd)
+                removed.append(tmp_name)
             if removed:
                 os.fsync(cfg_fd)
         except OSError:
@@ -1502,38 +1522,96 @@ def make_unit_stopper(
     return lambda: stop_t2c_unit(unit, run_fn=run_fn, timeout_s=timeout_s, runtime_base=runtime_base)
 
 
+@dataclass(slots=True)
+class _ScratchScanCtx:
+    leaf: str
+    uid: int
+    allow_known_inbox_socket: bool
+    anomalies: list[str]
+    config_notes: list[str]
+    seen: list[int]
+    known_sockets_seen: list[int]
+
+
+def _is_owner_0700_dir(fd: int, *, uid: int) -> bool:
+    st = os.fstat(fd)
+    return st.st_uid == uid and stat.S_IMODE(st.st_mode) == 0o700
+
+
+def _is_known_inbox_socket(
+    st: os.stat_result,
+    ctx: _ScratchScanCtx,
+    *,
+    rel: str,
+    name: str,
+    parent_dir_trusted: bool,
+) -> bool:
+    if not (
+        ctx.allow_known_inbox_socket
+        and parent_dir_trusted
+        and ctx.leaf == _INBOX_SOCK_LEAF
+        and rel == f"{_INBOX_SOCK_DIR}/{name}"
+        and _INBOX_SOCK_NAME_RE.fullmatch(name) is not None
+        and st.st_uid == ctx.uid
+        and st.st_nlink == 1
+        and (stat.S_IMODE(st.st_mode) & 0o077) == 0
+        and ctx.known_sockets_seen[0] == 0
+    ):
+        return False
+    ctx.known_sockets_seen[0] += 1
+    return True
+
+
 def _inspect_scan_entry(
-    dir_fd: int, name: str, leaf: str, rel: str, *, depth: int, seen: list[int], anomalies: list[str],
+    dir_fd: int,
+    name: str,
+    rel: str,
+    ctx: _ScratchScanCtx,
+    *,
+    depth: int,
+    parent_dir_trusted: bool,
 ) -> None:
-    mode = os.lstat(name, dir_fd=dir_fd).st_mode
+    st = os.lstat(name, dir_fd=dir_fd)
+    mode = st.st_mode
     if stat.S_ISDIR(mode):
         sub_fd = os.open(name, _OPEN_DIR, dir_fd=dir_fd)
         try:
-            _scan_dir_fd_recursive(sub_fd, leaf, rel, depth=depth + 1, seen=seen, anomalies=anomalies)
+            sub_trusted = parent_dir_trusted and _is_owner_0700_dir(sub_fd, uid=ctx.uid)
+            _scan_dir_fd_recursive(
+                sub_fd, rel, ctx, depth=depth + 1, parent_dir_trusted=sub_trusted,
+            )
         finally:
             os.close(sub_fd)
         return
     if stat.S_ISSOCK(mode):
-        anomalies.append(f"unexpected_socket:{leaf}/{rel}")
+        if _is_known_inbox_socket(st, ctx, rel=rel, name=name, parent_dir_trusted=parent_dir_trusted):
+            ctx.config_notes.append(f"known_inbox_socket:{ctx.leaf}/{rel}")
+        else:
+            ctx.anomalies.append(f"unexpected_socket:{ctx.leaf}/{rel}")
     elif stat.S_ISLNK(mode):
-        anomalies.append(f"unexpected_symlink:{leaf}/{rel}")
+        ctx.anomalies.append(f"unexpected_symlink:{ctx.leaf}/{rel}")
     elif not stat.S_ISREG(mode):
-        anomalies.append(f"unexpected_special:{leaf}/{rel}")
+        ctx.anomalies.append(f"unexpected_special:{ctx.leaf}/{rel}")
 
 
 def _scan_dir_fd_recursive(
-    dir_fd: int, leaf: str, rel_prefix: str, *, depth: int, seen: list[int], anomalies: list[str],
+    dir_fd: int,
+    rel_prefix: str,
+    ctx: _ScratchScanCtx,
+    *,
+    depth: int,
+    parent_dir_trusted: bool,
 ) -> None:
     if depth > _MAX_SCAN_DEPTH:
-        anomalies.append(f"scan_depth_exceeded:{leaf}/{rel_prefix}")
+        ctx.anomalies.append(f"scan_depth_exceeded:{ctx.leaf}/{rel_prefix}")
         return
     for name in sorted(os.listdir(dir_fd)):
-        seen[0] += 1
-        if seen[0] > _MAX_SCAN_ENTRIES:
-            anomalies.append(f"scan_entry_cap_exceeded:{leaf}")
+        ctx.seen[0] += 1
+        if ctx.seen[0] > _MAX_SCAN_ENTRIES:
+            ctx.anomalies.append(f"scan_entry_cap_exceeded:{ctx.leaf}")
             return
         rel = f"{rel_prefix}/{name}" if rel_prefix else name
-        _inspect_scan_entry(dir_fd, name, leaf, rel, depth=depth, seen=seen, anomalies=anomalies)
+        _inspect_scan_entry(dir_fd, name, rel, ctx, depth=depth, parent_dir_trusted=parent_dir_trusted)
 
 
 def _scan_config_backups_dir(cfg_fd: int, *, uid: int, anomalies: list[str]) -> None:
@@ -1730,18 +1808,74 @@ def _scan_config_dir(
         os.close(cfg_fd)
 
 
+def classify_post_run_anomalies(anomalies: Sequence[str]) -> tuple[str, ...]:
+    """Map raw scan anomalies strictly to closed-set diagnostic category tokens (never raw paths/contents)."""
+    kinds = {
+        token if (token := raw.split(":", 1)[0]) in POST_RUN_ANOMALY_FINDING_KINDS else "unknown_anomaly"
+        for raw in anomalies
+    }
+    return tuple(sorted(kinds)) or ("unknown_anomaly",)
+
+
+def _scan_scratch_dir(
+    scratch_dir: Path,
+    *,
+    uid: int,
+    allow_known_inbox_socket: bool,
+    anomalies: list[str],
+    config_notes: list[str],
+) -> None:
+    try:
+        scratch_fd = os.open(scratch_dir, _OPEN_DIR)
+    except OSError:
+        anomalies.extend(f"missing_scratch_leaf:{leaf}" for leaf in ("tmp", "runtime", "home"))
+        return
+    try:
+        scratch_trusted = _is_owner_0700_dir(scratch_fd, uid=uid)
+        known_sockets_seen = [0]
+        for leaf in ("tmp", "runtime", "home"):
+            try:
+                lfd = os.open(leaf, _OPEN_DIR, dir_fd=scratch_fd)
+            except OSError:
+                anomalies.append(f"missing_scratch_leaf:{leaf}")
+                continue
+            try:
+                leaf_allow = (
+                    allow_known_inbox_socket
+                    and leaf == _INBOX_SOCK_LEAF
+                    and scratch_trusted
+                    and _is_owner_0700_dir(lfd, uid=uid)
+                )
+                ctx = _ScratchScanCtx(
+                    leaf=leaf,
+                    uid=uid,
+                    allow_known_inbox_socket=leaf_allow,
+                    anomalies=anomalies,
+                    config_notes=config_notes,
+                    seen=[0],
+                    known_sockets_seen=known_sockets_seen,
+                )
+                _scan_dir_fd_recursive(lfd, "", ctx, depth=0, parent_dir_trusted=leaf_allow)
+            finally:
+                os.close(lfd)
+    finally:
+        os.close(scratch_fd)
+
+
 def scan_post_run_state(
     *,
     workspace_dir: Path,
     scratch_dir: Path,
     config_dir: Path,
     allowed_config_files: frozenset[str] = frozenset({_REFRESH_LOCK, ".credentials.json", ".claude.json"}),
+    allow_known_inbox_socket: bool = False,
 ) -> PostRunScan:
     """Post-run fd-relative O_NOFOLLOW sentinel scan (I10/I12). Never opens .credentials.json.
 
     Depth (_MAX_SCAN_DEPTH=16) or entry-count (_MAX_SCAN_ENTRIES=4096) overflow appends a hard
     scan_*_exceeded anomaly so the caller fails closed and latches a durable hold.
     """
+    uid = os.getuid()
     anomalies: list[str] = []
     config_notes: list[str] = []
     try:
@@ -1754,19 +1888,15 @@ def scan_post_run_state(
                 anomalies.append("workspace_dir_non_empty")
         finally:
             os.close(wfd)
-    for leaf in ("tmp", "runtime", "home"):
-        leaf_dir = scratch_dir / leaf
-        try:
-            lfd = os.open(leaf_dir, _OPEN_DIR)
-        except OSError:
-            anomalies.append(f"missing_scratch_leaf:{leaf}")
-            continue
-        try:
-            _scan_dir_fd_recursive(lfd, leaf, "", depth=0, seen=[0], anomalies=anomalies)
-        finally:
-            os.close(lfd)
+    _scan_scratch_dir(
+        scratch_dir,
+        uid=uid,
+        allow_known_inbox_socket=allow_known_inbox_socket,
+        anomalies=anomalies,
+        config_notes=config_notes,
+    )
     _scan_config_dir(
-        config_dir, uid=os.getuid(), allowed_config_files=allowed_config_files,
+        config_dir, uid=uid, allowed_config_files=allowed_config_files,
         anomalies=anomalies, config_notes=config_notes,
     )
     return PostRunScan(anomalies=tuple(sorted(anomalies)), config_notes=tuple(sorted(config_notes)))

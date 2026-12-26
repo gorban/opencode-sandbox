@@ -58,10 +58,11 @@ _MAX_LEDGER_BYTES = 1 * 1024 * 1024
 _READ_CHUNK = 65_536
 
 
-def format_hold_message(label: str, reason: str) -> str:
+def format_hold_message(label: str, reason: str, *, finding_kind: str | None = None) -> str:
     """Return the one-sentence actionable message for a durable Claude hold."""
+    detail = f"{reason}: {finding_kind}" if finding_kind else reason
     return (
-        f"Claude instance '{label}' is held ({reason}); "
+        f"Claude instance '{label}' is held ({detail}); "
         f"run `oc-sandbox claude recover-hold {label}` after verifying account usage."
     )
 
