@@ -2425,6 +2425,193 @@ class TestInboxServiceEdges(unittest.TestCase):
                 reason_code=ERR_TARGET_CHANGED, detail_code="x", now_us=1))
 
 
+class TestHostTimeYear9999CapInbox(unittest.TestCase):
+    """Year-9999 cap on inbox gate posts, sums, older DB rows, and paused awakeable restore."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.h = _InboxHarness(Path(self._tmp.name))
+
+    def tearDown(self) -> None:
+        self.h.close()
+        self._tmp.cleanup()
+
+    def test_post_gate_caps_now_ttl_and_sum_at_year_9999(self) -> None:
+        MAX_HOST_TIME_US = 253_402_300_799_999_999
+        HOST_TIME_US_LIMIT_LABEL = "9999-12-31T23:59:59.999999Z"
+
+        base_req = GatePostRequest(
+            run_id="wfrun_cap_post",
+            lane_key="main",
+            step_id="main.s1",
+            expected_lane_seq=1,
+            item_id="gate_" + "a" * 24,
+            title="Decision",
+            summary_md="Check deadline cap",
+            evidence={},
+            actions=("approve", "reject"),
+            spool=None,
+            gate_ttl_us=1_000,
+            gate_kind="decision",
+        )
+        for bad_now, bad_ttl, expected_label in (
+            (MAX_HOST_TIME_US + 1, 1_000, "now_us"),
+            (1_000, MAX_HOST_TIME_US + 1, "gate_ttl_us"),
+            (MAX_HOST_TIME_US - 1_000, 1_001, "expires_at_us"),
+        ):
+            with self.subTest(label=expected_label):
+                with self.assertRaises(WorkflowSchemaError) as ctx:
+                    inbox_mod._validate_gate_post_meta(
+                        replace_request(base_req, gate_ttl_us=bad_ttl), bad_now
+                    )
+                self.assertEqual(ctx.exception.code, "INT_OUT_OF_RANGE")
+                self.assertIn(expected_label, ctx.exception.detail)
+                self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx.exception.detail)
+
+        # Exact boundary now_us + gate_ttl_us == MAX_HOST_TIME_US is accepted
+        inbox_mod._validate_gate_post_meta(
+            replace_request(base_req, gate_ttl_us=1_000), MAX_HOST_TIME_US - 1_000
+        )
+        # Missing awakeable_ref on a human_gate_async row does not trigger out-of-range time check
+        with self.h.store.read_conn() as conn:
+            self.assertIsNone(
+                inbox_mod._inbox_row_out_of_range_time_field(
+                    conn,
+                    {
+                        "kind": "human_gate_async",
+                        "created_at_us": 1,
+                        "updated_at_us": 1,
+                        "snooze_until_us": None,
+                        "awakeable_ref": None,
+                    },
+                )
+            )
+
+    def test_older_database_inbox_and_awakeable_rows_past_year_9999_fail_closed(self) -> None:
+        from oc_workflow.store import restore_paused_awakeables_in_tx
+
+        MAX_HOST_TIME_US = 253_402_300_799_999_999
+        HOST_TIME_US_LIMIT_LABEL = "9999-12-31T23:59:59.999999Z"
+
+        for field_case in ("awakeable.expires_at_us", "snooze_until_us", "created_at_us", "updated_at_us"):
+            with self.subTest(field=field_case), tempfile.TemporaryDirectory() as td:
+                h = _InboxHarness(Path(td))
+                try:
+                    run_id, _, _, posted_bad = h.start_run_at_human_gate(instance_name="inst-old-bad")
+                    # Post a valid sibling item in the same owner_scope to prove list_items is not bricked
+                    sibling_id = "gate_" + "7" * 24
+                    with h.store.write_tx() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO human_inbox_items (
+                                item_id, item_revision, kind, severity, priority_rank, status,
+                                owner_scope, source_kind, source_id, source_label, lane_paused,
+                                title, summary_md, evidence_json, actions_json, content_digest,
+                                review_pin_v2_sha256, created_at_us, updated_at_us
+                            ) VALUES (?, 1, 'advisory', 'low', 90, 'open',
+                                      ?, 'orchestrator_advisory', ?, 'built-in', 0,
+                                      'Sibling', 'Still readable', '{}', '[]', ?, '', ?, ?)
+                            """,
+                            (
+                                sibling_id, f"run:{run_id}", run_id, "e" * 64,
+                                h.clock.wall_us(), h.clock.wall_us(),
+                            ),
+                        )
+                    # Capture valid pins BEFORE corrupting the older DB row
+                    pins = h.build_pins(run_id, posted_bad.item_id)
+                    # Simulate a pre-cap DB row exceeding year 9999
+                    with h.store.write_tx() as conn:
+                        if field_case == "awakeable.expires_at_us":
+                            conn.execute(
+                                "UPDATE workflow_awakeables SET expires_at_us = ? WHERE token_hash = ?",
+                                (MAX_HOST_TIME_US + 1, posted_bad.awakeable_ref),
+                            )
+                        else:
+                            conn.execute(
+                                f"UPDATE human_inbox_items SET {field_case} = ? WHERE item_id = ?",
+                                (MAX_HOST_TIME_US + 1, posted_bad.item_id),
+                            )
+
+                    # list_items keeps the valid sibling item, reports inbox_unprojectable == 1,
+                    # and logs item_id + workflow_run_id once across repeated list_items calls.
+                    with self.assertLogs("oc_workflow.inbox", level="WARNING") as log_ctx:
+                        listed = h.inbox.list_items(h.operator_dash, owner_scope=f"run:{run_id}")
+                        listed2 = h.inbox.list_items(h.operator_dash, owner_scope=f"run:{run_id}")
+                    self.assertEqual([it["item_id"] for it in listed.items], [sibling_id])
+                    self.assertEqual(listed.inbox_unprojectable, 1)
+                    self.assertEqual(listed2.inbox_unprojectable, 1)
+                    self.assertEqual(len(log_ctx.output), 1)
+                    self.assertIn(f"item_id={posted_bad.item_id}", log_ctx.output[0])
+                    self.assertIn(f"workflow_run_id={run_id}", log_ctx.output[0])
+
+                    # get_item fails closed with ERR_INTERNAL and clear year-9999 message
+                    with self.assertRaises(InboxResolveError) as ctx_get:
+                        h.inbox.get_item(
+                            h.operator_dash, owner_scope=f"run:{run_id}", item_id=posted_bad.item_id
+                        )
+                    self.assertEqual(ctx_get.exception.code, inbox_mod.ERR_INTERNAL)
+                    self.assertIn(field_case, ctx_get.exception.detail)
+                    self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_get.exception.detail)
+
+                    # resolve_item refuses ALL four out-of-range fields with ERR_INTERNAL + clear message
+                    res_cmd = InboxResolveCommand(
+                        item_id=posted_bad.item_id,
+                        owner_scope=f"run:{run_id}",
+                        action_id="reject",
+                        pins=pins,
+                    )
+                    with self.assertRaises(InboxResolveError) as ctx_res:
+                        h.inbox.resolve_item(h.operator_dash, h.session, res_cmd)
+                    self.assertEqual(ctx_res.exception.code, inbox_mod.ERR_INTERNAL)
+                    self.assertIn(field_case, ctx_res.exception.detail)
+                    self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_res.exception.detail)
+
+                    # Direct _resolve_item_in_tx also fails closed before any transaction write
+                    with h.store.write_tx() as tx:
+                        with self.assertRaises(inbox_mod._ResolveReject) as ctx_tx:
+                            h.inbox._resolve_item_in_tx(
+                                tx,
+                                actor=h.operator_dash,
+                                session=h.session,
+                                cmd=res_cmd,
+                                note_clean=None,
+                                note_digest=None,
+                                precheck=None,
+                                decision_now_us=h.clock.wall_us(),
+                            )
+                        self.assertEqual(ctx_tx.exception.reason_code, inbox_mod.ERR_INTERNAL)
+                        self.assertIn(field_case, ctx_tx.exception.detail_code)
+
+                    # resolve_item refuses bad host clock (decision_now_us > year 9999) before any DB write
+                    if field_case == "awakeable.expires_at_us":
+                        saved_clk = h.clock._now_us
+                        try:
+                            h.clock._now_us = MAX_HOST_TIME_US + 1
+                            with self.assertRaises(WorkflowSchemaError) as ctx_clk:
+                                h.inbox.resolve_item(h.operator_dash, h.session, res_cmd)
+                            self.assertEqual(ctx_clk.exception.code, "INT_OUT_OF_RANGE")
+                            self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_clk.exception.detail)
+                        finally:
+                            h.clock._now_us = saved_clk
+
+                        # Paused awakeable restore sum overflow (now_us + paused_remaining_ttl_us > year 9999)
+                        with h.store.write_tx() as conn:
+                            conn.execute(
+                                "UPDATE workflow_awakeables SET expires_at_us = ?, paused_remaining_ttl_us = ? WHERE token_hash = ?",
+                                (h.clock.wall_us() + 1000, MAX_HOST_TIME_US, posted_bad.awakeable_ref),
+                            )
+                        with self.assertRaises(WorkflowSchemaError) as ctx_rest:
+                            with h.store.write_tx() as conn:
+                                restore_paused_awakeables_in_tx(
+                                    conn, run_id=run_id, now_us=h.clock.wall_us()
+                                )
+                        self.assertEqual(ctx_rest.exception.code, "INT_OUT_OF_RANGE")
+                        self.assertIn("new_expires_at_us", ctx_rest.exception.detail)
+                        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_rest.exception.detail)
+                finally:
+                    h.close()
+
+
 def replace_session(session: InboxSession, **changes: object) -> InboxSession:
     from dataclasses import replace
 

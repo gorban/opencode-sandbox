@@ -3484,6 +3484,323 @@ class TestAwakeableDeadlineRevisionOnAllResumePaths(unittest.TestCase):
             self.inbox.resolve_item(self.op_dash, self.inbox_session, stale_cmd)
         self.assertEqual(ctx.exception.code, ERR_STALE_ITEM_REVISION)
 
+    def test_batch_card_ttl_sums_and_older_db_lease_past_year_9999_fail_closed(self) -> None:
+        from oc_workflow.restart import _MAX_SQLITE_INT64
+
+        MAX_HOST_TIME_US = 253_402_300_799_999_999
+        HOST_TIME_US_LIMIT_LABEL = "9999-12-31T23:59:59.999999Z"
+
+        with self.assertRaises(WorkflowSchemaError) as ctx_init:
+            WorkflowRestartController(
+                store=self.store,
+                staging=self.staging,
+                lease_port=self.lease_port,
+                clock=self.clock,
+                card_ttl_us=MAX_HOST_TIME_US + 1,
+            )
+        self.assertEqual(ctx_init.exception.code, "INT_OUT_OF_RANGE")
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_init.exception.detail)
+
+        ctrl = self._new_controller()
+        boot = ctrl.boot_workflow_engine()
+        self.engine.supervisor_epoch = boot.supervisor_epoch
+        run_id, _, _, _ = self._start_run_with_open_code_review_gate(instance_name="inst-cap-restart")
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET status = 'paused', pause_reasons_json = '[\"lease_reconfirm_required\"]' WHERE run_id = ?",
+                (run_id,),
+            )
+
+        # Direct fresh_lease_ttl_us > MAX_HOST_TIME_US
+        with self.assertRaises(WorkflowSchemaError) as ctx_fttl:
+            ctrl.build_resume_batch_card(
+                self.op_session, include_run_ids=[run_id], fresh_lease_ttl_us=MAX_HOST_TIME_US + 1
+            )
+        self.assertEqual(ctx_fttl.exception.code, "INT_OUT_OF_RANGE")
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_fttl.exception.detail)
+
+        # Sum overflow: mint_now_us + fresh_lease_ttl_us == MAX_HOST_TIME_US + 1
+        now_us = self.clock.wall_us()
+        with self.assertRaises(WorkflowSchemaError) as ctx_fsum:
+            ctrl.build_resume_batch_card(
+                self.op_session,
+                include_run_ids=[run_id],
+                fresh_lease_ttl_us=MAX_HOST_TIME_US - now_us + 1,
+            )
+        self.assertEqual(ctx_fsum.exception.code, "INT_OUT_OF_RANGE")
+        self.assertIn("fresh_lease_expires_at_us", ctx_fsum.exception.detail)
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_fsum.exception.detail)
+
+        # Exact boundary mint_now_us + fresh_lease_ttl_us == MAX_HOST_TIME_US succeeds
+        card_ok = ctrl.build_resume_batch_card(
+            self.op_session,
+            include_run_ids=[run_id],
+            fresh_lease_ttl_us=MAX_HOST_TIME_US - now_us,
+        )
+        self.assertEqual(card_ok.eligible_entries[0].fresh_lease_expires_at_us, MAX_HOST_TIME_US)
+
+        # Older-DB workflow_runs row with lease_expires_at_us > MAX_HOST_TIME_US fails closed on fresh_lease_ttl_us=None
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET lease_expires_at_us = ? WHERE run_id = ?",
+                (MAX_HOST_TIME_US + 1, run_id),
+            )
+        with self.assertRaises(WorkflowSchemaError) as ctx_old:
+            ctrl.build_resume_batch_card(
+                self.op_session, include_run_ids=[run_id], fresh_lease_ttl_us=None
+            )
+        self.assertEqual(ctx_old.exception.code, "INT_OUT_OF_RANGE")
+        self.assertIn("fresh_lease_expires_at_us", ctx_old.exception.detail)
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_old.exception.detail)
+
+        # Restore valid lease_expires_at_us; test card_expires_at_us sum overflow and boottime int64 overflow
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET lease_expires_at_us = ? WHERE run_id = ?",
+                (MAX_HOST_TIME_US, run_id),
+            )
+        ctrl_big_card = WorkflowRestartController(
+            store=self.store,
+            staging=self.staging,
+            lease_port=self.lease_port,
+            clock=self.clock,
+            card_ttl_us=MAX_HOST_TIME_US - now_us + 1,
+        )
+        ctrl_big_card.boot_workflow_engine()
+        with self.assertRaises(WorkflowSchemaError) as ctx_csum:
+            ctrl_big_card.build_resume_batch_card(self.op_session, include_run_ids=[run_id])
+        self.assertEqual(ctx_csum.exception.code, "INT_OUT_OF_RANGE")
+        self.assertIn("card_expires_at_us", ctx_csum.exception.detail)
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_csum.exception.detail)
+
+        # Boottime int64 overflow guards on both fresh_boot_exp and card_boottime_expires_at_us
+        saved_boot = self.clock._boottime_us
+        try:
+            self.clock._boottime_us = _MAX_SQLITE_INT64 - 10
+            with self.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE workflow_runs SET lease_boottime_expires_at_us = ? WHERE run_id = ?",
+                    (_MAX_SQLITE_INT64, run_id),
+                )
+            with self.assertRaises(WorkflowSchemaError) as ctx_bfresh:
+                ctrl.build_resume_batch_card(
+                    self.op_session, include_run_ids=[run_id], fresh_lease_ttl_us=100
+                )
+            self.assertEqual(ctx_bfresh.exception.code, "INT_OUT_OF_RANGE")
+            with self.assertRaises(WorkflowSchemaError) as ctx_bcard:
+                ctrl.build_resume_batch_card(
+                    self.op_session, include_run_ids=[run_id], fresh_lease_ttl_us=None
+                )
+            self.assertEqual(ctx_bcard.exception.code, "INT_OUT_OF_RANGE")
+        finally:
+            self.clock._boottime_us = saved_boot
+
+    def test_p1_boot_pauses_late_lease_keeps_sibling_alive_and_workflow_resume_refuses_precommit(self) -> None:
+        from oc_workflow.errors import ERR_OPERATOR_RECONFIRM_REQUIRED
+        from oc_workflow.restart import (
+            _reschedule_timers_after_resume_in_tx,
+            _suspend_and_coalesce_timers_in_tx,
+        )
+
+        MAX_HOST_TIME_US = 253_402_300_799_999_999
+        HOST_TIME_US_LIMIT_LABEL = "9999-12-31T23:59:59.999999Z"
+
+        # P3: wake_grace_us cap on __init__ and now_us + wake_grace_us timer sum caps
+        with self.assertRaises(WorkflowSchemaError) as ctx_wg:
+            WorkflowRestartController(
+                store=self.store,
+                staging=self.staging,
+                lease_port=self.lease_port,
+                clock=self.clock,
+                wake_grace_us=MAX_HOST_TIME_US + 1,
+            )
+        self.assertEqual(ctx_wg.exception.code, "INT_OUT_OF_RANGE")
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_wg.exception.detail)
+        with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowSchemaError) as ctx_s:
+                _suspend_and_coalesce_timers_in_tx(
+                    conn, run_id="r", now_us=MAX_HOST_TIME_US - 10, wake_grace_us=11
+                )
+            self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_s.exception.detail)
+            with self.assertRaises(WorkflowSchemaError) as ctx_r:
+                _reschedule_timers_after_resume_in_tx(
+                    conn, run_id="r", resume_now_us=MAX_HOST_TIME_US - 10, wake_grace_us=11
+                )
+            self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_r.exception.detail)
+
+        # Build zero-dollar observe_only runs eligible for auto-resume:
+        # run_bad gets older-DB lease_expires_at_us = MAX_HOST_TIME_US + 1; run_ok stays valid;
+        # run_created_bad is paused with created_at_us = MAX_HOST_TIME_US + 1.
+        obs_lock, obs_spec_digest, obs_plan_digest, _ = _make_observe_only_lock(
+            workflow_id="builtin/zero-observe-cap"
+        )
+        now_us = self.clock.wall_us()
+        caps_json = canonical_json_str(
+            {
+                "max_turns": 12,
+                "max_review_rounds": 2,
+                "max_spawns": 4,
+                "max_decisions_spend_microusd": 0,
+                "max_blind_check_spend_microusd": 0,
+                "max_decisions_calls_per_hour": 0,
+                "max_total_nudges_per_run": 0,
+                "max_nudges_per_target_per_hour": 0,
+            }
+        )
+        scope_json = canonical_json_str(
+            {
+                "allow_remote_workers": False,
+                "bound_targets": [],
+                "target_selector": "launched_targets",
+            }
+        )
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, ?, 1, ?, 'synthetic', 'built-in', ?, ?)
+                """,
+                (
+                    obs_plan_digest,
+                    obs_spec_digest,
+                    str(obs_lock["workflow_id"]),
+                    str(obs_lock["semantics_version"]),
+                    canonical_json_str(obs_lock),
+                    now_us,
+                ),
+            )
+
+        def _seed_zero(
+            run_id: str,
+            inst: str,
+            *,
+            status: str = "running",
+            pause_reasons_json: str = "[]",
+            lease_expires_at_us: int | None = None,
+            created_at_us: int | None = None,
+        ) -> str:
+            params = {
+                "instance_name": inst,
+                "repo_id": "oc-sandbox",
+                "base_commit_sha": "1" * 40,
+                "task_title": "Zero dollar cap check",
+                "task_brief_md": "Verify P1 boot isolation.",
+            }
+            with self.store.write_tx() as conn:
+                gen = allocate_generations_in_tx(conn, count=1)[0]
+                conn.execute(
+                    """
+                    INSERT INTO workflow_runs (
+                        run_id, workflow_id, spec_digest, workflow_plan_digest, instance_name,
+                        mode, route_kind, semantics_version, status, pause_reasons_json,
+                        autonomy, is_exclusive, state_version, state_json, run_parameters_json,
+                        run_parameters_digest, lease_request_id, grant_generation, lease_expires_at_us,
+                        effective_target_scope_json, lease_caps_json, cumulative_usage_json,
+                        owner_principal, owner_role, started_by, started_by_role,
+                        survives_restart, last_event_seq, last_tick_at_us, paused_at_us,
+                        created_at_us, updated_at_us
+                    ) VALUES (
+                        ?, ?, ?, ?, ?,
+                        'statechart', 'synthetic', ?, ?, ?,
+                        'observe_only', 0, 1, '{}', ?,
+                        ?, ?, ?, ?,
+                        ?, ?, '{}',
+                        ?, 'operator', ?, 'operator',
+                        1, 0, NULL, NULL,
+                        ?, ?
+                    )
+                    """,
+                    (
+                        run_id,
+                        str(obs_lock["workflow_id"]),
+                        obs_spec_digest,
+                        obs_plan_digest,
+                        inst,
+                        SEMANTICS_VERSION_WAVE1,
+                        status,
+                        pause_reasons_json,
+                        canonical_json_str(params),
+                        compute_run_parameters_digest(params),
+                        f"lr_{run_id}",
+                        gen,
+                        lease_expires_at_us if lease_expires_at_us is not None else now_us + 100_000_000_000,
+                        scope_json,
+                        caps_json,
+                        self.op_cli.identifier,
+                        self.op_cli.identifier,
+                        created_at_us if created_at_us is not None else now_us,
+                        now_us,
+                    ),
+                )
+            return run_id
+
+        run_bad = _seed_zero("wfrun_p1_bad", "inst-p1-bad", lease_expires_at_us=MAX_HOST_TIME_US + 1)
+        run_ok = _seed_zero("wfrun_p1_ok", "inst-p1-ok")
+
+        # Boot 1: succeeds cleanly without crash; run_bad paused with lease_reconfirm_required (NOT revoked),
+        # valid sibling run_ok auto-resumed with live grant!
+        ctrl1 = self._new_controller()
+        boot1 = ctrl1.boot_workflow_engine()
+        self.assertTrue(ctrl1.boot_barrier_completed)
+        self.assertEqual(ctrl1.boot_mode, "ready")
+        self.assertIn(run_ok, boot1.auto_resumed_run_ids)
+        self.assertIn(run_bad, boot1.paused_run_ids)
+        self.assertNotIn(run_bad, boot1.revoked_run_ids)
+        self.assertIsNotNone(self.lease_port.get_grant(run_ok))
+        with self.store.read_conn() as conn:
+            r_bad = conn.execute(
+                "SELECT status, pause_reasons_json, grant_generation FROM workflow_runs WHERE run_id = ?",
+                (run_bad,),
+            ).fetchone()
+        self.assertEqual(str(r_bad["status"]), "paused")
+        self.assertIn("lease_reconfirm_required", json.loads(str(r_bad["pause_reasons_json"])))
+
+        # Boot 2: second restart also succeeds cleanly (no crash loop!) and keeps run_ok alive.
+        ctrl2 = self._new_controller()
+        boot2 = ctrl2.boot_workflow_engine()
+        self.assertTrue(ctrl2.boot_barrier_completed)
+        self.assertIn(run_ok, boot2.auto_resumed_run_ids)
+        self.assertIn(run_bad, boot2.paused_run_ids)
+        self.assertIsNotNone(self.lease_port.get_grant(run_ok))
+
+        # P2-1: run with created_at_us > MAX_HOST_TIME_US is excluded from batch card with readable reason
+        run_created_bad = _seed_zero(
+            "wfrun_p2_crbad",
+            "inst-p2-crbad",
+            status="paused",
+            pause_reasons_json='["lease_reconfirm_required"]',
+            created_at_us=MAX_HOST_TIME_US + 1,
+        )
+        card = ctrl2.build_resume_batch_card(
+            self.op_session, fresh_lease_ttl_us=3_600_000_000
+        )
+        self.assertEqual([e.run_id for e in card.eligible_entries], [run_bad])
+        excl_by_id = {x.run_id: x.exclusion_reasons for x in card.excluded_runs_with_reasons}
+        self.assertIn("created_at_out_of_range", excl_by_id[run_created_bad])
+
+        # P1 workflow_resume: older-DB operator_paused run with late lease_expires_at_us refuses BEFORE commit!
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET status = 'paused', pause_reasons_json = '[\"operator_paused\"]' WHERE run_id = ?",
+                (run_bad,),
+            )
+            gen_before = int(
+                conn.execute("SELECT grant_generation FROM workflow_runs WHERE run_id = ?", (run_bad,)).fetchone()["grant_generation"]
+            )
+        with self.assertRaises(WorkflowPolicyError) as ctx_wr:
+            ctrl2.workflow_resume(self.op_cli, run_id=run_bad)
+        self.assertEqual(ctx_wr.exception.code, ERR_OPERATOR_RECONFIRM_REQUIRED)
+        self.assertIn("lease_reconfirm_required", ctx_wr.exception.detail)
+        self.assertIn(HOST_TIME_US_LIMIT_LABEL, ctx_wr.exception.detail)
+        with self.store.read_conn() as conn:
+            after = conn.execute(
+                "SELECT status, grant_generation FROM workflow_runs WHERE run_id = ?", (run_bad,)
+            ).fetchone()
+        self.assertEqual(str(after["status"]), "paused")
+        self.assertEqual(int(after["grant_generation"]), gen_before)
+
 
 if __name__ == "__main__":
     unittest.main()

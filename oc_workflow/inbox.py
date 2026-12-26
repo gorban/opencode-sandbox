@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ from typing import Any, Literal
 
 from oc_workflow.canonical import (
     ANOMALY_LEAF_DIGEST_DOMAIN,
+    HOST_TIME_US_LIMIT_LABEL,
+    MAX_HOST_TIME_US,
     RECEIPT_DIGEST_DOMAIN,
     REPO_ID_RE,
     REVIEW_PIN_V2_DOMAIN,
@@ -31,7 +34,9 @@ from oc_workflow.canonical import (
     filter_authored_text_tracked,
     first_forbidden_codepoint,
     has_forbidden_text,
+    is_valid_host_time_us,
     map_allowed_resolver_role,
+    require_host_time_us,
     require_strict_int,
     sanitise_authored_text,
     validate_daemon_incarnation,
@@ -65,6 +70,7 @@ from oc_workflow.ports import (
     Role,
     persisted_lease_expiry_reason,
     read_clock_bracket,
+    read_host_wall_us,
 )
 from oc_workflow.schema import APPROVING_GATE_ACTIONS, NON_APPROVING_GATE_ACTIONS
 from oc_workflow.spool import (
@@ -176,6 +182,7 @@ ERR_SESSION_FENCED = "SESSION_FENCED"
 ERR_INVALID_NOTE = "INVALID_RESOLUTION_NOTE"
 
 _UTF8 = "utf-8"
+_LOG = logging.getLogger(__name__)
 _HOST_WORKFLOW_ENGINE = "host_workflow_engine"
 _OPERATOR_ONLY = "OPERATOR_ONLY"
 _ALLOWED_OPERATOR_CHANNELS = frozenset({"dashboard_http", "local_cli_attended"})
@@ -1844,6 +1851,32 @@ def _project_decision_or_advisory_row(
     }
 
 
+def _inbox_row_out_of_range_time_field(
+    conn: sqlite3.Connection,
+    row: Mapping[str, Any],
+) -> str | None:
+    for field in ("created_at_us", "updated_at_us"):
+        if not is_valid_host_time_us(row.get(field)):
+            return field
+    snooze = row.get("snooze_until_us")
+    if snooze is not None and not is_valid_host_time_us(snooze):
+        return "snooze_until_us"
+    if str(row.get("kind")) == "human_gate_async":
+        awk_ref = row.get("awakeable_ref")
+        if type(awk_ref) is str and awk_ref:
+            awk = conn.execute(
+                "SELECT expires_at_us FROM workflow_awakeables WHERE token_hash = ?",
+                (awk_ref,),
+            ).fetchone()
+            if awk is not None and not is_valid_host_time_us(awk["expires_at_us"]):
+                return "awakeable.expires_at_us"
+    return None
+
+
+def _host_time_us_limit_message(field: str) -> str:
+    return f"{field} must be <= {MAX_HOST_TIME_US} ({HOST_TIME_US_LIMIT_LABEL})"
+
+
 def project_inbox_row_in_conn(
     conn: sqlite3.Connection,
     row: Mapping[str, Any],
@@ -1857,6 +1890,8 @@ def project_inbox_row_in_conn(
     wire_status = db_status_to_wire(raw_status)
     gate_kind = _derive_row_gate_kind(row, schema_mode=schema_mode)
     if str(row.get("kind")) == "human_gate_async" and gate_kind is None:
+        return None
+    if _inbox_row_out_of_range_time_field(conn, row) is not None:
         return None
     if gate_kind == "code_review":
         if raw_status in CLOSED_DB_INBOX_STATUSES:
@@ -1929,9 +1964,10 @@ def _validate_gate_post_text_and_actions(req: GatePostRequest) -> None:
 
 
 def _validate_gate_post_meta(req: GatePostRequest, now_us: int) -> None:
-    require_strict_int(now_us, label="now_us", min_value=0)
+    require_host_time_us(now_us, label="now_us", min_value=0)
     require_strict_int(req.expected_lane_seq, label="expected_lane_seq", min_value=1)
-    require_strict_int(req.gate_ttl_us, label="gate_ttl_us", min_value=1)
+    require_host_time_us(req.gate_ttl_us, label="gate_ttl_us", min_value=1)
+    require_host_time_us(now_us + req.gate_ttl_us, label="expires_at_us", min_value=1)
     require_strict_int(req.priority_rank, label="priority_rank", min_value=0, max_value=100)
     require_strict_int(req.replacement_seq, label="replacement_seq", min_value=0)
     if (req.replacement_seq == 0) != (req.supersedes_item_id is None):
@@ -2592,6 +2628,7 @@ class HumanInboxService:
         self._retired_session_generations: dict[str, int] = {}
         self._retired_session_ids: set[str] = set()
         self._active_session_generations: dict[str, int] = {}
+        self._logged_unprojectable_items: set[str] = set()
 
     @property
     def daemon_incarnation(self) -> str:
@@ -3247,7 +3284,7 @@ class HumanInboxService:
         """Open BEGIN IMMEDIATE and post a pinned gate item."""
         self._engine.assert_store_not_degraded()
         with self._store.write_tx() as conn:
-            now_us = self._clock.wall_us()
+            now_us = read_host_wall_us(self._clock, label="now_us")
             return self.post_gate_in_tx(conn, req, now_us=now_us)
 
     def supersede_gate(
@@ -3267,7 +3304,7 @@ class HumanInboxService:
                 run_id=run_id,
                 new_status=new_status,
                 reason=reason,
-                now_us=self._clock.wall_us(),
+                now_us=read_host_wall_us(self._clock, label="now_us"),
                 awakeable_ref=awakeable_ref,
             )
         with self._decision_mutex:
@@ -3275,8 +3312,27 @@ class HumanInboxService:
                 self.ledger.evict_item(item_id)
         return tuple(affected)
 
-    @staticmethod
+    def _log_unprojectable_item_once(
+        self,
+        conn: sqlite3.Connection,
+        raw_row: Mapping[str, Any],
+    ) -> None:
+        item_id = str(raw_row.get(_COL_ITEM_ID) or "<unknown>")
+        with self._decision_mutex:
+            if item_id in self._logged_unprojectable_items:
+                return
+            self._logged_unprojectable_items.add(item_id)
+        bad_time = _inbox_row_out_of_range_time_field(conn, raw_row)
+        reason = _host_time_us_limit_message(bad_time) if bad_time is not None else "unprojectable_row"
+        _LOG.warning(
+            "Skipping unprojectable inbox item item_id=%s workflow_run_id=%s reason=%s",
+            item_id,
+            raw_row.get("workflow_run_id"),
+            reason,
+        )
+
     def _project_list_page_rows(
+        self,
         conn: sqlite3.Connection,
         page_rows: list[Mapping[str, Any]],
         actor: Principal,
@@ -3291,6 +3347,7 @@ class HumanInboxService:
             proj = project_inbox_row_in_conn(conn, raw_row, schema_mode=schema_mode)
             if proj is None:
                 unprojectable_count += 1
+                self._log_unprojectable_item_once(conn, raw_row)
                 continue
             projected_list.append(proj)
         return projected_list, unprojectable_count
@@ -3386,7 +3443,12 @@ class HumanInboxService:
             if not _row_is_authorized_for_actor(conn, row, actor, schema_mode=schema_mode):
                 raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
             projected = project_inbox_row_in_conn(conn, row, schema_mode=schema_mode)
+            bad_time_field = (
+                _inbox_row_out_of_range_time_field(conn, row) if projected is None else None
+            )
         if projected is None:
+            if bad_time_field is not None:
+                raise InboxResolveError(ERR_INTERNAL, _host_time_us_limit_message(bad_time_field))
             raise InboxResolveError(ERR_UNAUTHORIZED, _MSG_ITEM_UNAUTHORIZED)
         return projected
 
@@ -3575,7 +3637,7 @@ class HumanInboxService:
     ) -> tuple[bool, str | None, int]:
         """Section 1 under mutex: schema/authority/session/shape/closed/pin_state/action/rev/rows 1-5."""
         self._engine.assert_store_not_degraded()
-        decision_now_us = self._clock.wall_us()
+        decision_now_us = read_host_wall_us(self._clock, label="decision_now_us")
         with self._store.read_conn() as conn:
             schema_mode = detect_inbox_schema_mode(conn)
             if schema_mode == "invalid":
@@ -3585,6 +3647,9 @@ class HumanInboxService:
             if not self._check_session_active(actor, session):
                 raise _ResolveReject(ERR_SESSION_FENCED, "pre_txn_fence")
             target = _classify_and_authorize_in_tx(conn, actor=actor, cmd=cmd)
+            bad_time_field = _inbox_row_out_of_range_time_field(conn, target.item)
+            if bad_time_field is not None:
+                raise _ResolveReject(ERR_INTERNAL, _host_time_us_limit_message(bad_time_field))
             if target.gate_kind != "code_review" or target.is_anomaly:
                 return False, None, decision_now_us
             _check_click_binding_in_tx(conn, target, cmd)
@@ -3696,7 +3761,7 @@ class HumanInboxService:
                 )
                 if not needs_spool:
                     with self._store.write_tx() as conn:
-                        decision_now_us = self._clock.wall_us()
+                        decision_now_us = read_host_wall_us(self._clock, label="decision_now_us")
                         result = self._resolve_item_in_tx(
                             conn,
                             actor=actor,
@@ -3720,7 +3785,7 @@ class HumanInboxService:
                         if not self._check_session_active(actor, session):
                             raise _ResolveReject(ERR_SESSION_FENCED, "post_precheck_fence")
                         with self._store.write_tx() as conn:
-                            decision_now_us = self._clock.wall_us()
+                            decision_now_us = read_host_wall_us(self._clock, label="decision_now_us")
                             result = self._resolve_item_in_tx(
                                 conn,
                                 actor=actor,
@@ -3746,7 +3811,11 @@ class HumanInboxService:
                 note_digest=note_digest,
                 reason_code=rejection.reason_code,
                 detail_code=rejection.detail_code,
-                now_us=decision_now_us if decision_now_us is not None else self._clock.wall_us(),
+                now_us=(
+                    decision_now_us
+                    if decision_now_us is not None
+                    else read_host_wall_us(self._clock, label="now_us")
+                ),
             )
             raise InboxResolveError(rejection.reason_code, rejection.detail_code)
         if result is None:
@@ -3770,6 +3839,9 @@ class HumanInboxService:
         if not self._check_session_active(actor, session):
             raise _ResolveReject(ERR_SESSION_FENCED, "in_txn_fence")
         target = _classify_and_authorize_in_tx(conn, actor=actor, cmd=cmd)
+        bad_time_field = _inbox_row_out_of_range_time_field(conn, target.item)
+        if bad_time_field is not None:
+            raise _ResolveReject(ERR_INTERNAL, _host_time_us_limit_message(bad_time_field))
         verified_digest = _check_click_binding_in_tx(conn, target, cmd)
 
         # Ruling 6.7 rows 1-3 (awakeable origin, audience, state, expiry)

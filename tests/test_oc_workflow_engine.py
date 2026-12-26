@@ -2826,6 +2826,26 @@ class TestEngineRefusalEdges(_EngineTestBase):
                 self.assertEqual(self.code(error_type, check, run=run, outcome_code="verify_passed",
                                            output_digest=None, verify_evidence=evidence), code)
 
+    def test_wake_grace_and_timer_restore_respect_year_9999_cap(self) -> None:
+        max_us = 253_402_300_799_999_999
+        with self.assertRaises(WorkflowSchemaError):
+            WorkflowEngine(
+                self.store,
+                self.lease_port,
+                self.staging,
+                self.clock,
+                daemon_incarnation=INCARNATION_A,
+                wake_grace_us=max_us + 1,
+            )
+        with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowSchemaError):
+                engine_mod._restore_paused_awakeables_and_timers_in_tx(
+                    conn,
+                    run_id="wfrun_no_such_run",
+                    now_us=max_us - 10,
+                    wake_grace_us=11,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

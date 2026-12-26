@@ -182,6 +182,15 @@ oc-sandbox -l                               # what is running
 - **Restarting from scratch:** `oc-sandbox -d -a -y && oc-sandbox -p` deletes volumes whose ownership
   it can verify and starts the default instance with [configured Postgres](services.md#postgres-configuration-required-for--p).
   See [Uninstall](#uninstall) to resolve any legacy volumes left behind.
+- **Workflow inbox shows `inbox_unprojectable > 0` or a legacy run pauses with `lease_reconfirm_required` after upgrading:**
+  timestamps past year 9999 (`9999-12-31T23:59:59.999999Z`) are refused fail-closed. Search the host
+  daemon log for `Skipping unprojectable inbox item` to find the affected `item_id=`,
+  `workflow_run_id=`, and `reason=`. Affected inbox items cannot be resolved through the dashboard
+  (an attended CLI run-revocation command is not yet wired; host-side revocation via
+  `revoke_run_in_tx` / `stop_paused_run` supersedes open gates cleanly without affecting valid
+  sibling runs). For a pre-upgrade run paused at boot with `lease_reconfirm_required` because its
+  persisted `lease_expires_at_us` exceeds year 9999, re-confirming it through the resume batch card
+  with a bounded `fresh_lease_ttl_us` restores a valid lease.
 
 ## Uninstall
 

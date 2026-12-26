@@ -2500,8 +2500,197 @@ class TestAwakeableDeadlineSingleWriter(unittest.TestCase):
                     )
                     self.assertFalse(esc_again)
                     self.assertEqual(esc_again_ids, [])
+
+                    # Year-9999 cap on supersede_gate_in_tx now_us
+                    with self.assertRaises(WorkflowSchemaError):
+                        supersede_gate_in_tx(
+                            conn,
+                            run_id="wfrun_dl",
+                            new_status="superseded",
+                            reason="cap_check",
+                            now_us=253_402_300_799_999_999 + 1,
+                        )
             finally:
                 store.close()
+
+    def test_p2_4_direct_writers_and_ast_guard_for_unguarded_host_time_writers(self) -> None:
+        from oc_workflow.calibration import persist_approved_calibration_replay_grant
+        from oc_workflow.queue import WorkflowQueueService
+
+        max_us = 253_402_300_799_999_999
+        max_ms = 253_402_300_799_999
+
+        # 1. open_workflow_store rejects now_us > MAX_HOST_TIME_US
+        with tempfile.TemporaryDirectory() as td_open:
+            st_dir = _make_private_dir(Path(td_open))
+            with self.assertRaises(WorkflowSchemaError):
+                open_workflow_store(st_dir, now_us=max_us + 1)
+
+        # 2. WorkflowQueueService._now_us & persist_approved_calibration_replay_grant reject > cap
+        with tempfile.TemporaryDirectory() as td_q:
+            st_dir = _make_private_dir(Path(td_q))
+            store = open_workflow_store(st_dir, now_us=_NOW_US)
+            try:
+                q_bad_clock = WorkflowQueueService(store, clock=lambda: max_us + 1)
+                with self.assertRaises(WorkflowSchemaError):
+                    q_bad_clock._now_us()
+                q_ok = WorkflowQueueService(store, clock=lambda: _NOW_US)
+                with self.assertRaises(WorkflowSchemaError):
+                    q_ok._now_us(max_us + 1)
+                with self.assertRaises(WorkflowSchemaError):
+                    persist_approved_calibration_replay_grant(
+                        store=store,
+                        body={"grant_id": "g1", "expires_at_ms": max_ms},
+                        controller_request_id="req1",
+                        grant_generation=1,
+                        daemon_incarnation="a" * 64,
+                        expires_at_boot_us=1_000,
+                        now_wall_us=max_us + 1,
+                    )
+                with self.assertRaises(WorkflowSchemaError):
+                    persist_approved_calibration_replay_grant(
+                        store=store,
+                        body={"grant_id": "g1", "expires_at_ms": max_ms + 1},
+                        controller_request_id="req1",
+                        grant_generation=1,
+                        daemon_incarnation="a" * 64,
+                        expires_at_boot_us=1_000,
+                        now_wall_us=_NOW_US,
+                    )
+            finally:
+                store.close()
+
+        # 3. AST guard: catches any unguarded .wall_us(), time.time_ns(), or wall-time require_strict_int
+        wall_label_tokens = (
+            "wall",
+            "now_us",
+            "expires_at_us",
+            "expires_at_ms",
+            "created_at_us",
+            "updated_at_us",
+            "snooze_until_us",
+            "confirmed_at_us",
+            "revoked_at_us",
+            "recorded_at_us",
+            "requested_ttl_us",
+            "wake_grace_us",
+            "fire_at_wall_us",
+            "gate_ttl_us",
+            "card_ttl_us",
+            "fresh_lease_ttl_us",
+            "ttl_ms",
+        )
+        sanctioned_wall_us_funcs = {
+            ("oc_workflow/ports.py", "read_host_wall_us"),
+        }
+        sanctioned_time_ns_funcs = {
+            ("oc_controller.py", "default_boottime_wall_bracket_clock"),
+            ("oc_workflow/ports.py", "wall_us"),
+            ("oc_workflow/ports.py", "read_bracket_us"),
+            ("oc_workflow/ports.py", "revoke_lease"),
+            ("oc_workflow/store.py", "open_workflow_store"),
+            ("oc_workflow/calibration.py", "calibration_examples_query"),
+            ("oc_workflow/queue.py", "__init__"),
+        }
+        host_time_validators = {
+            "require_host_time_us",
+            "require_host_time_ms",
+            "_check_wall_ms",
+            "read_host_wall_us",
+            "_now_us",
+        }
+
+        def _call_name(call: ast.Call) -> str:
+            if isinstance(call.func, ast.Name):
+                return call.func.id
+            if isinstance(call.func, ast.Attribute):
+                return call.func.attr
+            return ""
+
+        def _is_time_ns_call(call: ast.Call) -> bool:
+            return (
+                isinstance(call.func, ast.Attribute)
+                and call.func.attr == "time_ns"
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "time"
+            )
+
+        def _wall_label_from_strict_int(call: ast.Call) -> str | None:
+            if not (isinstance(call.func, ast.Name) and call.func.id == "require_strict_int"):
+                return None
+            for kw in call.keywords:
+                if (
+                    kw.arg == "label"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                    and "boottime" not in kw.value.value
+                    and kw.value.value != "tier0.max_stage_wall_s"
+                    and any(tok in kw.value.value for tok in wall_label_tokens)
+                ):
+                    return kw.value.value
+            return None
+
+        def _scan_function(rel_path: str, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+            cur_fn = fn.name
+            calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call)]
+            fn_calls = {_call_name(c) for c in calls}
+            out: list[str] = []
+            has_time_ns = False
+            for child in calls:
+                if (
+                    isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "wall_us"
+                    and (rel_path, cur_fn) not in sanctioned_wall_us_funcs
+                ):
+                    out.append(f"{rel_path}:{child.lineno} ({cur_fn}): direct .wall_us()")
+                if _is_time_ns_call(child):
+                    has_time_ns = True
+                    if (rel_path, cur_fn) not in sanctioned_time_ns_funcs:
+                        out.append(f"{rel_path}:{child.lineno} ({cur_fn}): direct time.time_ns()")
+                bad_lbl = _wall_label_from_strict_int(child)
+                if bad_lbl is not None:
+                    out.append(f"{rel_path}:{child.lineno} ({cur_fn}): require_strict_int({bad_lbl!r})")
+            if (
+                has_time_ns
+                and (rel_path, cur_fn) in sanctioned_time_ns_funcs
+                and (rel_path, cur_fn)
+                not in {
+                    ("oc_workflow/queue.py", "__init__"),
+                    ("oc_controller.py", "default_boottime_wall_bracket_clock"),
+                }
+                and not (fn_calls & host_time_validators)
+            ):
+                out.append(f"{rel_path}:{fn.lineno} ({cur_fn}): sanctioned time.time_ns() unvalidated")
+            return out
+
+        def _scan_source(rel_path: str, src: str) -> list[str]:
+            tree = ast.parse(src, filename=rel_path)
+            findings: list[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    findings.extend(_scan_function(rel_path, node))
+            return findings
+
+        # Self-test: verify the AST guard catches synthetic new unguarded writers
+        bad_wall_src = "def write_row(clock):\n    ts = clock.wall_us()\n    return ts\n"
+        bad_ns_src = "import time\ndef write_row():\n    return time.time_ns() // 1000\n"
+        bad_int_src = "def write_row(now_us):\n    require_strict_int(now_us, label='now_us', min_value=0)\n"
+        self.assertTrue(_scan_source("oc_workflow/synthetic_new.py", bad_wall_src))
+        self.assertTrue(_scan_source("oc_workflow/synthetic_new.py", bad_ns_src))
+        self.assertTrue(_scan_source("oc_workflow/synthetic_new.py", bad_int_src))
+
+        # Scan the entire oc_workflow package + oc_controller.py
+        repo_root = Path(__file__).resolve().parent.parent
+        all_findings: list[str] = []
+        scan_paths = [repo_root / "oc_controller.py"] + sorted((repo_root / "oc_workflow").glob("*.py"))
+        for path in scan_paths:
+            rel = path.relative_to(repo_root).as_posix()
+            all_findings.extend(_scan_source(rel, path.read_text(encoding="utf-8")))
+        self.assertEqual(
+            all_findings,
+            [],
+            "Unguarded host-time writers found:\n" + "\n".join(all_findings),
+        )
 
 
 if __name__ == "__main__":

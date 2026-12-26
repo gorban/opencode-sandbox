@@ -18,6 +18,7 @@ from oc_workflow.builtin_supervisor import (
 from oc_workflow.canonical import (
     canonical_json_str,
     domain_sha256,
+    require_host_time_us,
     require_strict_int,
     validate_opaque_id,
 )
@@ -47,6 +48,7 @@ from oc_workflow.ports import (
     WorkflowRunLeaseGrant,
     persisted_lease_expiry_reason,
     read_clock_bracket,
+    read_host_wall_us,
 )
 from oc_workflow.calibration import evaluate_and_emit_drift_alerts
 from oc_workflow.staging import degraded_marker_present_or_unsafe
@@ -327,7 +329,7 @@ def admit_supervision_run(
     validate_opaque_id(run_id, label="run_id")
     validate_opaque_id(instance_name, label="instance_name")
     validate_opaque_id(owner_principal, label="owner_principal")
-    require_strict_int(requested_ttl_us, label="requested_ttl_us", min_value=1)
+    require_host_time_us(requested_ttl_us, label="requested_ttl_us", min_value=1)
     scope = plan.spec.scope if target_scope is None else target_scope
     lease_req = plan.build_lease_request(
         run_id=run_id,
@@ -468,7 +470,7 @@ def reconcile_supervision_dispatch(
     if degraded_marker_present_or_unsafe(store.state_dir, _DEGRADED_MARKER):
         raise WorkflowDegradedError(_ERR_DEGRADED_HALT, _MSG_STORE_DEGRADED)
     validate_opaque_id(run_id, label="run_id")
-    now_wall_us = clock.wall_us()
+    now_wall_us = read_host_wall_us(clock, label="now_wall_us")
 
     # Repair any settled/settled_unknown_outcome rows whose ledger settlement is still pending (G-P3-2).
     retry_pending_settlements(
@@ -689,7 +691,7 @@ class ObserveOnlySupervisor:
                     title=f"Incomplete revocation on {run_id}",
                     summary_md=f"Local-first revocation failed on port cancel: {', '.join(errors)}.",
                     evidence={"errors": errors, "reason": reason, "run_id": run_id},
-                    now_wall_us=self._clock.wall_us(),
+                    now_wall_us=read_host_wall_us(self._clock, label="now_wall_us"),
                     allow_displace_lower_severity=True,
                     conn=conn,
                 )
@@ -828,6 +830,7 @@ class ObserveOnlySupervisor:
         if victim is None:
             return False
         victim_id = str(victim["item_id"])
+        require_host_time_us(now_wall_us, label="now_wall_us", min_value=0)
         conn.execute(
             """
             UPDATE human_inbox_items
@@ -947,6 +950,7 @@ class ObserveOnlySupervisor:
         open_keys = {str(r["dedupe_key"]) for r in open_rows}
         if not (budget_latched or ledger_latched or open_keys):
             return
+        require_host_time_us(now_wall_us, label="now_wall_us", min_value=0)
         with self._store.write_tx() as conn:
             for key, is_latched, audit_action in (
                 (budget_key, budget_latched, "supervision_budget_recovered"),
@@ -1114,6 +1118,7 @@ class ObserveOnlySupervisor:
         allow_displace_lower_severity: bool = False,
         conn: sqlite3.Connection | None = None,
     ) -> str | None:
+        require_host_time_us(now_wall_us, label="now_wall_us", min_value=0)
         evidence_json = canonical_json_str(dict(evidence))
         actions_json = canonical_json_str(["acknowledge", "dismiss"])
         content_digest = hashlib.sha256(

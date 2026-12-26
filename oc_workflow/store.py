@@ -27,6 +27,7 @@ from oc_workflow.canonical import (
     compute_repinned_v2_if_valid_in_tx,
     domain_sha256,
     map_allowed_resolver_role,
+    require_host_time_us,
     require_strict_int,
 )
 from oc_workflow.errors import WorkflowSchemaError, WorkflowStoreError
@@ -1058,7 +1059,7 @@ def ensure_supervisor_meta_in_tx(
 ) -> dict[str, Any]:
     """Ensure supervisor_meta singleton row (id=1) exists and return it."""
     _require_in_transaction(conn)
-    require_strict_int(now_us, label="now_us", min_value=0)
+    require_host_time_us(now_us, label="now_us", min_value=0)
     resolved_journal_id = journal_id or f"wfj_{secrets.token_hex(16)}"
     conn.execute(
         """
@@ -2050,7 +2051,11 @@ def open_workflow_store(
             _verify_connected_db_identity(conn, trusted_dir, dir_fd, expected_dev_ino)
             _apply_connection_pragmas(conn, busy_timeout_ms)
             verify_sqlite_schema_hygiene(conn)
-            init_ts = time.time_ns() // 1_000 if now_us is None else now_us
+            init_ts = require_host_time_us(
+                time.time_ns() // 1_000 if now_us is None else now_us,
+                label="now_us",
+                min_value=0,
+            )
             _initialize_schema(
                 conn,
                 init_supervisor_meta=init_supervisor_meta,
@@ -2103,7 +2108,7 @@ def append_audit_log_in_tx(
 ) -> str:
     """Append a hash-chained audit_log entry matching oc_registry._compute_audit_hash and return entry_hash."""
     _require_in_transaction(conn)
-    require_strict_int(now_us, label="now_us", min_value=0)
+    require_host_time_us(now_us, label="now_us", min_value=0)
     last_row = conn.execute(
         "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1"
     ).fetchone()
@@ -2230,7 +2235,7 @@ def append_workflow_event_in_tx(
 ) -> tuple[int, str]:
     """Append a hash-chained workflow_event_log row, update supervisor_meta and workflow_runs.last_event_seq."""
     _require_in_transaction(conn)
-    require_strict_int(now_us, label="now_us", min_value=0)
+    require_host_time_us(now_us, label="now_us", min_value=0)
     meta = conn.execute(
         "SELECT current_epoch, last_event_seq, head_hash FROM supervisor_meta WHERE id = 1"
     ).fetchone()
@@ -2546,7 +2551,7 @@ def supersede_gate_in_tx(
     _require_in_transaction(conn)
     if type(new_status) is not str or new_status not in _VALID_SUPERSEDE_STATUSES:
         raise WorkflowSchemaError("INVALID_GATE_STATUS", f"Unsupported supersede status: {new_status!r}")
-    require_strict_int(now_us, label="now_us", min_value=0)
+    require_host_time_us(now_us, label="now_us", min_value=0)
     if awakeable_ref is not None:
         rows = _supersede_single_awakeable_in_tx(
             conn,
@@ -2631,8 +2636,8 @@ def _update_awakeable_deadline_and_bump_inbox_in_tx(
     caller-managed transaction.
     """
     _require_in_transaction(conn)
-    require_strict_int(new_expires_at_us, label="new_expires_at_us", min_value=0)
-    require_strict_int(now_us, label="now_us", min_value=0)
+    require_host_time_us(new_expires_at_us, label="new_expires_at_us", min_value=0)
+    require_host_time_us(now_us, label="now_us", min_value=0)
     if type(mode) is not str or mode not in _VALID_DEADLINE_UPDATE_MODES:
         raise WorkflowSchemaError(
             "INVALID_DEADLINE_MODE",
@@ -2707,7 +2712,7 @@ def restore_paused_awakeables_in_tx(
 ) -> list[str]:
     """Restore paused open awakeable deadlines for run_id and bump their open inbox items."""
     _require_in_transaction(conn)
-    require_strict_int(now_us, label="now_us", min_value=0)
+    require_host_time_us(now_us, label="now_us", min_value=0)
     rows = conn.execute(
         """
         SELECT token_hash, paused_remaining_ttl_us
@@ -2836,7 +2841,7 @@ def revoke_run_in_tx(
 ) -> list[str]:
     """Atomically revoke a workflow run, cancel active work/timers, supersede gates, and release leases."""
     _require_in_transaction(conn)
-    require_strict_int(now_us, label="now_us", min_value=0)
+    require_host_time_us(now_us, label="now_us", min_value=0)
     check_no_control_or_bidi(reason, label="reason")
     if not reason.strip():
         raise WorkflowSchemaError("INVALID_REASON", "reason must be non-empty")

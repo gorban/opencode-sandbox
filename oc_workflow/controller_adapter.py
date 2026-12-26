@@ -20,6 +20,8 @@ from oc_workflow.canonical import (
     canonical_json_str,
     check_no_control_or_bidi,
     compute_run_parameters_digest,
+    require_host_time_ms,
+    require_host_time_us,
     require_strict_int,
     validate_daemon_incarnation,
     validate_hex_sha256,
@@ -69,6 +71,7 @@ from oc_workflow.ports import (
     WorkflowRunLeaseRequest,
     compute_resume_batch_card_digest,
     read_clock_bracket,
+    read_host_wall_us,
 )
 from oc_workflow.supervision_schema import (
     CompiledSupervisionPlan,
@@ -710,7 +713,7 @@ def build_workflow_run_lease_body(
     """Build and validate the closed DP-47 workflow_run_lease covered body."""
     if actor.role != Role.OPERATOR:
         raise WorkflowAuthError(_ERR_UNSUPPORTED_ROLE, "workflow_run_lease requires OPERATOR actor")
-    require_strict_int(
+    require_host_time_ms(
         covered_lease_expires_at_ms, label="covered_lease_expires_at_ms", min_value=1
     )
     if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
@@ -812,6 +815,9 @@ def _validate_supervision_resume_entry(entry: WorkflowResumeBatchEntry) -> None:
 
 
 def _resume_entry_to_body_dict(entry: WorkflowResumeBatchEntry) -> dict[str, Any]:
+    require_host_time_us(
+        entry.fresh_lease_expires_at_us, label="fresh_lease_expires_at_us", min_value=1
+    )
     base: dict[str, Any] = {
         "allowed_orchestrator_signals": list(entry.allowed_orchestrator_signals),
         "autonomy": entry.autonomy,
@@ -874,6 +880,7 @@ def _resume_entry_to_body_dict(entry: WorkflowResumeBatchEntry) -> dict[str, Any
 
 def build_workflow_resume_batch_body(card: WorkflowResumeBatchCard) -> dict[str, Any]:
     """Build and validate the closed DP-47 workflow_resume_batch covered body."""
+    require_host_time_us(card.card_expires_at_us, label="card_expires_at_us", min_value=1)
     if len(card.eligible_entries) > MAX_BATCH_CARD_ACTIVE_RUNS:
         raise WorkflowPolicyError(
             "BATCH_CARD_EXCEEDS_MAX_ENTRIES",
@@ -1103,6 +1110,10 @@ def _grant_from_sql_row(
     )
     boot_id_raw = row["lease_boot_id"]
     boot_exp_raw = row["lease_boottime_expires_at_us"]
+    issued_at_us = require_host_time_us(int(row["created_at_us"]), label="created_at_us", min_value=0)
+    expires_at_us = require_host_time_us(
+        int(row["lease_expires_at_us"]), label="lease_expires_at_us", min_value=0
+    )
     return WorkflowRunLeaseGrant(
         run_id=str(row["run_id"]),
         workflow_id=str(row["workflow_id"]),
@@ -1115,8 +1126,8 @@ def _grant_from_sql_row(
         lease_request_id=str(row["lease_request_id"]),
         grant_generation=int(row["grant_generation"]),
         daemon_incarnation=daemon_incarnation,
-        issued_at_us=int(row["created_at_us"]),
-        expires_at_us=int(row["lease_expires_at_us"]),
+        issued_at_us=issued_at_us,
+        expires_at_us=expires_at_us,
         owner_principal=str(row["owner_principal"]),
         owner_role=str(row["owner_role"]),
         autonomy=str(row["autonomy"]),
@@ -1217,12 +1228,12 @@ def _translate_controller_proposal_error(exc: Exception) -> WorkflowError:
     if isinstance(exc, oc_controller.Unavailable):
         return WorkflowLeaseError(
             "CONTROLLER_UNAVAILABLE",
-            "Controller unavailable or clock read failed",
+            str(exc) or "Controller unavailable or clock read failed",
         )
     if isinstance(exc, oc_controller.InvalidRequest):
         return WorkflowSchemaError(
             "CONTROLLER_INVALID_REQUEST",
-            "Controller rejected typed proposal request",
+            str(exc) or "Controller rejected typed proposal request",
         )
     if isinstance(exc, oc_controller.Denied):
         return WorkflowAuthError(
@@ -2141,7 +2152,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         self._store = store
         self._clock = clock
         self._daemon_incarnation = validate_daemon_incarnation(daemon_incarnation)
-        self._default_card_ttl_ms = require_strict_int(
+        self._default_card_ttl_ms = require_host_time_ms(
             default_card_ttl_ms, label="default_card_ttl_ms", min_value=1
         )
         self._revocation_persist_deadline_ms = require_strict_int(
@@ -2329,8 +2340,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
     def record_resumed_grant(self, spec: ResumedGrantSpec) -> WorkflowRunLeaseGrant:
         validate_opaque_id(spec.run_id, label="run_id")
         require_strict_int(spec.grant_generation, label="grant_generation", min_value=1)
-        require_strict_int(spec.issued_at_us, label="issued_at_us", min_value=0)
-        require_strict_int(spec.expires_at_us, label="expires_at_us", min_value=1)
+        require_host_time_us(spec.issued_at_us, label="issued_at_us", min_value=0)
+        require_host_time_us(spec.expires_at_us, label="expires_at_us", min_value=1)
         if spec.boottime_expires_at_us is None or spec.boot_id is None:
             raise LeaseCheckUnavailableError(
                 ERR_BOOTTIME_SAMPLE_REQUIRED,
@@ -2426,7 +2437,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             SEMANTICS_VERSION_WAVE3_SUPERVISION,
         ):
             raise _unsupported_semantics_error(req.semantics_version)
-        require_strict_int(req.requested_ttl_us, label="requested_ttl_us", min_value=1)
+        require_host_time_us(req.requested_ttl_us, label="requested_ttl_us", min_value=1)
 
     def _try_reconcile_uncertain(self, request_id: str) -> oc_controller.Status | None:
         try:
@@ -2513,7 +2524,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
     ) -> WorkflowLeaseProposalReceipt:
         self._validate_propose_run_lease_inputs(actor, req, expected_workflow_plan_digest)
         ttl_ms = self._default_card_ttl_ms if card_ttl_ms is None else card_ttl_ms
-        require_strict_int(ttl_ms, label="card_ttl_ms", min_value=1)
+        require_host_time_ms(ttl_ms, label="card_ttl_ms", min_value=1)
 
         replayed = self._check_existing_start_proposal(actor, req)
         if replayed is not None:
@@ -2531,8 +2542,18 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             self._pending_start_by_instance[req.instance_name] = sentinel
 
         try:
-            propose_boot_before, propose_wall, _, propose_boot_id = read_clock_bracket(self._clock)
-            covered_lease_expires_at_ms = (propose_wall + req.requested_ttl_us) // 1000
+            try:
+                propose_boot_before, propose_wall, _, propose_boot_id = read_clock_bracket(
+                    self._clock
+                )
+            except WorkflowSchemaError as exc:
+                raise WorkflowLeaseError("CONTROLLER_UNAVAILABLE", exc.detail) from exc
+            covered_lease_expires_at_us = require_host_time_us(
+                propose_wall + req.requested_ttl_us,
+                label="covered_lease_expires_at_us",
+                min_value=1,
+            )
+            covered_lease_expires_at_ms = covered_lease_expires_at_us // 1000
             covered_lease_boottime_expires_at_us = propose_boot_before + req.requested_ttl_us
             body = build_workflow_run_lease_body(
                 actor, req, covered_lease_expires_at_ms=covered_lease_expires_at_ms
@@ -2690,7 +2711,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             )
         validate_controller_principal_id(actor.identifier)
         ttl_ms = self._default_card_ttl_ms if card_ttl_ms is None else card_ttl_ms
-        require_strict_int(ttl_ms, label="card_ttl_ms", min_value=1)
+        require_host_time_ms(ttl_ms, label="card_ttl_ms", min_value=1)
 
         replayed = self._check_existing_resume_proposal(card)
         if replayed is not None:
@@ -3005,7 +3026,13 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 prev_rec = self._dispatch_receipts.get(request_id)
                 if prev_rec is not None:
                     self._dispatch_receipts[request_id] = replace(prev_rec, grant=revoked_grant)
-        now_us = self._clock.wall_us()
+        try:
+            now_us = read_host_wall_us(self._clock, label="revoked_at_us")
+        except Exception:
+            with self._lock:
+                self._unproved_revocation_latched = True
+            self._best_effort_mark_degraded("post_commit_tombstone_clock_invalid")
+            return
         if not has_revocation_tombstone(self._store.state_dir, run_id):
             ok, _ = _run_bounded_io(
                 lambda: write_revocation_tombstone(
@@ -3135,6 +3162,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         return has_revocation_tombstone(self._store.state_dir, run_id)
 
     def _reconcile_run_lease(self, request_id: str) -> oc_controller.Outcome:
+        schema_err: WorkflowSchemaError | None = None
+        run_id = ""
         try:
             with self._store.read_conn() as conn:
                 row = conn.execute(
@@ -3151,19 +3180,35 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 run_status = str(row["status"])
                 is_terminal = run_status in ("completed", "failed", "cancelled", "revoked")
                 is_revoked = self._is_run_revoked_in_store_or_fs(conn, run_id, run_status)
-                grant = _grant_from_sql_row(
-                    row,
-                    daemon_incarnation=self.daemon_incarnation,
-                    revoked=is_revoked,
-                )
-                state_meta = json.loads(str(row["state_json"] or "{}"))
-                res_row = conn.execute(
-                    "SELECT worker_target FROM workflow_worker_reservations WHERE run_id = ?",
-                    (run_id,),
-                ).fetchone()
-                persisted_worker = str(res_row["worker_target"]) if res_row is not None else None
+                try:
+                    grant = _grant_from_sql_row(
+                        row,
+                        daemon_incarnation=self.daemon_incarnation,
+                        revoked=is_revoked,
+                    )
+                except WorkflowSchemaError as exc:
+                    schema_err = exc
+                else:
+                    state_meta = json.loads(str(row["state_json"] or "{}"))
+                    res_row = conn.execute(
+                        "SELECT worker_target FROM workflow_worker_reservations WHERE run_id = ?",
+                        (run_id,),
+                    ).fetchone()
+                    persisted_worker = str(res_row["worker_target"]) if res_row is not None else None
         except (WorkflowStoreError, sqlite3.Error, OSError):
             return oc_controller.Outcome.UNKNOWN
+        if schema_err is not None:
+            with self._lock:
+                self._revoked_run_ids.add(run_id)
+                self._dispatch_receipts[request_id] = SettledDispatchReceipt(
+                    request_id=request_id,
+                    outcome=oc_controller.Outcome.SUCCEEDED,
+                    error_code=schema_err.code,
+                    error_message=schema_err.detail,
+                )
+                self._settle_proposal_locked(request_id)
+            self._enforce_post_commit_revocation(run_id, request_id)
+            return oc_controller.Outcome.SUCCEEDED
 
         with self._lock:
             pending_lease = self._pending_by_req_id.get(request_id)
@@ -3220,7 +3265,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                         error_code="RECONCILE_CARD_NOT_CONSUMED_BY_REQUEST",
                         error_message="Batch card was not consumed by this request_id",
                     )
-                grants = self._load_reconciled_batch_grants(conn, card)
+                grants, invalid_run_ids = self._load_reconciled_batch_grants(conn, card)
         except (WorkflowStoreError, sqlite3.Error, OSError):
             return oc_controller.Outcome.UNKNOWN
 
@@ -3229,19 +3274,23 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 if grant.revoked:
                     self._revoked_run_ids.add(grant.run_id)
                 self._grants[grant.run_id] = grant
+            self._revoked_run_ids.update(invalid_run_ids)
             self._dispatch_receipts[request_id] = SettledDispatchReceipt(
                 request_id=request_id,
                 outcome=oc_controller.Outcome.SUCCEEDED,
             )
             self._settle_proposal_locked(request_id)
+        for bad_run_id in invalid_run_ids:
+            self._enforce_post_commit_revocation(bad_run_id, request_id)
         return oc_controller.Outcome.SUCCEEDED
 
     def _load_reconciled_batch_grants(
         self,
         conn: sqlite3.Connection,
         card: WorkflowResumeBatchCard,
-    ) -> list[WorkflowRunLeaseGrant]:
+    ) -> tuple[list[WorkflowRunLeaseGrant], list[str]]:
         grants: list[WorkflowRunLeaseGrant] = []
+        invalid_run_ids: list[str] = []
         incarnation = self.daemon_incarnation
         for entry in card.eligible_entries:
             run_row = conn.execute(
@@ -3252,14 +3301,17 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 continue
             status = str(run_row["status"])
             is_revoked = self._is_run_revoked_in_store_or_fs(conn, entry.run_id, status)
-            grants.append(
-                _grant_from_sql_row(
-                    run_row,
-                    daemon_incarnation=incarnation,
-                    revoked=is_revoked or status not in _ACTIVE_OR_PAUSED_RUN_STATUSES,
+            try:
+                grants.append(
+                    _grant_from_sql_row(
+                        run_row,
+                        daemon_incarnation=incarnation,
+                        revoked=is_revoked or status not in _ACTIVE_OR_PAUSED_RUN_STATUSES,
+                    )
                 )
-            )
-        return grants
+            except WorkflowSchemaError:
+                invalid_run_ids.append(entry.run_id)
+        return grants, invalid_run_ids
 
     def _reconcile_unknown_kind(self, request_id: str) -> oc_controller.Outcome:
         try:
@@ -3307,9 +3359,12 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 ERR_BOOTTIME_SAMPLE_REQUIRED,
                 "ControllerWorkflowLeasePort requires boottime_us and boot_id when minting leases",
             )
-        require_strict_int(now_us, label="now_us", min_value=0)
+        require_host_time_us(now_us, label="now_us", min_value=0)
         require_strict_int(boottime_us, label="boottime_us", min_value=0)
-        require_strict_int(req.requested_ttl_us, label="requested_ttl_us", min_value=1)
+        require_host_time_us(req.requested_ttl_us, label="requested_ttl_us", min_value=1)
+        expires_at_us = require_host_time_us(
+            now_us + req.requested_ttl_us, label="expires_at_us", min_value=1
+        )
         allowed, refuse_code = self._begin_admission_slot(run_id=req.run_id)
         if not allowed:
             raise WorkflowLeaseError(
@@ -3339,7 +3394,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 grant_generation=gen,
                 daemon_incarnation=incarnation,
                 issued_at_us=now_us,
-                expires_at_us=now_us + req.requested_ttl_us,
+                expires_at_us=expires_at_us,
                 owner_principal=req.owner_principal,
                 owner_role=req.owner_role,
                 autonomy=req.autonomy,
@@ -3563,7 +3618,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
     ) -> WorkflowRunLeaseGrant:
         del txn
         require_strict_int(grant_generation, label="grant_generation", min_value=1)
-        require_strict_int(now_us, label="now_us", min_value=0)
+        require_host_time_us(now_us, label="now_us", min_value=0)
         with self._lock:
             if self._shutdown_state != "running":
                 raise WorkflowLeaseError(ERR_DAEMON_SHUTTING_DOWN, _MSG_DAEMON_SHUTTING_DOWN)
@@ -3692,7 +3747,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
 
     def _read_revocation_wall_us(self, *, run_id: str | None, reason: str) -> int:
         try:
-            return self._clock.wall_us()
+            return read_host_wall_us(self._clock, label="revoked_at_us")
         except Exception as exc:
             if run_id is not None:
                 self._latch_unproved_revocation_and_raise(run_id=run_id, reason=reason, err=exc)
@@ -3842,7 +3897,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
     ) -> None:
         del txn
         require_strict_int(grant_generation, label="grant_generation", min_value=1)
-        require_strict_int(now_us, label="now_us", min_value=0)
+        require_host_time_us(now_us, label="now_us", min_value=0)
         with self._lock:
             existing = self._grants.get(run_id)
             if existing is not None and existing.grant_generation == grant_generation:
@@ -3903,7 +3958,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         boot_id: str,
     ) -> None:
         target_key = f"{sandbox_addr}@{incarnation_id}" if incarnation_id else sandbox_addr
-        now_wall_us = self._clock.wall_us()
+        now_wall_us = read_host_wall_us(self._clock, label="released_wall_us")
         with self._lock:
             self._human_lease_releases[(sandbox_addr, incarnation_id)] = (
                 released_boot_us,
@@ -4046,7 +4101,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 "REPLAY_GRANT_MINT_MISMATCH",
                 "Approved controller request does not match calibration_replay_grant digest",
             )
-        now_wall_us = self._clock.wall_us()
+        now_wall_us = read_host_wall_us(self._clock, label="now_wall_us")
         now_boot_us = self._clock.boottime_us()
         clamped_exp_ms = int(view.payload.expires_at_ms)
         remaining_ms = min(
@@ -4156,7 +4211,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             with self._store.write_tx() as conn:
                 if self._on_shutdown_in_tx is not None:
                     self._on_shutdown_in_tx(conn)
-                now_us = self._clock.wall_us()
+                now_us = read_host_wall_us(self._clock, label="shutdown_at_us")
                 _flush_tombstones_in_tx(conn, tombstones, now_us=now_us)
                 cur = conn.execute(
                     """
