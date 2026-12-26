@@ -448,6 +448,53 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         b5.close()
         live_mock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
 
+    def test_prepare_session_sid12_strict_prefix_and_type_checks(self) -> None:
+        base_params: dict[str, object] = {
+            "session_id": _SESS_32,
+            "instance": "work1",
+            "slot_count": 1,
+            "ttl_seconds": 3600,
+            "push_workspace": False,
+            "agent_image_id": _IMG_AGENT,
+            "relay_image_id": _IMG_RELAY,
+        }
+        invalid_cases: tuple[object, ...] = (
+            "",
+            _SESS_32[:11],
+            _SESS_32[:13],
+            123456789012,
+            None,
+            list(_SESS_32[:12]),
+            "b" * 12,
+        )
+        for bad_sid12 in invalid_cases:
+            sup_bad = RemoteSessionSupervisor(
+                work_root=self.work_root,
+                relay_source_files={"session_relay.py": b"# relay\n"},
+                podman_run=FakePodman(),
+                set_sock_con=lambda _c: None,
+                seccomp_builder=lambda p: derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp),
+                read_xattr=lambda _p: "system_u:object_r:container_file_t:s0:c10,c20",
+                read_proc_label=lambda _pid: "system_u:system_r:container_t:s0:c10,c20",
+                runtime_root_resolver=lambda: self.rt_base,
+            )
+            with self.assertRaises(WorkerError) as cm:
+                sup_bad.op_prepare_session({**base_params, "sid12": bad_sid12})
+            self.assertEqual(cm.exception.code, "invalid_sid12", f"expected invalid_sid12 for {bad_sid12!r}")
+
+        sup_ok = RemoteSessionSupervisor(
+            work_root=self.work_root,
+            relay_source_files={"session_relay.py": b"# relay\n"},
+            podman_run=FakePodman(),
+            set_sock_con=lambda _c: None,
+            seccomp_builder=lambda p: derive_remote_seccomp_profile(p, base_profile_path=self.base_seccomp),
+            read_xattr=lambda _p: "system_u:object_r:container_file_t:s0:c10,c20",
+            read_proc_label=lambda _pid: "system_u:system_r:container_t:s0:c10,c20",
+            runtime_root_resolver=lambda: self.rt_base,
+        )
+        prep_ok = sup_ok.op_prepare_session({**base_params, "sid12": _SESS_32[:12]})
+        self.assertEqual(prep_ok["pod_id"], _POD_ID)
+
     def test_full_serve_session_lifecycle_phase_gates_agent_env_and_lease_parity(self) -> None:
         fake_pm = FakePodman()
         sup = RemoteSessionSupervisor(
