@@ -219,13 +219,16 @@ def run(
             manager=manager, auth_runner=auth_runner, stdout=stdout, stderr=stderr,
             allow_closed_live_route_for_testing=allow_closed_live_route_for_testing,
         )
-    except KeyboardInterrupt:
-        print("oc-sandbox claude: cancelled.", file=stderr)
-        return 130
-    except t2c_profiles.CLI_HANDLED_ERRORS as exc:
-        msg = str(exc).strip() or "Claude workstation command failed."
+    except (KeyboardInterrupt, *t2c_profiles.CLI_HANDLED_ERRORS) as exc:
+        if isinstance(exc, KeyboardInterrupt):
+            msg, rc = "cancelled.", 130
+        else:
+            msg, rc = str(exc).strip() or "Claude workstation command failed.", 1
         print(f"oc-sandbox claude: {msg}", file=stderr)
-        return 1
+        notice = t2c_profiles._SIGNIN_AFTER_CODE_NOTICE
+        if notice in getattr(exc, "__notes__", ()):
+            print(notice, file=stderr)
+        return rc
 
 
 def main() -> int:

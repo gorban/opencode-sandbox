@@ -47,7 +47,9 @@ from .t2c_profiles import (
     APPROVED_CLAUDE_MODELS,
     AuthStatusResult,
     ClaudeProfileError,
+    _SigninProgress,
     _check_dir_stat_trusted,
+    _connect_signin_progress,
     _ensure_private_dir,
     _unlink_tree_fd_relative,
     _verify_trusted_ancestor_walk,
@@ -105,9 +107,6 @@ _ERR_SIGNIN_TIMEOUT = "signin_timeout"
 _ERR_CODE_ATTEMPTS_EXHAUSTED = "signin_code_attempts_exhausted"
 _MSG_SIGNIN_CANCELLED = "Claude sign-in was cancelled."
 _MSG_SIGNIN_TIMEOUT = "Claude sign-in timed out. Staged files were removed."
-_MSG_SIGNIN_AFTER_CODE = (
-    "The sign-in may still be listed in your Anthropic account. You can remove it there."
-)
 _MSG_PASTE_PROMPT = b"Paste the Claude confirmation code (input hidden) and press Enter: "
 _MSG_INVALID_CODE_SHAPE = b"That is not the whole code. Copy all of it, including the # in the middle.\n"
 _MSG_CHECKING_CODE = b"Checking the code with Claude ...\n"
@@ -1167,20 +1166,14 @@ def _handle_login_stream_read(fd: int, stream: _StreamLineState) -> bool:
     return True
 
 
-@dataclass(slots=True)
-class _SigninProgress:
-    codes_sent: int = 0
-
-    def warn_on_abort(self, exc: BaseException, tty_fd: int) -> None:
-        if not self.codes_sent:
-            return
-        if isinstance(exc, KeyboardInterrupt):
-            with suppress(OSError):
-                _write_all_fd(tty_fd, f"\n{_MSG_SIGNIN_AFTER_CODE}\n".encode("ascii"))
-        elif isinstance(exc, ClaudeProfileError) and exc.code in (
-            _ERR_SIGNIN_TIMEOUT, _ERR_SIGNIN_CANCELLED, _ERR_EGRESS_REFUSED,
-        ):
-            raise ClaudeProfileError(exc.code, f"{exc} {_MSG_SIGNIN_AFTER_CODE}") from None
+def _report_standalone_signin_failure(exc: BaseException, tty_fd: int, notice: str) -> None:
+    if isinstance(exc, KeyboardInterrupt):
+        with suppress(OSError):
+            _write_all_fd(tty_fd, f"\n{notice}\n".encode("ascii"))
+    elif isinstance(exc, ClaudeProfileError):
+        raise ClaudeProfileError(exc.code, f"{exc} {notice}") from None
+    else:
+        exc.add_note(notice)
 
 
 @dataclass(slots=True)
@@ -1776,7 +1769,8 @@ def run_interactive_claude_signin(
     tty_fd = rt.open_tty_fn()
     connect_ns_root: Path | None = None
     caught_exc: BaseException | None = None
-    progress = _SigninProgress()
+    connect_progress = _connect_signin_progress.get()
+    progress = _SigninProgress() if connect_progress is None else connect_progress
     try:
         connect_ns_root = _create_short_connect_ns_root(
             rt.runtime_tmp_root, sandbox_root=sandbox_root, uid=uid,
@@ -1821,7 +1815,8 @@ def run_interactive_claude_signin(
         return auth_res
     except BaseException as exc:
         caught_exc = exc
-        progress.warn_on_abort(exc, tty_fd)
+        if connect_progress is None:
+            progress.warn_on_abort(lambda notice: _report_standalone_signin_failure(exc, tty_fd, notice))
         raise
     finally:
         with suppress(OSError):

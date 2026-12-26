@@ -3882,10 +3882,10 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                                 auth_runner=runner,
                                 allow_closed_live_route_for_testing=True,
                             )
-                        warning = b"The sign-in may still be listed in your Anthropic account. You can remove it there."
-                        self.assertEqual(warning in tty_output, mode == "ctrlc_after_code")
-                        self.assertEqual(warning in err.getvalue().encode(), mode == "cancel_after_code")
-                        if mode in ("ctrlc_after_code", "cancel_after_code"):
+                        warning = "The sign-in may still be listed in your Anthropic account. You can remove it there."
+                        self.assertNotIn(warning.encode("ascii"), tty_output)
+                        self.assertEqual(err.getvalue().count(warning), int(code_sent and rc != 0))
+                        if mode in ("ctrlc_after_code", "cancel_after_code", "wrong_code", "unconfirmed_reap_kill_err"):
                             self.assertTrue(code_sent)
                         return rc, out.getvalue(), err.getvalue()
                     finally:
@@ -4039,6 +4039,124 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 os.close(m_fd)
                 os.close(s_fd)
                 t2c_connect._remove_private_dir_tree(short_base)
+
+    def test_failed_connect_warns_after_sending_code(self) -> None:
+        cases = (
+            ("signin-failed", 1, "Claude sign-in failed (exit code 1)."),
+            ("attempts-exhausted", 1, "Claude sign-in failed after 3 confirmation code attempts; staged files were removed."),
+            ("missing-credentials", 1, "Claude sign-in did not create a valid local credential store."),
+            ("status-timeout", 1, "Claude auth status verification timed out."),
+            ("status-failed", 1, "Claude auth status verification failed (exit code 1)."),
+            ("not-logged-in", 1, "Claude sign-in did not complete a logged-in session."),
+            ("billing-interrupt", 130, "cancelled."),
+            ("billing-decline", 1, "Billing attestation declined; nothing was written."),
+        )
+        for mode, rc, error in cases:
+            with self.subTest(mode=mode):
+                self._check_connect_after_code_notice(mode, rc, error, code_sent=True)
+
+    def test_connect_omits_notice_before_sending_code_and_after_success(self) -> None:
+        self._check_connect_after_code_notice("before-code", 1, "Claude sign-in was cancelled.", code_sent=False)
+        self._check_connect_after_code_notice("success", 0, "", code_sent=True)
+
+    def _check_connect_after_code_notice(self, mode: str, rc: int, error: str, *, code_sent: bool) -> None:
+        from types import SimpleNamespace
+        from oc_claude import t2c_connect
+
+        tmp_root = Path("/tmp")
+        profile_tmp_root = tmp_root if tmp_root.stat().st_uid in (0, os.getuid()) else Path.home().resolve()
+        sent_codes = []
+
+        def read_login(*, proc, progress, **_kwargs):
+            if mode == "before-code":
+                raise t2c_profiles.ClaudeProfileError("signin_cancelled", "Claude sign-in was cancelled.")
+            t2c_connect._send_paste_code_to_child(proc, bytearray(b"fake-code#state"), progress=progress)
+            if mode == "attempts-exhausted":
+                raise t2c_profiles.ClaudeProfileError(
+                    "signin_code_attempts_exhausted", t2c_connect._MSG_CODE_ATTEMPTS_EXHAUSTED,
+                )
+            return "https://claude.ai/oauth/authorize?test", b"", b""
+
+        def read_status(**_kwargs):
+            if mode == "status-timeout":
+                raise t2c_profiles.ClaudeProfileError("auth_status_timeout", "Claude auth status verification timed out.")
+            if mode == "not-logged-in":
+                return b'{"loggedIn":false}', b""
+            return (
+                b'{"loggedIn":true,"storedClaudeAiLogin":true,"authMethod":"claude.ai",'
+                b'"apiProvider":"firstParty","apiKeySource":"none"}', b"",
+            )
+
+        def run_step(ctx, *, for_login, step_fn, **_kwargs):
+            with io.BytesIO() as stdin:
+                try:
+                    payload = step_fn(SimpleNamespace(stdin=stdin), None, None)
+                finally:
+                    if for_login:
+                        sent_codes.append(stdin.getvalue())
+            if for_login and mode != "missing-credentials":
+                cred = ctx.cfg_dir / ".credentials.json"
+                cred.write_bytes(b"{}")
+                cred.chmod(0o600)
+            exit_code = int(mode == ("signin-failed" if for_login else "status-failed"))
+            return payload, exit_code, None, None
+
+        def billing_prompt(_prompt):
+            if mode == "billing-interrupt":
+                raise KeyboardInterrupt
+            if mode == "billing-decline":
+                return ""
+            return "yes"
+
+        with (
+            tempfile.TemporaryDirectory(prefix="oc-notice-", dir=profile_tmp_root) as td,
+            tempfile.TemporaryDirectory(prefix="oc-notice-", dir=tmp_root) as runtime_td,
+            tempfile.TemporaryFile(dir=td) as tty,
+        ):
+            base = Path(td)
+            runtime_root = Path(runtime_td)
+            manager = t2c_profiles.ClaudeProfileManager(
+                home_dir=base, state_root=base / "state", sandbox_root=base / "sandbox",
+                allow_closed_live_route_for_testing=True,
+            )
+            install = _make_fake_install(base)
+            deps = t2c_connect.SigninRuntimeDeps(
+                open_tty_fn=lambda: os.dup(tty.fileno()),
+                preflight_fn=lambda *_args, **_kwargs: None,
+                probe_version_fn=lambda _bin, pin, **_kwargs: ("2.1.355", pin.tree_sha256),
+                passwd_home_fn=lambda: str(base), runtime_tmp_root=runtime_root,
+            )
+            runner = t2c_connect.make_interactive_auth_runner(
+                label="work", state_root=manager.state_root, sandbox_root=manager.sandbox_root,
+                allow_closed_live_route_for_testing=True, deps=deps,
+            )
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
+                patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", side_effect=billing_prompt),
+                patch.object(t2c_connect, "_run_confined_step_with_marker", side_effect=run_step),
+                patch.object(t2c_connect, "_run_login_relay_loop", side_effect=read_login),
+                patch.object(t2c_connect, "_read_bounded_auth_status_streams", side_effect=read_status),
+                patch.object(t2c_connect, "_verify_post_run_state"),
+            ):
+                result = cli_entry.run(
+                    ["local", "connect", "work", "--install-root", str(install)],
+                    stdout=stdout, stderr=stderr, manager_factory=lambda: manager, auth_runner=runner,
+                    allow_closed_live_route_for_testing=True,
+                )
+
+            notice = "The sign-in may still be listed in your Anthropic account. You can remove it there."
+            lines = [f"oc-sandbox claude: {error}"] if rc else []
+            if rc and code_sent:
+                lines.append(notice)
+            self.assertEqual(result, rc, stderr.getvalue())
+            self.assertEqual(stderr.getvalue().splitlines(), lines)
+            self.assertNotIn(notice, stdout.getvalue())
+            tty.seek(0)
+            self.assertNotIn(notice.encode("ascii"), tty.read())
+            self.assertEqual(sent_codes, [b"fake-code#state\n"] if code_sent else [b""])
+            self.assertEqual((manager.profiles_root / "work").exists(), rc == 0)
+            self.assertEqual(list(runtime_root.iterdir()), [])
 
     def test_signin_r2_interleaved_streams_post_run_scan_tail_invalid_grant_and_edge_branches(self) -> None:
         """Regressions for interleaved stdout/stderr URL relay, F5 post-run scan rollback, tail/stdout invalid_grant, and complete branch coverage."""
@@ -5257,6 +5375,45 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         self.assertIn(b"Press Ctrl-C to cancel.", tty_output)
         self.assertIn(b"Verifying Claude sign-in", tty_output)
 
+    def test_unexpected_signin_failure_after_a_sent_code_carries_the_account_note(self) -> None:
+        from oc_claude import t2c_connect
+
+        for codes_sent in (0, 1):
+            failure = RuntimeError("login stopped")
+
+            def fail_login(_ctx, *, progress, codes_sent=codes_sent, failure=failure, **_kwargs):
+                progress.codes_sent = codes_sent
+                raise failure
+
+            with (
+                self.subTest(codes_sent=codes_sent),
+                tempfile.TemporaryDirectory() as td,
+                tempfile.TemporaryFile() as tty,
+                patch.object(t2c_connect, "_create_short_connect_ns_root", return_value=Path(td)),
+                patch.object(t2c_connect, "resolve_pinned_entrypoint_relpath", return_value="claude"),
+                patch.object(t2c_connect, "compute_tree_digest", return_value="unused"),
+                patch.object(t2c_connect, "_ensure_private_dir", return_value=Path(td)),
+                patch.object(t2c_connect, "verify_signin_claude_version", return_value="2.1.355"),
+                patch.object(t2c_connect, "_cleanup_oauth_refresh_lock"),
+                patch.object(t2c_connect, "_run_confined_auth_login", side_effect=fail_login),
+            ):
+                base = Path(td)
+                deps = t2c_connect.SigninRuntimeDeps(
+                    open_tty_fn=lambda tty=tty: os.dup(tty.fileno()),
+                    passwd_home_fn=lambda base=base: str(base),
+                    preflight_fn=lambda *_args, **_kwargs: None,
+                )
+                with self.assertRaises(RuntimeError) as raised:
+                    t2c_connect.run_interactive_claude_signin(
+                        label="work", bin_dir=base, cfg_dir=base, state_root=base, sandbox_root=base,
+                        allow_closed_live_route_for_testing=True, deps=deps,
+                    )
+                self.assertIs(raised.exception, failure)
+                notes = [
+                    "The sign-in may still be listed in your Anthropic account. You can remove it there.",
+                ] if codes_sent else []
+                self.assertEqual(getattr(failure, "__notes__", []), notes)
+
     def test_signin_boottime_jump_refuses_late_paste_and_warns_after_send(self) -> None:
         from types import SimpleNamespace
         from oc_claude import t2c_connect
@@ -5264,6 +5421,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         boot_start = 5_000.0
         deadline = boot_start + 600
         real_drain = t2c_connect._drain_pre_send_child_output
+        notice = "The sign-in may still be listed in your Anthropic account. You can remove it there."
         for expire in ("first paste", "exchange", "retry paste"):
             with self.subTest(expire=expire), contextlib.ExitStack() as stack:
                 boot_now = boot_start
@@ -5324,15 +5482,23 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 self.assertEqual(error.exception.code, "signin_timeout")
                 self.assertEqual(stopped, [True])
                 self.assertIn("Staged files were removed.", str(error.exception))
+                def report(message):
+                    t2c_connect._report_standalone_signin_failure(error.exception, tty.fileno(), message)
+
                 if expire == "first paste":
-                    progress.warn_on_abort(error.exception, tty.fileno())
-                    self.assertNotIn("Anthropic account", str(error.exception))
+                    progress.warn_on_abort(report)
+                    self.assertNotIn(notice, str(error.exception))
                 else:
                     with self.assertRaises(t2c_profiles.ClaudeProfileError) as warned:
-                        progress.warn_on_abort(error.exception, tty.fileno())
+                        progress.warn_on_abort(report)
                     self.assertEqual(warned.exception.code, "signin_timeout")
-                    self.assertIn("Staged files were removed.", str(warned.exception))
-                    self.assertIn("may still be listed in your Anthropic account", str(warned.exception))
+                    self.assertEqual(str(warned.exception), f"{error.exception} {notice}")
+                if expire == "exchange":
+                    progress.warn_on_abort(lambda message: t2c_connect._report_standalone_signin_failure(
+                        KeyboardInterrupt(), tty.fileno(), message,
+                    ))
+                    tty.seek(0)
+                    self.assertEqual(tty.read().count(f"\n{notice}\n".encode("ascii")), 1)
                 self.assertEqual(received, b"" if expire == "first paste" else b"first#state\n")
                 self.assertEqual(len(reads), 2 if expire == "retry paste" else 1)
                 self.assertTrue(all(buf == b"\x00" * len(buf) for buf in reads))
@@ -5699,9 +5865,9 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             subject = "Claude sign-in" if refused_step == "login" else "Claude auth status"
             self.assertEqual(error.exception.code, "claude_egress_refused")
             expected_message = f"{subject} attempted a disallowed network connection ({refused_host})."
-            if sent_code:
-                expected_message += " The sign-in may still be listed in your Anthropic account. You can remove it there."
             self.assertEqual(str(error.exception), expected_message)
+            notice = "The sign-in may still be listed in your Anthropic account. You can remove it there."
+            self.assertEqual(getattr(error.exception, "__notes__", []), [notice] if sent_code else [])
             expected_steps = ("login", "status") if refused_step == "status" and not signed_out_probe else (refused_step,)
             expected_events = []
             for step in expected_steps:

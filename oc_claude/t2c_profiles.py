@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -118,6 +119,9 @@ _DISCONNECT_REVOCATION_NOTE = (
     "Local Claude credentials and pinned binary copy were deleted; holds and rolling usage logs are preserved. "
     "To revoke server-side sessions, visit your Anthropic account settings."
 )
+_SIGNIN_AFTER_CODE_NOTICE = (
+    "The sign-in may still be listed in your Anthropic account. You can remove it there."
+)
 
 
 class ClaudeProfileError(RuntimeError):
@@ -134,6 +138,32 @@ CLI_HANDLED_ERRORS: tuple[type[BaseException], ...] = (
     T2cRefusal,
     OSError,
 )
+
+
+@dataclass(slots=True)
+class _SigninProgress:
+    codes_sent: int = 0
+
+    def warn_on_abort(self, report: Callable[[str], None]) -> None:
+        if self.codes_sent:
+            report(_SIGNIN_AFTER_CODE_NOTICE)
+
+
+_connect_signin_progress: ContextVar[_SigninProgress | None] = ContextVar("_connect_signin_progress", default=None)
+
+
+@contextmanager
+def _track_connect_signin() -> Iterator[None]:
+    """Keep sent-code progress through the auth callback, billing prompt, and enrollment cleanup."""
+    progress = _SigninProgress()
+    token = _connect_signin_progress.set(progress)
+    try:
+        yield
+    except BaseException as exc:
+        progress.warn_on_abort(exc.add_note)
+        raise
+    finally:
+        _connect_signin_progress.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1777,6 +1807,7 @@ class ClaudeProfileManager:
         )
         return prior_billing
 
+    @_track_connect_signin()
     def connect(
         self,
         label: str,
