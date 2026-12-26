@@ -368,6 +368,15 @@ Who may start, and when:
 - [ ] Derive a story review checklist from areas 4 to 9. Each new or changed story is reviewed
       against it, including by the external adversarial reviewer.
 
+### Component interfaces
+
+- [ ] Apply the [P1 component requirements](prd_p1.md#what-a-ui-component-exposes) to each
+      new or converted component. Review typed inputs, states and callbacks in its stories.
+      Keep primitive-library details inside local controls. Follow the existing
+      [conversion order](#conversion-lane) and [UI SDK decision](prd_m3a2.md#open-decision).
+- [ ] At composition, test [feature withdrawal](prd_p1.md#ui-acceptance-example) and stale
+      deliveries through the injected client. Preserve the tier and session rules above.
+
 ### Stories match the app
 
 What is designed and tested in Storybook must be what is integrated. Storybook renders a
