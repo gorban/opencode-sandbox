@@ -1407,6 +1407,13 @@ class ExchangeRevokeProtocolTest(unittest.TestCase):
             b"token=abc&client_id=evil",
             b"token=abc%ZZ",
             b"token=abc def",
+            b"token=%",
+            b"token=abc%4",
+            b"token=%41%4g",
+            b"token==abc",
+            b"token=abc\n",
+            b"xtoken=abc",
+            b"token",
         ):
             with self.subTest(bad_body=bad_body):
                 with patch.object(destination, "_metadata_connection", side_effect=AssertionError("must not connect")):

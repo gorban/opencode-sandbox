@@ -800,18 +800,19 @@ class TestClaudeT2cNamespace(unittest.TestCase):
             exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
             exe.chmod(0o755)
             tree_sha = t2c_pin.compute_tree_digest(tree)
-            plan = t2c_namespace.prepare_t2c_namespace(
-                rt,
-                pinned_tree_root=tree,
-                pinned_tree_sha256=tree_sha,
-                entrypoint_relpath="claude",
-                claude_config_dir=cfg,
-                derived_workspace_path="/sandbox/work",
-                holder_argv=("/run/oc-claude-bin/claude", "--no-session-persistence"),
-                holder_env={"LANG": "C.UTF-8", "ENABLE_TOOL_SEARCH": "false"},
-                passwd_home="/home/holder-fake",
-                seccomp_fd=7,
-            )
+            with patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None):
+                plan = t2c_namespace.prepare_t2c_namespace(
+                    rt,
+                    pinned_tree_root=tree,
+                    pinned_tree_sha256=tree_sha,
+                    entrypoint_relpath="claude",
+                    claude_config_dir=cfg,
+                    derived_workspace_path="/sandbox/work",
+                    holder_argv=("/run/oc-claude-bin/claude", "--no-session-persistence"),
+                    holder_env={"LANG": "C.UTF-8", "ENABLE_TOOL_SEARCH": "false"},
+                    passwd_home="/home/holder-fake",
+                    seccomp_fd=7,
+                )
             self.assertIn("--property=KillMode=control-group", plan.argv)
             sep_idx = plan.argv.index("--")
             systemd_args = plan.argv[:sep_idx]
@@ -910,14 +911,15 @@ class TestClaudeT2cNamespace(unittest.TestCase):
             self.assertEqual(ctx_deact.exception.code, "unit_stop_unconfirmed")
 
             # Security P2-2: prepare_t2c_namespace refuses derived_workspace_path overlapping system/scratch mounts or invalid segments
-            for bad_ws in ("/usr", "/tmp", "/proc", "/dev", "/bin", "/lib", "/lib64", "/sandbox/../etc", "relative", "/sandbox//a"):
-                with self.subTest(bad_ws=bad_ws), self.assertRaises(t2c_launch.T2cRefusal):
-                    t2c_namespace.prepare_t2c_namespace(
-                        rt,
-                        pinned_tree_root=tree, pinned_tree_sha256=tree_sha, entrypoint_relpath="claude",
-                        claude_config_dir=cfg, derived_workspace_path=bad_ws,
-                        holder_argv=("/run/oc-claude-bin/claude",), holder_env={}, passwd_home="/home/holder",
-                    )
+            with patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None):
+                for bad_ws in ("/usr", "/tmp", "/proc", "/dev", "/bin", "/lib", "/lib64", "/sandbox/../etc", "relative", "/sandbox//a"):
+                    with self.subTest(bad_ws=bad_ws), self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_namespace.prepare_t2c_namespace(
+                            rt,
+                            pinned_tree_root=tree, pinned_tree_sha256=tree_sha, entrypoint_relpath="claude",
+                            claude_config_dir=cfg, derived_workspace_path=bad_ws,
+                            holder_argv=("/run/oc-claude-bin/claude",), holder_env={}, passwd_home="/home/holder",
+                        )
 
             def _fake_systemctl_timeout(argv, **_kw):
                 raise subprocess.TimeoutExpired(argv, 5.0)
@@ -945,25 +947,44 @@ class TestClaudeT2cNamespace(unittest.TestCase):
             self.assertEqual(ctx_rl.exception.code, "untrusted_refresh_lock")
             (cfg / "refresh.lock").unlink()
             # verify_trusted_bwrap_binary positive + hop-by-hop ancestor + leaf + container early-check tests
-            t2c_namespace.verify_trusted_bwrap_binary()
+            from types import SimpleNamespace
+            import stat
+            fake_bw_root = base / "fake_bw_root"
+            (fake_bw_root / "usr" / "bin").mkdir(parents=True, mode=0o755)
+            fake_bw_exe = fake_bw_root / "usr" / "bin" / "bwrap"
+            fake_bw_exe.write_text("#!/bin/sh\n", encoding="ascii")
+            fake_bw_exe.chmod(0o755)
+            os.symlink("usr/bin", fake_bw_root / "bin")
+            real_fstat_bw = os.fstat
+            fake_bw_leaf_st = fake_bw_exe.stat()
+            fake_bw_leaf_key = (fake_bw_leaf_st.st_dev, fake_bw_leaf_st.st_ino)
+            def _fake_bw_fstat(*, dir_uid: int = 0, leaf_st=None):
+                def _fn(fd: int):
+                    st = real_fstat_bw(fd)
+                    if (st.st_dev, st.st_ino) == fake_bw_leaf_key:
+                        if leaf_st is not None:
+                            return leaf_st
+                        return SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=dir_uid)
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=dir_uid)
+                return _fn
+            if os.path.exists(t2c_launch.HOST_BWRAP_PATH):
+                t2c_namespace.verify_trusted_bwrap_binary()
+            with patch.object(t2c_namespace.os, "fstat", side_effect=_fake_bw_fstat(dir_uid=0)):
+                t2c_namespace.verify_trusted_bwrap_binary(root_dir=fake_bw_root)
             for bad_bwrap in (123, "/", "relative/bwrap", "/usr/bin/../bin/bwrap", "/usr/bin/bwrap\n", "/usr/bin/no_such_bwrap_xyz"):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx_bw:
                     t2c_namespace.verify_trusted_bwrap_binary(bad_bwrap)
                 self.assertEqual(ctx_bw.exception.code, "untrusted_bwrap_binary")
-            # Symlinked ancestor directory (/bin -> usr/bin on Fedora, or mocked symlinked parent) MUST be refused
-            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_sym_anc:
-                t2c_namespace.verify_trusted_bwrap_binary("/bin/bwrap")
-            self.assertEqual(ctx_sym_anc.exception.code, "untrusted_bwrap_binary")
+            # Symlinked ancestor directory (/bin -> usr/bin) MUST be refused
+            with patch.object(t2c_namespace.os, "fstat", side_effect=_fake_bw_fstat(dir_uid=0)):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_sym_anc:
+                    t2c_namespace.verify_trusted_bwrap_binary("/bin/bwrap", root_dir=fake_bw_root)
+                self.assertEqual(ctx_sym_anc.exception.code, "untrusted_bwrap_binary")
             bwrap_link = base / "bwrap_link"
             os.symlink("/usr/bin/bwrap", bwrap_link)
             with self.assertRaises(t2c_launch.T2cRefusal):
                 t2c_namespace.verify_trusted_bwrap_binary(str(bwrap_link))
             bwrap_link.unlink()
-            from types import SimpleNamespace
-            import stat
-            good_root_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
-            good_nobody_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=65534)
-            good_nobody_bin = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=65534)
             # Ancestor failures (non-root, group/world-writable, root open OSError)
             for bad_anc in (
                 SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=1000),
@@ -971,13 +992,13 @@ class TestClaudeT2cNamespace(unittest.TestCase):
                 SimpleNamespace(st_mode=stat.S_IFDIR | 0o775, st_uid=0),
                 SimpleNamespace(st_mode=stat.S_IFDIR | 0o757, st_uid=0),
             ):
-                with patch.object(t2c_namespace.os, "fstat", side_effect=[bad_anc]):
+                with patch.object(t2c_namespace.os, "fstat", return_value=bad_anc):
                     with self.assertRaises(t2c_launch.T2cRefusal) as ctx_anc:
-                        t2c_namespace.verify_trusted_bwrap_binary()
+                        t2c_namespace.verify_trusted_bwrap_binary(root_dir=fake_bw_root)
                     self.assertEqual(ctx_anc.exception.code, "untrusted_bwrap_binary")
             with patch.object(t2c_namespace.os, "open", side_effect=OSError("root open fail")):
                 with self.assertRaises(t2c_launch.T2cRefusal):
-                    t2c_namespace.verify_trusted_bwrap_binary()
+                    t2c_namespace.verify_trusted_bwrap_binary(root_dir=fake_bw_root)
             # Leaf failures (after clean root-owned ancestor dirs including /)
             for fake_leaf in (
                 SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0),
@@ -987,31 +1008,35 @@ class TestClaudeT2cNamespace(unittest.TestCase):
                 SimpleNamespace(st_mode=stat.S_IFREG | 0o757, st_uid=0),
                 SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0),
             ):
-                with patch.object(t2c_namespace.os, "fstat", side_effect=[good_root_dir, good_root_dir, good_root_dir, fake_leaf]):
+                with patch.object(t2c_namespace.os, "fstat", side_effect=_fake_bw_fstat(dir_uid=0, leaf_st=fake_leaf)):
                     with self.assertRaises(t2c_launch.T2cRefusal) as ctx_bw_st:
-                        t2c_namespace.verify_trusted_bwrap_binary()
+                        t2c_namespace.verify_trusted_bwrap_binary(root_dir=fake_bw_root)
                     self.assertEqual(ctx_bw_st.exception.code, "untrusted_bwrap_binary")
             # UID 65534 accepted ONLY when allow_nobody_uid=True (early container check)
-            with patch.object(t2c_namespace.os, "fstat", side_effect=[good_nobody_dir, good_nobody_dir, good_nobody_dir, good_nobody_bin]):
-                t2c_namespace.verify_trusted_bwrap_binary(allow_nobody_uid=True)
-            # Container detection & early check routing (root_dir=/run/host with allow_nobody_uid=True)
+            with patch.object(t2c_namespace.os, "fstat", side_effect=_fake_bw_fstat(dir_uid=65534)):
+                t2c_namespace.verify_trusted_bwrap_binary(root_dir=fake_bw_root, allow_nobody_uid=True)
+            # Container detection & early check routing (both container and direct-host branches)
             self.assertTrue(t2c_namespace._is_in_host_container(base))
             self.assertFalse(t2c_namespace._is_in_host_container(base / "no_such_run_host"))
             seen_early: list[tuple[str, str, bool]] = []
-            with (
-                patch.object(t2c_namespace, "_is_in_host_container", return_value=True),
-                patch.object(
-                    t2c_namespace, "verify_trusted_bwrap_binary",
-                    side_effect=lambda p, *, root_dir="/", allow_nobody_uid=False: seen_early.append((p, str(root_dir), allow_nobody_uid)),
-                ),
-            ):
-                t2c_namespace._verify_early_bwrap_binary()
-            self.assertEqual(seen_early, [("/usr/bin/bwrap", "/run/host", True)])
+            for in_ct in (True, False):
+                with (
+                    patch.object(t2c_namespace, "_is_in_host_container", return_value=in_ct),
+                    patch.object(
+                        t2c_namespace, "verify_trusted_bwrap_binary",
+                        side_effect=lambda p, *, root_dir="/", allow_nobody_uid=False: seen_early.append((p, str(root_dir), allow_nobody_uid)),
+                    ),
+                ):
+                    t2c_namespace._verify_early_bwrap_binary()
+            self.assertEqual(seen_early, [("/usr/bin/bwrap", "/run/host", True), ("/usr/bin/bwrap", "/", False)])
             rt_bw = base / "rt_bw"
             rt_bw.mkdir(mode=0o700)
-            with patch.object(
-                t2c_namespace.os, "fstat",
-                side_effect=[good_root_dir, good_root_dir, good_root_dir, SimpleNamespace(st_mode=stat.S_IFREG | 0o777, st_uid=0)],
+            with (
+                patch.object(t2c_namespace, "_RUN_HOST_ROOT", fake_bw_root),
+                patch.object(
+                    t2c_namespace.os, "fstat",
+                    side_effect=_fake_bw_fstat(dir_uid=0, leaf_st=SimpleNamespace(st_mode=stat.S_IFREG | 0o777, st_uid=0)),
+                ),
             ):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx_ns_bw:
                     t2c_namespace.prepare_t2c_namespace(
@@ -1027,9 +1052,12 @@ class TestClaudeT2cNamespace(unittest.TestCase):
                     )
                 self.assertEqual(ctx_ns_bw.exception.code, "untrusted_bwrap_binary")
             # P2-1: prepare_t2c_namespace also runs early caller-side /usr/bin/python3 custody check
-            with patch.object(
-                t2c_namespace, "_verify_early_python_binary",
-                side_effect=t2c_launch.T2cRefusal("untrusted_python_binary", direction="host", message_type="namespace", field="python3"),
+            with (
+                patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None),
+                patch.object(
+                    t2c_namespace, "_verify_early_python_binary",
+                    side_effect=t2c_launch.T2cRefusal("untrusted_python_binary", direction="host", message_type="namespace", field="python3"),
+                ),
             ):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx_ns_py:
                     t2c_namespace.prepare_t2c_namespace(
@@ -1252,8 +1280,9 @@ class TestClaudeT2cNamespace(unittest.TestCase):
                     "passwd_home": "/home/holder-fake",
                     **kwargs,
                 }
-                with self.assertRaises(t2c_launch.T2cRefusal):
-                    t2c_namespace.prepare_t2c_namespace(**merged)
+                with patch.object(t2c_namespace, "_verify_early_bwrap_binary", return_value=None):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_namespace.prepare_t2c_namespace(**merged)
 
     def test_trusted_system_file_ca_bundle_and_python3_custody(self):
         """Hop-by-hop chroot-confined CA bundle & host /usr/bin/python3 custody checks (all branches)."""
@@ -2155,22 +2184,22 @@ for line in sys.stdin:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         settled4 = []
-        ticks = [0]
+        tripped = [False]
+        h4 = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(tools_enabled=False, exit_after_normal_result=True),
+            clock=lambda: now[0],
+            on_turn_settle=lambda res, ok: settled4.append(ok),
+        )
 
         def _fake_select(rlist, wlist, xlist, timeout):
-            ticks[0] += 1
-            if ticks[0] > 6:
-                now[0] += 400.0
+            if not tripped[0] and h4._post_interrupt_deadline is not None:
+                tripped[0] = True
+                now[0] = h4._post_interrupt_deadline + 1.0
                 return [], [], []
             return select.select(rlist, wlist, xlist, timeout)
 
         try:
             os.write(s_in_w, _c2_user_line("INTERRUPT_ONLY"))
-            h4 = t2c_holder.ClaudeT2cHolder(
-                _c2_holder_config(tools_enabled=False, exit_after_normal_result=True),
-                clock=lambda: now[0],
-                on_turn_settle=lambda res, ok: settled4.append(ok),
-            )
             h4._init_done = True
             h4._correlator.mark_init_predicate_passed(tools=frozenset(), manifest_tools=None)
             out4 = h4.run_subprocess_session(proc4, sandbox_rfd=s_in_r, sandbox_wfd=s_out_w, select_fn=_fake_select)

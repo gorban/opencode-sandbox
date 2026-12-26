@@ -1647,6 +1647,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
             )):
                 with patch.object(t2c_session_adapter, "_account_home", return_value=Path("/home/synthetic-user")), \
                      patch.object(_t2c_ns, "_USER_RUNTIME_BASE", rt_base), \
+                     patch.object(_t2c_ns, "_verify_early_bwrap_binary", return_value=None), \
                      patch.dict(os.environ, test_env, clear=True), \
                      patch.object(t2c_session_adapter.subprocess, "Popen") as mock_popen:
                     sp = t2c_session_adapter._default_namespace_runner(
@@ -1709,6 +1710,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                         "    cap['env'] = kw.get('env')",
                         "    return object()",
                         "with patch.object(t2c_namespace, '_USER_RUNTIME_BASE', rt_base), \\",
+                        "     patch.object(t2c_namespace, '_verify_early_bwrap_binary', return_value=None), \\",
                         "     patch.object(t2c_session_adapter.subprocess, 'Popen', side_effect=_fake_popen):",
                         "    sp = t2c_session_adapter._default_namespace_runner(",
                         "        snapshot=snap, entrypoint=inst / 'claude',",
@@ -1814,6 +1816,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root, home_dir=home_dir,
                 profile_loader=lambda: {"work": mismatch_snap},
                 allow_closed_live_route_for_testing=True,
+                version_probe_fn=_stub_ver_probe,
             )
             pf_mis = ad_mis.preflight_instance(spec_work)
             self.assertEqual(pf_mis.readiness, ReadinessState.NEEDS_VERIFY)
