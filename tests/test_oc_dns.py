@@ -14,6 +14,7 @@ import runpy
 import shlex
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -23,7 +24,7 @@ import time
 import unittest
 from unittest import mock
 
-from tools import oc_dns, oc_dns_route
+from tools import oc_dns, oc_dns_route, oc_elevate
 
 
 def _build_query(
@@ -980,13 +981,31 @@ class TestDnsRouteTransactions(unittest.TestCase):
                 st["link_present"] = False
                 st["fdstore"] = 0
                 self.assertEqual(
-                    oc_dns.ensure_route(state, cfg, helper_src, options=opts, runner=runner, elevate_fn=_elevate),
+                    oc_dns.ensure_route(
+                        state,
+                        cfg,
+                        helper_src,
+                        options=opts,
+                        runner=runner,
+                        elevate_fn=_elevate,
+                        input_fn=lambda _: "y",
+                        stream=io.StringIO(),
+                    ),
                     "reactivated",
                 )
                 st["active"] = False
                 st["start_fail"] = True
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns.ensure_route(state, cfg, helper_src, options=opts, runner=runner, elevate_fn=_elevate)
+                    oc_dns.ensure_route(
+                        state,
+                        cfg,
+                        helper_src,
+                        options=opts,
+                        runner=runner,
+                        elevate_fn=_elevate,
+                        input_fn=lambda _: "y",
+                        stream=io.StringIO(),
+                    )
                 st["start_fail"] = False
                 st["active"] = True
                 # 4. Failed update rolls back to exact v1 bytes & restores installed receipt
@@ -1305,14 +1324,32 @@ class TestDnsRouteTransactions(unittest.TestCase):
             fake_inst = {"state": "installed", "artifacts": {k: {"path": intended[k]["path"], "sha256": intended[k]["sha256"], "existed": True} for k in oc_dns.ARTIFACT_KEYS}}
             self.assertFalse(oc_dns._installed_matches_intended(fake_inst, intended))
             # _select_elevator & _run_elevated_python & teardown errors
-            with mock.patch("pathlib.Path.is_file", return_value=False):
+            with (
+                mock.patch("pathlib.Path.is_file", return_value=False),
+                mock.patch("pathlib.Path.exists", return_value=False),
+                mock.patch("pathlib.Path.is_symlink", return_value=False),
+            ):
                 self.assertEqual(oc_dns._select_elevator(), [oc_dns.SUDO_BIN])
-            with mock.patch("pathlib.Path.is_file", return_value=True):
+            with mock.patch("pathlib.Path.is_file", return_value=True), mock.patch("os.access", return_value=True):
                 self.assertEqual(oc_dns._select_elevator(), [oc_dns.PKEXEC_BIN])
-            oc_dns._run_elevated_python("apply", {}, runner=runner, elevator=[oc_dns.PKEXEC_BIN])
+            oc_dns._run_elevated_python(
+                "apply",
+                {},
+                runner=runner,
+                elevator=[oc_dns.PKEXEC_BIN],
+                input_fn=lambda _: "y",
+                stream=io.StringIO(),
+            )
             st["elevated_fail"] = True
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns._run_elevated_python("teardown", {}, runner=runner, elevator=[oc_dns.PKEXEC_BIN])
+                oc_dns._run_elevated_python(
+                    "teardown",
+                    {},
+                    runner=runner,
+                    elevator=[oc_dns.PKEXEC_BIN],
+                    input_fn=lambda _: "y",
+                    stream=io.StringIO(),
+                )
             st["elevated_fail"] = False
             # _run_cmd OSError
             oserr_runner = lambda *a, **k: (_ for _ in ()).throw(OSError("no"))
@@ -1338,7 +1375,7 @@ class TestDnsRouteTransactions(unittest.TestCase):
                 oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=runner, elevate_fn=lambda _a, _p: None)
             st["link_present"] = False
             # Unlink FileNotFoundError inside teardown_route + default elevate_fn path
-            with mock.patch.object(oc_dns, "_run_elevated_python", side_effect=lambda _a, _p, runner=None: rec_p.unlink()):
+            with mock.patch.object(oc_dns, "_run_elevated_python", side_effect=lambda _a, _p, **_k: rec_p.unlink()):
                 self.assertEqual(oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=runner), "removed")
             # Also cover default elevate_fn path inside ensure_route & _remove_user_dns_units untracked symlink refusal
             (home / ".local/bin").mkdir(parents=True, exist_ok=True)
@@ -1348,8 +1385,15 @@ class TestDnsRouteTransactions(unittest.TestCase):
             (home / ".local/bin/oc-dns").unlink()
             cfg = oc_dns.UserVerifyConfig(owner_uid=uid, home=home, sandbox_home=sb)
             opts = oc_dns.RouteOptions(route_paths=rpaths)
-            with mock.patch.object(oc_dns, "verify_user_responder", return_value=None), mock.patch.object(oc_dns, "_run_elevated_python", return_value=None):
-                self.assertEqual(oc_dns.ensure_route(state, cfg, helper_src, options=opts, runner=runner), "installed")
+            with mock.patch.object(oc_dns, "verify_user_responder", return_value=None), mock.patch.object(
+                oc_dns, "_run_elevated_python", return_value=None
+            ):
+                self.assertEqual(
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=runner, input_fn=lambda _: "y", stream=io.StringIO()
+                    ),
+                    "installed",
+                )
             # owned_hashes_for_key retained_hashes branch
             hset = oc_dns.owned_hashes_for_key(
                 {
@@ -2710,11 +2754,15 @@ class TestDnsHardeningRegressions(unittest.TestCase):
             self.assertEqual(oc_dns.main([oc_dns._CMD_PRIV_APPLY]), 1)
 
         # _select_elevators all branches + pkexec->sudo fallback in _run_elevated_python
-        with mock.patch.object(Path, "is_file", side_effect=[True, True]):
+        with mock.patch.object(Path, "is_file", side_effect=[True, True]), mock.patch("os.access", return_value=True):
             self.assertEqual(oc_dns._select_elevators(), [[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]])
-        with mock.patch.object(Path, "is_file", side_effect=[True, False]):
+        with mock.patch.object(Path, "is_file", side_effect=[True, False]), mock.patch("os.access", return_value=True):
             self.assertEqual(oc_dns._select_elevators(), [[oc_dns.PKEXEC_BIN]])
-        with mock.patch.object(Path, "is_file", side_effect=[False, False]):
+        with (
+            mock.patch.object(Path, "is_file", return_value=False),
+            mock.patch.object(Path, "exists", return_value=False),
+            mock.patch.object(Path, "is_symlink", return_value=False),
+        ):
             self.assertEqual(oc_dns._select_elevators(), [[oc_dns.SUDO_BIN]])
 
         seen_cmds: list[list[str]] = []
@@ -2722,11 +2770,17 @@ class TestDnsHardeningRegressions(unittest.TestCase):
         def _fallback_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
             seen_cmds.append(list(argv))
             if argv[0] == oc_dns.PKEXEC_BIN:
-                return _cp(stderr=b"no polkit agent\n", rc=127)
+                raise FileNotFoundError("pkexec missing")
             return _cp(rc=0)
 
-        with mock.patch.object(oc_dns, "_select_elevators", return_value=[[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]]):
-            oc_dns._run_elevated_python("apply", {"ok": True}, runner=_fallback_runner)
+        with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]]):
+            oc_dns._run_elevated_python(
+                "apply",
+                {"ok": True},
+                runner=_fallback_runner,
+                input_fn=lambda _: "y",
+                stream=io.StringIO(),
+            )
         self.assertEqual([c[0] for c in seen_cmds], [oc_dns.PKEXEC_BIN, oc_dns.SUDO_BIN])
         self.assertEqual(seen_cmds[1][-1], oc_dns._CMD_PRIV_APPLY)
 
@@ -3030,23 +3084,69 @@ class TestDnsHardeningRegressions(unittest.TestCase):
                 self.assertTrue(oc_dns._remove_user_dns_units(state, home, sb, runner=absent_runner))
 
     def test_elevated_cmd_fallback_gating_and_stderr_preservation(self) -> None:
-        # pkexec rc=1 (root payload failure) MUST NOT invoke sudo and MUST preserve stderr
-        for rc, err_msg in ((1, b"stage 4 verification failed\n"), (126, b"dismissed by user\n")):
-            calls: list[list[str]] = []
+        notice = oc_dns._reactivate_route_notice()
+        # pkexec rc=1 MUST NOT invoke sudo and MUST preserve stderr
+        calls_1: list[list[str]] = []
 
-            def _no_fb_runner(
-                argv: list[str], _rc: int = rc, _err: bytes = err_msg, **kwargs: object
+        def _rc1_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            calls_1.append(list(argv))
+            return _cp(stderr=b"stage 4 verification failed\n", rc=1)
+
+        with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]]):
+            res = oc_dns._run_elevated_cmd(
+                ["/bin/true"],
+                notice=notice,
+                runner=_rc1_runner,
+                input_fn=lambda _: "y",
+                stream=io.StringIO(),
+            )
+        self.assertEqual([c[0] for c in calls_1], [oc_dns.PKEXEC_BIN])
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stderr, b"stage 4 verification failed\n")
+
+        # pkexec rc=127 maps to ElevationNoAgentError (with agent stderr) or ElevationAuthFailedError and MUST NOT invoke sudo
+        for err_msg, exc_cls in (
+            (b"Error executing command as another user: No authentication agent found.\n", oc_dns.ElevationNoAgentError),
+            (b"Error executing command as another user: Not authorized\n", oc_dns.ElevationAuthFailedError),
+        ):
+            calls_127: list[list[str]] = []
+
+            def _rc127_runner(
+                argv: list[str], _err: bytes = err_msg, **kwargs: object
             ) -> subprocess.CompletedProcess[bytes]:
-                calls.append(list(argv))
-                return _cp(stderr=_err, rc=_rc)
+                calls_127.append(list(argv))
+                return _cp(stderr=_err, rc=127)
 
-            with mock.patch.object(oc_dns, "_select_elevators", return_value=[[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]]):
-                res = oc_dns._run_elevated_cmd(["/bin/true"], runner=_no_fb_runner)
-            self.assertEqual([c[0] for c in calls], [oc_dns.PKEXEC_BIN])
-            self.assertEqual(res.returncode, rc)
-            self.assertEqual(res.stderr, err_msg)
+            with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]]):
+                with self.assertRaises(exc_cls):
+                    oc_dns._run_elevated_cmd(
+                        ["/bin/true"],
+                        notice=notice,
+                        runner=_rc127_runner,
+                        input_fn=lambda _: "y",
+                        stream=io.StringIO(),
+                    )
+            self.assertEqual([c[0] for c in calls_127], [oc_dns.PKEXEC_BIN])
 
-        # pkexec FileNotFoundError falls back to sudo; single-elevator FileNotFoundError propagates
+        # pkexec rc=126 maps to ElevationDeclinedError and MUST NOT invoke sudo
+        calls_126: list[list[str]] = []
+
+        def _dismissed_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            calls_126.append(list(argv))
+            return _cp(stderr=b"dismissed by user\n", rc=126)
+
+        with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]]):
+            with self.assertRaises(oc_dns.ElevationDeclinedError):
+                oc_dns._run_elevated_cmd(
+                    ["/bin/true"],
+                    notice=notice,
+                    runner=_dismissed_runner,
+                    input_fn=lambda _: "y",
+                    stream=io.StringIO(),
+                )
+        self.assertEqual([c[0] for c in calls_126], [oc_dns.PKEXEC_BIN])
+
+        # pkexec FileNotFoundError falls back to sudo; single-elevator FileNotFoundError returns rc=127
         fnf_calls: list[list[str]] = []
 
         def _fnf_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
@@ -3055,21 +3155,38 @@ class TestDnsHardeningRegressions(unittest.TestCase):
                 raise FileNotFoundError("pkexec vanished")
             return _cp(rc=0)
 
-        with mock.patch.object(oc_dns, "_select_elevators", return_value=[[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]]):
-            res_ok = oc_dns._run_elevated_cmd(["/bin/true"], runner=_fnf_runner)
+        with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]]):
+            res_ok = oc_dns._run_elevated_cmd(
+                ["/bin/true"],
+                notice=notice,
+                runner=_fnf_runner,
+                input_fn=lambda _: "y",
+                stream=io.StringIO(),
+            )
         self.assertEqual(res_ok.returncode, 0)
         self.assertEqual([c[0] for c in fnf_calls], [oc_dns.PKEXEC_BIN, oc_dns.SUDO_BIN])
 
-        with self.assertRaises(oc_dns.RouteTransactionError):
-            oc_dns._run_elevated_cmd(["/bin/true"], runner=_fnf_runner, elevator=[oc_dns.PKEXEC_BIN])
-
-        # Single-elevator pkexec rc=127 returns rc=127 cleanly
-        res_127 = oc_dns._run_elevated_cmd(
+        res_fnf = oc_dns._run_elevated_cmd(
             ["/bin/true"],
-            runner=lambda argv, **k: _cp(stderr=b"no agent\n", rc=127),
+            notice=notice,
+            runner=_fnf_runner,
             elevator=[oc_dns.PKEXEC_BIN],
+            input_fn=lambda _: "y",
+            stream=io.StringIO(),
         )
-        self.assertEqual(res_127.returncode, 127)
+        self.assertEqual(res_fnf.returncode, 127)
+        self.assertIn(b"elevator not found", res_fnf.stderr)
+
+        # Single-elevator pkexec rc=127 raises ElevationAuthFailedError cleanly
+        with self.assertRaises(oc_dns.ElevationAuthFailedError):
+            oc_dns._run_elevated_cmd(
+                ["/bin/true"],
+                notice=notice,
+                runner=lambda argv, **k: _cp(stderr=b"Not authorized\n", rc=127),
+                elevator=[oc_dns.PKEXEC_BIN],
+                input_fn=lambda _: "y",
+                stream=io.StringIO(),
+            )
 
     def test_privileged_apply_target_digest_and_pinned_dir_hardening(self) -> None:
         uid = os.geteuid()
@@ -3829,8 +3946,24 @@ class TestDnsHardeningRegressions(unittest.TestCase):
             return _cp()
 
         script = Path(oc_dns.__file__).resolve()
-        oc_dns._run_elevated_python("apply", {"ok": True}, runner=capture, elevator=[oc_dns.PKEXEC_BIN], script_path=script)
-        oc_dns._run_elevated_python("teardown", {"ok": True}, runner=capture, elevator=[oc_dns.SUDO_BIN], script_path=script)
+        oc_dns._run_elevated_python(
+            "apply",
+            {"ok": True},
+            runner=capture,
+            elevator=[oc_dns.PKEXEC_BIN],
+            script_path=script,
+            input_fn=lambda _: "y",
+            stream=io.StringIO(),
+        )
+        oc_dns._run_elevated_python(
+            "teardown",
+            {"ok": True},
+            runner=capture,
+            elevator=[oc_dns.SUDO_BIN],
+            script_path=script,
+            input_fn=lambda _: "y",
+            stream=io.StringIO(),
+        )
         self.assertEqual(
             seen,
             [
@@ -3838,6 +3971,1187 @@ class TestDnsHardeningRegressions(unittest.TestCase):
                 [oc_dns.SUDO_BIN, oc_dns.PYTHON_BIN, "-IB", str(script), oc_dns._CMD_PRIV_TEARDOWN],
             ],
         )
+        with self.assertRaisesRegex(oc_dns.RouteTransactionError, r"privileged apply failed \(rc=1\): boom"):
+            oc_dns._run_elevated_python(
+                "apply",
+                {"ok": True},
+                runner=lambda argv, **k: _cp(stderr=b"boom\n", rc=1),
+                elevator=[oc_dns.PKEXEC_BIN],
+                script_path=script,
+                input_fn=lambda _: "y",
+                stream=io.StringIO(),
+            )
+
+    def test_declined_marker_validation_and_pinned_io(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sb = root / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            dns_dir = root / "state" / "dns"
+            # Missing directory returns None and clear is a no-op
+            self.assertIsNone(oc_dns.load_declined(dns_dir, sb))
+            oc_dns.clear_declined(dns_dir, sb)
+
+            # Save + load roundtrip for both initial and update (with intended_sha256) writes 0600 file
+            oc_dns.save_declined(dns_dir, sb, kind="initial", now=1700000000)
+            dec_path = dns_dir / oc_dns.DECLINED_FILENAME
+            self.assertEqual(stat.S_IMODE(dec_path.stat().st_mode), 0o600)
+            self.assertEqual(
+                oc_dns.load_declined(dns_dir, sb),
+                {"version": 1, "kind": "initial", "declined_at_unix": 1700000000},
+            )
+            good_sha = "a" * 64
+            oc_dns.save_declined(dns_dir, sb, kind="update", intended_sha256=good_sha, now=1700000001)
+            self.assertEqual(
+                oc_dns.load_declined(dns_dir, sb),
+                {"version": 1, "kind": "update", "intended_sha256": good_sha, "declined_at_unix": 1700000001},
+            )
+
+            # Clear removes file cleanly; second clear on absent file is a no-op
+            oc_dns.clear_declined(dns_dir, sb)
+            self.assertFalse(dec_path.exists())
+            self.assertIsNone(oc_dns.load_declined(dns_dir, sb))
+            oc_dns.clear_declined(dns_dir, sb)
+
+            # Schema validation errors (bool, unknown kind, extra key, bad version, bad ts, bad digest)
+            for bad in (
+                [],
+                {"version": 1, "kind": "other", "declined_at_unix": 1},
+                {"version": 1, "kind": "initial"},
+                {"version": 1, "kind": "initial", "declined_at_unix": 1, "extra": 2},
+                {"version": True, "kind": "initial", "declined_at_unix": 1},
+                {"version": 2, "kind": "initial", "declined_at_unix": 1},
+                {"version": 1, "kind": "initial", "declined_at_unix": True},
+                {"version": 1, "kind": "initial", "declined_at_unix": 0},
+                {"version": 1, "kind": "update", "declined_at_unix": 1},
+                {"version": 1, "kind": "update", "intended_sha256": "not-hex", "declined_at_unix": 1},
+                {"version": 1, "kind": "update", "intended_sha256": 123, "declined_at_unix": 1},
+            ):
+                with self.assertRaises(oc_dns.RouteTransactionError):
+                    oc_dns._validate_declined_record(bad)
+
+            # Corrupt JSON, oversized, bad mode, hardlink, symlink on load_declined
+            dec_path.write_text("{bad json", encoding="utf-8")
+            dec_path.chmod(0o600)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.load_declined(dns_dir, sb)
+
+            dec_path.write_bytes(b"{" + b" " * 4100 + b"}")
+            dec_path.chmod(0o600)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.load_declined(dns_dir, sb)
+
+            dec_path.write_text('{"version": 1, "kind": "initial", "declined_at_unix": 1}\n', encoding="utf-8")
+            dec_path.chmod(0o644)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.load_declined(dns_dir, sb)
+            dec_path.chmod(0o600)
+
+            hl = dns_dir / "hardlink"
+            os.link(dec_path, hl)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.load_declined(dns_dir, sb)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.clear_declined(dns_dir, sb)
+            hl.unlink()
+
+            dec_path.unlink()
+            os.symlink("/etc/passwd", dec_path)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.load_declined(dns_dir, sb)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.clear_declined(dns_dir, sb)
+            dec_path.unlink()
+
+            # Unsafe directory symlink rejected by load_declined and clear_declined
+            bad_dir = root / "bad_dns_link"
+            os.symlink(dns_dir, bad_dir)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.load_declined(bad_dir, sb)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.clear_declined(bad_dir, sb)
+
+            # Inside sandbox refused
+            with self.assertRaises(oc_dns.DnsError):
+                oc_dns.save_declined(sb / "dns", sb, now=1700000000)
+
+    def test_ensure_route_point1_non_decision_update_hash_and_cli_flags(self) -> None:
+        uid = os.geteuid()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            sb = home / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            helper_src = root / "oc_dns_route.py"
+            helper_src.write_bytes(b"#!/usr/bin/env python3\n# v1\n")
+            (root / "libexec").mkdir(mode=0o755)
+            (root / "etc_systemd").mkdir(mode=0o755)
+            rpaths = oc_dns.RoutePaths(
+                nm_conf_dir=root / "etc_nm",
+                helper_path=root / "libexec" / "oc-sandbox-dns-route",
+                unit_path=root / "etc_systemd" / oc_dns.UNIT_NAME,
+            )
+            cfg = oc_dns.UserVerifyConfig(owner_uid=uid, home=home, sandbox_home=sb)
+            opts = oc_dns.RouteOptions(route_paths=rpaths, prog="./oc-sandbox")
+            dns_dir = state / "dns"
+            dec_path = dns_dir / oc_dns.DECLINED_FILENAME
+            rec_path = dns_dir / oc_dns.RECEIPT_FILENAME
+
+            def _base_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                del kwargs
+                if argv[0] == oc_dns.IP_BIN:
+                    return _cp(stderr=b"does not exist\n", rc=1)
+                if "is-active" in argv:
+                    return _cp(b"inactive\n", rc=3)
+                if "is-enabled" in argv:
+                    return _cp(b"not-found\n", rc=4)
+                return _cp(b"0\n", rc=0)
+
+            def _timeout_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                if argv[0] in (oc_dns.PKEXEC_BIN, oc_dns.SUDO_BIN):
+                    raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 120))  # type: ignore[arg-type]
+                return _base_runner(argv, **kwargs)
+
+            def _eof_prompt(_p: str) -> str:
+                raise EOFError
+
+            with mock.patch.object(oc_dns, "verify_user_responder", return_value=None):
+                # Point 1: Timeout, no terminal, EOF, and pkexec rc=127 NEVER write route-declined.json!
+                self.assertTrue(oc_dns.route_needs_elevation(state, uid, sb, helper_src, options=opts, runner=_base_runner))
+                # 1a. Missing TTY -> no-tty, zero marker, next start still needs elevation
+                res_notty = oc_dns.ensure_route(
+                    state, cfg, helper_src, options=opts, runner=_base_runner,
+                    allow_decline=True, tty_path=str(root / "no_such_tty"), stream=io.StringIO(),
+                )
+                self.assertEqual(res_notty, "no-tty")
+                self.assertFalse(dec_path.exists())
+                self.assertTrue(oc_dns.route_needs_elevation(state, uid, sb, helper_src, options=opts, runner=_base_runner))
+                with self.assertRaises(oc_dns.ElevationNoTtyError):
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=False, tty_path=str(root / "no_such_tty"), stream=io.StringIO(),
+                    )
+                # 1b. EOF -> no-tty, zero marker
+                res_eof = oc_dns.ensure_route(
+                    state, cfg, helper_src, options=opts, runner=_base_runner,
+                    allow_decline=True, input_fn=_eof_prompt, stream=io.StringIO(),
+                )
+                self.assertEqual(res_eof, "no-tty")
+                self.assertFalse(dec_path.exists())
+                # 1c. Timeout -> timed-out, zero marker, next start asks again
+                with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN]]):
+                    res_to = oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_timeout_runner,
+                        allow_decline=True, input_fn=lambda _: "y", stream=io.StringIO(),
+                    )
+                self.assertEqual(res_to, "timed-out")
+                self.assertFalse(dec_path.exists())
+                self.assertFalse(rec_path.exists())
+                with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN]]):
+                    with self.assertRaises(oc_dns.ElevationTimedOutError):
+                        oc_dns.ensure_route(
+                            state, cfg, helper_src, options=opts, runner=_timeout_runner,
+                            allow_decline=False, input_fn=lambda _: "y", stream=io.StringIO(),
+                        )
+                # 1d. Scene (h): pkexec rc=127 (no auth agent & auth failed) and sudo auth failure NEVER write route-declined.json!
+                with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN]]):
+                    res_no_agent = oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts,
+                        runner=lambda a, **k: _cp(stderr=b"No authentication agent found\n", rc=127) if a[0] == oc_dns.PKEXEC_BIN else _base_runner(a, **k),
+                        allow_decline=True, input_fn=lambda _: "y", stream=io.StringIO(),
+                    )
+                    self.assertEqual(res_no_agent, "no-agent")
+                    self.assertFalse(dec_path.exists())
+                    with self.assertRaises(oc_dns.ElevationNoAgentError):
+                        oc_dns.ensure_route(
+                            state, cfg, helper_src, options=opts,
+                            runner=lambda a, **k: _cp(stderr=b"No authentication agent found\n", rc=127) if a[0] == oc_dns.PKEXEC_BIN else _base_runner(a, **k),
+                            allow_decline=False, input_fn=lambda _: "y", stream=io.StringIO(),
+                        )
+                    res_auth_fail = oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts,
+                        runner=lambda a, **k: _cp(stderr=b"Not authorized\n", rc=127) if a[0] == oc_dns.PKEXEC_BIN else _base_runner(a, **k),
+                        allow_decline=True, input_fn=lambda _: "y", stream=io.StringIO(),
+                    )
+                    self.assertEqual(res_auth_fail, "auth-failed")
+                    self.assertFalse(dec_path.exists())
+                    with self.assertRaises(oc_dns.ElevationAuthFailedError):
+                        oc_dns.ensure_route(
+                            state, cfg, helper_src, options=opts,
+                            runner=lambda a, **k: _cp(stderr=b"Not authorized\n", rc=127) if a[0] == oc_dns.PKEXEC_BIN else _base_runner(a, **k),
+                            allow_decline=False, input_fn=lambda _: "y", stream=io.StringIO(),
+                        )
+                self.assertFalse(dec_path.exists())
+
+                # 2. Explicit 'n' with allow_decline=False raises without writing marker
+                with self.assertRaises(oc_dns.ElevationDeclinedError):
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=False, input_fn=lambda _: "n", stream=io.StringIO(),
+                    )
+                self.assertFalse(dec_path.exists())
+
+                # 3. Explicit 'n' with allow_decline=True writes kind='initial' BEFORE prepare_pending_transaction
+                with mock.patch.object(oc_dns, "prepare_pending_transaction", side_effect=AssertionError("must not run")):
+                    res_dec = oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=True, input_fn=lambda _: "n", stream=io.StringIO(),
+                    )
+                self.assertEqual(res_dec, "declined")
+                self.assertEqual(oc_dns.load_declined(dns_dir, sb)["kind"], "initial")
+                self.assertFalse(oc_dns.route_needs_elevation(state, uid, sb, helper_src, options=opts, runner=_base_runner))
+
+                # 4. Remembered initial decline skips prompt completely
+                res_rem = oc_dns.ensure_route(
+                    state, cfg, helper_src, options=opts, runner=_base_runner,
+                    allow_decline=True, input_fn=lambda _: (_ for _ in ()).throw(AssertionError("must not prompt")),
+                    stream=io.StringIO(),
+                )
+                self.assertEqual(res_rem, "declined-remembered")
+
+                # 5. pkexec rc=126 (closed dialog) counts as real 'no' and writes route-declined.json
+                oc_dns.clear_declined(dns_dir, sb)
+                with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN]]):
+                    res_126 = oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts,
+                        runner=lambda a, **k: _cp(stderr=b"dismissed\n", rc=126) if a[0] == oc_dns.PKEXEC_BIN else _base_runner(a, **k),
+                        allow_decline=True, input_fn=lambda _: "y", stream=io.StringIO(),
+                    )
+                self.assertEqual(res_126, "declined")
+                self.assertEqual(oc_dns.load_declined(dns_dir, sb)["kind"], "initial")
+
+                # 6. Successful install via --force-prompt clears route-declined.json ONLY after success
+                def _apply_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                    if argv[0] == oc_dns.PKEXEC_BIN:
+                        payload = json.loads(kwargs["input"].decode("utf-8"))  # type: ignore[union-attr]
+                        for key, item in payload["intended_artifacts"].items():
+                            p = item["path"]
+                            if p is not None:
+                                Path(p).parent.mkdir(parents=True, exist_ok=True)
+                                Path(p).write_bytes(base64.b64decode(payload["targets_b64"][key]))
+                        return _cp(rc=0)
+                    return _base_runner(argv, **kwargs)
+
+                with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN]]):
+                    res_ok = oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_apply_runner,
+                        allow_decline=True, ignore_declined_cache=True, input_fn=lambda _: "y", stream=io.StringIO(),
+                    )
+                self.assertEqual(res_ok, "installed")
+                self.assertFalse(dec_path.exists())
+                self.assertTrue(rec_path.is_file())
+                # Installed & active needs no elevation; installed & stopped needs elevation (reactivation)
+                with mock.patch.object(oc_dns, "_verify_live_route_stage4", return_value=True):
+                    self.assertFalse(oc_dns.route_needs_elevation(state, uid, sb, helper_src, options=opts, runner=_base_runner))
+                self.assertTrue(oc_dns.route_needs_elevation(state, uid, sb, helper_src, options=opts, runner=_base_runner))
+
+                # 7. Reactivation decline persists kind='update' + intended_sha256 so next start stays silent
+                #    and changed files ask again (Security P3-2 regression)
+                self.assertEqual(
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=True, input_fn=lambda _: "n", stream=io.StringIO(),
+                    ),
+                    "update-declined",
+                )
+                react_dec = oc_dns.load_declined(dns_dir, sb)
+                assert react_dec is not None
+                self.assertEqual(react_dec["kind"], "update")
+                self.assertFalse(oc_dns.route_needs_elevation(state, uid, sb, helper_src, options=opts, runner=_base_runner))
+                self.assertEqual(
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=True,
+                        input_fn=lambda _: (_ for _ in ()).throw(AssertionError("must not prompt after reactivation decline")),
+                        stream=io.StringIO(),
+                    ),
+                    "update-declined-remembered",
+                )
+                # Changed helper files invalidate the remembered reactivation decline and ask again
+                orig_helper_bytes = helper_src.read_bytes()
+                helper_src.write_bytes(orig_helper_bytes + b"\n# updated after reactivation decline\n")
+                self.assertTrue(oc_dns.route_needs_elevation(state, uid, sb, helper_src, options=opts, runner=_base_runner))
+                helper_src.write_bytes(orig_helper_bytes)
+                oc_dns.clear_declined(dns_dir, sb)
+                self.assertEqual(
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=True, input_fn=_eof_prompt, stream=io.StringIO(),
+                    ),
+                    "no-tty",
+                )
+                self.assertFalse(dec_path.exists())
+                with self.assertRaises(oc_dns.ElevationNoTtyError):
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=False, input_fn=_eof_prompt, stream=io.StringIO(),
+                    )
+                with self.assertRaises(oc_dns.ElevationDeclinedError):
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=False, input_fn=lambda _: "n", stream=io.StringIO(),
+                    )
+                with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_dns.PKEXEC_BIN]]):
+                    self.assertEqual(
+                        oc_dns.ensure_route(
+                            state, cfg, helper_src, options=opts, runner=_timeout_runner,
+                            allow_decline=True, input_fn=lambda _: "y", stream=io.StringIO(),
+                        ),
+                        "timed-out",
+                    )
+                    with self.assertRaises(oc_dns.ElevationTimedOutError):
+                        oc_dns.ensure_route(
+                            state, cfg, helper_src, options=opts, runner=_timeout_runner,
+                            allow_decline=False, input_fn=lambda _: "y", stream=io.StringIO(),
+                        )
+                self.assertFalse(dec_path.exists())
+
+                # 8. Update decline (helper v2) stores kind='update' + intended_sha256 without touching route-installed.json,
+                #    skips prompt on next launch for v2, and asks again automatically when helper changes to v3!
+                receipt_before = rec_path.read_bytes()
+                helper_src.write_bytes(b"#!/usr/bin/env python3\n# v2\n")
+                self.assertEqual(
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=True, input_fn=lambda _: "n", stream=io.StringIO(),
+                    ),
+                    "update-declined",
+                )
+                self.assertEqual(rec_path.read_bytes(), receipt_before)
+                dec_v2 = oc_dns.load_declined(dns_dir, sb)
+                self.assertEqual(dec_v2["kind"], "update")
+                self.assertFalse(oc_dns.route_needs_elevation(state, uid, sb, helper_src, options=opts, runner=_base_runner))
+                # Next start with same v2 files is silently skipped
+                self.assertEqual(
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=True, input_fn=lambda _: (_ for _ in ()).throw(AssertionError("must not prompt")),
+                        stream=io.StringIO(),
+                    ),
+                    "update-declined-remembered",
+                )
+                # When files change again (v3), route_needs_elevation returns True and ensure_route asks again!
+                helper_src.write_bytes(b"#!/usr/bin/env python3\n# v3\n")
+                self.assertTrue(oc_dns.route_needs_elevation(state, uid, sb, helper_src, options=opts, runner=_base_runner))
+                prompted_v3: list[str] = []
+                self.assertEqual(
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        allow_decline=True, input_fn=lambda p: (prompted_v3.append(p) or "n"),  # type: ignore[func-returns-value]
+                        stream=io.StringIO(),
+                    ),
+                    "update-declined",
+                )
+                self.assertEqual(len(prompted_v3), 1)
+                self.assertNotEqual(oc_dns.load_declined(dns_dir, sb)["intended_sha256"], dec_v2["intended_sha256"])
+
+                # 9. Teardown decline / no_tty / timeout are fail-closed and retain receipt
+                with self.assertRaises(oc_dns.ElevationDeclinedError):
+                    oc_dns.teardown_route(
+                        state, home, sb, route_paths=rpaths, runner=_base_runner,
+                        input_fn=lambda _: "n", stream=io.StringIO(), prog="./oc-sandbox",
+                    )
+                self.assertTrue(rec_path.is_file())
+
+            # 10. CLI subcommands route-needs-elevation + ensure-route --prog --step + teardown-route --prog
+            with mock.patch.object(oc_dns, "route_needs_elevation", return_value=True) as m_need:
+                self.assertEqual(
+                    oc_dns.main([
+                        "route-needs-elevation",
+                        "--home", str(home), "--sandbox-home", str(sb),
+                        "--state-dir", str(state), "--helper-src", str(helper_src), "--allow-decline",
+                    ]),
+                    0,
+                )
+                self.assertTrue(m_need.called)
+            with mock.patch.object(oc_dns, "ensure_route", return_value="declined") as m_ens:
+                rc_cli = oc_dns.main([
+                    "ensure-route",
+                    "--home", str(home), "--sandbox-home", str(sb),
+                    "--state-dir", str(state), "--helper-src", str(helper_src),
+                    "--prog", "./oc-sandbox", "--step", "1/2", "--allow-decline",
+                ])
+            self.assertEqual(rc_cli, 0)
+            self.assertEqual(m_ens.call_args.kwargs["options"].prog, "./oc-sandbox")
+            self.assertEqual(m_ens.call_args.kwargs["options"].step, (1, 2))
+            self.assertTrue(m_ens.call_args.kwargs["allow_decline"])
+            self.assertFalse(m_ens.call_args.kwargs["ignore_declined_cache"])
+
+            # Direct ElevationNoTtyError raised inside run_priv during apply
+            with mock.patch.object(oc_dns, "verify_user_responder", return_value=None):
+                self.assertEqual(
+                    oc_dns.ensure_route(
+                        state, cfg, helper_src, options=opts, runner=_base_runner,
+                        elevate_fn=lambda _a, _p: (_ for _ in ()).throw(oc_dns.ElevationNoTtyError("no tty")),
+                        allow_decline=True, ignore_declined_cache=True,
+                    ),
+                    "no-tty",
+                )
+
+            # 11. Standalone -IB script execution: loads sibling oc_elevate lazily AND works alone as ~/.local/bin/oc-dns
+            spec_out = subprocess.run(
+                [
+                    sys.executable,
+                    "-IB",
+                    "-c",
+                    (
+                        "import importlib.util, sys; "
+                        "s=importlib.util.spec_from_file_location('s_dns', 'tools/oc_dns.py'); "
+                        "m=importlib.util.module_from_spec(s); sys.modules['s_dns']=m; s.loader.exec_module(m); "
+                        "assert m.oc_elevate is None; "
+                        "assert m._require_oc_elevate().PKEXEC_BIN == '/usr/bin/pkexec'"
+                    ),
+                ],
+                cwd=str(Path(oc_dns.__file__).resolve().parents[1]),
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(spec_out.returncode, 0, spec_out.stderr.decode("utf-8", "replace"))
+            standalone_dir = root / "standalone_bin"
+            standalone_dir.mkdir(mode=0o700)
+            standalone_copy = standalone_dir / "oc-dns"
+            standalone_copy.write_bytes(Path(oc_dns.__file__).read_bytes())
+            standalone_copy.chmod(0o755)
+            solo_out = subprocess.run(
+                [
+                    sys.executable, "-IB", str(standalone_copy), "unknown",
+                    "--home", str(home), "--sandbox-home", str(sb), "--state-dir", str(state),
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(solo_out.returncode, 1)
+            self.assertIn(b"unknown subcommand", solo_out.stderr)
+            with mock.patch.object(oc_dns, "oc_elevate", None):
+                self.assertIs(oc_dns._require_oc_elevate().__name__, "_oc_elevate_sibling")
+            with mock.patch.object(oc_dns, "oc_elevate", None), mock.patch.object(oc_dns, "__file__", str(standalone_copy)):
+                with self.assertRaises(oc_dns.RouteTransactionError):
+                    oc_dns._require_oc_elevate()
+                bad_sib = standalone_dir / "oc_elevate.py"
+                bad_sib.write_text("# bad\n", encoding="utf-8")
+                bad_sib.chmod(0o666)
+                with self.assertRaises(oc_dns.RouteTransactionError):
+                    oc_dns._require_oc_elevate()
+                bad_sib.chmod(0o600)
+                with mock.patch("importlib.util.spec_from_file_location", return_value=None):
+                    with self.assertRaises(oc_dns.RouteTransactionError):
+                        oc_dns._require_oc_elevate()
+
+
+class TestOcElevateAndLaunchMessages(unittest.TestCase):
+    """Full statement/branch coverage of tools/oc_elevate.py, scenarios (a)-(g) text checks, and static/runtime elevation audit."""
+
+    @staticmethod
+    def _sample_notice(
+        *,
+        timeout_seconds: int = oc_elevate.ELEVATED_TIMEOUT_SECONDS,
+        step_index: int | None = None,
+        step_total: int | None = None,
+    ) -> oc_elevate.ElevationNotice:
+        return oc_elevate.ElevationNotice(
+            headline="Your password is needed: names for your sandboxes",
+            purpose="With this, your browser finds a sandbox by its name.",
+            reason="It needs administrator rights because it changes the network settings of this computer:",
+            artifacts=("/etc/NetworkManager/conf.d/50-oc-sandbox-dns.conf",),
+            decline_effect="Without it, everything else works.",
+            timeout_seconds=timeout_seconds,
+            step_index=step_index,
+            step_total=step_total,
+        )
+
+    def test_notice_validation_sanitize_prog_step_and_format_window_vs_sudo_terminal(self) -> None:
+        self.assertEqual(oc_elevate.sanitize_prog("./oc-sandbox"), "./oc-sandbox")
+        self.assertEqual(oc_elevate.sanitize_prog("/my dir/oc-sandbox"), "'/my dir/oc-sandbox'")
+        for bad_prog in (None, "", "-bad", "oc\x1b[31m", "oc\nsandbox", "oc\x9b31m", 123):
+            self.assertEqual(oc_elevate.sanitize_prog(bad_prog), "oc-sandbox")  # type: ignore[arg-type]
+
+        self.assertEqual(oc_elevate.parse_step_arg(None), (None, None))
+        self.assertEqual(oc_elevate.parse_step_arg("1/2"), (1, 2))
+        self.assertEqual(oc_elevate.parse_step_arg("2/2"), (2, 2))
+        for bad_step in ("", "0/2", "3/2", "1/0", "a/b"):
+            with self.assertRaises(oc_elevate.ElevationError):
+                oc_elevate.parse_step_arg(bad_step)
+
+        # format_step_headline covers single/multi-step initial & update headlines (never "needed once")
+        self.assertEqual(
+            oc_elevate.format_step_headline("names for your sandboxes"),
+            "Your password is needed: names for your sandboxes",
+        )
+        self.assertEqual(
+            oc_elevate.format_step_headline("names for your sandboxes", is_update=True),
+            "Your password is needed again, because the files have changed: names for your sandboxes",
+        )
+        self.assertEqual(
+            oc_elevate.format_step_headline("names for your sandboxes", step=(1, 2)),
+            "Step 1 of 2 needs your password: names for your sandboxes",
+        )
+        self.assertEqual(
+            oc_elevate.format_step_headline("permission for the sandbox browser", step=(2, 2)),
+            "Step 2 of 2 needs your password: permission for the sandbox browser",
+        )
+        self.assertEqual(
+            oc_elevate.format_step_headline("permission for the sandbox browser", is_update=True, step=(2, 2)),
+            "Step 2 of 2 needs your password again, because the files have changed: permission for the sandbox browser",
+        )
+
+        # Graphical pkexec window text vs sudo terminal text + custom timeout
+        n_two_1 = self._sample_notice(step_index=1, step_total=2)
+        rendered_gui = oc_elevate.format_notice(n_two_1, graphical=True)
+        self.assertTrue(rendered_gui.startswith("Your password is needed: names for your sandboxes\n"))
+        self.assertIn("A password window of your system opens next. It can be hidden behind other windows and closes after 2 minutes.", rendered_gui)
+
+        n_two_2 = self._sample_notice(timeout_seconds=90, step_index=2, step_total=2)
+        rendered_sudo = oc_elevate.format_notice(n_two_2, graphical=False)
+        self.assertIn("Your administrator password will be asked here in this terminal (closes after 90 seconds).", rendered_sudo)
+
+        # Validation errors
+        base = {
+            "headline": "H",
+            "purpose": "P",
+            "reason": "R",
+            "artifacts": ("/etc/a",),
+            "decline_effect": "D",
+            "timeout_seconds": 120,
+        }
+        for key in ("headline", "purpose", "reason", "decline_effect"):
+            for bad in ("", "  ", 123):
+                kw = dict(base)
+                kw[key] = bad
+                with self.assertRaises(oc_elevate.ElevationError):
+                    oc_elevate.ElevationNotice(**kw)  # type: ignore[arg-type]
+        for bad_art in ((), ["/etc/a"], ("",), (123,)):
+            kw = dict(base)
+            kw["artifacts"] = bad_art
+            with self.assertRaises(oc_elevate.ElevationError):
+                oc_elevate.ElevationNotice(**kw)  # type: ignore[arg-type]
+        for bad_to in (0, 301, True, "120"):
+            kw = dict(base)
+            kw["timeout_seconds"] = bad_to
+            with self.assertRaises(oc_elevate.ElevationError):
+                oc_elevate.ElevationNotice(**kw)  # type: ignore[arg-type]
+        for bad_st in ((1, None), (None, 2), (0, 2), (3, 2), (True, 2)):
+            kw = dict(base)
+            kw["step_index"], kw["step_total"] = bad_st
+            with self.assertRaises(oc_elevate.ElevationError):
+                oc_elevate.ElevationNotice(**kw)  # type: ignore[arg-type]
+        with self.assertRaises(oc_elevate.ElevationError):
+            oc_elevate.format_notice("not-a-notice")  # type: ignore[arg-type]
+
+    def test_pty_prompt_tcflush_eof_no_tty_and_sudo_terminal_waiting(self) -> None:
+        import pty
+        import termios
+
+        notice = self._sample_notice()
+        # Real PTY: pre-buffered 'y\n' typeahead flushed by tcflush before reading 'n\n'
+        master_fd, slave_fd = pty.openpty()
+        try:
+            slave_path = os.ttyname(slave_fd)
+            os.write(master_fd, b"y\n")
+            buf = io.StringIO()
+            res: list[str] = []
+
+            def _worker() -> None:
+                res.append(oc_elevate.prompt_elevation_decision(notice, tty_path=slave_path, stream=buf))
+
+            th = threading.Thread(target=_worker)
+            th.start()
+            seen = b""
+            while b"[Y/n] " not in seen:
+                seen += os.read(master_fd, 256)
+            os.write(master_fd, b"n\n")
+            th.join(timeout=5.0)
+            self.assertEqual(res, ["declined"])
+        finally:
+            os.close(slave_fd)
+            os.close(master_fd)
+
+        # Empty Enter accepts default [Y/n]
+        master_fd, slave_fd = pty.openpty()
+        try:
+            slave_path = os.ttyname(slave_fd)
+            res = []
+            th = threading.Thread(
+                target=lambda: res.append(oc_elevate.prompt_elevation_decision(notice, tty_path=slave_path, stream=io.StringIO()))
+            )
+            th.start()
+            seen = b""
+            while b"[Y/n] " not in seen:
+                seen += os.read(master_fd, 256)
+            os.write(master_fd, b"\n")
+            th.join(timeout=5.0)
+            self.assertEqual(res, ["approved"])
+        finally:
+            os.close(slave_fd)
+            os.close(master_fd)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Empty file -> EOF -> no_tty (distinct from declined!)
+            eof_file = Path(td) / "eof_tty"
+            eof_file.write_bytes(b"")
+            err = io.StringIO()
+            with mock.patch("os.write", return_value=1):
+                self.assertEqual(oc_elevate.prompt_elevation_decision(notice, tty_path=str(eof_file), stream=err), "no_tty")
+            self.assertIn(oc_elevate._EOF_TEXT, err.getvalue())
+
+            # Partial bytes + EOF -> line
+            short_f = Path(td) / "short_tty"
+            short_f.write_bytes(b"y")
+            with mock.patch("os.write", return_value=1):
+                self.assertEqual(oc_elevate._read_tty_line(str(short_f), "p> "), ("line", "y"))
+
+            # Max-length input without newline -> bounded line
+            long_f = Path(td) / "long_tty"
+            long_f.write_bytes(b"x" * (oc_elevate._MAX_TTY_LINE + 5))
+            with mock.patch("os.write", return_value=1):
+                self.assertEqual(oc_elevate._read_tty_line(str(long_f), "p> "), ("line", "x" * oc_elevate._MAX_TTY_LINE))
+
+            # Missing TTY -> no_tty with message
+            err2 = io.StringIO()
+            self.assertEqual(
+                oc_elevate.prompt_elevation_decision(notice, tty_path=str(Path(td) / "absent"), stream=err2),
+                "no_tty",
+            )
+            self.assertIn(oc_elevate._NO_TTY_TEXT, err2.getvalue())
+
+            # termios.error swallowed cleanly
+            fake_tty = Path(td) / "fake_tty"
+            fake_tty.write_bytes(b"yes\n")
+            with mock.patch("termios.tcflush", side_effect=termios.error("not tty")), mock.patch("os.write", return_value=1):
+                self.assertEqual(oc_elevate._read_tty_line(str(fake_tty), "p> "), ("line", "yes\n"))
+
+        # request_elevation_consent approved & declined & graphical=False explicit
+        dec_ok, grant = oc_elevate.request_elevation_consent(notice, graphical=False, stream=io.StringIO(), input_fn=lambda _: "yes")
+        self.assertEqual(dec_ok, "approved")
+        self.assertEqual(grant, oc_elevate.ConsentGrant(notice=notice, graphical=False))
+        dec_no, no_grant = oc_elevate.request_elevation_consent(notice, stream=io.StringIO(), input_fn=lambda _: "n")
+        self.assertEqual((dec_no, no_grant), ("declined", None))
+
+    def test_run_elevated_outcomes_sudo_fallback_and_semodule_cli(self) -> None:
+        notice = self._sample_notice()
+        with self.assertRaises(oc_elevate.ElevationError):
+            oc_elevate.run_elevated(["/bin/true"], "bad")  # type: ignore[arg-type]
+        for bad_argv in ([], [""], [123]):
+            with self.assertRaises(oc_elevate.ElevationError):
+                oc_elevate.run_elevated(bad_argv, notice)  # type: ignore[arg-type]
+        for bad_el in ([], [""], [123]):
+            with self.assertRaises(oc_elevate.ElevationError):
+                oc_elevate.run_elevated(["/bin/true"], notice, elevator=bad_el)  # type: ignore[arg-type]
+        other = self._sample_notice(timeout_seconds=60)
+        with self.assertRaises(oc_elevate.ElevationError):
+            oc_elevate.run_elevated(["/bin/true"], notice, consent=oc_elevate.ConsentGrant(notice=other), stream=io.StringIO())
+        with self.assertRaises(oc_elevate.ElevationError):
+            oc_elevate.run_elevated(["/bin/true"], notice, consent="bad", stream=io.StringIO())  # type: ignore[arg-type]
+
+        # select_elevators & uses_graphical_prompt & find_semodule
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pk = root / "pkexec"
+            su = root / "sudo"
+            self.assertEqual(oc_elevate.select_elevators(pkexec_bin=str(pk), sudo_bin=str(su)), [[str(su)]])
+            self.assertFalse(oc_elevate.uses_graphical_prompt(pkexec_bin=str(pk), sudo_bin=str(su)))
+
+            # General P3-1: existing non-executable pkexec MUST NOT silently switch to sudo;
+            # it stays on pkexec and maps to no_agent (rc=12: "no password window could be shown").
+            su.write_text("#!/bin/sh\n", encoding="utf-8")
+            su.chmod(0o755)
+            pk.write_text("#!/bin/sh\n", encoding="utf-8")
+            pk.chmod(0o644)
+            self.assertEqual(oc_elevate.select_elevators(pkexec_bin=str(pk), sudo_bin=str(su)), [[str(pk)]])
+            self.assertTrue(oc_elevate.uses_graphical_prompt(pkexec_bin=str(pk), sudo_bin=str(su)))
+            nonexec_calls: list[list[str]] = []
+            res_nonexec = oc_elevate.run_elevated(
+                ["/bin/true"],
+                notice,
+                runner=lambda a, **k: (nonexec_calls.append(a) or _cp()),  # type: ignore[func-returns-value]
+                stream=io.StringIO(),
+                input_fn=lambda _: "y",
+                pkexec_bin=str(pk),
+                sudo_bin=str(su),
+            )
+            self.assertEqual((res_nonexec.outcome, res_nonexec.returncode, nonexec_calls), ("no_agent", 12, []))
+
+            # Executable pkexec with non-executable sudo vs executable sudo
+            pk.chmod(0o755)
+            su.chmod(0o644)
+            self.assertEqual(oc_elevate.select_elevators(pkexec_bin=str(pk), sudo_bin=str(su)), [[str(pk)]])
+            self.assertTrue(oc_elevate.uses_graphical_prompt(pkexec_bin=str(pk), sudo_bin=str(su)))
+            su.chmod(0o755)
+            self.assertEqual(oc_elevate.select_elevators(pkexec_bin=str(pk), sudo_bin=str(su)), [[str(pk)], [str(su)]])
+
+            # PermissionError raised by runner: pkexec -> no_agent (12), sudo -> failed (126)
+            res_pk_perm = oc_elevate.run_elevated(
+                ["/bin/true"],
+                notice,
+                runner=lambda a, **k: (_ for _ in ()).throw(PermissionError("denied")),
+                stream=io.StringIO(),
+                input_fn=lambda _: "y",
+                pkexec_bin=str(pk),
+                sudo_bin=str(su),
+            )
+            self.assertEqual((res_pk_perm.outcome, res_pk_perm.returncode), ("no_agent", 12))
+            res_su_perm = oc_elevate.run_elevated(
+                ["/bin/true"],
+                notice,
+                runner=lambda a, **k: (_ for _ in ()).throw(PermissionError("denied")),
+                stream=io.StringIO(),
+                input_fn=lambda _: "y",
+                elevator=[str(su)],
+                pkexec_bin=str(pk),
+                sudo_bin=str(su),
+            )
+            self.assertEqual((res_su_perm.outcome, res_su_perm.returncode), ("failed", 126))
+
+            d1, d2 = root / "d1", root / "d2"
+            d1.mkdir()
+            d2.mkdir()
+            (d1 / "semodule").write_text("#!/bin/sh\n", encoding="utf-8")
+            (d1 / "semodule").chmod(0o644)
+            with self.assertRaises(FileNotFoundError):
+                oc_elevate.find_semodule(search_dirs=(str(d1), str(d2)))
+            sem = d2 / "semodule"
+            sem.write_text("#!/bin/sh\n", encoding="utf-8")
+            sem.chmod(0o755)
+            self.assertEqual(oc_elevate.find_semodule(search_dirs=(str(d1), str(d2))), str(sem))
+
+            # run_elevated declined, no_tty, timed_out, pkexec 126, pkexec 127 (no sudo fallback), ENOENT->sudo fallback, capture_output=False
+            called: list[list[str]] = []
+            res_dec = oc_elevate.run_elevated(
+                ["/bin/true"], notice, runner=lambda a, **k: (called.append(a) or _cp()),  # type: ignore[func-returns-value]
+                stream=io.StringIO(), input_fn=lambda _: "n", elevator=[oc_elevate.PKEXEC_BIN],
+            )
+            self.assertEqual((res_dec.outcome, res_dec.returncode, called), ("declined", 10, []))
+
+            def _eof(_p: str) -> str:
+                raise EOFError
+
+            res_nt = oc_elevate.run_elevated(
+                ["/bin/true"], notice, runner=lambda a, **k: (called.append(a) or _cp()),  # type: ignore[func-returns-value]
+                stream=io.StringIO(), input_fn=_eof, elevator=[oc_elevate.PKEXEC_BIN],
+            )
+            self.assertEqual((res_nt.outcome, res_nt.returncode, called), ("no_tty", 11, []))
+
+            # Custom waiting timeout phrase on both graphical (pkexec) and terminal (sudo) paths
+            buf_gui = io.StringIO()
+            res_g = oc_elevate.run_elevated(
+                ["/bin/true"], other, stdin_bytes=b"x", runner=lambda a, **k: _cp(stdout=b"o", stderr=b"e"),
+                stream=buf_gui, input_fn=lambda _: "y", elevator=[oc_elevate.PKEXEC_BIN],
+            )
+            self.assertEqual(res_g, oc_elevate.ElevationResult("ok", 0, b"o", b"e"))
+            self.assertIn("Waiting for the password window (up to 60 seconds)...", buf_gui.getvalue())
+
+            buf_sudo = io.StringIO()
+            res_s = oc_elevate.run_elevated(
+                ["/bin/true"], other, capture_output=False,
+                runner=lambda a, **k: subprocess.CompletedProcess(a, 0, None, None),  # type: ignore[arg-type]
+                stream=buf_sudo, input_fn=lambda _: "y", elevator=[oc_elevate.SUDO_BIN],
+            )
+            self.assertEqual(res_s, oc_elevate.ElevationResult("ok", 0, b"", b""))
+            self.assertIn("Waiting for administrator authentication in this terminal (up to 60 seconds)...", buf_sudo.getvalue())
+            self.assertIn("Continue to the password prompt now? [Y/n] ", oc_elevate._TERMINAL_PROMPT_TEXT)
+
+            # Default 120s waiting text + default stream=None -> sys.stderr
+            fake_err = io.StringIO()
+            with mock.patch.object(sys, "stderr", fake_err):
+                oc_elevate.run_elevated(
+                    ["/bin/true"], notice, runner=lambda a, **k: _cp(), input_fn=lambda _: "y", elevator=[oc_elevate.SUDO_BIN],
+                )
+            self.assertIn(oc_elevate._TERMINAL_WAITING_TEXT, fake_err.getvalue())
+
+            # pkexec 126 -> declined, pkexec 127 -> failed (NO sudo fallback), FileNotFoundError -> sudo fallback, TimeoutExpired -> timed_out
+            _, grant = oc_elevate.request_elevation_consent(notice, stream=io.StringIO(), input_fn=lambda _: "y")
+            assert grant is not None
+            with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_elevate.PKEXEC_BIN], [oc_elevate.SUDO_BIN]]):
+                seen_bins: list[str] = []
+                r126 = oc_elevate.run_elevated(
+                    ["/bin/true"], notice, runner=lambda a, **k: (seen_bins.append(a[0]) or _cp(rc=126)),  # type: ignore[func-returns-value]
+                    stream=io.StringIO(), consent=grant,
+                )
+                self.assertEqual((r126.outcome, seen_bins), ("declined", [oc_elevate.PKEXEC_BIN]))
+                seen_bins.clear()
+                # pkexec 127: distinguishes no authentication agent (rc=12) vs auth failed (rc=13), NEVER falls back to sudo
+                r127_agent = oc_elevate.run_elevated(
+                    ["/bin/true"], notice,
+                    runner=lambda a, **k: (seen_bins.append(a[0]) or _cp(stderr=b"No authentication agent found\n", rc=127)),  # type: ignore[func-returns-value]
+                    stream=io.StringIO(), consent=grant,
+                )
+                self.assertEqual((r127_agent.outcome, r127_agent.returncode, seen_bins), ("no_agent", 12, [oc_elevate.PKEXEC_BIN]))
+                seen_bins.clear()
+                r127_auth = oc_elevate.run_elevated(
+                    ["/bin/true"], notice,
+                    runner=lambda a, **k: (seen_bins.append(a[0]) or _cp(stderr=b"Not authorized\n", rc=127)),  # type: ignore[func-returns-value]
+                    stream=io.StringIO(), consent=grant,
+                )
+                self.assertEqual((r127_auth.outcome, r127_auth.returncode, seen_bins), ("auth_failed", 13, [oc_elevate.PKEXEC_BIN]))
+                seen_bins.clear()
+
+                # sudo rc=1 with auth failure -> auth_failed (rc=13); sudo rc=1 with other command error -> failed (rc=1)
+                r_sudo_auth = oc_elevate.run_elevated(
+                    ["/bin/true"], notice,
+                    runner=lambda a, **k: _cp(stderr=b"Sorry, try again.\nsudo: 3 incorrect password attempts\n", rc=1),
+                    stream=io.StringIO(), elevator=[oc_elevate.SUDO_BIN], consent=grant,
+                )
+                self.assertEqual((r_sudo_auth.outcome, r_sudo_auth.returncode), ("auth_failed", 13))
+                r_sudo_cmd = oc_elevate.run_elevated(
+                    ["/bin/true"], notice,
+                    runner=lambda a, **k: _cp(stderr=b"semodule: failed to load\n", rc=1),
+                    stream=io.StringIO(), elevator=[oc_elevate.SUDO_BIN], consent=grant,
+                )
+                self.assertEqual((r_sudo_cmd.outcome, r_sudo_cmd.returncode), ("failed", 1))
+
+                def _fnf_fb(a: list[str], **k: object) -> subprocess.CompletedProcess[bytes]:
+                    del k
+                    seen_bins.append(a[0])
+                    if a[0] == oc_elevate.PKEXEC_BIN:
+                        raise FileNotFoundError("no pkexec")
+                    return _cp(rc=0)
+
+                rfb = oc_elevate.run_elevated(["/bin/true"], notice, runner=_fnf_fb, stream=io.StringIO(), consent=grant)
+                self.assertEqual((rfb.outcome, seen_bins), ("ok", [oc_elevate.PKEXEC_BIN, oc_elevate.SUDO_BIN]))
+
+            rfnf = oc_elevate.run_elevated(
+                ["/bin/true"], notice, runner=lambda a, **k: (_ for _ in ()).throw(FileNotFoundError("gone")),
+                stream=io.StringIO(), elevator=[oc_elevate.PKEXEC_BIN], consent=grant,
+            )
+            self.assertEqual((rfnf.outcome, rfnf.returncode), ("failed", 127))
+            rto = oc_elevate.run_elevated(
+                ["/bin/true"], notice, runner=lambda a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired(a, 120)),
+                stream=io.StringIO(), elevator=[oc_elevate.PKEXEC_BIN], consent=grant,
+            )
+            self.assertEqual((rto.outcome, rto.returncode), ("timed_out", 124))
+
+            # CLI subcommands: semodule-install (--prog, --step, --update), semodule-list, semodule-remove + validation errors + __main__
+            cil = root / "oc_chromium.cil"
+            cil.write_text("(block oc_chromium)\n", encoding="utf-8")
+            self.assertEqual(oc_elevate.main([], stream=io.StringIO()), 2)
+            for bad_cli in (
+                ["bogus"],
+                ["semodule-install"],
+                ["semodule-install", "--prog"],
+                ["semodule-install", "--step"],
+                ["semodule-install", "--unknown", str(cil)],
+                ["semodule-install", "rel.cil"],
+                ["semodule-install", "/tmp/bad.txt"],
+                ["semodule-install", "/tmp/a\n.cil"],
+                ["semodule-install", "/tmp/a\x1b[31m.cil"],
+                ["semodule-install", "/tmp/a\x9b.cil"],
+                ["semodule-install", "/tmp/a\x00.cil"],
+                ["semodule-install", "/tmp/a\x7f.cil"],
+                ["semodule-install", "/tmp/../a.cil"],
+                ["semodule-install", "/tmp/./a.cil"],
+                ["semodule-install", "/tmp/.."],
+                ["semodule-install", "/tmp/other.cil"],
+                ["semodule-install", "/tmp/bad;dir/oc_chromium.cil"],
+                ["semodule-install", "/tmp/bad$dir/oc_chromium.cil"],
+                ["semodule-list", "extra"],
+                ["semodule-list", "--update"],
+                ["semodule-remove", "extra"],
+                ["semodule-remove", "--step", "1/2"],
+            ):
+                self.assertEqual(oc_elevate.main(bad_cli, stream=io.StringIO(), search_dirs=(str(d2),)), 2, f"failed on {bad_cli}")
+            self.assertEqual(oc_elevate.main(["semodule-list"], stream=io.StringIO(), search_dirs=(str(d1),)), 2)
+
+            cli_seen: list[list[str]] = []
+
+            def _cli_runner(a: list[str], **k: object) -> subprocess.CompletedProcess[bytes]:
+                del k
+                cli_seen.append(a)
+                return _cp(stdout=b"400 oc_chromium cil\n", rc=0) if "-lfull" in a else _cp(rc=0)
+
+            with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_elevate.PKEXEC_BIN]]):
+                err_inst = io.StringIO()
+                self.assertEqual(
+                    oc_elevate.main(
+                        [
+                            "semodule-install", "--prog", "./oc-sandbox", "--step", "2/2", "--update",
+                            str(cil),
+                            "/usr/share/udica/templates/base_container.cil",
+                            "/usr/share/udica/templates/net_container.cil",
+                        ],
+                        runner=_cli_runner, stream=err_inst, input_fn=lambda _: "y", search_dirs=(str(d2),),
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    cli_seen[-1][-3:],
+                    [
+                        str(cil),
+                        "/usr/share/udica/templates/base_container.cil",
+                        "/usr/share/udica/templates/net_container.cil",
+                    ],
+                )
+                self.assertIn("Step 2 of 2 needs your password again, because the files have changed: permission for the sandbox browser", err_inst.getvalue())
+                self.assertIn("open a window on your desktop", err_inst.getvalue())
+                self.assertIn("FIDO security key", err_inst.getvalue())
+                self.assertIn("The rule is only for the browser container; the container with the agent does not get it.", err_inst.getvalue())
+                self.assertIn("Changes: SELinux module oc_chromium (priority 400, type oc_chromium.process, container-local dac_override):", err_inst.getvalue())
+
+                out_b = io.BytesIO()
+                self.assertEqual(
+                    oc_elevate.main(
+                        ["semodule-list", "--prog", "./oc-sandbox"],
+                        runner=_cli_runner, stream=io.StringIO(), input_fn=lambda _: "y",
+                        search_dirs=(str(d2),), stdout_buffer=out_b,
+                    ),
+                    0,
+                )
+                self.assertEqual(out_b.getvalue(), b"400 oc_chromium cil\n")
+
+                self.assertEqual(
+                    oc_elevate.main(
+                        ["semodule-remove", "--prog", "./oc-sandbox"],
+                        runner=_cli_runner, stream=io.StringIO(), input_fn=lambda _: "y", search_dirs=(str(d2),),
+                    ),
+                    0,
+                )
+                err_f = io.StringIO()
+                self.assertEqual(
+                    oc_elevate.main(
+                        ["semodule-remove"],
+                        runner=lambda a, **k: _cp(stderr=b"semodule \x1b[31merr\x1b[0m\xc2\x9b!\n", rc=1),
+                        stream=err_f, input_fn=lambda _: "y", search_dirs=(str(d2),),
+                    ),
+                    1,
+                )
+                self.assertIn("semodule \\x1b[31merr\\x1b[0m\\x9b!", err_f.getvalue())
+                self.assertNotIn("\x1b", err_f.getvalue())
+                self.assertNotIn("\x9b", err_f.getvalue())
+
+                # Security P3-1: plain semodule failure whose raw exit code matches any sentinel (10/11/12/13/124)
+                # MUST remap to FAILED_EXIT_CODE (1), and empty stderr on failed skips write cleanly.
+                for colliding_rc in (10, 11, 12, 13, 124):
+                    self.assertEqual(
+                        oc_elevate.main(
+                            ["semodule-remove"],
+                            runner=lambda a, _rc=colliding_rc, **k: _cp(stderr=b"", rc=_rc),
+                            stream=io.StringIO(), input_fn=lambda _: "y", search_dirs=(str(d2),),
+                        ),
+                        oc_elevate.FAILED_EXIT_CODE,
+                        f"raw semodule rc={colliding_rc} must not collide with sentinel exit codes",
+                    )
+
+                # Sentinel outcomes (e.g. pkexec 126/127) preserve their sentinel exit code and do not dump raw stderr.
+                err_sent = io.StringIO()
+                self.assertEqual(
+                    oc_elevate.main(
+                        ["semodule-remove"],
+                        runner=lambda a, **k: _cp(stderr=b"RAW_PKEXEC_SECRET\x1b[31m\n", rc=127),
+                        stream=err_sent, input_fn=lambda _: "y", search_dirs=(str(d2),),
+                    ),
+                    oc_elevate.AUTH_FAILED_EXIT_CODE,
+                )
+                self.assertNotIn("RAW_PKEXEC_SECRET", err_sent.getvalue())
+
+                # User declining the CLI confirmation returns DECLINED_EXIT_CODE (10) without invoking semodule.
+                err_decl = io.StringIO()
+                self.assertEqual(
+                    oc_elevate.main(
+                        ["semodule-install", "--prog", "./oc-sandbox", str(cil)],
+                        runner=lambda a, **k: self.fail("must not run semodule when declined"),
+                        stream=err_decl, input_fn=lambda _: "n", search_dirs=(str(d2),),
+                    ),
+                    oc_elevate.DECLINED_EXIT_CODE,
+                )
+                self.assertIn("Your password is needed: permission for the sandbox browser", err_decl.getvalue())
+
+                # Direct _run_semodule_cli default sys.stdout.buffer / sys.stderr fallback
+                fake_out, fake_err2 = io.BytesIO(), io.StringIO()
+                with mock.patch.object(sys, "stdout", mock.Mock(buffer=fake_out)), mock.patch.object(sys, "stderr", fake_err2):
+                    self.assertEqual(
+                        oc_elevate._run_semodule_cli("semodule-list", [], runner=_cli_runner, input_fn=lambda _: "y", search_dirs=(str(d2),)),
+                        0,
+                    )
+                    self.assertEqual(fake_out.getvalue(), b"400 oc_chromium cil\n")
+                    self.assertEqual(
+                        oc_elevate._run_semodule_cli(
+                            "semodule-remove", [], runner=lambda a, **k: _cp(stderr=b"err2\n", rc=1),
+                            input_fn=lambda _: "y", search_dirs=(str(d2),),
+                        ),
+                        1,
+                    )
+                    self.assertIn("err2", fake_err2.getvalue())
+
+        # __main__ entrypoint
+        fake_e = io.StringIO()
+        with mock.patch.object(sys, "argv", ["oc_elevate.py"]), mock.patch.object(sys, "stderr", fake_e):
+            with self.assertRaises(SystemExit) as cm:
+                runpy.run_module("tools.oc_elevate", run_name="__main__")
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_exact_texts_for_all_scenarios_a_through_h(self) -> None:
+        rpaths = oc_dns.RoutePaths()
+        # (a) First start (2 steps: DNS 1 of 2 + SELinux 2 of 2, pkexec window, real instance name)
+        dns_notice = oc_dns._apply_route_notice(
+            rpaths, is_update=False, prog="./oc-sandbox", step=(1, 2), instance="default"
+        )
+        dns_text = oc_elevate.format_notice(dns_notice, graphical=True)
+        self.assertEqual(
+            dns_text,
+            "Step 1 of 2 needs your password: names for your sandboxes\n"
+            "  With this, your browser finds a sandbox by its name, for example default.oc-sandbox.internal.\n"
+            "  Once set up, this question comes back only when these files change.\n"
+            "  It needs administrator rights because it changes the network settings of this computer:\n"
+            "    /etc/NetworkManager/conf.d/50-oc-sandbox-dns.conf\n"
+            "    /usr/local/bin/oc-sandbox-dns-route\n"
+            "    /etc/systemd/system/oc-sandbox-dns-route.service\n"
+            "  A password window of your system opens next. It can be hidden behind other windows and closes after 2 minutes.\n"
+            "  Without it, everything else works. You then use http://127.0.0.1:<port>. If you say no, later starts do not ask again; set it up later with: ./oc-sandbox dns setup\n",
+        )
+        # Named instance substitutes its real hostname, and invalid instance falls back safely to default.
+        work_text = oc_elevate.format_notice(
+            oc_dns._apply_route_notice(rpaths, is_update=False, prog="./oc-sandbox", instance="work"), graphical=True
+        )
+        self.assertIn("Your password is needed: names for your sandboxes\n", work_text)
+        self.assertIn("for example work.oc-sandbox.internal.", work_text)
+        self.assertEqual(oc_dns._sanitize_instance("BAD\nNAME"), "default")
+
+        sel_notice = oc_elevate._semodule_install_notice(
+            (
+                "/state/policy/oc_chromium.cil",
+                "/usr/share/udica/templates/base_container.cil",
+                "/usr/share/udica/templates/net_container.cil",
+            ),
+            prog="./oc-sandbox",
+            is_update=False,
+            step=(2, 2),
+        )
+        sel_text = oc_elevate.format_notice(sel_notice, graphical=True)
+        self.assertEqual(
+            sel_text,
+            "Step 2 of 2 needs your password: permission for the sandbox browser\n"
+            "  The browser runs in its own container and needs to open a window on your desktop.\n"
+            "  SELinux, the access control of this computer, blocks that until a rule allows it.\n"
+            "  The rule is only for the browser container; the container with the agent does not get it.\n"
+            "  It also allows the browser container to use a plugged-in FIDO security key when you pass one.\n"
+            "  Once allowed, this question comes back only when the rule changes.\n"
+            "  Changes: SELinux module oc_chromium (priority 400, type oc_chromium.process, container-local dac_override):\n"
+            "    /state/policy/oc_chromium.cil\n"
+            "    /usr/share/udica/templates/base_container.cil\n"
+            "    /usr/share/udica/templates/net_container.cil\n"
+            "  A password window of your system opens next. It can be hidden behind other windows and closes after 2 minutes.\n"
+            "  If you say no, this launch stops here and nothing is changed. Start again with ./oc-sandbox to be asked again.\n",
+        )
+
+        # (b) Second start / update text says "again, because the files have changed"
+        upd_text = oc_elevate.format_notice(
+            oc_dns._apply_route_notice(rpaths, is_update=True, prog="./oc-sandbox", instance="work"), graphical=False
+        )
+        self.assertIn("Your password is needed again, because the files have changed: names for your sandboxes", upd_text)
+        self.assertIn("for example work.oc-sandbox.internal.", upd_text)
+        self.assertIn("Your administrator password will be asked here in this terminal (closes after 2 minutes).", upd_text)
+
+        # (c)/(d)/(e)/(f)/(h) runtime outcomes & exact prompt/waiting/no-tty/eof texts
+        self.assertEqual(oc_elevate._WINDOW_PROMPT_TEXT, "Open the password window now? [Y/n] ")
+        self.assertEqual(oc_elevate._WINDOW_WAITING_TEXT, "Waiting for the password window (up to 2 minutes)...")
+        self.assertEqual(oc_elevate._TERMINAL_PROMPT_TEXT, "Continue to the password prompt now? [Y/n] ")
+        self.assertEqual(oc_elevate._NO_TTY_TEXT, "No interactive terminal is available to confirm this administrator step; skipping.")
+        self.assertEqual(oc_elevate._EOF_TEXT, "Input ended before this administrator step was confirmed; skipping.")
+        self.assertEqual(oc_elevate.NO_AGENT_EXIT_CODE, 12)
+        self.assertEqual(oc_elevate.AUTH_FAILED_EXIT_CODE, 13)
+
+    def test_every_elevated_call_prints_explanation_before_spawning_and_repo_static_audit(self) -> None:
+        import ast
+        import re
+
+        repo_root = Path(__file__).resolve().parent.parent
+        # 1. Runtime audit: every elevated operation (DNS apply/reactivate/teardown + SELinux install/list/remove)
+        #    MUST write its explanation to stderr BEFORE runner is invoked!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sem = root / "semodule"
+            sem.write_text("#!/bin/sh\n", encoding="utf-8")
+            sem.chmod(0o755)
+            cil = root / "oc_chromium.cil"
+            cil.write_text("(block oc_chromium)\n", encoding="utf-8")
+
+            for subcmd_args in (
+                ["semodule-install", str(cil)],
+                ["semodule-list"],
+                ["semodule-remove"],
+            ):
+                stream = io.StringIO()
+                seen_before_spawn: list[str] = []
+
+                def _audit_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                    del argv, kwargs
+                    seen_before_spawn.append(stream.getvalue())
+                    return _cp(rc=0)
+
+                with mock.patch.object(oc_elevate, "select_elevators", return_value=[[oc_elevate.PKEXEC_BIN]]):
+                    rc = oc_elevate.main(
+                        subcmd_args, runner=_audit_runner, stream=stream, input_fn=lambda _: "y", search_dirs=(str(root),)
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(seen_before_spawn), 1)
+                self.assertIn("Your password is needed", seen_before_spawn[0])
+                self.assertTrue(
+                    "It needs administrator rights" in seen_before_spawn[0]
+                    or "Changes: SELinux module oc_chromium" in seen_before_spawn[0]
+                )
+
+            # Same runtime check for oc_dns._run_elevated_python (apply + teardown) and _run_elevated_cmd (reactivate)
+            for action in ("apply", "teardown"):
+                stream = io.StringIO()
+                seen_dns: list[str] = []
+                oc_dns._run_elevated_python(
+                    action,
+                    {"removals": [{"path": "/etc/systemd/system/oc-sandbox-dns-route.service"}]},
+                    runner=lambda a, **k: (seen_dns.append(stream.getvalue()) or _cp(rc=0)),  # type: ignore[func-returns-value]
+                    elevator=[oc_dns.PKEXEC_BIN],
+                    input_fn=lambda _: "y",
+                    stream=stream,
+                )
+                self.assertEqual(len(seen_dns), 1)
+                self.assertIn("Your password is needed", seen_dns[0])
+
+        # 2. Static audit on oc-sandbox: zero direct pkexec/sudo calls and zero unmediated semodule modifications
+        #    (explicitly covering pk4w lines 2478, 2491, 3180-3181)
+        script = (repo_root / "oc-sandbox").read_text(encoding="utf-8")
+        for lineno, raw_line in enumerate(script.splitlines(), 1):
+            code = raw_line.split("#", 1)[0]
+            if not code.strip() or "sudo ausearch" in code:
+                continue
+            self.assertNotRegex(
+                code,
+                r"(^|[^A-Za-z0-9_])(/usr/bin/)?(pkexec|sudo)\b",
+                f"oc-sandbox:{lineno} must not invoke pkexec/sudo directly: {raw_line.strip()}",
+            )
+            if re.search(r"(?<![A-Za-z0-9_-])semodule(?![A-Za-z0-9_-])", code):
+                self.assertIn(
+                    "semodule -lfull",
+                    code,
+                    f"oc-sandbox:{lineno} must route semodule through oc_elevate_run: {raw_line.strip()}",
+                )
+
+        # 3. Static AST audit across all production .py files outside tools/oc_elevate.py
+        skip_dirs = {"tests", "docs", ".git", "__pycache__"}
+        allowed_files = {(repo_root / "tools" / "oc_elevate.py").resolve()}
+        elev_tokens = ("pkexec", "sudo", "/usr/bin/pkexec", "/usr/bin/sudo", "semodule")
+        offenders: list[str] = []
+        for py_path in sorted(repo_root.rglob("*.py")):
+            if any(part in skip_dirs for part in py_path.parts):
+                continue
+            if py_path.resolve() in allowed_files:
+                continue
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            forbidden_nodes: set[int] = set()
+            if py_path.relative_to(repo_root) == Path("tools/dashboard/box.py"):
+                for stmt in tree.body:
+                    if (
+                        isinstance(stmt, ast.Assign)
+                        and len(stmt.targets) == 1
+                        and isinstance(stmt.targets[0], ast.Name)
+                        and stmt.targets[0].id == "_FORBIDDEN_PROGRAMS"
+                    ):
+                        forbidden_nodes.update(id(n) for n in ast.walk(stmt.value))
+            for node in ast.walk(tree):
+                if id(node) in forbidden_nodes:
+                    continue
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.strip() in elev_tokens:
+                    offenders.append(f"{py_path.relative_to(repo_root)}:{node.lineno}: {node.value!r}")
+        self.assertEqual(offenders, [], f"Direct elevation binaries outside tools/oc_elevate.py: {offenders}")
 
 
 if __name__ == "__main__":

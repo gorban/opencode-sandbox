@@ -65,12 +65,13 @@ RESERVED_NAMES=" agent chromium chrome postgres pg dind home openai-relay openai
 
 usage() {
   cat <<EOF
-Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n] [-p] [-D] [-K] [-P HOST:POD]... [-C DIR] [-W REPO[:BRANCH]]
+Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n] [-v|--verbose] [-p] [-D] [-K] [-P HOST:POD]... [-C DIR] [-W REPO[:BRANCH]]
        ${0##*/} --remote[=NAME] [--provider KIND[/LABEL]] [-i NAME] [--push-workspace SUBDIR] [-C DIR]   (not yet verified)
        ${0##*/} --remote[=NAME] --build-images [--rebuild] [-y]   (not yet verified)
        ${0##*/} --remote[=NAME] --preflight | -l | [-i NAME] -x | -i NAME -d [--purge-workspace]   (not yet verified)
        ${0##*/} --remote[=NAME] [-i NAME] pull-patch | pull-files --dest NEW_DIR [--compress]   (not yet verified)
        ${0##*/} [-i NAME] -x | -l | -k | [-i NAME] -d [-a] [-y] | -h
+       ${0##*/} dns setup
        ${0##*/} openai {connect LABEL [--no-browser]|select LABEL|status|verify|recover-hold LABEL|disconnect [LABEL]}
        ${0##*/} google {connect LABEL|refresh LABEL|status|recover-hold LABEL|disconnect LABEL [--local-only]|cleanup [--local-only]}
        ${0##*/} claude {connect LABEL --install-root PATH|attest-billing LABEL [--ttl-days N]|status|recover-hold LABEL|disconnect LABEL}
@@ -125,16 +126,20 @@ Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n]
   -D          Also run a docker-in-docker sidecar (rootless Podman) in the pod; the agent gets
               'docker' / 'docker compose' (DOCKER_HOST). Weaker isolation than the agent: see README.md.
   -n          Setup only: do not launch OpenCode.
+  -v, --verbose
+              Show full container image build output in the terminal (always recorded in $STATE/logs).
   -r          Rebuild images from latest bases and recreate the pod.
   -x          Open a zsh shell inside that instance's running OpenCode container.
   -l          List instances, including recorded worktree repository and branch.
   -k          List detected FIDO/U2F security keys (what would be passed to Chromium) and exit.
   -K          Do not pass any security key to Chromium on this run.
-  -d          Delete: without -i, remove ALL instance pods and the host bridge; with -i, only that
-              instance's pod. Keeps images, volumes and everything in $SB.
-  -d -a       Also delete volumes (Chromium profile, Postgres data, docker storage; without -i also
-              the OpenCode login, images, build files, SELinux module and $SB/.bridge).
+  -d          Stop and remove pod(s): with -i, only that instance's pod; without -i, ALL instance pods
+              and the host bridge. Keeps browser profile, conversations, volumes, images, and everything in $SB.
+  -d -a       Also delete browser profile, conversations, and volumes (Chromium profile, Postgres data,
+              docker storage, provider home; without -i also OpenCode login, images, build files, SELinux
+              module and $SB/.bridge). Files in $SB are never touched.
   -y          Skip the confirmation prompt for -d -a.
+  dns setup   Configure, update, or reactivate the host split-DNS route for .oc-sandbox.internal names.
   -h          This help.
 
 Never touched: your files in $SB (including worktrees).
@@ -336,6 +341,12 @@ if [[ ${1:-} == orchestrate ]]; then
   exec /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
     /usr/bin/python3 -IB "$orchestrator_helper" "$orchestrator_host" "$@"
 fi
+DNS_SETUP=0
+if [[ ${1:-} == dns ]]; then
+  (( $# == 2 )) && [[ $2 == setup ]] || die "usage: oc-sandbox dns setup"
+  DNS_SETUP=1
+  shift 2
+fi
 trusted_dir() {  # VAR path: set VAR to the checked physical path, or die
   local r
   r=$(trusted_path "$2") || die "refusing to use $2: the path leads into the sandbox directory $SB, which the agent controls (check XDG_DATA_HOME / XDG_CONFIG_HOME and symlinks)"
@@ -412,12 +423,21 @@ try:
     if os.path.lexists(dns_dir):
         directory(dns_dir, True)
         leaf(os.path.join(dns_dir, "route-installed.json"), private=True)
+        leaf(os.path.join(dns_dir, "route-declined.json"), private=True)
         leaf(os.path.join(dns_dir, "user-units.json"), private=True)
         pending_dir = os.path.join(dns_dir, "pending-backup")
         if os.path.lexists(pending_dir):
             directory(pending_dir, True)
             for entry in os.listdir(pending_dir):
                 leaf(os.path.join(pending_dir, entry), private=True)
+    logs_dir = os.path.join(state, "logs")
+    if os.path.lexists(logs_dir):
+        directory(logs_dir, True)
+        lst = os.lstat(logs_dir)
+        if stat.S_IMODE(lst.st_mode) & 0o077:
+            raise ValueError("logs directory is not private (0700): " + logs_dir)
+        for entry in os.listdir(logs_dir):
+            leaf(os.path.join(logs_dir, entry), private=True)
 except (OSError, ValueError) as exc:
     print("unsafe host state: " + str(exc), file=sys.stderr); sys.exit(2)
 PYCODE
@@ -433,7 +453,7 @@ atomic_host_file() {  # destination, mode; contents on stdin
 }
 
 # ---- option parsing ---------------------------------------------------------
-DELETE=0 ALL=0 REBUILD=0 NOLAUNCH=0 YES=0 LISTKEYS=0 NOKEY=0 EXEC=0 PG=0 DIND=0 LIST=0
+DELETE=0 ALL=0 REBUILD=0 NOLAUNCH=0 YES=0 LISTKEYS=0 NOKEY=0 EXEC=0 PG=0 DIND=0 LIST=0 VERBOSE=0
 INST="" INST_SET=0 CWD_ARG="" WT_ARG="" PORT_ARGS=() PROVIDER="" PROVIDER_SET=0
 CLI_UI_MODE="default" UI_MODE_SET=0
 REMOTE=0 REMOTE_NAME="" PURGE_WORKSPACE=0 REMOTE_PREFLIGHT=0 REMOTE_BUILD_IMAGES=0 REMOTE_REBUILD=0
@@ -499,6 +519,10 @@ while (( $# )); do
       ;;
     --compress)
       PULL_COMPRESS=1
+      shift
+      ;;
+    --verbose)
+      VERBOSE=1
       shift
       ;;
     --mini)
@@ -568,11 +592,11 @@ raise SystemExit(0 if is_live_route_open() else 3)
   esac
 fi
 set -- ${GETOPTS_ARGS[@]+"${GETOPTS_ARGS[@]}"}
-while getopts ":hdarnykKxplDi:P:C:W:" o; do
+while getopts ":hdarnykKxplDvi:P:C:W:" o; do
   case $o in
     h) usage; exit 0 ;;
     d) DELETE=1 ;; a) ALL=1 ;; r) REBUILD=1 ;; n) NOLAUNCH=1 ;; y) YES=1 ;;
-    k) LISTKEYS=1 ;; K) NOKEY=1 ;; x) EXEC=1 ;; p) PG=1 ;; D) DIND=1 ;; l) LIST=1 ;;
+    k) LISTKEYS=1 ;; K) NOKEY=1 ;; x) EXEC=1 ;; p) PG=1 ;; D) DIND=1 ;; l) LIST=1 ;; v) VERBOSE=1 ;;
     i) INST=$OPTARG INST_SET=1 ;; P) PORT_ARGS+=("$OPTARG") ;; C) CWD_ARG=$OPTARG ;; W) WT_ARG=$OPTARG ;;
     :) die "-$OPTARG needs a value" ;;
     *) usage >&2; exit 2 ;;
@@ -628,6 +652,7 @@ if (( REMOTE )); then
   (( !UI_MODE_SET )) || die "--remote does not support --mini or --no-mini"
   (( !NOLAUNCH && !LISTKEYS && !NOKEY && !REBUILD )) ||
     die "--remote does not support -n, -k, -K or -r"
+  (( !VERBOSE )) || die "--remote does not support -v or --verbose"
   if (( YES && !REMOTE_BUILD_IMAGES )); then
     die "--remote only supports -y with --build-images"
   fi
@@ -942,17 +967,56 @@ oc_net_run() {
 }
 
 oc_dns_helper() {
-  trusted_file "$SCRIPT_DIR/tools/oc_dns.py"
+  local helper
+  helper=$(trusted_file "$SCRIPT_DIR/tools/oc_dns.py") || return 1
+  verify_openai_helper "$helper"
+  printf '%s\n' "$helper"
 }
 
 oc_dns_route_helper() {
-  trusted_file "$SCRIPT_DIR/tools/oc_dns_route.py"
+  local helper
+  helper=$(trusted_file "$SCRIPT_DIR/tools/oc_dns_route.py") || return 1
+  verify_openai_helper "$helper"
+  printf '%s\n' "$helper"
+}
+
+oc_elevate_helper() {
+  local helper
+  helper=$(trusted_file "$SCRIPT_DIR/tools/oc_elevate.py") || return 1
+  verify_openai_helper "$helper"
+  printf '%s\n' "$helper"
 }
 
 oc_dns_run() {
   local helper
   helper=$(oc_dns_helper) || die "missing or unsafe tools/oc_dns.py"
   host_python "$helper" "$@"
+}
+
+oc_elevate_run() {
+  local helper
+  helper=$(oc_elevate_helper) || die "missing or unsafe tools/oc_elevate.py"
+  host_python "$helper" "$@"
+}
+
+# shellcheck disable=SC2120
+format_invoked_prog() {
+  local prog=${1:-$0}
+  local LC_ALL=C
+  # Reject empty, leading hyphen, ASCII C0/DEL control bytes, or UTF-8 C1 (U+0080..U+009F = C2 80..9F).
+  if [[ -z $prog || $prog == -* || $prog == *[[:cntrl:]]* || $prog == *$'\xc2'[$'\x80'-$'\x9f']* ]]; then
+    printf '%s' "oc-sandbox"
+  elif [[ $prog =~ ^[A-Za-z0-9._/@:+][A-Za-z0-9._/@:+-]*$ ]]; then
+    printf '%s' "$prog"
+  else
+    printf '%q' "$prog"
+  fi
+}
+
+print_still_running_notice() {
+  pod_exists 2>/dev/null || return 0
+  printf "The browser and services of '%s' are still running. To stop them: %s -i %s -d\nThis keeps your browser profile, conversations and files.\n" \
+    "$ILABEL" "$(format_invoked_prog)" "$ILABEL"
 }
 
 acquire_addr_lock() {
@@ -1108,12 +1172,21 @@ profile["syscalls"] = kept
 sys.stdout.write(json.dumps(profile, sort_keys=True, separators=(",", ":")))'
 SECCOMP_CHECK_PY='import hashlib, os, stat, sys
 path, digest = sys.argv[1:]
-fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+except FileNotFoundError:
+    sys.exit(3)
+except OSError:
+    print("unsafe seccomp profile: " + path, file=sys.stderr)
+    sys.exit(1)
 with os.fdopen(fd, "rb") as source:
     st = os.fstat(source.fileno())
-    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1
-            or st.st_mode & 0o022 or hashlib.sha256(source.read()).hexdigest() != digest):
-        raise SystemExit("unsafe seccomp profile: " + path)'
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+            or st.st_nlink != 1 or st.st_mode & 0o022):
+        print("unsafe seccomp profile: " + path, file=sys.stderr)
+        sys.exit(1)
+    if hashlib.sha256(source.read()).hexdigest() != digest:
+        sys.exit(4)'
 SECCOMP_WRITE_PY='import os, sys, tempfile
 target = sys.argv[1]
 data = sys.stdin.buffer.read()
@@ -1155,7 +1228,9 @@ ensure_seccomp() {
     SECCOMP="$state/seccomp-${digest:0:32}.json" SECCOMP_DIGEST=$digest HARDENING="seccomp-${digest:0:32}-core0"
   fi
   # Checked on every start; a missing, changed or unsafe file is replaced and checked again.
-  host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" 2>/dev/null && return 0
+  local check_rc=0
+  host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" || check_rc=$?
+  (( check_rc == 0 )) && return 0
   printf '%s' "$SECCOMP_BODY" | host_python -c "$SECCOMP_WRITE_PY" "$SECCOMP" \
     && host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" \
     || { echo "could not store a checked seccomp profile at $SECCOMP" >&2; return 1; }
@@ -2456,11 +2531,11 @@ disarm_bridge() {
   stop_bridge || die "could not quiesce the installed host bridge"
   if [[ -f $UNITS/oc-bridge.path || $legacy == $'LoadState=loaded\n'* ]]; then
     require_empty_bridge_stage
-    sc disable oc-bridge.path >/dev/null || die "could not disable the legacy host bridge"
+    sc disable --quiet oc-bridge.path >/dev/null || die "could not disable the legacy host bridge"
   fi
   if [[ -f $UNITS/oc-bridge.timer || -L $UNITS/default.target.wants/oc-bridge.timer ||
         $timer == $'LoadState=loaded\n'* ]]; then
-    sc disable oc-bridge.timer >/dev/null || die "could not disarm the host bridge timer"
+    sc disable --quiet oc-bridge.timer >/dev/null || die "could not disarm the host bridge timer"
   fi
   verify_bridge_disarmed oc-bridge.timer && verify_bridge_disarmed oc-bridge.path &&
     bridge_unit_state oc-bridge.service disarmed >/dev/null ||
@@ -2469,14 +2544,20 @@ disarm_bridge() {
 # The module is installed by semodule at its default priority (400). A lower-priority
 # module with the same name belongs to someone else and must not be removed.
 remove_chromium_policy() {
-  local modules admin="" priority name rest present=0
-  if ! modules=$("${H[@]}" semodule -lfull 2>/dev/null); then
+  local modules priority name rest present=0 rc=0 prog
+  prog=$(format_invoked_prog)
+  if ! modules=$("${H[@]}" sh -c 'semodule -lfull 2>/dev/null'); then
     # Some hosts allow unprivileged listing; on others the module store is private.
-    # Choose the escalation method once: a failed authorization or semodule call is
-    # an error, not evidence that a different authenticator should be tried.
-    if "${H[@]}" sh -c 'command -v pkexec >/dev/null 2>&1'; then admin=pkexec; else admin=sudo; fi
-    if ! modules=$("${H[@]}" "$admin" semodule -lfull); then
-      echo "error: could not list SELinux modules; oc_chromium may still be installed" >&2
+    modules=$(oc_elevate_run semodule-list --prog "$prog") || rc=$?
+    if (( rc != 0 )); then
+      case $rc in
+        10) echo "error: could not list SELinux modules (declined); oc_chromium may still be installed" >&2 ;;
+        11) echo "error: could not list SELinux modules (no interactive terminal); oc_chromium may still be installed" >&2 ;;
+        12) echo "error: could not list SELinux modules (no authentication agent running); oc_chromium may still be installed" >&2 ;;
+        13) echo "error: could not list SELinux modules (authentication failed or not authorized); oc_chromium may still be installed" >&2 ;;
+        124) echo "error: could not list SELinux modules (password prompt timed out); oc_chromium may still be installed" >&2 ;;
+        *) echo "error: could not list SELinux modules; oc_chromium may still be installed" >&2 ;;
+      esac
       return 1
     fi
   fi
@@ -2484,21 +2565,66 @@ remove_chromium_policy() {
     if [[ $priority == 400 && $name == oc_chromium ]]; then present=1; break; fi
   done <<<"$modules"
   (( present )) || return 0
-  if [[ -z $admin ]]; then
-    if "${H[@]}" sh -c 'command -v pkexec >/dev/null 2>&1'; then admin=pkexec; else admin=sudo; fi
-  fi
-  log "Removing SELinux module oc_chromium at priority 400 (asks for your admin password)"
-  if ! "${H[@]}" "$admin" semodule -X 400 -r oc_chromium; then
-    echo "error: could not remove SELinux module oc_chromium at priority 400" >&2
+  log "Removing SELinux module oc_chromium at priority 400"
+  oc_elevate_run semodule-remove --prog "$prog" || rc=$?
+  if (( rc != 0 )); then
+    case $rc in
+      10) echo "error: could not remove SELinux module oc_chromium at priority 400 (declined); the browser SELinux rule is still installed" >&2 ;;
+      11) echo "error: could not remove SELinux module oc_chromium at priority 400 (no interactive terminal); the browser SELinux rule is still installed" >&2 ;;
+      12) echo "error: could not remove SELinux module oc_chromium at priority 400 (no authentication agent running); the browser SELinux rule is still installed" >&2 ;;
+      13) echo "error: could not remove SELinux module oc_chromium at priority 400 (authentication failed or not authorized); the browser SELinux rule is still installed" >&2 ;;
+      124) echo "error: could not remove SELinux module oc_chromium at priority 400 (password prompt timed out); the browser SELinux rule is still installed" >&2 ;;
+      *) echo "error: could not remove SELinux module oc_chromium at priority 400" >&2 ;;
+    esac
     return 1
   fi
 }
 remove_dns_route() {
-  if ! oc_dns_run teardown-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" >/dev/null; then
+  if ! oc_dns_run teardown-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" --prog "$(format_invoked_prog)" >/dev/null; then
     echo "error: could not remove split-DNS route or user DNS responder" >&2
     return 1
   fi
 }
+
+if (( DNS_SETUP )); then
+  (umask 077; mkdir -p "$STATE")
+  mkdir -p "$BIN" "$UNITS"
+  acquire_guard setup exclusive
+  dns_src=$(oc_dns_helper) || die "missing or unsafe tools/oc_dns.py"
+  route_src=$(oc_dns_route_helper) || die "missing or unsafe tools/oc_dns_route.py"
+  dns_unit_status=$(oc_dns_run install-user-units --home "$HOME" --sandbox-home "$SB" --script-src "$dns_src" --state-dir "$STATE") \
+    || die "could not install user DNS responder units"
+  sc daemon-reload >/dev/null || die "could not reload the user service manager"
+  sc reset-failed oc-dns.socket oc-dns.service >/dev/null 2>&1 || true
+  sc enable --quiet --now oc-dns.socket >/dev/null || die "could not enable user DNS socket"
+  if [[ $dns_unit_status != unchanged ]] && sc is-active --quiet oc-dns.service 2>/dev/null; then
+    sc restart --quiet oc-dns.service >/dev/null || die "could not restart user DNS service"
+  fi
+  if [[ $DNS_MODE == isolated ]]; then
+    release_setup_lock
+    echo "User DNS responder is ready (host split-DNS route skipped under OC_DNS_MODE=isolated)."
+    exit 0
+  fi
+  route_rc=0
+  prog_name=$(format_invoked_prog)
+  route_status=$(oc_dns_run ensure-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" --helper-src "$route_src" --prog "$prog_name" --force-prompt) || route_rc=$?
+  release_setup_lock
+  if (( route_rc != 0 )); then
+    die "could not configure per-instance host DNS route"
+  fi
+  case $route_status in
+    installed|reactivated) echo "Host DNS route active (for example default.oc-sandbox.internal)." ;;
+    already-active) echo "Host DNS route is already active (for example default.oc-sandbox.internal)." ;;
+    declined) echo "Skipped host DNS route (.oc-sandbox.internal names remain disabled; rerun '$prog_name dns setup' later to enable them)." ;;
+    update-declined) echo "Kept existing host DNS route unchanged (rerun '$prog_name dns setup' later to update it)." ;;
+    timed-out) echo "Host DNS route password prompt timed out; nothing was changed (rerun '$prog_name dns setup' later to configure it)." ;;
+    no-tty) echo "No interactive terminal is available to confirm host DNS setup; nothing was changed (rerun '$prog_name dns setup' in a terminal)." ;;
+    no-agent) echo "No system password window could be shown (no authentication agent is running); nothing was changed. Rerun '$prog_name dns setup' to try again." ;;
+    auth-failed) echo "Administrator sign-in failed (wrong password, this account is not allowed to make system changes, or no password window could be shown); nothing was changed. Rerun '$prog_name dns setup' to try again." ;;
+    *) echo "Host DNS route status: $route_status" ;;
+  esac
+  exit 0
+fi
 
 if (( DELETE )); then
   verify_bridge_stage
@@ -2512,8 +2638,9 @@ if (( DELETE )); then
     log "Removing instance '$ILABEL' (pod $POD)"
     remove_pod "$POD" || die "could not verify that pod '$POD' was removed"
     oc_net_run release-addr "$NET_STATE" "$POD" "$SB" || die "could not release loopback address for pod '$POD'"
+    purged_all=0
     if (( ALL )); then
-      if confirm "Also delete volumes $CHROMEVOL $PGVOL $DINDRUN $DINDVOL $OPENAI_HOMEVOL (Chromium profile, Postgres data, docker storage, provider home)?"; then
+      if confirm "Also delete browser profile, conversations, and volumes ($CHROMEVOL $PGVOL $DINDRUN $DINDVOL $OPENAI_HOMEVOL: Chromium profile, Postgres data, docker storage, provider home)? Files in $SB are kept."; then
         purge_failed=0
         # Remove longer owned names first, so oc-dind-run is removed before oc-dind.
         for v in "$CHROMEVOL" "$PGVOL" "$DINDRUN" "$DINDVOL" "$OPENAI_HOMEVOL"; do
@@ -2524,9 +2651,14 @@ if (( DELETE )); then
         done
         (( purge_failed == 0 )) || die "instance storage cleanup incomplete; worktree selection retained"
         worktree_state drop "$ILABEL" || die "could not clear the worktree selection for '$ILABEL'"
-      else echo "Skipped -a part."; fi
+        purged_all=1
+      else echo "Skipped -a part (browser profile, conversations, and volumes were kept)."; fi
     fi
-    log "Done. $SB/$DEFAULT_CWD (and any other files in $SB) left untouched."
+    if (( purged_all )); then
+      log "Done. Deleted browser profile, conversations, and volumes for '$ILABEL'; $SB/$DEFAULT_CWD (and any other files in $SB) left untouched."
+    else
+      log "Done. Kept browser profile, conversations, and volumes for '$ILABEL' (use -i $ILABEL -d -a to delete them); $SB/$DEFAULT_CWD (and any other files in $SB) left untouched."
+    fi
     exit 0
   fi
   # Global teardown shares the persistent setup lock and must never unlink it.
@@ -2549,8 +2681,8 @@ if (( DELETE )); then
   rm -f -- "$UNITS/oc-bridge.path" "$UNITS/oc-bridge.timer" "$UNITS/oc-bridge.service" "$BIN/oc-bridge"
   sc daemon-reload >/dev/null || die "could not reload the user service manager"
   if (( ALL )); then
-    if ! confirm "Also delete ALL oc-sandbox volumes (OpenCode login, Chromium profiles, Postgres data, docker storage), images and build files?"; then
-      echo "Skipped -a part."; exit 0
+    if ! confirm "Also delete ALL oc-sandbox browser profiles, conversations, and volumes (OpenCode login, Chromium profiles, Postgres data, docker storage), images and build files? Files in $SB are kept."; then
+      echo "Skipped -a part (browser profiles, conversations, and volumes were kept)."; exit 0
     fi
     log "Removing images, volumes, secrets, build files"
     # Only images this script built: drop our tag from them (not other tags you gave them), then
@@ -2565,10 +2697,12 @@ if (( DELETE )); then
     # remain, finish the other steps but keep the state and binding: without the binding, a later
     # run refuses to touch what was left, so the same command could not be retried.
     teardown_status=0
-    purge_global_volumes || teardown_status=1
-    purge_global_secrets || teardown_status=1
-    remove_chromium_policy || teardown_status=1
-    remove_dns_route || teardown_status=1
+    td_removed=("pods" "host bridge" "images")
+    td_left=()
+    if purge_global_volumes; then td_removed+=("volumes"); else teardown_status=1; td_left+=("volumes"); fi
+    if purge_global_secrets; then td_removed+=("secrets"); else teardown_status=1; td_left+=("secrets"); fi
+    if remove_chromium_policy; then td_removed+=("browser SELinux rule"); else teardown_status=1; td_left+=("browser SELinux rule (oc_chromium)"); fi
+    if remove_dns_route; then td_removed+=("host DNS route"); else teardown_status=1; td_left+=("host DNS route"); fi
     # We verified that the pods are gone and stopped the bridge path and service above.
     # GNU rm -r unlinks symlinks instead of traversing their targets.
     if (( teardown_status == 0 )); then
@@ -2578,11 +2712,20 @@ if (( DELETE )); then
       rm -f "$INSTALL_DIR/binding"
     fi
     if (( teardown_status != 0 )); then
-      echo "Cleanup incomplete; state retained at $STATE. Fix the errors above and run the same command again." >&2
+      td_left+=("state at $STATE")
+      td_removed_str=$(printf '%s, ' "${td_removed[@]}"); td_removed_str=${td_removed_str%, }
+      td_left_str=$(printf '%s, ' "${td_left[@]}"); td_left_str=${td_left_str%, }
+      echo "Removed: $td_removed_str." >&2
+      echo "Still present: $td_left_str." >&2
+      echo "Cleanup incomplete; state retained at $STATE. Finish removal with: $(format_invoked_prog) -d -a" >&2
       exit 1
     fi
   fi
-  log "Done. Your files in $SB left untouched."
+  if (( ALL )); then
+    log "Done. Deleted browser profiles, conversations, volumes, images, and build files; your files in $SB left untouched."
+  else
+    log "Done. Kept browser profiles, conversations, volumes, and images (use -d -a to delete them); your files in $SB left untouched."
+  fi
   exit 0
 fi
 
@@ -2662,6 +2805,178 @@ if [[ ! -s $STATE/sb-level ]]; then
 fi
 LEVEL=$(< "$STATE/sb-level")
 [[ $LEVEL =~ ^s0:c[0-9]+,c[0-9]+$ ]] || { echo "corrupt $STATE/sb-level (delete it and rerun)" >&2; exit 1; }
+
+# ---- host services & one-time administrator steps (BEFORE long container builds) ----
+# Running host bridge, host DNS, and the Chromium SELinux rule before image builds ensures
+# any password prompt appears immediately while the user is watching the terminal, never
+# after a multi-minute build.
+host_python -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1 \
+  || echo "warning: the host bridge needs python3 >= 3.11 on the host; 'code'/'bcompare' will do nothing" >&2
+bridge_service_file() {
+  # The separate timer paces the bounded request batches.
+  printf '[Unit]\nDescription=Restricted host bridge for the OpenCode sandbox\nStartLimitIntervalSec=0\n[Service]\nType=oneshot\n'
+  unit_env OC_SB "$sb_real"; unit_env OC_BRIDGE_STAGE "$HOST_BRIDGE_STAGE"
+  unit_env OC_BRIDGE_SELINUX_LEVEL "$LEVEL"
+  unit_env OC_CODE_BIN "$CODE_BIN"; unit_env OC_BCOMPARE_BIN "$BC_BIN"
+  printf 'ExecStart=%%h/.local/bin/oc-bridge\n'
+}
+bridge_timer_file() {
+  cat <<'EOF'
+[Unit]
+Description=Poll the OpenCode sandbox bridge queue
+[Timer]
+OnActiveSec=2s
+OnUnitInactiveSec=2s
+AccuracySec=100ms
+Unit=oc-bridge.service
+[Install]
+WantedBy=default.target
+EOF
+}
+install_bridge() (
+  draft=$(mktemp -d "$BUILD/bridge.XXXXXXXX") || exit 1
+  trap 'rm -f -- "$draft/runner" "$draft/service" "$draft/timer"; rmdir -- "$draft"' EXIT
+  cat "$BRIDGE_SRC" > "$draft/runner" || exit 1
+  bridge_service_file > "$draft/service" || exit 1
+  bridge_timer_file > "$draft/timer" || exit 1
+  disarm_bridge
+  rm -f -- "$UNITS/oc-bridge.path" || exit 1
+  atomic_host_file "$BIN/oc-bridge" 0755 < "$draft/runner" || exit 1
+  atomic_host_file "$UNITS/oc-bridge.service" 0644 < "$draft/service" || exit 1
+  atomic_host_file "$UNITS/oc-bridge.timer" 0644 < "$draft/timer" || exit 1
+  sc daemon-reload >/dev/null || exit 1
+  bridge_unit_state oc-bridge.service replacement >/dev/null || exit 1
+  bridge_unit_state oc-bridge.timer replacement >/dev/null || exit 1
+  verify_bridge_disarmed oc-bridge.timer && verify_bridge_disarmed oc-bridge.path || exit 1
+  sc reset-failed oc-bridge.timer oc-bridge.service >/dev/null 2>&1 || true
+  sc enable --quiet --now oc-bridge.timer >/dev/null
+)
+bridge_before=$(cat "$UNITS/oc-bridge.service" "$UNITS/oc-bridge.timer" 2>/dev/null || true)
+install_bridge || { release_setup_lock; die "could not install the host bridge"; }
+bridge_after=$(cat "$UNITS/oc-bridge.service" "$UNITS/oc-bridge.timer" 2>/dev/null || true)
+services_changed=()
+if [[ $bridge_before != "$bridge_after" ]]; then services_changed+=("host bridge"); fi
+
+# Prepare the Chromium SELinux policy file up front so we can check BOTH elevation needs
+# truthfully before Step 1 (showing "Two steps need your password (1 of 2)" only when both run).
+TPL=/usr/share/udica/templates
+atomic_host_file "$POLDIR/oc_chromium.cil" 0644 <<'POL'
+; SELinux type for the sandboxed Chromium container only (oc_chromium.process).
+(block oc_chromium
+    (blockinherit container)
+    (blockinherit net_container)
+    (allow process process (capability (dac_override)))
+    ; use the host Wayland compositor socket (KWin runs unconfined_t)
+    (allow process unconfined_t (unix_stream_socket (connectto)))
+    (allow process unconfined_t (fd (use)))
+    (allow process user_tmp_t (sock_file (write getattr append open)))
+    ; shared-memory buffers passed over the Wayland socket
+    (allow process user_tmp_t (file (read write open getattr map)))
+    (allow process tmpfs_t (file (open map)))
+    (allow process proc_t (filesystem (associate)))
+    ; FIDO security key (hidraw node passed with --device) + udev database for device enumeration
+    (allow process usb_device_t (chr_file (read write open getattr ioctl)))
+    (allow process udev_var_run_t (dir (search open read getattr)))
+    (allow process udev_var_run_t (file (read open getattr)))
+)
+POL
+pol_hash=$(sha256sum "$POLDIR/oc_chromium.cil" | cut -c1-16)
+need_pol_elev=0
+pol_is_update=0
+if [[ $(cat "$POLDIR/installed" 2>/dev/null || true) != "$pol_hash" ]]; then
+  if ! "${H[@]}" test -f "$TPL/base_container.cil" || ! "${H[@]}" test -f "$TPL/net_container.cil"; then
+    release_setup_lock
+    echo "udica templates missing ($TPL); install the 'udica' package" >&2
+    exit 1
+  fi
+  need_pol_elev=1
+  if [[ -f $POLDIR/installed ]]; then pol_is_update=1; fi
+fi
+
+install_dns() {
+  local dns_src route_src unit_status route_status route_rc=0 need_dns=no prog_name
+  local step_args=()
+  if [[ $DNS_MODE == isolated ]]; then
+    verify_isolated_dns_mode || return 1
+  fi
+  dns_src=$(oc_dns_helper) || return 1
+  route_src=$(oc_dns_route_helper) || return 1
+  unit_status=$(oc_dns_run install-user-units --home "$HOME" --sandbox-home "$SB" --script-src "$dns_src" --state-dir "$STATE") || return 1
+  sc daemon-reload >/dev/null || return 1
+  sc reset-failed oc-dns.socket oc-dns.service >/dev/null 2>&1 || true
+  sc enable --quiet --now oc-dns.socket >/dev/null || return 1
+  if [[ $unit_status != unchanged ]] && sc is-active --quiet oc-dns.service 2>/dev/null; then
+    sc restart --quiet oc-dns.service >/dev/null || return 1
+  fi
+  if [[ $unit_status != unchanged ]]; then services_changed+=("local DNS responder"); fi
+  if (( ${#services_changed[@]} > 0 )); then
+    local svc_list
+    svc_list=$(printf '%s, ' "${services_changed[@]}")
+    svc_list=${svc_list%, }
+    log "Set up background services: $svc_list."
+  fi
+  if [[ $DNS_MODE == isolated ]]; then
+    return 0
+  fi
+  prog_name=$(format_invoked_prog)
+  if (( need_pol_elev )); then
+    need_dns=$(oc_dns_run route-needs-elevation --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" --helper-src "$route_src" --allow-decline 2>/dev/null || echo no)
+    if [[ $need_dns == yes ]]; then
+      step_args=(--step 1/2)
+      ELEV_TWO_STEPS=1
+    fi
+  fi
+  route_status=$(oc_dns_run ensure-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" --helper-src "$route_src" --prog "$prog_name" --instance "${ILABEL:-default}" "${step_args[@]}" --allow-decline) || route_rc=$?
+  if (( route_rc != 0 )); then
+    return 1
+  fi
+  case $route_status in
+    installed|reactivated) log "Host DNS route active." ;;
+    already-active|declined-remembered|update-declined-remembered) ;;
+    declined)
+      echo "Skipped .oc-sandbox.internal names; everything else works (use http://127.0.0.1:<port>). Set them up later with: $prog_name dns setup" ;;
+    update-declined)
+      echo "Kept existing .oc-sandbox.internal DNS settings unchanged (will not ask again until these files change). Update later with: $prog_name dns setup" ;;
+    timed-out)
+      echo "Host DNS password prompt timed out; continuing without .oc-sandbox.internal names (use http://127.0.0.1:<port>). The next start will ask again, or run: $prog_name dns setup" ;;
+    no-tty)
+      echo "No interactive terminal was available to confirm host DNS setup; continuing without .oc-sandbox.internal names (use http://127.0.0.1:<port>). The next interactive start will ask again, or run: $prog_name dns setup" ;;
+    no-agent)
+      echo "No system password window could be shown (no authentication agent is running); nothing was changed. Continuing without .oc-sandbox.internal names (use http://127.0.0.1:<port>). The next start will ask again, or run: $prog_name dns setup" ;;
+    auth-failed)
+      echo "Administrator sign-in failed (wrong password, this account is not allowed to make system changes, or no password window could be shown); nothing was changed. Continuing without .oc-sandbox.internal names (use http://127.0.0.1:<port>). The next start will ask again, or run: $prog_name dns setup" ;;
+  esac
+}
+ELEV_TWO_STEPS=0
+install_dns || { release_setup_lock; die "could not configure per-instance host DNS"; }
+
+if (( need_pol_elev )); then
+  pol_rc=0
+  pol_args=(--prog "$(format_invoked_prog)")
+  if (( pol_is_update )); then pol_args+=(--update); fi
+  if (( ELEV_TWO_STEPS )); then pol_args+=(--step 2/2); fi
+  oc_elevate_run semodule-install "${pol_args[@]}" "$POLDIR/oc_chromium.cil" "$TPL/base_container.cil" "$TPL/net_container.cil" || pol_rc=$?
+  if (( pol_rc == 0 )); then
+    printf '%s\n' "$pol_hash" | atomic_host_file "$POLDIR/installed" 0644
+  else
+    release_setup_lock
+    prog_name=$(format_invoked_prog)
+    if (( pol_rc == 10 )); then
+      echo "SELinux permission for the sandbox browser was declined; nothing was changed. Without it, the sandbox browser cannot start. Start again with $prog_name to be asked again." >&2
+    elif (( pol_rc == 11 )); then
+      echo "No interactive terminal was available to confirm SELinux permission for the sandbox browser; nothing was changed. Start again with $prog_name in a terminal to be asked again." >&2
+    elif (( pol_rc == 12 )); then
+      echo "No system password window could be shown (no authentication agent is running); nothing was changed. Without this SELinux rule, the sandbox browser cannot start, so this launch stops here. Start again with $prog_name to try again." >&2
+    elif (( pol_rc == 13 )); then
+      echo "Administrator sign-in failed (wrong password, this account is not allowed to make system changes, or no password window could be shown); nothing was changed. Without this SELinux rule, the sandbox browser cannot start, so this launch stops here. Start again with $prog_name to try again." >&2
+    elif (( pol_rc == 124 )); then
+      echo "The password prompt for the sandbox browser SELinux rule timed out after 2 minutes; nothing was changed. Start again with $prog_name to be asked again." >&2
+    else
+      echo "Policy install failed; Chromium cannot reach the Wayland socket without it." >&2
+    fi
+    exit 1
+  fi
+fi
 
 # The agent can replace anything inside $SB (e.g. construct/ or .bridge/ with a symlink to a host
 # directory) at any moment, so the host never creates, writes, relabels or runs git on paths in it.
@@ -3003,42 +3318,190 @@ check_image_age() {  # name built_epoch role
   fi
 }
 
-ensure_image() {  # name containerfile hash role(agent|chromium|relay) [extra build args...]
-  local name=$1 file=$2 want=$3 role=$4 cur="" id="" hash="" built_epoch="" new built_at now_epoch
-  shift 4
+BUILD_LOG_FILE=""
+create_build_log() {
+  /usr/bin/python3 -IB - "$STATE/logs" <<'PYCODE'
+import datetime, os, re, secrets, stat, sys
+logs_dir = sys.argv[1]
+uid = os.geteuid()
+os.makedirs(logs_dir, mode=0o700, exist_ok=True)
+dir_fd = os.open(logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(dir_fd)
+    if st.st_uid != uid or (stat.S_IMODE(st.st_mode) & 0o077):
+        raise SystemExit("unsafe build logs directory: " + logs_dir)
+    pattern = re.compile(r"^build-\d{8}T\d{6}Z-[0-9a-f]{8}\.log\Z")
+    existing = []
+    for name in sorted(os.listdir(dir_fd)):
+        if not pattern.fullmatch(name):
+            continue
+        est = os.lstat(name, dir_fd=dir_fd)
+        if stat.S_ISREG(est.st_mode) and est.st_uid == uid and est.st_nlink == 1:
+            existing.append((est.st_mtime_ns, name))
+    existing.sort()
+    for _, old_name in existing[:-4]:
+        try:
+            os.unlink(old_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    name = f"build-{ts}-{secrets.token_hex(4)}.log"
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    os.fchmod(fd, 0o600)
+    os.close(fd)
+    os.fsync(dir_fd)
+    print(os.path.join(logs_dir, name))
+finally:
+    os.close(dir_fd)
+PYCODE
+}
+
+BUILD_TEE_PY='import os, stat, sys
+log_path, verbose_flag, image_name = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
+uid = os.geteuid()
+fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600:
+        raise SystemExit("unsafe build log file: " + log_path)
+    with os.fdopen(fd, "wb") as out:
+        fd = -1
+        out.write(f"=== build {image_name} ===\n".encode("utf-8"))
+        out.flush()
+        while True:
+            chunk = sys.stdin.buffer.read(8192)
+            if not chunk:
+                break
+            out.write(chunk)
+            out.flush()
+            if verbose_flag:
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+finally:
+    if fd >= 0:
+        os.close(fd)'
+
+BUILD_TAIL_PY='import os, stat, sys
+log_path = sys.argv[1]
+uid = os.geteuid()
+fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:
+        raise SystemExit("unsafe build log file: " + log_path)
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        if st.st_size > 262144:
+            fh.seek(st.st_size - 262144)
+        lines = fh.read().decode("utf-8", errors="replace").splitlines()[-40:]
+finally:
+    if fd >= 0:
+        os.close(fd)
+for line in lines:
+    clean = "".join(
+        ch if (ch == "\t" or (ord(ch) >= 32 and not (127 <= ord(ch) <= 159))) else f"\\x{ord(ch):02x}"
+        for ch in line
+    )
+    sys.stderr.write(clean + "\n")
+sys.stderr.flush()'
+
+run_logged_build() {  # image_name step_idx step_total build_cmd...
+  local name=$1 step_idx=$2 step_total=$3 start_s end_s elapsed build_rc=0 tee_rc=0
+  local pipe_rc=()
+  shift 3
+  start_s=$(date +%s)
+  log "Building $name ($step_idx/$step_total)..."
+  set +e
+  pm "$@" 2>&1 | /usr/bin/python3 -IB -c "$BUILD_TEE_PY" "$BUILD_LOG_FILE" "$VERBOSE" "$name"
+  pipe_rc=("${PIPESTATUS[@]}")
+  set -e
+  build_rc=${pipe_rc[0]:-1}
+  tee_rc=${pipe_rc[1]:-1}
+  if (( build_rc == 0 && tee_rc != 0 )); then build_rc=$tee_rc; fi
+  if (( build_rc != 0 )); then
+    echo "error: building container image '$name' failed (exit $build_rc)." >&2
+    if (( ! VERBOSE )); then
+      echo "Last 40 lines of $BUILD_LOG_FILE:" >&2
+      /usr/bin/python3 -IB -c "$BUILD_TAIL_PY" "$BUILD_LOG_FILE" || true
+    fi
+    echo "Full build log: $BUILD_LOG_FILE" >&2
+    return "$build_rc"
+  fi
+  end_s=$(date +%s)
+  elapsed=$(( end_s - start_s ))
+  log "Built $name (${elapsed}s)."
+}
+
+image_needs_build() {  # name want role -> 0 if build needed, 1 if up to date (runs check_image_age)
+  local name=$1 want=$2 role=$3 cur="" id="" hash="" built_epoch=""
   cur=$(pm image inspect --format '{{.Id}} {{index .Labels "oc.hash"}} {{index .Labels "oc.built_epoch"}}' "$name" 2>/dev/null || true)
   read -r id hash built_epoch <<<"$cur" || true
   if (( REBUILD )) || [[ $hash != "$want" ]] || ! owned_image "$id"; then
-    log "Building $name"
-    now_epoch=$(date -u +%s)
-    built_at=$(date -u -d "@$now_epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
-    pm build "${PULL[@]}" "$@" --label "$OWNER_LABEL=$role" --label "oc.hash=$want" \
-       --label "oc.built_epoch=$now_epoch" --label "oc.built_at=$built_at" -t "$name" \
-       -f "$BUILD/$file" "$BUILD"
-    new=$(pm image inspect --format '{{.Id}}' "$name")
-    # The build moved the tag to the new image and left the previous one untagged. prune_images
-    # removes it if this script built it; anything else that had the tag is only untagged, never removed.
-    if [[ -n $id && $id != "$new" ]] && ! owned_image "$id"; then
-      echo "note: image '$name' (${id:0:12}) was not built by this oc-sandbox installation (another tool's" \
-           "image, or from an older version); the build untagged it but kept it. Remove it yourself if you" \
-           "do not need it: podman rmi ${id:0:12}" >&2
-    fi
-    record_image "$new"
-    prune_images   # a previous build still used by a container (e.g. a running agent) stays for later
-  else
-    echo "image $name up to date"
-    check_image_age "$name" "$built_epoch" "$role"
+    return 0
   fi
+  check_image_age "$name" "$built_epoch" "$role"
+  return 1
 }
+
+build_one_image() {  # name containerfile want role step_idx step_total [extra build args...]
+  local name=$1 file=$2 want=$3 role=$4 step_idx=$5 step_total=$6 cur="" id="" new built_at now_epoch
+  shift 6
+  cur=$(pm image inspect --format '{{.Id}}' "$name" 2>/dev/null || true)
+  id=$cur
+  now_epoch=$(date -u +%s)
+  built_at=$(date -u -d "@$now_epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
+  run_logged_build "$name" "$step_idx" "$step_total" \
+    build "${PULL[@]}" "$@" --label "$OWNER_LABEL=$role" --label "oc.hash=$want" \
+      --label "oc.built_epoch=$now_epoch" --label "oc.built_at=$built_at" -t "$name" \
+      -f "$BUILD/$file" "$BUILD"
+  new=$(pm image inspect --format '{{.Id}}' "$name")
+  if [[ -n $id && $id != "$new" ]] && ! owned_image "$id"; then
+    echo "note: image '$name' (${id:0:12}) was not built by this oc-sandbox installation (another tool's" \
+         "image, or from an older version); the build untagged it but kept it. Remove it yourself if you" \
+         "do not need it: podman rmi ${id:0:12}" >&2
+  fi
+  record_image "$new"
+  prune_images
+}
+
 agent_hash=$(cd "$BUILD" && cat Containerfile.agent "$OHMYZSH_RECEIPT" zshrc gitconfig gitignore_global bridge-open opencode-sandbox.json oc-opencode-update.py oc-opencode-run.py | sha256sum | cut -d' ' -f1)
 chrome_hash=$(cd "$BUILD" && sha256sum Containerfile.chromium | cut -d' ' -f1)
-PULL=(); (( REBUILD )) && PULL=(--pull=always)
-ensure_image "$AGENT_IMG"  Containerfile.agent    "$agent_hash"  agent --build-arg "OHMYZSH_DIR=$OHMYZSH_BUILD_DIR" "${agent_build_args[@]}"
-ensure_image "$CHROME_IMG" Containerfile.chromium "$chrome_hash" chromium
+relay_hash=""
 if (( MANAGED_MODE )); then
   emit_template Containerfile.relay "$BUILD/Containerfile.relay" 0644
   relay_hash=$(cd "$BUILD" && sha256sum Containerfile.relay | cut -d' ' -f1)
-  ensure_image "$RELAY_IMG" Containerfile.relay "$relay_hash" relay
+fi
+PULL=(); (( REBUILD )) && PULL=(--pull=always)
+need_agent=0 need_chrome=0 need_relay=0
+build_names=()
+if image_needs_build "$AGENT_IMG" "$agent_hash" agent; then need_agent=1; build_names+=("$AGENT_IMG (sandbox shell and OpenCode)"); fi
+if image_needs_build "$CHROME_IMG" "$chrome_hash" chromium; then need_chrome=1; build_names+=("$CHROME_IMG (sandbox browser)"); fi
+if (( MANAGED_MODE )) && image_needs_build "$RELAY_IMG" "$relay_hash" relay; then need_relay=1; build_names+=("$RELAY_IMG (account session relay)"); fi
+if (( ${#build_names[@]} > 0 )); then
+  BUILD_LOG_FILE=$(create_build_log) || die "could not create private build log in $STATE/logs"
+  build_list=$(printf '%s, ' "${build_names[@]}")
+  build_list=${build_list%, }
+  log "Building ${#build_names[@]} container image(s): $build_list. This happens once per version and can take several minutes; later starts reuse them."
+  if (( VERBOSE )); then
+    echo "Build log: $BUILD_LOG_FILE"
+  else
+    echo "Build log: $BUILD_LOG_FILE (pass -v for live build output)"
+  fi
+  build_step=0
+  build_total=${#build_names[@]}
+  if (( need_agent )); then
+    (( ++build_step ))
+    build_one_image "$AGENT_IMG" Containerfile.agent "$agent_hash" agent "$build_step" "$build_total" \
+      --build-arg "OHMYZSH_DIR=$OHMYZSH_BUILD_DIR" "${agent_build_args[@]}"
+  fi
+  if (( need_chrome )); then
+    (( ++build_step ))
+    build_one_image "$CHROME_IMG" Containerfile.chromium "$chrome_hash" chromium "$build_step" "$build_total"
+  fi
+  if (( need_relay )); then
+    (( ++build_step ))
+    build_one_image "$RELAY_IMG" Containerfile.relay "$relay_hash" relay "$build_step" "$build_total"
+  fi
 fi
 
 ensure_volume() { pm volume exists "$1" 2>/dev/null \
@@ -3077,111 +3540,6 @@ else
       die "OpenCode updater cleanup is uncertain; inspect receipts in $STATE before retrying"
     fi
     echo "warning: OpenCode update failed (offline or digest mismatch); falling back to baked-in image binary" >&2
-  fi
-fi
-
-# ---- host bridge: validated 'code' / 'bcompare' requests from the sandbox ---------
-# oc-bridge.py (next to this script, outside the sandbox) never resolves a path through the
-# agent-writable tree by name and never hands one to VS Code / Beyond Compare: it copies the requested
-# files with descriptor-relative no-follow opens into a host-owned staging directory, opens the copy,
-# and writes saved edits back the same way. See the header of oc-bridge.py. Shared by all instances.
-# The bridge runs under the host's system Python, so check that interpreter.
-host_python -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null \
-  || echo "warning: the host bridge needs python3 >= 3.11 on the host; 'code'/'bcompare' will do nothing" >&2
-bridge_service_file() {
-  # The separate timer paces the bounded request batches.
-  printf '[Unit]\nDescription=Restricted host bridge for the OpenCode sandbox\nStartLimitIntervalSec=0\n[Service]\nType=oneshot\n'
-  unit_env OC_SB "$sb_real"; unit_env OC_BRIDGE_STAGE "$HOST_BRIDGE_STAGE"
-  unit_env OC_BRIDGE_SELINUX_LEVEL "$LEVEL"
-  unit_env OC_CODE_BIN "$CODE_BIN"; unit_env OC_BCOMPARE_BIN "$BC_BIN"
-  printf 'ExecStart=%%h/.local/bin/oc-bridge\n'
-}
-bridge_timer_file() {
-  cat <<'EOF'
-[Unit]
-Description=Poll the OpenCode sandbox bridge queue
-[Timer]
-OnActiveSec=2s
-OnUnitInactiveSec=2s
-AccuracySec=100ms
-Unit=oc-bridge.service
-[Install]
-WantedBy=default.target
-EOF
-}
-install_bridge() (
-  draft=$(mktemp -d "$BUILD/bridge.XXXXXXXX") || exit 1
-  trap 'rm -f -- "$draft/runner" "$draft/service" "$draft/timer"; rmdir -- "$draft"' EXIT
-  cat "$BRIDGE_SRC" > "$draft/runner" || exit 1
-  bridge_service_file > "$draft/service" || exit 1
-  bridge_timer_file > "$draft/timer" || exit 1
-  disarm_bridge
-  rm -f -- "$UNITS/oc-bridge.path" || exit 1
-  atomic_host_file "$BIN/oc-bridge" 0755 < "$draft/runner" || exit 1
-  atomic_host_file "$UNITS/oc-bridge.service" 0644 < "$draft/service" || exit 1
-  atomic_host_file "$UNITS/oc-bridge.timer" 0644 < "$draft/timer" || exit 1
-  sc daemon-reload || exit 1
-  bridge_unit_state oc-bridge.service replacement >/dev/null || exit 1
-  bridge_unit_state oc-bridge.timer replacement >/dev/null || exit 1
-  verify_bridge_disarmed oc-bridge.timer && verify_bridge_disarmed oc-bridge.path || exit 1
-  sc reset-failed oc-bridge.timer oc-bridge.service >/dev/null 2>&1 || true
-  sc enable --now oc-bridge.timer >/dev/null
-)
-install_bridge || die "could not install the host bridge"
-
-install_dns() {
-  local dns_src route_src unit_status
-  if [[ $DNS_MODE == isolated ]]; then
-    verify_isolated_dns_mode || return 1
-  fi
-  dns_src=$(oc_dns_helper) || return 1
-  route_src=$(oc_dns_route_helper) || return 1
-  unit_status=$(oc_dns_run install-user-units --home "$HOME" --sandbox-home "$SB" --script-src "$dns_src" --state-dir "$STATE") || return 1
-  sc daemon-reload >/dev/null || return 1
-  sc reset-failed oc-dns.socket oc-dns.service >/dev/null 2>&1 || true
-  sc enable --now oc-dns.socket >/dev/null || return 1
-  if [[ $unit_status != unchanged ]] && sc is-active --quiet oc-dns.service 2>/dev/null; then
-    sc restart oc-dns.service >/dev/null || return 1
-  fi
-  if [[ $DNS_MODE == isolated ]]; then
-    return 0
-  fi
-  oc_dns_run ensure-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" --helper-src "$route_src" >/dev/null || return 1
-}
-install_dns || die "could not configure per-instance host DNS"
-
-# ---- SELinux policy: dedicated type so ONLY the Chromium containers may use the Wayland socket ----
-TPL=/usr/share/udica/templates
-atomic_host_file "$POLDIR/oc_chromium.cil" 0644 <<'POL'
-; SELinux type for the sandboxed Chromium container only (oc_chromium.process).
-(block oc_chromium
-    (blockinherit container)
-    (blockinherit net_container)
-    (allow process process (capability (dac_override)))
-    ; use the host Wayland compositor socket (KWin runs unconfined_t)
-    (allow process unconfined_t (unix_stream_socket (connectto)))
-    (allow process unconfined_t (fd (use)))
-    (allow process user_tmp_t (sock_file (write getattr append open)))
-    ; shared-memory buffers passed over the Wayland socket
-    (allow process user_tmp_t (file (read write open getattr map)))
-    (allow process tmpfs_t (file (open map)))
-    (allow process proc_t (filesystem (associate)))
-    ; FIDO security key (hidraw node passed with --device) + udev database for device enumeration
-    (allow process usb_device_t (chr_file (read write open getattr ioctl)))
-    (allow process udev_var_run_t (dir (search open read getattr)))
-    (allow process udev_var_run_t (file (read open getattr)))
-)
-POL
-pol_hash=$(sha256sum "$POLDIR/oc_chromium.cil" | cut -c1-16)
-if [[ $(cat "$POLDIR/installed" 2>/dev/null || true) != "$pol_hash" ]]; then
-  log "Installing SELinux policy module oc_chromium (asks for your admin password)"
-  "${H[@]}" test -f "$TPL/base_container.cil" \
-    || { echo "udica templates missing ($TPL); install the 'udica' package" >&2; exit 1; }
-  if "${H[@]}" pkexec semodule -i "$POLDIR/oc_chromium.cil" "$TPL/base_container.cil" "$TPL/net_container.cil" \
-     || "${H[@]}" sudo semodule -i "$POLDIR/oc_chromium.cil" "$TPL/base_container.cil" "$TPL/net_container.cil"; then
-    printf '%s\n' "$pol_hash" | atomic_host_file "$POLDIR/installed" 0644
-  else
-    echo "Policy install failed; Chromium cannot reach the Wayland socket without it." >&2; exit 1
   fi
 fi
 
@@ -3841,6 +4199,7 @@ print(json.dumps({"spec": dict(zip(keys, sys.argv[4:], strict=True)), "pod_id": 
   managed_status=0
   wait "$MANAGED_PID" || managed_status=$?
   MANAGED_PID=
+  print_still_running_notice
   exit "$managed_status"
 fi
 if any_relay_running "$POD"; then
@@ -3886,4 +4245,10 @@ agent_id=$(pm create -it --rm --name "$AGENT" --pod "$POD" --label oc.sandbox=1 
 [[ $agent_id =~ ^[0-9a-f]{64}$ ]] || die "Podman did not return a complete agent container ID"
 release_launch_guards
 log "Launching OpenCode (instance '$ILABEL') in /sandbox/$CWD"
-exec "${H[@]}" env CONTAINERS_CONF_OVERRIDE="$POD_PASTA_CONF" podman start -ai "$agent_id"
+agent_status=0
+set +e
+"${H[@]}" env CONTAINERS_CONF_OVERRIDE="$POD_PASTA_CONF" podman start -ai "$agent_id"
+agent_status=$?
+set -e
+print_still_running_notice
+exit "$agent_status"

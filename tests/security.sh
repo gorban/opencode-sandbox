@@ -1752,14 +1752,49 @@ if cmd == "ensure-route" and os.environ.get("STUB_DNS_ENSURE_FAIL") == "1":
     raise SystemExit(1)
 if cmd == "teardown-route" and os.environ.get("STUB_DNS_TEARDOWN_FAIL") == "1":
     raise SystemExit(1)
-if cmd == "ensure-route":
-    print("already-active")
+if cmd == "route-needs-elevation":
+    print(os.environ.get("STUB_DNS_NEEDS_ELEV", "no"))
+elif cmd == "ensure-route":
+    print(os.environ.get("STUB_DNS_ENSURE_RESULT", "already-active"))
 elif cmd == "teardown-route":
     print("removed")
 PYEOF
   chmod 0644 "$dst_tools/oc_dns.py"
   printf '# stub route helper\n' > "$dst_tools/oc_dns_route.py"
   chmod 0644 "$dst_tools/oc_dns_route.py"
+  cat > "$dst_tools/oc_elevate.py" <<PYEOF
+import os, sys
+sub = sys.argv[1] if len(sys.argv) > 1 else ""
+log_path = ${T@Q} + "/stub.log"
+if sub == "semodule-list":
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write("pkexec semodule -lfull\n")
+    if os.environ.get("STUB_ELEV_LIST_FAIL") == "1":
+        raise SystemExit(1)
+    mods = os.environ.get("STUB_MODULES", "400 oc_chromium cil")
+    if mods:
+        print(mods)
+    raise SystemExit(0)
+if sub == "semodule-remove":
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write("pkexec semodule -X 400 -r oc_chromium\n")
+    if os.environ.get("STUB_ELEV_DECLINE") == "1":
+        raise SystemExit(10)
+    if os.environ.get("STUB_REMOVE_FAIL") == "1":
+        raise SystemExit(1)
+    raise SystemExit(0)
+if sub == "semodule-install":
+    cils = [a for a in sys.argv[2:] if a.endswith(".cil")]
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write("pkexec semodule -i " + " ".join(cils) + "\n")
+    if os.environ.get("STUB_ELEV_DECLINE") == "1":
+        raise SystemExit(10)
+    if os.environ.get("STUB_INSTALL_FAIL") == "1":
+        raise SystemExit(1)
+    raise SystemExit(0)
+raise SystemExit(2)
+PYEOF
+  chmod 0644 "$dst_tools/oc_elevate.py"
 }
 mkdir -p "$T/stub-repo"
 cp -r "$REPO"/oc-*.py "$REPO"/oc_*/ "$REPO/README.md" "$REPO/tools" "$T/stub-repo/"
@@ -2012,9 +2047,9 @@ check 'failed bridge publication happens after quiescing the active timer' awk '
   /^fixture bridge publication failed$/ {failure = FNR}
   END {exit !(timer && timer < drain && drain < failure)}
 ' "$T/stub.log"
-check 'timer is disabled before failed publication' grep -qx 'systemctl --user disable oc-bridge.timer' "$T/stub.log"
+check 'timer is disabled before failed publication' grep -qE '^systemctl --user disable --quiet oc-bridge\.timer$' "$T/stub.log"
 check 'partial publication does not rearm the timer' \
-  ! grep -qE 'systemctl --user (enable --now|start) oc-bridge\.timer' "$T/stub.log"
+  ! grep -qE 'systemctl --user (enable (--quiet )?--now|start) oc-bridge\.timer' "$T/stub.log"
 check 'partial publication preserves retained staged bytes' grep -qx 'private edit' "$DSTATE/bridge-stage/retained/save.txt"
 for fault in STUB_BRIDGE_WRONG_FRAGMENT=oc-bridge.service STUB_BRIDGE_DROPIN=oc-bridge.service \
              STUB_BRIDGE_STOP_HOOK=fixture STUB_BRIDGE_STAGE="$T/foreign-stage"; do
@@ -2041,7 +2076,7 @@ out=$(bridge_install_fixture 'STUB_BRIDGE_LOADED=oc-bridge.timer oc-bridge.servi
 check 'new drain activation dependency after disable prevents publication' \
   grep -q 'activation remains enabled' <<<"$out"
 check 'drain activation dependency prevents rearming the timer' \
-  ! grep -q '^systemctl --user enable --now ' "$T/stub.log"
+  ! grep -qE '^systemctl --user enable (--quiet )?--now ' "$T/stub.log"
 legacy_pre='STUB_BRIDGE_PRE_HOOK={ path=/usr/bin/sleep ; argv[]=/usr/bin/sleep 1 ; ignore_errors=no ; pid=0 }'
 out=$(bridge_install_fixture 'STUB_BRIDGE_LOADED=oc-bridge.timer oc-bridge.service' \
   "$legacy_pre" STUB_BRIDGE_PUBLISH_FAIL=1)
@@ -2052,7 +2087,7 @@ check 'replacement with a historical hook is inspected after reload' \
   grep -qx 'systemctl --user daemon-reload' "$T/stub.log"
 check 'replacement still rejects a pre-start hook' grep -q 'could not install the host bridge' <<<"$out"
 check 'replacement with a pre-start hook is never activated' \
-  ! grep -q '^systemctl --user enable --now ' "$T/stub.log"
+  ! grep -qE '^systemctl --user enable (--quiet )?--now ' "$T/stub.log"
 global_units="$T/global-units"
 for relation in wants requires upholds; do
   directory="$global_units/default.target.$relation"
@@ -2080,7 +2115,7 @@ ln -s "$sym_real_root" "$T/sym-home"
 sym_home="$T/sym-home/u"
 out=$(bridge_install_fixture HOME="$sym_home" STUB_PODS_ABSENT=1)
 check 'bridge install succeeds when HOME sits behind a symlink' \
-  grep -qx 'systemctl --user enable --now oc-bridge.timer' "$T/stub.log"
+  grep -qE '^systemctl --user enable --quiet --now oc-bridge\.timer$' "$T/stub.log"
 check 'bridge install under symlink HOME writes canonical OC_BRIDGE_STAGE' \
   grep -qxF "Environment=\"OC_BRIDGE_STAGE=$sym_real_home/.local/share/oc-sandbox/bridge-stage\"" \
     "$sym_real_home/.config/systemd/user/oc-bridge.service"
@@ -2095,10 +2130,10 @@ check 'bridge fixture expands %h runner with caller HOME spelling' \
   grep -qF "path=$sym_home/.local/bin/oc-bridge ; argv[]=$sym_home/.local/bin/oc-bridge" <<<"$fixture_show"
 out=$(bridge_install_fixture HOME="$sym_home" STUB_PODS_ABSENT=1)
 check 'repeated bridge install succeeds with existing unit under symlink HOME' \
-  grep -qx 'systemctl --user enable --now oc-bridge.timer' "$T/stub.log"
+  grep -qE '^systemctl --user enable --quiet --now oc-bridge\.timer$' "$T/stub.log"
 out=$(bridge_install_fixture HOME="$sym_real_home" STUB_PODS_ABSENT=1)
 check 'bridge install succeeds on canonical HOME relaunch after symlink HOME install' \
-  grep -qx 'systemctl --user enable --now oc-bridge.timer' "$T/stub.log"
+  grep -qE '^systemctl --user enable --quiet --now oc-bridge\.timer$' "$T/stub.log"
 mkdir -m 700 -p "$T/other-bin" "$T/foreign"
 cp "$sym_real_home/.local/bin/oc-bridge" "$T/other-bin/oc-bridge"
 ln -s "$sym_real_home/.local/bin/oc-bridge" "$sym_real_home/opencode-sandbox/oc-bridge"
@@ -2314,6 +2349,8 @@ check "agent image built once across concurrent setups" test "$(grep -c '^oc-age
 check "chromium image built once across concurrent setups" test "$(grep -c '^oc-chromium$' "$T/lifecycle/builds")" = 1
 check "keep skips update containers" ! grep -q 'oc-opencode-update' "$T/stub.log"
 check "waiting setup names the holder" grep -qE 'Waiting for setup \(pid=[0-9]+ instance=(first|second)\)' "$T/lifecycle/first.out" "$T/lifecycle/second.out"
+check "healthy first start prints no Python traceback" \
+  bash -c '! grep -q "Traceback (most recent call last)" "$1" "$2"' _ "$T/lifecycle/first.out" "$T/lifecycle/second.out"
 : > "$T/stub.log"
 life_run env -u OC_OPENCODE_VERSION timeout 30 "$LIFE_SCRIPT" -n -i baked-default -K > "$T/lifecycle/baked.out" 2>&1 </dev/null
 rc=$?
@@ -2807,7 +2844,7 @@ A=$(printf 'a%.0s' {1..64}) B=$(printf 'b%.0s' {1..64})
 mkdir -p "$DSTATE"; printf '%s\n' "$A" > "$DSTATE/built-images"; : > "$T/stub.log"
 seed_default_binding
 env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME STUB_IDS="oc-agent=$A oc-chromium=$B" HOME="$T/dhome" \
-  PATH="$T/stub:$PATH" "$SCRIPT" -d -a -y >/dev/null 2>&1 </dev/null
+  PATH="$T/stub:$PATH" "$STUB_SCRIPT" -d -a -y >/dev/null 2>&1 </dev/null
 check "-d -a: our build untagged and removed"   sh -c "grep -qx 'podman untag $A localhost/oc-agent:latest' '$T/stub.log' \
   && grep -qx 'podman rmi $A' '$T/stub.log'"
 check "-d -a: foreign image on our tag kept"    ! grep -q "$B" <(grep -E 'untag|rmi' "$T/stub.log")
@@ -2985,7 +3022,7 @@ STATE=$T/real-state; readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec; SECCOM
 $(fn host_python)
 $(fn atomic_host_file)
 $(sed -n "/^SECCOMP_PY='/,/^sys.stdout.write.*'\$/p" "$SCRIPT")
-$(sed -n "/^SECCOMP_CHECK_PY='/,/unsafe seccomp profile: \" + path)'\$/p" "$SCRIPT")
+$(sed -n "/^SECCOMP_CHECK_PY='/,/sys\.exit(4)'\$/p" "$SCRIPT")
 $(sed -n "/^SECCOMP_WRITE_PY='/,/^os.close(handle)'\$/p" "$SCRIPT")
 $(sed -n '/^SECCOMP="" SECCOMP_DIGEST=""/,/^}/p' "$SCRIPT")
 $(fn safe_run)
@@ -3173,8 +3210,8 @@ check "oc-sandbox recreates legacy v1 pod without -P" \
   sh -c "grep -q 'elif \[\[ \$have_podcfg != \"\$want_podcfg\" \]\]; then recreate=' '$SCRIPT'"
 check "oc-sandbox -x attach verifies pod network before podman exec" \
   sh -c "python3 -c 's=open(\"$SCRIPT\").read(); b=s[s.index(\"if (( EXEC )); then\"):]; b=b[:b.index(\"\\nfi\\n\")]; assert b.index(\"verify_pod_network\") < b.index(\"podman exec -it\")'"
-check "oc-sandbox final exec scopes CONTAINERS_CONF_OVERRIDE" \
-  sh -c "grep -q 'exec \"\${H\[@\]}\" env CONTAINERS_CONF_OVERRIDE=\"\$POD_PASTA_CONF\" podman start -ai \"\$agent_id\"' '$SCRIPT'"
+check "oc-sandbox foreground agent start scopes CONTAINERS_CONF_OVERRIDE" \
+  sh -c "grep -q '\"\\\${H\[@\]}\" env CONTAINERS_CONF_OVERRIDE=\"\$POD_PASTA_CONF\" podman start -ai \"\$agent_id\"' '$SCRIPT'"
 
 # 6. Stubbed -l shows ADDRESS and NAME columns
 cat > "$T/stub-list-podman" <<'STUBLP'
@@ -3313,9 +3350,13 @@ set -euo pipefail
 H=(${H[*]}); pm() { "\${H[@]}" podman "\$@"; }
 IMAGE_LOG=$T/built-images OWNER_LABEL=$L
 $(fn owned_image); $(fn ledger_locked); $(fn _ledger_add); $(fn record_image); $(fn _prune); $(fn prune_images)
-$(fn ensure_image)
+$(sed -n "/^BUILD_TEE_PY='/,/os\.close(fd)'\$/p" "$SCRIPT")
+$(fn create_build_log)
+$(fn run_logged_build)
+$(fn build_one_image)
 log() { :; }
-REBUILD=1 PULL=() BUILD=$T/ib
+PULL=() BUILD=$T/ib STATE=$T/ib-state VERBOSE=0
+build_image() { BUILD_LOG_FILE=\$(create_build_log); build_one_image "\$@" 1 1; }
 "\$@"
 EOF
   img() { bash "$T/img.sh" "$@" 2>&1 >/dev/null; }
@@ -3324,10 +3365,10 @@ EOF
   pbuild() { "${H[@]}" podman build -q "$@" -f "$T/ib/Containerfile.t" "$T/ib"; }
   # an unrelated image on our tag, even one carrying our labels
   foreign=$(pbuild --label oc.hash=x --label "$L=agent" -t "$IT")
-  out=$(img ensure_image "$IT" Containerfile.t h1 agent); ours1=$(iid "$IT")
+  out=$(img build_image "$IT" Containerfile.t h1 agent); ours1=$(iid "$IT")
   check "real: foreign image on our tag (with our labels) kept" has "$foreign"
   check "real: user told about the foreign image"   grep -q 'not built by this oc-sandbox' <<<"$out"
-  img ensure_image "$IT" Containerfile.t h2 agent >/dev/null; ours2=$(iid "$IT")
+  img build_image "$IT" Containerfile.t h2 agent >/dev/null; ours2=$(iid "$IT")
   check "real: our superseded build removed"        sh -c "[ '$ours1' != '$ours2' ] && ! ${H[*]} podman image exists '$ours1'"
   # an untagged image derived from ours (inherits every label) and an unrelated dangling oc.hash image
   printf 'FROM %s\n' "$IT" > "$T/ib/Containerfile.d"
@@ -3338,11 +3379,12 @@ EOF
   check "real: unrelated dangling oc.hash image kept" has "$dangling"
   # a build of ours you tagged yourself, and one a container uses
   "${H[@]}" podman tag "$ours2" "$IT-backup"
-  img ensure_image "$IT" Containerfile.t h3 agent >/dev/null; ours3=$(iid "$IT")
+  img build_image "$IT" Containerfile.t h3 agent >/dev/null; ours3=$(iid "$IT")
   check "real: our build with your own tag kept"    has "$ours2"
   ctr=$("${H[@]}" podman create "$ours3" /none 2>/dev/null)
-  img ensure_image "$IT" Containerfile.t h4 agent >/dev/null
+  img build_image "$IT" Containerfile.t h4 agent >/dev/null
   check "real: our build used by a container kept"  has "$ours3"
+  check "real: each of the four builds made its own image" [ "$(printf '%s\n' "$ours1" "$ours2" "$ours3" "$(iid "$IT")" | grep -E '^[0-9a-f]{64}$' | sort -u | wc -l)" -eq 4 ]
   "${H[@]}" podman rm -f "$ctr" >/dev/null 2>&1; img prune_images >/dev/null
   check "real: ...and removed once it is unused"    ! has "$ours3"
   "${H[@]}" podman rmi "$IT" "$IT-backup" "$foreign" "$derived" "$dangling" >/dev/null 2>&1 || true
@@ -3387,47 +3429,56 @@ chmod 600 "$dns_h/.local/share/oc-sandbox/dns/pending-backup/unit"
 dns_restart_log=$(bash -c '
   set -euo pipefail
   HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st DNS_MODE=host
-  log=$(mktemp)
-  trap "rm -f \"\$log\"" EXIT
+  services_changed=(); need_pol_elev=0; ELEV_TWO_STEPS=0
+  log() { :; }
+  format_invoked_prog() { printf "%s" oc-sandbox; }
+  log_file=$(mktemp)
+  trap "rm -f \"\$log_file\"" EXIT
   oc_dns_helper() { echo /tmp/oc_dns.py; }
   oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
-  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; [[ $1 == install-user-units ]] && echo changed; return 0; }
-  sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 0; return 0; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log_file"; [[ $1 == install-user-units ]] && echo changed; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log_file"; [[ ${1:-} == is-active ]] && return 0; return 0; }
   '"$(fn install_dns)"'
   install_dns
-  cat "$log"
+  cat "$log_file"
 ')
-check "install_dns restarts active oc-dns.service when units changed" grep -q '^sc restart oc-dns.service$' <<<"$dns_restart_log"
+check "install_dns restarts active oc-dns.service when units changed" grep -qE '^sc restart --quiet oc-dns\.service$' <<<"$dns_restart_log"
 check "install_dns invokes ensure-route in host DNS_MODE" grep -q '^dns ensure-route$' <<<"$dns_restart_log"
 dns_unchanged_log=$(bash -c '
   set -euo pipefail
   HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st DNS_MODE=host
-  log=$(mktemp)
-  trap "rm -f \"\$log\"" EXIT
+  services_changed=(); need_pol_elev=0; ELEV_TWO_STEPS=0
+  log() { :; }
+  format_invoked_prog() { printf "%s" oc-sandbox; }
+  log_file=$(mktemp)
+  trap "rm -f \"\$log_file\"" EXIT
   oc_dns_helper() { echo /tmp/oc_dns.py; }
   oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
-  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; [[ $1 == install-user-units ]] && echo unchanged; return 0; }
-  sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 0; return 0; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log_file"; [[ $1 == install-user-units ]] && echo unchanged; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log_file"; [[ ${1:-} == is-active ]] && return 0; return 0; }
   '"$(fn install_dns)"'
   install_dns
-  cat "$log"
+  cat "$log_file"
 ')
-check "install_dns skips restart when active oc-dns.service units are unchanged" bash -c '! grep -q "^sc restart oc-dns.service$" <<<"$1"' _ "$dns_unchanged_log"
+check "install_dns skips restart when active oc-dns.service units are unchanged" bash -c '! grep -qE "^sc restart (--quiet )?oc-dns\.service$" <<<"$1"' _ "$dns_unchanged_log"
 dns_no_restart_log=$(bash -c '
   set -euo pipefail
   HOME=/tmp/h SB=/tmp/h/opencode-sandbox STATE=/tmp/h/.local/share/oc-sandbox DNS_MODE=isolated
-  log=$(mktemp)
-  trap "rm -f \"\$log\"" EXIT
+  services_changed=(); need_pol_elev=0; ELEV_TWO_STEPS=0
+  log() { :; }
+  format_invoked_prog() { printf "%s" oc-sandbox; }
+  log_file=$(mktemp)
+  trap "rm -f \"\$log_file\"" EXIT
   oc_dns_helper() { echo /tmp/oc_dns.py; }
   oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
-  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; [[ $1 == install-user-units ]] && echo changed; return 0; }
-  sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 3; return 0; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log_file"; [[ $1 == install-user-units ]] && echo changed; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log_file"; [[ ${1:-} == is-active ]] && return 3; return 0; }
   '"$(fn verify_isolated_dns_mode)"'
   '"$(fn install_dns)"'
   install_dns
-  cat "$log"
+  cat "$log_file"
 ')
-check "install_dns skips restart when oc-dns.service is inactive" bash -c '! grep -q "^sc restart oc-dns.service$" <<<"$1"' _ "$dns_no_restart_log"
+check "install_dns skips restart when oc-dns.service is inactive" bash -c '! grep -qE "^sc restart (--quiet )?oc-dns\.service$" <<<"$1"' _ "$dns_no_restart_log"
 check "install_dns skips ensure-route in isolated DNS_MODE" bash -c '! grep -q "^dns ensure-route$" <<<"$1"' _ "$dns_no_restart_log"
 dns_iso_rec_calls=$(bash -c '
   set -euo pipefail
@@ -3667,7 +3718,7 @@ chmod +x "$DNS_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$DNS_REPO/"
 mkdir -p "$DNS_REPO/tools" "$DNS_REPO/oc_remote"
 cp "$REPO/oc_remote/templates.py" "$DNS_REPO/oc_remote/"
-cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$DNS_REPO/tools/"
+cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$REPO/tools/oc_elevate.py" "$DNS_REPO/tools/"
 : > "$DNS_BAD_HOME/opencode-sandbox/oc_dns.py"
 ln -s "$DNS_BAD_HOME/opencode-sandbox/oc_dns.py" "$DNS_REPO/tools/oc_dns.py"
 dns_sb_rc=0
@@ -3677,17 +3728,27 @@ dns_sb_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$DNS_
 check "sandbox-linked tools/oc_dns.py refused" bash -c '[ "$1" -ne 0 ] && grep -q "could not configure per-instance host DNS" <<<"$2"' _ "$dns_sb_rc" "$dns_sb_out"
 rm -f "$DNS_REPO/tools/oc_dns.py"
 cp "$REPO/tools/oc_dns.py" "$DNS_REPO/tools/"
+chmod 0644 "$DNS_REPO/tools/oc_dns.py" "$DNS_REPO/tools/oc_elevate.py"
 dns_ctrl_out=$(bash -c '
   set -euo pipefail
   SCRIPT_DIR=$1 SB=$2
+  SCRIPT_REAL=$(/usr/bin/realpath -e -- "$SCRIPT_DIR/oc-sandbox")
+  CALLER_PHYSICAL=$SCRIPT_DIR
   sb_real=$(/usr/bin/realpath -m -- "$SB")
+  die() { echo "$*" >&2; exit 1; }
   '"$(fn in_sb)"'
   '"$(fn trusted_path)"'
   '"$(fn trusted_file)"'
+  '"$(fn verify_openai_helper)"'
   '"$(fn oc_dns_helper)"'
+  '"$(fn oc_elevate_helper)"'
   oc_dns_helper
-' _ "$DNS_REPO" "$DNS_BAD_HOME/opencode-sandbox" 2>&1)
-check "regular tools/oc_dns.py accepted by helper resolver" test "$dns_ctrl_out" = "$(/usr/bin/realpath -e -- "$DNS_REPO/tools/oc_dns.py")"
+  oc_elevate_helper
+' "$DNS_REPO/oc-sandbox" "$DNS_REPO" "$DNS_BAD_HOME/opencode-sandbox" 2>&1)
+check "regular tools/oc_dns.py and tools/oc_elevate.py accepted by helper resolvers" \
+  bash -c 'grep -Fxq "$2" <<<"$1" && grep -Fxq "$3" <<<"$1"' _ "$dns_ctrl_out" \
+    "$(/usr/bin/realpath -e -- "$DNS_REPO/tools/oc_dns.py")" \
+    "$(/usr/bin/realpath -e -- "$DNS_REPO/tools/oc_elevate.py")"
 rm -rf "$DNS_REPO"
 
 # 3. Plain -d preserves DNS route; -d -a runs teardown-route and retains $STATE on failure
@@ -3739,6 +3800,303 @@ for bad_g in "connect personal --local-only" "status --local-only" "recover-hold
   check "google CLI rejects: $bad_g" test "$g_rc" -eq 2
 done
 rm -rf "$G_CLI_REPO"
+
+# 6. Launch messages, dns setup subcommand, seccomp rc 3/4/1, build logs, and post-exit line (stubbed)
+echo "Launch messages, dns setup, seccomp check, build logs, and post-exit line"
+
+# 6a. --help documents dns setup, -v/--verbose, and -d vs -d -a data retention wording
+help_out=$(stubbed -h 2>&1 || true)
+check "--help lists dns setup subcommand" grep -q 'dns setup' <<<"$help_out"
+check "--help lists -v, --verbose" grep -q -- '-v, --verbose' <<<"$help_out"
+check "--help explains -d preserves data and -d -a deletes everything" \
+  bash -c 'grep -q "Keeps browser profile" <<<"$1" && grep -q "Also delete browser profile" <<<"$1"' _ "$help_out"
+
+# 6b. oc-sandbox dns setup validation, --remote -v refusal, and OC_DNS_MODE=isolated refusal
+dns_bad_rc=0
+dns_bad_out=$(stubbed dns setup extra 2>&1 </dev/null) || dns_bad_rc=$?
+check "dns setup rejects extra arguments" bash -c '[ "$1" -ne 0 ] && grep -q "usage: oc-sandbox dns setup" <<<"$2"' _ "$dns_bad_rc" "$dns_bad_out"
+dns_iso_rc=0
+dns_iso_out=$(OC_DNS_MODE=isolated stubbed dns setup 2>&1 </dev/null) || dns_iso_rc=$?
+check "dns setup refuses OC_DNS_MODE=isolated" bash -c '[ "$1" -ne 0 ] && grep -q "OC_DNS_MODE=isolated" <<<"$2"' _ "$dns_iso_rc" "$dns_iso_out"
+rem_v_rc=0
+rem_v_out=$(stubbed --remote -v 2>&1 </dev/null) || rem_v_rc=$?
+check "--remote refuses -v/--verbose" bash -c '[ "$1" -ne 0 ] && grep -q -- "--remote does not support -v or --verbose" <<<"$2"' _ "$rem_v_rc" "$rem_v_out"
+
+# 6c. oc-sandbox dns setup invokes ensure-route --force-prompt and reports decline cleanly
+dns_setup_home=$T/dns-setup-home
+mkdir -m 700 -p "$dns_setup_home/opencode-sandbox" "$dns_setup_home/.local/share/oc-sandbox"
+: > "$T/stub.log"
+dns_setup_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$dns_setup_home" PATH="$T/stub:$PATH" \
+  STUB_DNS_ENSURE_RESULT=declined "$STUB_SCRIPT" dns setup 2>&1 </dev/null)
+check "dns setup passes --force-prompt to oc-dns ensure-route" \
+  grep -q 'oc-dns ensure-route .*--force-prompt' "$T/stub.log"
+check "dns setup prints clear decline message" \
+  grep -q "Skipped host DNS route" <<<"$dns_setup_out"
+
+# 6d. validate_host_state rejects unsafe route-declined.json and $STATE/logs
+vhs_home=$T/vhs-home
+vhs_state=$vhs_home/.local/share/oc-sandbox
+mkdir -m 700 -p "$vhs_home/opencode-sandbox" "$vhs_state/dns" "$vhs_state/logs"
+printf '{"version":1,"kind":"initial","declined_at_unix":1}\n' > "$vhs_state/dns/route-declined.json"
+chmod 644 "$vhs_state/dns/route-declined.json"
+vhs_rc=0
+vhs_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$vhs_home" PATH="$T/stub:$PATH" \
+  "$STUB_SCRIPT" dns setup 2>&1 </dev/null) || vhs_rc=$?
+check "validate_host_state refuses world-readable route-declined.json" test "$vhs_rc" -ne 0
+chmod 600 "$vhs_state/dns/route-declined.json"
+chmod 755 "$vhs_state/logs"
+vhs_rc=0
+vhs_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$vhs_home" PATH="$T/stub:$PATH" \
+  "$STUB_SCRIPT" dns setup 2>&1 </dev/null) || vhs_rc=$?
+check "validate_host_state refuses 0755 \$STATE/logs directory" test "$vhs_rc" -ne 0
+chmod 700 "$vhs_state/logs"
+: > "$vhs_state/logs/build-test.log"
+chmod 644 "$vhs_state/logs/build-test.log"
+vhs_rc=0
+vhs_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$vhs_home" PATH="$T/stub:$PATH" \
+  "$STUB_SCRIPT" dns setup 2>&1 </dev/null) || vhs_rc=$?
+check "validate_host_state refuses 0644 file inside \$STATE/logs" test "$vhs_rc" -ne 0
+chmod 600 "$vhs_state/logs/build-test.log"
+
+# 6e. SECCOMP_CHECK_PY exit codes: 3=missing silent, 4=stale digest silent, 1=unsafe loud stderr
+sec_dir=$T/seccomp-unit
+mkdir -m 700 -p "$sec_dir"
+cat > "$T/seccomp-unit.sh" <<EOF
+set -euo pipefail
+$(sed -n "/^SECCOMP_CHECK_PY='/,/sys\.exit(4)'\$/p" "$SCRIPT")
+python3 -IB -c "\$SECCOMP_CHECK_PY" "\$@"
+EOF
+sc_rc=0; sc_err=$(bash "$T/seccomp-unit.sh" "$sec_dir/missing.json" "deadbeef" 2>&1) || sc_rc=$?
+check "SECCOMP_CHECK_PY missing file returns rc=3 silently" bash -c '[ "$1" -eq 3 ] && [ -z "$2" ]' _ "$sc_rc" "$sc_err"
+printf '{"defaultAction":"SCMP_ACT_ERRNO"}\n' > "$sec_dir/stale.json"
+chmod 644 "$sec_dir/stale.json"
+sc_rc=0; sc_err=$(bash "$T/seccomp-unit.sh" "$sec_dir/stale.json" "00000000" 2>&1) || sc_rc=$?
+check "SECCOMP_CHECK_PY stale digest returns rc=4 silently" bash -c '[ "$1" -eq 4 ] && [ -z "$2" ]' _ "$sc_rc" "$sc_err"
+ln -s /etc/passwd "$sec_dir/sym.json"
+sc_rc=0; sc_err=$(bash "$T/seccomp-unit.sh" "$sec_dir/sym.json" "00000000" 2>&1) || sc_rc=$?
+check "SECCOMP_CHECK_PY symlink returns rc=1 loudly on stderr" \
+  bash -c '[ "$1" -eq 1 ] && grep -q "unsafe seccomp profile:" <<<"$2"' _ "$sc_rc" "$sc_err"
+
+# 6f. format_invoked_prog sanitization and print_still_running_notice behavior
+cat > "$T/exit-line-unit.sh" <<EOF
+set -euo pipefail
+ILABEL="work"
+SB="/tmp/example-sb"
+pod_exists() { [[ \${TEST_POD_EXISTS:-1} == 1 ]]; }
+$(fn format_invoked_prog)
+$(fn print_still_running_notice)
+case "\$1" in
+  prog) format_invoked_prog "\$2" ;;
+  notice) prog_override=\$2; format_invoked_prog() { printf '%s' "\$prog_override"; }; print_still_running_notice ;;
+esac
+EOF
+check "format_invoked_prog keeps clean command bare" test "$(bash "$T/exit-line-unit.sh" prog "oc-sandbox")" = "oc-sandbox"
+check "format_invoked_prog quotes spaces safely" test "$(bash "$T/exit-line-unit.sh" prog "/my dir/oc-sandbox")" = "/my\\ dir/oc-sandbox"
+check "format_invoked_prog falls back to oc-sandbox on leading hyphen" test "$(bash "$T/exit-line-unit.sh" prog "-bad")" = "oc-sandbox"
+check "format_invoked_prog falls back to oc-sandbox on ESC control char" \
+  test "$(bash "$T/exit-line-unit.sh" prog $'oc\x1b[31m')" = "oc-sandbox"
+check "format_invoked_prog falls back to oc-sandbox on C1 control char" \
+  test "$(bash "$T/exit-line-unit.sh" prog $'oc\xc2\x9b31m')" = "oc-sandbox"
+check "format_invoked_prog falls back to oc-sandbox on newline" \
+  test "$(bash "$T/exit-line-unit.sh" prog $'oc\nsandbox')" = "oc-sandbox"
+notice_out=$(bash "$T/exit-line-unit.sh" notice "./oc-sandbox")
+check "print_still_running_notice prints exact two-line post-exit notice" \
+  bash -c 'grep -Fxq "The browser and services of '\''work'\'' are still running. To stop them: ./oc-sandbox -i work -d" <<<"$1" && grep -Fxq "This keeps your browser profile, conversations and files." <<<"$1"' _ "$notice_out"
+notice_gone=$(TEST_POD_EXISTS=0 bash "$T/exit-line-unit.sh" notice "oc-sandbox")
+check "print_still_running_notice suppressed when pod no longer exists" test -z "$notice_gone"
+
+# 6g. Build logging: 0600 log file, pruning to 5, silent non-verbose vs streaming -v, failure tail with control-char sanitization
+blog_state=$T/blog-state
+mkdir -p "$blog_state/logs"
+chmod 700 "$blog_state/logs"
+for n in 1 2 3 4 5 6; do
+  printf 'old\n' > "$blog_state/logs/build-20260101T00000${n}Z-0000000${n}.log"
+  chmod 600 "$blog_state/logs/build-20260101T00000${n}Z-0000000${n}.log"
+done
+cat > "$T/blog-unit.sh" <<EOF
+set -euo pipefail
+STATE="$blog_state"; VERBOSE=\${TEST_VERBOSE:-0}; BUILD_LOG_FILE=""
+log() { printf '[oc] %s\n' "\$*"; }
+die() { echo "\$*" >&2; exit 1; }
+$(fn create_build_log)
+$(sed -n "/^BUILD_TEE_PY='/,/os\.close(fd)'\$/p" "$SCRIPT")
+$(sed -n "/^BUILD_TAIL_PY='/,/sys\.stderr\.flush()'$/p" "$SCRIPT")
+$(fn run_logged_build)
+pm() {
+  echo "STEP 1: mock build output"
+  if [[ \${TEST_BUILD_FAIL:-0} == 1 ]]; then
+    printf 'ERROR: simulated \033[31mbuild\033[0m failure line\n'
+    return 1
+  fi
+  return 0
+}
+BUILD_LOG_FILE=\$(create_build_log)
+run_logged_build "agent" 1 1 build --tag mock
+EOF
+blog_quiet=$(bash "$T/blog-unit.sh" 2>&1)
+check "quiet build hides raw podman output and prints step progress" \
+  bash -c 'grep -q "Building agent (1/1)..." <<<"$1" && ! grep -q "STEP 1: mock build output" <<<"$1"' _ "$blog_quiet"
+blog_count=$(find "$blog_state/logs" -maxdepth 1 -name 'build-*.log' | wc -l)
+check "build log pruner keeps at most 5 build logs" test "$blog_count" -le 5
+newest_blog=$(ls -1t "$blog_state/logs"/build-*.log | head -n 1)
+check "build log file is mode 0600" test "$(stat -c %a "$newest_blog")" = "600"
+check "build log captures raw podman build output" grep -q "STEP 1: mock build output" "$newest_blog"
+blog_verb=$(TEST_VERBOSE=1 bash "$T/blog-unit.sh" 2>&1)
+check "verbose build streams raw podman output to terminal" grep -q "STEP 1: mock build output" <<<"$blog_verb"
+blog_fail_rc=0
+blog_fail=$(TEST_BUILD_FAIL=1 bash "$T/blog-unit.sh" 2>&1) || blog_fail_rc=$?
+check "failed build exits non-zero, sanitizes ESC control chars on stderr, and prints log path" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "\\\\x1b\[31mbuild" <<<"$2" && ! grep -q $'\''\033'\'' <<<"$2" && grep -q "Full build log:" <<<"$2"' _ "$blog_fail_rc" "$blog_fail"
+
+# 6h. -d -a browser SELinux rule decline exits non-zero and reports plainly what was removed vs left and finishing command
+out=$(pathrun STUB_ELEV_DECLINE=1 -- -d -a -y)
+check "-d -a SELinux decline exits non-zero and reports what was removed and what remains" \
+  bash -c 'grep -qx "rc=1" <<<"$1" && grep -q "Removed: pods, host bridge, images" <<<"$1" && grep -q "Still present: .*browser SELinux rule (oc_chromium)" <<<"$1" && grep -q "Finish removal with:" <<<"$1" && ! grep -q "Done. Deleted" <<<"$1"' _ "$out"
+
+# 6i. Scene (h): dns setup reports auth-failed and no-agent plainly without writing route-declined.json
+for auth_res in auth-failed no-agent; do
+  auth_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$dns_setup_home" PATH="$T/stub:$PATH" \
+    STUB_DNS_ENSURE_RESULT="$auth_res" "$STUB_SCRIPT" dns setup 2>&1 </dev/null)
+  check "dns setup reports $auth_res plainly with nothing changed" \
+    bash -c 'grep -q "nothing was changed" <<<"$1" && grep -q "dns setup" <<<"$1"' _ "$auth_out"
+done
+
+# 6j. H3 & H4 (background services): real install_bridge + install_dns print one plain line when units
+# changed, suppress raw systemctl stdout (including daemon-reload) while keeping stderr visible,
+# require --quiet, and print nothing when unchanged.
+h3_home=$T/h3-home
+(umask 077; mkdir -p "$h3_home/.local/share/oc-sandbox/build" "$h3_home/.local/bin" "$h3_home/.config/systemd/user" "$h3_home/opencode-sandbox")
+printf '#!/bin/sh\nexit 0\n' > "$h3_home/bridge-src"
+h3_sc_log=$T/h3-sc.log
+cat > "$T/h3-unit.sh" <<EOF
+set -euo pipefail
+HOME="$h3_home"; SB="$h3_home/opencode-sandbox"; STATE="$h3_home/.local/share/oc-sandbox"
+BUILD="$h3_home/.local/share/oc-sandbox/build"; BIN="$h3_home/.local/bin"; UNITS="$h3_home/.config/systemd/user"
+BRIDGE_SRC="$h3_home/bridge-src"
+DNS_MODE=host; need_pol_elev=0; ELEV_TWO_STEPS=0; ILABEL=default
+log() { printf '[oc] %s\n' "\$*"; }
+die() { echo "\$*" >&2; exit 1; }
+format_invoked_prog() { printf '%s' oc-sandbox; }
+bridge_service_file() { printf '[Unit]\nDescription=stub\n'; }
+bridge_timer_file() { printf '[Timer]\nOnActiveSec=2s\n'; }
+disarm_bridge() { :; }
+atomic_host_file() { cat > "\$1"; chmod "\$2" "\$1"; }
+bridge_unit_state() { printf 'ok\n'; }
+verify_bridge_disarmed() { return 0; }
+oc_dns_helper() { printf '%s\n' /tmp/oc_dns.py; }
+oc_dns_route_helper() { printf '%s\n' /tmp/oc_dns_route.py; }
+oc_dns_run() {
+  case "\$1" in
+    install-user-units) printf '%s\n' "\${TEST_DNS_UNIT_STATUS:-changed}" ;;
+    ensure-route) printf 'already-active\n' ;;
+  esac
+}
+sc() {
+  printf 'sc %s\n' "\$*" >> "$h3_sc_log"
+  if [[ \${1:-} == is-active ]]; then return 3; fi
+  if [[ \${TEST_SC_FAIL:-0} == 1 && \${1:-} == daemon-reload ]]; then
+    printf 'systemctl-stderr: %s\n' "\$*" >&2
+    return 1
+  fi
+  printf 'systemctl-stdout: %s\n' "\$*"
+  return 0
+}
+$(sed -n '/^install_bridge() (/,/^)$/p' "$SCRIPT")
+$(fn install_dns)
+if [[ \${TEST_RUN_BRIDGE:-0} == 1 ]]; then
+  bridge_before=\$(cat "\$UNITS/oc-bridge.service" "\$UNITS/oc-bridge.timer" 2>/dev/null || true)
+  install_bridge
+  bridge_after=\$(cat "\$UNITS/oc-bridge.service" "\$UNITS/oc-bridge.timer" 2>/dev/null || true)
+  services_changed=()
+  if [[ \$bridge_before != "\$bridge_after" ]]; then services_changed+=("host bridge"); fi
+else
+  services_changed=()
+fi
+if [[ \${TEST_RUN_DNS:-1} == 1 ]]; then install_dns; fi
+EOF
+: > "$h3_sc_log"
+h3_changed_out=$(TEST_RUN_BRIDGE=1 TEST_RUN_DNS=1 TEST_DNS_UNIT_STATUS=changed bash "$T/h3-unit.sh" 2>&1 </dev/null)
+check "install_bridge and install_dns print plain background-services summary and suppress raw systemctl stdout" \
+  bash -c 'grep -qF "Set up background services: host bridge, local DNS responder." <<<"$1" && ! grep -q "systemctl-stdout:" <<<"$1" && grep -qx "sc daemon-reload" "$2" && grep -qx "sc enable --quiet --now oc-bridge.timer" "$2" && grep -qx "sc enable --quiet --now oc-dns.socket" "$2"' _ "$h3_changed_out" "$h3_sc_log"
+h3_err_rc=0
+h3_err_out=$(TEST_RUN_BRIDGE=1 TEST_RUN_DNS=0 TEST_SC_FAIL=1 bash "$T/h3-unit.sh" 2>&1 </dev/null) || h3_err_rc=$?
+check "install_bridge keeps systemctl stderr visible on error" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "systemctl-stderr: daemon-reload" <<<"$2"' _ "$h3_err_rc" "$h3_err_out"
+: > "$h3_sc_log"
+h4_svc_out=$(TEST_RUN_BRIDGE=1 TEST_RUN_DNS=1 TEST_DNS_UNIT_STATUS=unchanged bash "$T/h3-unit.sh" 2>&1 </dev/null)
+check "unchanged second start prints no background-services summary" \
+  bash -c '! grep -q "Set up background services:" <<<"$1" && ! grep -q "systemctl-stdout:" <<<"$1"' _ "$h4_svc_out"
+
+# 6k. H1 & H4 (image builds): real oc-sandbox image-build block prints upfront summary before the
+# first podman build, and an unchanged second start runs no podman build and prints no build lines.
+h1_home=$T/h1-home
+h1_state=$h1_home/.local/share/oc-sandbox
+mkdir -m 700 -p "$h1_state/build" "$h1_state/logs"
+h1_events=$T/h1-events.log
+cat > "$T/h1-unit.sh" <<EOF
+set -euo pipefail
+HOME="$h1_home"; STATE="$h1_state"; BUILD="$h1_state/build"
+VERBOSE=0; REBUILD=0; MANAGED_MODE=0; BUILD_LOG_FILE=""
+AGENT_IMG=oc-agent; CHROME_IMG=oc-chromium; RELAY_IMG=oc-relay
+OWNER_LABEL=oc.owner; OHMYZSH_BUILD_DIR=omz; agent_build_args=()
+agent_hash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+chrome_hash=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+relay_hash=""
+log() { printf 'LOG: %s\n' "\$*" >> "$h1_events"; printf '[oc] %s\n' "\$*"; }
+die() { echo "\$*" >&2; exit 1; }
+check_image_age() { :; }
+owned_image() { [[ -n \${1:-} ]]; }
+record_image() { :; }
+prune_images() { :; }
+pm() {
+  if [[ \${1:-} == image && \${2:-} == inspect ]]; then
+    local target=\${*: -1}
+    if [[ \${TEST_IMAGES_CURRENT:-0} == 1 ]]; then
+      if [[ \$* == *'oc.hash'* ]]; then
+        if [[ \$target == "\$AGENT_IMG" ]]; then printf 'id-agent %s 1700000000\n' "\$agent_hash"
+        elif [[ \$target == "\$CHROME_IMG" ]]; then printf 'id-chrome %s 1700000000\n' "\$chrome_hash"; fi
+      else
+        printf 'id-%s\n' "\$target"
+      fi
+    elif [[ \$* != *'oc.hash'* ]]; then
+      printf 'new-%s\n' "\$target"
+    fi
+    return 0
+  fi
+  if [[ \${1:-} == build ]]; then
+    printf 'PM_BUILD: %s\n' "\$*" >> "$h1_events"
+    echo "STEP 1: fake podman build output"
+    return 0
+  fi
+  return 0
+}
+$(fn create_build_log)
+$(sed -n "/^BUILD_TEE_PY='/,/os\.close(fd)'\$/p" "$SCRIPT")
+$(sed -n "/^BUILD_TAIL_PY='/,/sys\.stderr\.flush()'$/p" "$SCRIPT")
+$(fn run_logged_build)
+$(fn image_needs_build)
+$(fn build_one_image)
+$(sed -n '/^PULL=();/,/^ensure_volume()/p' "$SCRIPT" | sed '$d')
+EOF
+: > "$h1_events"
+h1_out=$(TEST_IMAGES_CURRENT=0 bash "$T/h1-unit.sh" 2>&1 </dev/null)
+check "first launch prints upfront image-build summary before first podman build" \
+  bash -c '
+    grep -qF "Building 2 container image(s): oc-agent (sandbox shell and OpenCode), oc-chromium (sandbox browser). This happens once per version and can take several minutes; later starts reuse them." <<<"$1" &&
+    awk "
+      /^LOG: Building 2 container image\\(s\\): .*This happens once per version and can take several minutes; later starts reuse them\\.$/ { if (!sum) sum = NR }
+      /^LOG: Building oc-agent \\(1\\/2\\)\\.\\.\\.$/ { if (!step1) step1 = NR }
+      /^PM_BUILD:/ { builds++; if (!first_build) first_build = NR }
+      END { exit !(sum > 0 && step1 > sum && first_build > step1 && builds == 2) }
+    " "$2" &&
+    ! grep -q "STEP 1: fake podman build output" <<<"$1"
+  ' _ "$h1_out" "$h1_events"
+h4_logs_before=$(find "$h1_state/logs" -maxdepth 1 -name 'build-*.log' | wc -l)
+: > "$h1_events"
+h4_build_out=$(TEST_IMAGES_CURRENT=1 bash "$T/h1-unit.sh" 2>&1 </dev/null)
+h4_logs_after=$(find "$h1_state/logs" -maxdepth 1 -name 'build-*.log' | wc -l)
+check "unchanged second start runs no podman build and prints no build summary or log" \
+  bash -c '[ "$3" -eq "$4" ] && ! grep -q "^PM_BUILD:" "$2" && ! grep -qE "Building |once per version|Build log:|Built " <<<"$1"' _ "$h4_build_out" "$h1_events" "$h4_logs_before" "$h4_logs_after"
 
 echo; echo "$pass passed, $fail failed"
 (( fail == 0 ))

@@ -868,19 +868,21 @@ class LaunchHandoffTests(unittest.TestCase):
         if source[source.index('pm create -it --rm')-11:source.index('pm create -it --rm')] == 'agent_id=$(':
             launch='agent_id=$('+launch
         with tempfile.TemporaryDirectory() as td:
-            d=Path(td); host=d/'host'; observed=d/'observed'; replaced=d/'replaced'
-            host.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$OBSERVED"\ntest -e "$REPLACED"\n'); host.chmod(0o755)
+            d=Path(td); host=d/'host'; observed=d/'observed'; replaced=d/'replaced'; notice=d/'notice'
+            host.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$OBSERVED"\ntest -e "$REPLACED"\ntest ! -e "$NOTICE"\n'); host.chmod(0o755)
             prefix='''set -e
 pm() { printf '%064d\\n' 1; }
 release_launch_guards() { : > "$REPLACED"; }
+print_still_running_notice() { test -e "$OBSERVED"; printf 'called\\n' >> "$NOTICE"; }
 log() { :; }; die() { exit 2; }
 AGENT=shared-name POD=p ILABEL=i LEVEL=l AGENT_MEM=1 SB=/sandbox HOMEVOL=v CWD=. AGENT_IMG=img POD_PASTA_CONF=/tmp/pasta-p.conf
 envargs=(); H=("$HOST")
 '''
-            env={**os.environ,'HOST':str(host),'OBSERVED':str(observed),'REPLACED':str(replaced)}
+            env={**os.environ,'HOST':str(host),'OBSERVED':str(observed),'REPLACED':str(replaced),'NOTICE':str(notice)}
             result=subprocess.run(['bash','-c',prefix+launch],env=env,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=5)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(observed.read_text().strip(),'env CONTAINERS_CONF_OVERRIDE=/tmp/pasta-p.conf podman start -ai '+('0'*63+'1'))
+            self.assertEqual(notice.read_text().splitlines(),['called'])
 
 
 class AgentGuardTests(unittest.TestCase):
