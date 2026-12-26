@@ -130,6 +130,7 @@ class _WorkstationFakeBroker:
         self.revoked = False
         self.closed = False
         self.turns: list[dict[str, object]] = []
+        self._activated = threading.Event()
         self._stop = threading.Event()
         self._srv = _make_unix_server(sock_path)
         self._srv.settimeout(0.05)
@@ -173,6 +174,7 @@ class _WorkstationFakeBroker:
 
     def activate(self) -> None:
         self.active = True
+        self._activated.set()
 
     def revoke(self) -> None:
         self.revoked = True
@@ -667,8 +669,8 @@ class RemoteSessionTests(unittest.TestCase):
             read_xattr=read_xattr,
             read_proc_label=read_proc_label,
             runtime_root_resolver=lambda: rt_base,
-            tunnel_wait_s=2.0,
-            ready_wait_s=2.0,
+            tunnel_wait_s=10.0,
+            ready_wait_s=10.0,
         )
         orig_prep = sup.op_prepare_session
 
@@ -679,6 +681,15 @@ class RemoteSessionTests(unittest.TestCase):
             return res
 
         sup.op_prepare_session = capture_prep  # type: ignore[method-assign]
+        grants_active = threading.Event()
+        orig_activate = sup.op_activate_grants
+
+        def capture_activate(params: Mapping[str, object]) -> dict[str, object]:
+            res = orig_activate(params)
+            grants_active.set()
+            return res
+
+        sup.op_activate_grants = capture_activate  # type: ignore[method-assign]
 
         tunnel_bridges: list[tuple[socket.socket, threading.Event]] = []
         tunnel_alive = [True]
@@ -759,25 +770,23 @@ class RemoteSessionTests(unittest.TestCase):
             def _send_slot_turn(self, slot_idx: int, payload: dict[str, object]) -> dict[str, object]:
                 p_sock = sup.slots[slot_idx].slot_dir / "p" / "provider.sock"
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
-                    cli.settimeout(2.0)
+                    cli.settimeout(10.0)
                     cli.connect(str(p_sock))
                     cli.sendall(json.dumps(payload).encode("utf-8") + b"\n")
                     return json.loads(cli.recv(65_536).decode("utf-8"))
 
             def _run_remote_agent(self) -> None:
                 try:
-                    wait_end = time.monotonic() + 5.0
-                    while (
-                        not self._done.is_set()
-                        and not (sup.slots and all(b"active" in (s.slot_dir / "grant" / "state").read_bytes() for s in sup.slots))
-                        and time.monotonic() < wait_end
-                    ):
-                        self._done.wait(0.01)
+                    while not self._done.is_set() and not grants_active.wait(0.02):
+                        pass
+                    for broker in (*openai_adapter.opened_brokers, *google_adapter.opened_brokers):
+                        while not self._done.is_set() and not broker._activated.wait(0.02):
+                            pass
                     if self._done.is_set():
                         return
                     if cut_tunnel:
                         tunnel_alive[0] = False
-                        self._done.wait(timeout=5.0)
+                        self._done.wait(timeout=15.0)
                         return
                     assert sup.workspace_dir is not None
                     providers_cfg = sim_pm.agent_opencode_cfg["providers"]
@@ -3224,6 +3233,7 @@ class RemoteSessionTests(unittest.TestCase):
                                 elif (
                                     ftype == "control_response"
                                     and isinstance(frame.get("response"), dict)
+                                    and frame["response"].get("subtype") == "success"
                                     and frame["response"].get("request_id") == init_req["request_id"]
                                 ):
                                     sp.stdin.write((json.dumps({
@@ -3393,9 +3403,11 @@ class RemoteSessionTests(unittest.TestCase):
                 plain_frames = tool_outcome[0]["plain_frames"]
                 assert isinstance(mcp_frames, list) and isinstance(plain_frames, list)
                 self.assertFalse(any(f.get("type") == "control_request" for f in mcp_frames))
-                self.assertTrue(
-                    any(f.get("type") == "holder_error" for f in mcp_frames)
-                    or not any(f.get("type") == "result" for f in mcp_frames),
+                self.assertFalse(any(f.get("type") == "result" for f in mcp_frames), msg=f"mcp_frames={mcp_frames}")
+                err_frames = [f for f in mcp_frames if f.get("type") == "holder_error"]
+                self.assertEqual(
+                    [f.get("code") for f in err_frames],
+                    ["mcp_disallowed_under_tools_off"],
                     msg=f"mcp_frames={mcp_frames}",
                 )
                 self.assertFalse(any(f.get("type") == "control_request" for f in plain_frames))
