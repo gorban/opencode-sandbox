@@ -2453,7 +2453,11 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                                     "result": {"content": [{"type": "text", "text": "post-expiry-must-not-reach-claude"}], "isError": False},
                                 }}},
                             })
-                    elif ftype == "system" and frame.get("subtype") == "init":
+                    elif (
+                        ftype == "control_response"
+                        and isinstance(frame.get("response"), dict)
+                        and frame["response"].get("request_id") == "init1"
+                    ):
                         _send_frame({
                             "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
                             "parent_tool_use_id": None, "client_composed": True,

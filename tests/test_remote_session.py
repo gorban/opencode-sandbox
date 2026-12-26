@@ -2832,6 +2832,15 @@ class RemoteSessionTests(unittest.TestCase):
                     "    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\\n')",
                     "    sys.stdout.flush()",
                     "has_mcp = False",
+                    "sys_init_sent = False",
+                    "def emit_init():",
+                    "    global sys_init_sent",
+                    "    if sys_init_sent:",
+                    "        return",
+                    "    sys_init_sent = True",
+                    "    tools = ['mcp__opencode__read'] if has_mcp else []",
+                    "    mcps = [{'name':'opencode','status':'connected','source':'sdk'}] if has_mcp else []",
+                    "    send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':holder_sid,'cwd':'/sandbox','tools':tools,'mcp_servers':mcps,'model':model,'permissionMode':'default','slash_commands':[],'skills':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'})",
                     "for raw in sys.stdin:",
                     "    line = raw.strip()",
                     "    if not line:",
@@ -2844,20 +2853,19 @@ class RemoteSessionTests(unittest.TestCase):
                     "        if req.get('subtype') == 'initialize':",
                     "            send({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','subscriptionType':'Claude Max'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}})",
                     "            has_mcp = 'sdkMcpServers' in req",
-                    "            if has_mcp:",
+                    "            if has_mcp and 'sdkMcpServerManifests' not in req:",
                     "                send({'type':'control_request','request_id':'tl_req','request':{'subtype':'mcp_message','server_name':'opencode','message':{'jsonrpc':'2.0','id':1,'method':'tools/list'}}})",
-                    "            else:",
-                    "                send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':holder_sid,'cwd':'/sandbox','tools':[],'mcp_servers':[],'model':model,'permissionMode':'default','slash_commands':[],'skills':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'})",
                     "    elif mtype == 'control_response':",
                     "        resp = msg['response']",
                     "        rid = resp['request_id']",
                     "        if rid == 'tl_req':",
-                    "            send({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':holder_sid,'cwd':'/sandbox','tools':['mcp__opencode__read'],'mcp_servers':[{'name':'opencode','status':'connected','source':'sdk'}],'model':model,'permissionMode':'default','slash_commands':[],'skills':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'})",
+                    "            emit_init()",
                     "        elif rid == 'tc_req':",
                     "            out_txt = resp['response']['mcp_response']['result']['content'][0]['text']",
                     "            send({'type':'assistant','session_id':holder_sid,'message':{'id':'msg_2','role':'assistant','model':model,'content':[{'type':'text','text':f'tool_roundtrip_ok:{out_txt}'}],'usage':{'input_tokens':12,'output_tokens':6}}})",
                     "            send({'type':'result','subtype':'success','is_error':False,'result':f'tool_roundtrip_ok:{out_txt}','session_id':holder_sid,'stop_reason':'end_turn','usage':{'input_tokens':20,'output_tokens':10}})",
                     "    elif mtype == 'user':",
+                    "        emit_init()",
                     "        txt = msg['message']['content'][0]['text']",
                     "        if txt.startswith('HANG:'):",
                     "            marker = txt.split(':', 1)[1]",
@@ -3136,7 +3144,11 @@ class RemoteSessionTests(unittest.TestCase):
                                                 }}},
                                             }) + "\n").encode("utf-8"))
                                             sp.stdin.flush()
-                                elif ftype == "system" and frame.get("subtype") == "init":
+                                elif (
+                                    ftype == "control_response"
+                                    and isinstance(frame.get("response"), dict)
+                                    and frame["response"].get("request_id") == init_req["request_id"]
+                                ):
                                     sp.stdin.write((json.dumps({
                                         "type": "user",
                                         "uuid": "22222222-2222-4222-8222-222222222222",

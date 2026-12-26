@@ -52,6 +52,25 @@ def send(obj):
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\\n")
     sys.stdout.flush()
 
+has_mcp = False
+sys_init_sent = False
+
+def emit_system_init(tools_override=None):
+    global sys_init_sent
+    if sys_init_sent:
+        return
+    sys_init_sent = True
+    tools = (["mcp__opencode__read"] if has_mcp else []) if tools_override is None else tools_override
+    mcp_servers = [{"name": "opencode", "status": "connected", "source": "sdk"}] if has_mcp else []
+    send({
+        "type": "system", "subtype": "init",
+        "uuid": "11111111-1111-4111-8111-111111111111",
+        "session_id": holder_sid, "cwd": "/sandbox/app",
+        "tools": tools, "mcp_servers": mcp_servers, "model": model,
+        "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
+        "apiKeySource": "none", "claude_code_version": "2.1.257",
+    })
+
 for raw in sys.stdin:
     line = raw.strip()
     if not line:
@@ -79,7 +98,7 @@ for raw in sys.stdin:
                 },
             })
             has_mcp = "sdkMcpServers" in req
-            if has_mcp:
+            if has_mcp and "sdkMcpServerManifests" not in req:
                 send({
                     "type": "control_request", "request_id": "tl_req",
                     "request": {
@@ -87,29 +106,11 @@ for raw in sys.stdin:
                         "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                     },
                 })
-            else:
-                send({
-                    "type": "system", "subtype": "init",
-                    "uuid": "11111111-1111-4111-8111-111111111111",
-                    "session_id": holder_sid, "cwd": "/sandbox/app",
-                    "tools": [], "mcp_servers": [], "model": model,
-                    "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
-                    "apiKeySource": "none", "claude_code_version": "2.1.257",
-                })
     elif mtype == "control_response":
         resp = msg["response"]
         rid = resp["request_id"]
         if rid == "tl_req":
-            send({
-                "type": "system", "subtype": "init",
-                "uuid": "11111111-1111-4111-8111-111111111111",
-                "session_id": holder_sid, "cwd": "/sandbox/app",
-                "tools": ["mcp__opencode__read"],
-                "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
-                "model": model, "permissionMode": "default",
-                "slash_commands": [], "plugins": [], "skills": [],
-                "apiKeySource": "none", "claude_code_version": "2.1.257",
-            })
+            emit_system_init()
         elif rid == "tc_req":
             tag = os.path.basename(cfg_dir)
             out_txt = resp["response"]["mcp_response"]["result"]["content"][0]["text"]
@@ -130,6 +131,32 @@ for raw in sys.stdin:
             })
     elif mtype == "user":
         txt = msg["message"]["content"][0]["text"]
+        if txt == "M3_TOOLS_LIST":
+            send({
+                "type": "control_request", "request_id": "tl_req",
+                "request": {
+                    "subtype": "mcp_message", "server_name": "opencode",
+                    "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                },
+            })
+            # Wait for tl_req reply before tool_use; emit tool_use after reading tl_req below
+            for raw2 in sys.stdin:
+                line2 = raw2.strip()
+                if not line2:
+                    continue
+                msg2 = json.loads(line2)
+                if msg2.get("type") == "control_response" and msg2["response"]["request_id"] == "tl_req":
+                    emit_system_init()
+                    break
+        elif txt == "EXTRA_INIT_TOOL":
+            emit_system_init(["mcp__opencode__read", "mcp__opencode__extra"])
+            continue
+        elif txt == "MISSING_INIT_TOOL":
+            emit_system_init([])
+            continue
+        else:
+            # Measured M1 order (real Claude Code 2.1.355): system/init arrives after first user message
+            emit_system_init()
         if txt == "LEAK_TOKEN":
             send({
                 "type": "assistant", "session_id": holder_sid,
@@ -350,7 +377,11 @@ def _run_shim_turn(*, routes_path: Path, opaque_model: str, cwd: str, prompt: st
                                 },
                             }}},
                         })
-            elif ftype == "system" and frame.get("subtype") == "init":
+            elif (
+                ftype == "control_response"
+                and isinstance(frame.get("response"), dict)
+                and frame["response"].get("request_id") == "init1"
+            ):
                 _write_line({
                     "type": "user", "uuid": "22222222-2222-4222-8222-222222222222",
                     "parent_tool_use_id": None, "client_composed": True,
@@ -5502,6 +5533,189 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 legacy, expected_provider="claude", expected_account_key=snap.account_hold_key,
             )
             self.assertIsNone(leg_rec.finding_kind)
+
+    def test_manifest_tools_m1_without_tools_list_m3_fallback_and_init_tool_refusals(self):
+        """Full shim -> relay -> broker -> holder chain: M1 (manifest, zero tools/list), M3, and init tool refusals."""
+        import io
+        from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+        with tempfile.TemporaryDirectory(prefix="oc-m1-") as td:
+            base = Path(td)
+            os.chmod(base, 0o700)
+            cfg_root = base / "cfg"
+            sbox_root = base / "opencode-sandbox"
+            state_root = base / "state"
+            home_dir = base / "home"
+            for d in (cfg_root, sbox_root, state_root, home_dir):
+                d.mkdir(mode=0o700)
+                os.chmod(d, 0o700)
+
+            inst_src, _pin = _make_fake_claude_install(base)
+            mgr = t2c_profiles.ClaudeProfileManager(
+                state_root=state_root,
+                sandbox_root=sbox_root,
+                allow_closed_live_route_for_testing=True,
+            )
+            mgr.connect(
+                "work",
+                install_root=inst_src,
+                auth_runner=lambda _b, c: (
+                    (c / ".credentials.json").write_text('{"ok":true}', encoding="utf-8"),
+                    os.chmod(c / ".credentials.json", 0o600),
+                    t2c_profiles.AuthStatusResult("2.1.257", "claude", "11111111-1111-4111-8111-111111111111"),
+                )[-1],
+                stream=io.StringIO(),
+                billing_prompt_fn=lambda _p: "y",
+            )
+            ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=home_dir,
+                config_root=cfg_root,
+                sandbox_root=sbox_root,
+                state_root=state_root,
+                mounted_homes=(sbox_root,),
+                runner_factory=_fake_runner_factory,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+            )
+            spec = ProviderInstanceSpec(
+                kind="claude", label="work", auth_mode="subscription", enabled=True, tools="on",
+            )
+            cfg = ProviderConfig(
+                instances=(spec,),
+                provider_defaults={"claude": "work"},
+                launch=LaunchDefaults(default_provider=("claude", "work"), default_model="claude-sonnet-4-6"),
+            )
+            plan = plan_interactive_launch(
+                instance_name="default",
+                cwd="app",
+                provider_filter="",
+                cli_ui_mode="full",
+                config=cfg,
+                adapters={"claude": ad},
+                terminal=_AutoTerminal(),
+            )
+            pf = plan.admitted[0]
+            self.assertEqual(pf.readiness, ReadinessState.READY)
+            slot_root = base / "slot"
+            slot_root.mkdir(mode=0o700)
+            os.chmod(slot_root, 0o700)
+            tok = "tok-m1-e2e-0123456789abcdef012345"
+            budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
+            ad.configure_launch_context(derived_cwd="/sandbox/app", foreign_model_labels={}, claude_slot_count=1)
+            with ad.open_slot(
+                pf,
+                slot_index=0,
+                slot_root=slot_root,
+                port=0,
+                worker_token=tok,
+                acknowledged_exposure_digest="",
+                on_revoke=lambda: None,
+                request_budget=budget,
+            ) as handle:
+                rel_stop = threading.Event()
+                bound: list[int] = []
+                ready = threading.Event()
+                t_rel = threading.Thread(
+                    target=t2c_relay.serve,
+                    kwargs=dict(
+                        lease_status=lambda: "terminal" if rel_stop.is_set() else "active",
+                        lease_active=lambda: not rel_stop.is_set(),
+                        active_record=b"inc_w 1 active\n",
+                        proof=handle.job.relay_proof,
+                        provider_socket_path=handle.job.provider_socket,
+                        port=0,
+                        on_bound=lambda p: (bound.append(p), ready.set()),
+                    ),
+                    daemon=True,
+                )
+                t_rel.start()
+                self.assertTrue(ready.wait(timeout=3.0))
+                handle.activate_route()
+                try:
+                    mounts = t2c_session_adapter.prepare_claude_agent_mounts(
+                        base / "launch",
+                        plan=plan,
+                        slot_ports={"claude--work": bound[0]},
+                        slot_tokens={"claude--work": tok},
+                    )
+                    opaque_sonnet = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+
+                    # 1. Measured M1 default: manifest supplied, ZERO tools/list on wire, full tool_call succeeds!
+                    m1_frames = _run_shim_turn(
+                        routes_path=mounts.routes_path,
+                        opaque_model=opaque_sonnet,
+                        prompt="m1-no-tools-list",
+                        cwd="/sandbox/app",
+                    )
+                    m1_methods = [
+                        fr["request"]["message"]["method"]
+                        for fr in m1_frames
+                        if fr.get("type") == "control_request"
+                        and isinstance(fr.get("request"), dict)
+                        and fr["request"].get("subtype") == "mcp_message"
+                    ]
+                    self.assertNotIn("tools/list", m1_methods)
+                    self.assertIn("tools/call", m1_methods)
+                    m1_result = next(fr for fr in m1_frames if fr.get("type") == "result")
+                    self.assertFalse(m1_result.get("is_error"), m1_result)
+                    self.assertIn("sandbox-tool-ok:m1-no-tools-list", str(m1_result.get("result", "")))
+
+                    # 2. Separate M3 case: tools/list before system/init also succeeds!
+                    m3_frames = _run_shim_turn(
+                        routes_path=mounts.routes_path,
+                        opaque_model=opaque_sonnet,
+                        prompt="M3_TOOLS_LIST",
+                        cwd="/sandbox/app",
+                    )
+                    m3_methods = [
+                        fr["request"]["message"]["method"]
+                        for fr in m3_frames
+                        if fr.get("type") == "control_request"
+                        and isinstance(fr.get("request"), dict)
+                        and fr["request"].get("subtype") == "mcp_message"
+                    ]
+                    self.assertIn("tools/list", m3_methods)
+                    self.assertIn("tools/call", m3_methods)
+                    m3_result = next(fr for fr in m3_frames if fr.get("type") == "result")
+                    self.assertFalse(m3_result.get("is_error"), m3_result)
+                    self.assertIn("sandbox-tool-ok:M3_TOOLS_LIST", str(m3_result.get("result", "")))
+
+                    # 3. Additional tool in system/init -> refused!
+                    extra_frames = _run_shim_turn(
+                        routes_path=mounts.routes_path,
+                        opaque_model=opaque_sonnet,
+                        prompt="EXTRA_INIT_TOOL",
+                        cwd="/sandbox/app",
+                    )
+                    self.assertTrue(
+                        any(
+                            (fr.get("type") == "result" and fr.get("is_error") is True)
+                            or fr.get("type") == "holder_error"
+                            for fr in extra_frames
+                        ),
+                        f"expected refusal on extra init tool, got {extra_frames}",
+                    )
+                    self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in extra_frames))
+
+                    # 4. Missing tool in system/init -> refused!
+                    missing_frames = _run_shim_turn(
+                        routes_path=mounts.routes_path,
+                        opaque_model=opaque_sonnet,
+                        prompt="MISSING_INIT_TOOL",
+                        cwd="/sandbox/app",
+                    )
+                    self.assertTrue(
+                        any(
+                            (fr.get("type") == "result" and fr.get("is_error") is True)
+                            or fr.get("type") == "holder_error"
+                            for fr in missing_frames
+                        ),
+                        f"expected refusal on missing init tool, got {missing_frames}",
+                    )
+                    self.assertFalse(any(fr.get("type") == "system" and fr.get("subtype") == "init" for fr in missing_frames))
+                finally:
+                    rel_stop.set()
+                    t_rel.join(timeout=3.0)
 
 
 if __name__ == "__main__":

@@ -2125,7 +2125,12 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                                         _put({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "read", "description": "R", "inputSchema": {"type": "object"}}]}}}}})
                                     elif meth == "tools/call":
                                         _put({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}}}})
-                                elif auto_tool and fr.get("type") == "system":
+                                elif (
+                                    auto_tool
+                                    and fr.get("type") == "control_response"
+                                    and isinstance(fr.get("response"), dict)
+                                    and fr["response"].get("request_id") == "init1"
+                                ):
                                     _put({"type": "user", "uuid": "22222222-2222-4222-8222-222222222222", "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}})
                                 elif fr.get("type") in ("result", "holder_error"):
                                     break

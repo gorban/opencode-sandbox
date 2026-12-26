@@ -365,7 +365,7 @@ class ClaudeT2cHolder:
         self._expect_opencode_mcp = False
         self._manifest_tools: frozenset[str] | None = None
         self._registered_hooks: dict[str, str] = {}
-        self._discovered_tools: frozenset[str] = frozenset()
+        self._discovered_tools: frozenset[str] | None = None
         self._interrupt_in_flight = False
         self._post_interrupt_deadline: float | None = None
         self._turn_claim_open = False
@@ -533,6 +533,14 @@ class ClaudeT2cHolder:
             write_sandbox(_typed_error_frame("tool_call_expired", TOOL_CALL_EXPIRED_MESSAGE))
             return False
         if correlated.discovered_tools is not None:
+            if self._correlator.init_predicate_passed:
+                raise T2cRefusal(
+                    "post_init_tools_list_refused",
+                    direction=_DIR_S2H,
+                    message_type=_TYPE_CTRL_RESP,
+                    subtype="tools/list",
+                    refusal_class="sandbox",
+                )
             self._discovered_tools = correlated.discovered_tools
         if correlated.triggers_upstream:
             if self._on_mid_dispatch_recheck is not None:
@@ -837,11 +845,18 @@ class ClaudeT2cHolder:
         write_sandbox(encode_t2c_line(clean))
         return True
 
+    def _expected_init_tools(self) -> frozenset[str]:
+        if not self._expect_opencode_mcp:
+            return frozenset()
+        if self._discovered_tools is not None:
+            return self._discovered_tools
+        return self._manifest_tools if self._manifest_tools is not None else frozenset()
+
     def _handle_child_system(self, frame: Mapping[str, object], *, write_sandbox: Callable[[bytes], None]) -> bool:
         if self._correlator.init_predicate_passed:
             expected_tools = self._correlator.frozen_tools or frozenset()
         else:
-            expected_tools = self._discovered_tools if self._expect_opencode_mcp else frozenset()
+            expected_tools = self._expected_init_tools()
         clean = validate_system_frame(
             frame,
             expected_holder_session=self._cfg.holder_session_id,

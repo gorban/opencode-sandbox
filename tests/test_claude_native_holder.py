@@ -3604,3 +3604,204 @@ for line in sys.stdin:
             with self.assertRaises(t2c_launch.T2cRefusal):
                 t2c_namespace.cleanup_stale_oauth_refresh_lock(cfg_cl)
             (cfg_cl / ".claude.json.tmp.2.deadbeef").rmdir()
+
+    def test_manifest_tools_holder_m1_m3_post_init_tools_list_and_refusals(self):
+        from oc_claude import t2c_holder, t2c_launch, t2c_protocol
+
+        def _make_holder() -> t2c_holder.ClaudeT2cHolder:
+            return t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True), token_canaries=())
+
+        def _sys_init_line(tools: list[str]) -> bytes:
+            return t2c_protocol.encode_t2c_line({
+                "type": "system",
+                "subtype": "init",
+                "uuid": _C2_SYS_UUID,
+                "session_id": _C2_HOLDER_SID,
+                "cwd": "/host/real",
+                "tools": tools,
+                "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
+                "model": _C2_REAL_SONNET,
+                "permissionMode": "default",
+                "slash_commands": [],
+                "plugins": [],
+                "skills": [],
+                "apiKeySource": "none",
+                "claude_code_version": "2.1.257",
+            })
+
+        # 1. M1 measured order: manifest supplied, ZERO MCP tools/list, user before system/init -> succeeds & freezes
+        h_m1 = _make_holder()
+        c_out: list[bytes] = []
+        s_out: list[bytes] = []
+        h_m1.process_sandbox_line(_c2_init_req(), write_child=c_out.append, write_sandbox=s_out.append)
+        h_m1.process_child_line(_c2_init_resp(), write_child=c_out.append, write_sandbox=s_out.append)
+        h_m1.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "user",
+                "uuid": "22222222-2222-4222-8222-222222222222",
+                "parent_tool_use_id": None,
+                "client_composed": True,
+                "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+            }),
+            write_child=c_out.append,
+            write_sandbox=s_out.append,
+        )
+        h_m1.process_child_line(_sys_init_line(["mcp__opencode__read"]), write_child=c_out.append, write_sandbox=s_out.append)
+        self.assertTrue(h_m1._correlator.init_predicate_passed)
+        self.assertEqual(h_m1._correlator.frozen_tools, frozenset({"read"}))
+
+        # Tool call for manifested tool succeeds immediately without any prior tools/list
+        h_m1.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request",
+                "request_id": "tc_1",
+                "request": {
+                    "subtype": "mcp_message",
+                    "server_name": "opencode",
+                    "message": {
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "read",
+                            "arguments": {"path": "/sandbox/app/README.md"},
+                            "_meta": {"claudecode/toolUseId": "tu_1", "progressToken": 9},
+                        },
+                    },
+                },
+            }),
+            write_child=c_out.append,
+            write_sandbox=s_out.append,
+        )
+
+        # Post-init child tools/list request is refused hard and never widens frozen_tools
+        with self.assertRaises(t2c_launch.T2cRefusal) as post_err:
+            h_m1.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "control_request",
+                    "request_id": "late_tl",
+                    "request": {
+                        "subtype": "mcp_message",
+                        "server_name": "opencode",
+                        "message": {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
+                    },
+                }),
+                write_child=c_out.append,
+                write_sandbox=s_out.append,
+            )
+        self.assertEqual(post_err.exception.code, "post_init_tools_list_refused")
+        self.assertEqual(h_m1._correlator.frozen_tools, frozenset({"read"}))
+
+        # 2. Additional tool or missing tool in system/init under M1 manifest -> refused
+        for bad_tools in (["mcp__opencode__read", "mcp__opencode__extra"], []):
+            h_bad = _make_holder()
+            c_b: list[bytes] = []
+            s_b: list[bytes] = []
+            h_bad.process_sandbox_line(_c2_init_req(), write_child=c_b.append, write_sandbox=s_b.append)
+            h_bad.process_child_line(_c2_init_resp(), write_child=c_b.append, write_sandbox=s_b.append)
+            with self.assertRaises(t2c_launch.T2cRefusal) as bad_err:
+                h_bad.process_child_line(_sys_init_line(bad_tools), write_child=c_b.append, write_sandbox=s_b.append)
+            self.assertEqual(bad_err.exception.code, "system_init_tools_predicate_failed")
+
+        # 3. Manifest without sdkMcpServers or with non-opencode server name stays refused
+        init_no_servers = json.loads(_c2_init_req().decode("utf-8"))
+        init_no_servers["request"].pop("sdkMcpServers")
+        h_ns = _make_holder()
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            h_ns.process_sandbox_line(t2c_protocol.encode_t2c_line(init_no_servers), write_child=[].append, write_sandbox=[].append)
+
+        init_bad_srv = json.loads(_c2_init_req().decode("utf-8"))
+        init_bad_srv["request"]["sdkMcpServerManifests"] = {
+            "other": init_bad_srv["request"]["sdkMcpServerManifests"]["opencode"],
+        }
+        h_bs = _make_holder()
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            h_bs.process_sandbox_line(t2c_protocol.encode_t2c_line(init_bad_srv), write_child=[].append, write_sandbox=[].append)
+
+        # 4. Pre-init tools/list returning empty set STILL overrides fallback and fails against manifest
+        h_empty = _make_holder()
+        c_e: list[bytes] = []
+        s_e: list[bytes] = []
+        h_empty.process_sandbox_line(_c2_init_req(), write_child=c_e.append, write_sandbox=s_e.append)
+        h_empty.process_child_line(_c2_init_resp(), write_child=c_e.append, write_sandbox=s_e.append)
+        h_empty.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request",
+                "request_id": "tl_e",
+                "request": {
+                    "subtype": "mcp_message",
+                    "server_name": "opencode",
+                    "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                },
+            }),
+            write_child=c_e.append,
+            write_sandbox=s_e.append,
+        )
+        h_empty.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "tl_e",
+                    "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}},
+                },
+            }),
+            write_child=c_e.append,
+            write_sandbox=s_e.append,
+        )
+        with self.assertRaises(t2c_launch.T2cRefusal) as empty_err:
+            h_empty.process_child_line(_sys_init_line(["mcp__opencode__read"]), write_child=c_e.append, write_sandbox=s_e.append)
+        self.assertEqual(empty_err.exception.code, "system_init_tools_predicate_failed")
+
+        # 5. Late sandbox reply to an in-flight pre-init tools/list arriving AFTER system/init is refused!
+        h_race = _make_holder()
+        c_r: list[bytes] = []
+        s_r: list[bytes] = []
+        h_race.process_sandbox_line(_c2_init_req(), write_child=c_r.append, write_sandbox=s_r.append)
+        h_race.process_child_line(_c2_init_resp(), write_child=c_r.append, write_sandbox=s_r.append)
+        h_race.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request",
+                "request_id": "tl_race",
+                "request": {
+                    "subtype": "mcp_message",
+                    "server_name": "opencode",
+                    "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                },
+            }),
+            write_child=c_r.append,
+            write_sandbox=s_r.append,
+        )
+        h_race.process_child_line(_sys_init_line(["mcp__opencode__read"]), write_child=c_r.append, write_sandbox=s_r.append)
+        self.assertEqual(h_race._correlator.frozen_tools, frozenset({"read"}))
+        with self.assertRaises(t2c_launch.T2cRefusal) as race_err:
+            h_race.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": "tl_race",
+                        "response": {
+                            "mcp_response": {
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "tools": [
+                                        {"name": "read", "description": "Read", "inputSchema": {"type": "object"}},
+                                        {"name": "extra", "description": "Extra", "inputSchema": {"type": "object"}},
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                }),
+                write_child=c_r.append,
+                write_sandbox=s_r.append,
+            )
+        self.assertEqual(race_err.exception.code, "post_init_tools_list_refused")
+        self.assertEqual(h_race._correlator.frozen_tools, frozenset({"read"}))
+
+        # 6. Neither tools/list nor manifest -> _expected_init_tools fails closed to empty set
+        h_none = _make_holder()
+        h_none._expect_opencode_mcp = True
+        self.assertEqual(h_none._expected_init_tools(), frozenset())
