@@ -1625,6 +1625,8 @@ def _build_disclosure_bytes(label: str) -> bytes:
         f"Starting isolated Claude sign-in for profile '{label}' (timeout {int(LOGIN_TIMEOUT_S)}s; press Ctrl-C to cancel).\n"
         "Host ~/.claude is untouched; oc-sandbox never opens, reads, copies, or logs credentials.\n"
         "Credentials stay in the private host holder profile and never enter the sandbox or any remote computer.\n"
+        "Claude Code includes your Anthropic account email in model context; oc-sandbox blocks exact outbound "
+        "matches unless you send the address in the session, which cannot prevent spelled-out, encoded, or partial leaks.\n"
     ).encode("utf-8")
 
 

@@ -62,6 +62,7 @@ from .t2c_egress import (
     validate_egress_target,
 )
 from .t2c_egress_bridge import start_bridged_unit_process
+from .t2c_egress import ACCOUNT_EMAIL_INACTIVE_NOTICE, LaunchEmailExemptionState
 from .t2c_holder import ClaudeT2cHolder, HolderConfig
 from .t2c_profiles import (
     BillingAttestation,
@@ -684,6 +685,16 @@ class ClaudeT2cBroker:
         self._slot_live_id: str = ""
         self._job_call_counter = SharedJobCallCounter()
         self._acct_lock = threading.Lock()
+        self._email_exemption = LaunchEmailExemptionState()
+        self._email_inactive_noticed = False
+
+    def _emit_email_filter_inactive_once(self) -> None:
+        with self._lock:
+            if self._email_inactive_noticed:
+                return
+            self._email_inactive_noticed = True
+        with suppress(OSError):
+            sys.stderr.write(f"{ACCOUNT_EMAIL_INACTIVE_NOTICE}\n")
 
     def _is_wait_aborted(self) -> bool:
         return (
@@ -1271,11 +1282,13 @@ class ClaudeT2cBroker:
         def _settle_turn(frame: Mapping[str, object], completed: bool) -> None:
             assert accountant is not None
             last_step = holder_ref[0].consume_step_usage() if holder_ref else None
+            policy_stop = frame.get("_policy_stop") is True
             with self._acct_lock:
                 accountant.settle_turn_result(
                     usage_pair=extract_claude_usage_pair(frame),
                     last_step_usage=last_step,
                     upstream_completed=completed,
+                    policy_stop=policy_stop,
                 )
 
         def _on_cred_leak(_ref: T2cRefusal) -> None:
@@ -1388,6 +1401,8 @@ class ClaudeT2cBroker:
                 exit_after_normal_result=self._exit_after_normal_result,
                 foreign_model_labels=self._foreign_labels,
                 private_paths=self._build_holder_private_paths(private_root),
+                email_exemption=self._email_exemption,
+                on_email_filter_inactive=self._emit_email_filter_inactive_once,
             )
             entered_pending = [False]
 

@@ -7,6 +7,7 @@ import hmac
 from ipaddress import IPv4Address, IPv6Address
 import re
 import secrets
+import threading
 from urllib.parse import quote as url_quote
 
 from oc_egress.policy import canonicalize_ip, is_iana_globally_reachable_unicast, is_non_overridable
@@ -361,3 +362,300 @@ def run_offline_canary_suite(
     )
     results.append(CanaryCheckResult("benign_known_path_preserved", benign_out is not None and benign_out["message"]["content"][0]["text"] == benign_text))
     return tuple(results)
+
+
+ACCOUNT_EMAIL_BLOCKED_CODE = "account_email_blocked"
+ACCOUNT_EMAIL_REFUSAL_CLASS = "account_email"
+ACCOUNT_EMAIL_BLOCKED_MESSAGE = (
+    "Claude response was blocked because it included your account email address; "
+    "write the address in your question if Claude should use it."
+)
+ACCOUNT_EMAIL_INACTIVE_NOTICE = (
+    "Notice: Claude account email was not reported at initialization; "
+    "the outbound account-email filter is inactive for this session."
+)
+
+MIN_ACCOUNT_EMAIL_LEN = 5
+MAX_ACCOUNT_EMAIL_LEN = 254
+
+_ASCII_LOWER_TABLE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+_DELTA_TYPE_BY_FIELD: Mapping[str, str] = {
+    "text": "text_delta",
+    "thinking": "thinking_delta",
+    "partial_json": "input_json_delta",
+    "signature": "signature_delta",
+}
+_FIELD_BY_DELTA_TYPE: Mapping[str, str] = {v: k for k, v in _DELTA_TYPE_BY_FIELD.items()}
+_CONTENT_BLOCK_START_FIELDS: tuple[str, ...] = ("text", "thinking", "signature")
+_DELTA_STREAM_FIELDS: tuple[str, ...] = ("text", "thinking", "partial_json", "signature")
+
+
+def ascii_lower_preserving_len(text: str) -> str:
+    """Lowercase ASCII A-Z only so string length and slice indices never shift."""
+    return text.translate(_ASCII_LOWER_TABLE)
+
+
+def normalize_account_email(raw: object) -> str | None:
+    """Validate and ASCII-lowercase an account email, returning None on degenerate input."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not MIN_ACCOUNT_EMAIL_LEN <= len(cleaned) <= MAX_ACCOUNT_EMAIL_LEN:
+        return None
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    local, sep, domain = cleaned.partition("@")
+    if not sep or not local or "@" in domain:
+        return None
+    if "." not in domain or domain.startswith(".") or domain.endswith(".") or ".." in domain:
+        return None
+    return ascii_lower_preserving_len(cleaned)
+
+
+def extract_initialize_account_email(frame: Mapping[str, object]) -> str | None:
+    """Extract and normalize `response.response.account.email` from raw `initialize` reply."""
+    resp = frame.get("response")
+    if type(resp) is not dict:
+        return None
+    body = resp.get("response")
+    if type(body) is not dict:
+        return None
+    account = body.get("account")
+    if type(account) is not dict:
+        return None
+    return normalize_account_email(account.get("email"))
+
+
+def build_kmp_lps(pattern: str) -> tuple[int, ...]:
+    """Compute KMP longest-proper-prefix-suffix fallback table for non-empty pattern."""
+    lps = [0] * len(pattern)
+    length = 0
+    idx = 1
+    while idx < len(pattern):
+        if pattern[idx] == pattern[length]:
+            length += 1
+            lps[idx] = length
+            idx += 1
+        elif length > 0:
+            length = lps[length - 1]
+        else:
+            idx += 1
+    return tuple(lps)
+
+
+class LaunchEmailExemptionState:
+    """In-RAM launch-scoped flag shared across holder processes for one (launch, profile)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._exempt = False
+
+    def is_exempt(self) -> bool:
+        with self._lock:
+            return self._exempt
+
+    def mark_exempt(self) -> None:
+        with self._lock:
+            self._exempt = True
+
+
+def _extract_text_blocks(blocks: object) -> list[str]:
+    if not isinstance(blocks, list):
+        return []
+    out: list[str] = []
+    for blk in blocks:
+        if type(blk) is dict and blk.get("type") == "text":
+            txt = blk.get("text")
+            if type(txt) is str and txt:
+                out.append(txt)
+    return out
+
+
+def _raise_email_blocked(*, message_type: str, field: str) -> None:
+    raise T2cRefusal(
+        ACCOUNT_EMAIL_BLOCKED_CODE,
+        direction=_DIR_H2S,
+        message_type=message_type,
+        field=field,
+        refusal_class=ACCOUNT_EMAIL_REFUSAL_CLASS,
+    )
+
+
+class AccountEmailFilter:
+    """Per-holder outbound email scanner with KMP streaming prefix holdback."""
+
+    def __init__(self, *, exemption: LaunchEmailExemptionState | None = None) -> None:
+        self._exemption = exemption if exemption is not None else LaunchEmailExemptionState()
+        self._email_lower: str | None = None
+        self._lps: tuple[int, ...] = ()
+        self._boundary_re: re.Pattern[str] | None = None
+        self._pre_init_texts: list[str] = []
+        self._streams: dict[tuple[int, str], str] = {}
+
+    @property
+    def is_active(self) -> bool:
+        return self._email_lower is not None
+
+    @property
+    def is_exempt(self) -> bool:
+        return self._exemption.is_exempt()
+
+    def observe_pre_init_request(self, frame: Mapping[str, object]) -> None:
+        """Buffer sandbox `initialize` prompt strings briefly until `initialize` response arrives."""
+        req = frame.get("request")
+        if type(req) is not dict:
+            return
+        for key in ("appendSystemPrompt", "systemPrompt"):
+            val = req.get(key)
+            if type(val) is str and val:
+                self._pre_init_texts.append(val)
+            elif isinstance(val, list):
+                self._pre_init_texts.extend(item for item in val if type(item) is str and item)
+
+    def configure_from_initialize_frame(self, frame: Mapping[str, object]) -> bool:
+        """Bind filter to `account.email` from raw `initialize` response and drop pre-init buffer."""
+        pre_texts = tuple(self._pre_init_texts)
+        self._pre_init_texts.clear()
+        email_lower = extract_initialize_account_email(frame)
+        if email_lower is None:
+            return False
+        self._email_lower = email_lower
+        self._lps = build_kmp_lps(email_lower)
+        self._boundary_re = re.compile(
+            r"(?<![A-Za-z0-9._%+@-])" + re.escape(email_lower) + r"(?![A-Za-z0-9_%+@-]|\.[A-Za-z0-9-])"
+        )
+        for text in pre_texts:
+            self.observe_sandbox_text(text)
+        return True
+
+    def observe_sandbox_text(self, text: str) -> None:
+        """Grant launch exemption if sandbox-originated text contains exact bounded account email."""
+        if self._boundary_re is None or self._exemption.is_exempt() or not text:
+            return
+        if self._boundary_re.search(ascii_lower_preserving_len(text)) is not None:
+            self._exemption.mark_exempt()
+
+    def observe_sandbox_user_frame(self, frame: Mapping[str, object]) -> None:
+        """Scan sandbox-originated `user` frame text blocks for exact bounded account email."""
+        msg = frame.get("message")
+        if type(msg) is not dict:
+            return
+        content = msg.get("content")
+        if type(content) is str:
+            self.observe_sandbox_text(content)
+            return
+        for txt in _extract_text_blocks(content):
+            self.observe_sandbox_text(txt)
+
+    def observe_sandbox_control_response(self, frame: Mapping[str, object]) -> None:
+        """Scan sandbox-originated `tools/call` and `PostToolUse` text blocks for exact bounded email."""
+        resp = frame.get("response")
+        if type(resp) is not dict:
+            return
+        body = resp.get("response")
+        if type(body) is not dict:
+            return
+        mcp_resp = body.get("mcp_response")
+        if type(mcp_resp) is dict:
+            result = mcp_resp.get("result")
+            if type(result) is dict:
+                for txt in _extract_text_blocks(result.get("content")):
+                    self.observe_sandbox_text(txt)
+        hook_out = body.get("hookSpecificOutput")
+        if type(hook_out) is dict:
+            for txt in _extract_text_blocks(hook_out.get("updatedMCPToolOutput")):
+                self.observe_sandbox_text(txt)
+
+    def reset_message(self) -> None:
+        """Clear all per-(block_index, field) streaming holdback buffers on `message_start`."""
+        self._streams.clear()
+
+    def feed_stream(self, block_index: int, field_name: str, chunk: str) -> str:
+        """Advance KMP holdback for `(block_index, field_name)`; raise on match, return safe prefix."""
+        key = (block_index, field_name)
+        pattern = self._email_lower
+        if pattern is None or self._exemption.is_exempt():
+            held = self._streams.pop(key, "")
+            return held + chunk
+        if not chunk:
+            return ""
+        held = self._streams.pop(key, "")
+        j = len(held)
+        pat_len = len(pattern)
+        lps = self._lps
+        emit: list[str] = []
+        for orig_ch, low_ch in zip(chunk, ascii_lower_preserving_len(chunk)):
+            while j > 0 and low_ch != pattern[j]:
+                new_j = lps[j - 1]
+                drop = j - new_j
+                emit.append(held[:drop])
+                held = held[drop:]
+                j = new_j
+            if low_ch == pattern[j]:
+                held += orig_ch
+                j += 1
+                if j == pat_len:
+                    self._streams.clear()
+                    _raise_email_blocked(message_type="stream_event", field=field_name)
+            else:
+                emit.append(orig_ch)
+        if held:
+            self._streams[key] = held
+        return "".join(emit)
+
+    def flush_index(self, block_index: int) -> list[tuple[int, str, str]]:
+        """Pop and return any held non-matching prefixes for `block_index`."""
+        keys = [k for k in self._streams if k[0] == block_index]
+        return [(idx, fld, self._streams.pop((idx, fld))) for idx, fld in keys]
+
+    def flush_all(self) -> list[tuple[int, str, str]]:
+        """Pop and return all remaining held non-matching prefixes."""
+        items = [(idx, fld, val) for (idx, fld), val in self._streams.items()]
+        self._streams.clear()
+        return items
+
+    @staticmethod
+    def build_flush_frame(
+        *, session_alias: str, block_index: int, field_name: str, text: str,
+    ) -> dict[str, object]:
+        """Construct a validated `content_block_delta` frame to flush a held non-matching prefix."""
+        return {
+            "type": "stream_event",
+            "session_id": session_alias,
+            "event": {
+                "type": "content_block_delta",
+                "index": block_index,
+                "delta": {
+                    "type": _DELTA_TYPE_BY_FIELD[field_name],
+                    field_name: text,
+                },
+            },
+        }
+
+    def check_text(self, text: str, *, message_type: str, field: str) -> None:
+        """Raise `account_email_blocked` if non-exempt text contains the account email."""
+        pattern = self._email_lower
+        if pattern is None or self._exemption.is_exempt() or not text:
+            return
+        if pattern in ascii_lower_preserving_len(text):
+            self._streams.clear()
+            _raise_email_blocked(message_type=message_type, field=field)
+
+    def check_tree(self, obj: object, *, message_type: str, field: str) -> None:
+        """Recursively scan all string keys and values in an outbound JSON object."""
+        if self._email_lower is None or self._exemption.is_exempt():
+            return
+        stack: list[object] = [obj]
+        while stack:
+            cur = stack.pop()
+            if type(cur) is str:
+                self.check_text(cur, message_type=message_type, field=field)
+            elif isinstance(cur, Mapping):
+                for key, val in cur.items():
+                    stack.append(key)
+                    stack.append(val)
+            elif isinstance(cur, (list, tuple)):
+                stack.extend(cur)

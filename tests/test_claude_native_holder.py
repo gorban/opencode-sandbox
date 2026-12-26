@@ -4104,3 +4104,521 @@ for line in sys.stdin:
         corr.cancel_all_in_flight(now=100.2)
         corr.reset_for_new_process()
         self.assertEqual(corr._interrupt_cancelled_tool_rpc_ids, {})
+
+    def test_account_email_filter_normalization_kmp_holdback_exemption_and_surfaces(self) -> None:
+        from oc_claude import t2c_connect, t2c_egress as t2c_email_filter
+        from oc_providers import catalog
+
+        # 1. Normalization, ASCII length-preservation, and degenerate-input guards
+        self.assertEqual(
+            t2c_email_filter.normalize_account_email("  Alice.Bob+1@Example.COM \t"),
+            "alice.bob+1@example.com",
+        )
+        self.assertEqual(len(t2c_email_filter.ascii_lower_preserving_len("\u0130Alice@Ex.CO")), len("\u0130Alice@Ex.CO"))
+        for bad in (
+            None, 123, "", "a@b.", "a" * 250 + "@b.cd", "a b@c.de", "a@b.c\x7f",
+            "no-at-sign.com", "a@b@c.de", "@b.cd", "a@bcde", "a@.b.cd", "a@b.cd.", "a@b..cd",
+        ):
+            self.assertIsNone(t2c_email_filter.normalize_account_email(bad), repr(bad))
+        self.assertIsNone(t2c_email_filter.extract_initialize_account_email({}))
+        self.assertIsNone(t2c_email_filter.extract_initialize_account_email({"response": {"response": "bad"}}))
+        self.assertIsNone(t2c_email_filter.extract_initialize_account_email({"response": {"response": {"account": "bad"}}}))
+        self.assertIsNone(t2c_email_filter.extract_initialize_account_email({"response": {"response": {"account": {}}}}))
+        self.assertEqual(
+            t2c_email_filter.extract_initialize_account_email({"response": {"response": {"account": {"email": "A@B.CD"}}}}),
+            "a@b.cd",
+        )
+
+        # 2. KMP holdback across every split position, 1-char splits, mixed case, end-of-block, and overlapping non-matches
+        def _make_filter(email: str, *, exemption=None):
+            flt = t2c_email_filter.AccountEmailFilter(exemption=exemption)
+            self.assertTrue(flt.configure_from_initialize_frame({"response": {"response": {"account": {"email": email}}}}))
+            self.assertTrue(flt.is_active)
+            return flt
+
+        target = "Alice@Example.com"
+        for split_idx in range(1, len(target)):
+            flt = _make_filter(target)
+            prefix_emit = flt.feed_stream(0, "text", "Hi " + target[:split_idx].swapcase())
+            self.assertEqual(prefix_emit, "Hi ")
+            self.assertEqual(flt.feed_stream(0, "text", ""), "")
+            with self.assertRaises(t2c_launch.T2cRefusal) as err:
+                flt.feed_stream(0, "text", target[split_idx:].upper() + " tail")
+            self.assertEqual(err.exception.code, t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE)
+            self.assertEqual(err.exception.refusal_class, t2c_email_filter.ACCOUNT_EMAIL_REFUSAL_CLASS)
+
+        # 1-char splits with email at end of block and two addresses in a row
+        flt_1 = _make_filter(target)
+        out_1: list[str] = []
+        blocked = False
+        for ch in "End: AlIcE@eXaMpLe.CoM":
+            try:
+                out_1.append(flt_1.feed_stream(0, "text", ch))
+            except t2c_launch.T2cRefusal as ref:
+                blocked = ref.code == t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE
+                break
+        self.assertTrue(blocked)
+        self.assertEqual("".join(out_1), "End: ")
+
+        flt_two = _make_filter(target)
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            flt_two.feed_stream(0, "text", f"{target} {target}")
+
+        # Overlapping KMP prefixes that turn out NOT to match: zero chars lost, exact order & case preserved
+        flt_ov1 = _make_filter("ab@ab.cd")
+        emitted_ov1 = (
+            flt_ov1.feed_stream(0, "text", "Ab@A")
+            + flt_ov1.feed_stream(0, "text", "b@A")
+            + flt_ov1.feed_stream(0, "text", "B.cX")
+            + "".join(t for _, _, t in flt_ov1.flush_all())
+        )
+        self.assertEqual(emitted_ov1, "Ab@Ab@AB.cX")
+
+        flt_ov2 = _make_filter("aa@a.co")
+        emitted_ov2 = (
+            flt_ov2.feed_stream(0, "text", "Aa")
+            + flt_ov2.feed_stream(0, "text", "A@a.C")
+            + flt_ov2.feed_stream(0, "text", "x")
+            + "".join(t for _, _, t in flt_ov2.flush_all())
+        )
+        self.assertEqual(emitted_ov2, "AaA@a.Cx")
+
+        # Partial prefix held then exemption flips mid-stream -> flushes held + chunk without losing chars
+        ex_mid = t2c_email_filter.LaunchEmailExemptionState()
+        flt_mid = _make_filter(target, exemption=ex_mid)
+        self.assertEqual(flt_mid.feed_stream(0, "text", "Alice@Ex"), "")
+        ex_mid.mark_exempt()
+        self.assertTrue(flt_mid.is_exempt)
+        self.assertEqual(flt_mid.feed_stream(0, "text", "ample.com"), "Alice@Example.com")
+        flt_mid.check_text(f"{target} {target}", message_type="assistant", field="frame")
+        flt_mid.check_tree({"a": [target, (target,)]}, message_type="assistant", field="frame")
+
+        # 3. Boundary checks and all sandbox-originated observation surfaces
+        for non_boundary in (
+            "notalice@example.com",
+            "bob.alice@example.com",
+            "alice@example.com.evil.org",
+            "alice@example.com2",
+            "alice@example.com_",
+            "",
+        ):
+            flt_b = _make_filter(target)
+            flt_b.observe_sandbox_text(non_boundary)
+            self.assertFalse(flt_b.is_exempt, non_boundary)
+
+        # Pre-init prompt buffer observed & dropped after configure
+        flt_pre = t2c_email_filter.AccountEmailFilter()
+        flt_pre.observe_pre_init_request({})
+        flt_pre.observe_pre_init_request({"request": {"appendSystemPrompt": "Author <ALICE@EXAMPLE.COM>"}})
+        self.assertTrue(flt_pre.configure_from_initialize_frame({"response": {"response": {"account": {"email": target}}}}))
+        self.assertEqual(flt_pre._pre_init_texts, [])
+        self.assertTrue(flt_pre.is_exempt)
+
+        # Sandbox user frame (str and list content) + tools/call + PostToolUse control_response
+        for obs_fn in (
+            lambda f: f.observe_sandbox_user_frame({"message": {"content": "mailto:alice@example.com"}}),
+            lambda f: f.observe_sandbox_user_frame({"message": {"content": [{"type": "text", "text": "Use (Alice@Example.com)"}]}}),
+            lambda f: f.observe_sandbox_control_response({"response": {"response": {"mcp_response": {"result": {"content": [{"type": "text", "text": "git <alice@example.com>"}]}}}}}),
+            lambda f: f.observe_sandbox_control_response({"response": {"response": {"hookSpecificOutput": {"updatedMCPToolOutput": [{"type": "text", "text": "owner: alice@example.com"}]}}}}),
+        ):
+            flt_s = _make_filter(target)
+            obs_fn(flt_s)
+            self.assertTrue(flt_s.is_exempt)
+
+        # Defensive non-dict/non-list shapes in sandbox observers and check_tree
+        flt_d = _make_filter(target)
+        flt_d.observe_sandbox_user_frame({})
+        flt_d.observe_sandbox_user_frame({"message": {"content": [{"type": "image"}, {"type": "text", "text": ""}]}})
+        flt_d.observe_sandbox_control_response({})
+        flt_d.observe_sandbox_control_response({"response": {"response": "bad"}})
+        flt_d.observe_sandbox_control_response({"response": {"response": {"mcp_response": {"result": "bad"}}}})
+        flt_d.observe_sandbox_control_response({"response": {"response": {"mcp_response": {"result": {"content": "bad"}}}}})
+        flt_d.observe_sandbox_control_response({"response": {"response": {"hookSpecificOutput": {"updatedMCPToolOutput": "bad"}}}})
+        self.assertFalse(flt_d.is_exempt)
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            flt_d.check_tree({target: ("ok",)}, message_type="assistant", field="frame")
+
+        # 4. Holder-level streaming flush, multi-surface blocking, missing-email notice, and zero-hold/zero-strike handle_refusal
+        def _boot_holder(email_val, *, notices=None, settled=None, strikes=None):
+            cfg = _c2_holder_config(tools_enabled=True)
+            if notices is not None:
+                from dataclasses import replace as _dc_replace
+                cfg = _dc_replace(cfg, on_email_filter_inactive=lambda: notices.append("inactive"))
+            h = t2c_holder.ClaudeT2cHolder(
+                cfg,
+                strike_tracker=strikes,
+                on_turn_settle=(lambda fr, ok: settled.append((fr, ok))) if settled is not None else None,
+            )
+            c_out: list[bytes] = []
+            s_out: list[bytes] = []
+            h.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "control_request", "request_id": "init_1",
+                    "request": {
+                        "subtype": "initialize", "appendSystemPrompt": "rules", "systemPromptSnapshot": False, "skills": [],
+                        "sdkMcpServers": ["opencode"],
+                        "sdkMcpServerManifests": {"opencode": {
+                            "initializeResult": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode", "version": "1.0.0"}},
+                            "toolsListResult": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                        }},
+                        "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                    },
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+            acct = {"apiKeySource": "none", "apiProvider": "firstParty", "subscriptionType": "max"}
+            if email_val is not None:
+                acct["email"] = email_val
+            h.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success", "request_id": "init_1",
+                        "response": {
+                            "commands": [], "agents": [], "output_style": "default", "available_output_styles": ["default"],
+                            "models": [{"value": _C2_REAL_SONNET, "displayName": "Sonnet", "description": "Sonnet"}],
+                            "account": acct, "claude_code_version": "2.1.257",
+                            "remote_control_available": False, "remote_control_auto_enable": False,
+                            "ide_rc_auto_enable_gate": False, "current_permission_mode": "default",
+                        },
+                    },
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+            h.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "system", "subtype": "init", "uuid": "11111111-1111-4111-8111-111111111111",
+                    "session_id": _C2_HOLDER_SID, "cwd": "/sandbox/work",
+                    "tools": ["mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
+                    "model": _C2_REAL_SONNET, "permissionMode": "default", "slash_commands": [],
+                    "plugins": [], "skills": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+            return h, c_out, s_out
+
+        # Missing email -> inactive, fires plain notice without crashing
+        notices: list[str] = []
+        h_no_email, c_ne, s_ne = _boot_holder(None, notices=notices)
+        self.assertFalse(h_no_email._outcome.account_email_filter_active)
+        self.assertEqual(notices, ["inactive"])
+        h_no_email.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "result", "subtype": "success", "is_error": False,
+                "result": target, "session_id": _C2_HOLDER_SID, "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 3},
+            }),
+            write_child=c_ne.append, write_sandbox=s_ne.append,
+        )
+        self.assertEqual(json.loads(s_ne[-1].decode("utf-8"))["result"], target)
+
+        # Active filter: flush held prefix before content_block_stop, index change, and message_delta
+        h_fl, c_fl, s_fl = _boot_holder(target)
+        self.assertTrue(h_fl._outcome.account_email_filter_active)
+        for ev in (
+            {"type": "message_start", "message": {"id": "m1", "role": "assistant", "model": _C2_REAL_SONNET, "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "Hi Alice@"}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-Alice@"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Alice@Ex"}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 4}},
+            {"type": "message_stop"},
+        ):
+            h_fl.process_child_line(
+                t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": ev}),
+                write_child=c_fl.append, write_sandbox=s_fl.append,
+            )
+        decoded_fl = [json.loads(b.decode("utf-8")) for b in s_fl]
+        ev_list = [f["event"] for f in decoded_fl if f.get("type") == "stream_event"]
+        # Held thinking and signature prefixes flush before content_block_stop(0), held text flushes before message_delta!
+        stop0_idx = next(i for i, e in enumerate(ev_list) if e.get("type") == "content_block_stop" and e.get("index") == 0)
+        self.assertEqual(ev_list[stop0_idx - 2]["delta"], {"type": "thinking_delta", "thinking": "Alice@"})
+        self.assertEqual(ev_list[stop0_idx - 1]["delta"], {"type": "signature_delta", "signature": "Alice@"})
+        mdelta_idx = next(i for i, e in enumerate(ev_list) if e.get("type") == "message_delta")
+        self.assertEqual(ev_list[mdelta_idx - 1]["delta"], {"type": "text_delta", "text": "Alice@Ex"})
+
+        # Interleaved blocks (block 0 partial -> block 1 delta -> block 0 completion) MUST still catch without leaking!
+        h_il, c_il, s_il = _boot_holder(target)
+        for ev in (
+            {"type": "message_start", "message": {"id": "m_il", "role": "assistant", "model": _C2_REAL_SONNET, "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Alice@"}},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "safe"}},
+        ):
+            h_il.process_child_line(
+                t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": ev}),
+                write_child=c_il.append, write_sandbox=s_il.append,
+            )
+        self.assertNotIn(b"Alice@", b"".join(s_il))
+        with self.assertRaises(t2c_launch.T2cRefusal) as il_err:
+            h_il.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "stream_event", "session_id": _C2_HOLDER_SID,
+                    "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Example.com"}},
+                }),
+                write_child=c_il.append, write_sandbox=s_il.append,
+            )
+        self.assertEqual(il_err.exception.code, t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE)
+        self.assertNotIn(b"Alice@", b"".join(s_il))
+
+        # Outbound surfaces: signature_delta, partial_json, assistant, result, tools/call, hook_callback -> all abort!
+        for bad_frame in (
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": f"s-{target}"}}},
+            {"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": f'{{"e":"{target}"}}'}}},
+            {"type": "assistant", "session_id": _C2_HOLDER_SID, "message": {"id": "m2", "role": "assistant", "model": _C2_REAL_SONNET, "content": [{"type": "text", "text": target}], "usage": {"input_tokens": 5, "output_tokens": 2}}},
+            {"type": "result", "subtype": "success", "is_error": False, "result": target, "session_id": _C2_HOLDER_SID, "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 2}},
+            {"type": "control_request", "request_id": "tc_bad", "flush": True, "request": {"subtype": "mcp_message", "server_name": "opencode", "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read", "arguments": {"path": target}}}}},
+            {"type": "control_request", "request_id": "hk_bad", "flush": True, "request": {"subtype": "hook_callback", "callback_id": "h0", "tool_use_id": "tu_1", "input": {"hook_event_name": "PreToolUse", "session_id": _C2_HOLDER_SID, "cwd": "/sandbox/work", "tool_name": "mcp__opencode__read", "tool_input": {"path": target}, "tool_use_id": "tu_1"}}},
+        ):
+            h_s, c_s, s_s = _boot_holder(target)
+            before_n = len(s_s)
+            with self.assertRaises(t2c_launch.T2cRefusal) as serr:
+                h_s.process_child_line(t2c_protocol.encode_t2c_line(bad_frame), write_child=c_s.append, write_sandbox=s_s.append)
+            self.assertEqual(serr.exception.code, t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE)
+            self.assertEqual(len(s_s), before_n)
+
+        # handle_refusal for account_email_blocked: zero hold (completed=True), zero strike, route_retired=False, fixed non-PII message
+        settled: list[tuple[dict, bool]] = []
+        strikes = t2c_correlator.JobStrikeTracker()
+        h_ref, c_r, s_r = _boot_holder(target, settled=settled, strikes=strikes)
+        h_ref.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "user", "uuid": "22222222-2222-4222-8222-222222222229",
+                "parent_tool_use_id": None, "client_composed": True,
+                "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+            }),
+            write_child=c_r.append, write_sandbox=s_r.append,
+        )
+        h_ref._set_turn_claim_open(True)
+        killed: list[bool] = []
+        ref = t2c_launch.T2cRefusal(
+            t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE,
+            direction="holder_to_sandbox", message_type="stream_event", field="text",
+            refusal_class=t2c_email_filter.ACCOUNT_EMAIL_REFUSAL_CLASS,
+        )
+        out_r = h_ref.handle_refusal(ref, kill_child=lambda: killed.append(True), write_sandbox=s_r.append)
+        self.assertEqual(killed, [True])
+        self.assertEqual(out_r.exit_reason, t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE)
+        self.assertFalse(out_r.route_retired)
+        self.assertEqual(strikes.strikes, 0)
+        self.assertEqual(settled, [({"_policy_stop": True}, True)])
+        err_fr = json.loads(s_r[-1].decode("utf-8"))
+        self.assertEqual(err_fr["result"], t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_MESSAGE)
+        self.assertIn("write the address in your question", err_fr["result"])
+        self.assertNotIn("alice@example.com", err_fr["result"].lower())
+        # OSError in write_sandbox during handle_refusal is swallowed cleanly (also covers on_turn_settle=None & closed claim)
+        h_ref2, _, _ = _boot_holder(target)
+        h_ref2._set_turn_claim_open(True)
+        out_r2 = h_ref2.handle_refusal(ref, kill_child=lambda: None, write_sandbox=lambda _b: (_ for _ in ()).throw(OSError("closed")))
+        self.assertFalse(out_r2.route_retired)
+        h_ref3, _, s_r3 = _boot_holder(target)
+        out_r3 = h_ref3.handle_refusal(ref, kill_child=lambda: None, write_sandbox=s_r3.append)
+        self.assertFalse(out_r3.route_retired)
+
+        # 5. Disclosure notices in claude connect and launch catalog
+        conn_disc = t2c_connect._build_disclosure_bytes("work").decode("utf-8")
+        self.assertIn("account email", conn_disc)
+        self.assertIn("spelled-out, encoded, or partial leaks", conn_disc)
+        cat_lines: list[str] = []
+        class _Term:
+            def write(self, msg: str) -> None:
+                cat_lines.append(msg)
+        spec_stub = type("S", (), {"qualified_name": "claude/work", "label": "work", "tools": "on", "rolling_5h_tokens": None, "rolling_7d_tokens": None})()
+        item_stub = type("I", (), {"spec": spec_stub, "handle": None})()
+        catalog._write_claude_policy_disclosure(_Term(), item_stub)
+        joined_cat = "\n".join(cat_lines)
+        self.assertIn("Claude email notice for claude/work:", joined_cat)
+        self.assertIn("spelled-out, encoded, or partial leaks", joined_cat)
+
+    def test_account_email_filter_r2_no_flush_on_ping_control_or_system_and_block_start_signature(self) -> None:
+        """Regression for P2-1 (no flush on ping/control_response/system/control_request) and P3-1 (block_start signature)."""
+        from oc_claude import t2c_egress as t2c_email_filter
+
+        target = "Alice@Example.com"
+
+        def _boot() -> tuple[t2c_holder.ClaudeT2cHolder, list[bytes], list[bytes]]:
+            h = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True))
+            c_out: list[bytes] = []
+            s_out: list[bytes] = []
+            h.process_sandbox_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "control_request", "request_id": "init_1",
+                    "request": {
+                        "subtype": "initialize", "appendSystemPrompt": "rules", "systemPromptSnapshot": False, "skills": [],
+                        "sdkMcpServers": ["opencode"],
+                        "sdkMcpServerManifests": {"opencode": {
+                            "initializeResult": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode", "version": "1.0.0"}},
+                            "toolsListResult": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                        }},
+                        "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                    },
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+            h.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success", "request_id": "init_1",
+                        "response": {
+                            "commands": [], "agents": [], "output_style": "default", "available_output_styles": ["default"],
+                            "models": [{"value": _C2_REAL_SONNET, "displayName": "Sonnet", "description": "Sonnet"}],
+                            "account": {"apiKeySource": "none", "apiProvider": "firstParty", "subscriptionType": "max", "email": target},
+                            "claude_code_version": "2.1.257",
+                            "remote_control_available": False, "remote_control_auto_enable": False,
+                            "ide_rc_auto_enable_gate": False, "current_permission_mode": "default",
+                        },
+                    },
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+            h.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "system", "subtype": "init", "uuid": "11111111-1111-4111-8111-111111111111",
+                    "session_id": _C2_HOLDER_SID, "cwd": "/sandbox/work",
+                    "tools": ["mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}],
+                    "model": _C2_REAL_SONNET, "permissionMode": "default", "slash_commands": [],
+                    "plugins": [], "skills": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
+                }),
+                write_child=c_out.append, write_sandbox=s_out.append,
+            )
+            return h, c_out, s_out
+
+        # 1. P2-1a: SSE ping between split deltas MUST NOT flush held prefix and MUST block email with 0 bytes leaked
+        h_ping, c_p, s_p = _boot()
+        for ev in (
+            {"type": "message_start", "message": {"id": "mp1", "role": "assistant", "model": _C2_REAL_SONNET, "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi Alice@"}},
+            {"type": "ping"},
+        ):
+            h_ping.process_child_line(
+                t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": ev}),
+                write_child=c_p.append, write_sandbox=s_p.append,
+            )
+        self.assertNotIn(b"Alice@", b"".join(s_p))
+        with self.assertRaises(t2c_launch.T2cRefusal) as p_err:
+            h_ping.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "stream_event", "session_id": _C2_HOLDER_SID,
+                    "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Example.com"}},
+                }),
+                write_child=c_p.append, write_sandbox=s_p.append,
+            )
+        self.assertEqual(p_err.exception.code, t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE)
+        self.assertNotIn(b"Alice@", b"".join(s_p))
+
+        # 2. P2-1b: Mid-stream control_response (context_usage), control_request (tools/call), and system MUST NOT flush held prefix
+        h_ctrl, c_c, s_c = _boot()
+        for ev in (
+            {"type": "message_start", "message": {"id": "mc1", "role": "assistant", "model": _C2_REAL_SONNET, "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Alice@"}},
+        ):
+            h_ctrl.process_child_line(
+                t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": ev}),
+                write_child=c_c.append, write_sandbox=s_c.append,
+            )
+        h_ctrl.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "cu_1", "request": {"subtype": "get_context_usage", "detail": "summary"}}),
+            write_child=c_c.append, write_sandbox=s_c.append,
+        )
+        h_ctrl.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "cu_1", "response": {"totalTokens": 100}},
+            }),
+            write_child=c_c.append, write_sandbox=s_c.append,
+        )
+        h_ctrl.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "tc_mid", "flush": True,
+                "request": {"subtype": "mcp_message", "server_name": "opencode", "message": {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "read", "arguments": {"path": "/sandbox/work/a"}}}},
+            }),
+            write_child=c_c.append, write_sandbox=s_c.append,
+        )
+        self.assertNotIn(b"Alice@", b"".join(s_c))
+        with self.assertRaises(t2c_launch.T2cRefusal) as c_err:
+            h_ctrl.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "stream_event", "session_id": _C2_HOLDER_SID,
+                    "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Example.com"}},
+                }),
+                write_child=c_c.append, write_sandbox=s_c.append,
+            )
+        self.assertEqual(c_err.exception.code, t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE)
+        self.assertNotIn(b"Alice@", b"".join(s_c))
+
+        # 3. Benign non-matching prefix survives ping + control_response and flushes cleanly at content_block_stop
+        h_ok, c_o, s_o = _boot()
+        for ev in (
+            {"type": "message_start", "message": {"id": "mo1", "role": "assistant", "model": _C2_REAL_SONNET, "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "See Alice@Ex"}},
+            {"type": "ping"},
+        ):
+            h_ok.process_child_line(
+                t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": ev}),
+                write_child=c_o.append, write_sandbox=s_o.append,
+            )
+        h_ok.process_sandbox_line(
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "cu_2", "request": {"subtype": "get_context_usage", "detail": "summary"}}),
+            write_child=c_o.append, write_sandbox=s_o.append,
+        )
+        h_ok.process_child_line(
+            t2c_protocol.encode_t2c_line({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": "cu_2", "response": {"totalTokens": 120}},
+            }),
+            write_child=c_o.append, write_sandbox=s_o.append,
+        )
+        self.assertNotIn(b"Alice@Ex", b"".join(s_o))
+        h_ok.process_child_line(
+            t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": {"type": "content_block_stop", "index": 0}}),
+            write_child=c_o.append, write_sandbox=s_o.append,
+        )
+        deltas_ok = [
+            json.loads(b.decode("utf-8"))["event"]["delta"]["text"]
+            for b in s_o
+            if json.loads(b.decode("utf-8")).get("type") == "stream_event"
+            and json.loads(b.decode("utf-8"))["event"].get("type") == "content_block_delta"
+        ]
+        self.assertEqual("".join(deltas_ok), "See Alice@Ex")
+
+        # 4. P3-1: split content_block_start["signature"] + signature_delta["signature"] caught with zero leak
+        h_sig, c_sg, s_sg = _boot()
+        for ev in (
+            {"type": "message_start", "message": {"id": "ms1", "role": "assistant", "model": _C2_REAL_SONNET, "content": [], "usage": {"input_tokens": 5, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": "sig-Alice@"}},
+        ):
+            h_sig.process_child_line(
+                t2c_protocol.encode_t2c_line({"type": "stream_event", "session_id": _C2_HOLDER_SID, "event": ev}),
+                write_child=c_sg.append, write_sandbox=s_sg.append,
+            )
+        self.assertNotIn(b"Alice@", b"".join(s_sg))
+        with self.assertRaises(t2c_launch.T2cRefusal) as sg_err:
+            h_sig.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "stream_event", "session_id": _C2_HOLDER_SID,
+                    "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "Example.com"}},
+                }),
+                write_child=c_sg.append, write_sandbox=s_sg.append,
+            )
+        self.assertEqual(sg_err.exception.code, t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_CODE)
+        self.assertNotIn(b"Alice@", b"".join(s_sg))
+
+        # 5. P3-1 boundary polish (sentence-ending period allowed; @-adjacent rejected) + P3-2 list-shaped systemPrompt
+        flt_dot = t2c_email_filter.AccountEmailFilter()
+        self.assertTrue(flt_dot.configure_from_initialize_frame({"response": {"response": {"account": {"email": target}}}}))
+        for bad_at in ("foo@alice@example.com", "alice@example.com@evil.com", "alice@example.com.evil.org", "alice@example.com.2"):
+            flt_dot.observe_sandbox_text(bad_at)
+            self.assertFalse(flt_dot.is_exempt, bad_at)
+        flt_dot.observe_sandbox_text("Please use alice@example.com.")
+        self.assertTrue(flt_dot.is_exempt)
+
+        flt_list = t2c_email_filter.AccountEmailFilter()
+        flt_list.observe_pre_init_request({"request": {"systemPrompt": ["User is alice@example.com."]}})
+        self.assertTrue(flt_list.configure_from_initialize_frame({"response": {"response": {"account": {"email": target}}}}))
+        self.assertTrue(flt_list.is_exempt)

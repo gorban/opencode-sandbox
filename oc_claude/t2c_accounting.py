@@ -858,19 +858,42 @@ class ClaudeCallAccountant:
             self._turn_earlier_out_headroom += max(0, active.claim.worst_case_output - usage_pair[1])
         return result
 
+    def _settle_missing_turn_usage(
+        self,
+        active: ActiveCallClaim,
+        *,
+        last_step_usage: tuple[int, int] | None,
+        upstream_completed: bool,
+        policy_stop: bool,
+    ) -> str:
+        if not (policy_stop and upstream_completed):
+            return self.settle_active_call(usage_pair=None, upstream_completed=upstream_completed)
+        cons_in = (
+            last_step_usage[0]
+            if (last_step_usage is not None and last_step_usage[0] <= active.claim.worst_case_input)
+            else active.claim.worst_case_input
+        )
+        return self.settle_active_call(
+            usage_pair=(cons_in, active.claim.worst_case_output),
+            upstream_completed=True,
+        )
+
     def settle_turn_result(
         self,
         *,
         usage_pair: tuple[int, int] | None,
         last_step_usage: tuple[int, int] | None = None,
         upstream_completed: bool,
+        policy_stop: bool = False,
     ) -> str:
         """Settle the final call of a turn safely for both cumulative and last-call-only result.usage shapes."""
         active = self._active
         if active is None:
             return "no_active_call"
         if usage_pair is None:
-            return self.settle_active_call(usage_pair=None, upstream_completed=upstream_completed)
+            return self._settle_missing_turn_usage(
+                active, last_step_usage=last_step_usage, upstream_completed=upstream_completed, policy_stop=policy_stop,
+            )
         if self._turn_settled_in == 0 and self._turn_settled_out == 0:
             eff = usage_pair
             if last_step_usage is not None:

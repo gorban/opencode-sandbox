@@ -633,6 +633,11 @@ def _write_claude_policy_disclosure(terminal: LaunchTerminal, item: InstancePref
         f"Claude usage notice for {item.spec.qualified_name}: one OpenCode prompt can use additional Claude "
         "side-calls (title, summary, or compaction) and oc-sandbox cannot read Anthropic's Extra Usage toggle directly."
     )
+    terminal.write(
+        f"Claude email notice for {item.spec.qualified_name}: Claude Code includes your Anthropic account email "
+        "in model context; oc-sandbox blocks exact outbound matches unless you send the address in this launch, "
+        "which cannot prevent spelled-out, encoded, or partial leaks."
+    )
 
 
 def _write_launch_limits_disclosure(

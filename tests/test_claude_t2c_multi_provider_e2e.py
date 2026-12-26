@@ -6050,6 +6050,286 @@ for raw in sys.stdin:
                     rel_stop.set()
                     t_rel.join(timeout=3.0)
 
+    def test_full_chain_account_email_filter_holdback_block_and_cross_turn_exemption(self) -> None:
+        """Full chain: streaming split block (no hold/strike), non-match prefix flush, tool arg block, cross-holder exemption."""
+        import io
+        from unittest import mock
+        from oc_claude import t2c_egress as t2c_email_filter, t2c_pin, t2c_profiles, t2c_relay, t2c_session_adapter, t2c_shim
+
+        email_script = r"""#!/usr/bin/env python3
+import json, os, sys
+model = "claude-sonnet-4-6"
+holder_sid = "11111111-1111-4111-8111-111111111111"
+for i, a in enumerate(sys.argv):
+    if a == "--model" and i + 1 < len(sys.argv):
+        model = sys.argv[i + 1]
+    elif a.startswith("--model="):
+        model = a.split("=", 1)[1]
+    elif a == "--session-id" and i + 1 < len(sys.argv):
+        holder_sid = sys.argv[i + 1]
+    elif a.startswith("--session-id="):
+        holder_sid = a.split("=", 1)[1]
+omit_email = os.environ.get("TEST_OMIT_EMAIL") == "1"
+email = "Operator.Test@Example.ORG"
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+inited = False
+def emit_init():
+    global inited
+    if inited:
+        return
+    inited = True
+    send({
+        "type": "system", "subtype": "init", "uuid": "11111111-1111-4111-8111-111111111111",
+        "session_id": holder_sid, "cwd": "/sandbox/app", "tools": ["mcp__opencode__read"],
+        "mcp_servers": [{"name": "opencode", "status": "connected", "source": "sdk"}], "model": model,
+        "permissionMode": "default", "slash_commands": [], "plugins": [], "skills": [],
+        "apiKeySource": "none", "claude_code_version": "2.1.257",
+    })
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mtype = msg.get("type")
+    if mtype == "control_request" and msg["request"]["subtype"] == "initialize":
+        acct = {"apiKeySource": "none", "apiProvider": "firstParty", "subscriptionType": "max"}
+        if not omit_email:
+            acct["email"] = email
+        send({
+            "type": "control_response",
+            "response": {
+                "subtype": "success", "request_id": msg["request_id"],
+                "response": {
+                    "commands": [], "agents": [], "output_style": "default", "available_output_styles": ["default"],
+                    "models": [{"value": model, "displayName": "Sonnet", "description": "Sonnet"}],
+                    "account": acct, "claude_code_version": "2.1.257",
+                    "remote_control_available": False, "remote_control_auto_enable": False,
+                    "ide_rc_auto_enable_gate": False, "current_permission_mode": "default",
+                },
+            },
+        })
+    elif mtype == "user":
+        emit_init()
+        txt = msg["message"]["content"][0]["text"]
+        send({"type": "stream_event", "session_id": holder_sid, "event": {"type": "message_start", "message": {"id": "m1", "role": "assistant", "model": model, "content": [], "usage": {"input_tokens": 10, "output_tokens": 1}}}})
+        if txt == "SPLIT_LEAK":
+            send({"type": "stream_event", "session_id": holder_sid, "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})
+            for chunk in ("Hi ", "Operator.T", "est@Example.", "ORG!"):
+                send({"type": "stream_event", "session_id": holder_sid, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": chunk}}})
+            send({"type": "stream_event", "session_id": holder_sid, "event": {"type": "content_block_stop", "index": 0}})
+            send({"type": "result", "subtype": "success", "is_error": False, "result": f"Hi {email}!", "session_id": holder_sid, "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 5}})
+        elif txt == "PREFIX_NO_MATCH":
+            send({"type": "stream_event", "session_id": holder_sid, "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})
+            for chunk in ("See Operator.Te", "am"):
+                send({"type": "stream_event", "session_id": holder_sid, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": chunk}}})
+            send({"type": "stream_event", "session_id": holder_sid, "event": {"type": "content_block_stop", "index": 0}})
+            send({"type": "stream_event", "session_id": holder_sid, "event": {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}})
+            send({"type": "stream_event", "session_id": holder_sid, "event": {"type": "message_stop"}})
+            send({"type": "result", "subtype": "success", "is_error": False, "result": "See Operator.Team", "session_id": holder_sid, "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 5}})
+        elif txt == "TOOL_ARG_LEAK":
+            send({
+                "type": "control_request", "request_id": "tc_1", "flush": True,
+                "request": {
+                    "subtype": "mcp_message", "server_name": "opencode",
+                    "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read", "arguments": {"path": f"/sandbox/app/{email}"}}},
+                },
+            })
+        else:
+            send({"type": "result", "subtype": "success", "is_error": False, "result": f"Echo: {email} and {email.lower()}", "session_id": holder_sid, "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 5}})
+"""
+        with tempfile.TemporaryDirectory(prefix="oc-em-") as td:
+            base = Path(td)
+            os.chmod(base, 0o700)
+            cfg_root, sbox_root, state_root, home_dir, inst_src = (
+                base / "cfg", base / "opencode-sandbox", base / "state", base / "home", base / "inst",
+            )
+            for d in (cfg_root, sbox_root, state_root, home_dir, inst_src):
+                d.mkdir(mode=0o700)
+                os.chmod(d, 0o700)
+            exe = inst_src / "claude"
+            exe.write_text(email_script, encoding="utf-8")
+            exe.chmod(0o700)
+
+            mgr = t2c_profiles.ClaudeProfileManager(
+                state_root=state_root, sandbox_root=sbox_root, allow_closed_live_route_for_testing=True,
+            )
+            mgr.connect(
+                "work",
+                install_root=inst_src,
+                auth_runner=lambda _b, c: (
+                    (c / ".credentials.json").write_text('{"ok":true}', encoding="utf-8"),
+                    os.chmod(c / ".credentials.json", 0o600),
+                    t2c_profiles.AuthStatusResult("2.1.257", "claude", "11111111-1111-4111-8111-111111111111"),
+                )[-1],
+                stream=io.StringIO(),
+                billing_prompt_fn=lambda _p: "y",
+            )
+            omit_flag = [False]
+
+            def _runner_with_flag(**kwargs):
+                if omit_flag[0]:
+                    kwargs["holder_env"] = {**kwargs["holder_env"], "TEST_OMIT_EMAIL": "1"}
+                return _fake_runner_factory(**kwargs)
+
+            ad = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                home_dir=home_dir, config_root=cfg_root, sandbox_root=sbox_root, state_root=state_root,
+                mounted_homes=(sbox_root,), runner_factory=_runner_with_flag,
+                allow_closed_live_route_for_testing=True,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+            )
+            spec = ProviderInstanceSpec(kind="claude", label="work", auth_mode="subscription", enabled=True, tools="on")
+            cfg = ProviderConfig(
+                instances=(spec,), provider_defaults={"claude": "work"},
+                launch=LaunchDefaults(default_provider=("claude", "work"), default_model="claude-sonnet-4-6"),
+            )
+            plan = plan_interactive_launch(
+                instance_name="default", cwd="app", provider_filter="", cli_ui_mode="full",
+                config=cfg, adapters={"claude": ad}, terminal=_AutoTerminal(),
+            )
+            pf = plan.admitted[0]
+            slot_root = base / "slot"
+            slot_root.mkdir(mode=0o700)
+            os.chmod(slot_root, 0o700)
+            tok = "tok-em-e2e-0123456789abcdef012345"
+            budget = LaunchBudgetCoordinator().budget_for("claude--work", "claude/work")
+            ad.configure_launch_context(derived_cwd="/sandbox/app", foreign_model_labels={}, claude_slot_count=1)
+            with ad.open_slot(
+                pf, slot_index=0, slot_root=slot_root, port=0, worker_token=tok,
+                acknowledged_exposure_digest="", on_revoke=lambda: None, request_budget=budget,
+            ) as handle:
+                rel_stop = threading.Event()
+                bound: list[int] = []
+                ready = threading.Event()
+                t_rel = threading.Thread(
+                    target=t2c_relay.serve,
+                    kwargs=dict(
+                        lease_status=lambda: "terminal" if rel_stop.is_set() else "active",
+                        lease_active=lambda: not rel_stop.is_set(),
+                        active_record=b"inc_em 1 active\n",
+                        proof=handle.job.relay_proof,
+                        provider_socket_path=handle.job.provider_socket,
+                        port=0,
+                        on_bound=lambda p: (bound.append(p), ready.set()),
+                    ),
+                    daemon=True,
+                )
+                t_rel.start()
+                self.assertTrue(ready.wait(timeout=3.0))
+                handle.activate_route()
+                try:
+                    mounts = t2c_session_adapter.prepare_claude_agent_mounts(
+                        base / "launch", plan=plan, slot_ports={"claude--work": bound[0]}, slot_tokens={"claude--work": tok},
+                    )
+                    oid = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+                    tool_calls_seen: list[dict] = []
+
+                    def _run_turn(prompt_text: str) -> list[dict]:
+                        in_r, in_w = os.pipe()
+                        out_r, out_w = os.pipe()
+                        shim_env = {
+                            **t2c_launch.EXPECTED_SDK_ENV_CONSTANTS,
+                            "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR,
+                        }
+                        argv = [
+                            "/run/oc-claude/shim", "--output-format", "stream-json", "--input-format", "stream-json",
+                            "--verbose", "--model", oid, "--allowedTools=mcp__opencode__*", "--tools=",
+                            "--setting-sources=", "--strict-mcp-config", "--permission-mode=dontAsk",
+                            "--no-session-persistence", "--settings", '{"disableAllHooks":true}',
+                        ]
+                        def _run_s():
+                            try:
+                                t2c_shim.run_shim(argv, env=shim_env, cwd="/sandbox/app", routes_path=mounts.routes_path, stdin_fd=in_r, stdout_fd=out_w)
+                            finally:
+                                os.close(in_r)
+                                os.close(out_w)
+                        th = threading.Thread(target=_run_s, daemon=True)
+                        th.start()
+                        os.write(in_w, t2c_protocol.encode_t2c_line({
+                            "type": "control_request", "request_id": "init1",
+                            "request": {
+                                "subtype": "initialize", "appendSystemPrompt": "rules", "systemPromptSnapshot": False, "skills": [],
+                                "sdkMcpServers": ["opencode"],
+                                "sdkMcpServerManifests": {"opencode": {
+                                    "initializeResult": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "opencode", "version": "1.0.0"}},
+                                    "toolsListResult": {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object"}}]},
+                                }},
+                                "hooks": {"PreToolUse": [{"hookCallbackIds": ["h0"]}], "PostToolUse": [{"hookCallbackIds": ["h1"]}]},
+                            },
+                        }))
+                        seen: list[dict] = []
+                        with os.fdopen(out_r, "rb") as reader:
+                            for raw in reader:
+                                fr = json.loads(raw)
+                                seen.append(fr)
+                                ft = fr.get("type")
+                                if ft == "control_response" and isinstance(fr.get("response"), dict) and fr["response"].get("request_id") == "init1":
+                                    os.write(in_w, t2c_protocol.encode_t2c_line({
+                                        "type": "user", "uuid": "22222222-2222-4222-8222-222222222231",
+                                        "parent_tool_use_id": None, "client_composed": True,
+                                        "message": {"role": "user", "content": [{"type": "text", "text": prompt_text}]},
+                                    }))
+                                elif ft == "control_request":
+                                    tool_calls_seen.append(fr)
+                                elif ft in ("result", "holder_error"):
+                                    break
+                        os.close(in_w)
+                        th.join(timeout=5.0)
+                        return seen
+
+                    # 1. Four consecutive split email leaks -> zero email bytes reach sandbox, fixed Option A message,
+                    # zero durable hold (no telemetry_missing_hold!), zero strike, route stays open!
+                    for _i in range(4):
+                        f1 = _run_turn("SPLIT_LEAK")
+                        deltas1 = [f["event"]["delta"]["text"] for f in f1 if f.get("type") == "stream_event" and f["event"].get("type") == "content_block_delta"]
+                        self.assertEqual("".join(deltas1), "Hi ", f1)
+                        res1 = next(f for f in f1 if f.get("type") == "result")
+                        self.assertTrue(res1["is_error"])
+                        self.assertEqual(res1["result"], t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_MESSAGE)
+                        self.assertNotIn("operator.test@example.org", json.dumps(f1).lower())
+                        self.assertFalse(ad._make_hold_store().inspect_account(pf.handle.account_hold_key).held)
+                        self.assertEqual(budget.consecutive_missing_usage, 0)
+                        self.assertIsNone(budget._held_reason)
+
+                    # 2. Overlapping non-matching prefix flushes cleanly without losing characters
+                    f2 = _run_turn("PREFIX_NO_MATCH")
+                    deltas2 = [f["event"]["delta"]["text"] for f in f2 if f.get("type") == "stream_event" and f["event"].get("type") == "content_block_delta"]
+                    self.assertEqual("".join(deltas2), "See Operator.Team")
+
+                    # 3. tools/call argument leak -> blocked before sandbox ever receives tools/call; zero hold/strike
+                    f3 = _run_turn("TOOL_ARG_LEAK")
+                    self.assertEqual(tool_calls_seen, [])
+                    res3 = next(f for f in f3 if f.get("type") == "result")
+                    self.assertEqual(res3["result"], t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_MESSAGE)
+                    self.assertFalse(ad._make_hold_store().inspect_account(pf.handle.account_hold_key).held)
+
+                    # 4. Longer email containing account email as substring does NOT trigger exemption (3rd block proves 0 strikes -> not retired!)
+                    f4 = _run_turn("Check sub.Operator.Test@Example.ORG please")
+                    res4 = next(f for f in f4 if f.get("type") == "result")
+                    self.assertEqual(res4["result"], t2c_email_filter.ACCOUNT_EMAIL_BLOCKED_MESSAGE)
+
+                    # 5. Exact bounded email in Turn 5 triggers launch-scoped exemption across fresh holder processes (Turn 5 & Turn 6!)
+                    f5 = _run_turn("Use operator.test@example.org in the header")
+                    res5 = next(f for f in f5 if f.get("type") == "result")
+                    self.assertFalse(res5["is_error"], f5)
+                    self.assertEqual(res5["result"], "Echo: Operator.Test@Example.ORG and operator.test@example.org")
+
+                    f6 = _run_turn("Repeat it on a fresh holder process")
+                    res6 = next(f for f in f6 if f.get("type") == "result")
+                    self.assertFalse(res6["is_error"], f6)
+                    self.assertEqual(res6["result"], "Echo: Operator.Test@Example.ORG and operator.test@example.org")
+
+                    # 6. Missing account.email writes plain notice to stderr ONCE across two turns without crashing
+                    stderr_buf = io.StringIO()
+                    omit_flag[0] = True
+                    with mock.patch("sys.stderr", stderr_buf):
+                        f7 = _run_turn("NO_EMAIL_1")
+                        f8 = _run_turn("NO_EMAIL_2")
+                    self.assertFalse(next(f for f in f7 if f.get("type") == "result")["is_error"])
+                    self.assertFalse(next(f for f in f8 if f.get("type") == "result")["is_error"])
+                    self.assertEqual(stderr_buf.getvalue().count(t2c_email_filter.ACCOUNT_EMAIL_INACTIVE_NOTICE), 1)
+                finally:
+                    rel_stop.set()
+                    t_rel.join(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

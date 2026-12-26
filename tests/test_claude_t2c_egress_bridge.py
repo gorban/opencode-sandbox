@@ -1083,6 +1083,8 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 fake_broker._close_join_timeout_s = 0.5
                 fake_broker._make_accountant = lambda: None
                 fake_broker._check_billing_attestation = lambda **kw: (None, float("inf"))
+                fake_broker._email_exemption = t2c_egress.LaunchEmailExemptionState()
+                fake_broker._email_inactive_noticed = False
                 fake_broker.revoke = lambda: None
                 fake_broker._runner_factory = lambda **kw: t2c_session_adapter.SpawnedClaudeProcess(
                     proc=SimpleNamespace(poll=lambda: 0, wait=lambda timeout=None: 0, stdin=None, stdout=None, stderr=None),
