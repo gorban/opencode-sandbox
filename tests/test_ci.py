@@ -1107,27 +1107,38 @@ class PrWorkflowTests(unittest.TestCase):
             'group: ci-pr-${{ github.event.pull_request.number || github.run_id }}',
             "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
         ])
-        self.assertEqual(set(self.jobs), {'invariants', 'tests', 'quality', 'dashboard-tool-tests', 'required'})
+        self.assertEqual(
+            set(self.jobs),
+            {'invariants', 'tests', 'quality', 'dashboard-tool-tests', 'opencode-launch-smoke', 'required'},
+        )
         invariants_job = workflow_blocks(self.jobs['invariants'], 4)
         tests_job = workflow_blocks(self.jobs['tests'], 4)
         quality_job = workflow_blocks(self.jobs['quality'], 4)
         dashboard_job = workflow_blocks(self.jobs['dashboard-tool-tests'], 4)
+        smoke_job = workflow_blocks(self.jobs['opencode-launch-smoke'], 4)
         required_job = workflow_blocks(self.jobs['required'], 4)
         self.assertNotIn('needs', invariants_job)
         self.assertNotIn('needs', quality_job)
+        self.assertNotIn('needs', smoke_job)
         self.assertEqual(stripped(invariants_job['permissions']), ['contents: read'])
         self.assertEqual(stripped(tests_job['permissions']), ['contents: read'])
         self.assertEqual(stripped(quality_job['permissions']), ['contents: read'])
         self.assertEqual(stripped(dashboard_job['permissions']), ['contents: read'])
+        self.assertEqual(stripped(smoke_job['permissions']), ['contents: read'])
+        self.assertEqual(smoke_job['timeout-minutes'], ['5'])
         self.assertEqual(dashboard_job['if'], ["${{ github.event_name == 'push' }}"])
         self.assertEqual(required_job['permissions'], ['{}'])
         self.assertEqual(required_job['name'], ['oc-sandbox / required'])
-        self.assertEqual(required_job['needs'], ['[invariants, tests, quality, dashboard-tool-tests]'])
+        self.assertEqual(
+            required_job['needs'],
+            ['[invariants, tests, quality, dashboard-tool-tests, opencode-launch-smoke]'],
+        )
         self.assertEqual(required_job['if'], ['${{ always() }}'])
         invariants_text = '\n'.join(self.jobs['invariants'])
         tests_text = '\n'.join(self.jobs['tests'])
         quality_text = '\n'.join(self.jobs['quality'])
         dashboard_text = '\n'.join(self.jobs['dashboard-tool-tests'])
+        smoke_text = '\n'.join(self.jobs['opencode-launch-smoke'])
         required_text = '\n'.join(self.jobs['required'])
         self.assertIn('exec python3 -B tools/ci/run.py invariants', invariants_text)
         self.assertIn('exec python3 -B tools/ci/run.py tests --jobs auto', tests_text)
@@ -1139,10 +1150,27 @@ class PrWorkflowTests(unittest.TestCase):
         dashboard_gate_job = workflow_blocks(dashboard_wf_jobs['gate'], 4)
         self.assertIn("GIT_CONFIG_NOSYSTEM: '1'", stripped(dashboard_gate_job['env']))
         self.assertIn(dashboard_cmd, '\n'.join(dashboard_wf_jobs['gate']))
-        for text in (invariants_text, tests_text, quality_text, dashboard_text):
+        for text in (invariants_text, tests_text, quality_text, dashboard_text, smoke_text):
             self.assertIn('[[ "$checked_sha" == "$GITHUB_SHA" ]]', text)
+        templates = (ci.ROOT / 'oc_remote/templates.py').read_text(encoding='utf-8')
+        from_match = re.search(
+            r'^FROM (ghcr\.io/anomalyco/opencode:2\.3\.0@sha256:[0-9a-f]{64})$',
+            templates,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(from_match)
+        self.assertEqual(stripped(smoke_job['env']), [f'OPENCODE_IMAGE: {from_match.group(1)}'])
+        self.assertIn('for attempt in 1 2; do', smoke_text)
         self.assertIn(
-            '[[ "$INVARIANTS_RESULT" == success && "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success ]]',
+            'timeout --kill-after=5s 90 podman --remote=false --default-mounts-file=/dev/null pull --quiet -- "$OPENCODE_IMAGE"',
+            smoke_text,
+        )
+        self.assertIn('exec python3 -IB tests/opencode_launch_smoke.py', smoke_text)
+        self.assertIn('--entrypoint /usr/local/bin/opencode', smoke_text)
+        self.assertIn('--no-selinux', smoke_text)
+        self.assertIn('SELinux', self.text)
+        self.assertIn(
+            '[[ "$INVARIANTS_RESULT" == success && "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success && "$OPENCODE_SMOKE_RESULT" == success ]]',
             required_text,
         )
         self.assertIn('[[ "$DASHBOARD_TESTS_RESULT" == success ]]', required_text)
@@ -1156,7 +1184,7 @@ class PrWorkflowTests(unittest.TestCase):
                 self.assertRegex(action, r'^[\w./-]+@[0-9a-f]{40}$')
                 self.assertRegex(comment, r'^ # v\d+\.\d+\.\d+$')
         checkouts = self.text.count('uses: actions/checkout@')
-        self.assertEqual(checkouts, 4)
+        self.assertEqual(checkouts, 5)
         self.assertEqual(self.text.count('persist-credentials: false'), checkouts)
         self.assertEqual(self.text.count('ref: ${{ github.sha }}'), checkouts)
         self.assertNotIn('secrets.', self.text)
