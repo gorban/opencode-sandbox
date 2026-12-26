@@ -736,6 +736,7 @@ PYTHON_FILES = (
     'tools/oc_dns_route.py',
     'tools/oc_elevate.py',
     'tools/oc_net.py',
+    'tools/oc_pg_migrate.py',
     'tools/ci/core_coverage.py',
     'tools/ci/coverage_check.py',
     'tools/ci/run.py',

@@ -154,6 +154,35 @@ directory on mount. See
   version refuses before modifying the volume or stopping a running server, and prints exact commands
   to stay on the old version, take a mode-`0600` backup outside `~/opencode-sandbox`, or restore into
   a new volume while keeping the old volume intact by default.
+- **Guided major-version migration (`--migrate-postgres`):** To upgrade an existing Postgres volume
+  (for example from Postgres 17 to Postgres 19) into a brand-new target instance without removing the
+  old volume or writing plaintext SQL dumps to host disk, stop both instances and run:
+
+  ```bash
+  oc-sandbox --migrate-postgres \
+    --from-instance default \
+    --to-instance default-pg19 \
+    --from-image docker.io/library/postgres:17
+  ```
+
+  Add `--to-image <image>` if the target image differs from `OC_PG_IMAGE` in the target instance's
+  `postgres.env` / `postgres.<NAME>.env`, and `-y` to skip the interactive confirmation prompt.
+  The helper acquires both instance locks in sorted order, verifies free space and image/volume
+  compatibility, runs a single read-only preflight before creating any target volume (reporting all
+  blockers together: custom tablespaces, custom template databases, changed `template1`, logical
+  replication subscriptions, replication slots, `datallowconn=false` or newline-containing database
+  names, extensions or procedural languages missing from the target image, standalone C functions
+  outside extensions, secondary roles with legacy MD5 passwords, or custom `postgres` database
+  settings/privileges/limits/comments/sort order), streams roles and every non-template database
+  (preserving collation, locale provider, settings, ACLs, comments, extensions, and large objects
+  via `pg_dump --create`) inside an isolated `--network=none` pod over pod-local SCRAM loopback,
+  verifies database metadata/settings, roles, extensions, object counts per kind (`pg_class`),
+  large-object counts, and target TCP SCRAM-SHA-256 authentication (row counts are not compared),
+  shuts down the temporary source server cleanly (`podman stop -t 30`), and **never removes the old
+  volume**. No user data in the source volume is changed (`default_transaction_read_only=on`),
+  though starting and cleanly stopping the temporary source server still writes runtime/checkpoint
+  metadata (`postmaster.pid`/`pg_control`). Migrated data supersedes any `OC_PG_INIT_DIR` scripts on
+  the target instance.
 - Data persists across restarts and `oc-sandbox -d`. Use `-d -a` to remove the volume as part of teardown.
 - Postgres listens on `127.0.0.1` inside the pod and requires SCRAM-SHA-256 for **all TCP** clients,
   including localhost and any `-p -P 5432` host mapping. Unix-socket connections inside the Postgres

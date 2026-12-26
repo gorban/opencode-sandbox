@@ -442,5 +442,231 @@ SECRET_HASH=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb bas
 check 'plain relaunch refuses stale passfile secret' bash -c '[[ $1 -ne 0 ]] && grep -q "secret is stale" "$2"' _ "$rc" "$T/agent-stale.out"
 FAIL_MOUNTED=1 bash "$T/agent.sh" 0 >"$T/agent-no-mounted.out" 2>&1; rc=$?
 check 'plain relaunch refuses missing server passfile' bash -c '[[ $1 -ne 0 ]] && grep -q "passfile is missing" "$2"' _ "$rc" "$T/agent-no-mounted.out"
+
+# Exercise --migrate-postgres CLI flag validation against the real launcher parser.
+for bad_args in \
+  '--from-instance default' \
+  '--to-instance pg19' \
+  '--from-image docker.io/library/postgres:17' \
+  '--migrate-postgres --to-instance pg19 --from-image img -d' \
+  '--migrate-postgres --to-instance pg19 --from-image img -a' \
+  '--migrate-postgres --to-instance pg19 --from-image img -p' \
+  '--migrate-postgres --to-instance pg19 --from-image img -r' \
+  '--migrate-postgres --to-instance pg19 --from-image img -x' \
+  '--migrate-postgres --to-instance pg19 --from-image img -i foo' \
+  '--migrate-postgres --to-instance pg19 --from-image img --mini' \
+  '--migrate-postgres --to-instance pg19 --from-image img --remote' \
+  '--migrate-postgres --to-instance pg19 --from-image img -v' \
+  '--migrate-postgres --to-instance pg19 --from-image img --verbose' \
+  '--migrate-postgres --to-instance pg19' \
+  '--migrate-postgres --from-image img'
+do
+  # shellcheck disable=SC2086
+  HOME="$T/cli-home" bash "$SCRIPT" $bad_args >"$T/mig-cli.out" 2>&1; rc=$?
+  check "migrate CLI refuses invalid flags ($bad_args)" test "$rc" -ne 0
+done
+
+# Real-entry end-to-end --migrate-postgres tests: run the UNMODIFIED oc-sandbox from line 1
+# through verify_bridge_stage, bind_installation, WT_DIR/worktree_state custody checks, dual
+# sorted oc-setup-lock.py locks, recovery_state check, pod/container inactivity checks, and
+# tools/oc_pg_migrate.py estimate+run with ONLY the podman binary stubbed in a scratch HOME.
+mkdir -p "$T/mig-repo/tools" "$T/mig-bin" "$T/mig-home/opencode-sandbox" \
+  "$T/mig-home/.local/share/oc-sandbox" "$T/mig-home/.config/oc-sandbox" \
+  "$T/mig-home/.local/bin" "$T/mig-home/.config/systemd/user/.oc-sandbox"
+chmod 700 "$T/mig-repo" "$T/mig-repo/tools" "$T/mig-bin" "$T/mig-home" \
+  "$T/mig-home/opencode-sandbox" "$T/mig-home/.local" "$T/mig-home/.local/share" \
+  "$T/mig-home/.local/share/oc-sandbox" "$T/mig-home/.config" "$T/mig-home/.config/oc-sandbox" \
+  "$T/mig-home/.local/bin" "$T/mig-home/.config/systemd" "$T/mig-home/.config/systemd/user" \
+  "$T/mig-home/.config/systemd/user/.oc-sandbox"
+mig_state_real=$(/usr/bin/python3 -IB -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$T/mig-home/.local/share/oc-sandbox")
+mig_stage_real="$mig_state_real/bridge-stage"
+printf '%s\n%s\n' "$mig_state_real" "$mig_stage_real" >"$T/mig-home/.config/systemd/user/.oc-sandbox/binding"
+chmod 600 "$T/mig-home/.config/systemd/user/.oc-sandbox/binding"
+cp "$REPO/oc-sandbox" "$REPO/oc-setup-lock.py" "$REPO/oc-launch-recovery.py" \
+  "$REPO/oc-bridge-unit.py" "$REPO/oc-bridge.py" "$REPO/oc-openai-session.py" "$T/mig-repo/"
+/usr/bin/python3 -IB -c '
+from pathlib import Path
+import sys
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+old = "PODMAN_BIN = \"/usr/bin/podman\""
+assert old in src
+Path(sys.argv[2]).write_text(src.replace(old, f"PODMAN_BIN = {sys.argv[3]!r}", 1), encoding="utf-8")
+' "$REPO/tools/oc_pg_migrate.py" "$T/mig-repo/tools/oc_pg_migrate.py" "$T/mig-bin/podman"
+chmod 700 "$T/mig-repo/oc-sandbox" "$T/mig-repo/tools/oc_pg_migrate.py"
+printf '{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["io_uring_setup"],"action":"SCMP_ACT_ALLOW"}]}\n' >"$T/mig-seccomp.json"
+cat >"$T/mig-home/.config/oc-sandbox/postgres.env" <<'EOF3'
+OC_PG_IMAGE=pg19
+OC_PG_USER=app
+OC_PG_PASSWORD='mig:secret\pw'
+OC_PG_DB=db
+EOF3
+chmod 600 "$T/mig-home/.config/oc-sandbox/postgres.env"
+(STATE=$T/mig-home/.local/share/oc-sandbox PG_USER=app PG_PASSWORD='mig:secret\pw' PG_DB=db; eval "$(fn pg_sig)"; pg_sig "") >"$T/mig-sig"
+mig_sig="k1:$(cat "$T/mig-sig")"
+
+cat >"$T/mig-bin/podman" <<'EOF4'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n ${OC_PG_PASSWORD:-} ]]; then
+  echo "LEAKED_OC_PG_PASSWORD" >>"${TEST_PM_LOG:?}"
+  exit 99
+fi
+printf '%s\n' "$*" >>"${TEST_PM_LOG:?}"
+cmd="${1:-}"
+sub="${2:-}"
+case "$cmd $sub" in
+  '--version ') echo "podman version 5.0.0" ;;
+  'info --format') echo "${TEST_SECCOMP:?}" ;;
+  'image exists') return 0 2>/dev/null || exit 0 ;;
+  'image inspect')
+    if [[ $* == *'{{.Id}}'* ]]; then
+      if [[ $* == *pg17* ]]; then echo 1111111111111111111111111111111111111111111111111111111111111111
+      else echo 2222222222222222222222222222222222222222222222222222222222222222; fi
+    else
+      if [[ $* == *11111111* ]]; then
+        echo '{"Env":["PG_MAJOR=17","PGDATA=/var/lib/postgresql/data"],"Volumes":{"/var/lib/postgresql/data":{}}}'
+      else
+        echo '{"Env":["PG_MAJOR=19","PGDATA=/var/lib/postgresql/19/docker"],"Volumes":{"/var/lib/postgresql":{}}}'
+      fi
+    fi ;;
+  'pod exists')
+    if [[ ${TEST_POD_INSPECT_FAIL:-0} == 1 ]]; then exit 0; fi
+    exit 1 ;;
+  'pod ls'|'secret ls'|'ps '*)
+    exit 0 ;;
+  'volume ls')
+    echo "oc-zeta-pg" ;;
+  'pod inspect')
+    if [[ ${TEST_POD_INSPECT_FAIL:-0} == 1 ]]; then exit 1; fi
+    exit 0 ;;
+  'pod create') echo "pod1234567890ab" ;;
+  'pod rm') exit 0 ;;
+  'container exists')
+    if [[ ${TEST_ACTIVE_SRC:-0} == 1 && $* == *oc-zeta-postgres* ]]; then exit 0; fi
+    exit 1 ;;
+  'container inspect')
+    if [[ $* == *'{{.State.Status}}'* ]]; then echo running; else echo ""; fi ;;
+  'volume exists')
+    if [[ $* == *oc-alpha-pg* ]]; then exit "${TEST_DST_EXISTS_RC:-1}"; fi
+    exit "${TEST_SRC_EXISTS_RC:-0}" ;;
+  'volume inspect')
+    if [[ $* == *Mountpoint* ]]; then echo "${TEST_SRC_MP:?}"
+    else printf '{"oc.pgcfg":"%s","oc.pg.major":"17","oc.pg.layout":"legacy-data"}\n' "${TEST_SRC_SIG:?}"; fi ;;
+  'volume create') echo "${!#}" ;;
+  'volume rm') exit 0 ;;
+  'secret create')
+    cat >/dev/null
+    echo "sec-stub-1" ;;
+  'secret rm') exit 0 ;;
+  'run --rm')
+    if [[ $* == *'total += st.st_size'* ]]; then echo 4096
+    elif [[ $* == *'pg_config --sharedir'* ]]; then printf 'plpgsql.control\npgcrypto.control\n'
+    else printf '%s\n' legacy-data 17 -; fi ;;
+  'run -d')
+    if [[ $* == *'-dst '* ]]; then echo "dst1234567890ab"
+    elif [[ $* == *'-src '* ]]; then echo "src1234567890ab"
+    else echo "ver1234567890ab"; fi ;;
+  'exec '*)
+    if [[ $* == *pg_isready* ]]; then exit 0
+    elif [[ $* == *pg_dumpall* ]]; then
+      printf '\\restrict stub1\nCREATE ROLE app;\nALTER ROLE app WITH PASSWORD '\''old'\'';\nCREATE ROLE extra;\n\\unrestrict stub1\n'
+    elif [[ $* == *pg_dump* ]]; then
+      printf 'SELECT 1;\n'
+    elif [[ $* == *'-Atqc SELECT 1' ]]; then echo 1
+    elif [[ $* == *pg_tablespace* ]]; then echo '[]'
+    elif [[ $* == *pg_subscription* ]]; then echo '[]'
+    elif [[ $* == *pg_replication_slots* ]]; then echo '[]'
+    elif [[ $* == *'rolpassword LIKE'\''md5%'\'''* || $* == *"rolpassword LIKE 'md5%'"* ]]; then echo '[]'
+    elif [[ $* == *pg_language* && $* == *lanispl* ]]; then echo '[]'
+    elif [[ $* == *'c.oid >= 16384'* ]]; then echo 0
+    elif [[ $* == *pg_proc* ]]; then echo '[]'
+    elif [[ $* == *template1* && $* == *aclexplode* ]]; then
+      echo '{"owner":"app","acl":[{"grantee":"PUBLIC","priv":"CONNECT","grantable":false},{"grantee":"app","priv":"CONNECT","grantable":false},{"grantee":"app","priv":"CREATE","grantable":false},{"grantee":"app","priv":"TEMPORARY","grantable":false}],"settings":[]}'
+    elif [[ $* == *'WHERE datistemplate'* ]]; then echo '[]'
+    elif [[ $* == *pg_extension* ]]; then echo '["plpgsql"]'
+    elif [[ $* == *pg_db_role_setting* ]]; then echo '[]'
+    elif [[ $* == *pg_largeobject_metadata* ]]; then echo 0
+    elif [[ $* == *pg_class* ]]; then echo '{"r":1}'
+    elif [[ $* == *pg_roles* ]]; then echo '["app","extra"]'
+    elif [[ $* == *pg_database* ]]; then
+      echo '[{"name":"postgres","owner":"app","encoding":"UTF8","provider":"c","collate":"en_US.utf8","ctype":"en_US.utf8","locale":"","connlimit":-1,"acl":["=Tc/app","app=CTc/app"],"default_acl":["=Tc/app","app=CTc/app"],"comment":"default administrative connection database","allowconn":true},{"name":"db","owner":"app","encoding":"UTF8","provider":"c","collate":"C","ctype":"C","locale":"","connlimit":-1,"acl":["=Tc/app","app=CTc/app"],"default_acl":["=Tc/app","app=CTc/app"],"comment":"","allowconn":true}]'
+    elif [[ $* == *server_version_num* ]]; then echo 190001
+    elif [[ $* == *SCRAM-SHA-256* ]]; then echo ok
+    else cat >/dev/null || true; fi ;;
+  'stop '*|'rm '*) exit 0 ;;
+esac
+EOF4
+chmod 700 "$T/mig-bin/podman"
+
+run_real_mig() {
+  local out=$1; shift
+  env -i PATH="$T/mig-bin:/usr/bin:/bin" \
+    HOME="$T/mig-home" \
+    XDG_DATA_HOME="$T/mig-home/.local/share" \
+    XDG_CONFIG_HOME="$T/mig-home/.config" \
+    OC_PG_PASSWORD='mig:secret\pw' \
+    TEST_PM_LOG="$T/mig-pm.log" \
+    TEST_SECCOMP="$T/mig-seccomp.json" \
+    TEST_SRC_MP="$T/mig-home/vols/oc-zeta-pg/_data" \
+    TEST_SRC_SIG="$mig_sig" \
+    TEST_ACTIVE_SRC="${TEST_ACTIVE_SRC:-0}" \
+    TEST_DST_EXISTS_RC="${TEST_DST_EXISTS_RC:-1}" \
+    TEST_SRC_EXISTS_RC="${TEST_SRC_EXISTS_RC:-0}" \
+    TEST_POD_INSPECT_FAIL="${TEST_POD_INSPECT_FAIL:-0}" \
+    bash "$T/mig-repo/oc-sandbox" --migrate-postgres "$@" >"$out" 2>&1
+}
+
+: >"$T/mig-pm.log"
+run_real_mig "$T/mig-ok.out" --from-instance zeta --to-instance alpha --from-image pg17 --to-image pg19 -y; rc=$?
+check 'real oc-sandbox --migrate-postgres runs end-to-end with real locks, honest custody text, and zero password leaks' \
+  bash -c '[[ $1 -eq 0 ]] && grep -q "Postgres migration complete and verified." "$2" && grep -q "no user data in .oc-zeta-pg. is changed" "$2" && ! grep -qi "untouched" "$2" && ! grep -q "LEAKED_OC_PG_PASSWORD" "$3" && ! grep -qF "mig:secret\\pw" "$2" "$3" && ! grep -qF "caller-env-secret-must-not-leak" "$2" "$3" && [[ -f "$4/alpha.lock" && -f "$4/zeta.lock" ]]' \
+  _ "$rc" "$T/mig-ok.out" "$T/mig-pm.log" "$T/mig-home/.local/share/oc-sandbox/worktrees"
+
+# Sanitize control characters in image names before terminal output.
+: >"$T/mig-pm.log"
+run_real_mig "$T/mig-ctrl.out" --from-instance zeta --to-instance alpha --from-image $'pg17\033[31m' --to-image pg19 -y; rc=$?
+check 'real oc-sandbox --migrate-postgres sanitizes control chars in image ref output' \
+  bash -c '[[ $1 -eq 0 ]] && grep -q "image pg17?\[31m" "$2" && ! LC_ALL=C grep -q $'\''\033'\'' "$2"' \
+  _ "$rc" "$T/mig-ctrl.out"
+
+# Fail closed when pod inspect fails inside pg_migrate_assert_inactive / pod_relays.
+TEST_POD_INSPECT_FAIL=1 run_real_mig "$T/mig-pod-err.out" --from-instance zeta --to-instance alpha --from-image pg17 --to-image pg19 -y; rc=$?
+check 'real oc-sandbox --migrate-postgres fails closed on pod inspect error' \
+  bash -c '[[ $1 -ne 0 ]] && grep -q "could not inspect" "$2"' _ "$rc" "$T/mig-pod-err.out"
+
+# Refuse unresolved managed-launch recovery receipt in worktrees state.
+printf '{"instance":"zeta","pod":"oc-zeta"}\n' >"$T/mig-home/.local/share/oc-sandbox/worktrees/zeta.launch-rollback"
+chmod 600 "$T/mig-home/.local/share/oc-sandbox/worktrees/zeta.launch-rollback"
+run_real_mig "$T/mig-rec.out" --from-instance zeta --to-instance alpha --from-image pg17 --to-image pg19 -y; rc=$?
+rm -f "$T/mig-home/.local/share/oc-sandbox/worktrees/zeta.launch-rollback"
+check 'real oc-sandbox --migrate-postgres refuses unresolved recovery receipt' \
+  bash -c '[[ $1 -ne 0 ]] && grep -q "unresolved managed launch recovery" "$2"' _ "$rc" "$T/mig-rec.out"
+
+# Refuse unbound managed volumes when no installation binding exists.
+mv "$T/mig-home/.config/systemd/user/.oc-sandbox/binding" "$T/mig-binding.bak"
+run_real_mig "$T/mig-unbound.out" --from-instance zeta --to-instance alpha --from-image pg17 --to-image pg19 -y; rc=$?
+mv "$T/mig-binding.bak" "$T/mig-home/.config/systemd/user/.oc-sandbox/binding"
+check 'real oc-sandbox --migrate-postgres refuses unbound managed volumes without installation binding' \
+  bash -c '[[ $1 -ne 0 ]] && grep -q "legacy sandbox resources remain without an installation binding" "$2"' _ "$rc" "$T/mig-unbound.out"
+
+# Refuse symlinked $STATE/worktrees directory.
+mv "$T/mig-home/.local/share/oc-sandbox/worktrees" "$T/mig-wt-real"
+ln -s "$T/mig-wt-real" "$T/mig-home/.local/share/oc-sandbox/worktrees"
+run_real_mig "$T/mig-wt-sym.out" --from-instance zeta --to-instance alpha --from-image pg17 --to-image pg19 -y; rc=$?
+rm -f "$T/mig-home/.local/share/oc-sandbox/worktrees"
+mv "$T/mig-wt-real" "$T/mig-home/.local/share/oc-sandbox/worktrees"
+check 'real oc-sandbox --migrate-postgres refuses symlinked worktrees directory' \
+  bash -c '[[ $1 -ne 0 ]] && grep -q "symlinked worktree state directory" "$2"' _ "$rc" "$T/mig-wt-sym.out"
+
+run_real_mig "$T/mig-same.out" --from-instance same --to-instance same --from-image pg17 --to-image pg19 -y; rc=$?
+check 'guided migration refuses identical source and target instance' test "$rc" -ne 0
+run_real_mig "$T/mig-down.out" --from-instance zeta --to-instance alpha --from-image pg19 --to-image pg17 -y; rc=$?
+check 'guided migration refuses major-version downgrade' test "$rc" -ne 0
+run_real_mig "$T/mig-eq.out" --from-instance zeta --to-instance alpha --from-image pg17 --to-image pg17 -y; rc=$?
+check 'guided migration refuses equal major version' test "$rc" -ne 0
+TEST_ACTIVE_SRC=1 run_real_mig "$T/mig-active.out" --from-instance zeta --to-instance alpha --from-image pg17 --to-image pg19 -y; rc=$?
+check 'guided migration refuses active source container' bash -c '[[ $1 -ne 0 ]] && grep -q "active container" "$2"' _ "$rc" "$T/mig-active.out"
+TEST_DST_EXISTS_RC=0 run_real_mig "$T/mig-dst-exists.out" --from-instance zeta --to-instance alpha --from-image pg17 --to-image pg19 -y; rc=$?
+check 'guided migration refuses existing target volume' bash -c '[[ $1 -ne 0 ]] && grep -q "already exists" "$2"' _ "$rc" "$T/mig-dst-exists.out"
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

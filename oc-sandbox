@@ -70,6 +70,7 @@ Usage: ${0##*/} [--mini|--no-mini] [--provider KIND[/LABEL]] [-i NAME] [-r] [-n]
        ${0##*/} --remote[=NAME] --build-images [--rebuild] [-y]   (not yet verified)
        ${0##*/} --remote[=NAME] --preflight | -l | [-i NAME] -x | -i NAME -d [--purge-workspace]   (not yet verified)
        ${0##*/} --remote[=NAME] [-i NAME] pull-patch | pull-files --dest NEW_DIR [--compress]   (not yet verified)
+       ${0##*/} --migrate-postgres [--from-instance SRC] --to-instance DST --from-image IMG [--to-image IMG] [-y]
        ${0##*/} [-i NAME] -x | -l | -k | [-i NAME] -d [-a] [-y] | -h
        ${0##*/} dns setup
        ${0##*/} openai {connect LABEL [--no-browser]|select LABEL|status|verify|recover-hold LABEL|disconnect [LABEL]}
@@ -454,6 +455,8 @@ atomic_host_file() {  # destination, mode; contents on stdin
 
 # ---- option parsing ---------------------------------------------------------
 DELETE=0 ALL=0 REBUILD=0 NOLAUNCH=0 YES=0 LISTKEYS=0 NOKEY=0 EXEC=0 PG=0 DIND=0 LIST=0 VERBOSE=0
+MIGRATE_PG=0 MIGRATE_FROM_INST="default" MIGRATE_FROM_INST_SET=0 MIGRATE_TO_INST="" MIGRATE_TO_INST_SET=0
+MIGRATE_FROM_IMAGE="" MIGRATE_FROM_IMAGE_SET=0 MIGRATE_TO_IMAGE="" MIGRATE_TO_IMAGE_SET=0
 INST="" INST_SET=0 CWD_ARG="" WT_ARG="" PORT_ARGS=() PROVIDER="" PROVIDER_SET=0
 CLI_UI_MODE="default" UI_MODE_SET=0
 REMOTE=0 REMOTE_NAME="" PURGE_WORKSPACE=0 REMOTE_PREFLIGHT=0 REMOTE_BUILD_IMAGES=0 REMOTE_REBUILD=0
@@ -548,6 +551,63 @@ while (( $# )); do
       PROVIDER_SET=1
       shift
       ;;
+    --migrate-postgres)
+      (( !MIGRATE_PG )) || die "--migrate-postgres may only be specified once"
+      MIGRATE_PG=1
+      shift
+      ;;
+    --from-instance)
+      (( !MIGRATE_FROM_INST_SET )) || die "--from-instance may only be specified once"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--from-instance needs an instance name"
+      MIGRATE_FROM_INST=$2 MIGRATE_FROM_INST_SET=1
+      shift 2
+      ;;
+    --from-instance=*)
+      (( !MIGRATE_FROM_INST_SET )) || die "--from-instance may only be specified once"
+      MIGRATE_FROM_INST=${1#--from-instance=}
+      [[ -n $MIGRATE_FROM_INST ]] || die "--from-instance= needs an instance name"
+      MIGRATE_FROM_INST_SET=1
+      shift
+      ;;
+    --to-instance)
+      (( !MIGRATE_TO_INST_SET )) || die "--to-instance may only be specified once"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--to-instance needs a new target instance name"
+      MIGRATE_TO_INST=$2 MIGRATE_TO_INST_SET=1
+      shift 2
+      ;;
+    --to-instance=*)
+      (( !MIGRATE_TO_INST_SET )) || die "--to-instance may only be specified once"
+      MIGRATE_TO_INST=${1#--to-instance=}
+      [[ -n $MIGRATE_TO_INST ]] || die "--to-instance= needs a new target instance name"
+      MIGRATE_TO_INST_SET=1
+      shift
+      ;;
+    --from-image)
+      (( !MIGRATE_FROM_IMAGE_SET )) || die "--from-image may only be specified once"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--from-image needs a Postgres image reference"
+      MIGRATE_FROM_IMAGE=$2 MIGRATE_FROM_IMAGE_SET=1
+      shift 2
+      ;;
+    --from-image=*)
+      (( !MIGRATE_FROM_IMAGE_SET )) || die "--from-image may only be specified once"
+      MIGRATE_FROM_IMAGE=${1#--from-image=}
+      [[ -n $MIGRATE_FROM_IMAGE ]] || die "--from-image= needs a Postgres image reference"
+      MIGRATE_FROM_IMAGE_SET=1
+      shift
+      ;;
+    --to-image)
+      (( !MIGRATE_TO_IMAGE_SET )) || die "--to-image may only be specified once"
+      (( $# >= 2 )) && [[ -n $2 ]] || die "--to-image needs a Postgres image reference"
+      MIGRATE_TO_IMAGE=$2 MIGRATE_TO_IMAGE_SET=1
+      shift 2
+      ;;
+    --to-image=*)
+      (( !MIGRATE_TO_IMAGE_SET )) || die "--to-image may only be specified once"
+      MIGRATE_TO_IMAGE=${1#--to-image=}
+      [[ -n $MIGRATE_TO_IMAGE ]] || die "--to-image= needs a Postgres image reference"
+      MIGRATE_TO_IMAGE_SET=1
+      shift
+      ;;
     --)
       GETOPTS_ARGS+=("$@")
       break
@@ -611,6 +671,20 @@ if (( OPTIND <= $# )); then
     fi
   else
     die "unexpected argument: ${!OPTIND}"
+  fi
+fi
+if (( MIGRATE_FROM_INST_SET || MIGRATE_TO_INST_SET || MIGRATE_FROM_IMAGE_SET || MIGRATE_TO_IMAGE_SET )) && (( !MIGRATE_PG )); then
+  die "--from-instance, --to-instance, --from-image and --to-image require --migrate-postgres"
+fi
+if (( MIGRATE_PG )); then
+  if (( DELETE || ALL || REBUILD || NOLAUNCH || LISTKEYS || NOKEY || EXEC || PG || DIND || LIST || VERBOSE || INST_SET || ${#PORT_ARGS[@]} || PROVIDER_SET || UI_MODE_SET || REMOTE || PURGE_WORKSPACE || REMOTE_PREFLIGHT || REMOTE_BUILD_IMAGES || REMOTE_REBUILD || PUSH_WORKSPACE_SET || PULL_DEST_SET || PULL_COMPRESS )) || [[ -n $CWD_ARG$WT_ARG$PULL_ACTION ]]; then
+    die "--migrate-postgres cannot be combined with launch, teardown, or remote flags (only --from-instance, --to-instance, --from-image, --to-image, and -y are allowed)"
+  fi
+  (( MIGRATE_TO_INST_SET )) || die "--migrate-postgres requires --to-instance NAME"
+  (( MIGRATE_FROM_IMAGE_SET )) || die "--migrate-postgres requires --from-image IMAGE"
+  [[ $MIGRATE_FROM_IMAGE != *$'\n'* && $MIGRATE_FROM_IMAGE != *$'\r'* ]] || die "--from-image must not contain newlines"
+  if (( MIGRATE_TO_IMAGE_SET )); then
+    [[ $MIGRATE_TO_IMAGE != *$'\n'* && $MIGRATE_TO_IMAGE != *$'\r'* ]] || die "--to-image must not contain newlines"
   fi
 fi
 if [[ -n $PROVIDER ]] && (( DELETE || NOLAUNCH || EXEC || LIST || LISTKEYS )); then
@@ -810,7 +884,7 @@ PYCODE
 }
 
 MANAGED_MODE=0
-if (( !REMOTE && !DELETE && !LIST && !EXEC && !LISTKEYS )) && detect_managed_mode; then
+if (( !REMOTE && !DELETE && !LIST && !EXEC && !LISTKEYS && !MIGRATE_PG )) && detect_managed_mode; then
   MANAGED_MODE=1
 fi
 
@@ -2729,6 +2803,7 @@ if (( DELETE )); then
   exit 0
 fi
 
+if (( ! MIGRATE_PG )); then
 if (( PG )); then load_pg_config; fi   # fail early, before building or starting anything
 BRIDGE_SRC=$(trusted_file "$SCRIPT_DIR/oc-bridge.py") || die "missing or unsafe oc-bridge.py beside the launcher"
 CODE_BIN=$(host_input editor "$CODE_BIN") || die "OC_CODE_BIN must be an absolute path outside the sandbox"
@@ -3607,6 +3682,7 @@ if [[ -n $WT_REPO && $WT_REPO != "$CWD" ]]; then
     -IB -c "$RELABEL_CWD_PY" "system_u:object_r:container_file_t:$LEVEL" "$WT_REPO" \
     || { echo "could not relabel $SB/$WT_REPO (see above)" >&2; exit 1; }
 fi
+fi
 
 # Keyed hash of the settings Postgres only reads when its volume is created. The key (random, mode
 # 0600, outside the sandbox) keeps the volume label from being an offline guessable hash of the password.
@@ -4035,6 +4111,237 @@ verify_pg_volume_compat() {
     echo "Postgres volume '$PGVOL' cluster directory '$disk_major/$disk_subdir' does not match image PGDATA leaf '$pg_major/$pg_subdir'." >&2; return 1
   fi
 }
+
+PG_MIG_LOCK_FDS=()
+PG_MIG_LOCK_PIDS=()
+pg_migrate_acquire_lock() {  # ilabel -> acquires exclusive worktree lock via oc-setup-lock.py
+  local ilabel=$1 line rfd wfd pid helper
+  helper=$(trusted_file "$SCRIPT_DIR/oc-setup-lock.py") || die "missing or unsafe oc-setup-lock.py"
+  coproc OC_MIG_LOCK { exec /usr/bin/python3 -IB "$helper" "$WT_DIR" worktree exclusive "$ilabel" "$$"; }
+  pid=$OC_MIG_LOCK_PID rfd=${OC_MIG_LOCK[0]} wfd=${OC_MIG_LOCK[1]}
+  if ! IFS= read -r -u "$rfd" line || [[ $line != LOCKED ]]; then
+    exec {wfd}>&-; exec {rfd}<&-; wait "$pid" || true
+    die "could not acquire instance lock for '$ilabel'"
+  fi
+  exec {rfd}<&-
+  PG_MIG_LOCK_FDS+=("$wfd")
+  PG_MIG_LOCK_PIDS+=("$pid")
+}
+pg_migrate_release_locks() {
+  local i fd pid
+  for (( i = ${#PG_MIG_LOCK_FDS[@]} - 1; i >= 0; i-- )); do
+    fd=${PG_MIG_LOCK_FDS[i]} pid=${PG_MIG_LOCK_PIDS[i]}
+    exec {fd}>&- 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  PG_MIG_LOCK_FDS=() PG_MIG_LOCK_PIDS=()
+  if [[ -n ${LIFECYCLE_LOCK_FD:-} ]]; then
+    release_lifecycle_lock 2>/dev/null || true
+    LIFECYCLE_LOCK_FD="" LIFECYCLE_LOCK_PID=""
+  fi
+}
+pg_migrate_container_inactive() {  # container_name ilabel
+  local cname=$1 ilabel=$2 rc=0 st
+  pm container exists -- "$cname" >/dev/null 2>&1 || rc=$?
+  case $rc in
+    1) return 0 ;;
+    0) ;;
+    *) die "could not determine whether container '$cname' for instance '$ilabel' exists" ;;
+  esac
+  st=$(pm container inspect --format '{{.State.Status}}' -- "$cname" 2>/dev/null) \
+    || die "could not inspect container '$cname' for instance '$ilabel'"
+  case $st in
+    running|paused|restarting|stopping)
+      die "instance '$ilabel' has active container '$cname' ($st); stop it first: ${0##*/} -i $ilabel -d" ;;
+  esac
+}
+pg_migrate_assert_inactive() {  # ilabel
+  local ilabel=$1 p pod pgc agent relays pod_cs r c pod_rc=0
+  if [[ $ilabel == default ]]; then p=oc; else p=oc-$ilabel; fi
+  pod=$p pgc=$p-postgres agent=$p-agent
+  pg_migrate_container_inactive "$pgc" "$ilabel"
+  pg_migrate_container_inactive "$agent" "$ilabel"
+  relays=$(pod_relays "$pod" 2>/dev/null) \
+    || die "could not inspect relay containers for instance '$ilabel'"
+  while IFS= read -r r; do
+    [[ -n $r ]] || continue
+    pg_migrate_container_inactive "$r" "$ilabel"
+  done <<<"$relays"
+  pm pod exists -- "$pod" >/dev/null 2>&1 || pod_rc=$?
+  case $pod_rc in
+    1) return 0 ;;
+    0) ;;
+    *) die "could not determine whether pod '$pod' for instance '$ilabel' exists" ;;
+  esac
+  pod_cs=$(pm pod inspect "$pod" --format '{{range .Containers}}{{.Name}}{{"\n"}}{{end}}' 2>/dev/null) \
+    || die "could not inspect pod '$pod' for instance '$ilabel'"
+  while IFS= read -r c; do
+    c=${c#/}
+    [[ -n $c ]] || continue
+    pg_migrate_container_inactive "$c" "$ilabel"
+  done <<<"$pod_cs"
+}
+pg_migrate_confirm_space() {  # helper src_ilabel src_vol from_major src_img src_mcs src_mp dst_ilabel dst_vol to_major dst_img
+  local helper=$1 src_ilabel=$2 src_vol=$3 from_major=$4 src_img=$5 src_mcs=$6 src_mp=$7
+  local dst_ilabel=$8 dst_vol=$9 to_major=${10} dst_img=${11}
+  local est_json parsed answer safe_src_img safe_dst_img
+  local -a est_fields=()
+  est_json=$(printf '%s\0' "$src_vol" "$src_mcs" "$SECCOMP" "$AGENT_IMG" "$src_mp" \
+    | /usr/bin/python3 -IB -c 'import json, sys; k = ["src_vol","src_mcs","seccomp","agent_img","src_mountpoint"]; v = [x.decode("utf-8") for x in sys.stdin.buffer.read().split(b"\0")[:-1]]; print(json.dumps(dict(zip(k, v))))' \
+    | host_python "$helper" estimate) || die "could not estimate source volume size or free space"
+  parsed=$(/usr/bin/python3 -IB -c 'import json, sys; d = json.loads(sys.argv[1]); print(d["src_bytes"]); print(d["needed_bytes"]); print(d["avail_bytes"]); print(d["src_human"]); print(d["needed_human"]); print(d["avail_human"])' "$est_json") \
+    || die "could not parse free-space estimate"
+  mapfile -t est_fields <<<"$parsed"
+  (( ${#est_fields[@]} == 6 )) || die "invalid free-space estimate"
+  safe_src_img=$(printf '%s' "$src_img" | LC_ALL=C tr -c '\040-\176' '?')
+  safe_dst_img=$(printf '%s' "$dst_img" | LC_ALL=C tr -c '\040-\176' '?')
+  echo "Postgres major-version migration plan:"
+  echo "  Source instance: $src_ilabel (volume $src_vol, Postgres $from_major, image $safe_src_img)"
+  echo "  Target instance: $dst_ilabel (new volume $dst_vol, Postgres $to_major, image $safe_dst_img)"
+  echo "  Estimated source data: ${est_fields[3]}"
+  echo "  Needed free space:     ${est_fields[4]} (available: ${est_fields[5]})"
+  echo "  Volume custody: no user data in '$src_vol' is changed (source Postgres opens it with"
+  echo "    default_transaction_read_only=on and updates only runtime/checkpoint metadata on clean"
+  echo "    start/stop); '$src_vol' is never removed. Migrated data supersedes any OC_PG_INIT_DIR scripts on '$dst_ilabel'."
+  if (( est_fields[2] < est_fields[1] )); then
+    die "insufficient free space for migration (need ${est_fields[4]}, available ${est_fields[5]})"
+  fi
+  if (( !YES )); then
+    [[ -t 0 ]] || die "migration confirmation requires an interactive terminal (or pass -y)"
+    printf 'Proceed with migration? [y/N] '
+    IFS= read -r answer || answer=""
+    case ${answer,,} in
+      y|yes) ;;
+      *) echo "Migration cancelled before creating any resources." >&2; exit 1 ;;
+    esac
+  fi
+}
+run_postgres_migration() {
+  PG_MIG_LOCK_FDS=() PG_MIG_LOCK_PIDS=()
+  local src_ilabel=$MIGRATE_FROM_INST dst_ilabel=$MIGRATE_TO_INST
+  local first_lock second_lock helper
+  local saved_img=${OC_PG_IMAGE:-} saved_user=${OC_PG_USER:-} saved_pw=${OC_PG_PASSWORD:-}
+  local saved_db=${OC_PG_DB:-} saved_init=${OC_PG_INIT_DIR:-} saved_conf=${OC_PG_CONF:-}
+  export -n saved_pw OC_PG_IMAGE OC_PG_USER OC_PG_PASSWORD OC_PG_DB OC_PG_INIT_DIR OC_PG_CONF
+  [[ $src_ilabel == default ]] || valid_instance "$src_ilabel" \
+    || die "invalid --from-instance '$src_ilabel'"
+  [[ $dst_ilabel == default ]] || valid_instance "$dst_ilabel" \
+    || die "invalid --to-instance '$dst_ilabel'"
+  [[ $src_ilabel != "$dst_ilabel" ]] || die "--from-instance and --to-instance must be different"
+  pm --version >/dev/null 2>&1 || die "podman not found"
+  helper=$(trusted_file "$SCRIPT_DIR/tools/oc_pg_migrate.py") || die "missing or unsafe tools/oc_pg_migrate.py"
+  pm image exists -- "$AGENT_IMG" >/dev/null 2>&1 \
+    || die "agent image '$AGENT_IMG' is not built yet; run '${0##*/} -n' first"
+  verify_bridge_stage
+  bind_installation
+  if [[ -s $STATE/sb-level ]]; then
+    LEVEL=$(< "$STATE/sb-level")
+    [[ $LEVEL =~ ^s0:c[0-9]+,c[0-9]+$ ]] || die "corrupt $STATE/sb-level"
+  fi
+  acquire_guard lifecycle shared
+  release_installation_lock
+  trap 'pg_migrate_release_locks' EXIT
+  trusted_dir WT_DIR "$STATE/worktrees"
+  [[ $WT_DIR == "$STATE/worktrees" ]] || die "refusing a symlinked worktree state directory"
+  worktree_state create || die "unsafe worktree state directory"
+  if [[ $src_ilabel < $dst_ilabel ]]; then
+    first_lock=$src_ilabel second_lock=$dst_ilabel
+  else
+    first_lock=$dst_ilabel second_lock=$src_ilabel
+  fi
+  pg_migrate_acquire_lock "$first_lock"
+  pg_migrate_acquire_lock "$second_lock"
+  recovery_state check "$STATE" "$src_ilabel" \
+    || die "unresolved managed launch recovery for '$src_ilabel' in $WT_DIR; verify the recorded pod before migration"
+  recovery_state check "$STATE" "$dst_ilabel" \
+    || die "unresolved managed launch recovery for '$dst_ilabel' in $WT_DIR; verify the recorded pod before migration"
+  pg_migrate_assert_inactive "$src_ilabel"
+  pg_migrate_assert_inactive "$dst_ilabel"
+
+  local src_vol dst_vol src_img src_user src_pw src_db src_init
+  local dst_img dst_user dst_pw dst_db dst_init
+  export -n src_pw dst_pw
+  if [[ $src_ilabel == default ]]; then INST="" src_vol=oc-pg; else INST=$src_ilabel src_vol=oc-$src_ilabel-pg; fi
+  OC_PG_IMAGE=$saved_img OC_PG_USER=$saved_user OC_PG_PASSWORD=$saved_pw
+  OC_PG_DB=$saved_db OC_PG_INIT_DIR=$saved_init OC_PG_CONF=$saved_conf
+  export -n OC_PG_PASSWORD
+  load_pg_config
+  src_img=$MIGRATE_FROM_IMAGE src_user=$PG_USER src_pw=$PG_PASSWORD src_db=$PG_DB src_init=$PG_INIT
+
+  if [[ $dst_ilabel == default ]]; then INST="" dst_vol=oc-pg; else INST=$dst_ilabel dst_vol=oc-$dst_ilabel-pg; fi
+  OC_PG_IMAGE=$saved_img OC_PG_USER=$saved_user OC_PG_PASSWORD=$saved_pw
+  OC_PG_DB=$saved_db OC_PG_INIT_DIR=$saved_init OC_PG_CONF=$saved_conf
+  export -n OC_PG_PASSWORD
+  load_pg_config
+  dst_img=${MIGRATE_TO_IMAGE:-$PG_IMAGE} dst_user=$PG_USER dst_pw=$PG_PASSWORD dst_db=$PG_DB dst_init=$PG_INIT
+
+  ensure_seccomp || return 1
+  local from_raw to_raw
+  local -a from_fields=() to_fields=()
+  PG_IMAGE=$src_img
+  from_raw=$(resolve_pg_image_layout) || return 1
+  mapfile -t from_fields <<<"$from_raw"
+  (( ${#from_fields[@]} == 5 )) || die "could not resolve source Postgres image layout"
+  PG_IMAGE=$dst_img
+  to_raw=$(resolve_pg_image_layout) || return 1
+  mapfile -t to_fields <<<"$to_raw"
+  (( ${#to_fields[@]} == 5 )) || die "could not resolve target Postgres image layout"
+  (( from_fields[2] < to_fields[2] )) \
+    || die "migration requires a newer major version (source Postgres ${from_fields[2]} -> target Postgres ${to_fields[2]})"
+
+  local src_vol_rc=0 dst_vol_rc=0 src_init_meta src_init_hash src_sig dst_init_meta dst_init_hash dst_sig
+  local -a src_init_fields=() dst_init_fields=() disk_fields=()
+  pm volume exists -- "$src_vol" >/dev/null 2>&1 || src_vol_rc=$?
+  (( src_vol_rc == 0 )) || die "source Postgres volume '$src_vol' does not exist (exit $src_vol_rc)"
+  pm volume exists -- "$dst_vol" >/dev/null 2>&1 || dst_vol_rc=$?
+  (( dst_vol_rc == 1 )) || die "target Postgres volume '$dst_vol' already exists or could not be checked; refusing to overwrite"
+
+  src_init_meta=$(host_input postgres-init "$src_init") || die "could not inspect source Postgres init directory"
+  mapfile -t src_init_fields <<<"$src_init_meta"
+  src_init_hash=${src_init_fields[1]:-}
+  PG_USER=$src_user PG_PASSWORD=$src_pw PG_DB=$src_db PG_IMAGE=$src_img PGVOL=$src_vol ILABEL=$src_ilabel
+  export -n PG_PASSWORD
+  if [[ $src_ilabel == default ]]; then PGC=oc-postgres; else PGC=oc-$src_ilabel-postgres; fi
+  src_sig=k1:$(pg_sig "$src_init_hash")
+  verify_pg_volume_compat "$src_sig" "$src_init_hash" "${from_fields[1]}" "${from_fields[2]}" "${from_fields[4]}" || return 1
+  local disk_info
+  disk_info=$(inspect_pg_volume_state) || return 1
+  mapfile -t disk_fields <<<"$disk_info"
+  [[ ${disk_fields[0]:-} != empty ]] || die "source Postgres volume '$src_vol' is empty; nothing to migrate"
+
+  dst_init_meta=$(host_input postgres-init "$dst_init") || die "could not inspect target Postgres init directory"
+  mapfile -t dst_init_fields <<<"$dst_init_meta"
+  dst_init_hash=${dst_init_fields[1]:-}
+  PG_USER=$dst_user PG_PASSWORD=$dst_pw PG_DB=$dst_db
+  export -n PG_PASSWORD
+  dst_sig=k1:$(pg_sig "$dst_init_hash")
+
+  local src_mp src_mcs=""
+  src_mp=$(pm volume inspect --format '{{.Mountpoint}}' -- "$src_vol" 2>/dev/null) \
+    || die "could not inspect source volume '$src_vol' mountpoint"
+  if [[ $src_mp == /* && $src_mp != *$'\n'* && $src_mp != *$'\r'* ]]; then
+    src_mcs=$(host_python -c "$PG_VOL_SELINUX_PY" "$src_mp" 2>/dev/null) || src_mcs=""
+  fi
+  if [[ ! $src_mcs =~ ^s0:c[0-9]+(,c[0-9]+)*$ ]]; then
+    if [[ ${LEVEL:-} =~ ^s0:c[0-9]+,c[0-9]+$ ]]; then src_mcs=$LEVEL; else src_mcs=s0; fi
+  fi
+
+  pg_migrate_confirm_space "$helper" "$src_ilabel" "$src_vol" "${from_fields[2]}" "$src_img" "$src_mcs" "$src_mp" \
+    "$dst_ilabel" "$dst_vol" "${to_fields[2]}" "$dst_img"
+
+  printf '%s\0' \
+    "$src_ilabel" "$src_vol" "${from_fields[0]}" "${from_fields[1]}" "${from_fields[2]}" "${from_fields[3]}" \
+    "$src_mcs" "$src_mp" "$src_user" "$src_pw" \
+    "$dst_ilabel" "$dst_vol" "${to_fields[0]}" "${to_fields[1]}" "${to_fields[2]}" "${to_fields[3]}" \
+    "$dst_sig" "$dst_user" "$dst_pw" "$dst_db" \
+    "$SECCOMP" "$AGENT_IMG" "${0##*/}" \
+    | /usr/bin/python3 -IB -c 'import json, sys; keys = ["src_ilabel","src_vol","from_image_id","from_layout","from_major","from_mount","src_mcs","src_mountpoint","src_user","src_password","dst_ilabel","dst_vol","to_image_id","to_layout","to_major","to_mount","dst_sig","dst_user","dst_password","dst_db","seccomp","agent_img","prog"]; vals = [x.decode("utf-8") for x in sys.stdin.buffer.read().split(b"\0")[:-1]]; assert len(vals) == len(keys); print(json.dumps(dict(zip(keys, vals))))' \
+    | host_python "$helper" run
+}
+if (( MIGRATE_PG )); then
+  run_postgres_migration
+  exit $?
+fi
 PG_PREFLIGHT_KEY="" PG_PREFLIGHT_INIT_DIR="" PG_PREFLIGHT_INIT_HASH="" PG_PREFLIGHT_SIG=""
 PG_PREFLIGHT_IMAGE_ID="" PG_PREFLIGHT_LAYOUT="" PG_PREFLIGHT_MAJOR="" PG_PREFLIGHT_MOUNT="" PG_PREFLIGHT_SUBDIR=""
 PG_PREFLIGHT_VOL_RC=""
