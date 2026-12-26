@@ -18,8 +18,8 @@ tools inside its sandbox.
   placements. Plan [Bedrock](prd_i4e.md) when ChatGPT review leaves capacity. Qualify live
   Bedrock after ChatGPT text in both placements.
 - [ ] **Codex** — [Antigravity](prd_i4c.md) rootless sign-in and first text. Qualify native
-  Claude Code sign-in and pursue the exact [Claude subscription authorization](prd_i4.md#feasibility-spike--host-only-claude-subscription-routing)
-  in parallel. A Claude API-key route has separate policy and billing.
+  Claude Code sign-in and implement the [host-only Claude subscription route](prd_i4.md#host-only-claude-subscription-routing)
+  per [the host-holder design](spikes/i4/claude-host-holder/DESIGN.md).
   See the [Claude live-route Gate 1 walkthrough](spikes/i4f/claude-live-route/GATE1_WALKTHROUGH.md)
   for the proposed workstation holder, staged acceptance, and launch gates.
 - [ ] **Codex with AGY** — model discovery, selection and broker handoff on one shared integration
@@ -178,7 +178,7 @@ routing, exposure or revocation goes through both reviews before use by another 
   (`codex/claude-native-holder`, reviewed core tree `bbf01c30`). The
   [implementation evidence](spikes/i4f/claude-native-text/IMPLEMENTATION.md) records one-use
   dispatch, keyring and descendant denial, cancellation, nonzero-exit refusal, eight enforcing
-  guest cases, and 460 passing real-Podman security checks. Live Claude authorization,
+  guest cases, and 460 passing real-Podman security checks. Live Claude sign-in,
   crash-collector containment, public routing, worker tool calls, and final human review remain
   open.
 

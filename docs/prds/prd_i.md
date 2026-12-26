@@ -74,7 +74,7 @@ starting any stage that depends on it.
       lease and that transferred content is safe to display or export.
 
 Defer editable layouts, Tailcat, model-assisted health and cloud provisioning to later slices.
-Start the Claude feasibility spike independently with the authorization check in [I4](prd_i4.md).
+Implement the host-only Claude subscription route independently per [I4](prd_i4.md#host-only-claude-subscription-routing).
 
 Project code stays BSD-2-Clause. Integrate companion programs through CLI or HTTP where practical
 and carry their notices when redistributing them. Check the exact edition and its bundled code.

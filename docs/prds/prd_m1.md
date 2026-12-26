@@ -6,8 +6,8 @@ Parent: [prd_m](prd_m.md) · related: [LLM gateway](prd_i4.md),
 ## Problem statement and ACP investigation findings
 
 When running OpenCode inside isolated sandboxes routed through our host LLM proxy with **Codex**
-(OAuth subscription / Responses API / host-confined `codex app-server`) and **Claude** (Claude Code
-OAuth subscription, gated on [prd_i4](prd_i4.md) Stage 0 authorization, and Anthropic API keys),
+(OAuth subscription / Responses API / host-confined `codex app-server`) and **Claude** (unmodified
+Claude Code on the host, signed in with the user's subscription, per [prd_i4](prd_i4.md#host-only-claude-subscription-routing)),
 three capabilities are essential for both the human operator and the orchestrator:
 
 1. Accurate **model listing** restricted to host-authorized routes/models.
@@ -301,7 +301,7 @@ function handle_llm_broker_request(conn, lease, route, req):
       For Anthropic bodies, also allow only `text`, `tool_use` and `tool_result` blocks at first, refuse
       every `image` and `document` block until a page and dimension converter or a per-block worst-case
       token ceiling exists, and refuse every other `source.type` (`url`, `file`, `data:`), per the
-      [Stage 0 analysis](spikes/i4/claude-stage0/AUTHORIZATION.md#content-blocks-and-numeric-caps).
+      [Claude host-holder design](spikes/i4/claude-host-holder/DESIGN.md#content-blocks-and-numeric-caps).
 - [ ] **Gap M1.2 — Schema & compiler `model` + `variant` support (`oc_schema.py`, `oc_plan.py`):**
       add `model`/`variant` to `bundle.persona`, `bundle.subagents[]`, and `sandbox-type@1`; emit
       host-authorized `ModelCatalog` + symbolic `variants` into `/run/oc-config/opencode.json` with
@@ -311,10 +311,9 @@ function handle_llm_broker_request(conn, lease, route, req):
       model subcaps, `rpm`/`tpm`, `spend_cap_usd`), passive header parsers, OS-confined `codex
       app-server` (`prd_i4` boundary), Tier 3 429-safe circuit breaker, and atomic pre-flight
       spend reservation/reconciliation across daemon restarts.
-- [ ] **Gap M1.4 — Live SIWC 5h/7d header check & Claude Stage 0 gate ([prd_i4](prd_i4.md)):**
+- [ ] **Gap M1.4 — Live SIWC 5h/7d header check ([prd_i4](prd_i4.md)):**
       verify empirically during live qualification whether `api.openai.com/v1/responses` (SIWC)
       emits `x-codex-{primary,secondary}-*` headers or requires an OS-confined `codex app-server`
-      companion; keep live Claude OAuth subscription traffic disabled fail-closed until
-      [prd_i4](prd_i4.md) Stage 0 provider authorization is cleared.
-      See the [Stage 0 finding](spikes/i4/claude-stage0/AUTHORIZATION.md). The API-key fallback
-      extends the reservation and send-boundary rules above to a primary paid route.
+      companion. Live Claude subscription traffic remains behind the technical preconditions in
+      [prd_i4](prd_i4.md#host-only-claude-subscription-routing) and
+      [the host-holder design](spikes/i4/claude-host-holder/DESIGN.md).
