@@ -120,11 +120,16 @@ def headless_preflight():
 def child_mode(marker, result):
     m = load()
     code = '''import os,time,sys
-open(sys.argv[1]+'.parent',"w").write(str(os.getpid()))
+def publish(path, text):
+ tmp = path + '.tmp'
+ with open(tmp, "w") as fh:
+  fh.write(text)
+ os.replace(tmp, path)
+publish(sys.argv[1]+'.parent', str(os.getpid()))
 p=os.fork()
 if p==0:
  os.setsid()
- open(sys.argv[1],"w").write(str(os.getpid()))
+ publish(sys.argv[1], str(os.getpid()))
  while True: time.sleep(1)
 while True: time.sleep(1)
 '''
@@ -159,7 +164,7 @@ def interrupted(sig, distro):
         pid = None; worker_fd = None; parent_fd = None
         try:
             for _ in range(100):
-                if marker.exists() and marker.read_text():
+                if marker.exists():
                     pid = int(marker.read_text()); break
                 if proc.poll() is not None: break
                 time.sleep(.05)

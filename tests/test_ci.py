@@ -1,6 +1,6 @@
 """Contract checks for the portable CI runner using scratch fixtures and stubs."""
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 import io
 import json
 import os
@@ -2273,54 +2273,8 @@ class ParallelTests(unittest.TestCase):
             # and block on a write > F_GETPIPE_SZ with a non-raising SIGTERM latch like
             # supervise(); stop_workers closes pipe_fd before signalling so the worker
             # unblocks via EPIPE, deletes its scratch dir, and exits without SIGKILL.
-            scratch_marker = root / 'sibling-scratch'
-            scratch_marker.mkdir(mode=0o700)
-            ready_flag = root / 'sibling-ready'
-            (root / 'verbose_sibling.py').write_text(
-                'import fcntl, os, pathlib, shutil, signal\n'
-                'latched = False\n'
-                'def latch(_sig, _frame):\n'
-                '    global latched\n'
-                '    latched = True\n'
-                'signal.signal(signal.SIGTERM, latch)\n'
-                'pipe_sz = fcntl.fcntl(1, fcntl.F_GETPIPE_SZ)\n'
-                'assert pipe_sz > 0\n'
-                'os.set_blocking(1, False)\n'
-                'filled = 0\n'
-                'for chunk in (b"F" * 4096, b"F"):\n'
-                '    while True:\n'
-                '        try:\n'
-                '            filled += os.write(1, chunk)\n'
-                '        except BlockingIOError:\n'
-                '            break\n'
-                'assert filled >= pipe_sz\n'
-                'os.set_blocking(1, True)\n'
-                f'pathlib.Path({str(ready_flag)!r}).write_text(f"{{pipe_sz}},{{filled}}")\n'
-                'try:\n'
-                '    os.write(1, b"X" * (pipe_sz * 2))\n'
-                'except BrokenPipeError:\n'
-                '    pass\n'
-                'finally:\n'
-                f'    shutil.rmtree({str(scratch_marker)!r})\n'
-            )
-            sibling_suite = ci.Suite('Verbose', 'verbose_sibling.py',
-                                     (sys.executable, '-B', str(root / 'verbose_sibling.py')))
             with lifecycle.supervise() as sup:
-                worker = _spawn_raw(sibling_suite, root, ci.worker_environment(), sup, 0)
-                deadline = ci.time.monotonic() + 5
-                while not ready_flag.exists() and ci.time.monotonic() < deadline:
-                    ci.time.sleep(0.01)
-                self.assertTrue(ready_flag.exists())
-                pipe_sz_str, filled_str = ready_flag.read_text().split(',')
-                self.assertGreater(int(pipe_sz_str), 0)
-                self.assertGreaterEqual(int(filled_str), int(pipe_sz_str))
-                self.assertIsNone(worker.proc.poll())
-                t0 = ci.time.monotonic()
-                ci.stop_workers({0: worker}, sup)
-                self.assertLess(ci.time.monotonic() - t0, 2.0)
-                self.assertTrue(sup.drained)
-                self.assertFalse(scratch_marker.exists())
-                self.assertNotEqual(worker.proc.returncode, -signal.SIGKILL)
+                self._run_verbose_sibling_stop_check(root, sup)
 
             # Same guarantee through run_parallel_tests: failing suite triggers stop_workers
             # while active sibling writes 2 * F_GETPIPE_SZ bytes in its SIGTERM finally block.
@@ -2380,6 +2334,116 @@ class ParallelTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f'== {ci.SUITES[bridge_idx].name} ==', result.stdout)
+
+    def _run_verbose_sibling_stop_check(self, root, sup, *, worker_env=None, after_ready=None):
+        scratch_marker = root / 'sibling-scratch'
+        scratch_marker.mkdir(mode=0o700)
+        ready_flag = root / 'sibling-ready'
+        ready_tmp = root / 'sibling-ready.tmp'
+        (root / 'verbose_sibling.py').write_text(
+            'import fcntl, os, pathlib, shutil, signal\n'
+            'latched = False\n'
+            'def latch(_sig, _frame):\n'
+            '    global latched\n'
+            '    latched = True\n'
+            'signal.signal(signal.SIGTERM, latch)\n'
+            'pipe_sz = fcntl.fcntl(1, fcntl.F_GETPIPE_SZ)\n'
+            'assert pipe_sz > 0\n'
+            'os.set_blocking(1, False)\n'
+            'filled = 0\n'
+            'for chunk in (b"F" * 4096, b"F"):\n'
+            '    while True:\n'
+            '        try:\n'
+            '            filled += os.write(1, chunk)\n'
+            '        except BlockingIOError:\n'
+            '            break\n'
+            'assert filled >= pipe_sz\n'
+            'os.set_blocking(1, True)\n'
+            f'tmp = pathlib.Path({str(ready_tmp)!r})\n'
+            'tmp.write_text(f"{pipe_sz},{filled}")\n'
+            f'os.replace(tmp, {str(ready_flag)!r})\n'
+            'try:\n'
+            '    os.write(1, b"X" * (pipe_sz * 2))\n'
+            'except BrokenPipeError:\n'
+            '    pass\n'
+            'finally:\n'
+            f'    shutil.rmtree({str(scratch_marker)!r})\n'
+        )
+        sibling_suite = ci.Suite('Verbose', 'verbose_sibling.py',
+                                 (sys.executable, '-B', str(root / 'verbose_sibling.py')))
+        worker = _spawn_raw(sibling_suite, root, worker_env or ci.worker_environment(), sup, 0)
+        stopped = False
+        try:
+            deadline = ci.time.monotonic() + 5
+            while not ready_flag.exists() and ci.time.monotonic() < deadline:
+                ci.time.sleep(0.01)
+            self.assertTrue(ready_flag.exists())
+            pipe_sz_str, filled_str = ready_flag.read_text().split(',')
+            self.assertGreater(int(pipe_sz_str), 0)
+            self.assertGreaterEqual(int(filled_str), int(pipe_sz_str))
+            self.assertIsNone(worker.proc.poll())
+            if after_ready is not None:
+                after_ready(worker)
+            t0 = ci.time.monotonic()
+            ci.stop_workers({0: worker}, sup)
+            stopped = True
+            self.assertLess(ci.time.monotonic() - t0, 2.0)
+            self.assertTrue(sup.drained)
+            self.assertFalse(scratch_marker.exists())
+            self.assertNotEqual(worker.proc.returncode, -signal.SIGKILL)
+        finally:
+            if not stopped:
+                _stop_worker_cleanup(worker, sup)
+
+    def test_verbose_sibling_ready_marker_is_atomic_under_delayed_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            site = root / 'slow_site'
+            site.mkdir(mode=0o700)
+            (site / 'sitecustomize.py').write_text(
+                'import pathlib, time\n'
+                'def _slow_write_text(self, data, encoding=None, errors=None, newline=None):\n'
+                '    with open(self, "w", encoding=encoding, errors=errors, newline=newline) as fh:\n'
+                '        time.sleep(0.15)\n'
+                '        return fh.write(data)\n'
+                'pathlib.Path.write_text = _slow_write_text\n'
+            )
+            env = {**ci.worker_environment(), 'PYTHONPATH': str(site)}
+            with lifecycle.supervise() as sup:
+                self._run_verbose_sibling_stop_check(root, sup, worker_env=env)
+
+    def test_verbose_sibling_failure_drains_worker_without_hiding_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seen = []
+
+            def fail_after_ready(worker):
+                seen.append(worker)
+                raise RuntimeError('simulated sibling assertion failure')
+
+            with lifecycle.supervise() as sup:
+                with self.assertRaisesRegex(RuntimeError, 'simulated sibling assertion failure'):
+                    self._run_verbose_sibling_stop_check(root, sup, after_ready=fail_after_ready)
+                self.assertTrue(sup.drained)
+                self.assertEqual(len(seen), 1)
+                self.assertIsNotNone(seen[0].proc.poll())
+            with lifecycle.supervise() as next_sup:
+                self.assertTrue(next_sup.drained)
+
+
+def _stop_worker_cleanup(worker, sup):
+    try:
+        ci.stop_workers({0: worker}, sup)
+    except Exception:
+        if worker.proc.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(worker.proc.pid, signal.SIGKILL)
+            with suppress(subprocess.SubprocessError):
+                worker.proc.wait(timeout=2)
+        if worker.pipe_fd is not None:
+            with suppress(OSError):
+                os.close(worker.pipe_fd)
+            worker.pipe_fd = None
 
 
 def _fd_open(fd):
