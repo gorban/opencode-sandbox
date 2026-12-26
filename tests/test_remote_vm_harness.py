@@ -16,6 +16,8 @@ import unittest
 from unittest import mock
 from unittest.mock import patch
 
+from oc_remote.config import RemoteProfile
+from oc_remote.ssh import attach_ssh_argv, tunnel_ssh_argv
 from tests.vm import remote_product_acceptance as rpa
 from tests.vm import remote_ssh_acceptance as harness
 
@@ -1165,21 +1167,26 @@ class RemoteProductAcceptanceTests(unittest.TestCase):
             self.assertFalse(empty_relays_live["pod_and_container_hardening"])
             self.assertFalse(empty_relays_live["distinct_mcs_and_zero_host_creds"])
 
-            # Shell attach zero-forwards + teardown
-            good_ssh = [
-                "/usr/bin/ssh",
-                "-tt",
-                "-F", "/tmp/R/ssh_config",
-                "-i/tmp/R/id_ed25519",
-                "-o", "ClearAllForwardings=yes",
-                "-o", "EscapeChar=none",
-                "-o", "EnableEscapeCommandline=no",
-                "-o", "ForwardAgent=no",
-                "-oForwardX11=no",
-                "-oLogLevel=ERROR",
-                "--",
-                "oc-rt@10.200.200.2",
-            ]
+            # Shell attach zero-forwards + teardown against real oc_remote.ssh.attach_ssh_argv()
+            real_prof = RemoteProfile(
+                profile_key="default",
+                config_path=tpath / "remote-ssh.env",
+                user="oc-rt",
+                host="10.200.200.2",
+                port=2222,
+                known_hosts_path=tpath / "known_hosts",
+                podman_bin="/usr/bin/podman",
+                agent_mode="env",
+                keeper_bin=None,
+                keeper_config=None,
+            )
+            good_ssh = attach_ssh_argv(
+                real_prof,
+                "10.200.200.2",
+                bundle_hash="a" * 64,
+                subcmd="attach-shell",
+                target_id="vmtest",
+            )
             td = rpa.verify_observed_teardown(
                 post_cut_ws_rc=1,
                 remaining_broker_socks=[],
@@ -1189,7 +1196,14 @@ class RemoteProductAcceptanceTests(unittest.TestCase):
                 workspace_dir_exists=False,
             )
             self.assertTrue(all(td.values()))
+            self.assertTrue(
+                rpa.verify_shell_attach_zero_forwards(
+                    ["/usr/bin/ssh", "-i/tmp/R/id_ed25519", "-oLogLevel=ERROR", *good_ssh[1:]]
+                )
+            )
+            real_tunnel = tunnel_ssh_argv(real_prof, "10.200.200.2", [("/tmp/r.sock", "/tmp/l.sock")])
             for bad_ssh in (
+                real_tunnel,
                 ["/usr/bin/ssh", "-R", "/a:/b"],
                 ["/usr/bin/ssh", "-L8080:127.0.0.1:80", *good_ssh[1:]],
                 ["/usr/bin/ssh", "-R/tmp/a:/tmp/b", *good_ssh[1:]],
@@ -1202,6 +1216,26 @@ class RemoteProductAcceptanceTests(unittest.TestCase):
                 ["/usr/bin/ssh", "-o", "RemoteForward=/a /b"],
                 ["/usr/bin/ssh", "-oLocalForward=1:2"],
                 ["/usr/bin/ssh", "-noRemoteForward=1:2"],
+                ["/usr/bin/ssh", "-o", "PermitLocalCommand=yes", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "PermitLocalCommand=none", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "Tunnel=yes", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "Tunnel=point-to-point", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "Tunnel=none", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ControlMaster=auto", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ControlMaster=none", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ControlPath=/tmp/ctl.sock", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ControlPath=no", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ControlPersist=10m", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ControlPersist=none", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ProxyCommand=nc 127.0.0.1 22", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ProxyCommand=no", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ProxyJump=bastion", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ProxyJump=no", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ForwardAgent=yes", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ForwardX11=yes", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "ClearAllForwardings=no", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "EscapeChar=~", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "EnableEscapeCommandline=yes", *good_ssh[1:]],
                 ["/usr/bin/ssh", "-oBadNoEquals"],
                 ["/usr/bin/ssh", "-o"],
                 ["/usr/bin/ssh", "-F"],
@@ -1380,8 +1414,9 @@ class RemoteProductAcceptanceTests(unittest.TestCase):
             )
             self.assertFalse(r_no_match["remote_sandbox_tool_file_observed"])
             # SSH argv without -- (both flag-only and with positional host token) reaches end of loop cleanly.
-            self.assertTrue(rpa.verify_shell_attach_zero_forwards(good_ssh[:-2]))
-            self.assertTrue(rpa.verify_shell_attach_zero_forwards([*good_ssh[:-2], "oc-rt@10.200.200.2"]))
+            dash_idx = good_ssh.index("--")
+            self.assertTrue(rpa.verify_shell_attach_zero_forwards(good_ssh[:dash_idx]))
+            self.assertTrue(rpa.verify_shell_attach_zero_forwards([*good_ssh[:dash_idx], "oc-rt@10.200.200.2"]))
             # Cover build_rc != 0, bad ledger mode, bad mount without bad env, and empty ws dir.
             b_rc1 = rpa.verify_observed_image_build(
                 build_rc=1,

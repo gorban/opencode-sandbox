@@ -46,13 +46,16 @@ _FORBIDDEN_SSH_OPTS = frozenset({
     "dynamicforward",
     "permitremoteopen",
     "localcommand",
-    "permitlocalcommand",
-    "proxycommand",
-    "proxyjump",
-    "controlmaster",
-    "controlpath",
-    "tunnel",
 })
+_DISABLED_ONLY_SSH_OPTS = {
+    "permitlocalcommand": "no",
+    "tunnel": "no",
+    "controlmaster": "no",
+    "controlpath": "none",
+    "controlpersist": "no",
+    "proxycommand": "none",
+    "proxyjump": "none",
+}
 _REQUIRED_SSH_OPTS = {
     "clearallforwardings": "yes",
     "escapechar": "none",
@@ -421,9 +424,16 @@ def _record_ssh_opt(raw: str, seen_opts: dict[str, str]) -> bool:
         return False
     key, val = raw.split("=", 1)
     kl = key.strip().lower()
+    vl = val.strip().lower()
     if kl in _FORBIDDEN_SSH_OPTS:
         return False
-    seen_opts[kl] = val.strip().lower()
+    disabled_val = _DISABLED_ONLY_SSH_OPTS.get(kl)
+    if disabled_val is not None and vl != disabled_val:
+        return False
+    req_val = _REQUIRED_SSH_OPTS.get(kl)
+    if req_val is not None and vl != req_val:
+        return False
+    seen_opts[kl] = vl
     return True
 
 
