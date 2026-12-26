@@ -4694,3 +4694,304 @@ for line in sys.stdin:
             abs_res = h_abs.handle_refusal(abs_ctx.exception, kill_child=lambda: None, write_sandbox=abs_out.append)
             self.assertEqual(abs_res.exit_reason, "profile_signed_out")
             self.assertFalse(abs_res.route_retired)
+
+    def test_opencode_230_error_message_registry_and_ast_enforcement(self) -> None:
+        """Package 4: OpenCode 2.3.0 exact reading rule across all messages + AST guard against unregistered sites."""
+        import ast
+        from dataclasses import replace as _dc_replace
+        from oc_claude import t2c_accounting, t2c_egress, t2c_profiles, t2c_session_adapter
+
+        def _opencode_230_read_error(frame: dict[str, object]) -> str:
+            self.assertEqual(frame.get("type"), "result")
+            self.assertIs(frame.get("is_error"), True)
+            if frame.get("subtype") == "success":
+                return str(frame.get("result", ""))
+            errs = frame.get("errors")
+            self.assertIsInstance(errs, list)
+            return "\n".join(str(x) for x in errs)
+
+        # 1. Single canonical list of every readable error message surfaced via is_error result frames
+        all_messages: list[tuple[str, str]] = [
+            ("holder:user_media_unsupported", t2c_holder.USER_MEDIA_UNSUPPORTED_MESSAGE),
+            ("holder:sandbox_echoed_token", t2c_holder.SANDBOX_ECHOED_TOKEN_MESSAGE),
+            ("holder:account_email_blocked", t2c_egress.ACCOUNT_EMAIL_BLOCKED_MESSAGE),
+            ("holder:signed_out_named", t2c_profiles.format_signed_out_message("work")),
+            ("holder:signed_out_generic", t2c_profiles.format_signed_out_message("")),
+            ("holder:classify_sign_in", t2c_holder._ERR_MSG_SIGN_IN),
+            ("holder:classify_limit", t2c_holder._ERR_MSG_LIMIT),
+            ("holder:classify_overloaded", t2c_holder._ERR_MSG_OVERLOADED),
+            ("holder:classify_model", t2c_holder._ERR_MSG_MODEL),
+            ("holder:classify_other", t2c_holder._ERR_MSG_OTHER),
+            ("broker:route_retired", "Claude route was retired for this launch after repeated protocol violations; start a fresh `oc-sandbox` launch to resume."),
+            ("broker:route_revoked", "Claude route was revoked for this launch; start a fresh `oc-sandbox` launch to resume."),
+            ("broker:hold_overage", t2c_accounting.format_hold_message("work", "overage_hold")),
+            ("broker:hold_post_run", t2c_accounting.format_hold_message("work", "post_run_state_anomaly", finding_kind="post_run_scan_error")),
+            ("broker:billing_expired", t2c_profiles.format_billing_refusal_message("work", "billing_attestation_expired")),
+            ("broker:previous_run_not_finished", "Previous Claude run for 'work' did not finish cleanly; run `oc-sandbox claude recover-hold work`."),
+            ("broker:run_marker_write_failed", "Claude could not create the pre-run safety marker for 'work' (host state folder may not be writable); refusing launch."),
+            ("broker:binary_pin_mismatch", "Claude binary pin mismatch (claude_version_pin_mismatch); update or re-verify the pinned installation before launching."),
+            ("broker:stale_oauth_lock", "Claude stale OAuth refresh lock refused (untrusted_refresh_lock) for 'work'; run `oc-sandbox claude connect work` to re-enroll a clean profile folder."),
+            ("broker:holder_launch_refused", "Claude holder launch refused (bwrap_missing); inspect host confinement before retrying."),
+            ("broker:post_run_anomaly", "Claude post-run sentinel scan detected an unexpected workspace or scratch artifact (post_run_scan_error); run `oc-sandbox claude recover-hold work`."),
+        ]
+        for code in (
+            "claude_profile_busy", "spawn_queue_full", "spawn_queue_timeout",
+            "spawn_hourly_cap_reached", "spawn_job_cap_reached", "spawn_aborted",
+        ):
+            all_messages.append((
+                f"broker:spawn:{code}",
+                t2c_accounting.format_spawn_busy_message(code, max_live=1, max_waiters=2, max_wait_s=5.0),
+            ))
+
+        for name, expected_msg in all_messages:
+            for sub in ("error_during_execution", "success"):
+                frame = json.loads(t2c_protocol.encode_error_result_line(expected_msg, session_id="s1", subtype=sub).decode("utf-8"))
+                rendered = _opencode_230_read_error(frame)
+                self.assertEqual(rendered, expected_msg, f"{name} ({sub})")
+                self.assertIn(" ", rendered, f"{name} must be a readable sentence, not a raw code")
+            syn = json.loads(t2c_session_adapter._synthetic_error_line(expected_msg).decode("utf-8"))
+            self.assertEqual(_opencode_230_read_error(syn), expected_msg, f"synthetic:{name}")
+
+        # 2. Classified real Claude errors: zero raw upstream text in any field (result, errors, permission_denials)
+        raw_secret = "RAW_UPSTREAM_LEAK_XYZ_98765"
+        h_cls = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"))
+        h_cls._init_done = True
+        h_cls._correlator._init_predicate_passed = True
+        for raw_err_txt, expected_cls in (
+            (f"OAuth invalid_grant {raw_secret}", t2c_profiles.format_signed_out_message("work")),
+            (f"rate limit reached {raw_secret}", t2c_holder._ERR_MSG_LIMIT),
+            (f"overloaded {raw_secret}", t2c_holder._ERR_MSG_OVERLOADED),
+            (f"model_not_found {raw_secret}", t2c_holder._ERR_MSG_MODEL),
+            (f"unrecognized failure {raw_secret}", t2c_holder._ERR_MSG_OTHER),
+        ):
+            for sub in ("error_during_execution", "success"):
+                written: list[bytes] = []
+                raw_frame = {
+                    "type": "result",
+                    "subtype": sub,
+                    "is_error": True,
+                    "session_id": _C2_HOLDER_SID,
+                    "result": raw_err_txt,
+                    "errors": [raw_err_txt],
+                    "permission_denials": [{"tool_name": "Read", "reason": raw_secret}],
+                }
+                h_cls._handle_child_stream_or_result(raw_frame, now=1.0, write_sandbox=written.append)
+                out_frame = json.loads(written[-1].decode("utf-8"))
+                self.assertEqual(_opencode_230_read_error(out_frame), expected_cls)
+                self.assertNotIn(raw_secret, json.dumps(out_frame))
+                self.assertNotIn("permission_denials", out_frame)
+
+        # 3. TokenShapeTripwire & AccountEmailFilter inspect `errors` as well as `result`
+        fake_tok = "sk-ant-oat01-" + "A" * 40
+        h_tok = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True))
+        h_tok._init_done = True
+        h_tok._correlator._init_predicate_passed = True
+        tok_frame = {"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": [fake_tok], "session_id": _C2_HOLDER_SID}
+        with self.assertRaises(t2c_launch.T2cRefusal) as tok_err:
+            h_tok._scan_child_frame_tokens(t2c_protocol.encode_t2c_line(tok_frame), tok_frame, "result", now=1.0)
+        self.assertEqual(tok_err.exception.code, "credential_shape_leaked")
+
+        flt = t2c_egress.AccountEmailFilter()
+        self.assertTrue(flt.configure_from_initialize_frame({"response": {"response": {"account": {"email": "alice@example.org"}}}}))
+        with self.assertRaises(t2c_launch.T2cRefusal) as em_err:
+            flt.check_tree({"type": "result", "is_error": True, "errors": ["contact alice@example.org"]}, message_type="result", field="frame")
+        self.assertEqual(em_err.exception.code, t2c_egress.ACCOUNT_EMAIL_BLOCKED_CODE)
+
+        # 4. Pre-initialize control_response error + strict request_id validation
+        self.assertTrue(t2c_protocol.is_valid_request_id("init-1_a:b.c/2"))
+        for bad_rid in (None, 123, "", "a" * 129, "bad id", "bad\nid", 'bad"id'):
+            self.assertFalse(t2c_protocol.is_valid_request_id(bad_rid), repr(bad_rid))
+            with self.assertRaises(ValueError):
+                t2c_protocol.encode_control_error_response(bad_rid, "msg")  # type: ignore[arg-type]
+
+        # Pre-init refusal in holder emits control_response(subtype="error") before error frame
+        h_pre = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"))
+        h_pre._init_req_id = "init-pre-99"
+        h_pre._outcome.signed_out_trigger = "initialize_missing_subscription"
+        pre_out: list[bytes] = []
+        h_pre.handle_refusal(
+            t2c_launch.T2cRefusal("missing_subscription_type", direction="holder_to_sandbox", message_type="control_response", refusal_class="upstream"),
+            kill_child=lambda: None,
+            write_sandbox=pre_out.append,
+        )
+        pre_frames = [json.loads(b.decode("utf-8")) for b in pre_out]
+        self.assertEqual(pre_frames[0]["type"], "control_response")
+        self.assertEqual(pre_frames[0]["response"]["subtype"], "error")
+        self.assertEqual(pre_frames[0]["response"]["request_id"], "init-pre-99")
+        self.assertEqual(pre_frames[0]["response"]["error"], t2c_profiles.format_signed_out_message("work"))
+        self.assertEqual(_opencode_230_read_error(pre_frames[1]), t2c_profiles.format_signed_out_message("work"))
+
+        # 5. AST enforcement: zero hand-built is_error: True dicts & every error call site must be registered
+        oc_claude_dir = Path(t2c_protocol.__file__).resolve().parent
+        target_callees = {
+            "apply_error_result_message",
+            "build_error_result_frame",
+            "encode_error_result_line",
+            "_synthetic_error_line",
+            "_send_pre_init_refusal",
+            "_reply_pre_init_refusal",
+        }
+        expected_sites = {
+            ("t2c_protocol.py", "build_error_result_frame", "apply_error_result_message"),
+            ("t2c_protocol.py", "encode_error_result_line", "build_error_result_frame"),
+            ("t2c_holder.py", "_handle_sandbox_user", "encode_error_result_line"),
+            ("t2c_holder.py", "_handle_child_stream_or_result", "apply_error_result_message"),
+            ("t2c_holder.py", "_handle_sandbox_echoed_token", "encode_error_result_line"),
+            ("t2c_holder.py", "_handle_account_email_blocked", "encode_error_result_line"),
+            ("t2c_holder.py", "_handle_signed_out_refusal", "encode_error_result_line"),
+            ("t2c_session_adapter.py", "_synthetic_error_line", "encode_error_result_line"),
+            ("t2c_session_adapter.py", "_send_pre_init_refusal", "_synthetic_error_line"),
+            ("t2c_session_adapter.py", "_reply_pre_init_refusal", "_send_pre_init_refusal"),
+            ("t2c_session_adapter.py", "_serve_client", "_reply_pre_init_refusal"),
+            ("t2c_session_adapter.py", "_serve_client", "_synthetic_error_line"),
+            ("t2c_session_adapter.py", "_latch_post_run_hold", "_synthetic_error_line"),
+            ("t2c_session_adapter.py", "_check_previous_run_marker", "_reply_pre_init_refusal"),
+            ("t2c_session_adapter.py", "_run_under_profile_lock", "_reply_pre_init_refusal"),
+            ("t2c_session_adapter.py", "_handle_authenticated_stream", "_reply_pre_init_refusal"),
+        }
+        found_sites: set[tuple[str, str, str]] = set()
+        hand_built_is_error: list[tuple[str, str]] = []
+        for py_path in sorted(oc_claude_dir.glob("*.py")):
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            for fn in ast.walk(tree):
+                if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for node in ast.walk(fn):
+                    if isinstance(node, ast.Dict):
+                        for k, v in zip(node.keys, node.values):
+                            if isinstance(k, ast.Constant) and k.value == "is_error" and isinstance(v, ast.Constant) and v.value is True:
+                                if not (py_path.name == "t2c_protocol.py" and fn.name == "build_error_result_frame"):
+                                    hand_built_is_error.append((py_path.name, fn.name))
+                    elif isinstance(node, ast.Call):
+                        cname = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+                        if cname in target_callees:
+                            found_sites.add((py_path.name, fn.name, cname))
+        self.assertEqual(hand_built_is_error, [], f"Hand-built is_error: True dict found outside shared builder: {hand_built_is_error}")
+        self.assertEqual(
+            found_sites,
+            expected_sites,
+            f"Unregistered or changed error-frame site(s): added={found_sites - expected_sites}, removed={expected_sites - found_sites}",
+        )
+
+    def test_pkg4_r2_pre_init_control_error_and_non_success_result_regressions(self) -> None:
+        """Regressions for Package 4 r2: P2-2 pre-init email/result/exit control_response errors & P3-1 non-success result."""
+        from dataclasses import replace as _dc_replace
+        from oc_claude import t2c_egress
+
+        def _opencode_230_read_error(frame: dict[str, object]) -> str:
+            sub = frame.get("subtype")
+            if sub == "success":
+                return str(frame.get("result", ""))
+            errs = frame.get("errors")
+            return "\n".join(str(e) for e in errs) if isinstance(errs, list) else ""
+
+        # P2-2 Site A: account-email filter blocking initialize response must keep _init_done=False and emit control_response(error)
+        base_cfg = _c2_holder_config(tools_enabled=True)
+        cfg_em = _dc_replace(
+            base_cfg,
+            projected_models=({"value": base_cfg.initial_opaque_model, "displayName": "alice@example.org", "description": "m"},),
+        )
+        init_resp_with_email = json.loads(_c2_init_resp("init-em-1").decode("utf-8"))
+        init_resp_with_email["response"]["response"]["account"]["email"] = "alice@example.org"
+        h_em = t2c_holder.ClaudeT2cHolder(cfg_em)
+        h_em._init_req_id = "init-em-1"
+        em_out: list[bytes] = []
+        with self.assertRaises(t2c_launch.T2cRefusal) as em_ctx:
+            h_em._handle_child_ctrl_resp(init_resp_with_email, write_sandbox=em_out.append)
+        self.assertEqual(em_ctx.exception.code, t2c_egress.ACCOUNT_EMAIL_BLOCKED_CODE)
+        self.assertFalse(h_em._init_done, "_init_done must remain False when outbound email filter rejects initialize response")
+        h_em.handle_refusal(em_ctx.exception, kill_child=lambda: None, write_sandbox=em_out.append)
+        em_frames = [json.loads(b.decode("utf-8")) for b in em_out]
+        self.assertEqual(len(em_frames), 2)
+        self.assertEqual(em_frames[0]["type"], "control_response")
+        self.assertEqual(em_frames[0]["response"], {
+            "subtype": "error",
+            "request_id": "init-em-1",
+            "error": t2c_egress.ACCOUNT_EMAIL_BLOCKED_MESSAGE,
+        })
+        self.assertEqual(_opencode_230_read_error(em_frames[1]), t2c_egress.ACCOUNT_EMAIL_BLOCKED_MESSAGE)
+
+        # P2-2 Site B: pre-init error result from Claude must emit control_response(error) before result
+        h_res = t2c_holder.ClaudeT2cHolder(_dc_replace(_c2_holder_config(tools_enabled=True), profile_label="work"))
+        h_res._init_req_id = "init-err-2"
+        res_out: list[bytes] = []
+        pre_err = {
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "session_id": _C2_HOLDER_SID,
+            "result": "overloaded RAW_SECRET_XYZ",
+            "errors": ["overloaded RAW_SECRET_XYZ"],
+        }
+        keep = h_res._handle_child_stream_or_result(pre_err, now=1.0, write_sandbox=res_out.append)
+        self.assertFalse(keep)
+        res_frames = [json.loads(b.decode("utf-8")) for b in res_out]
+        self.assertEqual(len(res_frames), 2)
+        self.assertEqual(res_frames[0]["type"], "control_response")
+        self.assertEqual(res_frames[0]["response"], {
+            "subtype": "error",
+            "request_id": "init-err-2",
+            "error": t2c_holder._ERR_MSG_OVERLOADED,
+        })
+        self.assertEqual(_opencode_230_read_error(res_frames[1]), t2c_holder._ERR_MSG_OVERLOADED)
+        self.assertNotIn("RAW_SECRET_XYZ", json.dumps(res_frames))
+
+        # Same bug class: child exit / egress refusal / child_write_stall pre-init answers waiting initialize
+        h_ex = t2c_holder.ClaudeT2cHolder(
+            _c2_holder_config(tools_enabled=True),
+            consume_egress_refusal=lambda: ("evil.example", "disallowed_egress_host"),
+        )
+        h_ex._init_req_id = "init-ex-3"
+        io_ex = t2c_holder._LoopIO(0, 1, 2, 3, 4, started_at=0.0, last_tick_at=0.0)
+        h_ex._mark_child_exited(io_ex, 1.0)
+        ex_frames = [json.loads(ln.decode("utf-8")) for ln in bytes(io_ex.to_sandbox).splitlines()]
+        self.assertEqual(len(ex_frames), 2)
+        self.assertEqual(ex_frames[0]["type"], "control_response")
+        self.assertEqual(ex_frames[0]["response"]["subtype"], "error")
+        self.assertEqual(ex_frames[0]["response"]["request_id"], "init-ex-3")
+        self.assertIn("evil.example", ex_frames[0]["response"]["error"])
+        self.assertEqual(ex_frames[1]["type"], "holder_error")
+
+        h_st = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True))
+        h_st._init_req_id = "init-st-4"
+        io_st = t2c_holder._LoopIO(0, 1, 2, 3, 4, started_at=0.0, last_tick_at=0.0)
+        h_st._apply_clock_stop(io_st, "child_write_stall", 1.0)
+        st_frames = [json.loads(ln.decode("utf-8")) for ln in bytes(io_st.to_sandbox).splitlines()]
+        self.assertEqual(st_frames[0]["type"], "control_response")
+        self.assertEqual(st_frames[0]["response"]["request_id"], "init-st-4")
+        self.assertEqual(st_frames[0]["response"]["error"], t2c_holder.WRITE_STALL_MESSAGE)
+
+        # P3-1: non-success result with is_error=False & stop_reason!=interrupted gets readable error & strips permission_denials
+        h_ns = t2c_holder.ClaudeT2cHolder(_c2_holder_config(tools_enabled=True))
+        h_ns._init_done = True
+        h_ns._correlator._init_predicate_passed = True
+        ns_out: list[bytes] = []
+        raw_ns = {
+            "type": "result",
+            "subtype": "error_max_turns",
+            "is_error": False,
+            "session_id": _C2_HOLDER_SID,
+            "errors": ["overloaded RAW_LEAK_NS"],
+            "permission_denials": [{"tool_name": "Bash", "reason": "RAW_LEAK_NS"}],
+        }
+        h_ns._handle_child_stream_or_result(raw_ns, now=1.0, write_sandbox=ns_out.append)
+        ns_frame = json.loads(ns_out[-1].decode("utf-8"))
+        self.assertEqual(_opencode_230_read_error(ns_frame), t2c_holder._ERR_MSG_OVERLOADED)
+        self.assertEqual(ns_frame["result"], t2c_holder._ERR_MSG_OVERLOADED)
+        self.assertNotIn("permission_denials", ns_frame)
+        self.assertNotIn("RAW_LEAK_NS", json.dumps(ns_frame))
+
+        # Preserve stop_reason="interrupted" with is_error=False untouched (not rewritten as an error)
+        int_out: list[bytes] = []
+        raw_int = {
+            "type": "result",
+            "subtype": "interrupted",
+            "is_error": False,
+            "stop_reason": "interrupted",
+            "session_id": _C2_HOLDER_SID,
+            "result": "",
+        }
+        h_ns._handle_child_stream_or_result(raw_int, now=2.0, write_sandbox=int_out.append)
+        int_frame = json.loads(int_out[-1].decode("utf-8"))
+        self.assertEqual(int_frame["result"], "")
+        self.assertNotIn("errors", int_frame)

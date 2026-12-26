@@ -238,6 +238,7 @@ def read_profile_signed_out_reason(
         or obj["version"] != 1
         or obj["label"] != label
         or obj["cfg_dir"] != cfg_dir_name
+        or not isinstance(obj["reason"], str)
         or obj["reason"] not in _SIGNED_OUT_REASONS
         or type(obj["recorded_at_unix"]) is not int
     ):

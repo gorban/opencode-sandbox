@@ -109,7 +109,15 @@ from .t2c_pin import (
     verify_pinned_installation,
 )
 from .t2c_preflight import scan_competing_credentials
-from .t2c_protocol import HolderPrivatePaths, _has_random_path_segment, encode_t2c_line
+from .t2c_protocol import (
+    MAX_INITIALIZE_BYTES,
+    HolderPrivatePaths,
+    _has_random_path_segment,
+    decode_t2c_line,
+    encode_control_error_response,
+    encode_error_result_line,
+    is_valid_request_id,
+)
 from .t2c_relay import MAX_FRAME_BYTES, PROOF_PREFIX, PROOF_SIZE
 from .t2c_shim import MAX_OPEN_PAYLOAD_BYTES
 
@@ -118,6 +126,8 @@ CLAUDE_AGENT_PROVIDER_ID = "claude-agent"
 _SANDBOX_DIR = "/sandbox"
 _SANDBOX_PREFIX = f"{_SANDBOX_DIR}/"
 HANDSHAKE_TIMEOUT_S = 5.0
+PRE_INIT_READ_TIMEOUT_S = 0.5
+PRE_INIT_ABORT_DRAIN_S = 0.02
 _FRAME_HDR = struct.Struct("!I")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _CLAUDE_MODEL_LIMITS: dict[str, tuple[int, int]] = {
@@ -402,15 +412,98 @@ def _send_framed_line_nb(sock: socket.socket, line: bytes, *, stop_event: thread
     return not view
 
 
-def _synthetic_error_line(code: str, message: str, *, session_id: str = "") -> bytes:
-    return encode_t2c_line({
-        "type": "result",
-        "subtype": "error_during_execution",
-        "is_error": True,
-        "result": message,
-        "errors": [code],
-        "session_id": session_id,
-    })
+def _synthetic_error_line(message: str, *, session_id: str = "") -> bytes:
+    return encode_error_result_line(message, session_id=session_id)
+
+
+def _read_one_pre_init_chunk(
+    sock: socket.socket,
+    sel: selectors.BaseSelector,
+    max_bytes: int,
+    *,
+    rem: float,
+    aborted: bool,
+) -> bytes:
+    if not sel.select(0.0 if aborted else min(0.02, rem)):
+        if aborted:
+            raise TimeoutError("pre_init_timeout")
+        return b""
+    try:
+        chunk = sock.recv(max_bytes)
+    except BlockingIOError:
+        return b""
+    if not chunk:
+        raise EOFError("pre_init_eof")
+    return chunk
+
+
+def _read_exact_pre_init(
+    sock: socket.socket, length: int, *, deadline: float, stop_event: threading.Event | None,
+) -> bytes:
+    buf = bytearray()
+    prev_timeout = sock.gettimeout()
+    abort_deadline: float | None = None
+    sock.setblocking(False)
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(sock, selectors.EVENT_READ)
+            while len(buf) < length:
+                now = time.monotonic()
+                aborted = stop_event is not None and stop_event.is_set()
+                if aborted and abort_deadline is None:
+                    abort_deadline = min(deadline, now + PRE_INIT_ABORT_DRAIN_S)
+                eff_deadline = abort_deadline if abort_deadline is not None else deadline
+                rem = eff_deadline - now
+                if rem <= 0:
+                    raise TimeoutError("pre_init_timeout")
+                buf.extend(_read_one_pre_init_chunk(sock, sel, length - len(buf), rem=rem, aborted=aborted))
+    finally:
+        sock.settimeout(prev_timeout)
+    return bytes(buf)
+
+
+def _try_read_pending_init_request_id(
+    sock: socket.socket,
+    *,
+    timeout_s: float = PRE_INIT_READ_TIMEOUT_S,
+    stop_event: threading.Event | None = None,
+) -> str | None:
+    """Bounded read for a waiting sandbox `initialize` request_id; returns None on timeout/EOF/invalid frame."""
+    deadline = time.monotonic() + timeout_s
+    try:
+        hdr = _read_exact_pre_init(sock, 4, deadline=deadline, stop_event=stop_event)
+        flen = _FRAME_HDR.unpack(hdr)[0]
+        if flen == 0 or flen > MAX_INITIALIZE_BYTES:
+            return None
+        payload = _read_exact_pre_init(sock, flen, deadline=deadline, stop_event=stop_event)
+        frame = decode_t2c_line(payload, max_bytes=MAX_INITIALIZE_BYTES)
+    except (OSError, EOFError, T2cRefusal):
+        return None
+    req = frame.get("request")
+    if frame.get("type") != "control_request" or type(req) is not dict or req.get("subtype") != "initialize":
+        return None
+    rid = frame.get("request_id")
+    return rid if is_valid_request_id(rid) else None
+
+
+def _format_authenticated_refusal_message(ref: T2cRefusal) -> str:
+    if ref.code == "disallowed_ambient_env_var":
+        return str(ref)
+    return f"Claude launch refused ({ref.code}); inspect launch arguments or start a fresh `oc-sandbox` launch."
+
+
+def _send_pre_init_refusal(
+    sock: socket.socket,
+    message: str,
+    *,
+    timeout_s: float = PRE_INIT_READ_TIMEOUT_S,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Answer a waiting pre-initialize request (if present) with `message`, then emit the error `result` line."""
+    rid = _try_read_pending_init_request_id(sock, timeout_s=timeout_s, stop_event=stop_event)
+    if rid is not None:
+        _send_framed_line(sock, encode_control_error_response(rid, message))
+    _send_framed_line(sock, _synthetic_error_line(message))
 
 
 def _pump_uds_to_pipe(conn: socket.socket, pipe_wfd: int, *, stop_event: threading.Event) -> None:
@@ -903,13 +996,21 @@ class ClaudeT2cBroker:
             raise T2cRefusal("invalid_worker_token", direction="sandbox_to_holder", message_type="handshake")
         return payload
 
+    def _reply_pre_init_refusal(self, conn: socket.socket, message: str) -> None:
+        _send_pre_init_refusal(conn, message, stop_event=self._wait_abort_event)
+
     def _serve_client(self, conn: socket.socket) -> None:
+        authenticated = False
         try:
             open_req = self._authenticate_handshake(conn)
+            authenticated = True
             self._handle_authenticated_stream(conn, open_req)
         except T2cRefusal as ref:
             with suppress(OSError):
-                _send_framed_line(conn, _synthetic_error_line(ref.code, str(ref)))
+                if authenticated:
+                    self._reply_pre_init_refusal(conn, _format_authenticated_refusal_message(ref))
+                else:
+                    _send_framed_line(conn, _synthetic_error_line(str(ref)))
         except (OSError, EOFError):
             pass
         finally:
@@ -1060,7 +1161,7 @@ class ClaudeT2cBroker:
             )
         )
         with suppress(OSError):
-            os.write(out_w, _synthetic_error_line("post_run_state_anomaly", emitted_msg))
+            os.write(out_w, _synthetic_error_line(emitted_msg))
         return persisted
 
     def _finalize_holder_post_run(
@@ -1155,7 +1256,7 @@ class ClaudeT2cBroker:
             has_marker = check_profile_run_open_marker(self._locks_dir, self._snapshot.label)
         except T2cRefusal as ref:
             msg = f"Claude unfinished-run marker check failed ({ref.code}); inspect host state custody before retrying."
-            _send_framed_line(conn, _synthetic_error_line(ref.code, msg))
+            self._reply_pre_init_refusal(conn, msg)
             return True
         if not has_marker:
             return False
@@ -1170,7 +1271,7 @@ class ClaudeT2cBroker:
                 f"Previous Claude run for '{self._snapshot.label}' did not finish cleanly and host hold storage "
                 f"is not writable; unfinished-run marker remains in place."
             )
-        _send_framed_line(conn, _synthetic_error_line("previous_run_not_finished", msg))
+        self._reply_pre_init_refusal(conn, msg)
         return True
 
     def _run_under_profile_lock(
@@ -1181,13 +1282,13 @@ class ClaudeT2cBroker:
             return
         refused = self._pre_spawn_refusal()
         if refused is not None:
-            _send_framed_line(conn, _synthetic_error_line(refused[0], refused[1]))
+            self._reply_pre_init_refusal(conn, refused[1])
             return
         try:
             entrypoint = self._verify_installation_for_spawn(launch_sdk_version)
         except T2cRefusal as ref:
             msg = f"Claude binary pin mismatch ({ref.code}); update or re-verify the pinned installation before launching."
-            _send_framed_line(conn, _synthetic_error_line(ref.code, msg))
+            self._reply_pre_init_refusal(conn, msg)
             return
         try:
             cleanup_stale_oauth_refresh_lock(self._snapshot.config_dir)
@@ -1196,7 +1297,7 @@ class ClaudeT2cBroker:
                 f"Claude stale OAuth refresh lock refused ({ref.code}) for '{self._snapshot.label}'; "
                 f"run `oc-sandbox claude connect {self._snapshot.label}` to re-enroll a clean profile folder."
             )
-            _send_framed_line(conn, _synthetic_error_line(ref.code, msg))
+            self._reply_pre_init_refusal(conn, msg)
             return
         try:
             self._run_holder_session(conn, entrypoint, launch, initial_opaque, initial_real)
@@ -1210,12 +1311,12 @@ class ClaudeT2cBroker:
                 )
             else:
                 msg = f"Claude holder launch refused ({ref.code}); inspect host confinement before retrying."
-            _send_framed_line(conn, _synthetic_error_line(ref.code, msg))
+            self._reply_pre_init_refusal(conn, msg)
 
     def _handle_authenticated_stream(self, conn: socket.socket, open_req: Mapping[str, object]) -> None:
         refused = self._pre_spawn_refusal()
         if refused is not None:
-            _send_framed_line(conn, _synthetic_error_line(refused[0], refused[1]))
+            self._reply_pre_init_refusal(conn, refused[1])
             return
         launch = validate_launch_inputs(
             open_req["argv"],  # type: ignore[arg-type]
@@ -1231,7 +1332,7 @@ class ClaudeT2cBroker:
         try:
             self._spawn_limiter.acquire(deadline_monotonic=wait_deadline, is_aborted=self._is_wait_aborted)
         except T2cRefusal as ref:
-            _send_framed_line(conn, _synthetic_error_line(ref.code, self._format_lock_refusal(ref.code)))
+            self._reply_pre_init_refusal(conn, self._format_lock_refusal(ref.code))
             return
         try:
             try:
@@ -1246,7 +1347,7 @@ class ClaudeT2cBroker:
                 )
                 lock_cm.__enter__()
             except T2cRefusal as ref:
-                _send_framed_line(conn, _synthetic_error_line(ref.code, self._format_lock_refusal(ref.code)))
+                self._reply_pre_init_refusal(conn, self._format_lock_refusal(ref.code))
                 return
             try:
                 self._run_under_profile_lock(conn, launch, launch_sdk_version, initial_opaque, initial_real)

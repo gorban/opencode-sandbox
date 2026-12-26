@@ -2553,7 +2553,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             s1.close()
             raw_exp = s2.recv(4096)
             s2.close()
-            self.assertIn(b"billing_attestation_expired", raw_exp)
+            self.assertIn(b"Claude billing attestation expired", raw_exp)
             self.assertEqual(spawns[0], 0)
 
             # 3. Real-entry mid-dispatch tests:
@@ -5213,6 +5213,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 f'{{"version":2,"label":"work","cfg_dir":"{cfg_name}","reason":"auth_status_logged_out","recorded_at_unix":1700000000}}',
                 f'{{"version":1,"label":"other","cfg_dir":"{cfg_name}","reason":"auth_status_logged_out","recorded_at_unix":1700000000}}',
                 f'{{"version":1,"label":"work","cfg_dir":"{other_cfg}","reason":"auth_status_logged_out","recorded_at_unix":1700000000}}',
+                f'{{"version":1,"label":"work","cfg_dir":"{cfg_name}","reason":["unhashable"],"recorded_at_unix":1700000000}}',
                 f'{{"version":1,"label":"work","cfg_dir":"{cfg_name}","reason":"auth_status_logged_out","recorded_at_unix":1700000000,"extra":1}}',
             ):
                 marker.write_text(bad_body, encoding="utf-8")

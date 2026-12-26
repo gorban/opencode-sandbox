@@ -1944,14 +1944,14 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 h_d.broker._snapshot = snap
                 # Spawn limiter busy
                 h_d.broker._spawn_limiter = t2c_accounting.SpawnRateLimiter(max_live=0, max_waiters=0)
-                self.assertIn(b"spawn_queue_full", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
+                self.assertIn(b"Claude spawn queue is full", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
                 # Empty EOF during handshake (covers EOFError handler cleanly)
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c_eof:
                     c_eof.connect(str(h_d.job.provider_socket))
                 # Route retired -> clean message
                 h_d.broker._strikes.record_refusal(t2c_launch.T2cRefusal("bad1"))
                 h_d.broker._strikes.record_refusal(t2c_launch.T2cRefusal("bad2"))
-                self.assertIn(b"claude_route_retired", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
+                self.assertIn(b"Claude route was retired", _raw_send(prf + struct.pack("!I", len(b_good_env)) + b_good_env))
                 # Revoke triggers on_revoke once and drops subsequent connections
                 h_d.broker.revoke()
                 h_d.broker.revoke()
@@ -2732,7 +2732,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 s1.close()
                 raw1 = s2.recv(4096)
                 s2.close()
-                self.assertIn(b"claude_route_revoked", raw1)
+                self.assertIn(b"Claude route was revoked", raw1)
                 self.assertEqual(spawns[0], 0)
 
                 # Clear _revoked flag alone -> durable hold still blocks pre-spawn with 0 spawns!
@@ -3423,7 +3423,10 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                     _open_stream(s2)
                     ref_s2 = _recv_frame(s2)
                     self.assertIsNotNone(ref_s2)
-                    self.assertEqual(ref_s2["errors"], ["claude_route_revoked"])
+                    self.assertEqual(
+                        ref_s2["errors"],
+                        ["Claude route was revoked for this launch; start a fresh `oc-sandbox` launch to resume."],
+                    )
                 finally:
                     s2.close()
 
@@ -3443,7 +3446,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                 self.assertNotIn(ws_tok, raw_received)
                 err_frames = [f for f in received if f.get("type") == "result" and f.get("is_error") is True]
                 self.assertEqual(len(err_frames), 1, repr(received))
-                self.assertEqual(err_frames[0]["errors"], ["sandbox_echoed_token_shape"])
+                self.assertEqual(err_frames[0]["errors"], [t2c_holder.SANDBOX_ECHOED_TOKEN_MESSAGE])
                 self.assertIn("account remains usable", err_frames[0]["result"])
                 self.assertIn("Start a new oc-sandbox launch", err_frames[0]["result"])
 
@@ -4035,7 +4038,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                     t_hold.start()
                     self.assertTrue(q_started.wait(timeout=3.0))
                     raw_full = _send_open(sock_q, proof_q)
-                    self.assertIn(b"spawn_queue_full", raw_full)
+                    self.assertIn(b"Claude spawn queue is full", raw_full)
                     self.assertIn(b"1 live, 0 waiting", raw_full)
                     q_release.set()
                     t_hold.join(timeout=3.0)
@@ -4112,7 +4115,7 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                             unblock_active.set()
                             ta.join(timeout=3.0)
                             for idx, raw in enumerate(w_out):
-                                self.assertIn(b"spawn_aborted", raw, f"{action} waiter {idx}: {raw!r}")
+                                self.assertIn(b"Claude launch is closing or revoked", raw, f"{action} waiter {idx}: {raw!r}")
                                 self.assertIn(b"closing or revoked", raw, f"{action} waiter {idx}: {raw!r}")
                 finally:
                     unblock_active.set()
@@ -4166,3 +4169,260 @@ class TestClaudeT2cShimRelayAndAdapter(unittest.TestCase):
                         os.close(fd)
                     except OSError:
                         pass
+
+    def test_pre_init_refusal_bounded_read_request_id_validation_and_stop_abort(self) -> None:
+        """Package 4: bounded pre-init read answers valid initialize, rejects bad request_id/oversize/EOF/timeout/stop."""
+        import struct
+        import threading
+        from oc_claude import t2c_launch, t2c_protocol, t2c_session_adapter
+
+        def _recv_all_frames(sock: socket.socket) -> list[dict[str, object]]:
+            sock.settimeout(1.0)
+            out: list[dict[str, object]] = []
+            while True:
+                hdr = b""
+                while len(hdr) < 4:
+                    ch = sock.recv(4 - len(hdr))
+                    if not ch:
+                        return out
+                    hdr += ch
+                flen = struct.unpack("!I", hdr)[0]
+                body = b""
+                while len(body) < flen:
+                    ch = sock.recv(flen - len(body))
+                    if not ch:
+                        return out
+                    body += ch
+                out.append(json.loads(body.decode("utf-8")))
+
+        # 1. Valid initialize -> sends control_response(subtype="error") followed by error result frame
+        c1, s1 = socket.socketpair()
+        try:
+            init_line = t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "init-ok-1", "request": {"subtype": "initialize"},
+            })
+            c1.sendall(struct.pack("!I", len(init_line)) + init_line)
+            t2c_session_adapter._send_pre_init_refusal(s1, "Profile is busy; retry later.", timeout_s=0.2)
+            s1.close()
+            frames = _recv_all_frames(c1)
+            self.assertEqual(len(frames), 2)
+            self.assertEqual(frames[0]["type"], "control_response")
+            self.assertEqual(frames[0]["response"], {"subtype": "error", "request_id": "init-ok-1", "error": "Profile is busy; retry later."})
+            self.assertEqual(frames[1]["type"], "result")
+            self.assertEqual(frames[1]["errors"], ["Profile is busy; retry later."])
+            self.assertEqual(frames[1]["result"], "Profile is busy; retry later.")
+        finally:
+            c1.close()
+            s1.close()
+
+        # 2. Invalid request_id, non-initialize frame, malformed JSON, flen==0, flen>MAX_INITIALIZE_BYTES -> no control_response
+        bad_payloads = [
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "bad id\n", "request": {"subtype": "initialize"}}),
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "a" * 129, "request": {"subtype": "initialize"}}),
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": 123, "request": {"subtype": "initialize"}}),
+            t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "r1", "request": {"subtype": "set_model"}}),
+            t2c_protocol.encode_t2c_line({"type": "user", "message": {"role": "user", "content": []}}),
+            b"not-valid-json\n",
+        ]
+        for pay in bad_payloads:
+            cx, sx = socket.socketpair()
+            try:
+                cx.sendall(struct.pack("!I", len(pay)) + pay)
+                t2c_session_adapter._send_pre_init_refusal(sx, "Refused cleanly.", timeout_s=0.1)
+                sx.close()
+                frames = _recv_all_frames(cx)
+                self.assertEqual(len(frames), 1, f"bad payload {pay!r} must not emit control_response: {frames}")
+                self.assertEqual(frames[0]["type"], "result")
+                self.assertEqual(frames[0]["errors"], ["Refused cleanly."])
+            finally:
+                cx.close()
+                sx.close()
+
+        for bad_len in (0, t2c_protocol.MAX_INITIALIZE_BYTES + 1):
+            cx, sx = socket.socketpair()
+            try:
+                cx.sendall(struct.pack("!I", bad_len))
+                self.assertIsNone(t2c_session_adapter._try_read_pending_init_request_id(sx, timeout_s=0.1))
+            finally:
+                cx.close()
+                sx.close()
+
+        # 3. EOF, timeout, and stop_event abort
+        c_eof, s_eof = socket.socketpair()
+        try:
+            c_eof.sendall(b"\x00\x00")
+            c_eof.shutdown(socket.SHUT_WR)
+            self.assertIsNone(t2c_session_adapter._try_read_pending_init_request_id(s_eof, timeout_s=0.1))
+        finally:
+            c_eof.close()
+            s_eof.close()
+
+        c_to, s_to = socket.socketpair()
+        try:
+            self.assertIsNone(t2c_session_adapter._try_read_pending_init_request_id(s_to, timeout_s=0.04))
+        finally:
+            c_to.close()
+            s_to.close()
+
+        c_st, s_st = socket.socketpair()
+        try:
+            stop_ev = threading.Event()
+            stop_ev.set()
+            self.assertIsNone(t2c_session_adapter._try_read_pending_init_request_id(s_st, timeout_s=2.0, stop_event=stop_ev))
+        finally:
+            c_st.close()
+            s_st.close()
+
+        # 4. Authenticated _serve_client T2cRefusal (invalid launch argv after valid handshake) answers waiting initialize
+        c_auth, s_auth = socket.socketpair()
+        try:
+            fake_brk = object.__new__(t2c_session_adapter.ClaudeT2cBroker)
+            fake_brk._lock = threading.Lock()
+            fake_brk._clients = {s_auth}
+            fake_brk._wait_abort_event = threading.Event()
+            fake_brk._authenticate_handshake = lambda _c: {"worker_token": "t", "argv": [], "cwd": "/sandbox", "env": {}}
+            fake_brk._handle_authenticated_stream = lambda _c, _o: (_ for _ in ()).throw(
+                t2c_launch.T2cRefusal("invalid_launch_argv", direction="sandbox_to_holder", message_type="handshake")
+            )
+            init_line2 = t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "init-auth-1", "request": {"subtype": "initialize"},
+            })
+            c_auth.sendall(struct.pack("!I", len(init_line2)) + init_line2)
+            fake_brk._serve_client(s_auth)
+            frames_auth = _recv_all_frames(c_auth)
+            self.assertEqual(len(frames_auth), 2)
+            self.assertEqual(frames_auth[0]["type"], "control_response")
+            self.assertEqual(frames_auth[0]["response"]["request_id"], "init-auth-1")
+            expected_auth_msg = (
+                "Claude launch refused (invalid_launch_argv); "
+                "inspect launch arguments or start a fresh `oc-sandbox` launch."
+            )
+            self.assertEqual(frames_auth[0]["response"]["error"], expected_auth_msg)
+            self.assertEqual(frames_auth[1]["type"], "result")
+            self.assertEqual(frames_auth[1]["errors"], [expected_auth_msg])
+            self.assertEqual(
+                t2c_session_adapter._format_authenticated_refusal_message(
+                    t2c_launch.T2cRefusal("disallowed_ambient_env_var", field="ANTHROPIC_API_KEY", refusal_class="env")
+                ),
+                "Unset environment variable ANTHROPIC_API_KEY before starting Claude.",
+            )
+        finally:
+            c_auth.close()
+            s_auth.close()
+
+        # 5. Durable hold pre-initialize refusal surfaces reason and recover-hold path in control_response and result.errors
+        c_hold, s_hold = socket.socketpair()
+        try:
+            from oc_claude import t2c_accounting
+            hold_msg = t2c_accounting.format_hold_message("work", "post_run_state_anomaly", finding_kind="post_run_scan_error")
+            fake_hold = object.__new__(t2c_session_adapter.ClaudeT2cBroker)
+            fake_hold._lock = threading.Lock()
+            fake_hold._clients = {s_hold}
+            fake_hold._wait_abort_event = threading.Event()
+            fake_hold._authenticate_handshake = lambda _c: {"worker_token": "t", "argv": [], "cwd": "/sandbox", "env": {}}
+            fake_hold._pre_spawn_refusal = lambda: ("post_run_state_anomaly", hold_msg)
+            init_hold = t2c_protocol.encode_t2c_line({
+                "type": "control_request", "request_id": "init-hold-1", "request": {"subtype": "initialize"},
+            })
+            c_hold.sendall(struct.pack("!I", len(init_hold)) + init_hold)
+            fake_hold._serve_client(s_hold)
+            frames_hold = _recv_all_frames(c_hold)
+            self.assertEqual(len(frames_hold), 2)
+            self.assertEqual(frames_hold[0]["type"], "control_response")
+            self.assertEqual(frames_hold[0]["response"]["subtype"], "error")
+            self.assertEqual(frames_hold[0]["response"]["request_id"], "init-hold-1")
+            self.assertEqual(frames_hold[0]["response"]["error"], hold_msg)
+            self.assertIn("recover-hold work", hold_msg)
+            self.assertEqual(frames_hold[1]["type"], "result")
+            self.assertEqual(frames_hold[1]["errors"], [hold_msg])
+            self.assertEqual(frames_hold[1]["result"], hold_msg)
+        finally:
+            c_hold.close()
+            s_hold.close()
+
+    def test_pkg4_r2_pre_init_trickle_deadline_and_stop_abort_regression(self) -> None:
+        """P2-1 regression: trickling pre-init peer cannot bypass deadline or stop_event; timeout restored & BlockingIOError handled."""
+        import socket
+        import struct
+        import threading
+        import time
+        from oc_claude import t2c_session_adapter
+
+        for use_stop in (False, True):
+            c_tr, s_tr = socket.socketpair()
+            stop_trickle = threading.Event()
+            tr_thread: threading.Thread | None = None
+            try:
+                s_tr.settimeout(None)
+                announced_len = 200_000
+                c_tr.sendall(struct.pack("!I", announced_len))
+                trickle_until = time.monotonic() + 0.45
+
+                def _trickle(
+                    peer: socket.socket = c_tr,
+                    stop_flag: threading.Event = stop_trickle,
+                    end_at: float = trickle_until,
+                ) -> None:
+                    while not stop_flag.is_set() and time.monotonic() < end_at:
+                        try:
+                            peer.sendall(b"x")
+                        except OSError:
+                            return
+                        time.sleep(0.0005)
+
+                tr_thread = threading.Thread(target=_trickle, daemon=True)
+                tr_thread.start()
+                stop_ev2 = threading.Event()
+                if use_stop:
+                    stop_ev2.set()
+                t0 = time.monotonic()
+                rid_tr = t2c_session_adapter._try_read_pending_init_request_id(
+                    s_tr, timeout_s=0.05 if not use_stop else 2.0, stop_event=stop_ev2,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertIsNone(rid_tr)
+                self.assertLess(elapsed, 0.20, f"trickling peer bypassed pre-init cap (use_stop={use_stop}, elapsed={elapsed:.3f}s)")
+                self.assertIsNone(s_tr.gettimeout(), "socket timeout must be restored after _read_exact_pre_init")
+            finally:
+                stop_trickle.set()
+                if tr_thread is not None:
+                    tr_thread.join(timeout=1.0)
+                c_tr.close()
+                s_tr.close()
+
+        # Spurious readiness -> BlockingIOError on non-blocking recv retries cleanly without raising
+        c_sp, s_sp = socket.socketpair()
+        try:
+            orig_recv = s_sp.recv
+            spurious_once = [True]
+
+            class _SpuriousSock:
+                def fileno(self) -> int:
+                    return s_sp.fileno()
+
+                def gettimeout(self) -> float | None:
+                    return s_sp.gettimeout()
+
+                def settimeout(self, val: float | None) -> None:
+                    s_sp.settimeout(val)
+
+                def setblocking(self, flag: bool) -> None:
+                    s_sp.setblocking(flag)
+
+                def recv(self, n: int) -> bytes:
+                    if spurious_once[0]:
+                        spurious_once[0] = False
+                        raise BlockingIOError()
+                    return orig_recv(n)
+
+            c_sp.sendall(b"ABCD")
+            got = t2c_session_adapter._read_exact_pre_init(
+                _SpuriousSock(),  # type: ignore[arg-type]
+                4,
+                deadline=time.monotonic() + 1.0,
+                stop_event=None,
+            )
+            self.assertEqual(got, b"ABCD")
+        finally:
+            c_sp.close()
+            s_sp.close()

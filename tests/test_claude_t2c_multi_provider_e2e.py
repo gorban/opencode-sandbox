@@ -1845,7 +1845,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     # Client 2 arrives on the same broker while Holder 1 runs -> in-process SpawnRateLimiter refuses with spawn_queue_timeout & 0 second spawns!
                     frames2 = _client_open_and_read(brk.socket_path, proof, tok, oid, send_eof=True)
                     self.assertEqual(spawn_count[0], 1)
-                    self.assertTrue(any("spawn_queue_timeout" in (f.get("errors") or []) for f in frames2), frames2)
+                    self.assertTrue(any("Timed out waiting for a free Claude slot" in e for f in frames2 for e in (f.get("errors") or ())), frames2)
                     release_holder1.set()
                 finally:
                     cli1.close()
@@ -1861,7 +1861,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 try:
                     frames_busy = _client_open_and_read(brk.socket_path, proof, tok, oid, send_eof=True)
                     self.assertEqual(spawn_count[0], 1)
-                    self.assertTrue(any("claude_profile_busy" in (f.get("errors") or []) for f in frames_busy), frames_busy)
+                    self.assertTrue(any("Another Claude turn is currently active" in e for f in frames_busy for e in (f.get("errors") or ())), frames_busy)
                     self.assertIn("serialized at 1", frames_busy[0]["result"])
                 finally:
                     fcntl.flock(ext_busy_fd, fcntl.LOCK_UN)
@@ -1884,7 +1884,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 host_lock_path.unlink(missing_ok=True)
                 host_lock_path.symlink_to(base / "nowhere")
                 frames_sym = _client_open_and_read(brk.socket_path, proof, tok, oid, send_eof=True)
-                self.assertTrue(any("untrusted_refresh_lock" in (f.get("errors") or []) for f in frames_sym), frames_sym)
+                self.assertTrue(any("untrusted_refresh_lock" in e for f in frames_sym for e in (f.get("errors") or ())), frames_sym)
                 host_lock_path.unlink()
             finally:
                 brk.close()
@@ -1983,7 +1983,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     insp = hs_case.inspect_account(ak_case)
                     self.assertTrue(insp.held, f"{case}: hold not latched")
                     self.assertEqual(insp.reason, "post_run_state_anomaly")
-                    self.assertTrue(any("post_run_state_anomaly" in (f.get("errors") or []) for f in frames_c), (case, frames_c))
+                    self.assertTrue(any("recover-hold" in e for f in frames_c for e in (f.get("errors") or ())), (case, frames_c))
                     if case == "stray_workspace":
                         self.assertEqual(order[-1], "scan")
                         self.assertEqual(set(order[:-1]), {"kill"})
@@ -2081,7 +2081,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 brk._finalize_holder_post_run(stub_spawn, out_w=w_fd, model="claude-sonnet-4-6")
                 os.close(w_fd)
                 w_fd = -1
-                self.assertIn(b"post_run_state_anomaly", os.read(r_fd, 4096))
+                self.assertIn(b"holder_termination_unconfirmed", os.read(r_fd, 4096))
             finally:
                 os.close(r_fd)
                 if w_fd >= 0:
@@ -2582,7 +2582,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             frames = self._run_broker_client_frames(sock_path, proof, tok, oid, send_user=False)
             self.assertEqual(spawned_n[0], 0)
             self.assertTrue(
-                any("claude_version_pin_mismatch" in f.get("errors", ()) for f in frames),
+                any("claude_version_pin_mismatch" in e for f in frames for e in f.get("errors", ())),
                 f"expected pre-spawn claude_version_pin_mismatch, got {frames}",
             )
         finally:
@@ -2866,8 +2866,12 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 )
                 self.assertEqual(spawned_busy, 0)
                 self.assertTrue(
-                    any(f.get("type") == "result" and "claude_profile_busy" in f.get("errors", ()) for f in frames_busy),
+                    any(f.get("type") == "result" and any("Another Claude turn is currently active" in e for e in f.get("errors", ())) for f in frames_busy),
                     f"expected claude_profile_busy, got {frames_busy}",
+                )
+                self.assertTrue(
+                    any(f.get("type") == "control_response" and isinstance(f.get("response"), dict) and f["response"].get("subtype") == "error" and "Another Claude turn is currently active" in str(f["response"].get("error", "")) for f in frames_busy),
+                    f"expected pre-init control_response error, got {frames_busy}",
                 )
 
                 # 1b. Point B (P1-3): removing AND replacing config_dir/refresh.lock inside Claude-writable
@@ -2883,7 +2887,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 )
                 self.assertEqual(spawned_tamper, 0)
                 self.assertTrue(
-                    any(f.get("type") == "result" and "claude_profile_busy" in f.get("errors", ()) for f in frames_tamper),
+                    any(f.get("type") == "result" and any("Another Claude turn is currently active" in e for e in f.get("errors", ())) for f in frames_tamper),
                     frames_tamper,
                 )
 
@@ -2928,7 +2932,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     snap=snap_w, refresh_lock_timeout_s=0.5,
                 )
                 self.assertEqual(spawned_after, 0)
-                self.assertTrue(any("previous_run_not_finished" in (f.get("errors") or []) for f in frames_after), frames_after)
+                self.assertTrue(any("Previous Claude run" in e for f in frames_after for e in (f.get("errors") or ())), frames_after)
                 self.assertEqual(mgr.recover_hold("work", confirm_fn=lambda _p: True, stream=io.StringIO()), 0)
                 frames_rec, spawned_rec = self._run_local_broker_turn(
                     base=base, sbox=sbox, state_root=state_root, hold_store=hold_store,
@@ -3122,7 +3126,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                         rev_timer.cancel()
                     self.assertLess(time.monotonic() - t0, 2.0)
                     self.assertEqual(rev_spawns[0], 0)
-                    self.assertTrue(any("spawn_aborted" in (f.get("errors") or []) for f in frames_rev), frames_rev)
+                    self.assertTrue(any("Claude launch is closing or revoked" in e for f in frames_rev for e in (f.get("errors") or ())), frames_rev)
                 finally:
                     brk_r.close()
 
@@ -3157,7 +3161,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     frames_dr = self._run_broker_client_frames(sp_d, proof_d, tok_d, oid_d, send_user=False)
                     t_mut.join(timeout=2.0)
                     self.assertEqual(drift_spawns[0], 0)
-                    self.assertTrue(any("feature_flag_state_mismatch" in (f.get("errors") or []) for f in frames_dr), frames_dr)
+                    self.assertTrue(any("feature_flag_state_mismatch" in e for f in frames_dr for e in (f.get("errors") or ())), frames_dr)
                 finally:
                     (rec.config_dir / "settings.json").unlink(missing_ok=True)
                     brk_d.close()
@@ -3290,7 +3294,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             base=base, sbox=sbox, state_root=state_root, hold_store=hold_store, snap=snap,
         )
         self.assertEqual(spawns_after_mk, 0)
-        self.assertTrue(any("previous_run_not_finished" in (f.get("errors") or []) for f in frames_after_mk), frames_after_mk)
+        self.assertTrue(any("Previous Claude run" in e for f in frames_after_mk for e in (f.get("errors") or ())), frames_after_mk)
         self.assertIn("recover-hold work", str(frames_after_mk))
         insp_prev = hold_store.inspect_account(snap.account_hold_key)
         self.assertTrue(insp_prev.held)
@@ -3427,7 +3431,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             base=base, sbox=sbox, state_root=state_root, hold_store=hold_store, snap=snap,
         )
         self.assertEqual(spawns_sk, 0)
-        self.assertTrue(any("previous_run_not_finished" in (f.get("errors") or []) for f in frames_sk), frames_sk)
+        self.assertTrue(any("Previous Claude run" in e for f in frames_sk for e in (f.get("errors") or ())), frames_sk)
         self.assertEqual(mgr.recover_hold("work", confirm_fn=lambda _p: True, stream=io.StringIO()), 0)
         self.assertFalse(marker_path.exists())
 
@@ -3443,14 +3447,14 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 base=base, sbox=sbox, state_root=state_root, hold_store=hold_store, snap=snap,
             )
         self.assertEqual(spawns_mw, 0)
-        self.assertTrue(any("run_marker_write_failed" in (f.get("errors") or []) for f in frames_mw), frames_mw)
+        self.assertTrue(any("pre-run safety marker" in e for f in frames_mw for e in (f.get("errors") or ())), frames_mw)
         marker_path.symlink_to("/etc/passwd")
         try:
             frames_um, spawns_um = self._run_local_broker_turn(
                 base=base, sbox=sbox, state_root=state_root, hold_store=hold_store, snap=snap,
             )
             self.assertEqual(spawns_um, 0)
-            self.assertTrue(any("untrusted_run_marker" in (f.get("errors") or []) for f in frames_um), frames_um)
+            self.assertTrue(any("untrusted_run_marker" in e for f in frames_um for e in (f.get("errors") or ())), frames_um)
             self.assertTrue(marker_path.is_symlink())
         finally:
             marker_path.unlink()
@@ -3480,9 +3484,10 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             brk_n.start()
             try:
                 frames_n = self._run_broker_client_frames(sp_n, proof_n, tok_n, oid_n, send_user=False)
-                self.assertTrue(any(ref_code in (f.get("errors") or []) for f in frames_n), frames_n)
-                self.assertIn(expect_substr, str(frames_n[0].get("result", "")))
-                self.assertNotIn("profile lock refused", str(frames_n[0].get("result", "")))
+                res_n = next(f for f in frames_n if f.get("type") == "result")
+                self.assertTrue(any(expect_substr in e for e in (res_n.get("errors") or ())), frames_n)
+                self.assertIn(expect_substr, str(res_n.get("result", "")))
+                self.assertNotIn("profile lock refused", str(res_n.get("result", "")))
             finally:
                 brk_n.close()
 
@@ -3617,7 +3622,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 finally:
                     t_flip.cancel()
                 self.assertLess(time.monotonic() - t_el0, 1.0)
-                self.assertTrue(any("spawn_aborted" in (f.get("errors") or []) for f in frames_ex), frames_ex)
+                self.assertTrue(any("Claude launch is closing or revoked" in e for f in frames_ex for e in (f.get("errors") or ())), frames_ex)
             finally:
                 brk_ex.close()
         finally:
@@ -6595,8 +6600,12 @@ for raw in sys.stdin:
                     self.assertEqual(spawn_count[0], spawns_before_b2)
                     res_b2 = next(f for f in f_b2 if f.get("type") == "result")
                     self.assertTrue(res_b2.get("is_error"))
-                    self.assertEqual(res_b2["errors"], ["profile_signed_out"])
+                    self.assertEqual(res_b2["errors"], [t2c_profiles.format_signed_out_message("work")])
                     self.assertEqual(res_b2["result"], t2c_profiles.format_signed_out_message("work"))
+                    ctrl_b2 = next(f for f in f_b2 if f.get("type") == "control_response")
+                    self.assertEqual(ctrl_b2["response"]["subtype"], "error")
+                    self.assertEqual(ctrl_b2["response"]["request_id"], "init1")
+                    self.assertEqual(ctrl_b2["response"]["error"], t2c_profiles.format_signed_out_message("work"))
 
                     # C. initialize missing_subscription_type when probe raises -> still emits signed-out message & records marker (zero hold!)
                     (label_dir / t2c_profiles._SIGNED_OUT_FILE).unlink()

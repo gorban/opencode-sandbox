@@ -368,6 +368,62 @@ def encode_t2c_line(payload: Mapping[str, object]) -> bytes:
     return json.dumps(payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii") + b"\n"
 
 
+def is_valid_request_id(value: object) -> bool:
+    """Return True iff `value` is a bounded ASCII `request_id` accepted by the T2c control protocol."""
+    return type(value) is str and _SHORT_ID_RE.fullmatch(value) is not None
+
+
+def apply_error_result_message(frame: dict[str, object], message: str) -> dict[str, object]:
+    """Place `message` in every error-display field OpenCode 2.3.0 reads and drop raw upstream text."""
+    frame["is_error"] = True
+    frame[_KEY_RESULT] = message
+    frame["errors"] = [message]
+    frame.pop("permission_denials", None)
+    return frame
+
+
+def build_error_result_frame(
+    message: str,
+    *,
+    session_id: str = "",
+    subtype: str = "error_during_execution",
+) -> dict[str, object]:
+    """Build a synthetic error `result` frame whose readable text OpenCode 2.3.0 always displays."""
+    return apply_error_result_message(
+        {
+            _KEY_TYPE: _TYPE_RESULT,
+            _KEY_SUBTYPE: subtype,
+            "is_error": True,
+            _KEY_SESSION_ID: session_id,
+        },
+        message,
+    )
+
+
+def encode_error_result_line(
+    message: str,
+    *,
+    session_id: str = "",
+    subtype: str = "error_during_execution",
+) -> bytes:
+    """Encode a synthetic error `result` frame as one NDJSON line."""
+    return encode_t2c_line(build_error_result_frame(message, session_id=session_id, subtype=subtype))
+
+
+def encode_control_error_response(request_id: str, message: str) -> bytes:
+    """Encode a `control_response` error frame after validating sandbox-supplied `request_id`."""
+    if not is_valid_request_id(request_id):
+        raise ValueError("invalid request_id")
+    return encode_t2c_line({
+        _KEY_TYPE: _TYPE_CTRL_RESP,
+        _KEY_RESPONSE: {
+            _KEY_SUBTYPE: "error",
+            _KEY_REQUEST_ID: request_id,
+            "error": message,
+        },
+    })
+
+
 def sanitize_prompt_text(text: object, *, max_bytes: int, field: str) -> str:
     if not isinstance(text, str):
         _refuse("invalid_prompt_type", message_type=_TYPE_CTRL_REQ, subtype=_SUB_INITIALIZE, field=field)
