@@ -2576,6 +2576,17 @@ def run_command(
 ) -> int:
     """Unified remote bootstrap router invoked by the stdin bootstrap loader."""
     del bundle_dir
+    if command == "build-images":
+        builder = importlib.import_module("oc_remote.image_builder")
+        return int(
+            builder.run_build_images(
+                payload,
+                bundle_files={} if bundle_files is None else bundle_files,
+                in_stream=in_stream,
+                out_stream=out_stream,
+                podman_bin=podman_bin,
+            )
+        )
     if command == "serve-session":
         resolved_bin = _resolve_command_podman_bin(payload, podman_bin)
         sup = RemoteSessionSupervisor(

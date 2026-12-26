@@ -33,6 +33,8 @@ _REPO_MODULES = (
     "oc_openai/session_relay.py",
     "oc_openai/managed/relay.py",
     "oc_providers/contracts.py",
+    "oc_remote/image_builder.py",
+    "oc_remote/image_ledger.py",
     "oc_remote/templates.py",
     "oc_remote/transfer.py",
 )

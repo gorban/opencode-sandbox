@@ -2,7 +2,7 @@
 
 import base64
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import ipaddress
 import os
@@ -27,6 +27,8 @@ from .config import (
 
 _DEFAULT_SSH_BIN = "/usr/bin/ssh"
 _DEFAULT_SSH_ADD_BIN = "/usr/bin/ssh-add"
+_DEFAULT_PODMAN_BIN = "/usr/bin/podman"
+_PODMAN_BIN_RE = re.compile(r"\A/[A-Za-z0-9._/-]+\Z", re.ASCII)
 _SYSTEM_PATH = "/usr/bin:/bin"
 _OPT_REQUEST_TTY_NO = "RequestTTY=no"
 _OPT_CLEAR_FWD_YES = "ClearAllForwardings=yes"
@@ -52,6 +54,7 @@ _ATTACH_LOADER_TEMPLATE = (
     "h={bundle_hash!r}\n"
     "sub={subcmd!r}\n"
     "tid={target_id!r}\n"
+    "pbin={podman_bin!r}\n"
     "uid=os.geteuid()\n"
     "def _odir(pfd,name,strict):\n"
     " fd=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=pfd)\n"
@@ -107,7 +110,7 @@ _ATTACH_LOADER_TEMPLATE = (
     " if 'oc_remote/worker.py' not in verified:raise SystemExit('missing worker entry')\n"
     "finally:\n"
     " os.close(cfd)\n"
-    "ns={{'__name__':'__main__','OC_ATTACH_SUBCMD':sub,'OC_ATTACH_TARGET':tid,'OC_VERIFIED_BUNDLE':verified}}\n"
+    "ns={{'__name__':'__main__','OC_ATTACH_SUBCMD':sub,'OC_ATTACH_TARGET':tid,'OC_PODMAN_BIN':pbin,'OC_VERIFIED_BUNDLE':verified}}\n"
     "exec(compile(verified['oc_remote/worker.py'],'oc_remote/worker.py','exec'),ns)\n"
 )
 
@@ -319,11 +322,23 @@ def tunnel_ssh_argv(
     return argv
 
 
+def _validate_attach_podman_bin(podman_bin: str) -> str:
+    if (
+        not isinstance(podman_bin, str)
+        or not _PODMAN_BIN_RE.fullmatch(podman_bin)
+        or ".." in Path(podman_bin).parts
+        or Path(podman_bin).as_posix() != podman_bin
+    ):
+        raise SshTransportError("Invalid podman_bin for attach loader")
+    return podman_bin
+
+
 def build_verified_attach_loader_urlsafe_b64(
     *,
     bundle_hash: str,
     subcmd: str,
     target_id: str,
+    podman_bin: str = _DEFAULT_PODMAN_BIN,
 ) -> str:
     """Build a shell-neutral urlsafe-base64 attach loader carrying only non-secret IDs."""
     if not _BUNDLE_HASH_RE.fullmatch(bundle_hash):
@@ -338,10 +353,12 @@ def build_verified_attach_loader_urlsafe_b64(
             raise SshTransportError("Invalid instance name for attach-shell") from exc
     else:
         raise SshTransportError("Unsupported attach subcommand")
+    safe_podman_bin = _validate_attach_podman_bin(podman_bin)
     source = _ATTACH_LOADER_TEMPLATE.format(
         bundle_hash=bundle_hash,
         subcmd=subcmd,
         target_id=target_id,
+        podman_bin=safe_podman_bin,
     )
     return base64.urlsafe_b64encode(source.encode("ascii")).decode("ascii")
 
@@ -360,6 +377,7 @@ def attach_ssh_argv(
         bundle_hash=bundle_hash,
         subcmd=subcmd,
         target_id=target_id,
+        podman_bin=profile.podman_bin,
     )
     return [
         *base_ssh_argv(profile, resolved_ip, ssh_bin=ssh_bin),
@@ -718,6 +736,211 @@ def _communicate_bounded(
     return bytes(out_buf), bytes(err_buf)
 
 
+def _read_nonblocking_chunk(fd: int) -> bytes | None:
+    try:
+        return os.read(fd, 65_536)
+    except BlockingIOError:
+        return None
+
+
+def _emit_stream_lines(
+    line_buf: bytearray,
+    *,
+    on_line: Callable[[bytes], None],
+    max_line_bytes: int,
+    max_lines: int,
+    line_count: int,
+) -> int:
+    while True:
+        nl = line_buf.find(b"\n")
+        if nl < 0:
+            break
+        if nl > max_line_bytes:
+            raise SshTransportError("SSH stream line exceeded byte cap")
+        line = bytes(line_buf[:nl])
+        del line_buf[: nl + 1]
+        line_count += 1
+        if line_count > max_lines:
+            raise SshTransportError("SSH stream exceeded line count cap")
+        on_line(line)
+    if len(line_buf) > max_line_bytes:
+        raise SshTransportError("SSH stream line exceeded byte cap")
+    return line_count
+
+
+def _stream_wait_seconds(
+    now: float,
+    *,
+    total_deadline: float,
+    last_activity: float,
+    idle_timeout_s: float,
+    poll_slice_s: float = 0.25,
+) -> float:
+    remaining = total_deadline - now
+    if remaining <= 0:
+        raise SshTransportError("SSH control stream timed out")
+    idle_rem = (last_activity + idle_timeout_s) - now
+    if idle_rem <= 0:
+        raise SshTransportError("SSH control stream idle timed out")
+    return min(remaining, idle_rem, poll_slice_s)
+
+
+def _write_bootstrap_keep_open(in_stream, view: memoryview, offset: int) -> tuple[int, bool]:
+    try:
+        written = os.write(in_stream.fileno(), view[offset:])
+    except BlockingIOError:
+        return offset, False
+    except BrokenPipeError:
+        return len(view), True
+    offset += written
+    return offset, offset >= len(view)
+
+
+@dataclass(frozen=True, slots=True)
+class _ControlStreamLimits:
+    """Line callback and framing/stderr bounds for one streaming control command."""
+
+    on_line: Callable[[bytes], None]
+    max_line_bytes: int
+    max_lines: int
+    max_stderr: int
+
+
+def _drain_control_read(
+    fd: int,
+    *,
+    out_fd: int,
+    read_fds: list[int],
+    line_buf: bytearray,
+    err_buf: bytearray,
+    limits: _ControlStreamLimits,
+    line_count: int,
+) -> tuple[int, bool]:
+    chunk = _read_nonblocking_chunk(fd)
+    if chunk is None:
+        return line_count, False
+    if not chunk:
+        read_fds.remove(fd)
+        return line_count, False
+    if fd == out_fd:
+        line_buf.extend(chunk)
+        new_count = _emit_stream_lines(
+            line_buf,
+            on_line=limits.on_line,
+            max_line_bytes=limits.max_line_bytes,
+            max_lines=limits.max_lines,
+            line_count=line_count,
+        )
+        return new_count, True
+    err_buf.extend(chunk)
+    if len(err_buf) > limits.max_stderr:
+        raise SshTransportError("SSH stderr exceeded byte cap")
+    return line_count, False
+
+
+def _pump_control_step(
+    proc: subprocess.Popen[bytes],
+    *,
+    view: memoryview,
+    offset: int,
+    write_fds: list[int],
+    read_fds: list[int],
+    out_fd: int,
+    line_buf: bytearray,
+    err_buf: bytearray,
+    limits: _ControlStreamLimits,
+    line_count: int,
+    last_activity: float,
+    wait_s: float,
+) -> tuple[int, int, float]:
+    assert proc.stdin is not None
+    r_ready, w_ready, _ = select.select(read_fds, write_fds, [], wait_s)
+    if w_ready:
+        new_offset, done = _write_bootstrap_keep_open(proc.stdin, view, offset)
+        if new_offset > offset:
+            last_activity = time.monotonic()
+        offset = new_offset
+        if done:
+            write_fds.clear()
+    for fd in r_ready:
+        line_count, had_stdout = _drain_control_read(
+            fd,
+            out_fd=out_fd,
+            read_fds=read_fds,
+            line_buf=line_buf,
+            err_buf=err_buf,
+            limits=limits,
+            line_count=line_count,
+        )
+        if had_stdout:
+            last_activity = time.monotonic()
+    return offset, line_count, last_activity
+
+
+def _stream_control_bounded(
+    proc: subprocess.Popen[bytes],
+    *,
+    bootstrap_bytes: bytes,
+    on_line: Callable[[bytes], None],
+    wall_timeout_s: float,
+    idle_timeout_s: float,
+    max_line_bytes: int,
+    max_lines: int,
+    max_stderr: int,
+) -> bytes:
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    in_fd, out_fd, err_fd = proc.stdin.fileno(), proc.stdout.fileno(), proc.stderr.fileno()
+    for fd in (in_fd, out_fd, err_fd):
+        os.set_blocking(fd, False)
+    limits = _ControlStreamLimits(
+        on_line=on_line,
+        max_line_bytes=max_line_bytes,
+        max_lines=max_lines,
+        max_stderr=max_stderr,
+    )
+    view = memoryview(bootstrap_bytes)
+    offset = 0
+    write_fds = [in_fd] if bootstrap_bytes else []
+    read_fds = [out_fd, err_fd]
+    line_buf = bytearray()
+    err_buf = bytearray()
+    line_count = 0
+    start = time.monotonic()
+    total_deadline = start + wall_timeout_s
+    last_activity = start
+    while read_fds:
+        wait_s = _stream_wait_seconds(
+            time.monotonic(),
+            total_deadline=total_deadline,
+            last_activity=last_activity,
+            idle_timeout_s=idle_timeout_s,
+        )
+        offset, line_count, last_activity = _pump_control_step(
+            proc,
+            view=view,
+            offset=offset,
+            write_fds=write_fds,
+            read_fds=read_fds,
+            out_fd=out_fd,
+            line_buf=line_buf,
+            err_buf=err_buf,
+            limits=limits,
+            line_count=line_count,
+            last_activity=last_activity,
+            wait_s=wait_s,
+        )
+    if line_buf:
+        line_buf.append(10)
+        _emit_stream_lines(
+            line_buf,
+            on_line=on_line,
+            max_line_bytes=max_line_bytes,
+            max_lines=max_lines,
+            line_count=line_count,
+        )
+    return bytes(err_buf)
+
+
 class HardenedSshClient:
     """Hardened non-interactive and reverse-tunnel OpenSSH client wrapper."""
 
@@ -794,6 +1017,55 @@ class HardenedSshClient:
             start_new_session=True,
             env=self._env(),
         )
+
+    def run_control_stream(
+        self,
+        *,
+        bootstrap_bytes: bytes,
+        on_line: Callable[[bytes], None],
+        wall_timeout_s: float = 1800.0,
+        idle_timeout_s: float = 300.0,
+        max_line_bytes: int = 8192,
+        max_lines: int = 2048,
+        max_stderr: int = 65_536,
+    ) -> SshRunResult:
+        """Run a streaming remote worker command over open_control_process keeping stdin open."""
+        proc = self.open_control_process()
+        try:
+            try:
+                stderr = _stream_control_bounded(
+                    proc,
+                    bootstrap_bytes=bootstrap_bytes,
+                    on_line=on_line,
+                    wall_timeout_s=wall_timeout_s,
+                    idle_timeout_s=idle_timeout_s,
+                    max_line_bytes=max_line_bytes,
+                    max_lines=max_lines,
+                    max_stderr=max_stderr,
+                )
+            except OSError as exc:
+                raise SshTransportError(f"SSH control stream I/O error: {exc}") from exc
+            assert proc.stdin is not None
+            proc.stdin.close()
+            try:
+                rc = proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired as exc:
+                raise SshTransportError("SSH control stream did not exit after EOF") from exc
+            return SshRunResult(returncode=rc, stdout=b"", stderr=stderr)
+        except BaseException:
+            assert proc.stdin is not None
+            with suppress(OSError):
+                proc.stdin.close()
+            terminate_process_group(proc)
+            raise
+        finally:
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            with suppress(OSError):
+                proc.stdin.close()
+            with suppress(OSError):
+                proc.stdout.close()
+            with suppress(OSError):
+                proc.stderr.close()
 
     def start_reverse_tunnel(
         self,

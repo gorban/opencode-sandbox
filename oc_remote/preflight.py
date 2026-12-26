@@ -1,9 +1,9 @@
 """Remote host preflight checks, StreamLocalForwarding nonce probe, and 0600 image ledger."""
 
 import base64
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -19,28 +19,39 @@ import time
 from typing import Protocol
 
 from .bundle import RemoteBundle
+from .image_ledger import (
+    ALLOWED_ROLES,
+    IMAGE_STATUS_CLOCK_SKEW,
+    IMAGE_STATUS_EXPIRED,
+    IMAGE_STATUS_MISSING,
+    IMAGE_STATUS_OK,
+    IMAGE_STATUS_OUTDATED,
+    MAX_IMAGE_AGE_SECONDS,
+    MAX_LEDGER_BYTES,
+    PreflightError,
+    RemoteImageLedger,
+    _DIR_OPEN_FLAGS,
+    _REG_OPEN_FLAGS,
+    _WRITE_OPEN_FLAGS,
+    validate_hex64 as _validate_hex64,
+)
 from .ssh import terminate_process_group
 
 DEFAULT_MIN_FREE_BYTES = 4 * 1024 * 1024 * 1024
 MAX_RUNTIME_ROOT_LEN = 45
 MAX_REMOTE_SOCK_LEN = 95
 MAX_LOCAL_SOCK_LEN = 107
-MAX_LEDGER_BYTES = 65_536
-MAX_IMAGE_AGE_SECONDS = 7 * 86_400
-ALLOWED_ROLES = frozenset({"agent", "relay"})
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 _SAFE_ABS_RE = re.compile(r"\A/[A-Za-z0-9._/-]+\Z", re.ASCII)
 _RUNTIME_ROOT_RE = re.compile(r"\A(?:/run/user/\d+|/tmp/oc-rs-\d+)\Z", re.ASCII)
 _CODE_RE = re.compile(r"\A[a-z0-9_]{1,64}\Z", re.ASCII)
 _ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])")
-_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_REG_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_WRITE_OPEN_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 _ERR_INVALID_DIGEST = "invalid_digest"
 _ERR_INVALID_ROLE = "invalid_role"
 _ERR_LEDGER_CORRUPT = "ledger_corrupt"
 _ERR_PODMAN_MISSING = "podman_missing"
+_ERR_GIT_MISSING = "git_missing"
 _ERR_PROBE_FAILED = "remote_probe_failed"
 _ERR_RUNTIME_ROOT = "runtime_root_unavailable"
 _ERR_SELINUX = "selinux_not_enforcing"
@@ -54,26 +65,16 @@ _ENC_UTF8 = "utf-8"
 _ENC_ASCII = "ascii"
 
 
-class PreflightError(RuntimeError):
-    """Fail-closed remote preflight or trusted image-ledger error."""
-
-    def __init__(self, code: str, message: str, *, remediation: str = "") -> None:
-        self.code = code
-        self.message = message
-        self.remediation = remediation
-        full = f"{code}: {message}" if not remediation else f"{code}: {message} ({remediation})"
-        super().__init__(full)
-
-
 @dataclass(frozen=True)
 class PreflightResult:
-    """Verified remote host capabilities and current trusted image IDs."""
+    """Verified remote host capabilities, current trusted image IDs, and per-role status."""
 
     runtime_root: str
     podman_version: str
     selinux_enforcing: bool
     disk_free_bytes: int
     image_ids: dict[str, str]
+    image_status: dict[str, str] = field(default_factory=dict)
 
 
 class _ProfileLike(Protocol):
@@ -118,12 +119,6 @@ def _require(condition: bool, code: str, message: str, *, remediation: str = "")
         raise PreflightError(code, message, remediation=remediation)
 
 
-def _validate_hex64(value: object, label: str) -> str:
-    if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
-        raise PreflightError(_ERR_INVALID_DIGEST, f"invalid {label}")
-    return value
-
-
 def _sanitize_ascii(value: object, *, max_len: int = 240) -> str:
     if not isinstance(value, str):
         return ""
@@ -145,139 +140,6 @@ def _is_canonical_safe_abs(value: object) -> bool:
     return ".." not in parsed.parts and parsed.as_posix() == value
 
 
-def _open_private_dir(path: Path) -> int:
-    fd = -1
-    try:
-        fd = os.open(path, _DIR_OPEN_FLAGS)
-        info = os.fstat(fd)
-        _require(stat.S_ISDIR(info.st_mode), _ERR_LEDGER_CORRUPT, f"expected directory: {path}")
-        _require(info.st_uid == os.geteuid(), _ERR_LEDGER_CORRUPT, f"directory owner mismatch: {path}")
-        _require((stat.S_IMODE(info.st_mode) & 0o077) == 0, _ERR_LEDGER_CORRUPT, f"non-private dir: {path}")
-        out = fd
-        fd = -1
-        return out
-    except OSError as exc:
-        raise PreflightError(_ERR_LEDGER_CORRUPT, f"unsafe ledger dir {path}: {exc}") from None
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
-class RemoteImageLedger:
-    """Owner-only 0600 ledger mapping (role, build_context_hash) -> verified 64-hex image_id."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-
-    def _validate_entries(self, raw: object) -> dict[str, dict[str, object]]:
-        if not isinstance(raw, dict):
-            raise PreflightError(_ERR_LEDGER_CORRUPT, "image ledger root must be a JSON object")
-        cleaned: dict[str, dict[str, object]] = {}
-        for key, entry in raw.items():
-            _require(isinstance(key, str) and ":" in key, _ERR_LEDGER_CORRUPT, "malformed ledger key")
-            role, ctx_hash = key.split(":", 1)
-            _require(role in ALLOWED_ROLES, _ERR_LEDGER_CORRUPT, f"invalid ledger role: {role}")
-            _validate_hex64(ctx_hash, _KEY_CTX_HASH)
-            if not isinstance(entry, dict):
-                raise PreflightError(_ERR_LEDGER_CORRUPT, f"malformed ledger entry: {key}")
-            img_id = _validate_hex64(entry.get(_KEY_IMAGE_ID), _KEY_IMAGE_ID)
-            built = entry.get(_KEY_BUILT_AT)
-            _require(type(built) is int and built >= 0, _ERR_LEDGER_CORRUPT, f"invalid built_at_epoch: {key}")
-            cleaned[key] = {_KEY_IMAGE_ID: img_id, _KEY_BUILT_AT: built}
-        return cleaned
-
-    def load(self) -> dict[str, dict[str, object]]:
-        parent_fd = _open_private_dir(self.path.parent)
-        fd = -1
-        try:
-            try:
-                fd = os.open(self.path.name, _REG_OPEN_FLAGS, dir_fd=parent_fd)
-            except FileNotFoundError:
-                return {}
-            info = os.fstat(fd)
-            _require(stat.S_ISREG(info.st_mode), _ERR_LEDGER_CORRUPT, "ledger is not a regular file")
-            _require(info.st_uid == os.geteuid(), _ERR_LEDGER_CORRUPT, "ledger owner mismatch")
-            _require(info.st_nlink == 1, _ERR_LEDGER_CORRUPT, "hardlinked ledger refused")
-            _require(stat.S_IMODE(info.st_mode) == 0o600, _ERR_LEDGER_CORRUPT, "ledger must be mode 0600")
-            _require(info.st_size <= MAX_LEDGER_BYTES, _ERR_LEDGER_CORRUPT, _MSG_LEDGER_CAP)
-            with os.fdopen(fd, "rb") as handle:
-                fd = -1
-                data = handle.read(MAX_LEDGER_BYTES + 1)
-            _require(len(data) <= MAX_LEDGER_BYTES, _ERR_LEDGER_CORRUPT, _MSG_LEDGER_CAP)
-        except OSError as exc:
-            raise PreflightError(_ERR_LEDGER_CORRUPT, f"cannot read ledger: {exc}") from None
-        finally:
-            if fd >= 0:
-                os.close(fd)
-            os.close(parent_fd)
-        try:
-            parsed = json.loads(data.decode(_ENC_UTF8))
-        except ValueError as exc:
-            raise PreflightError(_ERR_LEDGER_CORRUPT, f"invalid ledger JSON: {exc}") from None
-        return self._validate_entries(parsed)
-
-    def lookup(
-        self,
-        role: str,
-        build_context_hash: str,
-        *,
-        inspect_image: Callable[[str], str | None],
-        now: float | None = None,
-    ) -> str | None:
-        _require(role in ALLOWED_ROLES, _ERR_INVALID_ROLE, f"unsupported image role: {role}")
-        _validate_hex64(build_context_hash, _KEY_CTX_HASH)
-        entries = self.load()
-        entry = entries.get(f"{role}:{build_context_hash}")
-        if entry is None:
-            return None
-        current = int(time.time()) if now is None else int(now)
-        built = int(entry[_KEY_BUILT_AT])  # type: ignore[arg-type]
-        age = current - built
-        if age < 0 or age > MAX_IMAGE_AGE_SECONDS:
-            return None
-        image_id = str(entry[_KEY_IMAGE_ID])
-        inspected = inspect_image(image_id)
-        if inspected != image_id:
-            return None
-        return image_id
-
-    def record(
-        self,
-        role: str,
-        build_context_hash: str,
-        image_id: str,
-        *,
-        now: float | None = None,
-    ) -> None:
-        _require(role in ALLOWED_ROLES, _ERR_INVALID_ROLE, f"unsupported image role: {role}")
-        _validate_hex64(build_context_hash, _KEY_CTX_HASH)
-        _validate_hex64(image_id, _KEY_IMAGE_ID)
-        entries = self.load()
-        entries[f"{role}:{build_context_hash}"] = {
-            _KEY_IMAGE_ID: image_id,
-            _KEY_BUILT_AT: int(time.time()) if now is None else int(now),
-        }
-        encoded = (json.dumps(entries, indent=2, sort_keys=True) + "\n").encode(_ENC_UTF8)
-        _require(len(encoded) <= MAX_LEDGER_BYTES, _ERR_LEDGER_CORRUPT, _MSG_LEDGER_CAP)
-
-        parent_fd = _open_private_dir(self.path.parent)
-        tmp_name = f".ledger-{secrets.token_hex(6)}.tmp"
-        try:
-            fd = os.open(tmp_name, _WRITE_OPEN_FLAGS, 0o600, dir_fd=parent_fd)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, self.path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            os.fsync(parent_fd)
-        except OSError as exc:
-            with suppress(OSError):
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            raise PreflightError(_ERR_LEDGER_CORRUPT, f"cannot write ledger: {exc}") from None
-        finally:
-            os.close(parent_fd)
-
-
 def format_remediation(code: str, *, is_rpm_ostree: bool = False) -> str:
     """Return actionable OS-aware remediation for a remote preflight failure code."""
     pkg_cmd = "rpm-ostree install" if is_rpm_ostree else "sudo dnf install -y"
@@ -287,6 +149,7 @@ def format_remediation(code: str, *, is_rpm_ostree: bool = False) -> str:
         "pidfd_missing": "Upgrade the remote kernel and Python runtime so os.pidfd_open is available.",
         "libselinux_missing": f"Install libselinux on the remote host ({pkg_cmd} libselinux).",
         _ERR_PODMAN_MISSING: f"Install rootless Podman on the remote host ({pkg_cmd} podman).",
+        _ERR_GIT_MISSING: f"Install git on the remote host ({pkg_cmd} git).",
         "podman_not_rootless": "Configure rootless Podman (subuid/subgid and podman system migrate).",
         "podman_selinux_disabled": "Enable SELinux in Podman containers.conf and keep SELinux Enforcing.",
         _ERR_SELINUX: "Set SELinux to Enforcing (/etc/selinux/config and sudo setenforce 1).",
@@ -294,7 +157,10 @@ def format_remediation(code: str, *, is_rpm_ostree: bool = False) -> str:
         _ERR_RUNTIME_ROOT: 'Enable user lingering (loginctl enable-linger "$USER") so /run/user/$UID exists.',
         _ERR_DISK_LOW: "Free at least 4 GiB on the remote Podman image store and workspace filesystem.",
         _ERR_STREAMLOCAL: "Set 'AllowStreamLocalForwarding yes' in /etc/ssh/sshd_config and reload sshd.",
-        _ERR_LEDGER_CORRUPT: "Inspect or remove ~/.local/share/oc-sandbox-remote/image-ledger.json on the remote host.",
+        _ERR_LEDGER_CORRUPT: (
+            "Inspect and fix or remove ~/.local/share/oc-sandbox-remote/image-ledger.json on the remote host, "
+            "then re-run 'oc-sandbox --remote --build-images'."
+        ),
     }
     return table.get(code, "Verify remote SSH, rootless Podman, and SELinux Enforcing prerequisites.")
 
@@ -504,6 +370,8 @@ def read_ledger_bytes():
     finally:
         os.close(cur)
 
+ledger_entries = {{}}
+inspected_ids = {{}}
 raw_ledger = read_ledger_bytes()
 if raw_ledger is not None:
     try:
@@ -520,18 +388,19 @@ if raw_ledger is not None:
             fail("ledger_corrupt", "invalid ledger key")
         if not isinstance(ent, dict) or not isinstance(ent.get("image_id"), str) or not HEX64.fullmatch(ent["image_id"]) or type(ent.get("built_at_epoch")) is not int or ent["built_at_epoch"] < 0:
             fail("ledger_corrupt", "malformed image-ledger.json entry")
-    now = int(time.time())
+    ledger_entries = entries
     for role, ctx_hash in cfg["build_context_hashes"].items():
         ent = entries.get(f"{{role}}:{{ctx_hash}}")
         if ent is None:
             continue
-        if 0 <= now - ent["built_at_epoch"] <= {max_age}:
-            try:
-                got = subprocess.check_output([podman_bin, "image", "inspect", "--format", "{{{{.Id}}}}", ent["image_id"]], env=sub_env, stderr=subprocess.DEVNULL, timeout=10).decode("ascii").strip()
-            except (OSError, subprocess.SubprocessError, ValueError):
-                got = ""
-            if got == ent["image_id"]:
-                image_ids[role] = got
+        img_id = ent["image_id"]
+        if img_id in inspected_ids:
+            continue
+        try:
+            got = subprocess.check_output([podman_bin, "image", "inspect", "--format", "{{{{.Id}}}}", img_id], env=sub_env, stderr=subprocess.DEVNULL, timeout=10).decode("ascii").strip().removeprefix("sha256:")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            got = ""
+        inspected_ids[img_id] = got
 
 version = str(info.get("version", {{}}).get("Version", "unknown"))
 sys.stdout.write(json.dumps({{
@@ -540,7 +409,9 @@ sys.stdout.write(json.dumps({{
     "podman_version": version,
     "selinux_enforcing": True,
     "disk_free_bytes": free_bytes,
-    "image_ids": image_ids,
+    "ledger_entries": ledger_entries,
+    "inspected_ids": inspected_ids,
+    "remote_now_epoch": int(time.time()),
     "is_rpm_ostree": is_ostree,
 }}) + "\\n")
 """
@@ -729,12 +600,73 @@ def _run_streamlocal_probe(
     )
 
 
+def _extract_preflight_images(
+    parsed: Mapping[str, object],
+    *,
+    build_context_hashes: Mapping[str, str],
+    is_ostree: bool,
+) -> tuple[dict[str, str], dict[str, str]]:
+    if "ledger_entries" in parsed:
+        raw_inspected = parsed.get("inspected_ids")
+        remote_now = parsed.get("remote_now_epoch")
+        if not isinstance(raw_inspected, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str) for k, v in raw_inspected.items()
+        ):
+            raise PreflightError(
+                _ERR_LEDGER_CORRUPT,
+                "invalid inspected_ids map",
+                remediation=format_remediation(_ERR_LEDGER_CORRUPT, is_rpm_ostree=is_ostree),
+            )
+        if type(remote_now) is not int or remote_now < 0:
+            raise PreflightError(
+                _ERR_LEDGER_CORRUPT,
+                "invalid remote_now_epoch",
+                remediation=format_remediation(_ERR_LEDGER_CORRUPT, is_rpm_ostree=is_ostree),
+            )
+        try:
+            return RemoteImageLedger.classify_entries(
+                parsed["ledger_entries"],
+                build_context_hashes=build_context_hashes,
+                inspected_ids=raw_inspected,
+                now=remote_now,
+            )
+        except PreflightError as exc:
+            raise PreflightError(
+                exc.code,
+                exc.message,
+                remediation=format_remediation(_ERR_LEDGER_CORRUPT, is_rpm_ostree=is_ostree),
+            ) from None
+
+    raw_ids = parsed.get("image_ids")
+    if not isinstance(raw_ids, dict):
+        raise PreflightError(
+            _ERR_LEDGER_CORRUPT,
+            "invalid image_ids map",
+            remediation=format_remediation(_ERR_LEDGER_CORRUPT, is_rpm_ostree=is_ostree),
+        )
+    image_ids: dict[str, str] = {}
+    for role, img_id in raw_ids.items():
+        _require(
+            role in ALLOWED_ROLES,
+            _ERR_LEDGER_CORRUPT,
+            f"unexpected image role: {_sanitize_ascii(role, max_len=32)}",
+            remediation=format_remediation(_ERR_LEDGER_CORRUPT, is_rpm_ostree=is_ostree),
+        )
+        image_ids[role] = _validate_hex64(img_id, f"{role} {_KEY_IMAGE_ID}")
+    image_status = {
+        role: (IMAGE_STATUS_OK if role in image_ids else IMAGE_STATUS_MISSING)
+        for role in sorted(ALLOWED_ROLES)
+    }
+    return image_ids, image_status
+
+
 def _validate_preflight_payload(
     parsed: dict[str, object],
     *,
+    build_context_hashes: Mapping[str, str],
     min_free_bytes: int,
     is_ostree: bool,
-) -> tuple[str, str, int, dict[str, str]]:
+) -> tuple[str, str, int, dict[str, str], dict[str, str]]:
     runtime_root = parsed.get("runtime_root")
     if (
         not isinstance(runtime_root, str)
@@ -770,23 +702,12 @@ def _validate_preflight_payload(
             remediation=format_remediation(_ERR_DISK_LOW, is_rpm_ostree=is_ostree),
         )
 
-    raw_ids = parsed.get("image_ids")
-    if not isinstance(raw_ids, dict):
-        raise PreflightError(
-            _ERR_LEDGER_CORRUPT,
-            "invalid image_ids map",
-            remediation=format_remediation(_ERR_LEDGER_CORRUPT, is_rpm_ostree=is_ostree),
-        )
-    image_ids: dict[str, str] = {}
-    for role, img_id in raw_ids.items():
-        _require(
-            role in ALLOWED_ROLES,
-            _ERR_LEDGER_CORRUPT,
-            f"unexpected image role: {_sanitize_ascii(role, max_len=32)}",
-            remediation=format_remediation(_ERR_LEDGER_CORRUPT, is_rpm_ostree=is_ostree),
-        )
-        image_ids[role] = _validate_hex64(img_id, f"{role} {_KEY_IMAGE_ID}")
-    return runtime_root, podman_version, disk_free, image_ids
+    image_ids, image_status = _extract_preflight_images(
+        parsed,
+        build_context_hashes=build_context_hashes,
+        is_ostree=is_ostree,
+    )
+    return runtime_root, podman_version, disk_free, image_ids, image_status
 
 
 def run_remote_preflight(
@@ -820,7 +741,6 @@ def run_remote_preflight(
     script = _REMOTE_PREFLIGHT_SCRIPT.format(
         cfg_json=cfg_json,
         max_rt_len=MAX_RUNTIME_ROOT_LEN,
-        max_age=MAX_IMAGE_AGE_SECONDS,
         max_ledger=MAX_LEDGER_BYTES,
     )
     res = ssh.run_exec(stdin_bytes=_wrap_single_line(script), timeout_s=timeout_s)
@@ -844,8 +764,9 @@ def run_remote_preflight(
         detail = _sanitize_ascii(parsed.get("detail")) or "remote prerequisite check failed"
         raise PreflightError(code, detail, remediation=format_remediation(code, is_rpm_ostree=is_ostree))
 
-    runtime_root, podman_version, disk_free, image_ids = _validate_preflight_payload(
+    runtime_root, podman_version, disk_free, image_ids, image_status = _validate_preflight_payload(
         parsed,
+        build_context_hashes=bundle.build_context_hashes,
         min_free_bytes=min_free_bytes,
         is_ostree=is_ostree,
     )
@@ -856,4 +777,5 @@ def run_remote_preflight(
         selinux_enforcing=True,
         disk_free_bytes=disk_free,
         image_ids=image_ids,
+        image_status=image_status,
     )

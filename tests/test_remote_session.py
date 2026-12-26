@@ -1422,7 +1422,10 @@ class RemoteSessionTests(unittest.TestCase):
         err_out: list[str] = []
         noimg_oa = _FakeProviderAdapter("openai", {"main": ("Main GPT", ("gpt-5.4",))})
         noimg_cfg = ProviderConfig(instances=noimg_oa.discover_instances(), launch=LaunchDefaults(mini=False), provider_defaults={})
-        with mock.patch.object(sess_mod.HardenedSshClient, "run_exec", return_value=mock.MagicMock(returncode=0, stdout=b"{}", stderr=b"")):
+        confirm_answers = iter([True, False])
+        noimg_term = _FakeTerminal()
+        noimg_term.confirm = lambda _p: next(confirm_answers)  # type: ignore[method-assign]
+        with mock.patch.object(sess_mod.HardenedSshClient, "run_exec", return_value=mock.MagicMock(returncode=0, stdout=b"{}", stderr=b"")) as m_exec:
             rc_noimg = run_remote_session(
                 RemoteLaunchIntent(None, "dev1", "launch"),
                 script_dir=self.root,
@@ -1433,7 +1436,7 @@ class RemoteSessionTests(unittest.TestCase):
                 err_write=err_out.append,
                 adapters={"openai": noimg_oa},
                 provider_config=noimg_cfg,
-                terminal=_FakeTerminal(),
+                terminal=noimg_term,
                 env={"SSH_AUTH_SOCK": str(self.agent_sock)},
                 deps=sess_mod.RemoteSessionDeps(
                     ssh_keygen_bin=str(self.fake_keygen),
@@ -1444,7 +1447,8 @@ class RemoteSessionTests(unittest.TestCase):
                 ),
             )
         self.assertEqual(rc_noimg, 1)
-        self.assertIn("pinned agent and relay image IDs", err_out[0])
+        self.assertIn("--build-images", err_out[0])
+        m_exec.assert_not_called()
 
         bad_ctrl = mock.MagicMock()
         bad_ctrl.call.side_effect = [

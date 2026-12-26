@@ -65,7 +65,14 @@ from .config import (
     validate_remote_name,
     walk_trusted_path,
 )
-from .preflight import PreflightError, PreflightResult, run_remote_preflight
+from .preflight import (
+    ALLOWED_ROLES,
+    IMAGE_STATUS_MISSING,
+    IMAGE_STATUS_OK,
+    PreflightError,
+    PreflightResult,
+    run_remote_preflight,
+)
 from .transfer import (
     MAX_PATCH_BYTES,
     MAX_TRANSFER_BYTES,
@@ -134,6 +141,12 @@ _RELAY_SCRIPTS = {
 }
 
 _NEXT_PREFLIGHT = "run --remote --preflight to verify remote host prerequisites"
+_NEXT_BUILD_IMAGES = "run --remote --build-images to build remote sandbox images"
+_BUILD_WALL_TIMEOUT_S = 1800.0
+_BUILD_IDLE_TIMEOUT_S = 300.0
+_BUILD_MAX_LINE_BYTES = 8192
+_BUILD_MAX_LINES = 2048
+_BUILD_MAX_STDERR_BYTES = 65_536
 _CLAUDE_KIND = "claude"
 _REMOTE_CLAUDE_DISCLOSURE = (
     "Remote Claude custody disclosure: Claude sign-in credentials and Anthropic API traffic stay on this "
@@ -232,7 +245,7 @@ class RemoteSessionError(RuntimeError):
 
     def __init__(self, code: str, cause: str, next_step: str) -> None:
         self.code = code
-        self.cause = sanitize_ascii(cause)
+        self.cause = sanitize_ascii(cause, max_len=480)
         self.next_step = sanitize_ascii(next_step)
         super().__init__(f"{self.cause}; {self.next_step}")
 
@@ -1151,7 +1164,7 @@ class RemoteLaunchIntent:
 
     remote_name: str | None
     instance: str
-    action: str  # "launch" | "preflight" | "list" | "exec" | "delete" | "pull-patch" | "pull-files"
+    action: str  # "launch" | "preflight" | "build-images" | "list" | "exec" | "delete" | "pull-patch" | "pull-files"
     provider_filter: str = ""
     cwd: str = _SANDBOX_DIR
     purge_workspace: bool = False
@@ -1160,6 +1173,22 @@ class RemoteLaunchIntent:
     push_workspace: str | None = None
     pull_dest: str | None = None
     pull_compress: bool = False
+    rebuild: bool = False
+    assume_yes: bool = False
+
+    def __post_init__(self) -> None:
+        if self.assume_yes and self.action != "build-images":
+            raise RemoteSessionError(
+                "invalid_assume_yes",
+                "-y / assume_yes is only allowed with --remote --build-images",
+                "remove -y and retry",
+            )
+        if self.rebuild and self.action != "build-images":
+            raise RemoteSessionError(
+                "invalid_rebuild",
+                "--rebuild is only allowed with --remote --build-images",
+                "pass --build-images together with --rebuild",
+            )
 
 
 def _remote_launch_defaults(plan) -> LaunchDefaults:
@@ -1756,6 +1785,256 @@ def _run_pull_files_action(
     return 0
 
 
+def _remote_cli_flag(remote_name: str | None) -> str:
+    return f"--remote={remote_name}" if remote_name else "--remote"
+
+
+def _effective_image_status(pf: PreflightResult) -> dict[str, str]:
+    status: dict[str, str] = {}
+    for role in sorted(ALLOWED_ROLES):
+        if role in pf.image_status:
+            status[role] = pf.image_status[role]
+        elif pf.image_ids.get(role):
+            status[role] = IMAGE_STATUS_OK
+        else:
+            status[role] = IMAGE_STATUS_MISSING
+    return status
+
+
+def _format_image_status(pf: PreflightResult) -> tuple[str, list[tuple[str, str]]]:
+    status = _effective_image_status(pf)
+    summary = ",".join(f"{role}:{status[role]}" for role in sorted(ALLOWED_ROLES))
+    needed = [(role, status[role]) for role in ("relay", "agent") if status[role] != IMAGE_STATUS_OK]
+    return summary, needed
+
+
+def _image_build_error_next_step(code: str, *, host: str, remote_flag: str) -> str:
+    cmd = f"oc-sandbox {remote_flag} --build-images"
+    if code == "image_build_in_progress":
+        return f"wait for the active remote image build on {host} to finish and retry"
+    if code == "disk_low":
+        return f"free at least 4 GiB on {host} and re-run '{cmd}'"
+    if code == "ledger_corrupt":
+        return f"inspect and fix or remove ~/.local/share/oc-sandbox-remote/image-ledger.json on {host}, then re-run '{cmd}'"
+    if code == "git_missing":
+        return f"install git on {host} and re-run '{cmd}'"
+    if code == "build_aborted":
+        return f"temporary build files were cleaned up; re-run '{cmd}' when ready"
+    return f"re-run '{cmd}' to retry"
+
+
+def _format_build_role_reason(role: str, reason: str) -> str:
+    labels = {
+        "missing": "missing",
+        "expired": "expired (>7 days old)",
+        "outdated": "outdated (oc-sandbox build inputs changed)",
+        "clock_skew": "future timestamp (clock skew)",
+        "rebuild": "forced rebuild (--rebuild)",
+    }
+    return f"{role}: {labels.get(reason, reason)}"
+
+
+def _confirm_remote_image_build(
+    *,
+    profile: RemoteProfile,
+    remote_flag: str,
+    roles_with_reasons: Sequence[tuple[str, str]],
+    assume_yes: bool,
+    for_launch: bool,
+    terminal,
+    out_write: Callable[[str], None],
+) -> None:
+    host = sanitize_ascii(profile.host)
+    user = sanitize_ascii(profile.user)
+    reasons_text = ", ".join(_format_build_role_reason(r, why) for r, why in roles_with_reasons)
+    out_write(
+        f"Remote sandbox image build on {user}@{host} ({reasons_text}): "
+        "this downloads pinned base container images, Alpine packages, chrome-devtools-mcp, "
+        "and pinned oh-my-zsh from the network onto the remote host and can take several minutes."
+    )
+    if assume_yes and not for_launch:
+        return
+    attended_fn = getattr(terminal, "attended", None) if terminal is not None else None
+    is_attended = bool(attended_fn()) if callable(attended_fn) else (terminal is not None)
+    confirm_fn = getattr(terminal, "confirm", None) if terminal is not None else None
+    if not is_attended or not callable(confirm_fn):
+        raise RemoteSessionError(
+            "missing_remote_images",
+            f"Remote sandbox images are required on {host}",
+            f"run 'oc-sandbox {remote_flag} --build-images' when ready",
+        )
+    prompt = (
+        f"Build missing remote sandbox images on {host} now?"
+        if for_launch
+        else f"Build remote sandbox images on {host} now?"
+    )
+    if not confirm_fn(prompt):
+        raise RemoteSessionError(
+            "remote_images_declined",
+            f"Remote image build declined on {host}",
+            f"run 'oc-sandbox {remote_flag} --build-images' when ready",
+        )
+
+
+def _parse_build_stream_line(
+    raw_line: bytes,
+    *,
+    remote_flag: str,
+    out_write: Callable[[str], None],
+    state: dict[str, object],
+) -> None:
+    if not raw_line.strip():
+        return
+    try:
+        doc = json.loads(raw_line.decode("utf-8"))
+    except ValueError as exc:
+        raise RemoteSessionError(
+            "remote_bad_json",
+            f"Remote image build returned non-JSON output ({sanitize_ascii(str(exc))})",
+            f"re-run 'oc-sandbox {remote_flag} --build-images'",
+        ) from None
+    if not isinstance(doc, dict):
+        raise RemoteSessionError(
+            "remote_bad_result",
+            "Remote image build returned a non-object stream frame",
+            f"re-run 'oc-sandbox {remote_flag} --build-images'",
+        )
+    event = doc.get("event")
+    if event == "progress":
+        role = sanitize_ascii(str(doc.get("role", "")))
+        status = sanitize_ascii(str(doc.get("status", "")))
+        out_write(f"[remote-build:{role}] {status}" if role else f"[remote-build] {status}")
+    elif event == "note":
+        out_write(f"[remote-build] {sanitize_ascii(str(doc.get('message', '')))}")
+    elif event == "result" and doc.get("ok") is True:
+        raw_ids = doc.get("image_ids")
+        if isinstance(raw_ids, dict):
+            state["built_ids"] = {str(k): str(v) for k, v in raw_ids.items() if isinstance(k, str) and isinstance(v, str)}
+    elif event == "error":
+        state["err_code"] = sanitize_ascii(str(doc.get("code", "image_build_failed")))
+        state["err_msg"] = sanitize_ascii(str(doc.get("message", "remote image build failed")), max_len=400)
+
+
+def _stream_remote_build_images(
+    *,
+    ssh: HardenedSshClient,
+    bundle: RemoteBundle,
+    profile: RemoteProfile,
+    remote_flag: str,
+    rebuild: bool,
+    out_write: Callable[[str], None],
+) -> dict[str, str]:
+    host = sanitize_ascii(profile.host)
+    bootstrap = build_stdin_bootstrap(
+        bundle_hash=bundle.bundle_hash,
+        command="build-images",
+        payload={"podman_bin": profile.podman_bin, "rebuild": rebuild},
+    )
+    state: dict[str, object] = {"built_ids": {}, "err_code": "", "err_msg": ""}
+
+    def _on_line(raw_line: bytes) -> None:
+        _parse_build_stream_line(raw_line, remote_flag=remote_flag, out_write=out_write, state=state)
+
+    try:
+        res = ssh.run_control_stream(
+            bootstrap_bytes=bootstrap,
+            on_line=_on_line,
+            wall_timeout_s=_BUILD_WALL_TIMEOUT_S,
+            idle_timeout_s=_BUILD_IDLE_TIMEOUT_S,
+            max_line_bytes=_BUILD_MAX_LINE_BYTES,
+            max_lines=_BUILD_MAX_LINES,
+            max_stderr=_BUILD_MAX_STDERR_BYTES,
+        )
+    except SshTransportError as exc:
+        raise RemoteSessionError(
+            "image_build_disconnected",
+            f"SSH connection to {host} was lost during remote image build ({sanitize_ascii(str(exc))}); partial build was stopped",
+            f"re-run 'oc-sandbox {remote_flag} --build-images'",
+        ) from None
+    except _SessionStopRequested:
+        out_write(
+            f"Remote image build aborted. Temporary build files were cleaned up; "
+            f"run 'oc-sandbox {remote_flag} --build-images' when ready."
+        )
+        raise
+
+    err_code = str(state["err_code"])
+    err_msg = str(state["err_msg"])
+    if err_code or res.returncode != 0:
+        code = err_code or "image_build_failed"
+        raw_stderr = res.stderr.decode("utf-8", errors="ignore")
+        detail = err_msg or sanitize_ascii(raw_stderr[-400:], max_len=400) or f"exit {res.returncode}"
+        raise RemoteSessionError(
+            code,
+            f"Remote image build failed on {host} ({detail})",
+            _image_build_error_next_step(code, host=host, remote_flag=remote_flag),
+        )
+    built_ids = state["built_ids"]
+    assert isinstance(built_ids, dict)
+    if not all(_HEX64_RE.fullmatch(built_ids.get(role, "")) for role in ("agent", "relay")):
+        raise RemoteSessionError(
+            "image_build_failed",
+            f"Remote image build on {host} did not return valid agent and relay image IDs",
+            f"re-run 'oc-sandbox {remote_flag} --build-images'",
+        )
+    return built_ids
+
+
+def _run_remote_build_images_flow(
+    *,
+    intent: RemoteLaunchIntent,
+    profile: RemoteProfile,
+    ssh: HardenedSshClient,
+    bundle: RemoteBundle,
+    pf: PreflightResult,
+    preflight_runner: Callable[[HardenedSshClient, RemoteBundle], PreflightResult],
+    terminal,
+    out_write: Callable[[str], None],
+    for_launch: bool,
+) -> PreflightResult:
+    remote_flag = _remote_cli_flag(intent.remote_name)
+    host = sanitize_ascii(profile.host)
+    _, needed = _format_image_status(pf)
+    roles_with_reasons = [("relay", "rebuild"), ("agent", "rebuild")] if intent.rebuild else needed
+    if not roles_with_reasons:
+        agent_short = pf.image_ids.get("agent", "")[:12]
+        relay_short = pf.image_ids.get("relay", "")[:12]
+        out_write(
+            f"Remote sandbox images on {host} are already up to date "
+            f"(agent={agent_short}, relay={relay_short}). Use --rebuild to force a rebuild."
+        )
+        return pf
+    _confirm_remote_image_build(
+        profile=profile,
+        remote_flag=remote_flag,
+        roles_with_reasons=roles_with_reasons,
+        assume_yes=(intent.assume_yes and not for_launch),
+        for_launch=for_launch,
+        terminal=terminal,
+        out_write=out_write,
+    )
+    _install_bundle_if_needed(ssh, bundle)
+    built_ids = _stream_remote_build_images(
+        ssh=ssh,
+        bundle=bundle,
+        profile=profile,
+        remote_flag=remote_flag,
+        rebuild=intent.rebuild,
+        out_write=out_write,
+    )
+    pf_after = preflight_runner(ssh, bundle)
+    if (
+        pf_after.image_ids.get("agent") != built_ids["agent"]
+        or pf_after.image_ids.get("relay") != built_ids["relay"]
+    ):
+        raise RemoteSessionError(
+            "image_build_unverified",
+            f"Post-build preflight on {host} did not confirm the newly built agent and relay image IDs",
+            f"re-run 'oc-sandbox {remote_flag} --build-images'",
+        )
+    return pf_after
+
+
 def _dispatch_non_launch_action(
     *,
     intent: RemoteLaunchIntent,
@@ -1764,13 +2043,40 @@ def _dispatch_non_launch_action(
     paths: _RemoteWorkstationPaths,
     out_write: Callable[[str], None],
     deps: RemoteSessionDeps,
+    terminal=None,
 ) -> int:
     if intent.action == "preflight":
         pf = deps.preflight_runner(conn.ssh, conn.bundle)
+        img_summary, needed = _format_image_status(pf)
         out_write(
             f"Remote preflight OK: podman={sanitize_ascii(pf.podman_version)} "
-            f"runtime={sanitize_ascii(pf.runtime_root)} free_gib={pf.disk_free_bytes // (1024**3)}"
+            f"runtime={sanitize_ascii(pf.runtime_root)} free_gib={pf.disk_free_bytes // (1024**3)} "
+            f"images={img_summary}"
         )
+        if needed:
+            out_write(
+                f"Next step: run 'oc-sandbox {_remote_cli_flag(intent.remote_name)} --build-images' "
+                "to build remote sandbox images."
+            )
+        return 0
+    if intent.action == "build-images":
+        pf = deps.preflight_runner(conn.ssh, conn.bundle)
+        pf_after = _run_remote_build_images_flow(
+            intent=intent,
+            profile=conn.profile,
+            ssh=conn.ssh,
+            bundle=conn.bundle,
+            pf=pf,
+            preflight_runner=deps.preflight_runner,
+            terminal=terminal,
+            out_write=out_write,
+            for_launch=False,
+        )
+        if pf_after is not pf:
+            out_write(
+                f"Remote sandbox images ready on {sanitize_ascii(conn.profile.host)}: "
+                f"agent={pf_after.image_ids['agent'][:12]} relay={pf_after.image_ids['relay'][:12]}."
+            )
         return 0
     if intent.action == "list":
         _install_bundle_if_needed(conn.ssh, conn.bundle)
@@ -1958,6 +2264,7 @@ def run_remote_session(
                         paths=paths,
                         out_write=out_write,
                         deps=active_deps,
+                        terminal=terminal,
                     )
                 assert planned_launch is not None
                 return _execute_remote_launch(
@@ -1970,6 +2277,7 @@ def run_remote_session(
                     deps=active_deps,
                     sig_guard=sig_guard,
                     push_tar_bytes=push_tar_bytes,
+                    terminal=terminal,
                 )
         except _SessionStopRequested as exc:
             return 128 + exc.signum
@@ -2362,6 +2670,7 @@ def _execute_remote_launch(
     deps: RemoteSessionDeps,
     sig_guard: _RemoteSignalGuard,
     push_tar_bytes: bytes | None = None,
+    terminal=None,
 ) -> int:
     with acquire_local_instance_lock(
         paths.state_dir, conn.profile.profile_key, instance, sandbox_root=paths.sandbox_root,
@@ -2370,12 +2679,21 @@ def _execute_remote_launch(
         agent_img = pf.image_ids.get("agent", "")
         relay_img = pf.image_ids.get("relay", "")
         if not agent_img or not relay_img:
-            raise RemoteSessionError(
-                "missing_remote_images",
-                "Remote preflight did not provide pinned agent and relay image IDs",
-                _NEXT_PREFLIGHT,
+            pf = _run_remote_build_images_flow(
+                intent=intent,
+                profile=conn.profile,
+                ssh=conn.ssh,
+                bundle=conn.bundle,
+                pf=pf,
+                preflight_runner=deps.preflight_runner,
+                terminal=terminal,
+                out_write=out_write,
+                for_launch=True,
             )
-        _install_bundle_if_needed(conn.ssh, conn.bundle)
+            agent_img = pf.image_ids["agent"]
+            relay_img = pf.image_ids["relay"]
+        else:
+            _install_bundle_if_needed(conn.ssh, conn.bundle)
         planned.verify_snapshot()
         _configure_remote_claude_context(
             planned.plan, planned.active_adapters, planned.slot_tokens, derived_cwd=planned.derived_cwd,
@@ -2517,6 +2835,8 @@ def run_remote_cli_intent(intent_dict: Mapping[str, object], *, terminal=None) -
         push_workspace=raw_push if isinstance(raw_push, str) and raw_push else None,
         pull_dest=raw_dest if isinstance(raw_dest, str) and raw_dest else None,
         pull_compress=bool(intent_dict.get("pull_compress", False)),
+        rebuild=bool(intent_dict.get("rebuild", False)),
+        assume_yes=bool(intent_dict.get("assume_yes", False)),
     )
     return run_remote_session(
         intent,

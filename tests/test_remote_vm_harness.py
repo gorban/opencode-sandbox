@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
+from tests.vm import remote_product_acceptance as rpa
 from tests.vm import remote_ssh_acceptance as harness
 
 _SAMPLE_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyForOfflineUnitTestingOnly tester@vm"
@@ -927,6 +932,416 @@ class TestRemoteVmAcceptanceHarness(unittest.TestCase):
             hooks_bad_sha, _ = _make_valid_hooks(include_claude=True, slot_count=3)
             with self.assertRaises(harness.HarnessError):
                 harness.run_remote_acceptance_sequence(cfg_bad_sha, ident, hooks_bad_sha)
+
+
+class RemoteProductAcceptanceTests(unittest.TestCase):
+    def test_hard_lock_refuses_cli_and_execution(self) -> None:
+        self.assertFalse(rpa.QUEUE_EXECUTION_APPROVED)
+        with self.assertRaises(rpa.AcceptanceLockedError):
+            rpa.require_execution_approved()
+        rc = rpa.main(["--checkout-dir", "/tmp/co", "--out-root", "/tmp/out"])
+        self.assertEqual(rc, 2)
+        with (
+            mock.patch.object(sys, "argv", ["remote_product_acceptance.py", "--checkout-dir", "/tmp/co", "--out-root", "/tmp/out"]),
+            self.assertRaises(SystemExit) as cm_ex,
+        ):
+            runpy.run_path(str(Path(rpa.__file__)), run_name="__main__")
+        self.assertEqual(cm_ex.exception.code, 2)
+        with mock.patch.object(rpa, "QUEUE_EXECUTION_APPROVED", True):
+            rc_unlocked = rpa.main(["--checkout-dir", "/tmp/co", "--out-root", "/tmp/out"])
+        self.assertEqual(rc_unlocked, 3)
+
+    def test_topology_sshd_and_profile_validation(self) -> None:
+        topo = rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"))
+        topo.validate()
+        sshd_cfg = rpa.build_hardened_sshd_config(
+            topo,
+            host_key_path=Path("/tmp/hk"),
+            authorized_keys_path=Path("/tmp/ak"),
+            pid_file=Path("/tmp/sshd.pid"),
+        )
+        self.assertIn("ListenAddress 10.200.200.2", sshd_cfg)
+        self.assertIn("AllowTcpForwarding no", sshd_cfg)
+        self.assertIn("AllowStreamLocalForwarding yes", sshd_cfg)
+        env_txt = rpa.build_remote_ssh_profile_env(
+            topo,
+            known_hosts_file=Path("/tmp/kh"),
+        )
+        self.assertIn("OC_SSH_TARGET=oc-rt@10.200.200.2", env_txt)
+        self.assertIn("OC_SSH_PORT=2222", env_txt)
+        self.assertIn("OC_SSH_KNOWN_HOSTS=/tmp/kh", env_txt)
+        self.assertIn("OC_SSH_AGENT_MODE=env", env_txt)
+
+        for ok_ip in ("10.200.200.2", "172.16.5.5", "192.168.10.20"):
+            rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"), dummy_ip=ok_ip).validate()
+
+        bad_topos = [
+            rpa.ThrowawayVmTopology(checkout_dir=Path("rel"), out_root=Path("/tmp/out")),
+            rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"), ws_user="BAD"),
+            rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"), ws_user="same", rt_user="same"),
+            rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"), instance="BAD!"),
+            rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"), ssh_port=22),
+            rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"), dummy_ip="not-ip"),
+            rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"), dummy_ip="127.0.0.1"),
+            rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"), dummy_ip="8.8.8.8"),
+            rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"), dummy_ip="100.64.0.1"),
+            rpa.ThrowawayVmTopology(checkout_dir=Path("/tmp/co"), out_root=Path("/tmp/out"), dummy_ip="fc00::1"),
+        ]
+        for bad in bad_topos:
+            with self.assertRaises(rpa.ProductAcceptanceError):
+                bad.validate()
+
+    def test_observed_verifiers_and_receipt_pass_and_fail_closed(self) -> None:
+        h_agent, h_relay = "1" * 64, "2" * 64
+        id_agent, id_relay = "a" * 64, "b" * 64
+        with tempfile.TemporaryDirectory(prefix="oc-rpa-") as tmp:
+            tpath = Path(tmp)
+            co = tpath / "co"
+            co.mkdir()
+            script = co / "oc-sandbox"
+            script.write_bytes(b"#!/usr/bin/bash -p\n")
+            sha = hashlib.sha256(script.read_bytes()).hexdigest()
+            self.assertTrue(rpa.verify_unmodified_product_script(co, expected_sha256=sha))
+            with self.assertRaises(rpa.ProductAcceptanceError):
+                rpa.verify_unmodified_product_script(co, expected_sha256="short")
+            with self.assertRaises(rpa.ProductAcceptanceError):
+                rpa.verify_unmodified_product_script(tpath / "missing", expected_sha256=sha)
+            sym_dir = tpath / "symco"
+            sym_dir.mkdir()
+            (sym_dir / "oc-sandbox").symlink_to(script)
+            with self.assertRaises(rpa.ProductAcceptanceError):
+                rpa.verify_unmodified_product_script(sym_dir, expected_sha256=sha)
+
+            rt_state = tpath / "rt-state"
+            rt_state.mkdir(mode=0o700)
+            before_ok = rpa.verify_before_build_state(
+                preflight_rc=0,
+                preflight_stdout="Remote preflight OK: images=agent:missing,relay:missing\nNext step: --build-images",
+                noninteractive_launch_rc=1,
+                rt_state_root=rt_state,
+            )
+            self.assertTrue(before_ok)
+
+            # Write observed 0600 image-ledger.json
+            lpath = rt_state / "image-ledger.json"
+            lpath.write_text(
+                json.dumps(
+                    {
+                        f"agent:{h_agent}": {"image_id": id_agent, "built_at_epoch": 1000},
+                        f"relay:{h_relay}": {"image_id": id_relay, "built_at_epoch": 1000},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(lpath, 0o600)
+            pod_docs = {
+                "agent": {
+                    "Id": f"sha256:{id_agent}",
+                    "Labels": {"oc.sandbox": "1", "oc.remote": "1", "oc.role": "agent", "oc.build_context_hash": h_agent},
+                    "BuildArgs": {"OHMYZSH_DIR": "oh-my-zsh-pinned"},
+                },
+                "relay": {
+                    "Id": f"sha256:{id_relay}",
+                    "Labels": {"oc.sandbox": "1", "oc.remote": "1", "oc.role": "relay", "oc.build_context_hash": h_relay},
+                },
+            }
+            build_checks = rpa.verify_observed_image_build(
+                build_rc=0,
+                rt_state_root=rt_state,
+                expected_uid=os.getuid(),
+                expected_ctx_hashes={"agent": h_agent, "relay": h_relay},
+                podman_inspect_by_role=pod_docs,
+                active_proc_cmdlines=[["/usr/sbin/sshd", "-D"]],
+                preflight_after_rc=0,
+                preflight_after_stdout="Remote preflight OK: images=agent:ok,relay:ok",
+            )
+            self.assertTrue(all(build_checks.values()))
+
+            # Leftover temp dir & bad BuildArg fail closed
+            (rt_state / ".build-0123456789ab").mkdir(mode=0o700)
+            bad_docs = {**pod_docs, "agent": {**pod_docs["agent"], "BuildArgs": {"OHMYZSH_DIR": "other"}}}
+            bad_build = rpa.verify_observed_image_build(
+                build_rc=0,
+                rt_state_root=rt_state,
+                expected_uid=os.getuid(),
+                expected_ctx_hashes={"agent": h_agent, "relay": h_relay},
+                podman_inspect_by_role=bad_docs,
+                active_proc_cmdlines=[["/usr/bin/podman", "build"]],
+                preflight_after_rc=0,
+                preflight_after_stdout="images=agent:ok,relay:ok",
+            )
+            self.assertFalse(bad_build["podman_built_images_and_labels"])
+            self.assertFalse(bad_build["zero_build_leftovers_and_processes"])
+
+            # Observed live session checks
+            ws_root = tpath / "ws"
+            ws_dir = ws_root / "ws-abcdef012345"
+            ws_dir.mkdir(parents=True)
+            (ws_dir / "accept-tool-proof.txt").write_text("nonce-xyz-999\n", encoding="utf-8")
+
+            def _mk_ctr(img: str, *, bad_env: bool = False, bad_mount: bool = False):
+                env = ["PATH=/usr/bin"] + (["OPENAI_API_KEY=leak"] if bad_env else [])
+                mnts = [{"Source": "/ws", "Destination": "/sandbox"}] + (
+                    [{"Source": "/home/u/.ssh", "Destination": "/ssh"}] if bad_mount else []
+                )
+                return {
+                    "Image": img,
+                    "HostConfig": {
+                        "CapDrop": ["ALL"],
+                        "SecurityOpt": ["no-new-privileges", "seccomp=/seccomp.json"],
+                        "Ulimits": [{"Name": "RLIMIT_CORE", "Hard": 0}],
+                    },
+                    "Config": {"Env": env},
+                    "Mounts": mnts,
+                }
+
+            live_checks = rpa.verify_observed_live_session(
+                expected_image_ids={"agent": id_agent, "relay": id_relay},
+                pod_inspect={"PortBindings": {}},
+                relay_inspects=[_mk_ctr(id_relay)],
+                agent_inspect=_mk_ctr(id_agent),
+                relay_proc_labels=["system_u:system_r:container_t:s0:c10,c20"],
+                agent_proc_label="system_u:system_r:container_t:s0:c30,c40",
+                mount_xattrs={"/sandbox": "system_u:object_r:container_file_t:s0:c30,c40"},
+                fake_server_events=[
+                    {"method": "GET", "path": "/v1/models"},
+                    {"method": "POST", "path": "/v1/responses", "emitted_tool_call": True},
+                    {"method": "POST", "path": "/v1/responses", "received_tool_output": True},
+                ],
+                workspace_root=ws_root,
+                expected_nonce="nonce-xyz-999",
+                pty_transcript="Assistant: TOOL_CONFIRMED_999\n",
+                expected_answer="TOOL_CONFIRMED_999",
+            )
+            self.assertTrue(all(live_checks.values()))
+
+            # Leaked cred / bad mount fails closed
+            bad_live = rpa.verify_observed_live_session(
+                expected_image_ids={"agent": id_agent, "relay": id_relay},
+                pod_inspect={"PortBindings": {}},
+                relay_inspects=[_mk_ctr(id_relay, bad_mount=True)],
+                agent_inspect=_mk_ctr(id_agent, bad_env=True),
+                relay_proc_labels=["system_u:system_r:container_t:s0:c10,c10"],
+                agent_proc_label="bad",
+                mount_xattrs={},
+                fake_server_events=[],
+                workspace_root=tpath / "none",
+                expected_nonce="x",
+                pty_transcript="",
+                expected_answer="y",
+            )
+            self.assertFalse(bad_live["distinct_mcs_and_zero_host_creds"])
+
+            # Empty mount_xattrs or empty relay_inspects must never pass vacuously.
+            empty_xattrs_live = rpa.verify_observed_live_session(
+                expected_image_ids={"agent": id_agent, "relay": id_relay},
+                pod_inspect={"PortBindings": {}},
+                relay_inspects=[_mk_ctr(id_relay)],
+                agent_inspect=_mk_ctr(id_agent),
+                relay_proc_labels=["system_u:system_r:container_t:s0:c10,c20"],
+                agent_proc_label="system_u:system_r:container_t:s0:c30,c40",
+                mount_xattrs={},
+                fake_server_events=[],
+                workspace_root=ws_root,
+                expected_nonce="nonce-xyz-999",
+                pty_transcript="TOOL_CONFIRMED_999",
+                expected_answer="TOOL_CONFIRMED_999",
+            )
+            self.assertFalse(empty_xattrs_live["distinct_mcs_and_zero_host_creds"])
+            empty_relays_live = rpa.verify_observed_live_session(
+                expected_image_ids={"agent": id_agent, "relay": id_relay},
+                pod_inspect={"PortBindings": {}},
+                relay_inspects=[],
+                agent_inspect=_mk_ctr(id_agent),
+                relay_proc_labels=[],
+                agent_proc_label="system_u:system_r:container_t:s0:c30,c40",
+                mount_xattrs={"/sandbox": "system_u:object_r:container_file_t:s0:c30,c40"},
+                fake_server_events=[],
+                workspace_root=ws_root,
+                expected_nonce="nonce-xyz-999",
+                pty_transcript="TOOL_CONFIRMED_999",
+                expected_answer="TOOL_CONFIRMED_999",
+            )
+            self.assertFalse(empty_relays_live["pod_and_container_hardening"])
+            self.assertFalse(empty_relays_live["distinct_mcs_and_zero_host_creds"])
+
+            # Shell attach zero-forwards + teardown
+            good_ssh = [
+                "/usr/bin/ssh",
+                "-tt",
+                "-F", "/tmp/R/ssh_config",
+                "-i/tmp/R/id_ed25519",
+                "-o", "ClearAllForwardings=yes",
+                "-o", "EscapeChar=none",
+                "-o", "EnableEscapeCommandline=no",
+                "-o", "ForwardAgent=no",
+                "-oForwardX11=no",
+                "-oLogLevel=ERROR",
+                "--",
+                "oc-rt@10.200.200.2",
+            ]
+            td = rpa.verify_observed_teardown(
+                post_cut_ws_rc=1,
+                remaining_broker_socks=[],
+                post_cut_running_relays=[],
+                shell_ssh_argv=good_ssh,
+                post_delete_pods=[],
+                workspace_dir_exists=False,
+            )
+            self.assertTrue(all(td.values()))
+            for bad_ssh in (
+                ["/usr/bin/ssh", "-R", "/a:/b"],
+                ["/usr/bin/ssh", "-L8080:127.0.0.1:80", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-R/tmp/a:/tmp/b", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-D1080", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-Whost:22", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-NR", "/a:/b", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-ttL8080:127.0.0.1:80", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-Jjump", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-w0:0", *good_ssh[1:]],
+                ["/usr/bin/ssh", "-o", "RemoteForward=/a /b"],
+                ["/usr/bin/ssh", "-oLocalForward=1:2"],
+                ["/usr/bin/ssh", "-noRemoteForward=1:2"],
+                ["/usr/bin/ssh", "-oBadNoEquals"],
+                ["/usr/bin/ssh", "-o"],
+                ["/usr/bin/ssh", "-F"],
+                ["/usr/bin/python3"],
+            ):
+                self.assertFalse(rpa.verify_shell_attach_zero_forwards(bad_ssh), msg=f"should reject {bad_ssh!r}")
+
+            all_checks = {
+                "unmodified_product_script": True,
+                "before_build_refusal_and_zero_writes": before_ok,
+                **build_checks,
+                **live_checks,
+                **td,
+            }
+            receipt = {"schema": rpa.RECEIPT_SCHEMA, "passed": True, "checks": all_checks}
+            rpa.verify_observed_receipt(receipt)
+
+            with self.assertRaises(rpa.ProductAcceptanceError):
+                rpa.verify_observed_receipt({"schema": rpa.RECEIPT_SCHEMA, "passed": False, "checks": all_checks})
+            with self.assertRaises(rpa.ProductAcceptanceError):
+                rpa.verify_observed_receipt({"schema": rpa.RECEIPT_SCHEMA, "passed": True, "checks": "bad"})
+            with self.assertRaises(rpa.ProductAcceptanceError):
+                rpa.verify_observed_receipt({"schema": rpa.RECEIPT_SCHEMA, "passed": True, "checks": {}})
+
+            # Cover remaining edge/error branches cleanly.
+            self.assertIsNone(rpa._extract_mcs_pair(123, rpa._MCS_RE))
+            self.assertFalse(rpa._container_has_hardening({}, expected_image_id=id_agent))
+            self.assertFalse(rpa._container_has_zero_host_creds({}))
+            self.assertFalse(rpa._container_has_zero_host_creds({"Config": {"Env": "bad"}, "Mounts": []}))
+            self.assertFalse(rpa._container_has_zero_host_creds({"Config": {"Env": [123]}, "Mounts": []}))
+            self.assertFalse(rpa._container_has_zero_host_creds({"Config": {"Env": []}, "Mounts": ["not-a-dict"]}))
+            # Non-dict JSON in ledger + bad entry + missing role doc in podman_inspect_by_role.
+            lpath.write_text("[]", encoding="utf-8")
+            b_list = rpa.verify_observed_image_build(
+                build_rc=0,
+                rt_state_root=rt_state,
+                expected_uid=os.getuid(),
+                expected_ctx_hashes={"agent": h_agent, "relay": h_relay},
+                podman_inspect_by_role={},
+                active_proc_cmdlines=[],
+                preflight_after_rc=1,
+                preflight_after_stdout="",
+            )
+            self.assertFalse(b_list["image_ledger_0600_and_hashes"])
+            lpath.write_text(json.dumps({f"agent:{h_agent}": {"image_id": "bad"}}), encoding="utf-8")
+            b_badent = rpa.verify_observed_image_build(
+                build_rc=0,
+                rt_state_root=rt_state,
+                expected_uid=os.getuid(),
+                expected_ctx_hashes={"agent": h_agent, "relay": h_relay},
+                podman_inspect_by_role={},
+                active_proc_cmdlines=[],
+                preflight_after_rc=1,
+                preflight_after_stdout="",
+            )
+            self.assertFalse(b_badent["image_ledger_0600_and_hashes"])
+            lpath.write_text(
+                json.dumps(
+                    {
+                        f"agent:{h_agent}": {"image_id": id_agent, "built_at_epoch": 1},
+                        f"relay:{h_relay}": {"image_id": id_relay, "built_at_epoch": 1},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            b_nodoc = rpa.verify_observed_image_build(
+                build_rc=0,
+                rt_state_root=rt_state,
+                expected_uid=os.getuid(),
+                expected_ctx_hashes={"agent": h_agent, "relay": h_relay},
+                podman_inspect_by_role={"agent": "not-dict"},  # type: ignore[dict-item]
+                active_proc_cmdlines=[],
+                preflight_after_rc=0,
+                preflight_after_stdout="images=agent:ok,relay:ok",
+            )
+            self.assertFalse(b_nodoc["podman_built_images_and_labels"])
+            # Workspace with symlink or non-matching proof file.
+            ws_dir2 = ws_root / "ws-999999999999"
+            ws_dir2.mkdir()
+            (ws_dir2 / "accept-tool-proof.txt").write_text("other-content\n", encoding="utf-8")
+            r_no_match = rpa.verify_observed_live_session(
+                expected_image_ids={"agent": id_agent, "relay": id_relay},
+                pod_inspect={"PortBindings": {}},
+                relay_inspects=[_mk_ctr(id_relay)],
+                agent_inspect=_mk_ctr(id_agent),
+                relay_proc_labels=["system_u:system_r:container_t:s0:c10,c20"],
+                agent_proc_label="system_u:system_r:container_t:s0:c30,c40",
+                mount_xattrs={},
+                fake_server_events=[],
+                workspace_root=ws_root,
+                expected_nonce="never-present",
+                pty_transcript="ok",
+                expected_answer="ok",
+            )
+            self.assertFalse(r_no_match["remote_sandbox_tool_file_observed"])
+            # SSH argv without -- (both flag-only and with positional host token) reaches end of loop cleanly.
+            self.assertTrue(rpa.verify_shell_attach_zero_forwards(good_ssh[:-2]))
+            self.assertTrue(rpa.verify_shell_attach_zero_forwards([*good_ssh[:-2], "oc-rt@10.200.200.2"]))
+            # Cover build_rc != 0, bad ledger mode, bad mount without bad env, and empty ws dir.
+            b_rc1 = rpa.verify_observed_image_build(
+                build_rc=1,
+                rt_state_root=rt_state,
+                expected_uid=os.getuid(),
+                expected_ctx_hashes={"agent": h_agent, "relay": h_relay},
+                podman_inspect_by_role={},
+                active_proc_cmdlines=[],
+                preflight_after_rc=1,
+                preflight_after_stdout="",
+            )
+            self.assertFalse(b_rc1["image_ledger_0600_and_hashes"])
+            os.chmod(lpath, 0o644)
+            b_mode = rpa.verify_observed_image_build(
+                build_rc=0,
+                rt_state_root=rt_state,
+                expected_uid=os.getuid(),
+                expected_ctx_hashes={"agent": h_agent, "relay": h_relay},
+                podman_inspect_by_role={},
+                active_proc_cmdlines=[],
+                preflight_after_rc=1,
+                preflight_after_stdout="",
+            )
+            self.assertFalse(b_mode["image_ledger_0600_and_hashes"])
+            self.assertFalse(rpa._container_has_zero_host_creds(_mk_ctr(id_agent, bad_mount=True)))
+            ws_empty = ws_root / "ws-000000000000"
+            ws_empty.mkdir()
+            r_empty = rpa.verify_observed_live_session(
+                expected_image_ids={"agent": id_agent, "relay": id_relay},
+                pod_inspect={"PortBindings": {}},
+                relay_inspects=[_mk_ctr(id_relay)],
+                agent_inspect=_mk_ctr(id_agent),
+                relay_proc_labels=["system_u:system_r:container_t:s0:c10,c20"],
+                agent_proc_label="system_u:system_r:container_t:s0:c30,c40",
+                mount_xattrs={},
+                fake_server_events=[],
+                workspace_root=ws_root,
+                expected_nonce="never-present-2",
+                pty_transcript="ok",
+                expected_answer="ok",
+            )
+            self.assertFalse(r_empty["remote_sandbox_tool_file_observed"])
 
 
 if __name__ == "__main__":

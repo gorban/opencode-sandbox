@@ -1813,17 +1813,11 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         fcntl_mod = __import__("fcntl")
         fcntl_mod.flock(lifetime_fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
 
-        # Pick an ephemeral port inside 8401..8416 that is free
-        free_port = 8415
-        for cand in range(8416, 8400, -1):
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                try:
-                    probe.bind(("127.0.0.1", cand))
-                    free_port = cand
-                    break
-                except OSError:
-                    continue
+        # Build candidate port list inside 8401..8416 with PID-derived start offset to avoid
+        # parallel test contention; only retry with a fresh port when bind hits EADDRINUSE.
+        all_ports = list(range(8401, 8417))
+        offset = os.getpid() % len(all_ports)
+        candidate_ports = all_ports[offset:] + all_ports[:offset]
 
         ssh_in_sock = self.rt_base / "chain-ssh-in.sock"
         broker_srv = _make_unix_server(ssh_in_sock)
@@ -1872,31 +1866,50 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         deadline_ns = time.monotonic_ns() + 30_000_000_000
 
         # Launch REAL standalone t2c_relay.py in a separate child process (verifying python3 -B imports /source/relay.py)
-        relay_proc = subprocess.Popen(
-            [
-                sys.executable, "-B", "-c",
-                "\n".join((
-                    "import pathlib, sys",
-                    "sys.path.insert(0, sys.argv[1])",
-                    "import t2c_relay",
-                    "raise SystemExit(t2c_relay.main(",
-                    "    ['t2c_relay.py', sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], '--verify-ready'],",
-                    "    grant_dir=pathlib.Path(sys.argv[6]),",
-                    "    proof_path=pathlib.Path(sys.argv[7]),",
-                    "    provider_socket=sys.argv[8],",
-                    "    attr_path=pathlib.Path(sys.argv[9]),",
-                    "))",
-                )),
-                str(slot_dir / "source"),
-                incarnation, str(generation), str(deadline_ns), str(free_port),
-                str(slot_dir / "grant"), str(slot_dir / "proof" / "relay"),
-                str(slot_dir / "p" / "provider.sock"), str(fake_attr),
-            ],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
+        relay_code = "\n".join((
+            "import pathlib, sys",
+            "sys.path.insert(0, sys.argv[1])",
+            "import t2c_relay",
+            "raise SystemExit(t2c_relay.main(",
+            "    ['t2c_relay.py', sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], '--verify-ready'],",
+            "    grant_dir=pathlib.Path(sys.argv[6]),",
+            "    proof_path=pathlib.Path(sys.argv[7]),",
+            "    provider_socket=sys.argv[8],",
+            "    attr_path=pathlib.Path(sys.argv[9]),",
+            "))",
+        ))
+        relay_proc: subprocess.Popen[bytes] | None = None
+        free_port = candidate_ports[0]
+        ready_line = ""
+        last_err = ""
+        for cand in candidate_ports:
+            free_port = cand
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-B", "-c", relay_code,
+                    str(slot_dir / "source"),
+                    incarnation, str(generation), str(deadline_ns), str(free_port),
+                    str(slot_dir / "grant"), str(slot_dir / "proof" / "relay"),
+                    str(slot_dir / "p" / "provider.sock"), str(fake_attr),
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            ready_line = proc.stdout.readline().decode("ascii", errors="replace").strip()
+            if ready_line:
+                relay_proc = proc
+                break
+            err_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
+            proc_rc = proc.wait(timeout=2)
+            proc.stdout.close()
+            proc.stderr.close()
+            last_err = f"rc={proc_rc} port={free_port} stderr={err_txt!r}"
+            if "address already in use" in err_txt.lower() or "eaddrinuse" in err_txt.lower():
+                continue
+            self.fail(f"t2c_relay exited early before readiness: {last_err}")
+        if relay_proc is None:
+            self.fail(f"t2c_relay could not bind any port in 8401..8416: {last_err}")
         try:
-            assert relay_proc.stdout is not None
-            ready_line = relay_proc.stdout.readline().decode("ascii", errors="replace").strip()
             expected_mac = _t2c_relay_mod.readiness_mac(
                 proof_bytes, grant_record_bytes(incarnation, generation, "active"), free_port, proc_label,
             ).hex()

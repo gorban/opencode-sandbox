@@ -227,6 +227,8 @@ Project files and worktrees in `~/opencode-sandbox` are kept, along with your Po
 
 ## Remote sandbox workspace transfer and threat-model limits
 
+> **Status — not yet usable:** `--remote` / `--remote=<NAME>` cannot be used yet because end-to-end remote verification is not complete. Do not rely on `--remote` for real work until verification passes and this notice is removed. Once verified, `oc-sandbox --remote --build-images [--rebuild] [-y]` builds the pinned rootless `agent` and `relay` images on the remote host after explicit confirmation.
+
 When running a remote sandbox over SSH (`--remote` / `--remote=<NAME>`), workspace transfers are explicit, bounded, and fail-closed:
 
 - **Outbound push (`--remote --push-workspace <SUBDIR>`):** Packs only a strict subdirectory of `~/opencode-sandbox` (refusing the sandbox root and `.bridge`), walks with `O_NOFOLLOW` and `dir_fd`, rejects symlinks, hardlinks, FIFOs, devices, and sockets, excludes `.git/hooks` (including nested repos and `.git/modules/*/hooks`), and enforces `<= 64` nesting depth, `<= 20,000` files/directories, and `<= 256 MiB`. Remote extraction streams into a newly created empty `0700` `ws-<12hex>/` workspace before the agent container is created. On failure, only the newly created `ws-<12hex>/` directory is removed and `active.json` is restored to the previous workspace; earlier session workspaces remain intact until an explicit `--remote -i <NAME> -d --purge-workspace`.

@@ -2830,9 +2830,11 @@ check "--remote refuses -P" grep -q -- '--remote does not support -p, -D, -P or 
 remote_out=$(pathrun -- --remote -W repo)
 check "--remote refuses -W" grep -q -- '--remote does not support -p, -D, -P or -W' <<<"$remote_out"
 remote_out=$(pathrun -- --remote -n)
-check "--remote refuses -n" grep -q -- '--remote does not support -n, -k, -K, -r or -y' <<<"$remote_out"
+check "--remote refuses -n" grep -q -- '--remote does not support -n, -k, -K or -r' <<<"$remote_out"
+remote_out=$(pathrun -- --remote -y)
+check "--remote refuses -y without --build-images" grep -q -- '--remote only supports -y with --build-images' <<<"$remote_out"
 remote_out=$(pathrun -- --remote --preflight -l)
-check "--remote refuses conflicting action flags" grep -q -- '--remote accepts at most one of --preflight, -l, -x, -d, pull-patch or pull-files' <<<"$remote_out"
+check "--remote refuses conflicting action flags" grep -q -- '--remote accepts at most one of --preflight, --build-images, -l, -x, -d, pull-patch or pull-files' <<<"$remote_out"
 remote_out=$(pathrun -- --remote --preflight --provider openai)
 check "--remote --preflight refuses --provider" grep -q -- '--provider cannot be combined with --preflight' <<<"$remote_out"
 remote_out=$(pathrun -- --remote --provider claude/work)
