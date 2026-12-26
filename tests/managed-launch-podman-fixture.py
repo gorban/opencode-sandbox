@@ -152,6 +152,19 @@ def main(args):
             time.sleep(30)
         print(ctr["Id"])
         return 125 if mode == "chromium-failed" else 0
+    if args[:2] == ["image", "exists"] and args[-1] == "fixture":
+        return 0
+    if args[:2] == ["image", "inspect"] and args[-1] in ("fixture", ident("fixture")):
+        fmt = args[args.index("--format") + 1]
+        if fmt == "{{.Id}}":
+            print(ident("fixture"))
+            return 0
+        if fmt == "{{json .Config}}":
+            print(json.dumps({
+                "Env": ["PG_MAJOR=19", "PGDATA=/var/lib/postgresql/19/docker"],
+                "Volumes": {"/var/lib/postgresql": {}},
+            }))
+            return 0
     if args[:2] == ["volume", "exists"] and args[-1] == "oc-pg" and mode == "partial":
         return 1
     if args[0] == "rm" and "--filter" in args:

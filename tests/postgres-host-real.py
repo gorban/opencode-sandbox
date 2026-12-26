@@ -15,7 +15,8 @@ import time
 
 repo = Path(__file__).resolve().parents[1]
 source = repo / 'oc-sandbox'
-image = 'docker.io/library/postgres:17'
+image = 'docker.io/library/postgres:19'
+legacy_image = 'docker.io/library/postgres:17'
 helper_image = 'python:3.12-alpine'
 prefix = 'oc-pgtest-' + secrets.token_hex(8)
 password = 'fixture:password\\value'
@@ -68,8 +69,14 @@ def source_function(name):
     start = text.index(name + '() {')
     return text[start:text.index('\n}', start) + 2]
 
+def source_pyvar(name):
+    text = source.read_text()
+    start = text.index(name + "='")
+    end = text.index("'\n", start + len(name) + 2)
+    return text[start:end + 1]
+
 def main(scratch):
-    for img in (image, helper_image):
+    for img in (image, legacy_image, helper_image):
         if run(['image', 'exists', img], ok=False).returncode:
             raise RuntimeError('required local image unavailable: ' + img)
     # Confirm our entire random prefix is unused before any creation.
@@ -110,14 +117,23 @@ def main(scratch):
     state = scratch / 'state'; state.mkdir()
     registry = scratch / 'ids'; registry.write_text('')
     script = scratch / 'exercise.sh'
-    shell_functions = '\n'.join(source_function(n) for n in (
-        'in_sb', 'trusted_path', 'host_input', 'inspect_pg_init',
-        'secret_name_inventory', 'secret_ownership', 'pg_secret_replace_flag', 'preflight_pg_secrets', 'create_pg_secret',
-        'pg_sig', 'urlenc', 'pgpass_field', 'create_pg_auth_secrets', 'postgres_container_metadata', 'ensure_postgres',
-    ))
+    reserved_line = next(l for l in source.read_text().splitlines() if l.startswith('RESERVED_NAMES='))
+    shell_functions = '\n'.join([
+        reserved_line,
+        *(source_pyvar(v) for v in ('PG_IMAGE_LAYOUT_PY', 'PG_VOL_LABELS_PY', 'PG_VOL_SELINUX_PY', 'PG_VOL_INSPECT_PY')),
+        *(source_function(n) for n in (
+            'valid_instance', 'host_python', 'in_sb', 'trusted_path', 'host_input', 'inspect_pg_init',
+            'secret_name_inventory', 'secret_ownership', 'pg_secret_replace_flag', 'preflight_pg_secrets', 'create_pg_secret',
+            'resolve_pg_image_layout', 'inspect_pg_volume_state', 'print_pg_version_mismatch', 'verify_pg_volume_compat',
+            'preflight_postgres_compat', 'pg_sig', 'urlenc', 'pgpass_field', 'create_pg_auth_secrets',
+            'postgres_container_metadata', 'ensure_postgres',
+        )),
+    ])
     script.write_text('''#!/usr/bin/env bash
 set -euo pipefail
+readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec
 H=(); if [[ -n ${CONTAINER_ID:-} ]]; then H=(distrobox-host-exec); fi
+pm_pod() { pm "$@"; }
 pm() {
   case "$1 ${2:-}" in
     'secret create'|'run -d')
@@ -128,10 +144,12 @@ pm() {
   esac
 }
 cstate() { pm container inspect --format '{{.State.Status}}' "$1" 2>/dev/null || echo none; }
+ensure_seccomp() { SECCOMP=$(pm info --format '{{.Host.Security.SECCOMPProfilePath}}') HARDENING=seccomp-host-core0; }
 log() { :; }
 ''' + shell_functions + '''
 STATE=$TEST_STATE POD=$TEST_POD PGC=$TEST_PGC PGVOL=$TEST_VOL
 PGSECRET=$TEST_RAW PGPASSSECRET=$TEST_PASS PGHBASECRET=$TEST_HBA
+AGENT_IMG=$TEST_HELPER
 SB=$STATE/sandbox PG_INIT=$TEST_INIT INST= ILABEL=$TEST_OWNER PG_IMAGE=$TEST_IMAGE
 PG_USER=pgtest PG_DB=pgtest PG_PASSWORD='fixture:password\\value' PORTS=("$TEST_PORT:5432")
 ensure_postgres
@@ -140,7 +158,7 @@ ensure_postgres
     env = {**os.environ, 'REGISTRY': str(registry), 'TEST_STATE': str(state), 'TEST_POD': pod,
            'TEST_PGC': prefix + '-postgres', 'TEST_VOL': prefix + '-volume', 'TEST_RAW': prefix + '-raw',
            'TEST_PASS': prefix + '-pass', 'TEST_HBA': prefix + '-hba', 'TEST_INIT': str(scratch / 'no-init'),
-           'TEST_OWNER': prefix, 'TEST_IMAGE': image, 'TEST_PORT': str(port)}
+           'TEST_OWNER': prefix, 'TEST_IMAGE': image, 'TEST_HELPER': helper_image, 'TEST_PORT': str(port)}
     volumes.append(prefix + '-volume')
     def exercise():
         return subprocess.run(['bash', str(script)], env=env, stdin=subprocess.DEVNULL,
@@ -223,12 +241,13 @@ agent_pg_passfile
     # Place an explicitly insecure old HBA in the stopped volume. It must be ignored.
     run(['run', '--rm', '--cidfile', str(scratch / 'writer.id'), '--network', 'none', '--name', prefix + '-hba-writer',
          '-v', prefix + '-volume:/data:Z', '--entrypoint', 'sh', helper_image, '-c',
-         "printf 'local all all trust\\nhost all all 0.0.0.0/0 trust\\n' > /data/pg_hba.conf"])
+         "printf 'local all all trust\\nhost all all 0.0.0.0/0 trust\\n' > /data/19/docker/pg_hba.conf"])
     restarted = observed_start()
-    check('existing volume with trust HBA starts under enforced HBA', restarted.returncode == 0)
+    check('existing PG 19 volume with trust HBA starts under enforced HBA', restarted.returncode == 0)
     check('existing trust file does not allow passwordless TCP', psql('/dev/null').returncode != 0)
     check('volume still contains the ignored trust HBA', run(['exec', prefix + '-postgres', 'sh', '-c', 'grep -q "^host all all 0.0.0.0/0 trust$" "$PGDATA/pg_hba.conf"'], ok=False).returncode == 0)
-    check('existing data remains available', run(['exec', prefix + '-postgres', 'psql', '-X', '-h', '/var/run/postgresql', '-U', user, '-d', db, '-Atqc', "SELECT to_regclass('oc_pgtest_marker') IS NOT NULL"]).stdout.strip() == 't')
+    check('PG 19 data persists across container recreate', run(['exec', prefix + '-postgres', 'psql', '-X', '-h', '/var/run/postgresql', '-U', user, '-d', db, '-Atqc', "SELECT to_regclass('oc_pgtest_marker') IS NOT NULL"]).stdout.strip() == 't')
+    check('PG 19 server reports major version 19', run(['exec', prefix + '-postgres', 'psql', '-X', '-h', '/var/run/postgresql', '-U', user, '-d', db, '-Atqc', 'SHOW server_version_num']).stdout.strip().startswith('19'))
     # Simulate a legacy MD5 verifier on the existing volume without putting the
     # synthetic password in argv or logs. Unix trust is confined to PG's socket.
     sql = "SET password_encryption='md5'; ALTER ROLE pgtest PASSWORD 'fixture:password\\value';\n"
@@ -244,6 +263,77 @@ agent_pg_passfile
     run(['start', prefix + '-postgres']); wait_ready(prefix + '-postgres')
     check('legacy verifier failure preserves existing table', run(['exec', prefix + '-postgres', 'psql', '-X', '-h', '/var/run/postgresql', '-U', user, '-d', db, '-Atqc', "SELECT to_regclass('oc_pgtest_marker') IS NOT NULL"]).stdout.strip() == 't')
     check('legacy verifier never opens passwordless TCP', psql('/dev/null').returncode != 0)
+    # PG 17 volume safety: PG 17 starts and stays PG 17, while PG 19 refuses and leaves the PG 17 volume byte-identical.
+    run(['rm', '-f', '-t', '0', prefix + '-postgres'])
+    pg17_vol = prefix + '-volume-pg17'
+    pg17_pgc = prefix + '-postgres-pg17'
+    volumes.append(pg17_vol)
+    env_pg17 = {**env, 'TEST_PGC': pg17_pgc, 'TEST_VOL': pg17_vol, 'TEST_IMAGE': legacy_image}
+    r17 = subprocess.run(['bash', str(script)], env=env_pg17, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+    collect_ids()
+    check('PG 17 starts cleanly on its legacy layout volume', r17.returncode == 0)
+    check('PG 17 server reports major version 17', run(['exec', pg17_pgc, 'psql', '-X', '-h', '/var/run/postgresql', '-U', user, '-d', db, '-Atqc', 'SHOW server_version_num']).stdout.strip().startswith('17'))
+    run(['exec', pg17_pgc, 'psql', '-X', '-h', '/var/run/postgresql', '-U', user, '-d', db, '-c', 'CREATE TABLE oc_pg17_marker (id integer); INSERT INTO oc_pg17_marker VALUES (17);'])
+    pg17_id_before = run(['container', 'inspect', '--format', '{{.Id}}', pg17_pgc]).stdout.strip()
+    env_pg19_on_17 = {**env_pg17, 'TEST_IMAGE': image}
+    refused_running = subprocess.run(['bash', str(script)], env=env_pg19_on_17, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+    collect_ids()
+    pg17_id_after = run(['container', 'inspect', '--format', '{{.Id}}', pg17_pgc]).stdout.strip()
+    pg17_state_after = run(['container', 'inspect', '--format', '{{.State.Status}}', pg17_pgc]).stdout.strip()
+    check('PG 19 refusal leaves a running PG 17 container untouched',
+          refused_running.returncode != 0 and pg17_id_before == pg17_id_after and pg17_state_after == 'running')
+    run(['stop', '-t', '5', pg17_pgc])
+    def volume_digest(vol_name):
+        mp = run(['volume', 'inspect', '--format', '{{.Mountpoint}}', vol_name]).stdout.strip()
+        sel_py = 'import os, re, sys; raw = os.getxattr(sys.argv[1], "security.selinux", follow_symlinks=False).rstrip(b"\\0").decode("ascii"); m = re.search(r"(s0:c[0-9]+(?:,c[0-9]+)*)$", raw); print(m.group(1) if m else "s0")'
+        mcs = subprocess.check_output(host + ['/usr/bin/python3', '-IB', '-c', sel_py, mp], stdin=subprocess.DEVNULL, text=True, timeout=10).strip() or 's0'
+        hash_py = 'import hashlib, os; h = hashlib.sha256()\nfor root, dirs, files in os.walk("/vol"):\n  dirs.sort(); files.sort()\n  for d in dirs:\n    p = os.path.join(root, d); h.update(("D:" + os.path.relpath(p, "/vol") + "\\n").encode())\n  for f in files:\n    p = os.path.join(root, f)\n    if os.path.islink(p): h.update(("L:" + os.path.relpath(p, "/vol") + "->" + os.readlink(p) + "\\n").encode()); continue\n    h.update(("F:" + os.path.relpath(p, "/vol") + "\\n").encode())\n    with open(p, "rb") as fh:\n      while chunk := fh.read(65536): h.update(chunk)\nprint(h.hexdigest())'
+        return run(['run', '--rm', '--network=none', '--read-only', '--user', '0', '--cap-drop=ALL', '--cap-add=DAC_READ_SEARCH',
+                    '--security-opt=no-new-privileges', f'--security-opt=label=level:{mcs}', '--pull=never',
+                    '-v', f'{vol_name}:/vol:ro', '--entrypoint', 'python3', helper_image, '-IB', '-c', hash_py]).stdout.strip()
+    before_digest = volume_digest(pg17_vol)
+    refused = subprocess.run(['bash', str(script)], env=env_pg19_on_17, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+    collect_ids()
+    after_digest = volume_digest(pg17_vol)
+    check('PG 19 refuses existing PG 17 volume with safe guidance', refused.returncode != 0 and pg17_vol in refused.stderr and 'Postgres 17' in refused.stderr and 'umask 077' in refused.stderr)
+    check('PG 17 volume is byte-identical after PG 19 refusal', before_digest == after_digest and len(before_digest) == 64)
+    r17_again = subprocess.run(['bash', str(script)], env=env_pg17, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+    collect_ids()
+    check('PG 17 stays PG 17 and keeps its table after refusal', r17_again.returncode == 0 and run(['exec', pg17_pgc, 'psql', '-X', '-h', '/var/run/postgresql', '-U', user, '-d', db, '-Atqc', 'SELECT id FROM oc_pg17_marker']).stdout.strip() == '17')
+    # Documented backup/restore sequence as printed by the refusal -> fresh PG 19 volume.
+    backup_sql = scratch / f'pg-{pg17_vol}-backup.sql'
+    dump_cmd = f'(umask 077 && {" ".join(host + ["podman"])} exec {pg17_pgc} pg_dump --clean --if-exists -h /var/run/postgresql -U {user} -d {db} > "{backup_sql}")'
+    dumped = subprocess.run(['bash', '-c', dump_cmd], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+    check('documented backup command succeeds with mode 0600 outside sandbox',
+          dumped.returncode == 0 and backup_sql.is_file() and (backup_sql.stat().st_mode & 0o777) == 0o600)
+    run(['rm', '-f', '-t', '0', pg17_pgc])
+    pg19_restored_vol = prefix + '-volume-restored'
+    pg19_restored_pgc = prefix + '-postgres-restored'
+    volumes.append(pg19_restored_vol)
+    env_pg19_restored = {**env, 'TEST_PGC': pg19_restored_pgc, 'TEST_VOL': pg19_restored_vol, 'TEST_IMAGE': image}
+    r19_new = subprocess.run(['bash', str(script)], env=env_pg19_restored, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+    collect_ids()
+    check('fresh PG 19 volume starts cleanly for documented restore', r19_new.returncode == 0)
+    with backup_sql.open('r', encoding='utf-8') as fh:
+        restored = subprocess.run(host + ['podman', 'exec', '-i', pg19_restored_pgc,
+                                          'psql', '-v', 'ON_ERROR_STOP=1', '-h', '/var/run/postgresql',
+                                          '-U', user, '-d', db],
+                                  stdin=fh, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+    backup_sql.unlink()
+    restored_cfg = run(['container', 'inspect', '--format', '{{index .Config.Labels "oc.pg"}}', pg19_restored_pgc]).stdout.strip()
+    check('documented restore command succeeds cleanly under ON_ERROR_STOP=1', restored.returncode == 0 and not backup_sql.exists())
+    check('restored PG 19 volume serves PG 17 table over v4:scram PG 19 with SCRAM TCP',
+          restored_cfg.startswith('v4:scram:')
+          and run(['exec', pg19_restored_pgc, 'psql', '-X', '-h', '/var/run/postgresql', '-U', user, '-d', db, '-Atqc', 'SHOW server_version_num']).stdout.strip().startswith('19')
+          and run(['exec', pg19_restored_pgc, 'psql', '-X', '-h', '/var/run/postgresql', '-U', user, '-d', db, '-Atqc', 'SELECT id FROM oc_pg17_marker']).stdout.strip() == '17'
+          and psql('/run/secrets/good').stdout.strip() == '1'
+          and run(['volume', 'exists', pg17_vol], ok=False).returncode == 0)
     print(f'{checks} passed, 0 failed', flush=True)
 
 # Never remove a resource by a broad filter. The test pod/containers/secrets are

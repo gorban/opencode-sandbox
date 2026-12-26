@@ -1095,9 +1095,9 @@ agent_pg_passfile() {
   fi
   cfg=$(pm container inspect --format '{{index .Config.Labels "oc.pg"}}' "$PGC" 2>/dev/null) \
     || die "could not inspect Postgres for '$ILABEL'; rerun with -p"
-  [[ $cfg == v3:scram:* ]] || die "Postgres for '$ILABEL' is not a managed SCRAM server; rerun with -p to upgrade it"
+  [[ $cfg == v4:scram:* ]] || die "Postgres for '$ILABEL' is not a managed SCRAM server (or uses an older layout label); rerun with -p to upgrade it"
   ensure_seccomp || die "refusing to check the Postgres passfile without the sandbox seccomp profile"
-  [[ $cfg == "v3:scram:"*":$HARDENING" ]] \
+  [[ $cfg == "v4:scram:"*":$HARDENING" ]] \
     || die "Postgres for '$ILABEL' was started under another seccomp profile or core limit; rerun with -p to recreate it"
   mounted=$(pm exec "$PGC" sha256sum /run/secrets/oc-pgpass 2>/dev/null) \
     || die "Postgres passfile is missing; rerun with -p"
@@ -3056,6 +3056,8 @@ for helper in oc-opencode-update.py oc-opencode-run.py; do
   helper_path=$(trusted_file "$SCRIPT_DIR/$helper") || die "missing or unsafe $helper"
   atomic_host_file "$BUILD/$helper" 0644 < "$helper_path"
 done
+# Note: Containerfile.agent keeps postgresql17-client until the pinned OpenCode base moves to
+# Alpine 3.25+ with a native postgresql19-client package (no Alpine edge or third-party repos).
 for tpl in Containerfile.agent opencode-sandbox.json Containerfile.chromium zshrc bridge-open; do
   emit_template "$tpl" "$BUILD/$tpl" 0644
 done
@@ -3692,61 +3694,414 @@ postgres_container_metadata() {
   echo "Could not verify Postgres container '$PGC' state and settings." >&2
   return 1
 }
-ensure_postgres() {
-  local pg_metadata pg_state pg_cfg want_cfg sig legacy vsig init_hash ok=0 p init volume_rc=0
-  local pgargs=() init_fields=()
-  local pod_target=${fresh_pod_target:-${POD:-}}
-  if [[ -n ${fresh_pod_target:-} ]]; then
-    pgargs+=("${fresh_sidecar_labels[@]}" --label oc.role=postgres)
+PG_IMAGE_LAYOUT_PY='import json, re, sys
+image_ref, raw_cfg = sys.argv[1], sys.argv[2]
+def fail(reason):
+    safe_ref = "".join(c if 32 <= ord(c) < 127 else "?" for c in image_ref)
+    print(f"Refusing Postgres image {safe_ref!r}: {reason}", file=sys.stderr)
+    sys.exit(1)
+try:
+    cfg = json.loads(raw_cfg)
+except ValueError:
+    fail("could not parse image Config JSON")
+if not isinstance(cfg, dict):
+    fail("image Config is not a JSON object")
+env_list = cfg.get("Env")
+if not isinstance(env_list, list) or not all(isinstance(x, str) for x in env_list):
+    fail("image Config.Env is missing or malformed")
+env = {}
+for item in env_list:
+    k, sep, v = item.partition("=")
+    if sep:
+        env[k] = v
+pg_major = env.get("PG_MAJOR", "")
+pgdata = env.get("PGDATA", "")
+if not re.fullmatch(r"[1-9][0-9]*", pg_major, re.ASCII):
+    fail(f"missing or invalid PG_MAJOR ({pg_major!r})")
+if not pgdata or not re.fullmatch(r"/[^\x00-\x20\x7f:]+", pgdata, re.ASCII) or pgdata.endswith("/"):
+    fail(f"missing or invalid PGDATA ({pgdata!r}) for PG_MAJOR={pg_major}")
+major_int = int(pg_major)
+volumes = cfg.get("Volumes")
+if volumes is not None and not isinstance(volumes, dict):
+    fail("image Config.Volumes is malformed")
+if major_int <= 17:
+    if pgdata != "/var/lib/postgresql/data":
+        fail(f"unsupported PGDATA={pgdata!r} for Postgres {pg_major} (expected /var/lib/postgresql/data)")
+    print("legacy-data")
+    print(pg_major)
+    print("/var/lib/postgresql/data")
+    print("-")
+    sys.exit(0)
+m = re.fullmatch(rf"/var/lib/postgresql/{re.escape(pg_major)}/([A-Za-z0-9][A-Za-z0-9._-]*)", pgdata, re.ASCII)
+if not m:
+    fail(f"unsupported PGDATA={pgdata!r} for Postgres {pg_major} (expected /var/lib/postgresql/{pg_major}/<subdir>)")
+if not isinstance(volumes, dict) or "/var/lib/postgresql" not in volumes:
+    fail(f"Postgres {pg_major} image does not declare VOLUME /var/lib/postgresql")
+print("versioned-root")
+print(pg_major)
+print("/var/lib/postgresql")
+print(m.group(1))'
+PG_VOL_LABELS_PY='import json, sys
+try:
+    labels = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if labels is None:
+    labels = {}
+if not isinstance(labels, dict):
+    sys.exit(1)
+for prefix, key in (("cfg=", "oc.pgcfg"), ("major=", "oc.pg.major"), ("layout=", "oc.pg.layout")):
+    val = labels.get(key, "")
+    if val is None:
+        val = ""
+    if not isinstance(val, str) or "\n" in val or "\r" in val:
+        sys.exit(1)
+    print(prefix + val)'
+PG_VOL_SELINUX_PY='import os, re, sys
+try:
+    raw = os.getxattr(sys.argv[1], "security.selinux", follow_symlinks=False)
+except OSError:
+    sys.exit(0)
+try:
+    ctx = raw.rstrip(b"\0").decode("ascii", "strict")
+except UnicodeDecodeError:
+    sys.exit(0)
+m = re.fullmatch(r"[^:\s]+:[^:\s]+:container_file_t:(s0:c[0-9]+(?:,c[0-9]+)*)", ctx)
+if m:
+    print(m.group(1))'
+PG_VOL_INSPECT_PY='import os, re, stat, sys
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+MAJOR_RE = re.compile(r"^[1-9][0-9]*\Z")
+SUBDIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+def read_pg_version(dir_fd):
+    fd = os.open("PG_VERSION", FILE_FLAGS, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("non-regular PG_VERSION")
+        raw = os.read(fd, 17)
+    finally:
+        os.close(fd)
+    if len(raw) > 16:
+        raise ValueError("oversized PG_VERSION")
+    text = raw.decode("ascii", "strict")
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not MAJOR_RE.match(text):
+        raise ValueError("malformed PG_VERSION")
+    return text
+def filter_root_entries(root_fd, entries):
+    kept = []
+    for name in entries:
+        if name == ".psql_history":
+            hfd = os.open(name, FILE_FLAGS, dir_fd=root_fd)
+            try:
+                if not stat.S_ISREG(os.fstat(hfd).st_mode):
+                    raise ValueError("non-regular .psql_history")
+            finally:
+                os.close(hfd)
+            continue
+        kept.append(name)
+    return kept
+def inspect_root():
+    root_fd = os.open("/vol", DIR_FLAGS)
+    try:
+        entries = sorted(os.listdir(root_fd))
+        if not entries:
+            return ("empty", "-", "-")
+        if "PG_VERSION" in entries:
+            if any(MAJOR_RE.match(e) for e in entries):
+                raise ValueError("ambiguous mixed legacy and versioned layout")
+            return ("legacy-data", read_pg_version(root_fd), "-")
+        kept = filter_root_entries(root_fd, entries)
+        if not kept:
+            return ("empty", "-", "-")
+        if len(kept) != 1 or not MAJOR_RE.match(kept[0]):
+            raise ValueError("unrecognized volume layout")
+        major_dir = kept[0]
+        major_fd = os.open(major_dir, DIR_FLAGS, dir_fd=root_fd)
+        try:
+            subdirs = sorted(os.listdir(major_fd))
+            if len(subdirs) != 1 or not SUBDIR_RE.match(subdirs[0]):
+                raise ValueError("unrecognized versioned cluster layout")
+            subdir = subdirs[0]
+            sub_fd = os.open(subdir, DIR_FLAGS, dir_fd=major_fd)
+            try:
+                if "PG_VERSION" not in os.listdir(sub_fd):
+                    raise ValueError("missing PG_VERSION in cluster directory")
+                major = read_pg_version(sub_fd)
+                if major != major_dir:
+                    raise ValueError("PG_VERSION disagrees with directory major")
+                return ("versioned-root", major, subdir)
+            finally:
+                os.close(sub_fd)
+        finally:
+            os.close(major_fd)
+    finally:
+        os.close(root_fd)
+try:
+    for part in inspect_root():
+        print(part)
+except (OSError, UnicodeDecodeError, ValueError) as exc:
+    print(f"error: {exc}", file=sys.stderr)
+    sys.exit(2)'
+resolve_pg_image_layout() {
+  local exists_rc=0 img_id config_json parsed
+  if [[ -z $PG_IMAGE || $PG_IMAGE == *$'\n'* || $PG_IMAGE == *$'\r'* ]]; then
+    echo "Refusing empty or multiline Postgres image reference." >&2
+    return 1
   fi
-  local -a required_secrets=("$PGHBASECRET" "$PGPASSSECRET")
+  pm image exists -- "$PG_IMAGE" >/dev/null 2>&1 || exists_rc=$?
+  case $exists_rc in
+    0) ;;
+    1)
+      log "Pulling Postgres image '$PG_IMAGE'" >&2
+      pm pull -- "$PG_IMAGE" >/dev/null || { echo "Could not pull Postgres image '$PG_IMAGE'." >&2; return 1; }
+      ;;
+    *)
+      echo "Could not check whether Postgres image '$PG_IMAGE' is available locally." >&2
+      return 1
+      ;;
+  esac
+  img_id=$(pm image inspect --format '{{.Id}}' -- "$PG_IMAGE" 2>/dev/null) || {
+    echo "Could not inspect Postgres image '$PG_IMAGE'." >&2; return 1;
+  }
+  img_id=${img_id#sha256:}
+  [[ $img_id =~ ^[0-9a-f]{64}$ ]] || {
+    echo "Postgres image '$PG_IMAGE' resolved to an unexpected image ID." >&2; return 1;
+  }
+  config_json=$(pm image inspect --format '{{json .Config}}' -- "$img_id" 2>/dev/null) || {
+    echo "Could not read configuration for Postgres image '$PG_IMAGE' (${img_id:0:12})." >&2; return 1;
+  }
+  parsed=$(/usr/bin/python3 -IB -c "$PG_IMAGE_LAYOUT_PY" "$PG_IMAGE" "$config_json") || return 1
+  printf '%s\n%s\n' "$img_id" "$parsed"
+}
+inspect_pg_volume_state() {
+  local vol_mountpoint vol_mcs="" inspect_level out
+  [[ -n ${AGENT_IMG:-} ]] || { echo "Could not inspect Postgres volume '$PGVOL': agent image is unset." >&2; return 1; }
+  vol_mountpoint=$(pm volume inspect --format '{{.Mountpoint}}' -- "$PGVOL" 2>/dev/null) || {
+    echo "Could not inspect Postgres volume '$PGVOL' mountpoint." >&2; return 1;
+  }
+  if [[ $vol_mountpoint == /* && $vol_mountpoint != *$'\n'* && $vol_mountpoint != *$'\r'* ]]; then
+    vol_mcs=$(host_python -c "$PG_VOL_SELINUX_PY" "$vol_mountpoint" 2>/dev/null) || vol_mcs=""
+  fi
+  if [[ $vol_mcs =~ ^s0:c[0-9]+(,c[0-9]+)*$ ]]; then
+    inspect_level=$vol_mcs
+  elif [[ ${LEVEL:-} =~ ^s0:c[0-9]+,c[0-9]+$ ]]; then
+    inspect_level=$LEVEL
+  else
+    inspect_level=s0
+  fi
+  if ! out=$(pm run --rm --network=none --read-only --user 0 \
+      --cap-drop=ALL --cap-add=DAC_READ_SEARCH \
+      --security-opt=no-new-privileges \
+      --security-opt "label=level:$inspect_level" \
+      --security-opt "seccomp=$SECCOMP" \
+      --ulimit core=0 --pids-limit=64 --memory=256m --pull=never \
+      -v "$PGVOL":/vol:ro \
+      --entrypoint python3 "$AGENT_IMG" -IB -c "$PG_VOL_INSPECT_PY"); then
+    echo "Could not safely inspect Postgres volume '$PGVOL' read-only under SELinux confinement; refusing to start." >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+print_pg_version_mismatch() {
+  local vol_major=$1 img_major=$2 q_pgc q_user q_db q_ilabel q_vol safe_img prog=${0##*/}
+  local suffix="-pg${img_major}" max_prefix prefix target_inst
+  printf -v q_pgc '%q' "$PGC"
+  printf -v q_user '%q' "$PG_USER"
+  printf -v q_db '%q' "$PG_DB"
+  printf -v q_ilabel '%q' "$ILABEL"
+  printf -v q_vol '%q' "$PGVOL"
+  safe_img=$(LC_ALL=C printf '%s' "$PG_IMAGE" | LC_ALL=C tr -c '\040-\176' '?')
+  max_prefix=$(( 24 - ${#suffix} ))
+  if (( max_prefix >= 1 )); then
+    prefix=${ILABEL:0:max_prefix}
+    while [[ $prefix == *- ]]; do prefix=${prefix%-}; done
+    target_inst="${prefix}${suffix}"
+  else
+    target_inst="pg${img_major}"
+  fi
+  if ! valid_instance "$target_inst"; then
+    target_inst="pg${img_major}"
+    valid_instance "$target_inst" || target_inst="pgnew"
+  fi
+  cat >&2 <<EOF
+Refusing to start Postgres $img_major ($safe_img) against existing volume '$PGVOL'
+(instance '$ILABEL'), which contains Postgres $vol_major data.
+Postgres major versions cannot open another major version's data directory; your existing
+volume and any running Postgres $vol_major container were left untouched.
+
+1. Stay on or go back to Postgres $vol_major:
+   Set OC_PG_IMAGE=docker.io/library/postgres:$vol_major in ~/.config/oc-sandbox/postgres.env
+   (or postgres.$ILABEL.env for this instance), then rerun with -p.
+
+2. Back up Postgres $vol_major database '$PG_DB' to a private file (mode 0600, outside ~/opencode-sandbox):
+   Start Postgres $vol_major with -p if it is not running, then on the host run:
+     (umask 077 && podman exec $q_pgc pg_dump --clean --if-exists -h /var/run/postgresql -U $q_user -d $q_db > "\$HOME/pg-$PGVOL-backup.sql") && echo "Backup OK"
+
+3. Move to a new Postgres $img_major volume (keeping '$PGVOL' intact by default):
+   Start a fresh instance with Postgres $img_major (for example: $prog -i $target_inst -p;
+   copy postgres.$ILABEL.env to postgres.$target_inst.env if you use per-instance config)
+   and restore the backup there after step 2 exits 0:
+     podman exec -i oc-${target_inst}-postgres psql -v ON_ERROR_STOP=1 -h /var/run/postgresql -U $q_user -d $q_db < "\$HOME/pg-$PGVOL-backup.sql"
+   (If you created extra roles or additional databases outside '$PG_DB', back up with
+   pg_dumpall instead and note its bootstrap CREATE ROLE / CREATE DATABASE statements
+   collide with an already-initialized cluster when ON_ERROR_STOP=1 is set.)
+
+Only after you have verified your backup and restored Postgres $img_major database, you may
+optionally remove the old volume: $prog -i $q_ilabel -d && podman volume rm $q_vol
+EOF
+}
+verify_pg_volume_compat() {
+  local sig=$1 init_hash=$2 pg_layout=$3 pg_major=$4 pg_subdir=$5
+  local vol_labels_json parsed_labels vsig vol_label_major vol_label_layout legacy
+  local disk_info disk_layout disk_major disk_subdir
+  local -a label_fields=() disk_fields=()
+  vol_labels_json=$(pm volume inspect --format '{{json .Labels}}' -- "$PGVOL" 2>/dev/null) || {
+    echo "Could not verify Postgres volume '$PGVOL' settings." >&2; return 1;
+  }
+  parsed_labels=$(/usr/bin/python3 -IB -c "$PG_VOL_LABELS_PY" "$vol_labels_json" 2>/dev/null) || {
+    echo "Could not verify Postgres volume '$PGVOL' settings." >&2; return 1;
+  }
+  mapfile -t label_fields <<<"$parsed_labels"
+  (( ${#label_fields[@]} == 3 )) || {
+    echo "Could not verify Postgres volume '$PGVOL' settings." >&2; return 1;
+  }
+  vsig=${label_fields[0]#cfg=} vol_label_major=${label_fields[1]#major=} vol_label_layout=${label_fields[2]#layout=}
+  # volumes made by earlier versions carry an unkeyed hash: still accepted, with a notice
+  legacy=$(printf '%s|%s|%s|%s' "$PG_USER" "$PG_PASSWORD" "$PG_DB" "$init_hash" | sha256sum | cut -c1-16)
+  if [[ $vsig == "$legacy" ]]; then
+    echo "note: volume '$PGVOL' (made by an older oc-sandbox) is labelled with an unkeyed hash of the" >&2
+    echo "      Postgres settings; recreate it when convenient: ${0##*/} -i $ILABEL -d && podman volume rm $PGVOL" >&2
+  elif [[ $vsig != "$sig" ]]; then
+    if [[ -z $vsig ]]; then
+      echo "Volume '$PGVOL' has no recorded Postgres settings (created by an older version)." >&2
+    else
+      echo "Postgres settings changed since volume '$PGVOL' was created (user/password/database/init scripts)," >&2
+      echo "or $STATE/pg-sig.key was deleted." >&2
+    fi
+    echo "Postgres ignores those settings on an existing volume. To apply them, discard the data first:" >&2
+    # always '-i NAME' (also '-i default'): a bare -d would remove every instance and the bridge
+    echo "    ${0##*/} -i $ILABEL -d && podman volume rm $PGVOL     # then rerun with -p" >&2
+    return 1
+  fi
+  if [[ -n $vol_label_major && ! $vol_label_major =~ ^[1-9][0-9]*$ ]]; then
+    echo "Postgres volume '$PGVOL' has a malformed oc.pg.major label." >&2; return 1
+  fi
+  if [[ -n $vol_label_layout && $vol_label_layout != legacy-data && $vol_label_layout != versioned-root ]]; then
+    echo "Postgres volume '$PGVOL' has a malformed oc.pg.layout label." >&2; return 1
+  fi
+  if [[ ( -n $vol_label_major && -z $vol_label_layout ) || ( -z $vol_label_major && -n $vol_label_layout ) ]]; then
+    echo "Postgres volume '$PGVOL' has incomplete version labels." >&2; return 1
+  fi
+  if [[ -n $vol_label_major ]]; then
+    if [[ ( $vol_label_layout == legacy-data && $vol_label_major -ge 18 ) || ( $vol_label_layout == versioned-root && $vol_label_major -le 17 ) ]]; then
+      echo "Postgres volume '$PGVOL' has inconsistent oc.pg.major/oc.pg.layout labels." >&2; return 1
+    fi
+  fi
+  disk_info=$(inspect_pg_volume_state) || return 1
+  mapfile -t disk_fields <<<"$disk_info"
+  (( ${#disk_fields[@]} == 3 )) || {
+    echo "Could not parse Postgres volume '$PGVOL' inspection result." >&2; return 1;
+  }
+  disk_layout=${disk_fields[0]} disk_major=${disk_fields[1]} disk_subdir=${disk_fields[2]}
+  if [[ $disk_layout == empty ]]; then
+    if [[ -n $vol_label_major && $vol_label_major != "$pg_major" ]]; then
+      print_pg_version_mismatch "$vol_label_major" "$pg_major"; return 1
+    fi
+    if [[ -n $vol_label_layout && $vol_label_layout != "$pg_layout" ]]; then
+      echo "Postgres volume '$PGVOL' layout '$vol_label_layout' does not match image layout '$pg_layout'." >&2; return 1
+    fi
+    return 0
+  fi
+  if [[ $disk_layout != legacy-data && $disk_layout != versioned-root ]] || [[ ! $disk_major =~ ^[1-9][0-9]*$ ]]; then
+    echo "Could not verify Postgres volume '$PGVOL' on-disk layout." >&2; return 1
+  fi
+  if [[ -n $vol_label_major && $vol_label_major != "$disk_major" ]]; then
+    echo "Postgres volume '$PGVOL' label oc.pg.major='$vol_label_major' disagrees with on-disk PG_VERSION '$disk_major'." >&2; return 1
+  fi
+  if [[ -n $vol_label_layout && $vol_label_layout != "$disk_layout" ]]; then
+    echo "Postgres volume '$PGVOL' label oc.pg.layout='$vol_label_layout' disagrees with on-disk layout '$disk_layout'." >&2; return 1
+  fi
+  if [[ $disk_major != "$pg_major" ]]; then
+    print_pg_version_mismatch "$disk_major" "$pg_major"; return 1
+  fi
+  if [[ $disk_layout != "$pg_layout" ]]; then
+    echo "Postgres volume '$PGVOL' on-disk layout '$disk_layout' does not match image layout '$pg_layout'." >&2; return 1
+  fi
+  if [[ $disk_layout == versioned-root && $disk_subdir != "$pg_subdir" ]]; then
+    echo "Postgres volume '$PGVOL' cluster directory '$disk_major/$disk_subdir' does not match image PGDATA leaf '$pg_major/$pg_subdir'." >&2; return 1
+  fi
+}
+PG_PREFLIGHT_KEY="" PG_PREFLIGHT_INIT_DIR="" PG_PREFLIGHT_INIT_HASH="" PG_PREFLIGHT_SIG=""
+PG_PREFLIGHT_IMAGE_ID="" PG_PREFLIGHT_LAYOUT="" PG_PREFLIGHT_MAJOR="" PG_PREFLIGHT_MOUNT="" PG_PREFLIGHT_SUBDIR=""
+PG_PREFLIGHT_VOL_RC=""
+preflight_postgres_compat() {
+  local init init_dir init_hash sig pg_img_raw volume_rc=0 key
+  local -a init_fields=() pg_img_fields=()
+  key="$PG_IMAGE|$PGVOL|$PG_INIT|$PG_USER|$PG_DB"
+  if [[ -n ${PG_PREFLIGHT_KEY:-} && $PG_PREFLIGHT_KEY == "$key" ]]; then
+    return 0
+  fi
   init=$(host_input postgres-init "$PG_INIT") || die "could not inspect the host Postgres init directory"
   mapfile -t init_fields <<<"$init"
+  init_dir=${init_fields[0]:-}
   init_hash=${init_fields[1]:-}
-  [[ ${init_fields[0]:-} == /* && ${#init_fields[@]} -le 2 && $init_hash =~ ^([0-9a-f]{16})?$ ]] \
+  [[ $init_dir == /* && ${#init_fields[@]} -le 2 && $init_hash =~ ^([0-9a-f]{16})?$ ]] \
     || die "invalid host Postgres init metadata"
-  if [[ -n $init_hash ]]; then
-    pgargs+=(-v "${init_fields[0]}:/docker-entrypoint-initdb.d:ro,Z")
-  fi
   # Postgres only reads user/password/db/init scripts when the data volume is first created, so the
   # volume remembers the settings it was created with; a mismatch is refused instead of silently ignored.
   sig=k1:$(pg_sig "$init_hash")
+  ensure_seccomp || return 1
+  pg_img_raw=$(resolve_pg_image_layout) || return 1
+  mapfile -t pg_img_fields <<<"$pg_img_raw"
+  (( ${#pg_img_fields[@]} == 5 )) || {
+    echo "Could not resolve Postgres image '$PG_IMAGE' layout." >&2; return 1;
+  }
   pm volume exists -- "$PGVOL" >/dev/null 2>&1 || volume_rc=$?
   (( volume_rc == 0 || volume_rc == 1 )) || {
     echo "Could not determine whether Postgres volume '$PGVOL' exists." >&2; return 1;
   }
   if (( volume_rc == 0 )); then
-    vsig=$(pm volume inspect "$PGVOL" --format '{{index .Labels "oc.pgcfg"}}' 2>/dev/null) || {
-      echo "Could not verify Postgres volume '$PGVOL' settings." >&2; return 1;
-    }
-    # volumes made by earlier versions carry an unkeyed hash: still accepted, with a notice
-    legacy=$(printf '%s|%s|%s|%s' "$PG_USER" "$PG_PASSWORD" "$PG_DB" "$init_hash" | sha256sum | cut -c1-16)
-    if [[ $vsig == "$legacy" ]]; then
-      echo "note: volume '$PGVOL' (made by an older oc-sandbox) is labelled with an unkeyed hash of the" >&2
-      echo "      Postgres settings; recreate it when convenient: ${0##*/} -i $ILABEL -d && podman volume rm $PGVOL" >&2
-    elif [[ $vsig != "$sig" ]]; then
-      if [[ -z $vsig ]]; then
-        echo "Volume '$PGVOL' has no recorded Postgres settings (created by an older version)." >&2
-      else
-        echo "Postgres settings changed since volume '$PGVOL' was created (user/password/database/init scripts)," >&2
-        echo "or $STATE/pg-sig.key was deleted." >&2
-      fi
-      echo "Postgres ignores those settings on an existing volume. To apply them, discard the data first:" >&2
-      # always '-i NAME' (also '-i default'): a bare -d would remove every instance and the bridge
-      echo "    ${0##*/} -i $ILABEL -d && podman volume rm $PGVOL     # then rerun with -p" >&2
-      exit 1
-    fi
+    verify_pg_volume_compat "$sig" "$init_hash" "${pg_img_fields[1]}" "${pg_img_fields[2]}" "${pg_img_fields[4]}" || return 1
+  fi
+  PG_PREFLIGHT_INIT_DIR=$init_dir PG_PREFLIGHT_INIT_HASH=$init_hash PG_PREFLIGHT_SIG=$sig
+  PG_PREFLIGHT_IMAGE_ID=${pg_img_fields[0]} PG_PREFLIGHT_LAYOUT=${pg_img_fields[1]}
+  PG_PREFLIGHT_MAJOR=${pg_img_fields[2]} PG_PREFLIGHT_MOUNT=${pg_img_fields[3]}
+  PG_PREFLIGHT_SUBDIR=${pg_img_fields[4]} PG_PREFLIGHT_VOL_RC=$volume_rc
+  PG_PREFLIGHT_KEY=$key
+}
+ensure_postgres() {
+  local pg_metadata pg_state pg_cfg want_cfg sig init_dir init_hash ok=0 p volume_rc=0
+  local pg_image_id pg_layout pg_major pg_mount
+  local pgargs=()
+  local pod_target=${fresh_pod_target:-${POD:-}}
+  if [[ -n ${fresh_pod_target:-} ]]; then
+    pgargs+=("${fresh_sidecar_labels[@]}" --label oc.role=postgres)
+  fi
+  local -a required_secrets=("$PGHBASECRET" "$PGPASSSECRET")
+  preflight_postgres_compat || return 1
+  init_dir=$PG_PREFLIGHT_INIT_DIR init_hash=$PG_PREFLIGHT_INIT_HASH sig=$PG_PREFLIGHT_SIG
+  pg_image_id=$PG_PREFLIGHT_IMAGE_ID pg_layout=$PG_PREFLIGHT_LAYOUT
+  pg_major=$PG_PREFLIGHT_MAJOR pg_mount=$PG_PREFLIGHT_MOUNT
+  volume_rc=$PG_PREFLIGHT_VOL_RC
+  if [[ -n $init_hash ]]; then
+    pgargs+=(-v "${init_dir}:/docker-entrypoint-initdb.d:ro,Z")
   fi
 
   ensure_seccomp || return 1
-  want_cfg="v3:scram:$sig:$PG_IMAGE:$HARDENING"
+  want_cfg="v4:scram:$sig:$PG_IMAGE:$pg_major:$pg_mount:$HARDENING"
   pg_metadata=$(postgres_container_metadata) || return 1
   pg_state=${pg_metadata%%:*} pg_cfg=${pg_metadata#*:}
   # A fresh server needs all three secrets. A matching running server only refreshes auth files.
   if [[ $pg_state != running || $pg_cfg != "$want_cfg" ]]; then required_secrets+=("$PGSECRET"); fi
   preflight_pg_secrets "${required_secrets[@]}" || return 1
   if (( volume_rc == 1 )); then
-    pm volume create --label oc.sandbox=1 --label "oc.instance=$ILABEL" --label "oc.pgcfg=$sig" "$PGVOL" >/dev/null || return 1
+    pm volume create --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
+      --label "oc.pgcfg=$sig" --label "oc.pg.major=$pg_major" --label "oc.pg.layout=$pg_layout" \
+      -- "$PGVOL" >/dev/null || return 1
   fi
   if [[ $pg_state != none && $pg_cfg != "$want_cfg" ]]; then
     log "Postgres container settings changed; recreating it (data volume $PGVOL is kept)"
@@ -3769,14 +4124,14 @@ ensure_postgres() {
         --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID \
         --cap-add=FOWNER --cap-add=DAC_OVERRIDE \
         --pids-limit=256 --memory=2g --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
-        -v "$PGVOL":/var/lib/postgresql/data:Z "${pgargs[@]}" \
+        -v "$PGVOL":"$pg_mount":Z "${pgargs[@]}" \
         --secret "$PGSECRET",type=mount,target=/run/secrets/postgres-password \
         --secret "$PGHBASECRET",type=mount,target=/run/secrets/oc-pg-hba,mode=0444 \
         --secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 \
         -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres-password \
         -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
         -e POSTGRES_USER="$PG_USER" -e POSTGRES_DB="$PG_DB" \
-        --entrypoint docker-entrypoint.sh "$PG_IMAGE" postgres \
+        --entrypoint docker-entrypoint.sh "$pg_image_id" postgres \
         -c listen_addresses=127.0.0.1 -c hba_file=/run/secrets/oc-pg-hba \
         -c password_encryption=scram-sha-256 >/dev/null || return 1 ;;
   esac
@@ -3869,10 +4224,11 @@ dind_attachable() {  # 0: a sidecar started under the current profile and core l
 # versioned label is set only on containers created with the enforced SCRAM HBA.
 if (( PG )); then
   pg_metadata=$(postgres_container_metadata) || exit 1
-  if [[ $pg_metadata == running:* && $pg_metadata != running:v3:scram:* ]]; then
+  if [[ $pg_metadata == running:* && $pg_metadata != running:v4:scram:* && $pg_metadata != running:v3:scram:* ]]; then
     log "Stopping legacy Postgres before enabling authenticated host access"
     pm stop -t 5 "$PGC" >/dev/null || die "could not stop legacy Postgres; refusing to publish ports"
   fi
+  preflight_postgres_compat || exit 1
 fi
 
 # ---- pod ------------------------------------------------------------------------------------------
@@ -3964,6 +4320,12 @@ if [[ -n $recreate ]]; then
     esac
   fi
   if (( PG )); then
+    preflight_postgres_compat || {
+      oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+        "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+      release_addr_lock
+      die "refusing to recreate pod '$POD' with incompatible Postgres image or volume"
+    }
     preflight_pg_secrets "$PGHBASECRET" "$PGPASSSECRET" "$PGSECRET" || {
       oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
         "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true

@@ -25,6 +25,21 @@ check() {  # description, command... ; a leading '!' negates
   if (( r == neg )); then ok "$d"; else bad "$d"; fi
 }
 fn()   { local requested_function=$1; sed -n "/^$requested_function() {/,/^}/p" "$SCRIPT"; }  # extract one function
+pyvar() { local name=$1; sed -n "/^$name='/,/'$/p" "$SCRIPT"; }  # extract one embedded Python block
+pg_layout_functions() {
+  printf 'host_python() { /usr/bin/python3 -IB "$@"; }\n'
+  grep '^RESERVED_NAMES=' "$SCRIPT"
+  fn valid_instance
+  pyvar PG_IMAGE_LAYOUT_PY
+  pyvar PG_VOL_LABELS_PY
+  pyvar PG_VOL_SELINUX_PY
+  pyvar PG_VOL_INSPECT_PY
+  fn resolve_pg_image_layout
+  fn inspect_pg_volume_state
+  fn print_pg_version_mismatch
+  fn verify_pg_volume_compat
+  fn preflight_postgres_compat
+}
 host_input_functions() {
   fn in_sb
   fn trusted_path
@@ -674,7 +689,7 @@ check "HOST_DISPATCH is the installed distrobox dispatcher" \
 echo "postgres.env parsing"
 cat > "$T/pg.env" <<EOF
 # comment line
-OC_PG_IMAGE=docker.io/library/postgres:17   # inline comment
+OC_PG_IMAGE=docker.io/library/postgres:19   # inline comment
 export OC_PG_USER = app_owner
 OC_PG_PASSWORD='p@ss \$(touch $T/pwned1) \`touch $T/pwned2\` ; | & " #x'   # comment after quotes
 OC_PG_DB=app#dev
@@ -697,7 +712,7 @@ bash -c 'printf "%s" "\${OC_PG_PASSWORD:-}"' > $T/child.pw
 EOF
 env -i HOME="$HOME" PATH="$PATH" bash "$T/parse.sh" > "$T/parsed" 2>&1
 mapfile -t got < "$T/parsed"
-check "inline comment stripped"            [ "${got[0]:-}" = docker.io/library/postgres:17 ]
+check "inline comment stripped"            [ "${got[0]:-}" = docker.io/library/postgres:19 ]
 check "export prefix and spaces around ="  [ "${got[1]:-}" = app_owner ]
 check "quoted value kept literally"        [ "${got[2]:-}" = "p@ss \$(touch $T/pwned1) \`touch $T/pwned2\` ; | & \" #x" ]
 check "unquoted # without space kept"      [ "${got[3]:-}" = 'app#dev' ]
@@ -751,10 +766,12 @@ ln -s "$T/pg.env" "$T/pg-init/01.sql"
 cat > "$T/check-init-tree.sh" <<EOF
 set -euo pipefail
 $(host_input_functions)
+$(fn preflight_postgres_compat)
 $(fn ensure_postgres)
 ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 PG_INIT=$T/pg-init
 PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PGSECRET=oc-pg-password
+PG_IMAGE=img PGVOL=oc-pg PG_USER=app PG_DB=db
 die() { echo "\$*"; exit 2; }
 pg_sig() { :; }
 pm() { echo unexpected-podman-call; exit 4; }
@@ -775,6 +792,7 @@ cat > "$T/pg.sh" <<EOF
 set -euo pipefail
 $(host_input_functions)
 $(pg_secret_functions)
+$(pg_layout_functions)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
 ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
@@ -785,6 +803,13 @@ pm_pod() { pm "\$@"; }
 pm() {
   printf '%s\0' "\$@" >> $T/argv.log; printf '\n' >> $T/argv.log
   case "\$1 \${2:-}" in
+    "image exists") return 0 ;;
+    "image inspect")
+      if [[ \$* == *'{{.Id}}'* ]]; then
+        printf '%s\n' "2222222222222222222222222222222222222222222222222222222222222222"
+      else
+        printf '%s\n' '{"Env":["PG_MAJOR=19","PGDATA=/var/lib/postgresql/19/docker"],"Volumes":{"/var/lib/postgresql":{}}}'
+      fi ;;
     "secret ls"|"secret inspect")
       if [[ \${FAKE_ASSERT_METADATA_STDIN:-0} == 1 ]] && { IFS= read -r unexpected || [[ -n \$unexpected ]]; }; then
         echo 'metadata received fixture input' >&2
@@ -799,7 +824,13 @@ pm() {
       [[ -n \${FAKE_VOLUME_LABEL:-} ]] || return 1 ;;
     "volume inspect")
       [[ -z \${FAKE_VOLUME_INSPECT_FAIL:-} ]] || return 125
-      printf '%s\n' "\${FAKE_VOLUME_LABEL:-}" ;;
+      if [[ \$* == *Mountpoint* ]]; then
+        printf '%s\n' "/nonexistent/vol"
+      else
+        printf '{"oc.pgcfg":"%s","oc.pg.major":"19","oc.pg.layout":"versioned-root"}\n' "\${FAKE_VOLUME_LABEL:-}"
+      fi ;;
+    "run --rm")
+      printf '%s\n' "versioned-root" "19" "docker" ;;
     "container exists")
       [[ -z \${FAKE_PG_EXISTS_RC:-} ]] || return "\$FAKE_PG_EXISTS_RC"
       [[ -n \${FAKE_PG_LABEL:-} ]] || return 1 ;;
@@ -815,7 +846,7 @@ pm() {
   return 0
 }
 STATE=$T/state POD=oc PGC=oc-postgres PGVOL=oc-pg PGSECRET=oc-pg-password PG_INIT=$T/none INST= ILABEL=default
-PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PORTS=()
+PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PORTS=() AGENT_IMG=oc-agent LEVEL=s0:c7,c9
 PG_IMAGE=img PG_USER=app PG_DB=db PG_PASSWORD='$PW'
 ensure_postgres
 EOF
@@ -856,12 +887,12 @@ check 'existing owned Postgres secret is replaced with labels' \
 pg_fixture_sig=k1:$({ cat "$T/state/pg-sig.key"; printf '|app|%s|db|' "$PW"; } | sha256sum | cut -c1-16)
 for pg_secret in oc-pg-hba oc-pg-passfile oc-pg-password; do
   : > "$T/argv.log"
-  FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:previous-image" \
+  FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v4:scram:$pg_fixture_sig:previous-image:19:/var/lib/postgresql:seccomp-stub-core0" \
     FAKE_SECRET_LIST="$pg_fixture_id \"$pg_secret\"" FAKE_SECRET_INSPECT="$pg_fixture_id \"$pg_secret\" 0 \"\"" \
     bash "$T/pg.sh" > "$T/pg.out" 2>&1; rc=$?
   check "Postgres image change refuses unverified $pg_secret" test "$rc" -ne 0
   check "unverified $pg_secret preserves the running server and every secret" \
-    ! grep -qE '^(rm |stop |run |secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
+    ! grep -qE '^(rm |stop |run -d |secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
 done
 : > "$T/argv.log"
 FAKE_SECRET_LIST="$pg_fixture_id \"oc-pg-password\"" FAKE_SECRET_INSPECT="$pg_fixture_id \"oc-pg-password\" 0 \"\"" \
@@ -870,32 +901,32 @@ check 'unverified password on first start fails before creating the data volume 
   ! grep -qE '^(secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
 check 'unverified password on first start prevents setup' test "$rc" -ne 0
 : > "$T/argv.log"
-FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:seccomp-stub-core0" \
+FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v4:scram:$pg_fixture_sig:img:19:/var/lib/postgresql:seccomp-stub-core0" \
   FAKE_SECRET_LIST="$pg_fixture_id \"oc-pg-password\"" FAKE_SECRET_INSPECT="$pg_fixture_id \"oc-pg-password\" 0 \"\"" \
   bash "$T/pg.sh" > "$T/pg.out" 2>&1; rc=$?
 check 'a matching running Postgres does not preflight its unused bootstrap password' test "$rc" -eq 0
 check 'a matching running Postgres keeps its unused bootstrap password and container' \
-  ! grep -qE '^(rm |stop |run |secret create .* oc-pg-password )' <(tr '\000' ' ' < "$T/argv.log")
+  ! grep -qE '^(rm |stop |run -d |secret create .* oc-pg-password )' <(tr '\000' ' ' < "$T/argv.log")
 # A server started before this profile and core limit, or under another profile, is not reused.
 for pg_hardening in h1 seccomp-ffffffffffffffffffffffffffffffff-core0; do
   : > "$T/argv.log"
-  FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:$pg_hardening" \
+  FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v4:scram:$pg_fixture_sig:img:19:/var/lib/postgresql:$pg_hardening" \
     bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
   check "Postgres under another profile ($pg_hardening) is set up again" test "$rc" -eq 0
   check "Postgres under another profile ($pg_hardening) is removed" \
     grep -qx 'rm -f oc-postgres ' <(tr '\000' ' ' < "$T/argv.log")
   check "Postgres under another profile ($pg_hardening) restarts with the current label" \
-    grep -qF "run -d --name oc-postgres --pod oc --label oc.pg=v3:scram:$pg_fixture_sig:img:seccomp-stub-core0 " \
+    grep -qF "run -d --name oc-postgres --pod oc --label oc.pg=v4:scram:$pg_fixture_sig:img:19:/var/lib/postgresql:seccomp-stub-core0 " \
     <(tr '\000' ' ' < "$T/argv.log")
 done
 
 for fault in FAKE_PG_INSPECT_FAIL=1 FAKE_PG_EXISTS_RC=125 FAKE_VOLUME_EXISTS_RC=125 FAKE_VOLUME_INSPECT_FAIL=1; do
   : > "$T/argv.log"
-  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v3:scram:$pg_fixture_sig:img:seccomp-stub-core0" \
+  env "$fault" FAKE_VOLUME_LABEL="$pg_fixture_sig" FAKE_PG_LABEL="v4:scram:$pg_fixture_sig:img:19:/var/lib/postgresql:seccomp-stub-core0" \
     bash "$T/pg.sh" </dev/null > "$T/pg.out" 2>&1; rc=$?
   check "uncertain Postgres state ($fault) refuses setup" test "$rc" -ne 0
   check "uncertain Postgres state ($fault) leaves the running server and storage intact" \
-    ! grep -qE '^(rm |stop |run |secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
+    ! grep -qE '^(rm |stop |run -d |secret create |volume create )' <(tr '\000' ' ' < "$T/argv.log")
   if [[ $fault == FAKE_VOLUME_INSPECT_FAIL=1 ]]; then
     check 'failed Postgres volume inspection reports a metadata error' \
       grep -Fqx "Could not verify Postgres volume 'oc-pg' settings." "$T/pg.out"
@@ -909,6 +940,7 @@ pgmsg() {  # volume-label [init-directory] -> stderr of ensure_postgres with an 
 set -euo pipefail
 $(host_input_functions)
 $(pg_secret_functions)
+$(pg_layout_functions)
 $(fn postgres_container_metadata)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
 ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
@@ -917,14 +949,27 @@ log() { :; }; sleep() { :; }
 pm_pod() { pm "\$@"; }
 pm() {
   case "\$1 \${2:-}" in
+    "image exists") return 0 ;;
+    "image inspect")
+      if [[ \$* == *'{{.Id}}'* ]]; then
+        echo "2222222222222222222222222222222222222222222222222222222222222222"
+      else
+        echo '{"Env":["PG_MAJOR=19","PGDATA=/var/lib/postgresql/19/docker"],"Volumes":{"/var/lib/postgresql":{}}}'
+      fi ;;
     "volume exists") return 0 ;;
-    "volume inspect") echo '$1' ;;
+    "volume inspect")
+      if [[ \$* == *Mountpoint* ]]; then
+        echo "/nonexistent/vol"
+      else
+        printf '{"oc.pgcfg":"%s"}\n' '$1'
+      fi ;;
+    "run --rm") printf '%s\n' "versioned-root" "19" "docker" ;;
     "container exists"|"container inspect") return 1 ;;
   esac
   return 0
 }
 STATE=$T/state POD=oc PGC=oc-postgres PGVOL=oc-pg PGSECRET=oc-pg-password PG_INIT=$(printf '%q' "${2:-$T/none}") INST= ILABEL=default
-PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PORTS=()
+PGHBASECRET=oc-pg-hba PGPASSSECRET=oc-pg-passfile PORTS=() AGENT_IMG=oc-agent LEVEL=s0:c7,c9
 PG_IMAGE=img PG_USER=app PG_DB=db PG_PASSWORD=pw
 ensure_postgres
 EOF

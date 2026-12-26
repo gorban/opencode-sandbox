@@ -8,6 +8,7 @@ trap 'rm -rf "$T"' EXIT
 pass=0 fail=0
 check() { local label=$1; shift; if "$@"; then echo "  ok    $label"; ((pass+=1)); else echo "  FAIL  $label"; ((fail+=1)); fi; }
 fn() { local requested_function=$1; sed -n "/^$requested_function() {/,/^}/p" "$SCRIPT"; }
+pyvar() { local name=$1; sed -n "/^$name='/,/'$/p" "$SCRIPT"; }
 cat >"$T/parse.sh" <<EOF2
 set -u -o pipefail
 H=(); PG=\$1; shift; PORT_ARGS=("\$@"); PORTS=(); PORTS_SET=0
@@ -111,9 +112,13 @@ check 'unverified server cannot inherit published 5432' bash -c '[[ $1 -ne 0 ]] 
 cat >"$T/pg.sh" <<EOF2
 set -u -o pipefail
 STATE=$T/state POD=oc PGC=oc-postgres PGVOL=oc-pg PGSECRET=oc-pg-password
-PGPASSSECRET=oc-pg-passfile PGHBASECRET=oc-pg-hba PG_INIT=$T/no-init INST= ILABEL=default
-PG_IMAGE=img PG_USER=app PG_DB=db PG_PASSWORD='p:a\\b' PORTS=(15432:5432)
+PGPASSSECRET=oc-pg-passfile PGHBASECRET=oc-pg-hba PG_INIT=$T/no-init INST= ILABEL=\${FAKE_ILABEL:-default}
+PG_IMAGE=\${FAKE_PG_IMAGE:-img} PG_USER=\${FAKE_PG_USER:-app} PG_DB=\${FAKE_PG_DB:-db} PG_PASSWORD='p:a\\b' PORTS=(15432:5432)
+AGENT_IMG=oc-agent LEVEL=s0:c7,c9
 SB=$T/sandbox H=()
+$(grep '^RESERVED_NAMES=' "$SCRIPT")
+$(fn valid_instance)
+host_python() { /usr/bin/python3 -IB "\$@"; }
 $(fn in_sb); $(fn trusted_path); $(fn host_input); $(fn inspect_pg_init)
 $(fn secret_name_inventory)
 $(fn secret_ownership)
@@ -121,6 +126,15 @@ $(fn pg_secret_replace_flag)
 $(fn preflight_pg_secrets)
 $(fn create_pg_secret)
 $(fn postgres_container_metadata)
+$(pyvar PG_IMAGE_LAYOUT_PY)
+$(pyvar PG_VOL_LABELS_PY)
+$(pyvar PG_VOL_SELINUX_PY)
+$(pyvar PG_VOL_INSPECT_PY)
+$(fn resolve_pg_image_layout)
+$(fn inspect_pg_volume_state)
+$(fn print_pg_version_mismatch)
+$(fn verify_pg_volume_compat)
+$(fn preflight_postgres_compat)
 $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(fn ensure_postgres)
 ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 cstate() { printf '%s\\n' "\${FAKE_STATE:-none}"; }
@@ -132,8 +146,31 @@ pm_pod() {
 pm() {
   printf '%s\\0' "\$@" >>"$T/argv"; printf '\\n' >>"$T/argv"
   case "\$1 \${2:-}" in
-    'volume exists') return 1 ;;
-    'container exists'|'container inspect') return 1 ;;
+    'image exists') return "\${FAKE_IMAGE_EXISTS_RC:-0}" ;;
+    'pull --') return "\${FAKE_PULL_RC:-0}" ;;
+    'image inspect')
+      if [[ \$* == *'{{.Id}}'* ]]; then
+        printf '%s\\n' "\${FAKE_IMAGE_ID:-1111111111111111111111111111111111111111111111111111111111111111}"
+      else
+        local default_cfg='{"Env":["PG_MAJOR=19","PGDATA=/var/lib/postgresql/19/docker"],"Volumes":{"/var/lib/postgresql":{}}}'
+        printf '%s\\n' "\${FAKE_IMAGE_CONFIG:-\$default_cfg}"
+      fi ;;
+    'volume exists') return "\${FAKE_VOLUME_EXISTS_RC:-1}" ;;
+    'volume inspect')
+      if [[ \$* == *Mountpoint* ]]; then
+        printf '%s\\n' "\${FAKE_VOLUME_MOUNTPOINT:-/nonexistent/vol}"
+      else
+        local default_labels='{}'
+        printf '%s\\n' "\${FAKE_VOLUME_LABELS_JSON:-\$default_labels}"
+      fi ;;
+    'run --rm')
+      [[ \${FAIL_INSPECTOR:-0} != 1 ]] || return 2
+      printf '%s\\n' "\${FAKE_DISK_LAYOUT:-versioned-root}" "\${FAKE_DISK_MAJOR:-19}" "\${FAKE_DISK_SUBDIR:-docker}" ;;
+    'container exists')
+      [[ -n \${FAKE_PG_METADATA:-} ]] || return 1 ;;
+    'container inspect')
+      [[ -n \${FAKE_PG_METADATA:-} ]] || return 1
+      printf '%s\\n' "\$FAKE_PG_METADATA" ;;
     'secret create') while [[ \$# -gt 2 ]]; do shift; done; cat >"$T/secret.\$1" ;;
     'exec oc-postgres') [[ \${FAIL_AUTH:-0} == 1 && \$* == *' psql '* ]] && return 1 ;;
   esac
@@ -144,6 +181,13 @@ EOF2
 : >"$T/argv"
 bash "$T/pg.sh" >"$T/out" 2>&1; rc=$?
 check 'Postgres setup succeeds with stubbed authentication' test "$rc" -eq 0
+check 'new PG 19 volume records major and versioned-root layout labels' \
+  grep -qF 'volume create --label oc.sandbox=1 --label oc.instance=default --label oc.pgcfg=k1:' <(tr '\000' ' ' <"$T/argv")
+check 'new PG 19 volume carries oc.pg.major=19 and oc.pg.layout=versioned-root' \
+  bash -c 'tr "\000" " " <"$1" | grep -qF -- "--label oc.pg.major=19 --label oc.pg.layout=versioned-root"' _ "$T/argv"
+check 'PG 19 mounts volume at /var/lib/postgresql:Z' grep -qaF 'oc-pg:/var/lib/postgresql:Z' "$T/argv"
+check 'PG container runs pinned image ID rather than mutable tag' \
+  grep -qaF '1111111111111111111111111111111111111111111111111111111111111111' "$T/argv"
 check 'password not present in arguments or output' bash -c '! grep -qaF "p:a\\b" "$1" "$2"' _ "$T/argv" "$T/out"
 check 'HBA enforces SCRAM for IPv4 and IPv6 TCP' bash -c 'grep -qx "host all all 0.0.0.0/0 scram-sha-256" "$1" && grep -qx "host all all ::/0 scram-sha-256" "$1" && ! grep -q "^host .*trust" "$1"' _ "$T/secret.oc-pg-hba"
 check 'launch forces HBA at server start' grep -qaF 'hba_file=/run/secrets/oc-pg-hba' "$T/argv"
@@ -151,6 +195,89 @@ check 'launch forces SCRAM password encryption' grep -qaF 'password_encryption=s
 check 'private passfile is mounted mode 0600' grep -qaF 'oc-pgpass,mode=0600' "$T/argv"
 check 'pgpass escapes colons and backslashes' grep -qxF '127.0.0.1:5432:db:app:p\:a\\b' "$T/secret.oc-pg-passfile"
 check 'host connection URL has no password' grep -qxF '  Host: postgresql://app@127.0.0.1:15432/db' "$T/out"
+: >"$T/argv"
+FAKE_IMAGE_EXISTS_RC=1 bash "$T/pg.sh" >"$T/pull.out" 2>&1; rc=$?
+check 'absent local Postgres image is pulled before inspection' \
+  bash -c '[[ $1 -eq 0 ]] && tr "\000" " " <"$2" | grep -qF "pull -- img "' _ "$rc" "$T/argv"
+: >"$T/argv"
+FAKE_IMAGE_EXISTS_RC=125 bash "$T/pg.sh" >"$T/img-err.out" 2>&1; rc=$?
+check 'Podman image-exists error fails closed without pulling' \
+  bash -c '[[ $1 -ne 0 ]] && ! tr "\000" " " <"$2" | grep -qF "pull "' _ "$rc" "$T/argv"
+: >"$T/argv"
+PG17_CFG='{"Env":["PG_MAJOR=17","PGDATA=/var/lib/postgresql/data"],"Volumes":{"/var/lib/postgresql/data":{}}}'
+FAKE_PG_IMAGE=docker.io/library/postgres:17 FAKE_IMAGE_CONFIG="$PG17_CFG" bash "$T/pg.sh" >"$T/pg17.out" 2>&1; rc=$?
+check 'PG 17 new volume mounts /var/lib/postgresql/data:Z and labels legacy-data' \
+  bash -c '[[ $1 -eq 0 ]] && grep -qaF "oc-pg:/var/lib/postgresql/data:Z" "$2" && tr "\000" " " <"$2" | grep -qF -- "--label oc.pg.major=17 --label oc.pg.layout=legacy-data"' _ "$rc" "$T/argv"
+pg_sig_cur=k1:$({ cat "$T/state/pg-sig.key"; printf '|app|%s|db|' 'p:a\b'; } | sha256sum | cut -c1-16)
+: >"$T/argv"
+FAKE_VOLUME_EXISTS_RC=0 FAKE_VOLUME_LABELS_JSON="{\"oc.pgcfg\":\"$pg_sig_cur\"}" \
+  FAKE_DISK_LAYOUT=legacy-data FAKE_DISK_MAJOR=17 FAKE_DISK_SUBDIR=- \
+  FAKE_PG_METADATA="running:v3:scram:$pg_sig_cur:docker.io/library/postgres:17:seccomp-stub-core0" \
+  FAKE_PG_IMAGE=docker.io/library/postgres:17 FAKE_IMAGE_CONFIG="$PG17_CFG" \
+  bash "$T/pg.sh" >"$T/pg17-upgrade.out" 2>&1; rc=$?
+check 'running v3 PG 17 container with unlabelled volume recreates once into v4 keeping volume' \
+  bash -c '[[ $1 -eq 0 ]] && tr "\000" " " <"$2" | grep -qF "rm -f oc-postgres " && tr "\000" " " <"$2" | grep -qF "oc.pg=v4:scram:$3:docker.io/library/postgres:17:17:/var/lib/postgresql/data:seccomp-stub-core0 " && ! tr "\000" " " <"$2" | grep -qF "volume create "' _ "$rc" "$T/argv" "$pg_sig_cur"
+check 'volume inspector runs read-only without label=disable or :Z' \
+  bash -c 'tr "\000" " " <"$1" | grep -qE "run --rm --network=none --read-only --user 0 .* --security-opt label=level:s0:c7,c9 .* -v oc-pg:/vol:ro " && ! tr "\000" " " <"$1" | grep -qF "label=disable" && ! tr "\000" " " <"$1" | grep -qF "oc-pg:/vol:ro,Z"' _ "$T/argv"
+: >"$T/argv"
+FAKE_VOLUME_EXISTS_RC=0 FAKE_VOLUME_LABELS_JSON="{\"oc.pgcfg\":\"$pg_sig_cur\"}" \
+  FAKE_DISK_LAYOUT=legacy-data FAKE_DISK_MAJOR=17 FAKE_DISK_SUBDIR=- \
+  FAKE_PG_METADATA="running:v4:scram:$pg_sig_cur:docker.io/library/postgres:17:17:/var/lib/postgresql/data:seccomp-stub-core0" \
+  FAKE_PG_IMAGE=docker.io/library/postgres:17 FAKE_IMAGE_CONFIG="$PG17_CFG" \
+  bash "$T/pg.sh" >"$T/pg17-reuse.out" 2>&1; rc=$?
+check 'matching running v4 PG 17 container is reused without recreation' \
+  bash -c '[[ $1 -eq 0 ]] && ! tr "\000" " " <"$2" | grep -qE "^(rm -f |run -d )"' _ "$rc" "$T/argv"
+: >"$T/argv"
+FAKE_VOLUME_EXISTS_RC=0 FAKE_VOLUME_LABELS_JSON="{\"oc.pgcfg\":\"$pg_sig_cur\"}" \
+  FAKE_DISK_LAYOUT=legacy-data FAKE_DISK_MAJOR=17 FAKE_DISK_SUBDIR=- \
+  FAKE_PG_METADATA="exited:v3:scram:$pg_sig_cur:docker.io/library/postgres:17:seccomp-stub-core0" \
+  FAKE_PG_IMAGE=docker.io/library/postgres:17 FAKE_IMAGE_CONFIG="$PG17_CFG" \
+  bash "$T/pg.sh" >"$T/pg17-stopped.out" 2>&1; rc=$?
+check 'stopped v3 PG 17 container recreates cleanly into v4 keeping volume' \
+  bash -c '[[ $1 -eq 0 ]] && tr "\000" " " <"$2" | grep -qF "oc.pg=v4:scram:$3:docker.io/library/postgres:17:17:/var/lib/postgresql/data:seccomp-stub-core0 "' _ "$rc" "$T/argv" "$pg_sig_cur"
+: >"$T/argv"
+FAKE_VOLUME_EXISTS_RC=0 FAKE_VOLUME_LABELS_JSON="{\"oc.pgcfg\":\"$pg_sig_cur\"}" \
+  FAKE_DISK_LAYOUT=legacy-data FAKE_DISK_MAJOR=17 FAKE_DISK_SUBDIR=- \
+  FAKE_PG_METADATA="running:v3:scram:$pg_sig_cur:docker.io/library/postgres:17:seccomp-stub-core0" \
+  FAKE_PG_IMAGE=docker.io/library/postgres:19 \
+  bash "$T/pg.sh" >"$T/mismatch.out" 2>&1; rc=$?
+check 'PG 19 refuses existing PG 17 volume before mutating container, secrets, or volume' \
+  bash -c '[[ $1 -ne 0 ]] && ! tr "\000" " " <"$2" | grep -qE "^(rm |stop |run -d |secret create |volume create )"' _ "$rc" "$T/argv"
+check 'mismatch refusal names volume, both versions, mode-0600 backup outside sandbox, and keeps old volume by default' \
+  bash -c 'grep -qF "oc-pg" "$1" && grep -qF "Postgres 17" "$1" && grep -qF "Postgres 19" "$1" && grep -qF "umask 077" "$1" && grep -qF "pg_dump --clean --if-exists" "$1" && grep -qF "psql -v ON_ERROR_STOP=1 -h /var/run/postgresql -U app -d db" "$1" && grep -qF "outside ~/opencode-sandbox" "$1" && grep -qF "keeping '\''oc-pg'\'' intact by default" "$1" && ! grep -qF "p:a\\b" "$1"' _ "$T/mismatch.out"
+: >"$T/argv"
+pg_sig_mydb=k1:$({ cat "$T/state/pg-sig.key"; printf '|app|%s|my db|' 'p:a\b'; } | sha256sum | cut -c1-16)
+FAKE_ILABEL=a23456789012345678901234 FAKE_PG_DB='my db' \
+  FAKE_VOLUME_EXISTS_RC=0 FAKE_VOLUME_LABELS_JSON="{\"oc.pgcfg\":\"$pg_sig_mydb\"}" \
+  FAKE_DISK_LAYOUT=legacy-data FAKE_DISK_MAJOR=17 FAKE_DISK_SUBDIR=- \
+  FAKE_PG_IMAGE=$'docker.io/library/postgres:19\tbad' \
+  bash "$T/pg.sh" >"$T/mismatch-long.out" 2>&1; rc=$?
+check '24-char instance name produces valid <=24-char target suggestion and quotes DB name' \
+  bash -c '[[ $1 -ne 0 ]] && grep -qE -- "-i [a-z0-9][a-z0-9-]{0,22}[a-z0-9] -p" "$2" && ! grep -qF "a23456789012345678901234-pg19" "$2" && grep -qF "a234567890123456789-pg19" "$2" && grep -qF "my\\ db" "$2" && grep -qF "docker.io/library/postgres:19?bad" "$2"' _ "$rc" "$T/mismatch-long.out"
+: >"$T/argv"
+FAKE_VOLUME_EXISTS_RC=0 FAKE_VOLUME_LABELS_JSON="{\"oc.pgcfg\":\"$pg_sig_cur\",\"oc.pg.major\":\"17\",\"oc.pg.layout\":\"legacy-data\"}" \
+  FAIL_INSPECTOR=1 \
+  FAKE_PG_METADATA="running:v3:scram:$pg_sig_cur:docker.io/library/postgres:17:seccomp-stub-core0" \
+  bash "$T/pg.sh" >"$T/inspect-fail.out" 2>&1; rc=$?
+check 'unreadable volume under SELinux confinement fails closed without mutation' \
+  bash -c '[[ $1 -ne 0 ]] && grep -qF "under SELinux confinement" "$2" && ! tr "\000" " " <"$3" | grep -qE "^(rm |stop |run -d |secret create )"' _ "$rc" "$T/inspect-fail.out" "$T/argv"
+: >"$T/argv"
+FAKE_VOLUME_EXISTS_RC=0 FAKE_VOLUME_LABELS_JSON="{\"oc.pgcfg\":\"$pg_sig_cur\",\"oc.pg.major\":\"19\",\"oc.pg.layout\":\"versioned-root\"}" \
+  FAKE_DISK_LAYOUT=versioned-root FAKE_DISK_MAJOR=19 FAKE_DISK_SUBDIR=custom \
+  bash "$T/pg.sh" >"$T/subdir-mismatch.out" 2>&1; rc=$?
+check 'versioned cluster subdir mismatch fails closed before mutation' \
+  bash -c '[[ $1 -ne 0 ]] && grep -qF "19/custom" "$2" && ! tr "\000" " " <"$3" | grep -qE "^(rm |stop |run -d |secret create )"' _ "$rc" "$T/subdir-mismatch.out" "$T/argv"
+: >"$T/argv"
+FAKE_VOLUME_EXISTS_RC=0 FAKE_VOLUME_LABELS_JSON="{\"oc.pgcfg\":\"$pg_sig_cur\",\"oc.pg.major\":\"19\",\"oc.pg.layout\":\"versioned-root\"}" \
+  FAKE_DISK_LAYOUT=legacy-data FAKE_DISK_MAJOR=17 FAKE_DISK_SUBDIR=- \
+  bash "$T/pg.sh" >"$T/label-disagree.out" 2>&1; rc=$?
+check 'volume label vs on-disk PG_VERSION disagreement fails closed' \
+  bash -c '[[ $1 -ne 0 ]] && grep -qF "disagrees with on-disk" "$2" && ! tr "\000" " " <"$3" | grep -qE "^(rm |stop |run -d |secret create )"' _ "$rc" "$T/label-disagree.out" "$T/argv"
+: >"$T/argv"
+FAKE_IMAGE_CONFIG='{"Env":["PG_MAJOR=19","PGDATA=/var/lib/postgresql/19/.."],"Volumes":{"/var/lib/postgresql":{}}}' \
+  bash "$T/pg.sh" >"$T/bad-img.out" 2>&1; rc=$?
+check 'unknown or traversal PGDATA layout fails closed before creating volume' \
+  bash -c '[[ $1 -ne 0 ]] && ! tr "\000" " " <"$2" | grep -qE "^(volume create |secret create |run -d )"' _ "$rc" "$T/argv"
 : >"$T/argv"
 FAIL_PG_RUN=1 bash "$T/pg.sh" >"$T/run-fail.out" 2>&1; rc=$?
 check 'failed Postgres container launch returns immediately without polling readiness' bash -c '[[ $1 -ne 0 ]] && ! grep -qa "pg_isready" "$2"' _ "$rc" "$T/argv"
@@ -182,16 +309,28 @@ pm() {
   case "\$1 \${2:-}" in
     'container inspect')
       [[ \${GUARD_INSPECT_FAIL:-0} == 0 ]] || return 125
-      if [[ \$4 == *State.Status* ]]; then echo running:v2:legacy; else echo v2:legacy; fi ;;
+      local fake_meta=\${GUARD_META:-v2:legacy}
+      if [[ \$4 == *State.Status* ]]; then echo "running:\$fake_meta"; else echo "\$fake_meta"; fi ;;
     'stop -t') return "\${STOP_FAIL:-0}" ;;
   esac
 }
 log() { :; }; die() { echo "\$*" >&2; exit 2; }
+preflight_postgres_compat() { printf 'preflight_postgres_compat\\n' >>"$T/guard.log"; return "\${GUARD_COMPAT_FAIL:-0}"; }
 $(cat "$T/guard.block")
 printf 'after guard\\n'
 EOF2
 : >"$T/guard.log"; bash "$T/guard.sh" >"$T/guard.out" 2>&1
 check 'legacy running Postgres is stopped before pod handling' grep -q '^stop -t 5 oc-postgres' "$T/guard.log"
+for managed_meta in 'v3:scram:k1:abc:img:seccomp-stub-core0' 'v4:scram:k1:abc:img:19:/var/lib/postgresql:seccomp-stub-core0'; do
+  : >"$T/guard.log"
+  GUARD_META="$managed_meta" bash "$T/guard.sh" >"$T/guard-managed.out" 2>&1; rc=$?
+  check "managed SCRAM Postgres ($managed_meta) is not stopped prematurely before version checks" \
+    bash -c '[[ $1 -eq 0 ]] && ! grep -q "^stop " "$2" && grep -q "^preflight_postgres_compat$" "$2" && grep -q "after guard" "$3"' _ "$rc" "$T/guard.log" "$T/guard-managed.out"
+done
+: >"$T/guard.log"
+GUARD_META='v3:scram:k1:abc:img:seccomp-stub-core0' GUARD_COMPAT_FAIL=1 bash "$T/guard.sh" >"$T/guard-compat-fail.out" 2>&1; rc=$?
+check 'failed Postgres compatibility preflight stops before pod handling without stopping server' \
+  bash -c '[[ $1 -ne 0 ]] && ! grep -q "^stop " "$2" && ! grep -q "after guard" "$3"' _ "$rc" "$T/guard.log" "$T/guard-compat-fail.out"
 STOP_FAIL=1 bash "$T/guard.sh" >"$T/guard-fail.out" 2>&1; rc=$?
 check 'failed legacy stop prevents pod handling' bash -c '[[ $1 -ne 0 ]] && ! grep -q "after guard" "$2"' _ "$rc" "$T/guard-fail.out"
 : >"$T/guard.log"
@@ -212,6 +351,7 @@ $(fn secret_name_inventory)
 $(fn secret_ownership)
 $(fn pg_secret_replace_flag)
 $(fn preflight_pg_secrets)
+preflight_postgres_compat() { printf 'preflight_postgres_compat\\n' >>"$T/recreate.log"; return "\${FAKE_PG_COMPAT_FAIL:-0}"; }
 cstate() { if [[ \$1 == oc-postgres ]]; then printf '%s\\n' "\${FAKE_PG_STATE:-none}"; else echo none; fi; }
 any_relay_running() { return 1; }
 load_pg_config() { :; }
@@ -242,6 +382,11 @@ for requested_postgres in 1 0; do
   check "pod recreation with Postgres preserves the pod on preflight failure (explicit -p: $requested_postgres)" \
     bash -c '[[ $1 -ne 0 ]] && grep -q "without verified Postgres secrets" "$2" && ! grep -q "^pod rm " "$3"' \
     _ "$rc" "$T/recreate.out" "$T/recreate.log"
+  : >"$T/recreate.log"
+  FAKE_PG_STATE=running FAKE_PG_COMPAT_FAIL=1 bash "$T/recreate.sh" "$requested_postgres" >"$T/recreate-compat.out" 2>&1; rc=$?
+  check "pod recreation preserves running PG 17 pod and releases lock on version mismatch (explicit -p: $requested_postgres)" \
+    bash -c '[[ $1 -ne 0 ]] && grep -q "incompatible Postgres image or volume" "$2" && ! grep -q "^pod rm " "$3" && grep -q "^oc_net_run abort-addr$" "$3" && grep -q "^release_addr_lock$" "$3"' \
+    _ "$rc" "$T/recreate-compat.out" "$T/recreate.log"
 done
 : >"$T/recreate.log"
 FAKE_PG_EXISTS_FAIL=1 bash "$T/recreate.sh" 0 >"$T/recreate.out" 2>&1; rc=$?
@@ -265,7 +410,7 @@ cstate() { echo "\${FAKE_PG_STATE:-running}"; }
 pm() {
   printf '%s\\n' "\$*" >>"$T/agent-pm.log"
   case "\$1 \${2:-}" in
-    'container inspect') printf '%s\\n' "\${FAKE_PG_CFG:-v3:scram:k1:abc:img:seccomp-stub-core0}" ;;
+    'container inspect') printf '%s\\n' "\${FAKE_PG_CFG:-v4:scram:k1:abc:img:19:/var/lib/postgresql:seccomp-stub-core0}" ;;
     'exec oc-postgres') [[ \${FAIL_MOUNTED:-0} != 1 ]] || return 1; printf '%s  /run/secrets/oc-pgpass\\n' "\${MOUNT_HASH:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" ;;
     'run --rm') [[ \${FAIL_SECRET:-0} != 1 ]] || return 1; printf '%s  /run/secrets/oc-pgpass\\n' "\${SECRET_HASH:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" ;;
   esac
@@ -282,8 +427,10 @@ FAKE_PG_STATE=none bash "$T/agent.sh" 0 >"$T/agent-none.out" 2>&1; rc=$?
 check 'no existing Postgres launches without passfile' bash -c '[[ $1 -eq 0 ]] && ! grep -q PGPASSFILE "$2"' _ "$rc" "$T/agent-none.out"
 FAKE_PG_CFG=v2:legacy bash "$T/agent.sh" 0 >"$T/agent-legacy.out" 2>&1; rc=$?
 check 'plain relaunch refuses legacy Postgres' bash -c '[[ $1 -ne 0 ]] && grep -q "not a managed SCRAM" "$2"' _ "$rc" "$T/agent-legacy.out"
+FAKE_PG_CFG=v3:scram:k1:abc:img:seccomp-stub-core0 bash "$T/agent.sh" 0 >"$T/agent-v3.out" 2>&1; rc=$?
+check 'plain relaunch asks to rerun -p for older v3 layout label' bash -c '[[ $1 -ne 0 ]] && grep -q "rerun with -p" "$2"' _ "$rc" "$T/agent-v3.out"
 for pg_hardening in h1 seccomp-ffffffffffffffffffffffffffffffff-core0; do
-  FAKE_PG_CFG=v3:scram:k1:abc:img:$pg_hardening bash "$T/agent.sh" 0 >"$T/agent-profile.out" 2>&1; rc=$?
+  FAKE_PG_CFG=v4:scram:k1:abc:img:19:/var/lib/postgresql:$pg_hardening bash "$T/agent.sh" 0 >"$T/agent-profile.out" 2>&1; rc=$?
   check "plain relaunch refuses Postgres under another profile ($pg_hardening)" \
     bash -c '[[ $1 -ne 0 ]] && grep -q "another seccomp profile or core limit; rerun with -p" "$2"' _ "$rc" "$T/agent-profile.out"
 done
