@@ -42,7 +42,7 @@ from oc_claude.t2c_session_adapter import (
     build_claude_routes_payload,
 )
 from oc_openai.managed.relay import grant_record
-from oc_openai.session_relay import readiness_mac
+from oc_openai.session_relay import RELAY_MEMORY_LIMIT, readiness_mac
 from oc_providers.catalog import (
     LaunchRefusedError,
     LaunchTerminal,
@@ -164,6 +164,18 @@ _RELAY_SCRIPTS = {
     _RELAY_KIND_HTTP: "/source/session_relay.py",
     _RELAY_KIND_CLAUDE_T2C: "/source/t2c_relay.py",
 }
+_MEM_LIMIT_RE = re.compile(r"\A([1-9]\d{0,5})([mMgG])\Z", re.ASCII)
+
+
+def _memory_limit_bytes(spec: str) -> int:
+    match = _MEM_LIMIT_RE.fullmatch(spec)
+    if match is None:
+        raise ValueError(f"unsupported relay memory limit: {spec!r}")
+    unit = 1024 * 1024 if match.group(2).lower() == "m" else 1024 * 1024 * 1024
+    return int(match.group(1)) * unit
+
+
+_RELAY_MEMORY_BYTES = _memory_limit_bytes(RELAY_MEMORY_LIMIT)
 
 _NEXT_PREFLIGHT = "run --remote --preflight to verify remote host prerequisites"
 _NEXT_BUILD_IMAGES = "run --remote --build-images to build remote sandbox images"
@@ -853,6 +865,8 @@ def _verify_single_relay_prestart(
     hc = item.get("HostConfig") if isinstance(item.get("HostConfig"), dict) else {}
     cfg = item.get("Config") if isinstance(item.get("Config"), dict) else {}
     _verify_common_hardening(hc, seccomp_path=seccomp_path, expected_mcs=expected_mcs, label=f"relay {idx}")
+    relay_mem = hc.get("Memory")
+    relay_swap = hc.get("MemorySwap")
     _require_posture(
         hc.get("ReadonlyRootfs") is True
         and hc.get("IpcMode") == "private"
@@ -860,7 +874,10 @@ def _verify_single_relay_prestart(
         and hc.get("CgroupnsMode") == "private"
         and cfg.get("User") == "0:0"
         and hc.get("PidsLimit") == 64
-        and hc.get("Memory") == 128 * 1024 * 1024,
+        and type(relay_mem) is int
+        and relay_mem == _RELAY_MEMORY_BYTES
+        and type(relay_swap) is int
+        and relay_swap == _RELAY_MEMORY_BYTES,
         f"relay {idx} isolation check failed",
     )
     if expected_relay_kind is not None:

@@ -25,7 +25,7 @@ import unittest
 from unittest import mock
 
 from oc_openai.managed.relay import grant_record
-from oc_openai.session_relay import readiness_mac
+from oc_openai.session_relay import RELAY_MEMORY_LIMIT, readiness_mac
 from oc_providers.catalog import expected_provider_display_name, model_row_names
 from oc_providers.config import LaunchDefaults, ProviderConfig
 from oc_providers.contracts import (
@@ -326,7 +326,8 @@ def _valid_relay_inspect(
             "PidMode": "private",
             "CgroupnsMode": "private",
             "PidsLimit": 64,
-            "Memory": 128 * 1024 * 1024,
+            "Memory": sess_mod._RELAY_MEMORY_BYTES,
+            "MemorySwap": sess_mod._RELAY_MEMORY_BYTES,
         },
         "Mounts": [
             {"Destination": d, "RW": False, "Propagation": "rprivate", "Options": ["ro", "nosuid", "nodev", "noexec"]}
@@ -1257,6 +1258,11 @@ class RemoteSessionTests(unittest.TestCase):
             {"PublishAllPorts": True},
             {"PortBindings": {"8401/tcp": [{}]}},
             {"SecurityOpt": 123},
+            {"Memory": 128 * 1024 * 1024},
+            {"MemorySwap": 128 * 1024 * 1024},
+            {"MemorySwap": None},
+            {"Memory": True},
+            {"MemorySwap": True},
         ):
             r_bad = _valid_relay_inspect(_IMG_RELAY, "/s", "s0:c1,c2")
             r_bad["HostConfig"] = {**r_bad["HostConfig"], **hc_bad}  # type: ignore[dict-item]
@@ -5190,6 +5196,15 @@ class RemoteSessionTests(unittest.TestCase):
 
 
 class PrintedFormTests(unittest.TestCase):
+    def test_relay_memory_limit_bytes_matches_shared_constant(self) -> None:
+        self.assertEqual(RELAY_MEMORY_LIMIT, "256m")
+        self.assertEqual(sess_mod._RELAY_MEMORY_BYTES, 256 * 1024 * 1024)
+        self.assertEqual(sess_mod._memory_limit_bytes("256m"), 256 * 1024 * 1024)
+        self.assertEqual(sess_mod._memory_limit_bytes("1G"), 1024 * 1024 * 1024)
+        for bad in ("", "0m", "256", "256k", "-256m"):
+            with self.assertRaises(ValueError):
+                sess_mod._memory_limit_bytes(bad)
+
     def test_session_objects_do_not_print_their_values(self) -> None:
         for cls in (sess_mod._RemoteConnection, sess_mod._HandshakeSessionSpec, sess_mod._PlannedRemoteLaunch):
             values = {name: f"value-of-{name}" for name in cls.__slots__}

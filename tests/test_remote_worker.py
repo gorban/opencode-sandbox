@@ -1346,6 +1346,11 @@ class RemoteWorkerUnitTests(unittest.TestCase):
 
             relay_creates = [c for c in fake_pm.calls if c[1] == "create" and "oc.role=provider-relay" in c]
             self.assertEqual(len(relay_creates), 2)
+            for create_cmd in relay_creates:
+                self.assertIn(f"--memory={worker_mod.RELAY_MEMORY_LIMIT}", create_cmd)
+                self.assertIn(f"--memory-swap={worker_mod.RELAY_MEMORY_LIMIT}", create_cmd)
+                self.assertNotIn("--memory=128m", create_cmd)
+                self.assertNotIn("--memory-swap=128m", create_cmd)
             self.assertIn("/source/session_relay.py", relay_creates[0])
             self.assertIn("/source/t2c_relay.py", relay_creates[1])
             self.assertIn("-B", relay_creates[1])
@@ -2336,6 +2341,211 @@ class RemoteWorkerUnitTests(unittest.TestCase):
         finally:
             sup.revoke_relays_fail_closed(remove_pod=True, purge_workspace=True)
             srv.close()
+
+    def test_remote_relay_uses_shared_256m_limit_and_bridges_4_to_8_mib_requests(self) -> None:
+        import hashlib
+
+        from oc_openai import session_broker, session_relay
+        from oc_remote import bundle as bundle_mod
+
+        self.assertEqual(worker_mod.RELAY_MEMORY_LIMIT, session_relay.RELAY_MEMORY_LIMIT)
+        self.assertEqual(worker_mod.RELAY_MEMORY_LIMIT, "256m")
+
+        # Verify in-memory bundle bootstrap loads oc_remote.worker with shared RELAY_MEMORY_LIMIT
+        # without any repository PYTHONPATH.
+        repo_root = Path(__file__).resolve().parent.parent
+        built = bundle_mod.build_remote_bundle(repo_root)
+        iso_home = self.root / "iso-home"
+        iso_home.mkdir(mode=0o700)
+        (iso_home / ".local/share").mkdir(parents=True, mode=0o755)
+        install_boot = bundle_mod.build_stdin_bootstrap(
+            bundle_hash=built.bundle_hash,
+            command="install-bundle",
+            payload={},
+            tar_bytes=built.tar_bytes,
+        )
+        iso_env = {"HOME": str(iso_home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        res_install = subprocess.run(
+            [sys.executable, "-IBS", "-"],
+            input=install_boot,
+            capture_output=True,
+            env=iso_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(res_install.returncode, 0, res_install.stderr.decode("utf-8", errors="replace"))
+        stub_pm = iso_home / "fake-podman"
+        stub_pm.write_text("#!/bin/sh\nprintf '[]\\n'\n", encoding="utf-8")
+        stub_pm.chmod(0o755)
+        list_boot = bundle_mod.build_stdin_bootstrap(
+            bundle_hash=built.bundle_hash,
+            command="list-instances",
+            payload={"podman_bin": str(stub_pm)},
+        )
+        res_list = subprocess.run(
+            [sys.executable, "-IBS", "-c", "import sys;exec(sys.stdin.buffer.raw.readline(131072))"],
+            input=list_boot,
+            capture_output=True,
+            env=iso_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            res_list.returncode,
+            0,
+            res_list.stderr.decode("utf-8", errors="replace") + res_list.stdout.decode("utf-8", errors="replace"),
+        )
+        self.assertEqual(json.loads(res_list.stdout.decode("utf-8")).get("instances"), [])
+
+        # Verify real session_relay -> UnixSocketBridge -> upstream socket forwards 4-8 MiB
+        # requests (including exact 8 MiB MAX_BODY) intact and refuses >8 MiB with HTTP 413 + /compact.
+        sock_dir = self.root / "bridge-8m"
+        sock_dir.mkdir(mode=0o700)
+        upstream_path = sock_dir / "ssh-in.sock"
+        listener_path = sock_dir / "provider.sock"
+
+        upstream_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        upstream_srv.bind(str(upstream_path))
+        upstream_srv.listen(4)
+        upstream_srv.settimeout(5.0)
+
+        listener_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener_srv.bind(str(listener_path))
+        listener_srv.listen(4)
+        listener_srv.setblocking(False)
+
+        bridge = UnixSocketBridge(listener_srv, upstream_path, max_conns=4)
+        bridge.start()
+        proof = b"p" * session_relay.relay.PROOF_SIZE
+        lease = mock.MagicMock()
+        lease.active.return_value = True
+
+        def _recv_exact(sock: socket.socket, count: int) -> bytes:
+            chunks = bytearray()
+            while len(chunks) < count:
+                part = sock.recv(min(65_536, count - len(chunks)))
+                if not part:
+                    break
+                chunks.extend(part)
+            return bytes(chunks)
+
+        try:
+            for body_size in (5 * 1024 * 1024, session_relay.MAX_BODY):
+                with self.subTest(body_size=body_size):
+                    received: dict[str, object] = {}
+
+                    def _upstream_worker() -> None:
+                        conn, _ = upstream_srv.accept()
+                        try:
+                            conn.settimeout(10.0)
+                            prefix_len = len(session_relay.relay.PROOF_PREFIX) + len(proof)
+                            got_prefix = _recv_exact(conn, prefix_len)
+                            raw_len = _recv_exact(conn, session_relay.REQUEST_LENGTH.size)
+                            frame_len, = session_relay.REQUEST_LENGTH.unpack(raw_len)
+                            payload = _recv_exact(conn, frame_len)
+                            received["prefix_ok"] = got_prefix == session_relay.relay.PROOF_PREFIX + proof
+                            received["frame_len"] = frame_len
+                            received["payload_sha"] = hashlib.sha256(payload).hexdigest()
+                            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        finally:
+                            conn.close()
+
+                    up_thread = threading.Thread(target=_upstream_worker, daemon=True)
+                    up_thread.start()
+
+                    body = b"x" * body_size
+                    req_bytes = (
+                        f"POST /v1/responses HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:8401\r\n"
+                        f"Content-Length: {body_size}\r\n\r\n"
+                    ).encode("ascii") + body
+                    expected_sha = hashlib.sha256(req_bytes).hexdigest()
+
+                    w_client, w_relay = socket.socketpair()
+                    b_relay = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    b_relay.connect(str(listener_path))
+                    try:
+                        def _send_req() -> None:
+                            w_client.sendall(req_bytes)
+
+                        sender = threading.Thread(target=_send_req, daemon=True)
+                        sender.start()
+                        with mock.patch.object(
+                            session_relay.relay,
+                            "deliver",
+                            side_effect=lambda _lease, sock, view: sock.send(view),
+                        ):
+                            session_relay.forward_stream(w_relay, b_relay, lease, proof, time.monotonic() + 15.0)
+                        w_relay.close()
+                        sender.join(timeout=5.0)
+                        up_thread.join(timeout=10.0)
+                        w_client.settimeout(2.0)
+                        reply = b""
+                        while True:
+                            chunk = w_client.recv(4096)
+                            if not chunk:
+                                break
+                            reply += chunk
+                    finally:
+                        w_client.close()
+                        w_relay.close()
+                        b_relay.close()
+
+                    self.assertTrue(received.get("prefix_ok"))
+                    frame_len = int(received["frame_len"])  # type: ignore[arg-type]
+                    self.assertEqual(frame_len, len(req_bytes))
+                    self.assertLessEqual(frame_len, session_broker.MAX_REQUEST_FRAME)
+                    self.assertEqual(received.get("payload_sha"), expected_sha)
+                    self.assertTrue(reply.endswith(b"\r\n\r\nok"))
+
+            # Oversized (> 8 MiB) request is refused with HTTP 413 naming /compact and never forwarded.
+            upstream_srv.settimeout(2.0)
+            forwarded_over: list[bytes] = []
+
+            def _drain_oversized_upstream() -> None:
+                try:
+                    conn, _ = upstream_srv.accept()
+                except TimeoutError:
+                    return
+                try:
+                    conn.settimeout(2.0)
+                    forwarded_over.append(conn.recv(64))
+                finally:
+                    conn.close()
+
+            over_thread = threading.Thread(target=_drain_oversized_upstream, daemon=True)
+            over_thread.start()
+            w_client, w_relay = socket.socketpair()
+            b_relay = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            b_relay.connect(str(listener_path))
+            try:
+                oversized_hdr = (
+                    f"POST /v1/responses HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:8401\r\n"
+                    f"Content-Length: {session_relay.MAX_BODY + 1}\r\n\r\n"
+                ).encode("ascii")
+                w_client.sendall(oversized_hdr)
+                with mock.patch.object(
+                    session_relay.relay,
+                    "deliver",
+                    side_effect=lambda _lease, sock, view: sock.send(view),
+                ):
+                    session_relay.forward_stream(w_relay, b_relay, lease, proof, time.monotonic() + 5.0)
+                w_client.settimeout(2.0)
+                resp = w_client.recv(4096)
+            finally:
+                w_client.close()
+                w_relay.close()
+                b_relay.close()
+
+            over_thread.join(timeout=3.0)
+            self.assertIn(b"HTTP/1.1 413 Payload Too Large", resp)
+            self.assertIn(b"request_too_large", resp)
+            self.assertIn(b"/compact", resp)
+            self.assertEqual(b"".join(forwarded_over), b"")
+        finally:
+            bridge.close()
+            upstream_srv.close()
 
 
 if __name__ == "__main__":

@@ -28,6 +28,8 @@ import time
 from typing import Any
 import uuid
 
+from oc_openai.session_relay import RELAY_MEMORY_LIMIT
+
 
 INSTANCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z", re.ASCII)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
@@ -1224,7 +1226,7 @@ class RemoteSessionSupervisor:
                 _SECURITY_OPT, f"seccomp={self.seccomp_path}",
                 _SECURITY_OPT, f"label=level:{mcs}",
                 "--ulimit", "core=0", "--read-only", "--pids-limit=64",
-                "--memory=128m", "--memory-swap=128m",
+                f"--memory={RELAY_MEMORY_LIMIT}", f"--memory-swap={RELAY_MEMORY_LIMIT}",
                 _VOLUME_OPT, f"{slot_dir / 'source'}:/source:ro,Z,nosuid,nodev,noexec",
                 _VOLUME_OPT, f"{slot_dir / 'p'}:/provider:ro,Z,nosuid,nodev,noexec",
                 _VOLUME_OPT, f"{grant_dir}:/grant:ro,Z,nosuid,nodev,noexec",
