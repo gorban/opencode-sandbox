@@ -3841,6 +3841,269 @@ class RemoteSessionTests(unittest.TestCase):
         self.assertEqual(opened_slots, [])
         self.assertTrue(any("Provider configuration or selection changed" in e for e in errs), msg=f"errs={errs}")
 
+    def test_wiring_proofs_fa1_fa2_fa3_real_remote_session_without_injected_adapter_or_preflight(self):
+        """F-A1/F-A2/F-A3: real --remote-session -> run_remote_session(adapters=None), default preflight, and push scan."""
+        import importlib.util
+        from oc_claude import live_route, t2c_pin, t2c_preflight, t2c_profiles, t2c_session_adapter
+
+        work = Path(self._stack.enter_context(tempfile.TemporaryDirectory(prefix="oc-fa1-")))
+        work.chmod(0o700)
+        home = work / "home"
+        cfg = home / ".config" / "oc-sandbox"
+        state = home / ".local" / "share" / "oc-sandbox"
+        sbox = home / "opencode-sandbox"
+        claude_state = home / ".local" / "state" / "oc-sandbox" / "claude"
+        for d in (work, home, cfg, state, sbox, claude_state):
+            d.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+        # Real remote-ssh.env + known_hosts + pinned fake Claude install + real connected profile + billing attestation + providers.toml
+        kh = cfg / "known_hosts"
+        kh.write_text("remote.example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\n", encoding="utf-8")
+        kh.chmod(0o600)
+        (cfg / "remote-ssh.env").write_text(
+            f"OC_SSH_TARGET=dev@remote.example.test\nOC_SSH_KNOWN_HOSTS={kh}\n",
+            encoding="utf-8",
+        )
+        (cfg / "remote-ssh.env").chmod(0o600)
+        src_inst = work / "claude-install"
+        src_inst.mkdir(mode=0o700)
+        (src_inst / "claude").write_text("#!/bin/sh\necho 2.1.257\n", encoding="ascii")
+        (src_inst / "claude").chmod(0o700)
+        mgr = t2c_profiles.ClaudeProfileManager(
+            home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=claude_state,
+            allow_closed_live_route_for_testing=True,
+        )
+        mgr.connect(
+            "work",
+            install_root=src_inst,
+            auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult(
+                claude_version="2.1.257", entrypoint_relpath="claude",
+                canonical_account_id="acct-fa1-remote-001",
+            ),
+            stream=io.StringIO(),
+            billing_prompt_fn=lambda _p: "y",
+        )
+        providers_toml = (
+            "[providers.claude.work]\n"
+            'enabled = true\n'
+            'auth_mode = "subscription"\n'
+            'tools = "off"\n'
+        )
+        (cfg / "providers.toml").write_text(providers_toml, encoding="ascii")
+        (cfg / "providers.toml").chmod(0o600)
+
+        # Verify default scan_credentials=True STILL refuses empty mounted_homes for BOTH sandbox and bare remote,
+        # while for_remote_placement() explicitly clears mounted_homes and disables only the local home scan.
+        with (
+            mock.patch.object(live_route, "LIVE_ROUTE_OPEN", True),
+            mock.patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
+            mock.patch.object(
+                t2c_session_adapter, "probe_pinned_claude_version",
+                side_effect=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+            ),
+            mock.patch.object(t2c_session_adapter, "read_observed_feature_flags", return_value={}),
+        ):
+            spec_work = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+            local_empty = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg, sandbox_root=sbox, home_dir=home, state_root=claude_state, placement="sandbox",
+            )
+            pf_local_empty = local_empty.preflight_instance(spec_work)
+            self.assertEqual(pf_local_empty.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("empty_mounted_homes", pf_local_empty.route_policy or "")
+
+            bare_remote = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg, sandbox_root=sbox, home_dir=home, state_root=claude_state, placement="remote",
+            )
+            pf_bare_remote = bare_remote.preflight_instance(spec_work)
+            self.assertEqual(pf_bare_remote.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("empty_mounted_homes", pf_bare_remote.route_policy or "")
+
+            converted_remote = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg, sandbox_root=sbox, home_dir=home, state_root=claude_state, mounted_homes=(sbox,),
+            ).for_remote_placement()
+            self.assertEqual(converted_remote._mounted_homes, ())
+            self.assertFalse(converted_remote._scan_credentials)
+            self.assertEqual(converted_remote.preflight_instance(spec_work).readiness, ReadinessState.READY)
+
+        class _EmptyOpenAIBackend:
+            class _Profiles:
+                @staticmethod
+                def snapshot():
+                    return SimpleNamespace(active=None, saved=(), unpublished=())
+            profiles = _Profiles()
+            @staticmethod
+            def active_label():
+                return None
+
+        # F-A1: real oc-openai-session.py --remote-session -> run_remote_cli_intent() -> run_remote_session(adapters=None)
+        # with NO injected adapter and NO injected claude_preflight_runner!
+        # Must fail on sig3 (empty_mounted_homes during planning) and pass here (reaches default preflight + ip_resolver).
+        repo_root = Path(__file__).resolve().parents[1]
+        entry_spec = importlib.util.spec_from_file_location("oc_openai_session_fa1", repo_root / "oc-openai-session.py")
+        assert entry_spec is not None and entry_spec.loader is not None
+        entry_mod = importlib.util.module_from_spec(entry_spec)
+        entry_spec.loader.exec_module(entry_mod)
+
+        host_preflight_calls: list[bool] = []
+        shared_path_calls: list[Path] = []
+        ip_calls: list[str] = []
+
+        def _record_host_preflight(**_kw) -> bool:
+            host_preflight_calls.append(True)
+            return False
+
+        def _record_shared_path(unit_path: Path, **_kw) -> None:
+            shared_path_calls.append(unit_path)
+
+        def _stop_at_ip(host: str) -> str:
+            ip_calls.append(host)
+            raise sess_mod.RemoteSessionError("stop_after_offline_wiring", "reached_ip_resolver", "done")
+
+        orig_deps_cls = sess_mod.RemoteSessionDeps
+        orig_read_intent = entry_mod._read_remote_intent
+        orig_os_close = os.close
+
+        def _safe_close(fd: int) -> None:
+            if fd != 4:
+                orig_os_close(fd)
+
+        intent_payload = {
+            "remote_name": None,
+            "instance": "devfa1",
+            "action": "launch",
+            "provider_filter": "claude/work",
+            "cwd": "/sandbox",
+            "script_dir": str(repo_root),
+            "config_dir": str(cfg),
+            "state_dir": str(state),
+            "sandbox_root": str(sbox),
+        }
+        rfd, wfd = os.pipe()
+        os.write(wfd, (json.dumps(intent_payload) + "\n").encode("utf-8"))
+        os.close(wfd)
+        fake_term = _FakeTerminal()
+        stderr_buf = io.StringIO()
+        try:
+            with (
+                mock.patch.object(live_route, "LIVE_ROUTE_OPEN", True),
+                mock.patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
+                mock.patch.object(Path, "home", return_value=home),
+                mock.patch("oc_openai.live.make_backend", return_value=_EmptyOpenAIBackend()),
+                mock.patch.object(
+                    t2c_session_adapter, "probe_pinned_claude_version",
+                    side_effect=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+                mock.patch.object(t2c_session_adapter, "read_observed_feature_flags", return_value={}),
+                mock.patch.object(t2c_preflight, "verify_workstation_claude_host", side_effect=_record_host_preflight),
+                mock.patch.object(t2c_preflight, "_verify_host_shared_path", side_effect=_record_shared_path),
+                mock.patch.object(
+                    sess_mod,
+                    "RemoteSessionDeps",
+                    side_effect=lambda: orig_deps_cls(
+                        ip_resolver=_stop_at_ip,
+                        ssh_keygen_bin=str(self.fake_keygen),
+                        ssh_add_bin=str(self.fake_ssh_add),
+                    ),
+                ),
+                mock.patch.object(entry_mod, "_admission_parent", return_value=os.getppid()),
+                mock.patch.object(entry_mod, "_read_remote_intent", side_effect=lambda _fd: orig_read_intent(rfd)),
+                mock.patch.object(entry_mod, "_load_package"),
+                mock.patch.object(entry_mod.os, "close", side_effect=_safe_close),
+                mock.patch("oc_openai.cli.StreamTerminal", return_value=fake_term),
+                mock.patch.object(sys, "stderr", stderr_buf),
+            ):
+                rc_fa1 = entry_mod._run_remote_mode("local")
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(rfd)
+        self.assertEqual(rc_fa1, 1)
+        self.assertEqual(len(host_preflight_calls), 1, f"default verify_workstation_claude_preflight not reached; stderr={stderr_buf.getvalue()}")
+        self.assertGreaterEqual(len(shared_path_calls), 3, f"expected bridge+bin+cfg unit paths checked; got {shared_path_calls}")
+        self.assertEqual(len(ip_calls), 1, f"F-A1: adapters=None refused before ip_resolver; stderr={stderr_buf.getvalue()}")
+        self.assertIn("reached_ip_resolver", stderr_buf.getvalue())
+
+        # F-A2: real run_remote_session(adapters=None) using real default RemoteSessionDeps.claude_preflight_runner
+        # (NOT injecting claude_preflight_runner): a workstation preflight failure MUST refuse BEFORE ip_resolver!
+        ip_calls_fa2: list[str] = []
+        errs_fa2: list[str] = []
+
+        def _fail_workstation_host(**_kw):
+            raise t2c_preflight.WorkstationClaudePreflightError(
+                "claude_bwrap_missing", "bwrap missing on host", "install bubblewrap",
+            )
+
+        with (
+            mock.patch.object(live_route, "LIVE_ROUTE_OPEN", True),
+            mock.patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
+            mock.patch("oc_openai.live.make_backend", return_value=_EmptyOpenAIBackend()),
+            mock.patch.object(
+                t2c_session_adapter, "probe_pinned_claude_version",
+                side_effect=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+            ),
+            mock.patch.object(t2c_session_adapter, "read_observed_feature_flags", return_value={}),
+            mock.patch.object(t2c_preflight, "verify_workstation_claude_host", side_effect=_fail_workstation_host),
+        ):
+            rc_fa2 = run_remote_session(
+                RemoteLaunchIntent(None, "devfa2", "launch", provider_filter="claude/work"),
+                script_dir=repo_root,
+                config_dir=cfg,
+                state_dir=state,
+                sandbox_root=sbox,
+                home=home,
+                adapters=None,
+                terminal=_FakeTerminal(),
+                err_write=errs_fa2.append,
+                deps=orig_deps_cls(
+                    ip_resolver=lambda h: (ip_calls_fa2.append(h), "10.0.0.5")[1],
+                    ssh_keygen_bin=str(self.fake_keygen),
+                    ssh_add_bin=str(self.fake_ssh_add),
+                ),
+            )
+        self.assertEqual(rc_fa2, 1)
+        self.assertEqual(ip_calls_fa2, [], f"F-A2: ip_resolver reached despite preflight error; errs={errs_fa2}")
+        self.assertTrue(any("bwrap missing" in e or "claude_bwrap_missing" in e for e in errs_fa2), errs_fa2)
+
+        # F-A3: real run_remote_session(adapters=None) with push_workspace containing competing .claude/.credentials.json
+        # MUST refuse in _scan_outbound_push_for_claude() BEFORE ip_resolver!
+        push_dir = sbox / "push-fa3"
+        (push_dir / ".claude").mkdir(parents=True, mode=0o700)
+        (push_dir / ".claude" / ".credentials.json").write_text('{"oauth":true}\n', encoding="utf-8")
+        (push_dir / ".claude" / ".credentials.json").chmod(0o600)
+        ip_calls_fa3: list[str] = []
+        errs_fa3: list[str] = []
+        with (
+            mock.patch.object(live_route, "LIVE_ROUTE_OPEN", True),
+            mock.patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
+            mock.patch("oc_openai.live.make_backend", return_value=_EmptyOpenAIBackend()),
+            mock.patch.object(
+                t2c_session_adapter, "probe_pinned_claude_version",
+                side_effect=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+            ),
+            mock.patch.object(t2c_session_adapter, "read_observed_feature_flags", return_value={}),
+        ):
+            rc_fa3 = run_remote_session(
+                RemoteLaunchIntent(
+                    None, "devfa3", "launch", provider_filter="claude/work", push_workspace=str(push_dir),
+                ),
+                script_dir=repo_root,
+                config_dir=cfg,
+                state_dir=state,
+                sandbox_root=sbox,
+                home=home,
+                adapters=None,
+                terminal=_FakeTerminal(),
+                err_write=errs_fa3.append,
+                deps=sess_mod.RemoteSessionDeps(
+                    ip_resolver=lambda h: (ip_calls_fa3.append(h), "10.0.0.5")[1],
+                    ssh_keygen_bin=str(self.fake_keygen),
+                    ssh_add_bin=str(self.fake_ssh_add),
+                    claude_preflight_runner=lambda *_a, **_k: None,
+                ),
+            )
+        self.assertEqual(rc_fa3, 1)
+        self.assertEqual(ip_calls_fa3, [], f"F-A3: ip_resolver reached despite competing outbound creds; errs={errs_fa3}")
+        self.assertTrue(any("competing Claude credential" in e for e in errs_fa3), errs_fa3)
+
 
 class PrintedFormTests(unittest.TestCase):
     def test_session_objects_do_not_print_their_values(self) -> None:

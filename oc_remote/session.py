@@ -2158,11 +2158,16 @@ def _resolve_remote_adapters(
 
         backend = make_backend()
         effective = dict(default_session_adapters(backend_factory=lambda: backend))
+        # Remote launches have no local mounted agent home; competing-credential
+        # scans run in _scan_outbound_push_for_claude() before SSH push and in
+        # oc_remote/worker.py:scan_remote_workspace_claude_credentials() on the
+        # remote workspace before creating the agent container.
         effective[_CLAUDE_KIND] = ClaudeT2cSessionAdapter(
             config_root=config_dir,
             sandbox_root=sandbox_root,
             home_dir=home,
             placement="remote",
+            scan_credentials=False,
         )
         return effective
     effective = dict(adapters)

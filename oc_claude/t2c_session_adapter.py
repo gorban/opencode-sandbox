@@ -534,7 +534,7 @@ class ClaudeBrokerOptions:
     """Optional settings of one ClaudeT2cBroker; every default is the behaviour without the setting."""
 
     derived_cwd: str = _SANDBOX_DIR
-    exit_after_normal_result: bool = False
+    exit_after_normal_result: bool = True
     foreign_model_labels: Mapping[str, str] | None = None
     on_revoke: Callable[[], None] | None = None
     runner_factory: Callable[..., SpawnedClaudeProcess] | None = None
@@ -1518,16 +1518,16 @@ class ClaudeT2cSessionAdapter:
         self._store_load_error: str = ""
 
     def for_remote_placement(self) -> "ClaudeT2cSessionAdapter":
-        """Return a remote-placement adapter sharing the same roots, profile loader, and runner factory."""
+        """Return a remote-placement adapter sharing roots/loaders without scanning unmounted local homes."""
         return ClaudeT2cSessionAdapter(
             config_root=self._config_root,
             sandbox_root=self._sandbox_root,
             state_root=self._state_root,
             home_dir=self._home_dir,
-            mounted_homes=self._mounted_homes,
+            mounted_homes=(),
             profile_loader=self._profile_loader,
             runner_factory=self._runner_factory,
-            scan_credentials=self._scan_credentials,
+            scan_credentials=False,
             placement="remote",
             allow_closed_live_route_for_testing=self._allow_closed_live_route_for_testing,
             version_probe_fn=self._version_probe_fn,
@@ -1877,7 +1877,7 @@ class ClaudeT2cSessionAdapter:
             tools_enabled=preflight.spec.tools == "on",
             options=ClaudeBrokerOptions(
                 derived_cwd=self._derived_cwd,
-                exit_after_normal_result=self._multi_instance,
+                exit_after_normal_result=True,
                 foreign_model_labels={k: v for k, v in self._foreign_labels.items() if k not in allowed_opaque},
                 on_revoke=lambda: on_revoke(slot_index),
                 runner_factory=self._runner_factory,

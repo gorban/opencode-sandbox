@@ -103,8 +103,9 @@ def format_spawn_busy_message(
     """Return a clear one-sentence non-strike busy/rate-cap message."""
     if code == "claude_profile_busy":
         return (
-            "Another Claude turn is currently active for this profile; retry once it finishes "
-            "(concurrent sessions stay serialized at 1 until concurrent token-refresh safety is verified)."
+            "Another Claude turn is currently active for this profile (only one turn, including nested "
+            "Claude subagents, can run per profile at a time; concurrent sessions stay serialized at 1 "
+            "until concurrent token-refresh safety is verified); retry once it finishes."
         )
     if code == "spawn_queue_full":
         return (
@@ -114,7 +115,10 @@ def format_spawn_busy_message(
     if code == "spawn_queue_timeout":
         safe_wait = max_wait_s if _is_finite_positive_number(max_wait_s) else MAX_SPAWN_QUEUE_WAIT_S
         wait_label = f"{int(safe_wait)}s" if safe_wait == int(safe_wait) else f"{safe_wait:g}s"
-        return f"Timed out waiting for a free Claude slot ({wait_label}); retry once an active turn completes."
+        return (
+            f"Timed out waiting for a free Claude slot ({wait_label}); only one Claude turn can run per "
+            "profile at a time (including nested Claude subagents). Retry once the active turn completes."
+        )
     if code == "spawn_aborted":
         return "Claude launch is closing or revoked; start a fresh `oc-sandbox` launch to resume."
     return "Claude spawn rate limit reached for this hour or launch; retry later or start a new launch."

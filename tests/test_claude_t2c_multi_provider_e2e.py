@@ -1377,7 +1377,7 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
 
     def test_pkg1_points6_7_8_real_run_admission_session_wiring(self):
         """Real local production entry: oc_openai.session_admission.run_admission_session()."""
-        from contextlib import nullcontext
+        from contextlib import nullcontext, suppress
         import io
         from oc_openai import session_admission, session_broker
         from oc_openai.cli import StreamTerminal
@@ -4480,6 +4480,723 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 b4.close()
                 c4.close()
             self.assertTrue((locks_dir / "personal.run-open").exists())
+
+    def test_wiring_proofs_fa4_fa5_fa6_fa7_real_broker_and_namespace(self):
+        """F-A4 (turn gate), F-A5 (RuntimeMaxSec argv), F-A6 (broker.start orphan reconcile), F-A7 (private_paths tripwire)."""
+        import io
+        import sys
+        from oc_claude import t2c_accounting, t2c_namespace, t2c_pin, t2c_profiles, t2c_session_adapter
+        from oc_providers.ordinary_holds import OrdinaryHoldStore
+
+        with tempfile.TemporaryDirectory(prefix="oc-wiring-fa47-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg_root = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state_dir = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg_root, sbox, state_dir):
+                d.mkdir(parents=True, mode=0o700)
+            src_inst = base / "src-inst"
+            src_inst.mkdir(mode=0o700)
+            (src_inst / "claude").write_text("#!/bin/sh\necho 2.1.257\n", encoding="ascii")
+            (src_inst / "claude").chmod(0o700)
+            mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg_root, sandbox_root=sbox, state_root=state_dir,
+                allow_closed_live_route_for_testing=True,
+            )
+            rec = mgr.connect(
+                "personal",
+                install_root=src_inst,
+                auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude", "acct-fa47-001"),
+                stream=io.StringIO(),
+                billing_prompt_fn=lambda _p: "y",
+            )
+            snap = t2c_session_adapter.ClaudeProfileSnapshot(
+                label=rec.label, account_hold_key=rec.account_hold_key,
+                install_root=rec.install_root, binary_pin=rec.binary_pin,
+                observed_claude_version=rec.observed_claude_version,
+                models=rec.models, config_dir=rec.config_dir,
+            )
+
+            # F-A5: prepare_t2c_namespace() finished unit_argv includes --property=RuntimeMaxSec=<N>s before '--'
+            ns_default = base / "ns-default"
+            ns_custom = base / "ns-custom"
+            ns_default.mkdir(mode=0o700)
+            ns_custom.mkdir(mode=0o700)
+            with (
+                patch.object(t2c_namespace, "_verify_early_bwrap_binary"),
+                patch.object(t2c_namespace, "_verify_early_python_binary", return_value="/usr/bin/python3"),
+                patch.object(t2c_namespace, "resolve_trusted_public_ca_bundle", return_value="/etc/pki/tls/certs/ca-bundle.crt"),
+                patch.object(t2c_namespace, "public_ca_mount_args", return_value=()),
+                patch.object(t2c_namespace, "create_sealed_seccomp_memfd", return_value=99),
+            ):
+                plan_def = t2c_namespace.prepare_t2c_namespace(
+                    ns_default,
+                    pinned_tree_root=rec.install_root,
+                    pinned_tree_sha256=rec.binary_pin.tree_sha256,
+                    entrypoint_relpath="claude",
+                    claude_config_dir=rec.config_dir,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=("/run/oc-claude-bin/claude", "--output-format", "stream-json"),
+                    holder_env={"PATH": "/run/oc-claude-bin", "LANG": "C.UTF-8", "HOME": "/run/oc-holder-scratch"},
+                    passwd_home="/home/testuser",
+                )
+                plan_cust = t2c_namespace.prepare_t2c_namespace(
+                    ns_custom,
+                    pinned_tree_root=rec.install_root,
+                    pinned_tree_sha256=rec.binary_pin.tree_sha256,
+                    entrypoint_relpath="claude",
+                    claude_config_dir=rec.config_dir,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=("/run/oc-claude-bin/claude", "--output-format", "stream-json"),
+                    holder_env={"PATH": "/run/oc-claude-bin", "LANG": "C.UTF-8", "HOME": "/run/oc-holder-scratch"},
+                    passwd_home="/home/testuser",
+                    runtime_max_sec=3600,
+                )
+            sep_def = plan_def.argv.index("--")
+            self.assertIn(f"--property=RuntimeMaxSec={t2c_namespace.DEFAULT_RUNTIME_MAX_SEC}s", plan_def.argv[:sep_def])
+            self.assertEqual(t2c_namespace.DEFAULT_RUNTIME_MAX_SEC, 7200)
+            sep_cust = plan_cust.argv.index("--")
+            self.assertIn("--property=RuntimeMaxSec=3600s", plan_cust.argv[:sep_cust])
+
+            # F-A6: real ClaudeT2cBroker.start() reconciles crash-leftover orphaned reservations in DurableRollingLedger
+            rolling_dir = state_dir / "rolling" / rec.account_hold_key
+            rolling_dir.mkdir(parents=True, mode=0o700)
+            ledger = t2c_accounting.DurableRollingLedger(rolling_dir)
+            ledger.reserve("crash-leftover-op", 1024)
+            self.assertTrue(ledger.has_reservations())
+            hold_store = OrdinaryHoldStore(state_dir / "holds", "claude", require_scope_key=True, sandbox_root=sbox)
+            opaque = t2c_session_adapter.claude_opaque_model_id("claude--personal", "claude-sonnet-4-6", "tok-fa47")
+            brk_reconcile = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=base / "reconcile.sock", relay_proof=b"a" * 32, worker_token="tok-fa47",
+                allowed_opaque_models={opaque: "claude-sonnet-4-6"}, projected_models=(),
+                hold_store=hold_store, rolling_ledger=ledger, request_budget=None, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    locks_dir=state_dir / "locks", profile_dir=state_dir / "profiles" / "personal",
+                    sandbox_root=sbox,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+            )
+            brk_reconcile.start()
+            try:
+                self.assertFalse(ledger.has_reservations(), "F-A6: ClaudeT2cBroker.start() did not reconcile orphaned reservations")
+            finally:
+                brk_reconcile.close()
+
+            def _spawn_script_runner(script_code: str, turn_events: list[str] | None = None):
+                def _runner(*, holder_argv, **_kw):
+                    proc = subprocess.Popen(
+                        [sys.executable, "-IB", "-c", script_code, *holder_argv[1:]],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    )
+                    return t2c_session_adapter.SpawnedClaudeProcess(
+                        proc=proc,
+                        kill_fn=lambda: proc.kill(),
+                        on_turn_state=(lambda ev: turn_events.append(ev)) if turn_events is not None else None,
+                    )
+                return _runner
+
+            def _write_frame(sock: socket.socket, obj: dict) -> None:
+                raw = (json.dumps(obj) + "\n").encode("utf-8")
+                sock.sendall(len(raw).to_bytes(4, "big") + raw)
+
+            def _read_frame(sock: socket.socket) -> bytes:
+                hdr = sock.recv(4)
+                self.assertEqual(len(hdr), 4)
+                n = int.from_bytes(hdr, "big")
+                buf = bytearray()
+                while len(buf) < n:
+                    chunk = sock.recv(n - len(buf))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            open_req = {
+                "argv": [
+                    "/run/oc-claude/shim", "--output-format", "stream-json", "--input-format", "stream-json",
+                    "--verbose", "--strict-mcp-config", "--no-session-persistence", f"--model={opaque}",
+                ],
+                "cwd": "/sandbox",
+                "env": dict(t2c_launch.EXPECTED_SDK_ENV_CONSTANTS),
+            }
+
+            # F-A4: real ClaudeT2cBroker._run_holder_session() wires on_turn_state=spawned.on_turn_state
+            turn_events: list[str] = []
+            ok_script = (
+                "import json, sys\n"
+                "sid = next(a.split('=',1)[1] for a in sys.argv[1:] if a.startswith('--session-id='))\n"
+                "for raw in sys.stdin:\n"
+                "    msg = json.loads(raw)\n"
+                "    if msg.get('type') == 'control_request':\n"
+                "        sys.stdout.write(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':msg['request_id'],'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','subscriptionType':'Claude Max'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,'cwd':'/sandbox','tools':[],'mcp_servers':[],'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'skills':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    elif msg.get('type') == 'user':\n"
+                "        sys.stdout.write(json.dumps({'type':'assistant','session_id':sid,'message':{'id':'m1','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'text','text':'hello ok'}],'usage':{'input_tokens':5,'output_tokens':3}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'hello ok','session_id':sid,'usage':{'input_tokens':5,'output_tokens':3}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        break\n"
+            )
+            brk_turn = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=base / "turn.sock", relay_proof=b"b" * 32, worker_token="tok-fa47",
+                allowed_opaque_models={opaque: "claude-sonnet-4-6"}, projected_models=(),
+                hold_store=hold_store, rolling_ledger=ledger, request_budget=None, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    runner_factory=_spawn_script_runner(ok_script, turn_events),
+                    locks_dir=state_dir / "locks", profile_dir=state_dir / "profiles" / "personal",
+                    sandbox_root=sbox,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+            )
+            c_t, b_t = socket.socketpair()
+            c_t.settimeout(5.0)
+            t_turn = threading.Thread(target=brk_turn._handle_authenticated_stream, args=(b_t, open_req), daemon=True)
+            t_turn.start()
+            try:
+                _write_frame(c_t, {"type": "control_request", "request_id": "init1", "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []}})
+                self.assertIn(b"firstParty", _read_frame(c_t))
+                self.assertIn(b'"subtype":"init"', _read_frame(c_t))
+                _write_frame(c_t, {"type": "user", "uuid": "22222222-2222-4222-8222-222222222222", "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}})
+                frames_ok = [_read_frame(c_t), _read_frame(c_t)]
+                self.assertTrue(any(b"hello ok" in f for f in frames_ok))
+            finally:
+                c_t.close()
+                t_turn.join(timeout=5.0)
+                b_t.close()
+            self.assertEqual(turn_events, [True, False], f"F-A4: on_turn_state not wired: {turn_events}")
+
+            # F-A7: real ClaudeT2cBroker._run_holder_session() wires private_paths=self._build_holder_private_paths(private_root)
+            leaked_cfg = str(rec.config_dir)
+            leak_script = (
+                "import json, sys\n"
+                "sid = next(a.split('=',1)[1] for a in sys.argv[1:] if a.startswith('--session-id='))\n"
+                f"LEAK = {leaked_cfg!r}\n"
+                "for raw in sys.stdin:\n"
+                "    msg = json.loads(raw)\n"
+                "    if msg.get('type') == 'control_request':\n"
+                "        sys.stdout.write(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':msg['request_id'],'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','subscriptionType':'Claude Max'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,'cwd':'/sandbox','tools':[],'mcp_servers':[],'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'skills':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    elif msg.get('type') == 'user':\n"
+                "        sys.stdout.write(json.dumps({'type':'assistant','session_id':sid,'message':{'id':'m2','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'text','text':'path=' + LEAK}],'usage':{'input_tokens':5,'output_tokens':3}}}) + '\\n')\n"
+                "        sys.stdout.write(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'path=' + LEAK,'session_id':sid,'usage':{'input_tokens':5,'output_tokens':3}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        break\n"
+            )
+            brk_leak = t2c_session_adapter.ClaudeT2cBroker(
+                snapshot=snap, socket_path=base / "leak.sock", relay_proof=b"c" * 32, worker_token="tok-fa47",
+                allowed_opaque_models={opaque: "claude-sonnet-4-6"}, projected_models=(),
+                hold_store=hold_store, rolling_ledger=ledger, request_budget=None, tools_enabled=False,
+                options=t2c_session_adapter.ClaudeBrokerOptions(
+                    runner_factory=_spawn_script_runner(leak_script),
+                    locks_dir=state_dir / "locks", profile_dir=state_dir / "profiles" / "personal",
+                    sandbox_root=sbox,
+                    version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                ),
+            )
+            c_l, b_l = socket.socketpair()
+            c_l.settimeout(5.0)
+
+            def _run_leak_stream() -> None:
+                try:
+                    brk_leak._handle_authenticated_stream(b_l, open_req)
+                finally:
+                    b_l.close()
+
+            t_leak = threading.Thread(target=_run_leak_stream, daemon=True)
+            t_leak.start()
+            seen_leak: list[bytes] = []
+            try:
+                _write_frame(c_l, {"type": "control_request", "request_id": "init2", "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []}})
+                self.assertIn(b"firstParty", _read_frame(c_l))
+                self.assertIn(b'"subtype":"init"', _read_frame(c_l))
+                _write_frame(c_l, {"type": "user", "uuid": "33333333-3333-4333-8333-333333333333", "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}})
+                while True:
+                    hdr = c_l.recv(4)
+                    if len(hdr) < 4:
+                        break
+                    n = int.from_bytes(hdr, "big")
+                    body = bytearray()
+                    while len(body) < n:
+                        ch = c_l.recv(n - len(body))
+                        if not ch:
+                            break
+                        body.extend(ch)
+                    seen_leak.append(bytes(body))
+            finally:
+                c_l.close()
+                t_leak.join(timeout=5.0)
+            self.assertFalse(any(leaked_cfg.encode("utf-8") in f for f in seen_leak), f"F-A7: host config_dir leaked to shim: {seen_leak}")
+            self.assertTrue(any(b"private_path_leaked" in f or b"error" in f for f in seen_leak), seen_leak)
+
+    def test_wiring_proof_fa8_claude_mounts_through_run_admission_session(self):
+        """F-A8: real run_admission_session() -> _run_multi_slot_session() -> _prepare_claude_session_mounts() -> agent args."""
+        from contextlib import nullcontext, suppress
+        from hashlib import sha256
+        import io
+        from oc_claude import live_route, t2c_pin, t2c_preflight, t2c_profiles, t2c_session_adapter
+        from oc_openai import session_admission, session_broker
+        from oc_openai.cli import StreamTerminal
+        from oc_providers.config import load_managed_provider_config_with_digest
+
+        with tempfile.TemporaryDirectory(prefix="oc-wiring-fa8-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg_root = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state_dir = home / ".local" / "state" / "oc-sandbox" / "claude"
+            lock_dir = base / "locks"
+            for d in (home, cfg_root, sbox, state_dir, lock_dir, sbox / "proj"):
+                d.mkdir(parents=True, mode=0o700, exist_ok=True)
+            src_inst = base / "src-inst"
+            src_inst.mkdir(mode=0o700)
+            (src_inst / "claude").write_text("#!/bin/sh\necho 2.1.257\n", encoding="ascii")
+            (src_inst / "claude").chmod(0o700)
+            mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg_root, sandbox_root=sbox, state_root=state_dir,
+                allow_closed_live_route_for_testing=True,
+            )
+            mgr.connect(
+                "work",
+                install_root=src_inst,
+                auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude", "acct-fa8-001"),
+                stream=io.StringIO(),
+                billing_prompt_fn=lambda _p: "y",
+            )
+            (cfg_root / "providers.toml").write_text(
+                '[providers.claude.work]\nenabled = true\nauth_mode = "subscription"\ntools = "off"\n',
+                encoding="ascii",
+            )
+            (cfg_root / "providers.toml").chmod(0o600)
+            seccomp_raw = b'{"defaultAction":"SCMP_ACT_ERRNO"}\n'
+            seccomp_sha = sha256(seccomp_raw).hexdigest()
+            seccomp_path = base / f"seccomp-{seccomp_sha[:32]}.json"
+            seccomp_path.write_bytes(seccomp_raw)
+
+            adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox, state_root=state_dir, home_dir=home,
+                mounted_homes=(sbox,),
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                feature_flags_fn=lambda _c: {},
+            )
+            intent = {
+                "instance": "default", "cwd": "proj", "workspace_mode": "explicit",
+                "caller_cwd": str(sbox), "lifecycle_dir": str(state_dir),
+                "sandbox": str(sbox), "worktree_repo": "", "worktree_branch": "",
+                "provider_filter": "claude/work", "cli_ui_mode": "default",
+            }
+            pod = "oc"
+            placement = {
+                "spec": {
+                    "instance": "default", "pod": pod, "agent": f"{pod}-agent",
+                    "relay": f"{pod}-openai-relay", "chromium": f"{pod}-chromium",
+                    "home_vol": f"{pod}-openai-home", "postgres": "", "pg_secret": "",
+                    "dind": "", "dind_run": "", "level": "s0:c7,c9",
+                    "relay_image": "a" * 64, "agent_image": "b" * 64, "agent_mem": "1g",
+                    "sandbox": str(sbox), "cwd": "proj", "seccomp": str(seccomp_path),
+                    "seccomp_digest": seccomp_sha, "hardening": f"seccomp-{seccomp_sha[:32]}-core0",
+                    "provider_filter": "claude/work", "cli_ui_mode": "default",
+                },
+                "pod_id": "c" * 64, "lifecycle_pid": os.getpid(), "fresh_pod": False,
+            }
+
+            class _LocalStreamTerm(StreamTerminal):
+                def __init__(self) -> None:
+                    super().__init__(io.StringIO("y\n"), io.StringIO(), io.StringIO())
+                    self.lines: list[str] = []
+                def attended(self) -> bool:
+                    return True
+                def write(self, msg: str) -> None:
+                    self.lines.append(msg)
+                def error(self, msg: str) -> None:
+                    self.lines.append(f"ERR: {msg}")
+                def confirm(self, _prompt: str) -> bool:
+                    return True
+
+            created_agent_args: list[list[str]] = []
+            fake_agent_id = "d" * 64
+
+            def _fake_podman(*args, **_kw):
+                argv = list(args)
+                if argv[:2] == ["volume", "exists"]:
+                    return subprocess.CompletedProcess(argv, 1, b"", b"")
+                if argv and argv[0] == "create":
+                    created_agent_args.append(argv)
+                    return subprocess.CompletedProcess(argv, 0, f"{fake_agent_id}\n".encode("ascii"), b"")
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            in_r, in_w = os.pipe()
+            out_r, out_w = os.pipe()
+            acks: list[bytes] = []
+
+            def _driver():
+                try:
+                    os.write(in_w, (json.dumps(intent) + "\n").encode("ascii"))
+                    c1 = os.read(out_r, 64)
+                    if c1:
+                        acks.append(c1)
+                    if c1 == b"ADMITTED\n":
+                        os.write(in_w, (json.dumps(placement) + "\n").encode("ascii"))
+                        c2 = os.read(out_r, 64)
+                        if c2:
+                            acks.append(c2)
+                finally:
+                    os.close(in_w)
+                    os.close(out_r)
+
+            t_drv = threading.Thread(target=_driver, daemon=True)
+            t_drv.start()
+            channel = session_admission.AdmissionChannel(in_r, out_w, parent=os.getppid())
+            term = _LocalStreamTerm()
+            def _fake_start_relay(_spec, _pod_id, handle, *_rest):
+                if handle.activate_route is not None:
+                    handle.activate_route()
+                return "e" * 64
+
+            def _fake_attach(agent_id, coordinator, stop_event, root, cleanup_state, cutover):
+                del agent_id, coordinator, stop_event, root, cutover
+                created_cb = cleanup_state.get("created")
+                if created_cb is not None:
+                    created_cb()
+                return 0
+
+            def _fake_teardown(coord, _agent_id=None):
+                for state in list(coord._slots.values()):
+                    with suppress(Exception):
+                        state.slot_cm.__exit__(None, None, None)
+                coord._slots.clear()
+                return None
+
+            try:
+                with (
+                    patch.object(live_route, "LIVE_ROUTE_OPEN", True),
+                    patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
+                    patch.object(session_broker, "check_devbox"),
+                    patch.object(session_broker, "check_host"),
+                    patch.object(
+                        session_admission, "load_managed_provider_config_with_digest",
+                        side_effect=lambda: load_managed_provider_config_with_digest(config_dir=cfg_root),
+                    ),
+                    patch.object(
+                        session_broker, "_resolve_adapters_and_lock_dir",
+                        return_value=({"claude": adapter}, lock_dir),
+                    ),
+                    patch.object(session_admission, "_lifecycle_guard", return_value=nullcontext()),
+                    patch.object(session_admission, "_report_prepared_workspace"),
+                    patch.object(session_admission.AdmissionTerminal, "attended", return_value=True),
+                    patch.object(session_admission.AdmissionTerminal, "confirm", return_value=True),
+                    patch.object(t2c_preflight, "verify_workstation_claude_preflight"),
+                    patch.object(session_broker, "podman", side_effect=_fake_podman),
+                    patch.object(session_broker, "_verify_pod_with_containers", return_value=("c" * 64, ())),
+                    patch.object(session_broker, "_ensure_containers_idle"),
+                    patch.object(session_broker, "_start_and_verify_slot_relay", side_effect=_fake_start_relay),
+                    patch.object(session_broker._SessionSlotCoordinator, "verify_create_receipt"),
+                    patch.object(session_broker, "_verify_agent_hardening"),
+                    patch.object(session_broker, "_attach_session_worker", side_effect=_fake_attach),
+                    patch.object(session_broker._SessionSlotCoordinator, "teardown_all", autospec=True, side_effect=_fake_teardown),
+                ):
+                    rc = session_admission.run_admission_session(channel, term)
+            finally:
+                with suppress(OSError):
+                    os.close(in_r)
+                with suppress(OSError):
+                    os.close(out_w)
+                t_drv.join(timeout=5.0)
+
+            self.assertEqual(rc, 0, f"F-A8 run_admission_session failed: lines={term.lines} acks={acks}")
+            self.assertEqual(acks, [b"ADMITTED\n", b"CREATED\n"])
+            self.assertEqual(len(created_agent_args), 1)
+            agent_argv = created_agent_args[0]
+            self.assertTrue(any(a.endswith(":/run/oc-claude/shim:ro,Z,nosuid,nodev") for a in agent_argv), agent_argv)
+            self.assertTrue(any(a.endswith(":/etc/oc-claude/routes.json:ro,Z,nosuid,nodev,noexec") for a in agent_argv), agent_argv)
+            self.assertTrue(any(a.endswith(":/run/oc-claude/empty-config:ro,Z,nosuid,nodev,noexec") for a in agent_argv), agent_argv)
+            self.assertIn("OPENCODE_CLAUDE_PATH=/run/oc-claude/shim", agent_argv)
+            self.assertIn("CLAUDE_CONFIG_DIR=/run/oc-claude/empty-config", agent_argv)
+            self.assertEqual(adapter._derived_cwd, "/sandbox/proj")
+            self.assertTrue(bool(adapter._foreign_labels))
+
+    def test_one_slot_exit_after_normal_result_title_race_interrupt_and_subagent_refusal(self):
+        """Decision 1 & 2: 1-slot holder exits after normal answer, title+main 12ms both orders, interrupt keeps process, subagent refused."""
+        import io
+        import sys
+        import time
+        from oc_claude import live_route, t2c_accounting, t2c_pin, t2c_profiles, t2c_session_adapter
+        from oc_providers.contracts import ProviderInstanceSpec
+        from oc_providers.launch_limits import LaunchBudgetCoordinator
+
+        # Fake claude that stays alive on stdin after normal result (just like real Claude Code 5m idle)
+        # AND supports interrupt + follow-up turn on the same process, or holds a turn open when prompt=="HOLD_OPEN".
+        claude_script = (
+            "import json, sys, time\n"
+            "sid = next(a.split('=',1)[1] for a in sys.argv[1:] if a.startswith('--session-id='))\n"
+            "for raw in sys.stdin:\n"
+            "    msg = json.loads(raw)\n"
+            "    if msg.get('type') == 'control_request':\n"
+            "        sub = msg['request']['subtype']\n"
+            "        if sub == 'initialize':\n"
+            "            sys.stdout.write(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':msg['request_id'],'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','subscriptionType':'Claude Max'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}}) + '\\n')\n"
+            "            sys.stdout.write(json.dumps({'type':'system','subtype':'init','uuid':'11111111-1111-4111-8111-111111111111','session_id':sid,'cwd':'/sandbox','tools':[],'mcp_servers':[],'model':'claude-sonnet-4-6','permissionMode':'default','slash_commands':[],'skills':[],'plugins':[],'apiKeySource':'none','claude_code_version':'2.1.257'}) + '\\n')\n"
+            "        elif sub == 'interrupt':\n"
+            "            sys.stdout.write(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':msg['request_id'],'response':{}}}) + '\\n')\n"
+            "            sys.stdout.write(json.dumps({'type':'result','subtype':'error_during_execution','is_error':False,'stop_reason':'interrupted','result':'','session_id':sid,'usage':{'input_tokens':2,'output_tokens':1}}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "    elif msg.get('type') == 'user':\n"
+            "        txt = msg['message']['content'][0]['text']\n"
+            "        if txt == 'WAIT_INTERRUPT':\n"
+            "            sys.stdout.write(json.dumps({'type':'assistant','session_id':sid,'message':{'id':'mw','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'text','text':'partial'}],'usage':{'input_tokens':2,'output_tokens':1}}}) + '\\n')\n"
+            "            sys.stdout.flush()\n"
+            "        elif txt == 'HOLD_OPEN':\n"
+            "            sys.stdout.write(json.dumps({'type':'assistant','session_id':sid,'message':{'id':'mh','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'text','text':'working'}],'usage':{'input_tokens':2,'output_tokens':1}}}) + '\\n')\n"
+            "            sys.stdout.flush()\n"
+            "            time.sleep(0.8)\n"
+            "            sys.stdout.write(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'done','session_id':sid,'usage':{'input_tokens':2,'output_tokens':1}}) + '\\n')\n"
+            "            sys.stdout.flush()\n"
+            "        else:\n"
+            "            if txt.startswith('SLOW:'):\n"
+            "                time.sleep(0.06)\n"
+            "            sys.stdout.write(json.dumps({'type':'assistant','session_id':sid,'message':{'id':'mr','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'text','text':'reply:' + txt}],'usage':{'input_tokens':4,'output_tokens':2}}}) + '\\n')\n"
+            "            sys.stdout.write(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'reply:' + txt,'session_id':sid,'usage':{'input_tokens':4,'output_tokens':2}}) + '\\n')\n"
+            "            sys.stdout.flush()\n"
+        )
+
+        def _write_frame(sock: socket.socket, obj: dict) -> None:
+            raw = (json.dumps(obj) + "\n").encode("utf-8")
+            sock.sendall(len(raw).to_bytes(4, "big") + raw)
+
+        def _read_frame(sock: socket.socket) -> dict:
+            hdr = b""
+            while len(hdr) < 4:
+                chunk = sock.recv(4 - len(hdr))
+                if not chunk:
+                    raise EOFError("stream closed")
+                hdr += chunk
+            n = int.from_bytes(hdr, "big")
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError("truncated frame")
+                buf.extend(chunk)
+            return json.loads(buf.decode("utf-8"))
+
+        def _open_conn(sock_path: Path, proof: bytes, token: str, model: str, session_id: str) -> socket.socket:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(5.0)
+            s.connect(str(sock_path))
+            raw_proof = bytes.fromhex(proof.decode("ascii").strip()) if len(proof.strip()) == 64 else proof
+            s.sendall(t2c_session_adapter.PROOF_PREFIX + raw_proof)
+            _write_frame(s, {
+                "worker_token": token,
+                "argv": [
+                    "/run/oc-claude/shim", "--output-format", "stream-json", "--input-format", "stream-json",
+                    "--verbose", "--strict-mcp-config", "--no-session-persistence",
+                    f"--model={model}", f"--session-id={session_id}",
+                ],
+                "cwd": "/sandbox",
+                "env": dict(t2c_launch.EXPECTED_SDK_ENV_CONSTANTS),
+            })
+            return s
+
+        def _run_turn_keep_open(sock_path: Path, proof: bytes, token: str, model: str, session_id: str, text: str) -> tuple[socket.socket, dict]:
+            """Run one turn and intentionally keep the client socket open (mimicking OpenCode's 5-min idle hold)."""
+            s = _open_conn(sock_path, proof, token, model, session_id)
+            try:
+                _write_frame(s, {"type": "control_request", "request_id": f"i-{session_id}", "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []}})
+                init_resp = _read_frame(s)
+                if init_resp.get("type") != "control_response":
+                    return s, init_resp
+                sys_init = _read_frame(s)
+                if sys_init.get("type") != "system":
+                    return s, sys_init
+                _write_frame(s, {"type": "user", "uuid": session_id, "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+                last = {}
+                while True:
+                    fr = _read_frame(s)
+                    last = fr
+                    if fr.get("type") == "result":
+                        return s, last
+            except BaseException:
+                s.close()
+                raise
+
+        with tempfile.TemporaryDirectory(prefix="oc-one-slot-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg_root = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state_dir = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg_root, sbox, state_dir):
+                d.mkdir(parents=True, mode=0o700)
+            src_inst = base / "src-inst"
+            src_inst.mkdir(mode=0o700)
+            (src_inst / "claude").write_text("#!/bin/sh\necho 2.1.257\n", encoding="ascii")
+            (src_inst / "claude").chmod(0o700)
+            mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg_root, sandbox_root=sbox, state_root=state_dir,
+                allow_closed_live_route_for_testing=True,
+            )
+            mgr.connect(
+                "work", install_root=src_inst,
+                auth_runner=lambda _b, _c: t2c_profiles.AuthStatusResult("2.1.257", "claude", "acct-oneslot-001"),
+                stream=io.StringIO(), billing_prompt_fn=lambda _p: "y",
+            )
+
+            spawned_pids: list[int] = []
+
+            def _runner_factory(*, holder_argv, **_kw):
+                proc = subprocess.Popen(
+                    [sys.executable, "-IB", "-c", claude_script, *holder_argv[1:]],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                spawned_pids.append(proc.pid)
+                return t2c_session_adapter.SpawnedClaudeProcess(proc=proc, kill_fn=lambda: proc.kill())
+
+            adapter = t2c_session_adapter.ClaudeT2cSessionAdapter(
+                config_root=cfg_root, sandbox_root=sbox, state_root=state_dir, home_dir=home,
+                mounted_homes=(sbox,), runner_factory=_runner_factory,
+                version_probe_fn=lambda r, p: (p.claude_version, t2c_pin.compute_tree_digest(r)),
+                feature_flags_fn=lambda _c: {},
+            )
+            # Explicitly single Claude slot (claude_slot_count=1 -> _multi_instance=False)
+            adapter.configure_launch_context(derived_cwd="/sandbox", claude_slot_count=1)
+            self.assertFalse(adapter._multi_instance)
+            spec = ProviderInstanceSpec(kind="claude", label="work", enabled=True, auth_mode="subscription")
+            tok = "tok-oneslot"
+            opaque = t2c_session_adapter.claude_opaque_model_id("claude--work", "claude-sonnet-4-6", tok)
+            slot_root = base / "slot0"
+            slot_root.mkdir(mode=0o700)
+
+            orig_opts = t2c_session_adapter.ClaudeBrokerOptions
+            with (
+                patch.object(live_route, "LIVE_ROUTE_OPEN", True),
+                patch.object(live_route, "REQUIRED_CLOSED_GAPS_BEFORE_OPEN", ()),
+                patch.object(
+                    t2c_session_adapter,
+                    "ClaudeBrokerOptions",
+                    side_effect=lambda *a, **kw: orig_opts(*a, **{**kw, "refresh_lock_timeout_s": 0.35}),
+                ),
+            ):
+                pf = adapter.preflight_instance(spec)
+                self.assertEqual(pf.readiness, ReadinessState.READY)
+                with adapter.open_slot(
+                    pf, slot_index=0, slot_root=slot_root, port=8401, worker_token=tok,
+                    acknowledged_exposure_digest=None, on_revoke=lambda _i: None,
+                    request_budget=LaunchBudgetCoordinator().budget_for("claude--work", "claude/work"),
+                ) as handle:
+                    assert handle.activate_route is not None
+                    handle.activate_route()
+                    sock_path = handle.relay_paths.provider_socket
+                    proof = handle.relay_paths.proof_file.read_bytes()
+
+                    # 1. Single slot: turn 1 finishes normally (client keeps socket open like OpenCode 5m idle),
+                    #    yet holder exits immediately so turn 2 with a new session_id starts WITHOUT waiting!
+                    s1, r1 = _run_turn_keep_open(sock_path, proof, tok, opaque, "11111111-1111-4111-8111-111111111111", "first")
+                    try:
+                        self.assertEqual(r1.get("result"), "reply:first")
+                        t0 = time.monotonic()
+                        s2, r2 = _run_turn_keep_open(sock_path, proof, tok, opaque, "22222222-2222-4222-8222-222222222222", "second")
+                        elapsed = time.monotonic() - t0
+                        try:
+                            self.assertEqual(r2.get("result"), "reply:second")
+                            self.assertLess(elapsed, 0.30, f"turn 2 waited on idle turn 1 holder ({elapsed:.2f}s)")
+                        finally:
+                            s2.close()
+                    finally:
+                        s1.close()
+
+                    # 2. Title call + main turn started 12 ms apart: BOTH succeed in BOTH orders!
+                    for order_idx, (order_name, first_prompt, second_prompt) in enumerate((
+                        ("title_first", "title", "SLOW:main"),
+                        ("main_first", "SLOW:main", "title"),
+                    ), start=3):
+                        results: dict[str, dict] = {}
+                        socks: list[socket.socket] = []
+
+                        def _worker(tag: str, prompt: str, delay_s: float, sid: str) -> None:
+                            if delay_s > 0:
+                                time.sleep(delay_s)
+                            sc, res = _run_turn_keep_open(sock_path, proof, tok, opaque, sid, prompt)
+                            socks.append(sc)
+                            results[tag] = res
+
+                        sid_a = f"{order_idx}0000000-0000-4000-8000-000000000001"
+                        sid_b = f"{order_idx}0000000-0000-4000-8000-000000000002"
+                        t_a = threading.Thread(target=_worker, args=("a", first_prompt, 0.0, sid_a), daemon=True)
+                        t_b = threading.Thread(target=_worker, args=("b", second_prompt, 0.012, sid_b), daemon=True)
+                        t_a.start()
+                        t_b.start()
+                        t_a.join(timeout=5.0)
+                        t_b.join(timeout=5.0)
+                        for sc in socks:
+                            sc.close()
+                        self.assertEqual(results.get("a", {}).get("result"), f"reply:{first_prompt}", (order_name, results))
+                        self.assertEqual(results.get("b", {}).get("result"), f"reply:{second_prompt}", (order_name, results))
+
+                    # 3. Interrupted answer keeps the holder process alive for a follow-up turn on the SAME stream (lane M3)!
+                    pids_before = len(spawned_pids)
+                    s_int = _open_conn(sock_path, proof, tok, opaque, "55555555-5555-4555-8555-555555555555")
+                    try:
+                        _write_frame(s_int, {"type": "control_request", "request_id": "i-int", "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []}})
+                        self.assertEqual(_read_frame(s_int).get("type"), "control_response")
+                        self.assertEqual(_read_frame(s_int).get("type"), "system")
+                        _write_frame(s_int, {"type": "user", "uuid": "55555555-5555-4555-8555-555555555551", "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": "WAIT_INTERRUPT"}]}})
+                        self.assertEqual(_read_frame(s_int).get("type"), "assistant")
+                        _write_frame(s_int, {"type": "control_request", "request_id": "int-1", "request": {"subtype": "interrupt"}})
+                        got_int_result = False
+                        for _ in range(3):
+                            fr = _read_frame(s_int)
+                            if fr.get("type") == "result" and fr.get("stop_reason") == "interrupted":
+                                got_int_result = True
+                                break
+                        self.assertTrue(got_int_result)
+                        # Follow-up turn on the SAME stream succeeds on the SAME live holder PID!
+                        _write_frame(s_int, {"type": "user", "uuid": "55555555-5555-4555-8555-555555555552", "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": "after-interrupt"}]}})
+                        res_after = {}
+                        while True:
+                            fr = _read_frame(s_int)
+                            res_after = fr
+                            if fr.get("type") == "result":
+                                break
+                        self.assertEqual(res_after.get("result"), "reply:after-interrupt")
+                        self.assertEqual(len(spawned_pids), pids_before + 1, "interrupted answer did not keep the same holder process")
+                    finally:
+                        s_int.close()
+
+                    # 4. Nested Claude subagent during an active parent turn gets the clear refusal text!
+                    parent_done: dict[str, dict] = {}
+                    sub_done: dict[str, dict] = {}
+                    parent_started = threading.Event()
+
+                    def _run_parent() -> None:
+                        s_p = _open_conn(sock_path, proof, tok, opaque, "66666666-6666-4666-8666-666666666666")
+                        try:
+                            _write_frame(s_p, {"type": "control_request", "request_id": "i-par", "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []}})
+                            _read_frame(s_p)
+                            _read_frame(s_p)
+                            _write_frame(s_p, {"type": "user", "uuid": "66666666-6666-4666-8666-666666666661", "parent_tool_use_id": None, "client_composed": True, "message": {"role": "user", "content": [{"type": "text", "text": "HOLD_OPEN"}]}})
+                            _read_frame(s_p)  # assistant "working"
+                            parent_started.set()
+                            parent_done["res"] = _read_frame(s_p)
+                        finally:
+                            s_p.close()
+
+                    t_par = threading.Thread(target=_run_parent, daemon=True)
+                    t_par.start()
+                    self.assertTrue(parent_started.wait(timeout=3.0))
+                    s_sub = _open_conn(sock_path, proof, tok, opaque, "77777777-7777-4777-8777-777777777777")
+                    try:
+                        sub_done["res"] = _read_frame(s_sub)
+                    finally:
+                        s_sub.close()
+                    t_par.join(timeout=5.0)
+                    sub_msg = str(sub_done.get("res", {}).get("result", ""))
+                    self.assertTrue(sub_done.get("res", {}).get("is_error"), sub_done)
+                    self.assertIn("nested Claude subagents", sub_msg)
+                    self.assertIn("only one Claude turn", sub_msg)
 
 
 if __name__ == "__main__":
