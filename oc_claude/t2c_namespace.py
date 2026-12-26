@@ -44,6 +44,35 @@ _PROFILE_LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z", re.ASCII)
 _REAL_CLI_MODE_NOTE_DIRS: frozenset[str] = frozenset({
     "plugins", "sessions", "dev-mods", "rm-guard", "seed-admin",
 })
+HOST_PYTHON_PATH = _PYTHON
+PUBLIC_CA_DEST_PATHS: tuple[str, ...] = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+)
+SYSTEM_PUBLIC_CA_PATHS: tuple[str, ...] = PUBLIC_CA_DEST_PATHS
+_MAX_TRUSTED_SYMLINK_HOPS = 16
+BWRAP_REQUIRED_SINGLETON_FLAGS: tuple[str, ...] = (
+    "--unshare-all", "--unshare-user", "--disable-userns",
+    "--new-session", "--die-with-parent", "--clearenv",
+)
+BWRAP_CAP_DROP_VALUE = "ALL"
+BWRAP_PROC_MOUNT = "/proc"
+BWRAP_DEV_MOUNT = "/dev"
+BWRAP_ETC_MOUNT = "/etc"
+BWRAP_USR_MOUNT = "/usr"
+_LIB_MOUNT = "/lib"
+_LIB64_MOUNT = "/lib64"
+_LD_SO_CACHE_PATH = "/etc/ld.so.cache"
+BWRAP_ALLOWED_SYMLINKS: frozenset[tuple[str, str]] = frozenset({
+    ("usr/bin", "/bin"),
+    ("usr/lib", _LIB_MOUNT),
+    ("usr/lib64", _LIB64_MOUNT),
+})
+BWRAP_SYSTEM_RO_IDENTITY_DESTS: frozenset[str] = frozenset({BWRAP_USR_MOUNT, _LIB_MOUNT, _LIB64_MOUNT})
+BWRAP_REQUIRED_RO_BIND_DESTS: frozenset[str] = frozenset({
+    BWRAP_USR_MOUNT, BWRAP_ETC_MOUNT, _MANAGED_SETTINGS_MOUNT, _BIN_MOUNT,
+})
+BWRAP_REQUIRE_EGRESS_BRIDGE_FLAG = "--require-egress-bridge"
 _CLAUDE_BACKUP_NAME_RE = re.compile(r"^\.claude\.json\.backup\.\d{1,20}\Z", re.ASCII)
 _MAX_SCAN_DEPTH = 16
 _MAX_SCAN_ENTRIES = 4096
@@ -59,8 +88,9 @@ _FORBIDDEN_HOLDER_ENV_PREFIXES: tuple[str, ...] = (
     "ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_OAUTH_", "LD_", "PYTHON",
 )
 _TMP_MOUNT = os.path.join("/", "tmp")
+BWRAP_WRITABLE_BIND_DESTS: frozenset[str] = frozenset({_TMP_MOUNT, _CFG_MOUNT, _SCRATCH_MOUNT})
 _PASSWD_HOME_FORBIDDEN_MOUNTS: tuple[str, ...] = (
-    "/etc", "/usr", "/bin", "/lib", "/lib64", "/proc", "/dev", _TMP_MOUNT,
+    "/etc", "/usr", "/bin", _LIB_MOUNT, _LIB64_MOUNT, "/proc", "/dev", _TMP_MOUNT,
     _BIN_MOUNT, _CFG_MOUNT, _SCRATCH_MOUNT, _MANAGED_SETTINGS_MOUNT,
 )
 
@@ -177,6 +207,7 @@ if os.path.realpath(target_exe) != expected_exe or target_exe != os.path.join(ro
     raise SystemExit(126)
 os.execv(target_exe, argv[3:])
 """
+BWRAP_TRAMPOLINE_PREFIX: tuple[str, ...] = (_PYTHON, "-IBS", "-c", _PRE_EXEC_TRAMPOLINE)
 
 _HOLDER_INTERNAL_MOUNTS: tuple[str, ...] = (
     _BIN_MOUNT,
@@ -254,23 +285,294 @@ def _write_private_file(path: Path, text: str) -> None:
         os.close(fd)
 
 
-def _stage_public_ca_mounts(system_ca_paths: Sequence[Path] = (
-    Path("/etc/ssl/certs/ca-certificates.crt"),
-    Path("/etc/pki/tls/certs/ca-bundle.crt"),
-)) -> tuple[str, ...]:
-    """Return read-only bwrap mounts for the public system root CA bundle when present (never custom/MITM CA)."""
+class _NonExecutableSystemFileError(Exception):
+    """Internal signal distinguishing a non-executable trusted binary from a custody failure."""
+
+
+def _is_valid_abs_norm_path(path: object, *, allow_root: bool) -> bool:
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        return False
+    if not allow_root and path == "/":
+        return False
+    if _has_forbidden_control_chars(path, allow_ws=False):
+        return False
+    return os.path.normpath(path) == path
+
+
+def _is_trusted_owner_and_mode(st: os.stat_result, *, allowed_uids: tuple[int, ...]) -> bool:
+    return st.st_uid in allowed_uids and (stat.S_IMODE(st.st_mode) & 0o022) == 0
+
+
+def _close_fd_stack(fd_stack: list[int]) -> None:
+    while fd_stack:
+        os.close(fd_stack.pop())
+
+
+def _open_trusted_root_fd(
+    root_dir: str,
+    *,
+    allowed_uids: tuple[int, ...],
+    refusal_code: str,
+    refusal_field: str,
+) -> int:
+    if not _is_valid_abs_norm_path(root_dir, allow_root=True):
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+    try:
+        cur_fd = os.open("/", _OPEN_DIR)
+    except OSError:
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream") from None
+    try:
+        if not _is_trusted_owner_and_mode(os.fstat(cur_fd), allowed_uids=allowed_uids):
+            raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+        for seg in (p for p in root_dir.split("/") if p):
+            nxt_fd = os.open(seg, _OPEN_DIR, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            if not _is_trusted_owner_and_mode(os.fstat(cur_fd), allowed_uids=allowed_uids):
+                raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+        return cur_fd
+    except OSError:
+        os.close(cur_fd)
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream") from None
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _follow_trusted_symlink(
+    seg: str,
+    *,
+    cur_fd: int,
+    fd_stack: list[int],
+    path_stack: list[str],
+    pending: list[str],
+    hops: int,
+    refusal_code: str,
+    refusal_field: str,
+) -> int:
+    if hops >= _MAX_TRUSTED_SYMLINK_HOPS:
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+    try:
+        target = os.readlink(seg, dir_fd=cur_fd)
+    except OSError:
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream") from None
+    if not target or _has_forbidden_control_chars(target, allow_ws=False):
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+    if target.endswith("/") and not pending:
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+    if target.startswith("/"):
+        while len(fd_stack) > 1:
+            os.close(fd_stack.pop())
+        path_stack.clear()
+    pending.extend(reversed([p for p in target.split("/") if p]))
+    return hops + 1
+
+
+def _step_intermediate_dir(
+    seg: str,
+    *,
+    cur_fd: int,
+    allowed_uids: tuple[int, ...],
+    fd_stack: list[int],
+    path_stack: list[str],
+    refusal_code: str,
+    refusal_field: str,
+) -> None:
+    try:
+        nxt_fd = os.open(seg, _OPEN_DIR, dir_fd=cur_fd)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream") from None
+    if not _is_trusted_owner_and_mode(os.fstat(nxt_fd), allowed_uids=allowed_uids):
+        os.close(nxt_fd)
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+    fd_stack.append(nxt_fd)
+    path_stack.append(seg)
+
+
+def _verify_trusted_leaf_fd(
+    seg: str,
+    *,
+    cur_fd: int,
+    allowed_uids: tuple[int, ...],
+    require_executable: bool,
+    refusal_code: str,
+    refusal_field: str,
+) -> None:
+    try:
+        leaf_fd = os.open(seg, _OPEN_RO_NOFOLLOW, dir_fd=cur_fd)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream") from None
+    try:
+        st = os.fstat(leaf_fd)
+    finally:
+        os.close(leaf_fd)
+    if not stat.S_ISREG(st.st_mode) or not _is_trusted_owner_and_mode(st, allowed_uids=allowed_uids):
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+    if require_executable and (stat.S_IMODE(st.st_mode) & 0o111) == 0:
+        raise _NonExecutableSystemFileError(refusal_field)
+
+
+def _lstat_at_dir_fd(seg: str, *, cur_fd: int, refusal_code: str, refusal_field: str) -> os.stat_result:
+    try:
+        return os.lstat(seg, dir_fd=cur_fd)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream") from None
+
+
+def _pop_parent_dir(fd_stack: list[int], path_stack: list[str]) -> None:
+    if len(fd_stack) > 1:
+        os.close(fd_stack.pop())
+        path_stack.pop()
+
+
+def _walk_trusted_system_file(
+    target_path: str,
+    *,
+    root_dir: str = "/",
+    allow_nobody_uid: bool = False,
+    require_executable: bool = False,
+    allow_symlinks: bool = True,
+    refusal_code: str,
+    refusal_field: str,
+) -> str:
+    """Resolve target_path hop-by-hop strictly inside root_dir, verifying every ancestor, symlink, and leaf."""
+    if not _is_valid_abs_norm_path(target_path, allow_root=False):
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+    allowed_uids = (0, _OVERFLOW_NOBODY_UID) if allow_nobody_uid else (0,)
+    root_fd = _open_trusted_root_fd(root_dir, allowed_uids=allowed_uids, refusal_code=refusal_code, refusal_field=refusal_field)
+    fd_stack: list[int] = [root_fd]
+    path_stack: list[str] = []
+    pending = [p for p in target_path.split("/") if p][::-1]
+    hops = 0
+    try:
+        while pending:
+            seg = pending.pop()
+            if seg == ".":
+                continue
+            if seg == "..":
+                _pop_parent_dir(fd_stack, path_stack)
+                continue
+            cur_fd = fd_stack[-1]
+            lst = _lstat_at_dir_fd(seg, cur_fd=cur_fd, refusal_code=refusal_code, refusal_field=refusal_field)
+            if stat.S_ISLNK(lst.st_mode):
+                if not allow_symlinks or lst.st_uid not in allowed_uids:
+                    raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+                hops = _follow_trusted_symlink(
+                    seg, cur_fd=cur_fd, fd_stack=fd_stack, path_stack=path_stack,
+                    pending=pending, hops=hops, refusal_code=refusal_code, refusal_field=refusal_field,
+                )
+                continue
+            if pending:
+                _step_intermediate_dir(
+                    seg, cur_fd=cur_fd, allowed_uids=allowed_uids, fd_stack=fd_stack,
+                    path_stack=path_stack, refusal_code=refusal_code, refusal_field=refusal_field,
+                )
+                continue
+            _verify_trusted_leaf_fd(
+                seg, cur_fd=cur_fd, allowed_uids=allowed_uids, require_executable=require_executable,
+                refusal_code=refusal_code, refusal_field=refusal_field,
+            )
+            return "/" + "/".join((*path_stack, seg))
+        raise T2cRefusal(refusal_code, direction=_DIR_HOST, message_type=_MSG_NS, field=refusal_field, refusal_class="upstream")
+    finally:
+        _close_fd_stack(fd_stack)
+
+
+def resolve_trusted_public_ca_bundle(
+    system_ca_paths: Sequence[str | Path] = SYSTEM_PUBLIC_CA_PATHS,
+    *,
+    root_dir: str | Path = "/",
+    allow_nobody_uid: bool = False,
+) -> str:
+    """Resolve and verify the system public root CA bundle hop-by-hop inside root_dir (never custom/MITM CA).
+
+    allow_nobody_uid=True is permitted ONLY for the early container-side check under /run/host.
+    The authoritative real-host check in t2c_egress_bridge.py always enforces root_dir='/' and UID 0 only.
+    """
     for candidate in system_ca_paths:
         try:
-            resolved = candidate.resolve(strict=True)
-            info = resolved.lstat()
-        except OSError:
-            continue
-        if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not (info.st_mode & 0o022):
-            return (
-                "--ro-bind", str(resolved), "/etc/ssl/certs/ca-certificates.crt",
-                "--ro-bind", str(resolved), "/etc/pki/tls/certs/ca-bundle.crt",
+            return _walk_trusted_system_file(
+                str(candidate),
+                root_dir=str(root_dir),
+                allow_nobody_uid=allow_nobody_uid,
+                require_executable=False,
+                allow_symlinks=True,
+                refusal_code="untrusted_public_ca_bundle",
+                refusal_field="public_ca_bundle",
             )
-    return ()
+        except FileNotFoundError:
+            continue
+    raise T2cRefusal(
+        "missing_public_ca_bundle",
+        direction=_DIR_HOST,
+        message_type=_MSG_NS,
+        field="public_ca_bundle",
+        refusal_class="upstream",
+    )
+
+
+def verify_trusted_python_binary(
+    python_path: str = HOST_PYTHON_PATH,
+    *,
+    root_dir: str | Path = "/",
+    allow_nobody_uid: bool = False,
+) -> str:
+    """Verify host /usr/bin/python3 and every parent directory hop-by-hop (root-owned, non-0o022, executable).
+
+    Root-owned symlinks confined within root_dir (e.g. /usr/bin/python3 -> python3.15) are followed safely.
+    """
+    try:
+        return _walk_trusted_system_file(
+            python_path,
+            root_dir=str(root_dir),
+            allow_nobody_uid=allow_nobody_uid,
+            require_executable=True,
+            allow_symlinks=True,
+            refusal_code="untrusted_python_binary",
+            refusal_field="python3",
+        )
+    except (FileNotFoundError, _NonExecutableSystemFileError):
+        raise T2cRefusal(
+            "untrusted_python_binary",
+            direction=_DIR_HOST,
+            message_type=_MSG_NS,
+            field="python3",
+            refusal_class="upstream",
+        ) from None
+
+
+def public_ca_mount_args(resolved_ca_path: str) -> tuple[str, ...]:
+    """Build read-only bwrap bind mounts mapping one verified host CA bundle to standard bundle paths."""
+    return (
+        "--ro-bind", resolved_ca_path, PUBLIC_CA_DEST_PATHS[0],
+        "--ro-bind", resolved_ca_path, PUBLIC_CA_DEST_PATHS[1],
+    )
+
+
+def _verify_early_public_ca_bundle(
+    run_host_root: Path = _RUN_HOST_ROOT,
+    *,
+    system_ca_paths: Sequence[str | Path] = SYSTEM_PUBLIC_CA_PATHS,
+) -> str:
+    """Early fail-fast host public CA check in prepare_t2c_namespace (never replaces real-host starter check)."""
+    if _is_in_host_container(run_host_root):
+        return resolve_trusted_public_ca_bundle(system_ca_paths, root_dir=run_host_root, allow_nobody_uid=True)
+    return resolve_trusted_public_ca_bundle(system_ca_paths, root_dir="/", allow_nobody_uid=False)
+
+
+def _stage_public_ca_mounts(
+    system_ca_paths: Sequence[str | Path] = SYSTEM_PUBLIC_CA_PATHS,
+    *,
+    run_host_root: Path = _RUN_HOST_ROOT,
+) -> tuple[str, ...]:
+    """Early fail-fast public CA mount staging (re-resolved and verified authoritatively on the real host)."""
+    return public_ca_mount_args(_verify_early_public_ca_bundle(run_host_root, system_ca_paths=system_ca_paths))
 
 
 def _stage_namespace_dirs(
@@ -494,26 +796,64 @@ def create_sealed_seccomp_memfd(bpf_bytes: bytes) -> int:
         ) from None
 
 
+def _inspect_system_lib_entry(root_fd: int, leaf: str, *, allowed_uids: tuple[int, ...]) -> tuple[str, ...]:
+    try:
+        st = os.lstat(leaf, dir_fd=root_fd)
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream") from None
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target = os.readlink(leaf, dir_fd=root_fd)
+        except OSError:
+            raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream") from None
+        if st.st_uid not in allowed_uids or target not in (f"usr/{leaf}", f"/usr/{leaf}"):
+            raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream")
+        return ("--symlink", f"usr/{leaf}", f"/{leaf}")
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            dfd = os.open(leaf, _OPEN_DIR, dir_fd=root_fd)
+        except OSError:
+            raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream") from None
+        try:
+            dst = os.fstat(dfd)
+        finally:
+            os.close(dfd)
+        if not _is_trusted_owner_and_mode(dst, allowed_uids=allowed_uids):
+            raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream")
+        return ("--ro-bind", f"/{leaf}", f"/{leaf}")
+    raise T2cRefusal("untrusted_system_mount", direction=_DIR_HOST, message_type=_MSG_NS, field=leaf, refusal_class="upstream")
+
+
 def _bwrap_readonly_root_mounts(*, sys_root: Path = Path("/"), include_ld_cache: bool = False) -> tuple[str, ...]:
     """Build minimal vetted read-only system mounts shared by holder and version-probe bwrap invocations."""
-    args: list[str] = ["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin"]
-    for leaf in ("lib", "lib64"):
-        target = sys_root / leaf
-        try:
-            st = os.lstat(target)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            args.extend(["--symlink", f"usr/{leaf}", f"/{leaf}"])
-        elif stat.S_ISDIR(st.st_mode):
-            args.extend(["--ro-bind", f"/{leaf}", f"/{leaf}"])
+    allow_nobody = sys_root != Path("/")
+    allowed_uids = (0, _OVERFLOW_NOBODY_UID) if allow_nobody else (0,)
+    root_fd = _open_trusted_root_fd(
+        str(sys_root), allowed_uids=allowed_uids, refusal_code="untrusted_system_mount", refusal_field="sys_root",
+    )
+    args: list[str] = ["--ro-bind", BWRAP_USR_MOUNT, BWRAP_USR_MOUNT, "--symlink", "usr/bin", "/bin"]
+    try:
+        for leaf in ("lib", "lib64"):
+            args.extend(_inspect_system_lib_entry(root_fd, leaf, allowed_uids=allowed_uids))
+    finally:
+        os.close(root_fd)
     if include_ld_cache:
-        ld_cache = sys_root / "etc" / "ld.so.cache"
         try:
-            if stat.S_ISREG(os.lstat(ld_cache).st_mode):
-                args.extend(["--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"])
-        except OSError:
+            _walk_trusted_system_file(
+                _LD_SO_CACHE_PATH,
+                root_dir=str(sys_root),
+                allow_nobody_uid=allow_nobody,
+                require_executable=False,
+                allow_symlinks=False,
+                refusal_code="untrusted_ld_so_cache",
+                refusal_field="ld.so.cache",
+            )
+        except FileNotFoundError:
             pass
+        else:
+            args.extend(["--ro-bind", _LD_SO_CACHE_PATH, _LD_SO_CACHE_PATH])
     return tuple(args)
 
 
@@ -561,60 +901,48 @@ def _is_in_host_container(run_host_root: Path = _RUN_HOST_ROOT) -> bool:
 def verify_trusted_bwrap_binary(
     bwrap_path: str = HOST_BWRAP_PATH,
     *,
+    root_dir: str | Path = "/",
     allow_nobody_uid: bool = False,
 ) -> None:
-    """Verify bwrap and every ancestor directory hop-by-hop (no symlinks, root-owned, non-0o022, executable).
+    """Verify bwrap and every ancestor directory (including /) hop-by-hop (no symlinks, root-owned, non-0o022, executable).
 
     allow_nobody_uid=True is permitted ONLY for the early container-side check under /run/host,
     where rootless user namespaces map host root UID 0 to overflowuid 65534. The authoritative
-    real-host check in t2c_egress_bridge.main() always enforces UID 0 only.
+    real-host check in t2c_egress_bridge.main() always enforces root_dir='/' and UID 0 only.
     """
-    if (
-        type(bwrap_path) is not str
-        or not bwrap_path.startswith("/")
-        or bwrap_path == "/"
-        or _has_forbidden_control_chars(bwrap_path, allow_ws=False)
-        or os.path.normpath(bwrap_path) != bwrap_path
-    ):
-        raise T2cRefusal("untrusted_bwrap_binary", direction=_DIR_HOST, message_type=_MSG_NS, field="bwrap", refusal_class="upstream")
-    allowed_uids = (0, _OVERFLOW_NOBODY_UID) if allow_nobody_uid else (0,)
-    parts = [p for p in bwrap_path.split("/") if p]
-    parents, leaf = parts[:-1], parts[-1]
     try:
-        dir_fd = os.open("/", _OPEN_DIR)
-    except OSError:
-        raise T2cRefusal("untrusted_bwrap_binary", direction=_DIR_HOST, message_type=_MSG_NS, field="bwrap", refusal_class="upstream") from None
-    try:
-        for seg in parents:
-            next_fd = os.open(seg, _OPEN_DIR, dir_fd=dir_fd)
-            os.close(dir_fd)
-            dir_fd = next_fd
-            dst = os.fstat(dir_fd)
-            if dst.st_uid not in allowed_uids or (stat.S_IMODE(dst.st_mode) & 0o022) != 0:
-                raise T2cRefusal("untrusted_bwrap_binary", direction=_DIR_HOST, message_type=_MSG_NS, field="bwrap", refusal_class="upstream")
-        leaf_fd = os.open(leaf, _OPEN_RO_NOFOLLOW, dir_fd=dir_fd)
-        try:
-            st = os.fstat(leaf_fd)
-        finally:
-            os.close(leaf_fd)
-    except OSError:
-        raise T2cRefusal("untrusted_bwrap_binary", direction=_DIR_HOST, message_type=_MSG_NS, field="bwrap", refusal_class="upstream") from None
-    finally:
-        os.close(dir_fd)
-    mode = stat.S_IMODE(st.st_mode)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid not in allowed_uids or (mode & 0o022) != 0 or (mode & 0o111) == 0:
-        raise T2cRefusal("untrusted_bwrap_binary", direction=_DIR_HOST, message_type=_MSG_NS, field="bwrap", refusal_class="upstream")
+        _walk_trusted_system_file(
+            bwrap_path,
+            root_dir=str(root_dir),
+            allow_nobody_uid=allow_nobody_uid,
+            require_executable=True,
+            allow_symlinks=False,
+            refusal_code="untrusted_bwrap_binary",
+            refusal_field="bwrap",
+        )
+    except (FileNotFoundError, _NonExecutableSystemFileError):
+        raise T2cRefusal(
+            "untrusted_bwrap_binary",
+            direction=_DIR_HOST,
+            message_type=_MSG_NS,
+            field="bwrap",
+            refusal_class="upstream",
+        ) from None
 
 
 def _verify_early_bwrap_binary(run_host_root: Path = _RUN_HOST_ROOT) -> None:
     """Early fail-fast bwrap check in prepare_t2c_namespace (never replaces real-host starter verification)."""
     if _is_in_host_container(run_host_root):
-        # In a rootless container (e.g. devbox), host UID 0 under /run/host may map to overflowuid 65534.
-        # Allow 65534 ONLY in this early container-side check; t2c_egress_bridge.main() on the real host
-        # always enforces UID 0 only.
-        verify_trusted_bwrap_binary(f"{run_host_root}{HOST_BWRAP_PATH}", allow_nobody_uid=True)
+        verify_trusted_bwrap_binary(HOST_BWRAP_PATH, root_dir=run_host_root, allow_nobody_uid=True)
     else:
-        verify_trusted_bwrap_binary(HOST_BWRAP_PATH, allow_nobody_uid=False)
+        verify_trusted_bwrap_binary(HOST_BWRAP_PATH, root_dir="/", allow_nobody_uid=False)
+
+
+def _verify_early_python_binary(run_host_root: Path = _RUN_HOST_ROOT) -> str:
+    """Early caller-side pre-exec check for host /usr/bin/python3 before systemd-run spawns it."""
+    if _is_in_host_container(run_host_root):
+        return verify_trusted_python_binary(HOST_PYTHON_PATH, root_dir=run_host_root, allow_nobody_uid=True)
+    return verify_trusted_python_binary(HOST_PYTHON_PATH, root_dir="/", allow_nobody_uid=False)
 
 
 def prepare_t2c_namespace(
@@ -635,6 +963,7 @@ def prepare_t2c_namespace(
 ) -> T2cNamespacePlan:
     """Build the exact rootless systemd-run --user + bwrap command for one Claude T2c child."""
     _verify_early_bwrap_binary()
+    _verify_early_python_binary()
     uid, gid = os.getuid(), os.getgid()
     _require_private_dir(runtime_root, uid=uid, field="runtime_root")
     _require_private_dir(claude_config_dir, uid=uid, field="claude_config_dir")
@@ -656,7 +985,8 @@ def prepare_t2c_namespace(
     setenv_args = tuple(arg for key, val in sorted(holder_env.items()) for arg in ("--setenv", key, val))
     seccomp_args = ("--seccomp", str(seccomp_fd)) if seccomp_fd is not None else ()
     ca_args = _stage_public_ca_mounts() if egress_bridge_required else ()
-    trampoline_flags = ("--require-egress-bridge",) if egress_bridge_required else ()
+    trampoline_flags = (BWRAP_REQUIRE_EGRESS_BRIDGE_FLAG,) if egress_bridge_required else ()
+    sys_root = _RUN_HOST_ROOT if _is_in_host_container() else Path("/")
     argv = (
         "/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect",
         f"--unit={chosen_unit}", f"--description={description}",
@@ -669,14 +999,14 @@ def prepare_t2c_namespace(
         "--expand-environment=no",
         "--",
         HOST_BWRAP_PATH,
-        "--unshare-all", "--unshare-user", "--disable-userns",
-        "--cap-drop", "ALL", "--new-session", "--die-with-parent",
-        "--clearenv", *setenv_args,
-        *_bwrap_readonly_root_mounts(),
-        "--proc", "/proc",
-        "--dev", "/dev",
+        *BWRAP_REQUIRED_SINGLETON_FLAGS[:-1],
+        "--cap-drop", BWRAP_CAP_DROP_VALUE,
+        BWRAP_REQUIRED_SINGLETON_FLAGS[-1], *setenv_args,
+        *_bwrap_readonly_root_mounts(sys_root=sys_root),
+        "--proc", BWRAP_PROC_MOUNT,
+        "--dev", BWRAP_DEV_MOUNT,
         "--bind", str(scratch_dir / "tmp"), _TMP_MOUNT,
-        "--ro-bind", str(etc_dir), "/etc",
+        "--ro-bind", str(etc_dir), BWRAP_ETC_MOUNT,
         *ca_args,
         "--ro-bind", str(managed_dir), _MANAGED_SETTINGS_MOUNT,
         "--ro-bind", str(pinned_tree_root), _BIN_MOUNT,
@@ -688,7 +1018,7 @@ def prepare_t2c_namespace(
         *seccomp_args,
         "--chdir", derived_workspace_path,
         "--",
-        _PYTHON, "-IBS", "-c", _PRE_EXEC_TRAMPOLINE,
+        *BWRAP_TRAMPOLINE_PREFIX,
         *trampoline_flags,
         _BIN_MOUNT, pinned_tree_sha256, entrypoint_relpath,
         *holder_argv,

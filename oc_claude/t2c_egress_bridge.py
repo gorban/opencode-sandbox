@@ -43,14 +43,38 @@ from oc_claude.t2c_egress import (
 )
 from oc_claude.t2c_launch import HOST_BWRAP_PATH, T2cRefusal
 from oc_claude.t2c_namespace import (
+    BWRAP_ALLOWED_SYMLINKS,
+    BWRAP_CAP_DROP_VALUE,
+    BWRAP_DEV_MOUNT,
+    BWRAP_ETC_MOUNT,
+    BWRAP_PROC_MOUNT,
+    BWRAP_REQUIRED_RO_BIND_DESTS,
+    BWRAP_REQUIRED_SINGLETON_FLAGS,
+    BWRAP_REQUIRE_EGRESS_BRIDGE_FLAG,
+    BWRAP_SYSTEM_RO_IDENTITY_DESTS,
+    BWRAP_TRAMPOLINE_PREFIX,
+    BWRAP_WRITABLE_BIND_DESTS,
     DEFAULT_RUNTIME_MAX_SEC,
+    HOST_PYTHON_PATH,
+    PUBLIC_CA_DEST_PATHS,
     T2cNamespacePlan,
+    _BIN_MOUNT,
+    _HEX64_RE,
+    _MANAGED_SETTINGS_MOUNT,
+    _is_safe_relpath,
+    _is_valid_abs_norm_path,
+    _validate_derived_workspace_path,
+    _validate_passwd_home,
     build_t2c_holder_seccomp_bpf,
     create_sealed_seccomp_memfd,
     make_unit_stopper,
     prepare_t2c_namespace,
+    public_ca_mount_args,
+    resolve_trusted_public_ca_bundle,
     systemd_user_bus_env,
+    validate_holder_env_for_bwrap,
     verify_trusted_bwrap_binary,
+    verify_trusted_python_binary,
 )
 
 
@@ -906,12 +930,217 @@ def _kill_and_reap_bwrap_before_unblock(bwrap_proc: subprocess.Popen[bytes], blo
         os.close(block_w)
 
 
-def _verify_host_bwrap_before_start(bwrap_argv: object) -> Sequence[str]:
-    """Authoritative real-host bwrap trust check: exact /usr/bin/bwrap, UID 0 only, unskippable by devbox."""
-    if not isinstance(bwrap_argv, (list, tuple)) or not bwrap_argv or bwrap_argv[0] != HOST_BWRAP_PATH:
+_BWRAP_REQUIRED_ONE_ARG_VALUES: dict[str, str] = {
+    "--cap-drop": BWRAP_CAP_DROP_VALUE,
+    "--proc": BWRAP_PROC_MOUNT,
+    "--dev": BWRAP_DEV_MOUNT,
+}
+_BWRAP_REQUIRED_ONE_ARG_FLAGS = frozenset((*_BWRAP_REQUIRED_ONE_ARG_VALUES, "--chdir"))
+_BWRAP_REQUIRED_SINGLETON_SET = frozenset(BWRAP_REQUIRED_SINGLETON_FLAGS)
+_BWRAP_TWO_ARG_ALLOWLIST = frozenset({"--ro-bind", "--bind", "--symlink", "--setenv"})
+
+
+@dataclass
+class _BwrapAllowlistCtx:
+    uid: int
+    user_run_dest: str
+    fixed_ro_dests: frozenset[str]
+    singletons: set[str]
+    one_arg_seen: set[str]
+    seen_dests: set[str]
+    rw_dests: set[str]
+    ca_seen: set[str]
+    dynamic_ro_mounts: list[tuple[str, str]]
+    user_run_src: str | None = None
+    chdir_path: str | None = None
+
+
+def _validate_bwrap_ro_bind(
+    src: str, dst: str, *, out: list[str], host_ca_path: str, ctx: _BwrapAllowlistCtx,
+) -> None:
+    if not _is_valid_abs_norm_path(src, allow_root=False) or not _is_valid_abs_norm_path(dst, allow_root=False):
+        raise EgressBridgeError("invalid_bwrap_argv")
+    if dst in PUBLIC_CA_DEST_PATHS:
+        if dst in ctx.ca_seen:
+            raise EgressBridgeError("invalid_bwrap_argv")
+        ctx.ca_seen.add(dst)
+        return
+    if dst in ctx.seen_dests:
+        raise EgressBridgeError("invalid_bwrap_argv")
+    ctx.seen_dests.add(dst)
+    if dst in BWRAP_SYSTEM_RO_IDENTITY_DESTS:
+        if src != dst:
+            raise EgressBridgeError("invalid_bwrap_argv")
+        out.extend(("--ro-bind", src, dst))
+        return
+    if dst == BWRAP_ETC_MOUNT:
+        out.extend(("--ro-bind", src, dst, *public_ca_mount_args(host_ca_path)))
+        return
+    if dst in ctx.fixed_ro_dests:
+        if dst == ctx.user_run_dest:
+            ctx.user_run_src = src
+        out.extend(("--ro-bind", src, dst))
+        return
+    ctx.dynamic_ro_mounts.append((src, dst))
+    out.extend(("--ro-bind", src, dst))
+
+
+def _validate_bwrap_rw_bind(src: str, dst: str, *, out: list[str], ctx: _BwrapAllowlistCtx) -> None:
+    if (
+        not _is_valid_abs_norm_path(src, allow_root=False)
+        or not _is_valid_abs_norm_path(dst, allow_root=False)
+        or dst not in BWRAP_WRITABLE_BIND_DESTS
+        or dst in ctx.seen_dests
+    ):
+        raise EgressBridgeError("invalid_bwrap_argv")
+    ctx.seen_dests.add(dst)
+    ctx.rw_dests.add(dst)
+    out.extend(("--bind", src, dst))
+
+
+def _validate_bwrap_symlink(src: str, dst: str, *, out: list[str], ctx: _BwrapAllowlistCtx) -> None:
+    if (src, dst) not in BWRAP_ALLOWED_SYMLINKS or dst in ctx.seen_dests:
+        raise EgressBridgeError("invalid_bwrap_argv")
+    ctx.seen_dests.add(dst)
+    out.extend(("--symlink", src, dst))
+
+
+def _step_bwrap_one_arg(prefix: Sequence[str], idx: int, *, out: list[str], ctx: _BwrapAllowlistCtx) -> int:
+    tok = prefix[idx]
+    if idx + 1 >= len(prefix) or tok in ctx.one_arg_seen:
+        raise EgressBridgeError("invalid_bwrap_argv")
+    val = prefix[idx + 1]
+    expected = _BWRAP_REQUIRED_ONE_ARG_VALUES.get(tok)
+    if expected is not None:
+        if val != expected:
+            raise EgressBridgeError("invalid_bwrap_argv")
+    else:
+        if not _is_valid_abs_norm_path(val, allow_root=False):
+            raise EgressBridgeError("invalid_bwrap_argv")
+        ctx.chdir_path = val
+    ctx.one_arg_seen.add(tok)
+    out.extend((tok, val))
+    return idx + 2
+
+
+def _step_bwrap_two_arg(
+    prefix: Sequence[str], idx: int, *, out: list[str], host_ca_path: str, ctx: _BwrapAllowlistCtx,
+) -> int:
+    tok = prefix[idx]
+    if idx + 2 >= len(prefix):
+        raise EgressBridgeError("invalid_bwrap_argv")
+    a1, a2 = prefix[idx + 1], prefix[idx + 2]
+    if tok == "--ro-bind":
+        _validate_bwrap_ro_bind(a1, a2, out=out, host_ca_path=host_ca_path, ctx=ctx)
+    elif tok == "--bind":
+        _validate_bwrap_rw_bind(a1, a2, out=out, ctx=ctx)
+    elif tok == "--symlink":
+        _validate_bwrap_symlink(a1, a2, out=out, ctx=ctx)
+    else:
+        validate_holder_env_for_bwrap({a1: a2})
+        out.extend(("--setenv", a1, a2))
+    return idx + 3
+
+
+def _step_bwrap_allowlisted_token(
+    prefix: Sequence[str], idx: int, *, out: list[str], host_ca_path: str, ctx: _BwrapAllowlistCtx,
+) -> int:
+    tok = prefix[idx]
+    if tok in _BWRAP_REQUIRED_SINGLETON_SET:
+        if tok in ctx.singletons:
+            raise EgressBridgeError("invalid_bwrap_argv")
+        ctx.singletons.add(tok)
+        out.append(tok)
+        return idx + 1
+    if tok in _BWRAP_REQUIRED_ONE_ARG_FLAGS:
+        return _step_bwrap_one_arg(prefix, idx, out=out, ctx=ctx)
+    if tok in _BWRAP_TWO_ARG_ALLOWLIST:
+        return _step_bwrap_two_arg(prefix, idx, out=out, host_ca_path=host_ca_path, ctx=ctx)
+    raise EgressBridgeError("invalid_bwrap_argv")
+
+
+def _validate_bwrap_trampoline_tail(tail: Sequence[str]) -> None:
+    if (
+        len(tail) < 9
+        or tuple(tail[:4]) != BWRAP_TRAMPOLINE_PREFIX
+        or tail[4] != BWRAP_REQUIRE_EGRESS_BRIDGE_FLAG
+        or tail[5] != _BIN_MOUNT
+        or _HEX64_RE.fullmatch(tail[6]) is None
+        or not _is_safe_relpath(tail[7])
+        or tail[8] != f"{_BIN_MOUNT}/{tail[7]}"
+        or any("\x00" in arg for arg in tail[8:])
+    ):
+        raise EgressBridgeError("invalid_bwrap_argv")
+
+
+def _validate_bwrap_final_invariants(ctx: _BwrapAllowlistCtx, tail: Sequence[str]) -> None:
+    required_ro = BWRAP_REQUIRED_RO_BIND_DESTS | {ctx.user_run_dest}
+    if (
+        ctx.singletons != _BWRAP_REQUIRED_SINGLETON_SET
+        or ctx.one_arg_seen != _BWRAP_REQUIRED_ONE_ARG_FLAGS
+        or ctx.rw_dests != BWRAP_WRITABLE_BIND_DESTS
+        or not required_ro.issubset(ctx.seen_dests)
+        or len(ctx.dynamic_ro_mounts) != 2
+    ):
+        raise EgressBridgeError("invalid_bwrap_argv")
+    if any(src != ctx.user_run_src for src, _dst in ctx.dynamic_ro_mounts):
+        raise EgressBridgeError("invalid_bwrap_argv")
+    dyn_dests = [dst for _src, dst in ctx.dynamic_ro_mounts]
+    if ctx.chdir_path not in dyn_dests:
+        raise EgressBridgeError("invalid_bwrap_argv")
+    passwd_home = dyn_dests[1] if dyn_dests[0] == ctx.chdir_path else dyn_dests[0]
+    _validate_passwd_home(passwd_home, uid=ctx.uid)
+    _validate_derived_workspace_path(ctx.chdir_path, passwd_home=passwd_home, uid=ctx.uid)
+    _validate_bwrap_trampoline_tail(tail)
+
+
+def _rewrite_bwrap_argv_with_host_ca(bwrap_argv: Sequence[str], host_ca_path: str) -> tuple[str, ...]:
+    """Validate bwrap argv against the closed prepare_t2c_namespace allowlist and bind verified host CA."""
+    if "--" not in bwrap_argv[1:]:
+        raise EgressBridgeError("invalid_bwrap_argv")
+    sep = bwrap_argv.index("--", 1)
+    uid = os.getuid()
+    user_run_dest = f"/run/user/{uid}"
+    ctx = _BwrapAllowlistCtx(
+        uid=uid,
+        user_run_dest=user_run_dest,
+        fixed_ro_dests=frozenset({_MANAGED_SETTINGS_MOUNT, _BIN_MOUNT, user_run_dest}),
+        singletons=set(),
+        one_arg_seen=set(),
+        seen_dests=set(),
+        rw_dests=set(),
+        ca_seen=set(),
+        dynamic_ro_mounts=[],
+    )
+    prefix = bwrap_argv[1:sep]
+    out: list[str] = []
+    idx = 0
+    while idx < len(prefix):
+        idx = _step_bwrap_allowlisted_token(prefix, idx, out=out, host_ca_path=host_ca_path, ctx=ctx)
+    tail = bwrap_argv[sep + 1 :]
+    _validate_bwrap_final_invariants(ctx, tail)
+    return (HOST_BWRAP_PATH, *out, "--", *tail)
+
+
+def _verify_host_bwrap_before_start(bwrap_argv: object) -> tuple[str, ...]:
+    """Authoritative real-host bwrap + public CA + closed-allowlist argv check (UID 0 only, unskippable by devbox).
+
+    Also runs an early/defense-in-depth UID-0 custody check on host /usr/bin/python3 before bwrap
+    launches the child trampoline; note that because t2c_egress_bridge.py itself runs under host
+    /usr/bin/python3, this check is an early diagnostic rather than an independent pre-exec
+    barrier against an already-compromised host interpreter.
+    """
+    if (
+        not isinstance(bwrap_argv, (list, tuple))
+        or not bwrap_argv
+        or not all(isinstance(item, str) for item in bwrap_argv)
+        or bwrap_argv[0] != HOST_BWRAP_PATH
+    ):
         raise EgressBridgeError("invalid_bwrap_argv")
     verify_trusted_bwrap_binary(HOST_BWRAP_PATH, allow_nobody_uid=False)
-    return bwrap_argv
+    host_ca_path = resolve_trusted_public_ca_bundle(root_dir="/", allow_nobody_uid=False)
+    verify_trusted_python_binary(HOST_PYTHON_PATH, root_dir="/", allow_nobody_uid=False)
+    return _rewrite_bwrap_argv_with_host_ca(bwrap_argv, host_ca_path)
 
 
 def _inject_bwrap_control_fds(
@@ -954,7 +1183,7 @@ def run_starter_session(
     bind_fn: Callable[[int], list[tuple[str, socket.socket]]] = _bind_listeners_in_child_netns,
 ) -> int:
     """Spawn bwrap with --info-fd/--block-fd/--seccomp, inject per-host :443 listeners, wire control.sock, and run."""
-    _verify_host_bwrap_before_start(bwrap_argv)
+    verified_bwrap_argv = _verify_host_bwrap_before_start(bwrap_argv)
     seccomp_fd = create_sealed_seccomp_memfd(build_t2c_holder_seccomp_bpf())
     opened_fds: list[int] = [seccomp_fd]
     try:
@@ -964,7 +1193,7 @@ def run_starter_session(
         opened_fds.extend((block_r, block_w))
         os.set_inheritable(info_r, False)
         os.set_inheritable(block_w, False)
-        full_argv = _inject_bwrap_control_fds(bwrap_argv, info_w=info_w, block_r=block_r, seccomp_fd=seccomp_fd)
+        full_argv = _inject_bwrap_control_fds(verified_bwrap_argv, info_w=info_w, block_r=block_r, seccomp_fd=seccomp_fd)
         bwrap_proc = subprocess.Popen(full_argv, close_fds=True, pass_fds=(info_w, block_r, seccomp_fd))
     except BaseException:
         for fd in opened_fds:

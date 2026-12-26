@@ -1111,31 +1111,72 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             mock_admit5.assert_called_once()
 
             # 5. Direct unit coverage for shared verify_workstation_claude_preflight & claude_unit_paths_for_plan.
+            import stat as stat_mod
+            from types import SimpleNamespace
+            from oc_claude import t2c_namespace as _t2c_ns
+
             fake_bin = base / "bin"
-            fake_bin.mkdir(mode=0o700)
+            fake_bin.mkdir(mode=0o755)
             for bname in ("bwrap", "python3"):
                 bf = fake_bin / bname
                 bf.write_text("#!/bin/sh\n", encoding="ascii")
-                bf.chmod(0o700)
+                bf.chmod(0o755)
             ok_sys = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, b"Version=255\n", b"")
-            t2c_preflight.verify_workstation_claude_preflight(
-                [inst_dir, cfg_acct],
-                sandbox_root=sbox,
+
+            anc_inos = {(os.stat(a).st_dev, os.stat(a).st_ino) for a in (base.resolve(), *base.resolve().parents)}
+            real_fstat_pf = os.fstat
+            real_lstat_pf = os.lstat
+
+            def _pf_stat_overlay(uid_map=0, bad_inos=frozenset()):
+                def _map(st):
+                    k = (st.st_dev, st.st_ino)
+                    if k in bad_inos:
+                        return st
+                    if k in anc_inos:
+                        return SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_uid=uid_map, st_dev=st.st_dev, st_ino=st.st_ino)
+                    return SimpleNamespace(st_mode=st.st_mode, st_uid=uid_map, st_dev=st.st_dev, st_ino=st.st_ino)
+
+                return (
+                    patch.object(_t2c_ns.os, "fstat", side_effect=lambda fd: _map(real_fstat_pf(fd))),
+                    patch.object(_t2c_ns.os, "lstat", side_effect=lambda p, dir_fd=None: _map(real_lstat_pf(p) if dir_fd is None else real_lstat_pf(p, dir_fd=dir_fd))),
+                )
+
+            # Real host /usr/bin/bwrap + /usr/bin/python3 pass custody check without stat mocking
+            t2c_preflight.verify_workstation_claude_host(
                 bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
                 run_cmd=ok_sys,
                 run_host_root=base / "no-run-host",
-                host_bin_dir=fake_bin,
             )
-            with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_sb:
+            # Non-root /tmp binary is refused without stat mocking (claude_host_binary_untrusted)
+            with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_untrusted_bin:
+                t2c_preflight.verify_workstation_claude_host(
+                    bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                    run_cmd=ok_sys,
+                    run_host_root=base / "no-run-host",
+                    host_bin_dir=fake_bin,
+                )
+            self.assertEqual(err_untrusted_bin.exception.code, "claude_host_binary_untrusted")
+
+            p_f1, p_l1 = _pf_stat_overlay(uid_map=0)
+            with p_f1, p_l1:
                 t2c_preflight.verify_workstation_claude_preflight(
-                    [sbox / "proj"],
+                    [inst_dir, cfg_acct],
                     sandbox_root=sbox,
                     bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
                     run_cmd=ok_sys,
                     run_host_root=base / "no-run-host",
                     host_bin_dir=fake_bin,
                 )
-            self.assertEqual(err_sb.exception.code, "claude_path_inside_sandbox")
+                with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_sb:
+                    t2c_preflight.verify_workstation_claude_preflight(
+                        [sbox / "proj"],
+                        sandbox_root=sbox,
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                        run_cmd=ok_sys,
+                        run_host_root=base / "no-run-host",
+                        host_bin_dir=fake_bin,
+                    )
+                self.assertEqual(err_sb.exception.code, "claude_path_inside_sandbox")
             fake_plan = type("P", (), {
                 "admitted": (
                     InstancePreflight(
@@ -1184,35 +1225,84 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 )
             self.assertEqual(err_bus_rc.exception.code, "claude_systemd_bus_unavailable")
             empty_bin = base / "empty-bin"
-            empty_bin.mkdir(mode=0o700)
-            with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_bin_miss:
+            empty_bin.mkdir(mode=0o755)
+            p_f2, p_l2 = _pf_stat_overlay(uid_map=0)
+            with p_f2, p_l2:
+                with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_bin_miss:
+                    t2c_preflight.verify_workstation_claude_host(
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                        run_cmd=ok_sys,
+                        run_host_root=base / "no-run-host",
+                        host_bin_dir=empty_bin,
+                    )
+                self.assertEqual(err_bin_miss.exception.code, "claude_host_binary_missing")
+                nonexec_bin = base / "nonexec-bin"
+                nonexec_bin.mkdir(mode=0o755)
+                (nonexec_bin / "bwrap").write_text("x", encoding="ascii")
+                (nonexec_bin / "bwrap").chmod(0o644)
+                with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_bin_nx:
+                    t2c_preflight.verify_workstation_claude_host(
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                        run_cmd=ok_sys,
+                        run_host_root=base / "no-run-host",
+                        host_bin_dir=nonexec_bin,
+                    )
+                self.assertEqual(err_bin_nx.exception.code, "claude_host_binary_missing")
+
+                # Host /usr/bin/python3 custody: group-writable python3, writable parent dir, and non-root owner all refuse
+                wr_bin = base / "writable-py-bin"
+                wr_bin.mkdir(mode=0o755)
+                (wr_bin / "bwrap").write_text("#!/bin/sh\n", encoding="ascii")
+                (wr_bin / "bwrap").chmod(0o755)
+                (wr_bin / "python3.15").write_text("#!/bin/sh\n", encoding="ascii")
+                (wr_bin / "python3.15").chmod(0o775)
+                os.symlink("python3.15", wr_bin / "python3")
+                with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_py_wr:
+                    t2c_preflight.verify_workstation_claude_host(
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                        run_cmd=ok_sys,
+                        run_host_root=base / "no-run-host",
+                        host_bin_dir=wr_bin,
+                    )
+                self.assertEqual(err_py_wr.exception.code, "claude_host_binary_untrusted")
+                (wr_bin / "python3.15").chmod(0o755)
+                # Root-owned python3 -> python3.15 symlink passes; group-writable parent dir refuses
                 t2c_preflight.verify_workstation_claude_host(
                     bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
                     run_cmd=ok_sys,
                     run_host_root=base / "no-run-host",
-                    host_bin_dir=empty_bin,
+                    host_bin_dir=wr_bin,
                 )
-            self.assertEqual(err_bin_miss.exception.code, "claude_host_binary_missing")
-            nonexec_bin = base / "nonexec-bin"
-            nonexec_bin.mkdir(mode=0o700)
-            (nonexec_bin / "bwrap").write_text("x", encoding="ascii")
-            (nonexec_bin / "bwrap").chmod(0o600)
-            with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_bin_nx:
-                t2c_preflight.verify_workstation_claude_host(
-                    bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
-                    run_cmd=ok_sys,
-                    run_host_root=base / "no-run-host",
-                    host_bin_dir=nonexec_bin,
-                )
-            self.assertEqual(err_bin_nx.exception.code, "claude_host_binary_missing")
+                wr_bin.chmod(0o775)
+                with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_py_pdir:
+                    t2c_preflight.verify_workstation_claude_host(
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                        run_cmd=ok_sys,
+                        run_host_root=base / "no-run-host",
+                        host_bin_dir=wr_bin,
+                    )
+                self.assertEqual(err_py_pdir.exception.code, "claude_host_binary_untrusted")
+                wr_bin.chmod(0o755)
+
+            # Overflowuid 65534 refused on native host, accepted ONLY under /run/host in container
+            p_f_nb, p_l_nb = _pf_stat_overlay(uid_map=65534)
+            with p_f_nb, p_l_nb:
+                with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_nb_host:
+                    t2c_preflight.verify_workstation_claude_host(
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                        run_cmd=ok_sys,
+                        run_host_root=base / "no-run-host",
+                        host_bin_dir=fake_bin,
+                    )
+                self.assertEqual(err_nb_host.exception.code, "claude_host_binary_untrusted")
 
             # In-container path provenance, mountinfo parsing, overlay refusal, symlink refusal, and inode match.
             fake_run_host = base / "run-host"
-            (fake_run_host / "usr" / "bin").mkdir(parents=True, mode=0o700)
+            (fake_run_host / "usr" / "bin").mkdir(parents=True, mode=0o755)
             for bname in ("bwrap", "python3"):
                 bf = fake_run_host / "usr" / "bin" / bname
                 bf.write_text("#!/bin/sh\n", encoding="ascii")
-                bf.chmod(0o700)
+                bf.chmod(0o755)
             with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError):
                 t2c_preflight._read_mountinfo_fstypes(base / "no-mountinfo")
             mi_file = base / "mountinfo"
@@ -1228,51 +1318,62 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             self.assertIsNone(t2c_preflight._mount_fstype_for(Path("/unmatched"), (("/other", "ext4"),)))
             self.assertIsNone(t2c_preflight._open_path_nofollow_stat(base / "no-such-file"))
             # Relative / missing / unopenable paths refuse.
-            for bad_p in (Path("rel/path"), base / "missing-unit-path"):
+            p_f3, p_l3 = _pf_stat_overlay(uid_map=0)
+            with p_f3, p_l3:
+                for bad_p in (Path("rel/path"), base / "missing-unit-path"):
+                    with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError):
+                        t2c_preflight.verify_workstation_claude_preflight(
+                            [bad_p], sandbox_root=sbox,
+                            bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                            run_cmd=ok_sys, run_host_root=base / "no-run-host", host_bin_dir=fake_bin,
+                        )
                 with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError):
                     t2c_preflight.verify_workstation_claude_preflight(
-                        [bad_p], sandbox_root=sbox,
+                        [inst_dir], sandbox_root=sbox,
                         bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
                         run_cmd=ok_sys, run_host_root=base / "no-run-host", host_bin_dir=fake_bin,
+                        open_path_stat_fn=lambda _p: None,
                     )
-            with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError):
-                t2c_preflight.verify_workstation_claude_preflight(
-                    [inst_dir], sandbox_root=sbox,
-                    bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
-                    run_cmd=ok_sys, run_host_root=base / "no-run-host", host_bin_dir=fake_bin,
-                    open_path_stat_fn=lambda _p: None,
-                )
-            # Overlay path refuses inside container.
-            with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError):
-                t2c_preflight.verify_workstation_claude_preflight(
-                    [cfg_acct], sandbox_root=sbox,
-                    bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
-                    run_cmd=ok_sys, run_host_root=fake_run_host, mountinfo_path=mi_file,
-                )
-            # Inode mismatch refuses; matching inode passes; user symlink in host twin refuses.
-            with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError):
-                t2c_preflight.verify_workstation_claude_preflight(
-                    [inst_dir], sandbox_root=sbox,
-                    bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
-                    run_cmd=ok_sys, run_host_root=fake_run_host, mountinfo_path=mi_file,
-                )
-            inst_st = os.stat(inst_dir)
-            t2c_preflight.verify_workstation_claude_preflight(
-                [inst_dir], sandbox_root=sbox,
-                bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
-                run_cmd=ok_sys, run_host_root=fake_run_host, mountinfo_path=mi_file,
-                open_path_stat_fn=lambda _p: inst_st,
-            )
-            host_twin = fake_run_host / inst_dir.resolve().relative_to("/")
-            host_twin.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-            host_twin.symlink_to(inst_dir)
-            with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError):
+            # Overlay path, inode mismatch, matching inode, and user symlink in host twin (in-container UID 65534)
+            p_f4, p_l4 = _pf_stat_overlay(uid_map=65534)
+            with p_f4, p_l4:
+                (fake_run_host / "usr" / "bin" / "python3").chmod(0o775)
+                with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError) as err_ct_py:
+                    t2c_preflight.verify_workstation_claude_host(
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                        run_cmd=ok_sys, run_host_root=fake_run_host,
+                    )
+                self.assertEqual(err_ct_py.exception.code, "claude_host_binary_untrusted")
+                (fake_run_host / "usr" / "bin" / "python3").chmod(0o755)
+                with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError):
+                    t2c_preflight.verify_workstation_claude_preflight(
+                        [cfg_acct], sandbox_root=sbox,
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                        run_cmd=ok_sys, run_host_root=fake_run_host, mountinfo_path=mi_file,
+                    )
+                with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError):
+                    t2c_preflight.verify_workstation_claude_preflight(
+                        [inst_dir], sandbox_root=sbox,
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                        run_cmd=ok_sys, run_host_root=fake_run_host, mountinfo_path=mi_file,
+                    )
+                inst_st = os.stat(inst_dir)
                 t2c_preflight.verify_workstation_claude_preflight(
                     [inst_dir], sandbox_root=sbox,
                     bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
                     run_cmd=ok_sys, run_host_root=fake_run_host, mountinfo_path=mi_file,
                     open_path_stat_fn=lambda _p: inst_st,
                 )
+                host_twin = fake_run_host / inst_dir.resolve().relative_to("/")
+                host_twin.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                host_twin.symlink_to(inst_dir)
+                with self.assertRaises(t2c_preflight.WorkstationClaudePreflightError):
+                    t2c_preflight.verify_workstation_claude_preflight(
+                        [inst_dir], sandbox_root=sbox,
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                        run_cmd=ok_sys, run_host_root=fake_run_host, mountinfo_path=mi_file,
+                        open_path_stat_fn=lambda _p: inst_st,
+                    )
 
     def test_pkg1_points6_7_8_real_run_admission_session_wiring(self):
         """Real local production entry: oc_openai.session_admission.run_admission_session()."""
@@ -2064,16 +2165,62 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 self.assertEqual(verr.exception.code, "claude_version_probe_failed")
 
             # Container mode (run_host_root exists) invokes /usr/bin/systemd-run --user ... t2c_pin.py --exec-probe
+            # after verifying host /usr/bin/bwrap, /usr/bin/python3, and /run/host root mounts custody (P2-1 / P2-2)
+            import stat as _p_stat
+            from types import SimpleNamespace as _PNS
+            from oc_claude import t2c_namespace as _p_ns
+
             fake_run_host = base / "run-host"
-            fake_run_host.mkdir(mode=0o700)
+            (fake_run_host / "usr" / "bin").mkdir(parents=True, mode=0o755)
+            bw_f = fake_run_host / "usr" / "bin" / "bwrap"
+            bw_f.write_text("#!/bin/sh\n", encoding="ascii")
+            bw_f.chmod(0o755)
+            py_f = fake_run_host / "usr" / "bin" / "python3"
+            py_f.write_text("#!/bin/sh\n", encoding="ascii")
+            py_f.chmod(0o755)
             seen_cmds: list[list[str]] = []
+
             def _ok_probe(cmd, **_kw):
                 seen_cmds.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 0, b"2.1.257 (Claude Code)\n", b"")
+
+            # Without root ownership on fake_run_host, probe refuses BEFORE executing run_cmd!
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_untr_p:
+                t2c_pin.probe_pinned_claude_version(
+                    inst_dir, pin, run_cmd=_ok_probe, run_host_root=fake_run_host,
+                    bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                )
+            self.assertEqual(ctx_untr_p.exception.code, "untrusted_system_mount")
+            self.assertEqual(seen_cmds, [])
+
+            p_anc_inos = {(os.stat(a).st_dev, os.stat(a).st_ino) for a in (base.resolve(), *base.resolve().parents)}
+            p_rh_inos = {(os.lstat(p).st_dev, os.lstat(p).st_ino) for p in (fake_run_host, fake_run_host / "usr", fake_run_host / "usr" / "bin", bw_f, py_f)}
+            p_real_fstat = os.fstat
+            p_real_lstat = os.lstat
+
+            def _p_map(st):
+                k = (st.st_dev, st.st_ino)
+                if k in p_anc_inos:
+                    return _PNS(st_mode=_p_stat.S_IFDIR | 0o755, st_uid=65534, st_dev=st.st_dev, st_ino=st.st_ino)
+                if k in p_rh_inos:
+                    return _PNS(st_mode=st.st_mode, st_uid=65534, st_dev=st.st_dev, st_ino=st.st_ino)
+                return st
+
             with (
-                patch.object(t2c_pin, "_verify_early_bwrap_binary"),
-                patch.object(t2c_pin, "verify_trusted_bwrap_binary"),
+                patch.object(_p_ns.os, "fstat", side_effect=lambda fd: _p_map(p_real_fstat(fd))),
+                patch.object(_p_ns.os, "lstat", side_effect=lambda p, dir_fd=None: _p_map(p_real_lstat(p) if dir_fd is None else p_real_lstat(p, dir_fd=dir_fd))),
             ):
+                # Untrusted group-writable python3 under /run/host refuses BEFORE run_cmd (P2-1)
+                py_f.chmod(0o775)
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_bad_py_p:
+                    t2c_pin.probe_pinned_claude_version(
+                        inst_dir, pin, run_cmd=_ok_probe, run_host_root=fake_run_host,
+                        bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
+                    )
+                self.assertEqual(ctx_bad_py_p.exception.code, "untrusted_python_binary")
+                self.assertEqual(seen_cmds, [])
+                py_f.chmod(0o755)
+
                 ver_c, dig_c = t2c_pin.probe_pinned_claude_version(
                     inst_dir, pin, run_cmd=_ok_probe, run_host_root=fake_run_host,
                     bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
@@ -2082,27 +2229,6 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 self.assertEqual(seen_cmds[0][0], "/usr/bin/systemd-run")
                 self.assertIn("--property=KillMode=control-group", seen_cmds[0])
 
-                # Direct host mode (run_host_root absent) passes sealed memfd to /usr/bin/bwrap
-                ver_h, dig_h = t2c_pin.probe_pinned_claude_version(
-                    inst_dir, pin, run_cmd=_ok_probe, run_host_root=base / "no-run-host",
-                )
-                self.assertEqual((ver_h, dig_h), ("2.1.257", pin.tree_sha256))
-                self.assertEqual(seen_cmds[1][0], "/usr/bin/bwrap")
-                self.assertIn("--seccomp", seen_cmds[1])
-
-                # Error branches: bad digest (never executes run_cmd!), non-zero exit, OSError, missing/non-exec entry
-                bad_pin = t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", "0" * 64, "claude")
-                with self.assertRaises(t2c_launch.T2cRefusal) as dig_err:
-                    t2c_pin.probe_pinned_claude_version(
-                        inst_dir, bad_pin, run_cmd=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not exec")),
-                    )
-                self.assertEqual(dig_err.exception.code, "binary_tree_digest_mismatch")
-                with self.assertRaises(t2c_launch.T2cRefusal):
-                    t2c_pin.probe_pinned_claude_version(
-                        inst_dir, pin,
-                        run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, b"", b""),
-                        run_host_root=base / "no-run-host",
-                    )
                 with self.assertRaises(t2c_launch.T2cRefusal):
                     t2c_pin.probe_pinned_claude_version(
                         inst_dir, pin,
@@ -2111,12 +2237,34 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                         bus_env_fn=lambda: {"XDG_RUNTIME_DIR": "/run/user/1000"},
                         stop_unit_fn=lambda _u: None,
                     )
-                with self.assertRaises(t2c_launch.T2cRefusal):
-                    t2c_pin.probe_pinned_claude_version(
-                        inst_dir, pin,
-                        run_cmd=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("exec err")),
-                        run_host_root=base / "no-run-host",
-                    )
+
+            # Direct host mode (run_host_root absent) passes sealed memfd to /usr/bin/bwrap
+            ver_h, dig_h = t2c_pin.probe_pinned_claude_version(
+                inst_dir, pin, run_cmd=_ok_probe, run_host_root=base / "no-run-host",
+            )
+            self.assertEqual((ver_h, dig_h), ("2.1.257", pin.tree_sha256))
+            self.assertEqual(seen_cmds[1][0], "/usr/bin/bwrap")
+            self.assertIn("--seccomp", seen_cmds[1])
+
+            # Error branches: bad digest (never executes run_cmd!), non-zero exit, OSError, missing/non-exec entry
+            bad_pin = t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", "0" * 64, "claude")
+            with self.assertRaises(t2c_launch.T2cRefusal) as dig_err:
+                t2c_pin.probe_pinned_claude_version(
+                    inst_dir, bad_pin, run_cmd=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not exec")),
+                )
+            self.assertEqual(dig_err.exception.code, "binary_tree_digest_mismatch")
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.probe_pinned_claude_version(
+                    inst_dir, pin,
+                    run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, b"", b""),
+                    run_host_root=base / "no-run-host",
+                )
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_pin.probe_pinned_claude_version(
+                    inst_dir, pin,
+                    run_cmd=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("exec err")),
+                    run_host_root=base / "no-run-host",
+                )
             missing_ep_pin = t2c_pin.ClaudeBinaryPin(t2c_launch.PINNED_SDK_VERSION, "2.1.257", pin.tree_sha256, "missing")
             with self.assertRaises(t2c_launch.T2cRefusal) as mep_err:
                 t2c_pin.probe_pinned_claude_version(inst_dir, missing_ep_pin)
@@ -3600,7 +3748,11 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
             fake_rh.mkdir(mode=0o700)
             stopped_units: list[str] = []
             seen_container_cmds: list[list[str]] = []
-            with patch.object(t2c_pin, "_verify_early_bwrap_binary") as mock_early:
+            with (
+                patch.object(t2c_pin, "_bwrap_readonly_root_mounts", return_value=("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin")),
+                patch.object(t2c_pin, "_verify_early_bwrap_binary") as mock_early,
+                patch.object(t2c_pin, "_verify_early_python_binary") as mock_early_py,
+            ):
                 def _timeout_cmd(cmd, **_kw):
                     seen_container_cmds.append(list(cmd))
                     raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
@@ -3614,13 +3766,18 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                     )
                 self.assertEqual(to_err.exception.code, "claude_version_probe_failed")
                 mock_early.assert_called_once_with(fake_rh)
+                mock_early_py.assert_called_once_with(fake_rh)
             unit_arg = next(a for a in seen_container_cmds[0] if a.startswith("--unit="))
             self.assertEqual(stopped_units, [unit_arg.split("=", 1)[1]])
             self.assertIn("--exec-probe", seen_container_cmds[0])
 
             # Non-zero exit also calls stop_unit_fn
             stopped_nz: list[str] = []
-            with patch.object(t2c_pin, "_verify_early_bwrap_binary"):
+            with (
+                patch.object(t2c_pin, "_bwrap_readonly_root_mounts", return_value=("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin")),
+                patch.object(t2c_pin, "_verify_early_bwrap_binary"),
+                patch.object(t2c_pin, "_verify_early_python_binary"),
+            ):
                 with self.assertRaises(t2c_launch.T2cRefusal):
                     t2c_pin.probe_pinned_claude_version(
                         inst_dir, pin,
@@ -3684,7 +3841,9 @@ class TestClaudeT2cMultiProviderOfflineE2E(unittest.TestCase):
                 finally:
                     os.umask(saved_u2)
             with (
+                patch.object(t2c_pin, "_bwrap_readonly_root_mounts", return_value=("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin")),
                 patch.object(t2c_pin, "_verify_early_bwrap_binary"),
+                patch.object(t2c_pin, "_verify_early_python_binary"),
                 patch.object(
                     t2c_pin, "_run_bounded_probe_cmd",
                     return_value=subprocess.CompletedProcess(["systemd-run"], 0, b"2.1.257 (Claude Code)\n", b""),

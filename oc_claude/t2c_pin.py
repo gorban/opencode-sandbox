@@ -24,6 +24,7 @@ from oc_claude.t2c_namespace import (
     _BIN_MOUNT,
     _bwrap_readonly_root_mounts,
     _verify_early_bwrap_binary,
+    _verify_early_python_binary,
     build_t2c_holder_seccomp_bpf,
     create_sealed_seccomp_memfd,
     reserve_t2c_unit,
@@ -513,6 +514,7 @@ def _run_container_version_probe(
     timeout_s: float,
 ) -> subprocess.CompletedProcess[bytes]:
     _verify_early_bwrap_binary(run_host_root)
+    _verify_early_python_binary(run_host_root)
     unit = reserve_t2c_unit()
     cmd = [
         "/usr/bin/systemd-run", "--user", f"--unit={unit}", "--quiet", "--wait", "--pipe", "--collect",

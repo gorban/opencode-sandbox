@@ -767,8 +767,13 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             cs.close()
             b_err.close()
 
-            # _stage_public_ca_mounts fallback when no system CA exists
-            self.assertEqual(t2c_namespace._stage_public_ca_mounts((base / "nonexistent-ca.crt",)), ())
+            # _stage_public_ca_mounts fails closed when no system CA exists under trusted dirs
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_no_ca:
+                t2c_namespace._stage_public_ca_mounts(
+                    (Path("/etc/ssl/certs/nonexistent-ca-bundle-xyz.crt"),),
+                    run_host_root=base / "no-run-host",
+                )
+            self.assertEqual(ctx_no_ca.exception.code, "missing_public_ca_bundle")
 
             # t2c_holder unknown service DNS error + egress refusal error + on_turn_state callback
             t_events: list[bool] = []
@@ -1001,10 +1006,12 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             for _op, env_arg in env_i_seen:
                 self.assertEqual(env_arg, expected_bus)
 
-            # 2. _stage_public_ca_mounts skips non-root regular file (branch 246->240)
+            # 2. _stage_public_ca_mounts fails closed on non-root/untrusted path
             non_root_ca = base / "nonroot-ca.crt"
             non_root_ca.write_text("dummy", encoding="utf-8")
-            self.assertEqual(t2c_namespace._stage_public_ca_mounts((non_root_ca,)), ())
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_nr_ca:
+                t2c_namespace._stage_public_ca_mounts((non_root_ca,), run_host_root=base / "no-run-host")
+            self.assertEqual(ctx_nr_ca.exception.code, "untrusted_public_ca_bundle")
 
             # 3. t2c_holder._set_turn_claim_open triggers on_turn_state callback (line 486)
             t_events: list[bool] = []
@@ -1353,11 +1360,33 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                     t2c_egress_bridge._open_verified_child_netns(os.getpid(), exited_p)
 
             # 11. run_starter_session: Popen failure, bwrap_exited_after_bind, control.connect failure (cleans up listeners),
-            # and _on_revoke triggered via control.sock
+            # and _on_revoke triggered via control.sock (using a real prepare_t2c_namespace bwrap_argv!)
+            st_ns = base / "st-ns"
+            st_cfg = base / "st-cfg"
+            st_tree = base / "st-tree"
+            st_ns.mkdir(mode=0o700)
+            st_cfg.mkdir(mode=0o700)
+            st_tree.mkdir(mode=0o755)
+            st_exe = st_tree / "claude"
+            st_exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            st_exe.chmod(0o755)
+            st_plan = t2c_namespace.prepare_t2c_namespace(
+                st_ns,
+                pinned_tree_root=st_tree,
+                pinned_tree_sha256=t2c_pin.compute_tree_digest(st_tree),
+                entrypoint_relpath="claude",
+                claude_config_dir=st_cfg,
+                derived_workspace_path="/sandbox",
+                holder_argv=("/run/oc-claude-bin/claude",),
+                holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin"},
+                passwd_home="/home/synthetic-holder",
+                egress_bridge_required=True,
+            )
+            _, valid_st_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(st_plan.argv)
             with patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=OSError("no bwrap")):
                 with self.assertRaises(OSError):
                     t2c_egress_bridge.run_starter_session(
-                        bwrap_argv=("/usr/bin/bwrap", "--", "/bin/true"),
+                        bwrap_argv=valid_st_bwrap,
                         control_sock=base / "c.sock",
                         control_nonce=nonce,
                     )
@@ -1367,7 +1396,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "bwrap_info_fd_timeout"):
                     t2c_egress_bridge.run_starter_session(
-                        bwrap_argv=("/usr/bin/bwrap", "--", "/bin/true"),
+                        bwrap_argv=valid_st_bwrap,
                         control_sock=base / "c.sock",
                         control_nonce=nonce,
                     )
@@ -1381,7 +1410,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "bwrap_exited_after_bind"):
                     t2c_egress_bridge.run_starter_session(
-                        bwrap_argv=("/usr/bin/bwrap", "--", "/bin/true"),
+                        bwrap_argv=valid_st_bwrap,
                         control_sock=base / "c.sock",
                         control_nonce=nonce,
                         bind_fn=lambda _fd: [],
@@ -1397,7 +1426,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             ):
                 with self.assertRaises(OSError):
                     t2c_egress_bridge.run_starter_session(
-                        bwrap_argv=("/usr/bin/bwrap", "--", "/bin/true"),
+                        bwrap_argv=valid_st_bwrap,
                         control_sock=base / "missing-ctl.sock",
                         control_nonce=nonce,
                         bind_fn=lambda _fd: [("api.anthropic.com", ls_a)],
@@ -1436,7 +1465,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                     patch.object(t2c_egress_bridge, "_open_verified_child_netns", return_value=nr3),
                 ):
                     rc_rev = t2c_egress_bridge.run_starter_session(
-                        bwrap_argv=("/usr/bin/bwrap", "--", "/bin/true"),
+                        bwrap_argv=valid_st_bwrap,
                         control_sock=sp_rev,
                         control_nonce=nonce,
                         bridge_factory=lambda **kw: t2c_egress_bridge.ClaudeEgressBridge(host_view=_FakeHostView(), **kw),
@@ -1506,7 +1535,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             # 13. main() success path + __main__ / __package__ == "" path via runpy
             spec_ok = base / "ok-spec.json"
             sha_ok = t2c_egress_bridge._write_private_spec(
-                spec_ok, {"bwrap_argv": ["/usr/bin/bwrap"], "control_sock": str(base / "x"), "control_nonce": nonce},
+                spec_ok, {"bwrap_argv": list(valid_st_bwrap), "control_sock": str(base / "x"), "control_nonce": nonce},
             )
             with patch.object(t2c_egress_bridge, "run_starter_session", return_value=0):
                 self.assertEqual(t2c_egress_bridge.main([str(spec_ok), sha_ok]), 0)
@@ -1893,11 +1922,20 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 runtime_dir="/run/oc-holder-scratch/runtime",
             )
 
-            # 1. Start "from devbox": devbox early check passes, spec is built cleanly,
+            # 1. Start "from devbox": devbox early checks pass, spec is built cleanly,
             #    then on real host /usr/bin/bwrap is bad (0o777, UID 65534, or writable parent) -> main() MUST refuse!
             with (
                 patch.object(t2c_namespace, "_is_in_host_container", return_value=True),
                 patch.object(t2c_namespace, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_namespace, "_verify_early_python_binary", return_value="/usr/bin/python3.15"),
+                patch.object(
+                    t2c_namespace, "_verify_early_public_ca_bundle",
+                    return_value="/etc/ssl/certs/ca-certificates.crt",
+                ),
+                patch.object(
+                    t2c_namespace, "_bwrap_readonly_root_mounts",
+                    return_value=("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib64", "/lib64"),
+                ),
             ):
                 plan = t2c_namespace.prepare_t2c_namespace(
                     ns_root,
@@ -1917,9 +1955,9 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             real_fstat = os.fstat
             good_dir = SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_uid=0)
             bad_host_cases = (
-                [good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o777, st_uid=0)],
-                [good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o755, st_uid=65534)],
-                [good_dir, SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o775, st_uid=0)],
+                [good_dir, good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o777, st_uid=0)],
+                [good_dir, good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o755, st_uid=65534)],
+                [good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o775, st_uid=0)],
             )
             for fstat_seq in bad_host_cases:
                 it = iter(fstat_seq)
@@ -1958,16 +1996,17 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 mock_run2.assert_not_called()
 
             # 3. Direct run_starter_session() also enforces UID-0-only host bwrap BEFORE Popen
+            _, valid_bw = t2c_egress_bridge._split_systemd_and_bwrap(plan.argv)
             with (
                 patch.object(
                     t2c_namespace.os, "fstat",
-                    side_effect=[good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o755, st_uid=65534)],
+                    side_effect=[good_dir, good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o755, st_uid=65534)],
                 ),
                 patch.object(t2c_egress_bridge.subprocess, "Popen") as mock_popen,
             ):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx_rs:
                     t2c_egress_bridge.run_starter_session(
-                        bwrap_argv=["/usr/bin/bwrap", "--unshare-all"],
+                        bwrap_argv=valid_bw,
                         control_sock=ctl_sock,
                         control_nonce=ctl_nonce,
                     )
@@ -1985,7 +2024,8 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             with patch.object(t2c_namespace, "verify_trusted_bwrap_binary") as mock_verify:
                 t2c_namespace._verify_early_bwrap_binary(run_host_root=fake_run_host)
             mock_verify.assert_called_once_with(
-                f"{fake_run_host}{t2c_namespace.HOST_BWRAP_PATH}",
+                t2c_namespace.HOST_BWRAP_PATH,
+                root_dir=fake_run_host,
                 allow_nobody_uid=True,
             )
 
@@ -1993,6 +2033,7 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 t2c_namespace._verify_early_bwrap_binary(run_host_root=missing_run_host)
             mock_verify.assert_called_once_with(
                 t2c_namespace.HOST_BWRAP_PATH,
+                root_dir="/",
                 allow_nobody_uid=False,
             )
 
@@ -2030,24 +2071,42 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 t2c_namespace.create_sealed_seccomp_memfd(bpf_x86)
         self.assertEqual(mfd_err2.exception.code, "seccomp_memfd_failed")
 
-        # 3. _bwrap_readonly_root_mounts covers symlink lib, real dir lib, missing lib64, and ld.so.cache
+        # 3. _bwrap_readonly_root_mounts covers symlink lib, real dir lib, missing lib64, and ld.so.cache (with custody)
+        import stat as _st_pkg2
+        from types import SimpleNamespace as _NS_pkg2
+
         with tempfile.TemporaryDirectory(prefix="oc-pkg2-sys-") as td:
             sr = Path(td)
-            (sr / "lib").mkdir(mode=0o700)
+            (sr / "lib").mkdir(mode=0o755)
             (sr / "lib64").symlink_to("usr/lib64")
-            (sr / "etc").mkdir(mode=0o700)
+            (sr / "etc").mkdir(mode=0o755)
             (sr / "etc" / "ld.so.cache").write_bytes(b"cache")
-            m_full = t2c_namespace._bwrap_readonly_root_mounts(sys_root=sr, include_ld_cache=True)
-            self.assertIn("--ro-bind", m_full)
-            self.assertIn("/lib", m_full)
-            self.assertIn("usr/lib64", m_full)
-            self.assertIn("/etc/ld.so.cache", m_full)
-            (sr / "etc" / "ld.so.cache").unlink()
-            (sr / "lib").rmdir()
-            (sr / "lib").write_text("file", encoding="ascii")
-            m_min = t2c_namespace._bwrap_readonly_root_mounts(sys_root=sr, include_ld_cache=True)
-            self.assertNotIn("/etc/ld.so.cache", m_min)
-            self.assertNotIn("/lib", m_min)
+            (sr / "etc" / "ld.so.cache").chmod(0o644)
+            sr_anc = {(os.stat(a).st_dev, os.stat(a).st_ino) for a in (sr.resolve(), *sr.resolve().parents)}
+            r_fstat, r_lstat = os.fstat, os.lstat
+
+            def _sr_map(st):
+                if (st.st_dev, st.st_ino) in sr_anc:
+                    return _NS_pkg2(st_mode=_st_pkg2.S_IFDIR | 0o755, st_uid=0, st_dev=st.st_dev, st_ino=st.st_ino)
+                return _NS_pkg2(st_mode=st.st_mode, st_uid=0, st_dev=st.st_dev, st_ino=st.st_ino)
+
+            with (
+                patch.object(t2c_namespace.os, "fstat", side_effect=lambda fd: _sr_map(r_fstat(fd))),
+                patch.object(t2c_namespace.os, "lstat", side_effect=lambda p, dir_fd=None: _sr_map(r_lstat(p) if dir_fd is None else r_lstat(p, dir_fd=dir_fd))),
+            ):
+                m_full = t2c_namespace._bwrap_readonly_root_mounts(sys_root=sr, include_ld_cache=True)
+                self.assertIn("--ro-bind", m_full)
+                self.assertIn("/lib", m_full)
+                self.assertIn("usr/lib64", m_full)
+                self.assertIn("/etc/ld.so.cache", m_full)
+                (sr / "etc" / "ld.so.cache").unlink()
+                (sr / "lib").rmdir()
+                m_min = t2c_namespace._bwrap_readonly_root_mounts(sys_root=sr, include_ld_cache=True)
+                self.assertNotIn("/etc/ld.so.cache", m_min)
+                self.assertNotIn("/lib", m_min)
+                (sr / "lib").write_text("file", encoding="ascii")
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace._bwrap_readonly_root_mounts(sys_root=sr, include_ld_cache=True)
 
         # 4. Real-entry run_starter_session passes --seccomp <sealed_memfd> in argv and pass_fds
         captured: dict[str, object] = {}
@@ -2063,13 +2122,36 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             captured["bytes"] = os.read(sfd, 65536)
             raise RuntimeError("stop-after-capture")
 
-        with patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=_cap_popen):
-            with self.assertRaisesRegex(RuntimeError, "stop-after-capture"):
-                t2c_egress_bridge.run_starter_session(
-                    bwrap_argv=("/usr/bin/bwrap", "--", "/bin/true"),
-                    control_sock=Path("/tmp/unused-ctl.sock"),
-                    control_nonce="a" * 64,
-                )
+        with tempfile.TemporaryDirectory(prefix="oc-pkg2-sec-") as sec_td:
+            sec_base = Path(sec_td)
+            sec_base.chmod(0o700)
+            sec_ns, sec_cfg, sec_tree = sec_base / "ns", sec_base / "cfg", sec_base / "tree"
+            sec_ns.mkdir(mode=0o700)
+            sec_cfg.mkdir(mode=0o700)
+            sec_tree.mkdir(mode=0o755)
+            sec_exe = sec_tree / "claude"
+            sec_exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            sec_exe.chmod(0o755)
+            sec_plan = t2c_namespace.prepare_t2c_namespace(
+                sec_ns,
+                pinned_tree_root=sec_tree,
+                pinned_tree_sha256=t2c_pin.compute_tree_digest(sec_tree),
+                entrypoint_relpath="claude",
+                claude_config_dir=sec_cfg,
+                derived_workspace_path="/sandbox",
+                holder_argv=("/run/oc-claude-bin/claude",),
+                holder_env={"PATH": "/run/oc-claude-bin:/usr/bin:/bin"},
+                passwd_home="/home/synthetic-holder",
+                egress_bridge_required=True,
+            )
+            _, sec_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(sec_plan.argv)
+            with patch.object(t2c_egress_bridge.subprocess, "Popen", side_effect=_cap_popen):
+                with self.assertRaisesRegex(RuntimeError, "stop-after-capture"):
+                    t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=sec_bwrap,
+                        control_sock=sec_base / "unused-ctl.sock",
+                        control_nonce="a" * 64,
+                    )
         self.assertIn("--seccomp", captured["argv"])
         self.assertIn(captured["seccomp_fd"], captured["pass_fds"])
         self.assertEqual(captured["offset"], 0)
@@ -2142,13 +2224,308 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
         self.assertTrue(bridge_plat._should_idle_close(st_idle, 25.0, expected_host="platform.claude.com"))
         self.assertFalse(bridge_plat._should_idle_close(st_idle, 100.0, expected_host="api.anthropic.com"))
 
-        # Cover non-regular /etc/ld.so.cache branch in _bwrap_readonly_root_mounts.
+        # Cover fail-closed symlink /etc/ld.so.cache refusal in _bwrap_readonly_root_mounts (P2-2).
         with tempfile.TemporaryDirectory(prefix="oc-pkg2-ldc-") as ldc_td:
             fake_sys = Path(ldc_td)
             (fake_sys / "etc").mkdir(mode=0o700)
             (fake_sys / "etc" / "ld.so.cache").symlink_to(fake_sys / "nowhere")
-            ro_args = t2c_namespace._bwrap_readonly_root_mounts(sys_root=fake_sys, include_ld_cache=True)
-            self.assertNotIn("/etc/ld.so.cache", ro_args)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace._bwrap_readonly_root_mounts(sys_root=fake_sys, include_ld_cache=True)
+
+    def test_ca_and_python3_host_custody_devbox_vs_host_and_cross_distro(self) -> None:
+        """Real-host CA + python3 custody refuses host-bad even when devbox-good, and handles cross-distro CA paths."""
+        import stat as stat_mod
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory(prefix="oc-ca-eb-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            ns_root = base / "ns"
+            cfg = base / "cfg"
+            tree = base / "tree"
+            ns_root.mkdir(mode=0o700)
+            cfg.mkdir(mode=0o700)
+            tree.mkdir(mode=0o755)
+            exe = tree / "claude"
+            exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            exe.chmod(0o755)
+            tree_sha = t2c_pin.compute_tree_digest(tree)
+            parsed = t2c_launch.validate_launch_inputs(
+                ["/shim", "--no-session-persistence"], "/sandbox",
+                {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+                expected_derived_cwd="/sandbox", allowed_opaque_models={},
+            )
+            h_argv = t2c_launch.build_holder_argv(
+                parsed, executable_path="/run/oc-claude-bin/claude",
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+            )
+            h_env = t2c_launch.build_holder_env(
+                pinned_bin_dir="/run/oc-claude-bin", claude_config_dir="/run/oc-claude-cfg",
+                home_dir="/run/oc-holder-scratch/home", tmp_dir="/run/oc-holder-scratch/tmp",
+                runtime_dir="/run/oc-holder-scratch/runtime",
+            )
+
+            # 1. Devbox early checks pass (simulated Debian devbox path /etc/ssl/certs/ca-certificates.crt)
+            with (
+                patch.object(t2c_namespace, "_is_in_host_container", return_value=True),
+                patch.object(t2c_namespace, "verify_trusted_bwrap_binary", return_value=None),
+                patch.object(t2c_namespace, "_verify_early_python_binary", return_value="/usr/bin/python3.15"),
+                patch.object(
+                    t2c_namespace, "_verify_early_public_ca_bundle",
+                    return_value="/etc/ssl/certs/ca-certificates.crt",
+                ),
+                patch.object(
+                    t2c_namespace, "_bwrap_readonly_root_mounts",
+                    return_value=("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--ro-bind", "/lib", "/lib"),
+                ),
+            ):
+                plan = t2c_namespace.prepare_t2c_namespace(
+                    ns_root,
+                    pinned_tree_root=tree,
+                    pinned_tree_sha256=tree_sha,
+                    entrypoint_relpath="claude",
+                    claude_config_dir=cfg,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=h_argv,
+                    holder_env=h_env,
+                    passwd_home="/home/tester",
+                    egress_bridge_required=True,
+                )
+            _uargv, spec_path, spec_sha, ctl_sock, ctl_nonce = t2c_egress_bridge.build_bridged_unit_launch(ns_root, plan=plan)
+
+            # 2. Devbox good -> real host CA bad (UID 65534, UID 1000, writable leaf, writable parent, missing)
+            #    MUST be refused in main() (exit 126, run_starter_session NOT called) AND in run_starter_session()!
+            bad_ca_errors = (
+                t2c_launch.T2cRefusal("untrusted_public_ca_bundle", direction="host", message_type="namespace", field="public_ca_bundle"),
+                t2c_launch.T2cRefusal("missing_public_ca_bundle", direction="host", message_type="namespace", field="public_ca_bundle"),
+            )
+            for ca_err in bad_ca_errors:
+                err_buf = io.StringIO()
+                with (
+                    patch.object(t2c_egress_bridge, "resolve_trusted_public_ca_bundle", side_effect=ca_err),
+                    patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run,
+                    patch.object(sys, "stderr", err_buf),
+                ):
+                    rc = t2c_egress_bridge.main([str(spec_path), spec_sha])
+                self.assertEqual(rc, 126)
+                self.assertIn(ca_err.code, err_buf.getvalue())
+                mock_run.assert_not_called()
+
+                with (
+                    patch.object(t2c_egress_bridge, "resolve_trusted_public_ca_bundle", side_effect=ca_err),
+                    patch.object(t2c_egress_bridge.subprocess, "Popen") as mock_popen,
+                ):
+                    with self.assertRaises(t2c_launch.T2cRefusal) as ctx_ca:
+                        t2c_egress_bridge.run_starter_session(
+                            bwrap_argv=t2c_egress_bridge._split_systemd_and_bwrap(plan.argv)[1],
+                            control_sock=ctl_sock,
+                            control_nonce=ctl_nonce,
+                        )
+                self.assertEqual(ctx_ca.exception.code, ca_err.code)
+                mock_popen.assert_not_called()
+
+            # 3. End-to-end real-fstat bad-host CA check (no mock of resolve_trusted_public_ca_bundle!):
+            #    bwrap passes real host check, then host CA leaf is UID 65534 -> main() MUST exit 126!
+            spec_ino = spec_path.stat().st_ino
+            real_fstat = os.fstat
+            real_ca_ino = os.stat(t2c_namespace.resolve_trusted_public_ca_bundle()).st_ino
+
+            def _bad_host_ca_fstat(fd):
+                st = real_fstat(fd)
+                if st.st_ino == real_ca_ino and st.st_ino != spec_ino:
+                    return SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o444, st_uid=65534)
+                return st
+
+            err_ca_real = io.StringIO()
+            with (
+                patch.object(t2c_namespace.os, "fstat", side_effect=_bad_host_ca_fstat),
+                patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run_real,
+                patch.object(sys, "stderr", err_ca_real),
+            ):
+                rc_real_ca = t2c_egress_bridge.main([str(spec_path), spec_sha])
+            self.assertEqual(rc_real_ca, 126)
+            self.assertIn("untrusted_public_ca_bundle", err_ca_real.getvalue())
+            mock_run_real.assert_not_called()
+
+            # 4. Devbox good -> real host /usr/bin/python3 bad (real fstat returns UID 65534 on python3 target)
+            real_py_ino = os.stat(t2c_namespace.verify_trusted_python_binary()).st_ino
+
+            def _bad_host_py_fstat(fd):
+                st = real_fstat(fd)
+                if st.st_ino == real_py_ino and st.st_ino != spec_ino:
+                    return SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o755, st_uid=65534)
+                return st
+
+            err_py_real = io.StringIO()
+            with (
+                patch.object(t2c_namespace.os, "fstat", side_effect=_bad_host_py_fstat),
+                patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run_py,
+                patch.object(sys, "stderr", err_py_real),
+            ):
+                rc_real_py = t2c_egress_bridge.main([str(spec_path), spec_sha])
+            self.assertEqual(rc_real_py, 126)
+            self.assertIn("untrusted_python_binary", err_py_real.getvalue())
+            mock_run_py.assert_not_called()
+
+            # 5. Cross-distro CA rewriting (Point 2):
+            #    (a) Debian devbox spec (/etc/ssl/certs/ca-certificates.crt) on Fedora host -> rewritten to Fedora path
+            #    (b) Fedora devbox spec (/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem) on Debian host -> rewritten to Debian path
+            _, raw_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(plan.argv)
+            with patch.object(
+                t2c_egress_bridge, "resolve_trusted_public_ca_bundle",
+                return_value="/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            ):
+                fed_bwrap = t2c_egress_bridge._verify_host_bwrap_before_start(raw_bwrap)
+            self.assertIn("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", fed_bwrap)
+            self.assertEqual(
+                fed_bwrap[fed_bwrap.index("/etc") + 1 : fed_bwrap.index("/etc") + 7],
+                (
+                    "--ro-bind", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/certs/ca-certificates.crt",
+                    "--ro-bind", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/pki/tls/certs/ca-bundle.crt",
+                ),
+            )
+            with patch.object(
+                t2c_egress_bridge, "resolve_trusted_public_ca_bundle",
+                return_value="/etc/ssl/certs/ca-certificates.crt",
+            ):
+                deb_bwrap = t2c_egress_bridge._verify_host_bwrap_before_start(fed_bwrap)
+            self.assertNotIn("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", deb_bwrap)
+            self.assertEqual(
+                deb_bwrap[deb_bwrap.index("/etc") + 1 : deb_bwrap.index("/etc") + 7],
+                (
+                    "--ro-bind", "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-certificates.crt",
+                    "--ro-bind", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+                ),
+            )
+
+            # 6. Drift-proof multi-variant builder-to-host allowlist round-trip (Point 5):
+            #    Every variant prepare_t2c_namespace produces MUST pass _verify_host_bwrap_before_start!
+            variant_mounts = (
+                ("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"),
+                ("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64"),
+                ("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--ro-bind", "/lib", "/lib"),
+            )
+            variant_envs = (h_env, {}, {"PATH": "/run/oc-claude-bin:/usr/bin:/bin", "LANG": "C.UTF-8"})
+            variant_cwds = ("/sandbox", "/sandbox/sub/app")
+            for v_idx, (v_ro, v_env, v_cwd) in enumerate(zip(variant_mounts, variant_envs, variant_cwds + ("/sandbox/p3",))):
+                v_ns = base / f"v-ns-{v_idx}"
+                v_ns.mkdir(mode=0o700)
+                with patch.object(t2c_namespace, "_bwrap_readonly_root_mounts", return_value=v_ro):
+                    v_plan = t2c_namespace.prepare_t2c_namespace(
+                        v_ns,
+                        pinned_tree_root=tree,
+                        pinned_tree_sha256=tree_sha,
+                        entrypoint_relpath="claude",
+                        claude_config_dir=cfg,
+                        derived_workspace_path=v_cwd,
+                        holder_argv=h_argv,
+                        holder_env=v_env,
+                        passwd_home="/home/tester",
+                        egress_bridge_required=True,
+                    )
+                _, v_bwrap = t2c_egress_bridge._split_systemd_and_bwrap(v_plan.argv)
+                verified_v = t2c_egress_bridge._verify_host_bwrap_before_start(v_bwrap)
+                self.assertEqual(verified_v[0], t2c_launch.HOST_BWRAP_PATH)
+                # Idempotent re-verification succeeds too
+                self.assertEqual(t2c_egress_bridge._verify_host_bwrap_before_start(verified_v), verified_v)
+
+            # 7. Closed allowlist adversarial regressions (P1-1: //etc bypass, /etc/ssl/* & /etc/pki/* subpaths,
+            #    --args FD smuggling, --overlay*, --file/--*-data/--tmpfs/--dev-bind, --setenv CA overrides,
+            #    duplicate/missing singletons, tampered mounts, and tampered trampoline tail)
+            with self.assertRaisesRegex(t2c_egress_bridge.EgressBridgeError, "invalid_bwrap_argv"):
+                t2c_egress_bridge._verify_host_bwrap_before_start(["/usr/bin/bwrap", 123])
+
+            def _insert_before_sep(argv_seq: Sequence[str], extra: Sequence[str]) -> list[str]:
+                sep_i = argv_seq.index("--", 1)
+                return [*argv_seq[:sep_i], *extra, *argv_seq[sep_i:]]
+
+            def _replace_tok(argv_seq: Sequence[str], old: str, new: str) -> list[str]:
+                out_l = list(argv_seq)
+                out_l[out_l.index(old)] = new
+                return out_l
+
+            def _drop_slice(argv_seq: Sequence[str], tok: str, n: int) -> list[str]:
+                idx = argv_seq.index(tok)
+                return [*argv_seq[:idx], *argv_seq[idx + n :]]
+
+            etc_idx = raw_bwrap.index("/etc")
+            sep_idx = raw_bwrap.index("--", 1)
+            bad_allowlist_cases = (
+                # Missing '--' separator
+                list(raw_bwrap[:sep_idx]),
+                # POSIX '//' double-slash bypass attempts (NEVER repaired, always refused!)
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "//etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "//etc")),
+                _insert_before_sep(raw_bwrap, ("--bind", "/etc/hosts", "//etc/ssl/certs")),
+                _replace_tok(raw_bwrap, "/etc", "//etc"),
+                _replace_tok(raw_bwrap, "/usr", "//usr"),
+                # Unguarded OpenSSL / system CA subpaths
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "/etc/ssl/cert.pem")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "/etc/pki/tls/cert.pem")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "/etc/ssl/certs/deadbeef.0")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem")),
+                # Forbidden bwrap flags (--args, --overlay*, --file, --bind-data, --ro-bind-data, --tmpfs, --dev-bind, --seccomp)
+                _insert_before_sep(raw_bwrap, ("--args", "0")),
+                _insert_before_sep(raw_bwrap, ("--overlay", "/tmp/l", "/tmp/u", "/tmp/w", "/etc")),
+                _insert_before_sep(raw_bwrap, ("--ro-overlay", "/tmp/l", "/etc")),
+                _insert_before_sep(raw_bwrap, ("--tmp-overlay", "/etc")),
+                _insert_before_sep(raw_bwrap, ("--file", "3", "/etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind-data", "3", "/etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--bind-data", "3", "/etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--tmpfs", "/etc/ssl")),
+                _insert_before_sep(raw_bwrap, ("--dev-bind", "/dev", "/dev")),
+                _insert_before_sep(raw_bwrap, ("--seccomp", "3")),
+                # Duplicate & missing singletons / required 1-arg flags / wrong values / truncation
+                _insert_before_sep(raw_bwrap, ("--unshare-all",)),
+                _drop_slice(raw_bwrap, "--clearenv", 1),
+                _drop_slice(raw_bwrap, "--cap-drop", 2),
+                _insert_before_sep(raw_bwrap, ("--cap-drop", "ALL")),
+                _replace_tok(raw_bwrap, "ALL", "NET_RAW"),
+                _insert_before_sep(raw_bwrap, ("--chdir",)),
+                _replace_tok(raw_bwrap, "/sandbox", "//sandbox"),
+                [*raw_bwrap[: raw_bwrap.index("--chdir") + 1], "//sandbox", *raw_bwrap[raw_bwrap.index("--chdir") + 2 :]],
+                # Truncated 2-arg flags & bad --ro-bind / --bind / --symlink
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", "/etc/hosts", "/etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--ro-bind", str(raw_bwrap[etc_idx - 1]), "/etc")),
+                _replace_tok(raw_bwrap, "/usr", "/tmp"),  # src != dst for /usr
+                _insert_before_sep(raw_bwrap, ("--bind", "/etc/hosts", "/etc")),
+                _insert_before_sep(raw_bwrap, ("--bind", "/etc/hosts", "/tmp")),  # duplicate writable /tmp
+                _insert_before_sep(raw_bwrap, ("--symlink", "/tmp/evil", "/etc/ssl/certs/ca-certificates.crt")),
+                _insert_before_sep(raw_bwrap, ("--symlink", "usr/bin", "/bin")),  # duplicate /bin symlink
+                # Mismatched dynamic RO empty-dir source / chdir not matching dynamic mount
+                [*raw_bwrap[: raw_bwrap.index("/sandbox") - 1], "/etc/hosts", *raw_bwrap[raw_bwrap.index("/sandbox") :]],
+                [*raw_bwrap[: raw_bwrap.index("--chdir") + 1], "/other-workspace", *raw_bwrap[raw_bwrap.index("--chdir") + 2 :]],
+                # Tampered trampoline tail after '--'
+                [*raw_bwrap[: sep_idx + 1], "/bin/sh", "-c", "id"],
+                [*raw_bwrap[: sep_idx + 5], *raw_bwrap[sep_idx + 6 :]],  # dropped --require-egress-bridge
+                [*raw_bwrap, "bad\x00arg"],
+            )
+            for bad_case in bad_allowlist_cases:
+                with self.assertRaises((t2c_egress_bridge.EgressBridgeError, t2c_launch.T2cRefusal)):
+                    t2c_egress_bridge._rewrite_bwrap_argv_with_host_ca(bad_case, "/etc/ssl/certs/ca-certificates.crt")
+
+            # Forbidden --setenv CA/proxy/loader overrides MUST be refused on the real host
+            for env_k, env_v in (
+                ("SSL_CERT_FILE", "/tmp/mitm.pem"),
+                ("SSL_CERT_DIR", "/tmp/mitm"),
+                ("NODE_EXTRA_CA_CERTS", "/tmp/mitm.pem"),
+                ("NODE_TLS_REJECT_UNAUTHORIZED", "0"),
+                ("LD_PRELOAD", "/tmp/evil.so"),
+            ):
+                bad_env_argv = _insert_before_sep(raw_bwrap, ("--setenv", env_k, env_v))
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_env:
+                    t2c_egress_bridge._verify_host_bwrap_before_start(bad_env_argv)
+                self.assertEqual(ctx_env.exception.code, "forbidden_holder_env")
+
+            # Dynamic passwd_home in position 0 vs position 1 (covers both ternary arms)
+            swapped = list(raw_bwrap)
+            i_sb = swapped.index("/sandbox")
+            i_hm = swapped.index("/home/tester")
+            swapped[i_sb], swapped[i_hm] = swapped[i_hm], swapped[i_sb]
+            swapped_res = t2c_egress_bridge._rewrite_bwrap_argv_with_host_ca(swapped, "/etc/ssl/certs/ca-certificates.crt")
+            self.assertEqual(swapped_res[0], t2c_launch.HOST_BWRAP_PATH)
+
 
         # P3-2: Verify Linux 5.2+ mount API + kcmp/pidfd_getfd/memfd_secret/process_mrelease are in seccomp eperm tables
         for arch_name, kcmp_nr in (("x86_64", 312), ("aarch64", 272)):

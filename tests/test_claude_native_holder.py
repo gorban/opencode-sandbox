@@ -978,7 +978,7 @@ class TestClaudeT2cNamespace(unittest.TestCase):
             with patch.object(t2c_namespace.os, "open", side_effect=OSError("root open fail")):
                 with self.assertRaises(t2c_launch.T2cRefusal):
                     t2c_namespace.verify_trusted_bwrap_binary()
-            # Leaf failures (after clean root-owned ancestor dirs)
+            # Leaf failures (after clean root-owned ancestor dirs including /)
             for fake_leaf in (
                 SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0),
                 SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=1000),
@@ -987,31 +987,31 @@ class TestClaudeT2cNamespace(unittest.TestCase):
                 SimpleNamespace(st_mode=stat.S_IFREG | 0o757, st_uid=0),
                 SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0),
             ):
-                with patch.object(t2c_namespace.os, "fstat", side_effect=[good_root_dir, good_root_dir, fake_leaf]):
+                with patch.object(t2c_namespace.os, "fstat", side_effect=[good_root_dir, good_root_dir, good_root_dir, fake_leaf]):
                     with self.assertRaises(t2c_launch.T2cRefusal) as ctx_bw_st:
                         t2c_namespace.verify_trusted_bwrap_binary()
                     self.assertEqual(ctx_bw_st.exception.code, "untrusted_bwrap_binary")
             # UID 65534 accepted ONLY when allow_nobody_uid=True (early container check)
-            with patch.object(t2c_namespace.os, "fstat", side_effect=[good_nobody_dir, good_nobody_dir, good_nobody_bin]):
+            with patch.object(t2c_namespace.os, "fstat", side_effect=[good_nobody_dir, good_nobody_dir, good_nobody_dir, good_nobody_bin]):
                 t2c_namespace.verify_trusted_bwrap_binary(allow_nobody_uid=True)
-            # Container detection & early check routing (/run/host/usr/bin/bwrap with allow_nobody_uid=True)
+            # Container detection & early check routing (root_dir=/run/host with allow_nobody_uid=True)
             self.assertTrue(t2c_namespace._is_in_host_container(base))
             self.assertFalse(t2c_namespace._is_in_host_container(base / "no_such_run_host"))
-            seen_early: list[tuple[str, bool]] = []
+            seen_early: list[tuple[str, str, bool]] = []
             with (
                 patch.object(t2c_namespace, "_is_in_host_container", return_value=True),
                 patch.object(
                     t2c_namespace, "verify_trusted_bwrap_binary",
-                    side_effect=lambda p, *, allow_nobody_uid=False: seen_early.append((p, allow_nobody_uid)),
+                    side_effect=lambda p, *, root_dir="/", allow_nobody_uid=False: seen_early.append((p, str(root_dir), allow_nobody_uid)),
                 ),
             ):
                 t2c_namespace._verify_early_bwrap_binary()
-            self.assertEqual(seen_early, [("/run/host/usr/bin/bwrap", True)])
+            self.assertEqual(seen_early, [("/usr/bin/bwrap", "/run/host", True)])
             rt_bw = base / "rt_bw"
             rt_bw.mkdir(mode=0o700)
             with patch.object(
                 t2c_namespace.os, "fstat",
-                side_effect=[good_root_dir, good_root_dir, SimpleNamespace(st_mode=stat.S_IFREG | 0o777, st_uid=0)],
+                side_effect=[good_root_dir, good_root_dir, good_root_dir, SimpleNamespace(st_mode=stat.S_IFREG | 0o777, st_uid=0)],
             ):
                 with self.assertRaises(t2c_launch.T2cRefusal) as ctx_ns_bw:
                     t2c_namespace.prepare_t2c_namespace(
@@ -1026,6 +1026,24 @@ class TestClaudeT2cNamespace(unittest.TestCase):
                         passwd_home="/home/holder-fake",
                     )
                 self.assertEqual(ctx_ns_bw.exception.code, "untrusted_bwrap_binary")
+            # P2-1: prepare_t2c_namespace also runs early caller-side /usr/bin/python3 custody check
+            with patch.object(
+                t2c_namespace, "_verify_early_python_binary",
+                side_effect=t2c_launch.T2cRefusal("untrusted_python_binary", direction="host", message_type="namespace", field="python3"),
+            ):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_ns_py:
+                    t2c_namespace.prepare_t2c_namespace(
+                        rt_bw,
+                        claude_config_dir=cfg,
+                        pinned_tree_root=tree,
+                        pinned_tree_sha256=tree_sha,
+                        entrypoint_relpath="claude",
+                        holder_argv=("/run/oc-claude-bin/claude", "--verbose"),
+                        holder_env={"PATH": "/run/oc-claude-bin"},
+                        derived_workspace_path="/sandbox",
+                        passwd_home="/home/holder-fake",
+                    )
+                self.assertEqual(ctx_ns_py.exception.code, "untrusted_python_binary")
 
             # Clean post-run scan accepts .credentials.json, .claude.json, and backups/.claude.json.backup.<digits>
             # without EVER opening .credentials.json
@@ -1236,6 +1254,341 @@ class TestClaudeT2cNamespace(unittest.TestCase):
                 }
                 with self.assertRaises(t2c_launch.T2cRefusal):
                     t2c_namespace.prepare_t2c_namespace(**merged)
+
+    def test_trusted_system_file_ca_bundle_and_python3_custody(self):
+        """Hop-by-hop chroot-confined CA bundle & host /usr/bin/python3 custody checks (all branches)."""
+        import stat as stat_mod
+        from types import SimpleNamespace
+
+        # 1. Real host CA bundle and /usr/bin/python3 pass UID-0-only check without stat mocking
+        host_ca = t2c_namespace.resolve_trusted_public_ca_bundle(root_dir="/", allow_nobody_uid=False)
+        self.assertTrue(host_ca.startswith("/"))
+        host_py = t2c_namespace.verify_trusted_python_binary(root_dir="/", allow_nobody_uid=False)
+        self.assertTrue(host_py.startswith("/usr/bin/python"))
+
+        # 2. Path validation (including POSIX '//' rejection) and _open_trusted_root_fd error branches
+        for bad_target in (123, "/", "//etc/ssl/certs/ca-certificates.crt", "rel/ca.crt", "/etc/ssl/../ssl/ca.crt", "/etc/ssl/ca\n.crt"):
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_t:
+                t2c_namespace._walk_trusted_system_file(
+                    bad_target, refusal_code="untrusted_public_ca_bundle", refusal_field="public_ca_bundle",
+                )
+            self.assertEqual(ctx_t.exception.code, "untrusted_public_ca_bundle")
+        for bad_root in (123, "//run/host", "rel/root", "/run/../run", "/run/host\n"):
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_r:
+                t2c_namespace._open_trusted_root_fd(
+                    bad_root, allowed_uids=(0,), refusal_code="untrusted_public_ca_bundle", refusal_field="public_ca_bundle",
+                )
+            self.assertEqual(ctx_r.exception.code, "untrusted_public_ca_bundle")
+        with patch.object(t2c_namespace.os, "open", side_effect=OSError("root open")):
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace._open_trusted_root_fd(
+                    "/", allowed_uids=(0,), refusal_code="untrusted_public_ca_bundle", refusal_field="public_ca_bundle",
+                )
+        good_dir = SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_uid=0)
+        bad_dir = SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o775, st_uid=0)
+        with patch.object(t2c_namespace.os, "fstat", side_effect=[bad_dir]):
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace._open_trusted_root_fd(
+                    "/", allowed_uids=(0,), refusal_code="untrusted_public_ca_bundle", refusal_field="public_ca_bundle",
+                )
+        with patch.object(t2c_namespace.os, "fstat", side_effect=[good_dir, bad_dir]):
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace._open_trusted_root_fd(
+                    "/etc", allowed_uids=(0,), refusal_code="untrusted_public_ca_bundle", refusal_field="public_ca_bundle",
+                )
+        with self.assertRaises(t2c_launch.T2cRefusal):
+            t2c_namespace._open_trusted_root_fd(
+                "/no-such-root-dir-xyz", allowed_uids=(0,), refusal_code="untrusted_public_ca_bundle", refusal_field="public_ca_bundle",
+            )
+
+        # 3. Synthetic root trees exercising symlinks, confinement, loops, fallbacks, and error paths
+        with tempfile.TemporaryDirectory(prefix="oc-ca-cust-") as td:
+            base = Path(td)
+            fed_root = base / "fedora-host"
+            deb_root = base / "debian-host"
+            for r in (fed_root, deb_root):
+                r.mkdir(mode=0o755)
+            # Fedora layout: /etc/ssl/certs/ca-certificates.crt -> /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+            pem_dir = fed_root / "etc" / "pki" / "ca-trust" / "extracted" / "pem"
+            pem_dir.mkdir(parents=True, mode=0o755)
+            pem_file = pem_dir / "tls-ca-bundle.pem"
+            pem_file.write_text("PEM\n", encoding="ascii")
+            pem_file.chmod(0o444)
+            (fed_root / "etc" / "ssl" / "certs").mkdir(parents=True, mode=0o755)
+            os.symlink("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", fed_root / "etc" / "ssl" / "certs" / "ca-certificates.crt")
+            # Relative symlink with '.' and '..' (including '..' past root staying confined!)
+            os.symlink("./../../../../etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", fed_root / "etc" / "ssl" / "certs" / "rel-ca.crt")
+            # Symlink to '/' (trailing slash) and to '.' (exhausts pending without hitting a leaf)
+            os.symlink("/", fed_root / "etc" / "ssl" / "certs" / "to-root.crt")
+            os.symlink(".", fed_root / "etc" / "ssl" / "certs" / "to-dot.crt")
+            # Symlink with trailing slash pointing to a regular file (P3-2a)
+            os.symlink("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem/", fed_root / "etc" / "ssl" / "certs" / "trailing-slash.crt")
+            # Intermediate symlink with trailing slash (valid when pending segments remain)
+            os.symlink("/etc/pki/ca-trust/extracted/pem/", fed_root / "etc" / "ssl" / "certs" / "pem-dir-link")
+            # Symlink loop
+            os.symlink("/etc/ssl/certs/loop-a.crt", fed_root / "etc" / "ssl" / "certs" / "loop-a.crt")
+            # Symlink with control char in target
+            os.symlink("/etc/ssl/certs/bad\nname", fed_root / "etc" / "ssl" / "certs" / "ctrl-link.crt")
+            # Relative python3 symlink + real target + non-exec target + directory leaf
+            (fed_root / "usr" / "bin").mkdir(parents=True, mode=0o755)
+            py_real = fed_root / "usr" / "bin" / "python3.15"
+            py_real.write_text("#!/bin/sh\n", encoding="ascii")
+            py_real.chmod(0o755)
+            os.symlink("python3.15", fed_root / "usr" / "bin" / "python3")
+            py_noexec = fed_root / "usr" / "bin" / "python-noexec"
+            py_noexec.write_text("#!/bin/sh\n", encoding="ascii")
+            py_noexec.chmod(0o644)
+            (fed_root / "usr" / "bin" / "dir-leaf").mkdir(mode=0o755)
+
+            # Debian layout: only /etc/pki/tls/certs/ca-bundle.crt fallback OR /etc/ssl/certs/ca-certificates.crt regular file
+            (deb_root / "etc" / "pki" / "tls" / "certs").mkdir(parents=True, mode=0o755)
+            deb_fb = deb_root / "etc" / "pki" / "tls" / "certs" / "ca-bundle.crt"
+            deb_fb.write_text("PEM-FB\n", encoding="ascii")
+            deb_fb.chmod(0o444)
+
+            ancestor_inos: set[tuple[int, int]] = set()
+            cur = base.resolve()
+            for anc in (cur, *cur.parents):
+                ast = os.stat(anc)
+                ancestor_inos.add((ast.st_dev, ast.st_ino))
+
+            real_fstat = os.fstat
+            real_lstat = os.lstat
+
+            def _overlay_stat(st, *, uid_map=0, bad_inos=frozenset(), override_map=None):
+                key = (st.st_dev, st.st_ino)
+                if override_map and key in override_map:
+                    return override_map[key]
+                if key in bad_inos:
+                    return st
+                if key in ancestor_inos:
+                    return SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_uid=uid_map)
+                return SimpleNamespace(st_mode=st.st_mode, st_uid=uid_map)
+
+            def _make_patches(*, uid_map=0, bad_inos=frozenset(), override_map=None):
+                def _fstat(fd):
+                    return _overlay_stat(real_fstat(fd), uid_map=uid_map, bad_inos=bad_inos, override_map=override_map)
+
+                def _lstat(p, *, dir_fd=None):
+                    st = real_lstat(p) if dir_fd is None else real_lstat(p, dir_fd=dir_fd)
+                    return _overlay_stat(st, uid_map=uid_map, bad_inos=bad_inos, override_map=override_map)
+
+                return (
+                    patch.object(t2c_namespace.os, "fstat", side_effect=_fstat),
+                    patch.object(t2c_namespace.os, "lstat", side_effect=_lstat),
+                )
+
+            p1, p2 = _make_patches(uid_map=0)
+            with p1, p2:
+                # Fedora absolute symlink resolves strictly inside fed_root
+                self.assertEqual(
+                    t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=fed_root, allow_nobody_uid=False),
+                    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                )
+                # Relative symlink with '.' and '..' past root stays confined
+                self.assertEqual(
+                    t2c_namespace.resolve_trusted_public_ca_bundle(
+                        ("/etc/ssl/certs/rel-ca.crt",), root_dir=fed_root, allow_nobody_uid=False,
+                    ),
+                    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                )
+                # Candidate #1 missing falls back to candidate #2 cleanly
+                self.assertEqual(
+                    t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=deb_root, allow_nobody_uid=False),
+                    "/etc/pki/tls/certs/ca-bundle.crt",
+                )
+                # All candidates missing raises missing_public_ca_bundle
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_miss:
+                    t2c_namespace.resolve_trusted_public_ca_bundle(
+                        ("/etc/ssl/certs/missing-1.crt", "/etc/pki/tls/certs/missing-2.crt"),
+                        root_dir=fed_root, allow_nobody_uid=False,
+                    )
+                self.assertEqual(ctx_miss.exception.code, "missing_public_ca_bundle")
+                # Symlink to '/', trailing-slash leaf symlink, symlink loop, control-char symlink, dir leaf, disallowed symlink
+                for bad_p in (
+                    "/etc/ssl/certs/to-root.crt",
+                    "/etc/ssl/certs/to-dot.crt",
+                    "/etc/ssl/certs/trailing-slash.crt",
+                    "/etc/ssl/certs/loop-a.crt",
+                    "/etc/ssl/certs/ctrl-link.crt",
+                    "/usr/bin/dir-leaf",
+                ):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_namespace._walk_trusted_system_file(
+                            bad_p, root_dir=str(fed_root), refusal_code="untrusted_public_ca_bundle", refusal_field="public_ca_bundle",
+                        )
+                self.assertEqual(
+                    t2c_namespace.resolve_trusted_public_ca_bundle(
+                        ("/etc/ssl/certs/pem-dir-link/tls-ca-bundle.pem",), root_dir=fed_root, allow_nobody_uid=False,
+                    ),
+                    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                )
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace._walk_trusted_system_file(
+                        "/usr/bin/python3", root_dir=str(fed_root), allow_symlinks=False,
+                        refusal_code="untrusted_host_binary", refusal_field="bwrap",
+                    )
+                # python3 symlink resolves cleanly; missing and non-exec refuse
+                self.assertEqual(
+                    t2c_namespace.verify_trusted_python_binary("/usr/bin/python3", root_dir=fed_root, allow_nobody_uid=False),
+                    "/usr/bin/python3.15",
+                )
+                for bad_py in ("/usr/bin/no-such-python", "/usr/bin/python-noexec"):
+                    with self.assertRaises(t2c_launch.T2cRefusal) as ctx_py:
+                        t2c_namespace.verify_trusted_python_binary(bad_py, root_dir=fed_root, allow_nobody_uid=False)
+                    self.assertEqual(ctx_py.exception.code, "untrusted_python_binary")
+
+            # Untrusted symlink owner (uid 1000) is refused
+            sym_st = os.lstat(fed_root / "etc" / "ssl" / "certs" / "ca-certificates.crt")
+            p1, p2 = _make_patches(uid_map=0, bad_inos={(sym_st.st_dev, sym_st.st_ino)})
+            with p1, p2:
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_sym_uid:
+                    t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=fed_root, allow_nobody_uid=False)
+                self.assertEqual(ctx_sym_uid.exception.code, "untrusted_public_ca_bundle")
+
+            # Overflowuid 65534 accepted ONLY when allow_nobody_uid=True (early container check), REFUSED on host
+            p1, p2 = _make_patches(uid_map=65534)
+            with p1, p2:
+                self.assertEqual(
+                    t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=fed_root, allow_nobody_uid=True),
+                    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                )
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=fed_root, allow_nobody_uid=False)
+
+            # Non-ENOENT OSError in readlink / lstat / intermediate open / leaf open
+            p1, p2 = _make_patches(uid_map=0)
+            with p1, p2:
+                with patch.object(t2c_namespace.os, "readlink", side_effect=OSError("readlink boom")):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=fed_root, allow_nobody_uid=False)
+                with patch.object(t2c_namespace.os, "lstat", side_effect=PermissionError("lstat denied")):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=fed_root, allow_nobody_uid=False)
+                real_open = os.open
+
+                def _fail_on_seg(path, flags, *args, **kwargs):
+                    if path == "etc":
+                        raise PermissionError("dir denied")
+                    return real_open(path, flags, *args, **kwargs)
+
+                with patch.object(t2c_namespace.os, "open", side_effect=_fail_on_seg):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=fed_root, allow_nobody_uid=False)
+
+                def _enoent_on_etc(path, flags, *args, **kwargs):
+                    if path == "etc":
+                        raise FileNotFoundError("vanished")
+                    return real_open(path, flags, *args, **kwargs)
+
+                with patch.object(t2c_namespace.os, "open", side_effect=_enoent_on_etc):
+                    with self.assertRaises(t2c_launch.T2cRefusal) as ctx_van:
+                        t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=fed_root, allow_nobody_uid=False)
+                    self.assertEqual(ctx_van.exception.code, "missing_public_ca_bundle")
+
+                def _fail_leaf_open(path, flags, *args, **kwargs):
+                    if path == "tls-ca-bundle.pem":
+                        raise PermissionError("leaf denied")
+                    return real_open(path, flags, *args, **kwargs)
+
+                with patch.object(t2c_namespace.os, "open", side_effect=_fail_leaf_open):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=fed_root, allow_nobody_uid=False)
+
+                def _enoent_leaf_open(path, flags, *args, **kwargs):
+                    if path == "tls-ca-bundle.pem":
+                        raise FileNotFoundError("leaf vanished")
+                    return real_open(path, flags, *args, **kwargs)
+
+                with patch.object(t2c_namespace.os, "open", side_effect=_enoent_leaf_open):
+                    with self.assertRaises(t2c_launch.T2cRefusal) as ctx_lv:
+                        t2c_namespace.resolve_trusted_public_ca_bundle(root_dir=fed_root, allow_nobody_uid=False)
+                    self.assertEqual(ctx_lv.exception.code, "missing_public_ca_bundle")
+
+            # Host-independent test of BOTH container and host branches of _verify_early_public_ca_bundle & _verify_early_python_binary
+            seen_ca_calls: list[tuple[str, bool]] = []
+            with patch.object(
+                t2c_namespace, "resolve_trusted_public_ca_bundle",
+                side_effect=lambda _paths, *, root_dir, allow_nobody_uid: (
+                    seen_ca_calls.append((str(root_dir), allow_nobody_uid)) or "/etc/ssl/certs/ca-certificates.crt"
+                ),
+            ):
+                t2c_namespace._verify_early_public_ca_bundle(run_host_root=fed_root)
+                t2c_namespace._verify_early_public_ca_bundle(run_host_root=base / "no-run-host")
+            self.assertEqual(seen_ca_calls, [(str(fed_root), True), ("/", False)])
+
+            seen_py_calls: list[tuple[str, str, bool]] = []
+            with patch.object(
+                t2c_namespace, "verify_trusted_python_binary",
+                side_effect=lambda p, *, root_dir, allow_nobody_uid: (
+                    seen_py_calls.append((p, str(root_dir), allow_nobody_uid)) or "/usr/bin/python3.15"
+                ),
+            ):
+                t2c_namespace._verify_early_python_binary(run_host_root=fed_root)
+                t2c_namespace._verify_early_python_binary(run_host_root=base / "no-run-host")
+            self.assertEqual(seen_py_calls, [("/usr/bin/python3", str(fed_root), True), ("/usr/bin/python3", "/", False)])
+
+            # P2-2: _bwrap_readonly_root_mounts custody checks (/lib, /lib64, /etc/ld.so.cache)
+            # Clean Fedora symlinks + valid ld.so.cache
+            os.symlink("usr/lib", fed_root / "lib")
+            os.symlink("/usr/lib64", fed_root / "lib64")
+            (fed_root / "etc" / "ld.so.cache").write_bytes(b"ldcache")
+            (fed_root / "etc" / "ld.so.cache").chmod(0o644)
+            # Clean Debian dirs + missing ld.so.cache
+            (deb_root / "lib").mkdir(mode=0o755)
+            p1, p2 = _make_patches(uid_map=0)
+            with p1, p2:
+                fed_ro = t2c_namespace._bwrap_readonly_root_mounts(sys_root=fed_root, include_ld_cache=True)
+                self.assertIn("--symlink", fed_ro)
+                self.assertIn("/lib", fed_ro)
+                self.assertIn("/lib64", fed_ro)
+                self.assertIn("/etc/ld.so.cache", fed_ro)
+                deb_ro = t2c_namespace._bwrap_readonly_root_mounts(sys_root=deb_root, include_ld_cache=True)
+                self.assertIn("--ro-bind", deb_ro)
+                self.assertIn("/lib", deb_ro)
+                self.assertNotIn("/lib64", deb_ro)
+                self.assertNotIn("/etc/ld.so.cache", deb_ro)
+                # Untrusted symlink target on /lib refuses
+                (fed_root / "lib").unlink()
+                os.symlink("/tmp/evil-lib", fed_root / "lib")
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_lsym:
+                    t2c_namespace._bwrap_readonly_root_mounts(sys_root=fed_root)
+                self.assertEqual(ctx_lsym.exception.code, "untrusted_system_mount")
+                (fed_root / "lib").unlink()
+                # Non-dir/non-symlink regular file at /lib refuses
+                (fed_root / "lib").write_text("x", encoding="ascii")
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace._bwrap_readonly_root_mounts(sys_root=fed_root)
+                (fed_root / "lib").unlink()
+                os.symlink("usr/lib", fed_root / "lib")
+                # Group-writable /lib dir refuses
+                (deb_root / "lib").chmod(0o775)
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace._bwrap_readonly_root_mounts(sys_root=deb_root)
+                (deb_root / "lib").chmod(0o755)
+                # OSError on lstat/readlink/open in _inspect_system_lib_entry refuses
+                with patch.object(t2c_namespace.os, "lstat", side_effect=PermissionError("lstat")):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_namespace._bwrap_readonly_root_mounts(sys_root=fed_root)
+                with patch.object(t2c_namespace.os, "readlink", side_effect=OSError("readlink")):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_namespace._bwrap_readonly_root_mounts(sys_root=fed_root)
+                real_open_ro = os.open
+
+                def _fail_lib_open(path, flags, *a, **kw):
+                    if path == "lib":
+                        raise PermissionError("lib open")
+                    return real_open_ro(path, flags, *a, **kw)
+
+                with patch.object(t2c_namespace.os, "open", side_effect=_fail_lib_open):
+                    with self.assertRaises(t2c_launch.T2cRefusal):
+                        t2c_namespace._bwrap_readonly_root_mounts(sys_root=deb_root)
+                # Symlink /etc/ld.so.cache refuses fail-closed
+                (fed_root / "etc" / "ld.so.cache").unlink()
+                os.symlink("/etc/passwd", fed_root / "etc" / "ld.so.cache")
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_ldc:
+                    t2c_namespace._bwrap_readonly_root_mounts(sys_root=fed_root, include_ld_cache=True)
+                self.assertEqual(ctx_ldc.exception.code, "untrusted_ld_so_cache")
 
 
 class TestClaudeT2cHolder(unittest.TestCase):

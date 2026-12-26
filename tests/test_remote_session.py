@@ -2383,6 +2383,10 @@ class RemoteSessionTests(unittest.TestCase):
         sbox.mkdir(mode=0o700)
         host_bin = pf_root / "host-bin"
         host_bin.mkdir(mode=0o700)
+        import stat as _stat_mod
+        from types import SimpleNamespace as _NS
+        from oc_claude import t2c_namespace as _t2c_ns
+
         for name in ("bwrap", "python3"):
             p = host_bin / name
             p.write_text("#!/bin/sh\n", encoding="ascii")
@@ -2393,76 +2397,105 @@ class RemoteSessionTests(unittest.TestCase):
         ok_proc = subprocess.CompletedProcess(["systemctl"], 0, stdout=b"Version=257\n", stderr=b"")
         ok_env = lambda: {"XDG_RUNTIME_DIR": "/run/user/1000", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
 
-        # 1. Native host happy path
-        sess_mod.verify_workstation_claude_preflight(
-            [shared_file],
-            sandbox_root=sbox,
-            bus_env_fn=ok_env,
-            run_cmd=lambda *_a, **_k: ok_proc,
-            run_host_root=no_run_host,
-            host_bin_dir=host_bin,
-        )
+        # Untrusted non-root /tmp binary MUST refuse without stat overlay!
+        with self.assertRaises(RemoteSessionError) as e_untr:
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file],
+                sandbox_root=sbox,
+                bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: ok_proc,
+                run_host_root=no_run_host,
+                host_bin_dir=host_bin,
+            )
+        self.assertEqual(e_untr.exception.code, "claude_host_binary_untrusted")
 
-        # 2. Systemd bus failures (bus_env raises, non-zero exit, missing Version=)
-        with self.assertRaises(RemoteSessionError) as e_bus1:
-            sess_mod.verify_workstation_claude_preflight(
-                [shared_file], sandbox_root=sbox,
-                bus_env_fn=lambda: (_ for _ in ()).throw(ValueError("bad_runtime")),
-                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
-            )
-        self.assertEqual(e_bus1.exception.code, "claude_systemd_bus_unavailable")
-        with self.assertRaises(RemoteSessionError) as e_bus2:
-            sess_mod.verify_workstation_claude_preflight(
-                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
-                run_cmd=lambda *_a, **_k: subprocess.CompletedProcess(["systemctl"], 1, stdout=b"", stderr=b"err"),
-                run_host_root=no_run_host, host_bin_dir=host_bin,
-            )
-        self.assertEqual(e_bus2.exception.code, "claude_systemd_bus_unavailable")
+        _anc_inos = {(os.stat(a).st_dev, os.stat(a).st_ino) for a in (pf_root.resolve(), *pf_root.resolve().parents)}
+        _real_fstat = os.fstat
+        _real_lstat = os.lstat
 
-        # 3. Missing or non-executable host binaries
-        (host_bin / "bwrap").chmod(0o644)
-        with self.assertRaises(RemoteSessionError) as e_bin1:
-            sess_mod.verify_workstation_claude_preflight(
-                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
-                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
-            )
-        self.assertEqual(e_bin1.exception.code, "claude_host_binary_missing")
-        (host_bin / "bwrap").unlink()
-        with self.assertRaises(RemoteSessionError) as e_bin2:
-            sess_mod.verify_workstation_claude_preflight(
-                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
-                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
-            )
-        self.assertEqual(e_bin2.exception.code, "claude_host_binary_missing")
-        (host_bin / "bwrap").write_text("#!/bin/sh\n", encoding="ascii")
-        (host_bin / "bwrap").chmod(0o755)
+        def _rs_overlay(uid_map=0):
+            def _m(st):
+                if (st.st_dev, st.st_ino) in _anc_inos:
+                    return _NS(st_mode=_stat_mod.S_IFDIR | 0o755, st_uid=uid_map, st_dev=st.st_dev, st_ino=st.st_ino)
+                return _NS(st_mode=st.st_mode, st_uid=uid_map, st_dev=st.st_dev, st_ino=st.st_ino)
 
-        # 4. Path custody checks: relative, symlink, missing, inside sandbox, unopenable
-        for bad_p, exp_code in (
-            (Path("relative/path"), "claude_path_not_host_shared"),
-            (pf_root / "missing-file", "claude_path_not_host_shared"),
-            (sbox / "inside.py", "claude_path_inside_sandbox"),
-        ):
-            if exp_code == "claude_path_inside_sandbox":
-                bad_p.write_text("x", encoding="ascii")
-            with self.assertRaises(RemoteSessionError) as e_p:
+            return (
+                mock.patch.object(_t2c_ns.os, "fstat", side_effect=lambda fd: _m(_real_fstat(fd))),
+                mock.patch.object(_t2c_ns.os, "lstat", side_effect=lambda p, dir_fd=None: _m(_real_lstat(p) if dir_fd is None else _real_lstat(p, dir_fd=dir_fd))),
+            )
+
+        _p1, _p2 = _rs_overlay(uid_map=0)
+        with _p1, _p2:
+            # 1. Native host happy path
+            sess_mod.verify_workstation_claude_preflight(
+                [shared_file],
+                sandbox_root=sbox,
+                bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: ok_proc,
+                run_host_root=no_run_host,
+                host_bin_dir=host_bin,
+            )
+
+            # 2. Systemd bus failures (bus_env raises, non-zero exit, missing Version=)
+            with self.assertRaises(RemoteSessionError) as e_bus1:
                 sess_mod.verify_workstation_claude_preflight(
-                    [bad_p], sandbox_root=sbox, bus_env_fn=ok_env,
+                    [shared_file], sandbox_root=sbox,
+                    bus_env_fn=lambda: (_ for _ in ()).throw(ValueError("bad_runtime")),
                     run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
                 )
-            self.assertEqual(e_p.exception.code, exp_code)
-        with mock.patch.object(sess_mod, "_open_path_nofollow_stat", return_value=None):
-            with self.assertRaises(RemoteSessionError) as e_stat:
+            self.assertEqual(e_bus1.exception.code, "claude_systemd_bus_unavailable")
+            with self.assertRaises(RemoteSessionError) as e_bus2:
+                sess_mod.verify_workstation_claude_preflight(
+                    [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                    run_cmd=lambda *_a, **_k: subprocess.CompletedProcess(["systemctl"], 1, stdout=b"", stderr=b"err"),
+                    run_host_root=no_run_host, host_bin_dir=host_bin,
+                )
+            self.assertEqual(e_bus2.exception.code, "claude_systemd_bus_unavailable")
+
+            # 3. Missing or non-executable host binaries
+            (host_bin / "bwrap").chmod(0o644)
+            with self.assertRaises(RemoteSessionError) as e_bin1:
                 sess_mod.verify_workstation_claude_preflight(
                     [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
                     run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
                 )
-            self.assertEqual(e_stat.exception.code, "claude_path_not_host_shared")
-        self.assertIsNone(sess_mod._open_path_nofollow_stat(pf_root / "does-not-exist"))
+            self.assertEqual(e_bin1.exception.code, "claude_host_binary_missing")
+            (host_bin / "bwrap").unlink()
+            with self.assertRaises(RemoteSessionError) as e_bin2:
+                sess_mod.verify_workstation_claude_preflight(
+                    [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                    run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
+                )
+            self.assertEqual(e_bin2.exception.code, "claude_host_binary_missing")
+            (host_bin / "bwrap").write_text("#!/bin/sh\n", encoding="ascii")
+            (host_bin / "bwrap").chmod(0o755)
+
+            # 4. Path custody checks: relative, symlink, missing, inside sandbox, unopenable
+            for bad_p, exp_code in (
+                (Path("relative/path"), "claude_path_not_host_shared"),
+                (pf_root / "missing-file", "claude_path_not_host_shared"),
+                (sbox / "inside.py", "claude_path_inside_sandbox"),
+            ):
+                if exp_code == "claude_path_inside_sandbox":
+                    bad_p.write_text("x", encoding="ascii")
+                with self.assertRaises(RemoteSessionError) as e_p:
+                    sess_mod.verify_workstation_claude_preflight(
+                        [bad_p], sandbox_root=sbox, bus_env_fn=ok_env,
+                        run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
+                    )
+                self.assertEqual(e_p.exception.code, exp_code)
+            with mock.patch.object(sess_mod, "_open_path_nofollow_stat", return_value=None):
+                with self.assertRaises(RemoteSessionError) as e_stat:
+                    sess_mod.verify_workstation_claude_preflight(
+                        [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                        run_cmd=lambda *_a, **_k: ok_proc, run_host_root=no_run_host, host_bin_dir=host_bin,
+                    )
+                self.assertEqual(e_stat.exception.code, "claude_path_not_host_shared")
+            self.assertIsNone(sess_mod._open_path_nofollow_stat(pf_root / "does-not-exist"))
 
         # 5. Devbox / container mode (/run/host real dir): canonical (st_dev, st_ino) + mountinfo provenance
         run_host = pf_root / "run-host"
-        (run_host / "usr" / "bin").mkdir(parents=True, mode=0o700)
+        (run_host / "usr" / "bin").mkdir(parents=True, mode=0o755)
         for name in ("bwrap", "python3"):
             hb = run_host / "usr" / "bin" / name
             hb.write_text("#!/bin/sh\n", encoding="ascii")
@@ -2480,65 +2513,67 @@ class RemoteSessionTests(unittest.TestCase):
             "3 1 0:3 / /mnt/with\\040space rw - ext4 /dev/sdb rw\n",
             encoding="utf-8",
         )
-        # Happy devbox path (matching (st_dev, st_ino) + non-overlay mount)
-        sess_mod.verify_workstation_claude_preflight(
-            [shared_file],
-            sandbox_root=sbox,
-            bus_env_fn=ok_env,
-            run_cmd=lambda *_a, **_k: ok_proc,
-            run_host_root=run_host,
-            mountinfo_path=mi,
-        )
-        # Unmatched mountinfo returns None cleanly
-        self.assertIsNone(sess_mod._mount_fstype_for(Path("/unmatched/x"), (("/other", "btrfs"),)))
-        # Missing mountinfo fails closed
-        with self.assertRaises(RemoteSessionError) as e_mi:
+        _p3, _p4 = _rs_overlay(uid_map=65534)
+        with _p3, _p4:
+            # Happy devbox path (matching (st_dev, st_ino) + non-overlay mount)
             sess_mod.verify_workstation_claude_preflight(
-                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
-                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=pf_root / "no-mi",
+                [shared_file],
+                sandbox_root=sbox,
+                bus_env_fn=ok_env,
+                run_cmd=lambda *_a, **_k: ok_proc,
+                run_host_root=run_host,
+                mountinfo_path=mi,
             )
-        self.assertEqual(e_mi.exception.code, "claude_path_not_host_shared")
-        # Container-private overlay mount fails closed
-        mi_ov = pf_root / "mountinfo-ov"
-        mi_ov.write_text("1 0 0:1 / / rw - overlay overlay rw\n", encoding="utf-8")
-        with self.assertRaises(RemoteSessionError) as e_ov:
-            sess_mod.verify_workstation_claude_preflight(
-                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
-                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi_ov,
+            # Unmatched mountinfo returns None cleanly
+            self.assertIsNone(sess_mod._mount_fstype_for(Path("/unmatched/x"), (("/other", "btrfs"),)))
+            # Missing mountinfo fails closed
+            with self.assertRaises(RemoteSessionError) as e_mi:
+                sess_mod.verify_workstation_claude_preflight(
+                    [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                    run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=pf_root / "no-mi",
+                )
+            self.assertEqual(e_mi.exception.code, "claude_path_not_host_shared")
+            # Container-private overlay mount fails closed
+            mi_ov = pf_root / "mountinfo-ov"
+            mi_ov.write_text("1 0 0:1 / / rw - overlay overlay rw\n", encoding="utf-8")
+            with self.assertRaises(RemoteSessionError) as e_ov:
+                sess_mod.verify_workstation_claude_preflight(
+                    [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                    run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi_ov,
+                )
+            self.assertEqual(e_ov.exception.code, "claude_path_not_host_shared")
+            # Identical mountpoint over-mount uses the latest (active) entry, not earlier shadowed entry
+            mi_overmount = pf_root / "mountinfo-overmount"
+            mi_overmount.write_text(
+                "1 0 0:1 / / rw - ext4 /dev/sda rw\n"
+                f"2 1 0:2 / {resolved_parent} rw - btrfs /dev/sda rw\n"
+                f"3 2 0:3 / {resolved_parent} rw - overlay overlay rw\n",
+                encoding="utf-8",
             )
-        self.assertEqual(e_ov.exception.code, "claude_path_not_host_shared")
-        # Identical mountpoint over-mount uses the latest (active) entry, not earlier shadowed entry
-        mi_overmount = pf_root / "mountinfo-overmount"
-        mi_overmount.write_text(
-            "1 0 0:1 / / rw - ext4 /dev/sda rw\n"
-            f"2 1 0:2 / {resolved_parent} rw - btrfs /dev/sda rw\n"
-            f"3 2 0:3 / {resolved_parent} rw - overlay overlay rw\n",
-            encoding="utf-8",
-        )
-        with self.assertRaises(RemoteSessionError) as e_over:
-            sess_mod.verify_workstation_claude_preflight(
-                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
-                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi_overmount,
-            )
-        self.assertEqual(e_over.exception.code, "claude_path_not_host_shared")
-        # Different inode at /run/host twin fails closed
-        twin.unlink()
-        twin.write_text("# different inode\n", encoding="ascii")
-        with self.assertRaises(RemoteSessionError) as e_ino:
-            sess_mod.verify_workstation_claude_preflight(
-                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
-                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi,
-            )
-        self.assertEqual(e_ino.exception.code, "claude_path_not_host_shared")
-        # Symlink at /run/host twin fails closed
-        twin.unlink()
-        twin.symlink_to(shared_file)
-        with self.assertRaises(RemoteSessionError) as e_tsym:
-            sess_mod.verify_workstation_claude_preflight(
-                [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
-                run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi,
-            )
-        self.assertEqual(e_tsym.exception.code, "claude_path_not_host_shared")
+            with self.assertRaises(RemoteSessionError) as e_over:
+                sess_mod.verify_workstation_claude_preflight(
+                    [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                    run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi_overmount,
+                )
+            self.assertEqual(e_over.exception.code, "claude_path_not_host_shared")
+            # Different inode at /run/host twin fails closed
+            twin.unlink()
+            twin.write_text("# different inode\n", encoding="ascii")
+            with self.assertRaises(RemoteSessionError) as e_ino:
+                sess_mod.verify_workstation_claude_preflight(
+                    [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                    run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi,
+                )
+            self.assertEqual(e_ino.exception.code, "claude_path_not_host_shared")
+            # Symlink at /run/host twin fails closed
+            twin.unlink()
+            twin.symlink_to(shared_file)
+            with self.assertRaises(RemoteSessionError) as e_tsym:
+                sess_mod.verify_workstation_claude_preflight(
+                    [shared_file], sandbox_root=sbox, bus_env_fn=ok_env,
+                    run_cmd=lambda *_a, **_k: ok_proc, run_host_root=run_host, mountinfo_path=mi,
+                )
+            self.assertEqual(e_tsym.exception.code, "claude_path_not_host_shared")
 
     def test_rc2_phase_a_cmd_phase_c_claude_mounts_env_attestation_and_bundle_shim(self):
         import hashlib as _hashlib

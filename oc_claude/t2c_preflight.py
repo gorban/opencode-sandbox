@@ -9,7 +9,11 @@ import stat
 import subprocess
 
 from .t2c_launch import T2cRefusal, _strict_parse_settings_json
-from .t2c_namespace import systemd_user_bus_env
+from .t2c_namespace import (
+    _NonExecutableSystemFileError,
+    _walk_trusted_system_file,
+    systemd_user_bus_env,
+)
 from .t2c_protocol import MAX_JSON_DEPTH
 
 
@@ -791,22 +795,51 @@ def _verify_host_shared_path(
         )
 
 
-def _check_host_exec_binary(bin_dir: Path, name: str) -> None:
+def _check_host_exec_binary(
+    bin_dir: Path,
+    name: str,
+    *,
+    root_dir: Path = Path("/"),
+    allow_nobody_uid: bool = False,
+    allow_symlinks: bool = False,
+) -> str:
+    """Early custody check for host bwrap/python3 (every parent dir, owner, non-writable, executable).
+
+    For host /usr/bin/python3, this runs in the caller before systemd-run invokes /usr/bin/python3.
+    Because t2c_egress_bridge.py itself runs inside host /usr/bin/python3, any host-side check of
+    /usr/bin/python3 inside that bridge is an early diagnostic rather than an independent pre-exec
+    trust boundary against a compromised host interpreter.
+    """
     target = bin_dir / name
+    display_target = (root_dir / str(target).lstrip("/")) if root_dir != Path("/") else target
     try:
-        st = os.stat(target)
-    except OSError as exc:
+        return _walk_trusted_system_file(
+            str(target),
+            root_dir=str(root_dir),
+            allow_nobody_uid=allow_nobody_uid,
+            require_executable=True,
+            allow_symlinks=allow_symlinks,
+            refusal_code="untrusted_host_binary",
+            refusal_field=name,
+        )
+    except FileNotFoundError as exc:
         raise WorkstationClaudePreflightError(
             "claude_host_binary_missing",
-            f"Host binary '{_sanitize_ascii(str(target))}' is missing",
+            f"Host binary '{_sanitize_ascii(str(display_target))}' is missing",
             "install bubblewrap and python3 on the workstation host",
         ) from exc
-    if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o111) == 0:
+    except _NonExecutableSystemFileError as exc:
         raise WorkstationClaudePreflightError(
             "claude_host_binary_missing",
-            f"Host binary '{_sanitize_ascii(str(target))}' is not executable",
+            f"Host binary '{_sanitize_ascii(str(display_target))}' is not executable",
             "install executable bubblewrap and python3 on the workstation host",
-        )
+        ) from exc
+    except T2cRefusal as exc:
+        raise WorkstationClaudePreflightError(
+            "claude_host_binary_untrusted",
+            f"Host binary '{_sanitize_ascii(str(display_target))}' failed root-owned custody verification",
+            "ensure host /usr/bin/bwrap, /usr/bin/python3, and all parent directories are root-owned and not group/world-writable",
+        ) from exc
 
 
 def verify_workstation_claude_host(
@@ -817,7 +850,7 @@ def verify_workstation_claude_host(
     host_bin_dir: Path = _HOST_USR_BIN,
     systemctl_bin: str = "/usr/bin/systemctl",
 ) -> bool:
-    """Verify workstation systemd user bus and host bwrap/python3; returns True when inside a container."""
+    """Verify workstation systemd user bus and host bwrap/python3 custody; returns True when inside a container."""
     try:
         bus_env = bus_env_fn()
         res = run_cmd(
@@ -841,9 +874,20 @@ def verify_workstation_claude_host(
             "ensure the workstation systemd user session is running",
         )
     in_container = _is_real_dir_nofollow(run_host_root)
-    bin_dir = (run_host_root / "usr" / "bin") if in_container else host_bin_dir
-    _check_host_exec_binary(bin_dir, "bwrap")
-    _check_host_exec_binary(bin_dir, "python3")
+    if in_container:
+        _check_host_exec_binary(
+            _HOST_USR_BIN, "bwrap", root_dir=run_host_root, allow_nobody_uid=True, allow_symlinks=False,
+        )
+        _check_host_exec_binary(
+            _HOST_USR_BIN, "python3", root_dir=run_host_root, allow_nobody_uid=True, allow_symlinks=True,
+        )
+    else:
+        _check_host_exec_binary(
+            host_bin_dir, "bwrap", root_dir=Path("/"), allow_nobody_uid=False, allow_symlinks=False,
+        )
+        _check_host_exec_binary(
+            host_bin_dir, "python3", root_dir=Path("/"), allow_nobody_uid=False, allow_symlinks=True,
+        )
     return in_container
 
 
