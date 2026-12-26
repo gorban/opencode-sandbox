@@ -1282,12 +1282,14 @@ def _slot_runtime_metadata(
 
 
 def _revoke_and_close_slots(handles: Sequence[SlotHandle]) -> None:
+    # Closing a broker can wait for active requests, so revoke all grants first.
     for handle in handles:
         if handle.revoke_grant is not None:
             try:
                 handle.revoke_grant()
             except Exception:
                 pass
+    for handle in handles:
         if handle.close_broker is not None:
             try:
                 handle.close_broker()

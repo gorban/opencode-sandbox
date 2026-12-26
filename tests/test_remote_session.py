@@ -5167,6 +5167,40 @@ class RemoteSessionTests(unittest.TestCase):
             self.assertTrue(b.revoked)
             self.assertTrue(b.closed)
 
+    def test_revoke_all_slots_before_waiting_for_open_request(self) -> None:
+        first_revoked = threading.Event()
+        second_revoked = threading.Event()
+        first_close_started = threading.Event()
+        request_finished = threading.Event()
+
+        def close_first_broker() -> None:
+            first_close_started.set()
+            request_finished.wait()
+
+        close_second_broker = mock.Mock()
+        first = SlotHandle(
+            0, "openai--a", "a", 8401, object(), object(), _FakeLease("i", 1), lambda _d: [],
+            revoke_grant=first_revoked.set,
+            close_broker=close_first_broker,
+        )
+        second = SlotHandle(
+            1, "openai--b", "b", 8402, object(), object(), _FakeLease("j", 1), lambda _d: [],
+            revoke_grant=second_revoked.set,
+            close_broker=close_second_broker,
+        )
+        cleanup = threading.Thread(target=sess_mod._revoke_and_close_slots, args=([first, second],), daemon=True)
+        cleanup.start()
+        try:
+            self.assertTrue(first_close_started.wait(timeout=5), "first broker close did not start")
+            self.assertTrue(first_revoked.is_set())
+            self.assertTrue(second_revoked.is_set(), "second grant is still active during first broker close")
+            close_second_broker.assert_not_called()
+        finally:
+            request_finished.set()
+            cleanup.join(timeout=5)
+        self.assertFalse(cleanup.is_alive())
+        close_second_broker.assert_called_once_with()
+
     def test_watchdog_classifies_simultaneous_transport_loss_and_attach_exit_as_disconnected(self) -> None:
         """Deterministic forced-order test: tunnel/control loss or all_revoked beats attach rc=0 on the same poll."""
         cases = (
