@@ -41,13 +41,14 @@ from oc_claude.t2c_egress import (
     validate_client_hello_for_anthropic,
     validate_egress_target,
 )
-from oc_claude.t2c_launch import T2cRefusal
+from oc_claude.t2c_launch import HOST_BWRAP_PATH, T2cRefusal
 from oc_claude.t2c_namespace import (
     DEFAULT_RUNTIME_MAX_SEC,
     T2cNamespacePlan,
     make_unit_stopper,
     prepare_t2c_namespace,
     systemd_user_bus_env,
+    verify_trusted_bwrap_binary,
 )
 
 
@@ -892,10 +893,18 @@ def _kill_and_reap_bwrap_before_unblock(bwrap_proc: subprocess.Popen[bytes], blo
         os.close(block_w)
 
 
-def _inject_bwrap_control_fds(bwrap_argv: Sequence[str], *, info_w: int, block_r: int) -> list[str]:
-    if not bwrap_argv or bwrap_argv[0] != "/usr/bin/bwrap":
+def _verify_host_bwrap_before_start(bwrap_argv: object) -> Sequence[str]:
+    """Authoritative real-host bwrap trust check: exact /usr/bin/bwrap, UID 0 only, unskippable by devbox."""
+    if not isinstance(bwrap_argv, (list, tuple)) or not bwrap_argv or bwrap_argv[0] != HOST_BWRAP_PATH:
         raise EgressBridgeError("invalid_bwrap_argv")
-    return [bwrap_argv[0], "--info-fd", str(info_w), "--block-fd", str(block_r), *bwrap_argv[1:]]
+    verify_trusted_bwrap_binary(HOST_BWRAP_PATH, allow_nobody_uid=False)
+    return bwrap_argv
+
+
+def _inject_bwrap_control_fds(bwrap_argv: Sequence[str], *, info_w: int, block_r: int) -> list[str]:
+    if not bwrap_argv or bwrap_argv[0] != HOST_BWRAP_PATH:
+        raise EgressBridgeError("invalid_bwrap_argv")
+    return [HOST_BWRAP_PATH, "--info-fd", str(info_w), "--block-fd", str(block_r), *bwrap_argv[1:]]
 
 
 def _open_verified_child_netns(child_pid: int, bwrap_proc: subprocess.Popen[bytes]) -> int:
@@ -929,6 +938,7 @@ def run_starter_session(
     bind_fn: Callable[[int], list[tuple[str, socket.socket]]] = _bind_listeners_in_child_netns,
 ) -> int:
     """Spawn bwrap with --info-fd/--block-fd, inject per-host :443 listeners, wire control.sock, and run."""
+    _verify_host_bwrap_before_start(bwrap_argv)
     info_r, info_w = os.pipe()
     block_r, block_w = os.pipe()
     os.set_inheritable(info_r, False)
@@ -1089,8 +1099,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         spec = load_verified_launch_spec(Path(args[0]), args[1])
+        verified_bwrap_argv = _verify_host_bwrap_before_start(spec["bwrap_argv"])
         return run_starter_session(
-            bwrap_argv=spec["bwrap_argv"],  # type: ignore[arg-type]
+            bwrap_argv=verified_bwrap_argv,
             control_sock=Path(str(spec["control_sock"])),
             control_nonce=str(spec["control_nonce"]),
         )

@@ -493,6 +493,8 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         )
         self.assertIn(f"--model={_T2C_REAL_SONNET}", argv)
         self.assertIn("--effort=medium", argv)
+        self.assertIn("--permission-mode=default", argv)
+        self.assertNotIn("--permission-mode=dontAsk", argv)
         self.assertIn("--no-session-persistence", argv)
         self.assertIn(f"--session-id={_T2C_UUID_B}", argv)
         self.assertNotIn(_T2C_UUID_A, " ".join(argv))
@@ -550,6 +552,9 @@ class TestClaudeT2cLaunch(unittest.TestCase):
         self.assertEqual(ms["crossSessionInbound"], "refuse")
         self.assertEqual(ms["forceLoginMethod"], "claudeai")
         self.assertEqual(ms["permissions"], {"deny": ["SendMessage", "ListAgents"]})
+        self.assertEqual(ms["sandbox"], {"bwrapPath": "/usr/bin/bwrap"})
+        ms["sandbox"]["bwrapPath"] = "/tmp/mutated"
+        self.assertEqual(t2c_launch.managed_settings_payload()["sandbox"], {"bwrapPath": "/usr/bin/bwrap"})
 
 
 class TestClaudeT2cProtocol(unittest.TestCase):
@@ -1016,6 +1021,10 @@ class TestClaudeT2cProtocol(unittest.TestCase):
                     "agents": ["a"],
                     "account": {"email": "u@example.invalid", "organization": "org", "apiProvider": "firstParty", "tokenSource": "oauth"},
                     "claude_code_version": "2.1.257",
+                    "remote_control_available": False,
+                    "remote_control_auto_enable": False,
+                    "ide_rc_auto_enable_gate": False,
+                    "current_permission_mode": "default",
                 },
             },
         }
@@ -1026,16 +1035,32 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         body = redacted["response"]["response"]
         self.assertEqual(body["commands"], [])
         self.assertEqual(body["account"], {"apiKeySource": "none", "apiProvider": "firstParty", "tokenSource": "oauth"})
-        for bad_ir in (
+        valid_init_body = {
+            "claude_code_version": "2.1.257",
+            "account": {"apiProvider": "firstParty", "tokenSource": "oauth"},
+            "remote_control_available": False,
+            "remote_control_auto_enable": False,
+            "ide_rc_auto_enable_gate": False,
+            "current_permission_mode": "default",
+        }
+        bad_init_cases = [
             {"type": "other", "response": {}},
             {"type": "control_response", "response": {"subtype": "error", "request_id": "r1", "error": "x"}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "pending_permission_requests": [{"id": "1"}], "response": {"claude_code_version": "2.1.257", "account": {"apiProvider": "firstParty", "tokenSource": "oauth"}}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"claude_code_version": "9.0", "account": {"apiProvider": "firstParty", "tokenSource": "oauth"}}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"claude_code_version": "2.1.257", "account": "bad"}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"claude_code_version": "2.1.257", "account": {"apiKeySource": "env", "apiProvider": "firstParty", "tokenSource": "oauth"}}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"claude_code_version": "2.1.257", "account": {"apiProvider": "bedrock", "tokenSource": "oauth"}}}},
-            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {"claude_code_version": "2.1.257", "account": {"apiProvider": "firstParty", "tokenSource": "none"}}}},
-        ):
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "pending_permission_requests": [{"id": "1"}], "response": dict(valid_init_body)}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "claude_code_version": "9.0"}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": "bad"}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiKeySource": "env", "apiProvider": "firstParty", "tokenSource": "oauth"}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiProvider": "bedrock", "tokenSource": "oauth"}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "account": {"apiProvider": "firstParty", "tokenSource": "none"}}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "current_permission_mode": "dontAsk"}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, "current_permission_mode": "bypassPermissions"}}},
+            {"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {k: v for k, v in valid_init_body.items() if k != "current_permission_mode"}}},
+        ]
+        for rc_key in ("remote_control_available", "remote_control_auto_enable", "ide_rc_auto_enable_gate"):
+            bad_init_cases.append({"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {k: v for k, v in valid_init_body.items() if k != rc_key}}})
+            for bad_rc_val in (True, 0, "false", None):
+                bad_init_cases.append({"type": "control_response", "response": {"subtype": "success", "request_id": "r1", "response": {**valid_init_body, rc_key: bad_rc_val}}})
+        for bad_ir in bad_init_cases:
             with self.assertRaises(t2c_launch.T2cRefusal):
                 t2c_proto.verify_and_redact_initialize_response(
                     bad_ir, expected_request_id="r1", pinned_claude_version="2.1.257", projected_models=[],
@@ -1047,7 +1072,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
                 "subtype": "success", "request_id": "r1",
                 "pending_permission_requests": [], "pending_user_dialog_requests": [],
                 "future_meta": True,
-                "response": {"claude_code_version": "2.1.257", "account": {"apiProvider": "firstParty", "tokenSource": "oauth"}, "future_body": 1},
+                "response": {**valid_init_body, "future_body": 1},
             },
         }
         redacted_ep = t2c_proto.verify_and_redact_initialize_response(
@@ -1081,7 +1106,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
             "type": "system", "subtype": "init", "uuid": _T2C_UUID_A, "session_id": _T2C_UUID_B,
             "cwd": "/host/secret", "tools": ["mcp__opencode__read"],
             "mcp_servers": [{"name": "opencode", "status": "connected"}],
-            "model": _T2C_REAL_SONNET, "permissionMode": "dontAsk",
+            "model": _T2C_REAL_SONNET, "permissionMode": "default",
             "slash_commands": [], "plugins": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
         }
         clean_sys = t2c_proto.validate_system_frame(
@@ -1107,6 +1132,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         for bad_sys in (
             {"type": "system", "subtype": 1},
             {"type": "system", "subtype": ""},
+            {**sys_init, "permissionMode": "dontAsk"},
             {**sys_init, "permissionMode": "bypassPermissions"},
             {**sys_init, "apiKeySource": "env"},
             {**sys_init, "mcp_servers": []},
@@ -1772,7 +1798,7 @@ class TestClaudeT2cProtocol(unittest.TestCase):
         t2c_proto.validate_system_frame(
             {"type": "system", "subtype": "init", "uuid": "a98415d8-68e3-446a-b2fd-e41decc5237b", "session_id": holder_sid, "cwd": "/tmp/scratch/work",
              "tools": ["mcp__opencode__edit", "mcp__opencode__read"], "mcp_servers": [{"name": "opencode", "status": "connected"}],
-             "model": real_slug, "permissionMode": "dontAsk", "slash_commands": [], "plugins": [], "apiKeySource": "none", "claude_code_version": "2.1.257"},
+             "model": real_slug, "permissionMode": "default", "slash_commands": [], "plugins": [], "apiKeySource": "none", "claude_code_version": "2.1.257"},
             expected_holder_session=holder_sid, session_alias=alias_sid, expected_real_model=real_slug, opaque_model_id=opaque,
             pinned_claude_version="2.1.257", expected_tools=tools, expect_opencode_mcp=True, derived_cwd="/sandbox/work",
         )

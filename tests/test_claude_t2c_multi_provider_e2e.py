@@ -70,6 +70,10 @@ for raw in sys.stdin:
                         "commands": [], "agents": [],
                         "account": {"apiProvider": "firstParty", "tokenSource": "oauth"},
                         "claude_code_version": "2.1.257",
+                        "remote_control_available": False,
+                        "remote_control_auto_enable": False,
+                        "ide_rc_auto_enable_gate": False,
+                        "current_permission_mode": "default",
                     },
                 },
             })
@@ -88,7 +92,7 @@ for raw in sys.stdin:
                     "uuid": "11111111-1111-4111-8111-111111111111",
                     "session_id": holder_sid, "cwd": "/sandbox/app",
                     "tools": [], "mcp_servers": [], "model": model,
-                    "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                    "permissionMode": "default", "slash_commands": [], "plugins": [],
                     "apiKeySource": "none", "claude_code_version": "2.1.257",
                 })
     elif mtype == "control_response":
@@ -101,7 +105,7 @@ for raw in sys.stdin:
                 "session_id": holder_sid, "cwd": "/sandbox/app",
                 "tools": ["mcp__opencode__read"],
                 "mcp_servers": [{"name": "opencode", "status": "connected"}],
-                "model": model, "permissionMode": "dontAsk",
+                "model": model, "permissionMode": "default",
                 "slash_commands": [], "plugins": [],
                 "apiKeySource": "none", "claude_code_version": "2.1.257",
             })

@@ -37,6 +37,7 @@ from .t2c_namespace import _REFRESH_LOCK
 from .t2c_pin import (
     ClaudeBinaryPin,
     _MAX_FILE_BYTES,
+    _MAX_TREE_BYTES,
     _MAX_TREE_FILES,
     compute_tree_digest,
     verify_pinned_installation,
@@ -650,28 +651,47 @@ def _registration_lock(profiles_root: Path, *, uid: int):
         os.close(fd)
 
 
-def _copy_reg_file_bounded(src_dfd: int, dst_dfd: int, name: str, *, mode: int) -> None:
+def _copy_reg_file_bounded(src_dfd: int, dst_dfd: int, name: str, *, mode: int, tree_bytes: list[int]) -> None:
     sfd = os.open(name, _OPEN_RO, dir_fd=src_dfd)
     try:
         sinfo = os.fstat(sfd)
-        if not stat.S_ISREG(sinfo.st_mode) or sinfo.st_size > _MAX_FILE_BYTES:
-            raise ClaudeProfileError("install_file_invalid", f"Install file '{name}' invalid or exceeds byte limit.")
+        if not stat.S_ISREG(sinfo.st_mode):
+            raise ClaudeProfileError("install_file_invalid", f"Install file '{name}' is not a regular file.")
+        if sinfo.st_size > _MAX_FILE_BYTES:
+            raise ClaudeProfileError(
+                "install_file_too_large",
+                f"Install file '{name}' is {sinfo.st_size} bytes, exceeding the {_MAX_FILE_BYTES} byte (1 GiB) limit.",
+            )
+        if tree_bytes[0] + sinfo.st_size > _MAX_TREE_BYTES:
+            raise ClaudeProfileError(
+                "install_tree_too_large",
+                f"Install tree size {tree_bytes[0] + sinfo.st_size} bytes exceeds the {_MAX_TREE_BYTES} byte (1 GiB) limit.",
+            )
         target_mode = 0o500 if (stat.S_IMODE(mode) & 0o100) else 0o400
         dfd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dst_dfd)
         try:
             copied = 0
             while True:
-                chunk = os.read(sfd, 65_536)
+                chunk = os.read(sfd, 1024 * 1024)
                 if not chunk:
                     break
                 copied += len(chunk)
                 if copied > _MAX_FILE_BYTES:
-                    raise ClaudeProfileError("install_file_too_large", f"Install file '{name}' exceeded byte limit.")
+                    raise ClaudeProfileError(
+                        "install_file_too_large",
+                        f"Install file '{name}' exceeded {_MAX_FILE_BYTES} bytes ({copied} bytes read; 1 GiB limit).",
+                    )
+                if tree_bytes[0] + copied > _MAX_TREE_BYTES:
+                    raise ClaudeProfileError(
+                        "install_tree_too_large",
+                        f"Install tree exceeded {_MAX_TREE_BYTES} bytes ({tree_bytes[0] + copied} bytes read; 1 GiB limit).",
+                    )
                 view = memoryview(chunk)
                 while view:
                     written = os.write(dfd, view)
                     view = view[written:]
             os.fchmod(dfd, target_mode)
+            tree_bytes[0] += copied
         finally:
             os.close(dfd)
     finally:
@@ -689,14 +709,16 @@ def _copy_symlink_checked(src_dfd: int, dst_dfd: int, name: str, *, src_root_rea
 
 
 def _copy_subdir_recursive(
-    src_dfd: int, dst_dfd: int, name: str, *, src_root_real: Path, rel: str, file_count: list[int], depth: int,
+    src_dfd: int, dst_dfd: int, name: str, *, src_root_real: Path, rel: str,
+    file_count: list[int], tree_bytes: list[int], depth: int,
 ) -> None:
     os.mkdir(name, 0o700, dir_fd=dst_dfd)
     sub_src = os.open(name, _OPEN_DIR, dir_fd=src_dfd)
     sub_dst = os.open(name, _OPEN_DIR, dir_fd=dst_dfd)
     try:
         _copy_tree_recursive(
-            sub_src, sub_dst, src_root_real=src_root_real, rel_prefix=rel, file_count=file_count, depth=depth + 1,
+            sub_src, sub_dst, src_root_real=src_root_real, rel_prefix=rel,
+            file_count=file_count, tree_bytes=tree_bytes, depth=depth + 1,
         )
         os.fchmod(sub_dst, 0o500)
     finally:
@@ -705,7 +727,8 @@ def _copy_subdir_recursive(
 
 
 def _copy_tree_recursive(
-    src_dfd: int, dst_dfd: int, *, src_root_real: Path, rel_prefix: str, file_count: list[int], depth: int = 0,
+    src_dfd: int, dst_dfd: int, *, src_root_real: Path, rel_prefix: str,
+    file_count: list[int], tree_bytes: list[int], depth: int = 0,
 ) -> None:
     if depth > _MAX_TREE_DEPTH:
         raise ClaudeProfileError("install_tree_too_deep", "Install root exceeds maximum directory depth.")
@@ -717,10 +740,11 @@ def _copy_tree_recursive(
             raise ClaudeProfileError("install_tree_too_many_files", "Install root exceeds maximum entry count.")
         if stat.S_ISDIR(info.st_mode):
             _copy_subdir_recursive(
-                src_dfd, dst_dfd, name, src_root_real=src_root_real, rel=rel, file_count=file_count, depth=depth,
+                src_dfd, dst_dfd, name, src_root_real=src_root_real, rel=rel,
+                file_count=file_count, tree_bytes=tree_bytes, depth=depth,
             )
         elif stat.S_ISREG(info.st_mode):
-            _copy_reg_file_bounded(src_dfd, dst_dfd, name, mode=info.st_mode)
+            _copy_reg_file_bounded(src_dfd, dst_dfd, name, mode=info.st_mode, tree_bytes=tree_bytes)
         elif stat.S_ISLNK(info.st_mode):
             _copy_symlink_checked(src_dfd, dst_dfd, name, src_root_real=src_root_real, rel=rel)
         else:
@@ -741,7 +765,7 @@ def copy_install_root_immutable(install_root: Path, dest_bin_dir: Path, *, sandb
     src_dfd = os.open(src_real, _OPEN_DIR)
     dst_dfd = os.open(dest_bin_dir, _OPEN_DIR)
     try:
-        _copy_tree_recursive(src_dfd, dst_dfd, src_root_real=src_real, rel_prefix="", file_count=[0])
+        _copy_tree_recursive(src_dfd, dst_dfd, src_root_real=src_real, rel_prefix="", file_count=[0], tree_bytes=[0])
         os.fchmod(dst_dfd, 0o500)
     finally:
         os.close(dst_dfd)

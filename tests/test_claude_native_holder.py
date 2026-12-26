@@ -532,6 +532,10 @@ def _c2_init_resp(req_id="init_1"):
                 "agents": [],
                 "account": {"email": "u@example.invalid", "apiProvider": "firstParty", "tokenSource": "oauth"},
                 "claude_code_version": "2.1.257",
+                "remote_control_available": False,
+                "remote_control_auto_enable": False,
+                "ide_rc_auto_enable_gate": False,
+                "current_permission_mode": "default",
             },
         },
     })
@@ -595,7 +599,7 @@ def _c2_handshake_primary(holder, child_lines, sandbox_lines):
             "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
             "cwd": "/host/real", "tools": ["mcp__opencode__read"],
             "mcp_servers": [{"name": "opencode", "status": "connected"}],
-            "model": _C2_REAL_SONNET, "permissionMode": "dontAsk",
+            "model": _C2_REAL_SONNET, "permissionMode": "default",
             "slash_commands": [], "plugins": [], "apiKeySource": "none", "claude_code_version": "2.1.257",
         }),
         write_child=child_lines.append, write_sandbox=sandbox_lines.append,
@@ -719,17 +723,54 @@ class TestClaudeT2cPin(unittest.TestCase):
                 t2c_pin._check_safe_name("bad\udc80name")
             with patch.object(t2c_pin.os, "open", side_effect=OSError("race")):
                 with self.assertRaises(t2c_launch.T2cRefusal):
-                    t2c_pin._hash_regular_file(0, "x", expected_uid=os.getuid())
+                    t2c_pin._hash_regular_file(0, "x", expected_uid=os.getuid(), tree_bytes=[0])
                 with self.assertRaises(t2c_launch.T2cRefusal):
-                    t2c_pin._walk_subdir(0, "d", "d", root=root, expected_uid=os.getuid(), records=[])
+                    t2c_pin._walk_subdir(0, "d", "d", root=root, expected_uid=os.getuid(), records=[], tree_bytes=[0])
             with patch.object(t2c_pin.os, "read", return_value=b"x" * 10), patch.object(t2c_pin, "_MAX_FILE_BYTES", 5):
                 fd_big = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
                 try:
                     with self.assertRaises(t2c_launch.T2cRefusal) as ctx_big:
-                        t2c_pin._hash_regular_file(fd_big, "data.txt", expected_uid=os.getuid())
+                        t2c_pin._hash_regular_file(fd_big, "data.txt", expected_uid=os.getuid(), tree_bytes=[0])
                     self.assertEqual(ctx_big.exception.code, "pin_file_too_large")
                 finally:
                     os.close(fd_big)
+            with patch.object(t2c_pin.os, "read", side_effect=[b"x" * 10, b""]), patch.object(t2c_pin, "_MAX_TREE_BYTES", 5):
+                fd_tb = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with self.assertRaises(t2c_launch.T2cRefusal) as ctx_tb:
+                        t2c_pin._hash_regular_file(fd_tb, "data.txt", expected_uid=os.getuid(), tree_bytes=[0])
+                    self.assertEqual(ctx_tb.exception.code, "pin_tree_bytes_too_large")
+                finally:
+                    os.close(fd_tb)
+
+            # 1 GiB per-file and 1 GiB whole-tree sparse-file boundary checks
+            self.assertEqual(t2c_pin._MAX_FILE_BYTES, 1024 * 1024 * 1024)
+            self.assertEqual(t2c_pin._MAX_TREE_BYTES, 1024 * 1024 * 1024)
+            sparse_over = Path(tmp) / "sparse_over"
+            sparse_over.mkdir(mode=0o755)
+            over_f = sparse_over / "claude"
+            with open(over_f, "wb") as fh:
+                os.ftruncate(fh.fileno(), t2c_pin._MAX_FILE_BYTES + 1)
+            over_f.chmod(0o755)
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_over:
+                t2c_pin.compute_tree_digest(sparse_over)
+            self.assertEqual(ctx_over.exception.code, "pin_file_too_large")
+            self.assertIn(str(t2c_pin._MAX_FILE_BYTES), ctx_over.exception.field)
+            over_f.unlink()
+
+            sparse_tree = Path(tmp) / "sparse_tree"
+            sparse_tree.mkdir(mode=0o755)
+            for idx in range(2):
+                sf = sparse_tree / f"part{idx}.bin"
+                with open(sf, "wb") as fh:
+                    os.ftruncate(fh.fileno(), 600 * 1024 * 1024)
+                sf.chmod(0o644)
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_tree_over:
+                t2c_pin.compute_tree_digest(sparse_tree)
+            self.assertEqual(ctx_tree_over.exception.code, "pin_tree_bytes_too_large")
+            self.assertIn(str(t2c_pin._MAX_TREE_BYTES), ctx_tree_over.exception.field)
+            for idx in range(2):
+                (sparse_tree / f"part{idx}.bin").unlink()
 
             os.mkfifo(root / "pipe_entry")
             with self.assertRaises(t2c_launch.T2cRefusal):
@@ -740,7 +781,7 @@ class TestClaudeT2cPin(unittest.TestCase):
                 with self.assertRaises(t2c_launch.T2cRefusal):
                     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
                     try:
-                        t2c_pin._hash_regular_file(fd, "data.txt", expected_uid=os.getuid())
+                        t2c_pin._hash_regular_file(fd, "data.txt", expected_uid=os.getuid(), tree_bytes=[0])
                     finally:
                         os.close(fd)
 
@@ -786,6 +827,7 @@ class TestClaudeT2cNamespace(unittest.TestCase):
             ms = json.loads((plan.managed_settings_dir / "managed-settings.json").read_text(encoding="ascii"))
             self.assertEqual(ms["crossSessionInbound"], "refuse")
             self.assertEqual(ms["forceLoginMethod"], "claudeai")
+            self.assertEqual(ms["sandbox"], {"bwrapPath": "/usr/bin/bwrap"})
 
             # Verify pre-exec trampoline matches compute_tree_digest and refuses tampered tree or unpinned target (I2 TOCTOU)
             tramp_ok = subprocess.run(
@@ -902,10 +944,188 @@ class TestClaudeT2cNamespace(unittest.TestCase):
                     pass
             self.assertEqual(ctx_rl.exception.code, "untrusted_refresh_lock")
             (cfg / "refresh.lock").unlink()
-            clean_scan = t2c_namespace.scan_post_run_state(
+            # verify_trusted_bwrap_binary positive + hop-by-hop ancestor + leaf + container early-check tests
+            t2c_namespace.verify_trusted_bwrap_binary()
+            for bad_bwrap in (123, "/", "relative/bwrap", "/usr/bin/../bin/bwrap", "/usr/bin/bwrap\n", "/usr/bin/no_such_bwrap_xyz"):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_bw:
+                    t2c_namespace.verify_trusted_bwrap_binary(bad_bwrap)
+                self.assertEqual(ctx_bw.exception.code, "untrusted_bwrap_binary")
+            # Symlinked ancestor directory (/bin -> usr/bin on Fedora, or mocked symlinked parent) MUST be refused
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_sym_anc:
+                t2c_namespace.verify_trusted_bwrap_binary("/bin/bwrap")
+            self.assertEqual(ctx_sym_anc.exception.code, "untrusted_bwrap_binary")
+            bwrap_link = base / "bwrap_link"
+            os.symlink("/usr/bin/bwrap", bwrap_link)
+            with self.assertRaises(t2c_launch.T2cRefusal):
+                t2c_namespace.verify_trusted_bwrap_binary(str(bwrap_link))
+            bwrap_link.unlink()
+            from types import SimpleNamespace
+            import stat
+            good_root_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+            good_nobody_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=65534)
+            good_nobody_bin = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=65534)
+            # Ancestor failures (non-root, group/world-writable, root open OSError)
+            for bad_anc in (
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=1000),
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=65534),
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o775, st_uid=0),
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o757, st_uid=0),
+            ):
+                with patch.object(t2c_namespace.os, "fstat", side_effect=[bad_anc]):
+                    with self.assertRaises(t2c_launch.T2cRefusal) as ctx_anc:
+                        t2c_namespace.verify_trusted_bwrap_binary()
+                    self.assertEqual(ctx_anc.exception.code, "untrusted_bwrap_binary")
+            with patch.object(t2c_namespace.os, "open", side_effect=OSError("root open fail")):
+                with self.assertRaises(t2c_launch.T2cRefusal):
+                    t2c_namespace.verify_trusted_bwrap_binary()
+            # Leaf failures (after clean root-owned ancestor dirs)
+            for fake_leaf in (
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0),
+                SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=1000),
+                SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=65534),
+                SimpleNamespace(st_mode=stat.S_IFREG | 0o775, st_uid=0),
+                SimpleNamespace(st_mode=stat.S_IFREG | 0o757, st_uid=0),
+                SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0),
+            ):
+                with patch.object(t2c_namespace.os, "fstat", side_effect=[good_root_dir, good_root_dir, fake_leaf]):
+                    with self.assertRaises(t2c_launch.T2cRefusal) as ctx_bw_st:
+                        t2c_namespace.verify_trusted_bwrap_binary()
+                    self.assertEqual(ctx_bw_st.exception.code, "untrusted_bwrap_binary")
+            # UID 65534 accepted ONLY when allow_nobody_uid=True (early container check)
+            with patch.object(t2c_namespace.os, "fstat", side_effect=[good_nobody_dir, good_nobody_dir, good_nobody_bin]):
+                t2c_namespace.verify_trusted_bwrap_binary(allow_nobody_uid=True)
+            # Container detection & early check routing (/run/host/usr/bin/bwrap with allow_nobody_uid=True)
+            self.assertTrue(t2c_namespace._is_in_host_container(base))
+            self.assertFalse(t2c_namespace._is_in_host_container(base / "no_such_run_host"))
+            seen_early: list[tuple[str, bool]] = []
+            with (
+                patch.object(t2c_namespace, "_is_in_host_container", return_value=True),
+                patch.object(
+                    t2c_namespace, "verify_trusted_bwrap_binary",
+                    side_effect=lambda p, *, allow_nobody_uid=False: seen_early.append((p, allow_nobody_uid)),
+                ),
+            ):
+                t2c_namespace._verify_early_bwrap_binary()
+            self.assertEqual(seen_early, [("/run/host/usr/bin/bwrap", True)])
+            rt_bw = base / "rt_bw"
+            rt_bw.mkdir(mode=0o700)
+            with patch.object(
+                t2c_namespace.os, "fstat",
+                side_effect=[good_root_dir, good_root_dir, SimpleNamespace(st_mode=stat.S_IFREG | 0o777, st_uid=0)],
+            ):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_ns_bw:
+                    t2c_namespace.prepare_t2c_namespace(
+                        rt_bw,
+                        claude_config_dir=cfg,
+                        pinned_tree_root=tree,
+                        pinned_tree_sha256=tree_sha,
+                        entrypoint_relpath="claude",
+                        holder_argv=("/run/oc-claude-bin/claude", "--verbose"),
+                        holder_env={"PATH": "/run/oc-claude-bin"},
+                        derived_workspace_path="/sandbox",
+                        passwd_home="/home/holder-fake",
+                    )
+                self.assertEqual(ctx_ns_bw.exception.code, "untrusted_bwrap_binary")
+
+            # Clean post-run scan accepts .credentials.json, .claude.json, and backups/.claude.json.backup.<digits>
+            # without EVER opening .credentials.json
+            import builtins
+            (cfg / ".credentials.json").write_text('{"never":"open"}', encoding="ascii")
+            (cfg / ".credentials.json").chmod(0o600)
+            (cfg / ".claude.json").write_text("{}", encoding="ascii")
+            (cfg / ".claude.json").chmod(0o600)
+            bk_dir = cfg / "backups"
+            bk_dir.mkdir(mode=0o700)
+            bk_dir.chmod(0o700)
+            bk_file = bk_dir / ".claude.json.backup.1798217622520"
+            bk_file.write_text("{}", encoding="ascii")
+            bk_file.chmod(0o600)
+            real_os_open = os.open
+            real_builtins_open = builtins.open
+
+            def _guard_os_open(path, *a, **kw):
+                if ".credentials.json" in os.fsdecode(path):
+                    raise AssertionError(f"must never os.open .credentials.json: {path}")
+                return real_os_open(path, *a, **kw)
+
+            def _guard_open(file, *a, **kw):
+                if isinstance(file, (str, bytes, os.PathLike)) and ".credentials.json" in os.fsdecode(file):
+                    raise AssertionError(f"must never open .credentials.json: {file}")
+                return real_builtins_open(file, *a, **kw)
+
+            with (
+                patch.object(t2c_namespace.os, "open", side_effect=_guard_os_open),
+                patch.object(builtins, "open", side_effect=_guard_open),
+            ):
+                clean_scan = t2c_namespace.scan_post_run_state(
+                    workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
+                )
+            self.assertEqual(clean_scan, t2c_namespace.PostRunScan(anomalies=(), config_notes=()))
+
+            # Negative config & backups checks: bad backup name, symlink/hardlink/bad mode, bad backups dir mode/symlink, bad config_dir, bad allowed file
+            bad_bk_name = bk_dir / "evil.json"
+            bad_bk_name.write_text("{}", encoding="ascii")
+            bad_bk_name.chmod(0o600)
+            bad_bk_mode = bk_dir / ".claude.json.backup.999"
+            bad_bk_mode.write_text("{}", encoding="ascii")
+            bad_bk_mode.chmod(0o644)
+            bad_bk_lnk = bk_dir / ".claude.json.backup.111"
+            os.symlink("/etc/passwd", bad_bk_lnk)
+            bad_bk_hl = bk_dir / ".claude.json.backup.222"
+            os.link(bk_file, bad_bk_hl)
+            bk_anoms = t2c_namespace.scan_post_run_state(
+                workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
+            ).anomalies
+            self.assertIn("unexpected_config_backup_entry:evil.json", bk_anoms)
+            self.assertIn("unexpected_config_backup_entry:.claude.json.backup.999", bk_anoms)
+            self.assertIn("unexpected_config_backup_entry:.claude.json.backup.111", bk_anoms)
+            self.assertIn("unexpected_config_backup_entry:.claude.json.backup.222", bk_anoms)
+            self.assertIn("unexpected_config_backup_entry:.claude.json.backup.1798217622520", bk_anoms)
+            with patch.object(t2c_namespace, "_MAX_SCAN_ENTRIES", 0):
+                self.assertIn(
+                    "scan_entry_cap_exceeded:config/backups",
+                    t2c_namespace.scan_post_run_state(
+                        workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
+                    ).anomalies,
+                )
+            for p_rm in (bad_bk_name, bad_bk_mode, bad_bk_lnk, bad_bk_hl, bk_file):
+                p_rm.unlink()
+            bk_dir.chmod(0o755)
+            self.assertIn(
+                "unexpected_config_backups",
+                t2c_namespace.scan_post_run_state(
+                    workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
+                ).anomalies,
+            )
+            bk_dir.rmdir()
+            os.symlink("/tmp", cfg / "backups")
+            self.assertIn(
+                "unexpected_config_backups",
+                t2c_namespace.scan_post_run_state(
+                    workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
+                ).anomalies,
+            )
+            (cfg / "backups").unlink()
+            (cfg / ".claude.json").unlink()
+            os.symlink("/etc/passwd", cfg / ".claude.json")
+            os.symlink("/etc/passwd", cfg / "bad_cfg_link")
+            cfg_anoms = t2c_namespace.scan_post_run_state(
                 workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg,
             )
-            self.assertEqual(clean_scan, t2c_namespace.PostRunScan(anomalies=(), config_notes=()))
+            self.assertIn("unexpected_config_entry:.claude.json", cfg_anoms.anomalies)
+            self.assertIn("unexpected_config_entry:bad_cfg_link", cfg_anoms.anomalies)
+            (cfg / ".claude.json").unlink()
+            (cfg / "bad_cfg_link").unlink()
+            (cfg / ".credentials.json").unlink()
+            cfg_link = base / "cfg_link"
+            os.symlink(cfg, cfg_link)
+            self.assertIn(
+                "untrusted_config_dir",
+                t2c_namespace.scan_post_run_state(
+                    workspace_dir=plan.workspace_dir, scratch_dir=plan.scratch_dir, config_dir=cfg_link,
+                ).anomalies,
+            )
+            cfg_link.unlink()
             (plan.workspace_dir / "leaked").write_text("x", encoding="ascii")
             (plan.scratch_dir / "tmp" / "scratch.txt").write_text("ok", encoding="ascii")
             nested_sub = plan.scratch_dir / "tmp" / "cc-socks-1000"
@@ -1310,7 +1530,7 @@ class TestClaudeT2cHolder(unittest.TestCase):
                 t2c_protocol.encode_t2c_line({
                     "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
                     "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
-                    "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                    "permissionMode": "default", "slash_commands": [], "plugins": [],
                     "apiKeySource": "none", "claude_code_version": "2.1.257",
                 }),
                 write_child=c.append, write_sandbox=s.append,
@@ -1320,7 +1540,40 @@ class TestClaudeT2cHolder(unittest.TestCase):
             t2c_protocol.encode_t2c_line({"type": "control_request", "request_id": "p1", "request": {"subtype": "initialize", "systemPrompt": [""], "skills": []}}),
             write_child=c.append, write_sandbox=s.append,
         )
+        # Holder refuses initialize reply if remote control is not explicitly False or permission mode != default
+        for bad_init_override, exp_init_code in (
+            ({"remote_control_available": True}, "remote_control_not_disabled"),
+            ({"remote_control_auto_enable": None}, "remote_control_not_disabled"),
+            ({"ide_rc_auto_enable_gate": True}, "remote_control_not_disabled"),
+            ({"current_permission_mode": "dontAsk"}, "unexpected_permission_mode"),
+        ):
+            bad_body = {
+                "commands": [], "agents": [],
+                "account": {"apiProvider": "firstParty", "tokenSource": "oauth"},
+                "claude_code_version": "2.1.257",
+                "remote_control_available": False, "remote_control_auto_enable": False,
+                "ide_rc_auto_enable_gate": False, "current_permission_mode": "default",
+                **bad_init_override,
+            }
+            with self.assertRaises(t2c_launch.T2cRefusal) as ctx_bi:
+                h_probe.process_child_line(
+                    t2c_protocol.encode_t2c_line({"type": "control_response", "response": {"subtype": "success", "request_id": "p1", "response": bad_body}}),
+                    write_child=c.append, write_sandbox=s.append,
+                )
+            self.assertEqual(ctx_bi.exception.code, exp_init_code)
         h_probe.process_child_line(_c2_init_resp("p1"), write_child=c.append, write_sandbox=s.append)
+        # Holder refuses system/init with permissionMode="dontAsk" (exact "default" only)
+        with self.assertRaises(t2c_launch.T2cRefusal) as ctx_pm:
+            h_probe.process_child_line(
+                t2c_protocol.encode_t2c_line({
+                    "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
+                    "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
+                    "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                    "apiKeySource": "none", "claude_code_version": "2.1.257",
+                }),
+                write_child=c.append, write_sandbox=s.append,
+            )
+        self.assertEqual(ctx_pm.exception.code, "system_init_predicate_failed")
         # Before system/init passes: tools/call, hook_callback, stream_event, assistant, non-error result ALL refused!
         for bad_pre_child, exp_code in (
             ({"type": "control_request", "request_id": "tc_early", "request": {"subtype": "mcp_message", "server_name": "opencode", "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read"}}}}, "mcp_call_before_init_predicate"),
@@ -1364,7 +1617,7 @@ class TestClaudeT2cHolder(unittest.TestCase):
             t2c_protocol.encode_t2c_line({
                 "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
                 "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
-                "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                "permissionMode": "default", "slash_commands": [], "plugins": [],
                 "apiKeySource": "none", "claude_code_version": "2.1.257",
             }),
             write_child=c.append, write_sandbox=s.append,
@@ -1374,7 +1627,7 @@ class TestClaudeT2cHolder(unittest.TestCase):
             t2c_protocol.encode_t2c_line({
                 "type": "system", "subtype": "init", "uuid": _C2_SYS_UUID, "session_id": _C2_HOLDER_SID,
                 "cwd": "/host", "tools": [], "mcp_servers": [], "model": _C2_REAL_SONNET,
-                "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+                "permissionMode": "default", "slash_commands": [], "plugins": [],
                 "apiKeySource": "none", "claude_code_version": "2.1.257",
             }),
             write_child=c.append, write_sandbox=s.append,
@@ -1420,6 +1673,10 @@ for line in sys.stdin:
                 "commands": [], "agents": [],
                 "account": {{"apiProvider": "firstParty", "tokenSource": "oauth"}},
                 "claude_code_version": "2.1.257",
+                "remote_control_available": False,
+                "remote_control_auto_enable": False,
+                "ide_rc_auto_enable_gate": False,
+                "current_permission_mode": "default",
             }}}},
         }}) + "\\n")
         sys.stdout.flush()
@@ -1437,7 +1694,7 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps({{
             "type": "system", "subtype": "init", "uuid": "{_C2_SYS_UUID}", "session_id": "{_C2_HOLDER_SID}",
             "cwd": "/host", "tools": [], "mcp_servers": [], "model": "{_C2_REAL_SONNET}",
-            "permissionMode": "dontAsk", "slash_commands": [], "plugins": [],
+            "permissionMode": "default", "slash_commands": [], "plugins": [],
             "apiKeySource": "none", "claude_code_version": "2.1.257",
         }}) + "\\n")
         sys.stdout.write(json.dumps({{
@@ -1968,7 +2225,7 @@ for line in sys.stdin:
             "import json, sys, time\n"
             "msg = json.loads(sys.stdin.readline())\n"
             "sys.stdout.write(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':msg['request_id'],"
-            "'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','tokenSource':'oauth'},'claude_code_version':'2.1.257'}}})+'\\n')\n"
+            "'response':{'commands':[],'agents':[],'account':{'apiProvider':'firstParty','tokenSource':'oauth'},'claude_code_version':'2.1.257','remote_control_available':False,'remote_control_auto_enable':False,'ide_rc_auto_enable_gate':False,'current_permission_mode':'default'}}})+'\\n')\n"
             "sys.stdout.flush(); time.sleep(10)\n"
         )
         self.assertEqual(_run_clock_case(init_responder, lambda sw: os.write(sw, _c2_init_req("ir1", with_mcp=False))).exit_reason, "first_message_timeout")

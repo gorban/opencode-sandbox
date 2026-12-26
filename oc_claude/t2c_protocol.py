@@ -103,7 +103,12 @@ _KEY_SDK_MANIFESTS = "sdkMcpServerManifests"
 _KEY_MCP_PREFIX = "mcp__opencode__"
 _KEY_FIRST_PARTY = "firstParty"
 _KEY_NONE_STR = "none"
-_KEY_DONT_ASK = "dontAsk"
+_KEY_DEFAULT = "default"
+_REMOTE_CONTROL_DISABLED_FIELDS: tuple[str, ...] = (
+    "remote_control_available",
+    "remote_control_auto_enable",
+    "ide_rc_auto_enable_gate",
+)
 _KEY_REDACT_PATH = "<redacted-path>"
 _KEY_TOOLS_LIST = "tools/list"
 _KEY_TOOLS_CALL = "tools/call"
@@ -962,6 +967,11 @@ def verify_and_redact_initialize_response(
     body = resp[_KEY_RESPONSE]
     if body.get("claude_code_version") != pinned_claude_version:
         _refuse("claude_version_mismatch", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="claude_code_version", refusal_class=_REFUSAL_UPSTREAM)
+    for rc_field in _REMOTE_CONTROL_DISABLED_FIELDS:
+        if body.get(rc_field) is not False:
+            _refuse("remote_control_not_disabled", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field=rc_field, refusal_class=_REFUSAL_UPSTREAM)
+    if body.get("current_permission_mode") != _KEY_DEFAULT:
+        _refuse("unexpected_permission_mode", direction=_DIR_H2S, message_type=_TYPE_CTRL_RESP, field="current_permission_mode", refusal_class=_REFUSAL_UPSTREAM)
     account = _verify_and_redact_account(body.get("account"))
     return {
         _KEY_TYPE: _TYPE_CTRL_RESP,
@@ -998,7 +1008,7 @@ def _check_system_init_frame(
         is_valid_uuid(frame.get("uuid"))
         and frame.get(_KEY_SESSION_ID) == expected_holder_session
         and frame.get(_KEY_MODEL) == expected_real_model
-        and frame.get("permissionMode") == _KEY_DONT_ASK
+        and frame.get("permissionMode") == _KEY_DEFAULT
         and frame.get("apiKeySource") in (None, _KEY_NONE_STR)
         and frame.get("claude_code_version") == pinned_claude_version
     )
@@ -1032,7 +1042,7 @@ def validate_system_frame(
         _KEY_SESSION_ID: session_alias, "cwd": derived_cwd,
         _KEY_TOOLS: [f"{_KEY_MCP_PREFIX}{name}" for name in sorted(expected_tools)],
         "mcp_servers": expected_servers, _KEY_MODEL: opaque_model_id,
-        "permissionMode": _KEY_DONT_ASK, "slash_commands": [], "plugins": [],
+        "permissionMode": _KEY_DEFAULT, "slash_commands": [], "plugins": [],
         "apiKeySource": _KEY_NONE_STR, "claude_code_version": pinned_claude_version,
     }
 

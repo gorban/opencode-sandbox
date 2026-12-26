@@ -1837,5 +1837,142 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
                 with contextlib.suppress(OSError):
                     s.close()
 
+    def test_r2_real_host_bwrap_trust_devbox_vs_host_and_main_enforcement(self) -> None:
+        """Authoritative real-host bwrap check in main() & run_starter_session() refuses untrusted host bwrap even after devbox early check passes."""
+        import stat as stat_mod
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory(prefix="oc-r2-bw-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            ns_root = base / "ns"
+            cfg = base / "cfg"
+            tree = base / "tree"
+            ns_root.mkdir(mode=0o700)
+            cfg.mkdir(mode=0o700)
+            tree.mkdir(mode=0o755)
+            exe = tree / "claude"
+            exe.write_text("#!/bin/sh\necho ok\n", encoding="ascii")
+            exe.chmod(0o755)
+            tree_sha = t2c_pin.compute_tree_digest(tree)
+            parsed = t2c_launch.validate_launch_inputs(
+                ["/shim", "--no-session-persistence"], "/sandbox",
+                {**t2c_launch.EXPECTED_SDK_ENV_CONSTANTS, "CLAUDE_CONFIG_DIR": t2c_launch.SANDBOX_EMPTY_CLAUDE_CONFIG_DIR},
+                expected_derived_cwd="/sandbox", allowed_opaque_models={},
+            )
+            h_argv = t2c_launch.build_holder_argv(
+                parsed, executable_path="/run/oc-claude-bin/claude",
+                holder_session_id="11111111-1111-4111-8111-111111111111",
+            )
+            h_env = t2c_launch.build_holder_env(
+                pinned_bin_dir="/run/oc-claude-bin", claude_config_dir="/run/oc-claude-cfg",
+                home_dir="/run/oc-holder-scratch/home", tmp_dir="/run/oc-holder-scratch/tmp",
+                runtime_dir="/run/oc-holder-scratch/runtime",
+            )
+
+            # 1. Start "from devbox": devbox early check passes, spec is built cleanly,
+            #    then on real host /usr/bin/bwrap is bad (0o777, UID 65534, or writable parent) -> main() MUST refuse!
+            with (
+                patch.object(t2c_namespace, "_is_in_host_container", return_value=True),
+                patch.object(t2c_namespace, "verify_trusted_bwrap_binary", return_value=None),
+            ):
+                plan = t2c_namespace.prepare_t2c_namespace(
+                    ns_root,
+                    pinned_tree_root=tree,
+                    pinned_tree_sha256=tree_sha,
+                    entrypoint_relpath="claude",
+                    claude_config_dir=cfg,
+                    derived_workspace_path="/sandbox",
+                    holder_argv=h_argv,
+                    holder_env=h_env,
+                    passwd_home="/home/tester",
+                    egress_bridge_required=True,
+                )
+            _uargv, spec_path, spec_sha, ctl_sock, ctl_nonce = t2c_egress_bridge.build_bridged_unit_launch(ns_root, plan=plan)
+
+            spec_ino = spec_path.stat().st_ino
+            real_fstat = os.fstat
+            good_dir = SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_uid=0)
+            bad_host_cases = (
+                [good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o777, st_uid=0)],
+                [good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o755, st_uid=65534)],
+                [good_dir, SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o775, st_uid=0)],
+            )
+            for fstat_seq in bad_host_cases:
+                it = iter(fstat_seq)
+
+                def _selective_fstat(fd, _it=it):
+                    real_st = real_fstat(fd)
+                    if real_st.st_ino == spec_ino:
+                        return real_st
+                    return next(_it)
+
+                err_buf = io.StringIO()
+                with (
+                    patch.object(t2c_namespace.os, "fstat", side_effect=_selective_fstat),
+                    patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run,
+                    patch.object(sys, "stderr", err_buf),
+                ):
+                    rc = t2c_egress_bridge.main([str(spec_path), spec_sha])
+                self.assertEqual(rc, 126)
+                self.assertIn("untrusted_bwrap_binary", err_buf.getvalue())
+                mock_run.assert_not_called()
+
+            # 2. Tampered bwrap_argv[0] in signed spec is refused in main() BEFORE run_starter_session
+            for bad_argv in (["/tmp/evil-bwrap", "--unshare-all"], [], "not-a-list"):
+                bad_spec = base / f"bad-{secrets.token_hex(4)}.json"
+                bad_sha = t2c_egress_bridge._write_private_spec(
+                    bad_spec, {"bwrap_argv": bad_argv, "control_sock": str(ctl_sock), "control_nonce": ctl_nonce},
+                )
+                err_buf2 = io.StringIO()
+                with (
+                    patch.object(t2c_egress_bridge, "run_starter_session", return_value=0) as mock_run2,
+                    patch.object(sys, "stderr", err_buf2),
+                ):
+                    rc2 = t2c_egress_bridge.main([str(bad_spec), bad_sha])
+                self.assertEqual(rc2, 126)
+                self.assertIn("invalid_bwrap_argv", err_buf2.getvalue())
+                mock_run2.assert_not_called()
+
+            # 3. Direct run_starter_session() also enforces UID-0-only host bwrap BEFORE Popen
+            with (
+                patch.object(
+                    t2c_namespace.os, "fstat",
+                    side_effect=[good_dir, good_dir, SimpleNamespace(st_mode=stat_mod.S_IFREG | 0o755, st_uid=65534)],
+                ),
+                patch.object(t2c_egress_bridge.subprocess, "Popen") as mock_popen,
+            ):
+                with self.assertRaises(t2c_launch.T2cRefusal) as ctx_rs:
+                    t2c_egress_bridge.run_starter_session(
+                        bwrap_argv=["/usr/bin/bwrap", "--unshare-all"],
+                        control_sock=ctl_sock,
+                        control_nonce=ctl_nonce,
+                    )
+            self.assertEqual(ctx_rs.exception.code, "untrusted_bwrap_binary")
+            mock_popen.assert_not_called()
+
+    def test_verify_early_bwrap_binary_both_container_and_host_branches(self) -> None:
+        """Exercise both container (/run/host) and direct-host branches of _verify_early_bwrap_binary without relying on host environment."""
+        with tempfile.TemporaryDirectory(prefix="oc-r3-early-") as td:
+            base = Path(td)
+            fake_run_host = base / "run-host"
+            fake_run_host.mkdir(mode=0o755)
+            missing_run_host = base / "no-run-host"
+
+            with patch.object(t2c_namespace, "verify_trusted_bwrap_binary") as mock_verify:
+                t2c_namespace._verify_early_bwrap_binary(run_host_root=fake_run_host)
+            mock_verify.assert_called_once_with(
+                f"{fake_run_host}{t2c_namespace.HOST_BWRAP_PATH}",
+                allow_nobody_uid=True,
+            )
+
+            with patch.object(t2c_namespace, "verify_trusted_bwrap_binary") as mock_verify:
+                t2c_namespace._verify_early_bwrap_binary(run_host_root=missing_run_host)
+            mock_verify.assert_called_once_with(
+                t2c_namespace.HOST_BWRAP_PATH,
+                allow_nobody_uid=False,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

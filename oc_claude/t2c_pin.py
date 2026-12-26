@@ -15,8 +15,9 @@ from .t2c_launch import PINNED_SDK_VERSION, T2cRefusal
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _VERSION_RE = re.compile(r"\d+\.\d+\.\d+[a-zA-Z0-9._-]{0,32}\Z", re.ASCII)
 _MAX_TREE_FILES = 4096
-_MAX_FILE_BYTES = 256 * 1024 * 1024
-_READ_CHUNK = 65_536
+_MAX_FILE_BYTES = 1024 * 1024 * 1024
+_MAX_TREE_BYTES = 1024 * 1024 * 1024
+_READ_CHUNK = 1024 * 1024
 _MSG_PIN = "binary_pin"
 _DIR_HOST = "host"
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -65,7 +66,9 @@ def _check_safe_ownership_and_mode(info: os.stat_result, *, expected_uid: int) -
         raise T2cRefusal("writable_pin_entry", direction=_DIR_HOST, message_type=_MSG_PIN, refusal_class="upstream")
 
 
-def _hash_regular_file(dir_fd: int, name: str, *, expected_uid: int) -> tuple[str, int]:
+def _hash_regular_file(
+    dir_fd: int, name: str, *, expected_uid: int, tree_bytes: list[int],
+) -> tuple[str, int]:
     try:
         fd = os.open(name, _OPEN_FILE, dir_fd=dir_fd)
     except OSError:
@@ -76,7 +79,15 @@ def _hash_regular_file(dir_fd: int, name: str, *, expected_uid: int) -> tuple[st
             raise T2cRefusal("non_regular_pin_file", direction=_DIR_HOST, message_type=_MSG_PIN, refusal_class="upstream")
         _check_safe_ownership_and_mode(info, expected_uid=expected_uid)
         if info.st_size > _MAX_FILE_BYTES:
-            raise T2cRefusal("pin_file_too_large", direction=_DIR_HOST, message_type=_MSG_PIN, refusal_class="upstream")
+            raise T2cRefusal(
+                "pin_file_too_large", direction=_DIR_HOST, message_type=_MSG_PIN,
+                field=f"{info.st_size}>{_MAX_FILE_BYTES}", refusal_class="upstream",
+            )
+        if tree_bytes[0] + info.st_size > _MAX_TREE_BYTES:
+            raise T2cRefusal(
+                "pin_tree_bytes_too_large", direction=_DIR_HOST, message_type=_MSG_PIN,
+                field=f"{tree_bytes[0] + info.st_size}>{_MAX_TREE_BYTES}", refusal_class="upstream",
+            )
         digest = sha256()
         total_read = 0
         while True:
@@ -85,8 +96,17 @@ def _hash_regular_file(dir_fd: int, name: str, *, expected_uid: int) -> tuple[st
                 break
             total_read += len(chunk)
             if total_read > _MAX_FILE_BYTES:
-                raise T2cRefusal("pin_file_too_large", direction=_DIR_HOST, message_type=_MSG_PIN, refusal_class="upstream")
+                raise T2cRefusal(
+                    "pin_file_too_large", direction=_DIR_HOST, message_type=_MSG_PIN,
+                    field=f"{total_read}>{_MAX_FILE_BYTES}", refusal_class="upstream",
+                )
+            if tree_bytes[0] + total_read > _MAX_TREE_BYTES:
+                raise T2cRefusal(
+                    "pin_tree_bytes_too_large", direction=_DIR_HOST, message_type=_MSG_PIN,
+                    field=f"{tree_bytes[0] + total_read}>{_MAX_TREE_BYTES}", refusal_class="upstream",
+                )
             digest.update(chunk)
+        tree_bytes[0] += total_read
         exec_bit = 1 if (stat.S_IMODE(info.st_mode) & 0o100) else 0
         return digest.hexdigest(), exec_bit
     finally:
@@ -120,6 +140,7 @@ def _validate_symlink_target(dir_fd: int, name: str, *, root: Path, rel_parent: 
 
 def _walk_subdir(
     dir_fd: int, name: str, rel: str, *, root: Path, expected_uid: int, records: list[str],
+    tree_bytes: list[int],
 ) -> None:
     try:
         sub_fd = os.open(name, _OPEN_DIR, dir_fd=dir_fd)
@@ -128,13 +149,14 @@ def _walk_subdir(
     try:
         _check_safe_ownership_and_mode(os.fstat(sub_fd), expected_uid=expected_uid)
         records.append(f"D\0{rel}")
-        _walk_dir_entries(sub_fd, rel, root=root, expected_uid=expected_uid, records=records)
+        _walk_dir_entries(sub_fd, rel, root=root, expected_uid=expected_uid, records=records, tree_bytes=tree_bytes)
     finally:
         os.close(sub_fd)
 
 
 def _walk_dir_entries(
     dir_fd: int, rel_prefix: str, *, root: Path, expected_uid: int, records: list[str],
+    tree_bytes: list[int],
 ) -> None:
     names = sorted(os.listdir(dir_fd))
     for name in names:
@@ -145,9 +167,9 @@ def _walk_dir_entries(
         info = os.lstat(name, dir_fd=dir_fd)
         mode = info.st_mode
         if stat.S_ISDIR(mode):
-            _walk_subdir(dir_fd, name, rel, root=root, expected_uid=expected_uid, records=records)
+            _walk_subdir(dir_fd, name, rel, root=root, expected_uid=expected_uid, records=records, tree_bytes=tree_bytes)
         elif stat.S_ISREG(mode):
-            file_hash, exec_bit = _hash_regular_file(dir_fd, name, expected_uid=expected_uid)
+            file_hash, exec_bit = _hash_regular_file(dir_fd, name, expected_uid=expected_uid, tree_bytes=tree_bytes)
             records.append(f"F\0{rel}\0{exec_bit}\0{file_hash}")
         elif stat.S_ISLNK(mode):
             target = _validate_symlink_target(dir_fd, name, root=root, rel_parent=rel_prefix)
@@ -167,9 +189,10 @@ def compute_tree_digest(root: Path, *, expected_uid: int | None = None) -> str:
     except OSError:
         raise T2cRefusal("unreadable_pin_root", direction=_DIR_HOST, message_type=_MSG_PIN, refusal_class="upstream") from None
     records: list[str] = []
+    tree_bytes = [0]
     try:
         _check_safe_ownership_and_mode(os.fstat(root_fd), expected_uid=uid)
-        _walk_dir_entries(root_fd, "", root=resolved_root, expected_uid=uid, records=records)
+        _walk_dir_entries(root_fd, "", root=resolved_root, expected_uid=uid, records=records, tree_bytes=tree_bytes)
     finally:
         os.close(root_fd)
     hasher = sha256()

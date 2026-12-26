@@ -14,7 +14,13 @@ import stat
 import subprocess
 import time
 
-from .t2c_launch import T2cRefusal, _has_forbidden_control_chars, managed_settings_payload, validate_holder_mount_disjoint
+from .t2c_launch import (
+    HOST_BWRAP_PATH,
+    T2cRefusal,
+    _has_forbidden_control_chars,
+    managed_settings_payload,
+    validate_holder_mount_disjoint,
+)
 
 
 DEFAULT_RUNTIME_MAX_SEC = 7200
@@ -29,6 +35,10 @@ _REFRESH_LOCK = "refresh.lock"
 _DIR_HOST = "host"
 _MSG_NS = "namespace"
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_OPEN_RO_NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_RUN_HOST_ROOT = Path("/run/host")
+_OVERFLOW_NOBODY_UID = 65534
+_CLAUDE_BACKUP_NAME_RE = re.compile(r"^\.claude\.json\.backup\.\d{1,20}\Z", re.ASCII)
 _MAX_SCAN_DEPTH = 16
 _MAX_SCAN_ENTRIES = 4096
 
@@ -352,6 +362,75 @@ def _validate_derived_workspace_path(derived_workspace_path: str, *, passwd_home
     validate_holder_mount_disjoint(derived_workspace_path, (*_PASSWD_HOME_FORBIDDEN_MOUNTS, passwd_home, f"/run/user/{uid}"))
 
 
+def _is_in_host_container(run_host_root: Path = _RUN_HOST_ROOT) -> bool:
+    """Mirror t2c_preflight container detection: True when /run/host is a real non-symlink directory."""
+    try:
+        fd = os.open(run_host_root, _OPEN_DIR)
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+def verify_trusted_bwrap_binary(
+    bwrap_path: str = HOST_BWRAP_PATH,
+    *,
+    allow_nobody_uid: bool = False,
+) -> None:
+    """Verify bwrap and every ancestor directory hop-by-hop (no symlinks, root-owned, non-0o022, executable).
+
+    allow_nobody_uid=True is permitted ONLY for the early container-side check under /run/host,
+    where rootless user namespaces map host root UID 0 to overflowuid 65534. The authoritative
+    real-host check in t2c_egress_bridge.main() always enforces UID 0 only.
+    """
+    if (
+        type(bwrap_path) is not str
+        or not bwrap_path.startswith("/")
+        or bwrap_path == "/"
+        or _has_forbidden_control_chars(bwrap_path, allow_ws=False)
+        or os.path.normpath(bwrap_path) != bwrap_path
+    ):
+        raise T2cRefusal("untrusted_bwrap_binary", direction=_DIR_HOST, message_type=_MSG_NS, field="bwrap", refusal_class="upstream")
+    allowed_uids = (0, _OVERFLOW_NOBODY_UID) if allow_nobody_uid else (0,)
+    parts = [p for p in bwrap_path.split("/") if p]
+    parents, leaf = parts[:-1], parts[-1]
+    try:
+        dir_fd = os.open("/", _OPEN_DIR)
+    except OSError:
+        raise T2cRefusal("untrusted_bwrap_binary", direction=_DIR_HOST, message_type=_MSG_NS, field="bwrap", refusal_class="upstream") from None
+    try:
+        for seg in parents:
+            next_fd = os.open(seg, _OPEN_DIR, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+            dst = os.fstat(dir_fd)
+            if dst.st_uid not in allowed_uids or (stat.S_IMODE(dst.st_mode) & 0o022) != 0:
+                raise T2cRefusal("untrusted_bwrap_binary", direction=_DIR_HOST, message_type=_MSG_NS, field="bwrap", refusal_class="upstream")
+        leaf_fd = os.open(leaf, _OPEN_RO_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            st = os.fstat(leaf_fd)
+        finally:
+            os.close(leaf_fd)
+    except OSError:
+        raise T2cRefusal("untrusted_bwrap_binary", direction=_DIR_HOST, message_type=_MSG_NS, field="bwrap", refusal_class="upstream") from None
+    finally:
+        os.close(dir_fd)
+    mode = stat.S_IMODE(st.st_mode)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid not in allowed_uids or (mode & 0o022) != 0 or (mode & 0o111) == 0:
+        raise T2cRefusal("untrusted_bwrap_binary", direction=_DIR_HOST, message_type=_MSG_NS, field="bwrap", refusal_class="upstream")
+
+
+def _verify_early_bwrap_binary(run_host_root: Path = _RUN_HOST_ROOT) -> None:
+    """Early fail-fast bwrap check in prepare_t2c_namespace (never replaces real-host starter verification)."""
+    if _is_in_host_container(run_host_root):
+        # In a rootless container (e.g. devbox), host UID 0 under /run/host may map to overflowuid 65534.
+        # Allow 65534 ONLY in this early container-side check; t2c_egress_bridge.main() on the real host
+        # always enforces UID 0 only.
+        verify_trusted_bwrap_binary(f"{run_host_root}{HOST_BWRAP_PATH}", allow_nobody_uid=True)
+    else:
+        verify_trusted_bwrap_binary(HOST_BWRAP_PATH, allow_nobody_uid=False)
+
+
 def prepare_t2c_namespace(
     runtime_root: Path,
     *,
@@ -369,6 +448,7 @@ def prepare_t2c_namespace(
     egress_bridge_required: bool = False,
 ) -> T2cNamespacePlan:
     """Build the exact rootless systemd-run --user + bwrap command for one Claude T2c child."""
+    _verify_early_bwrap_binary()
     uid, gid = os.getuid(), os.getgid()
     _require_private_dir(runtime_root, uid=uid, field="runtime_root")
     _require_private_dir(claude_config_dir, uid=uid, field="claude_config_dir")
@@ -401,7 +481,7 @@ def prepare_t2c_namespace(
         "--property=LimitCORE=0",
         "--expand-environment=no",
         "--",
-        "/usr/bin/bwrap",
+        HOST_BWRAP_PATH,
         "--unshare-all", "--unshare-user", "--disable-userns",
         "--cap-drop", "ALL", "--new-session", "--die-with-parent",
         "--clearenv", *setenv_args,
@@ -668,14 +748,69 @@ def _scan_dir_fd_recursive(
         _inspect_scan_entry(dir_fd, name, leaf, rel, depth=depth, seen=seen, anomalies=anomalies)
 
 
+def _scan_config_backups_dir(cfg_fd: int, *, uid: int, anomalies: list[str]) -> None:
+    try:
+        bk_fd = os.open("backups", _OPEN_DIR, dir_fd=cfg_fd)
+    except OSError:
+        anomalies.append("unexpected_config_backups")
+        return
+    try:
+        bk_st = os.fstat(bk_fd)
+        if bk_st.st_uid != uid or stat.S_IMODE(bk_st.st_mode) != 0o700:
+            anomalies.append("unexpected_config_backups")
+            return
+        names = sorted(os.listdir(bk_fd))
+        if len(names) > _MAX_SCAN_ENTRIES:
+            anomalies.append("scan_entry_cap_exceeded:config/backups")
+            return
+        for bname in names:
+            st = os.lstat(bname, dir_fd=bk_fd)
+            if (
+                _CLAUDE_BACKUP_NAME_RE.fullmatch(bname) is None
+                or not stat.S_ISREG(st.st_mode)
+                or st.st_uid != uid
+                or st.st_nlink != 1
+                or stat.S_IMODE(st.st_mode) != 0o600
+            ):
+                anomalies.append(f"unexpected_config_backup_entry:{bname}")
+    finally:
+        os.close(bk_fd)
+
+
+def _scan_config_dir(
+    config_dir: Path, *, uid: int, allowed_config_files: frozenset[str],
+    anomalies: list[str], config_notes: list[str],
+) -> None:
+    try:
+        cfg_fd = os.open(config_dir, _OPEN_DIR)
+    except OSError:
+        anomalies.append("untrusted_config_dir")
+        return
+    try:
+        for name in sorted(os.listdir(cfg_fd)):
+            st = os.lstat(name, dir_fd=cfg_fd)
+            if name == "backups":
+                _scan_config_backups_dir(cfg_fd, uid=uid, anomalies=anomalies)
+                continue
+            if name in allowed_config_files:
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:
+                    anomalies.append(f"unexpected_config_entry:{name}")
+                continue
+            if stat.S_ISLNK(st.st_mode) or stat.S_ISSOCK(st.st_mode) or (not stat.S_ISREG(st.st_mode) and not stat.S_ISDIR(st.st_mode)):
+                anomalies.append(f"unexpected_config_entry:{name}")
+            config_notes.append(f"config_entry:{name}")
+    finally:
+        os.close(cfg_fd)
+
+
 def scan_post_run_state(
     *,
     workspace_dir: Path,
     scratch_dir: Path,
     config_dir: Path,
-    allowed_config_files: frozenset[str] = frozenset({_REFRESH_LOCK, ".credentials.json"}),
+    allowed_config_files: frozenset[str] = frozenset({_REFRESH_LOCK, ".credentials.json", ".claude.json"}),
 ) -> PostRunScan:
-    """Post-run fd-relative O_NOFOLLOW sentinel scan (I10/I12). Extra config entries are observational notes only."""
+    """Post-run fd-relative O_NOFOLLOW sentinel scan (I10/I12). Never opens .credentials.json."""
     anomalies: list[str] = []
     config_notes: list[str] = []
     if any(workspace_dir.iterdir()):
@@ -691,7 +826,8 @@ def scan_post_run_state(
             _scan_dir_fd_recursive(lfd, leaf, "", depth=0, seen=[0], anomalies=anomalies)
         finally:
             os.close(lfd)
-    for entry in sorted(config_dir.iterdir()):
-        if entry.name not in allowed_config_files:
-            config_notes.append(f"config_entry:{entry.name}")
+    _scan_config_dir(
+        config_dir, uid=os.getuid(), allowed_config_files=allowed_config_files,
+        anomalies=anomalies, config_notes=config_notes,
+    )
     return PostRunScan(anomalies=tuple(sorted(anomalies)), config_notes=tuple(sorted(config_notes)))

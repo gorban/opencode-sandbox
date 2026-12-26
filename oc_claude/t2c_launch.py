@@ -6,6 +6,7 @@ import json
 import re
 
 PINNED_SDK_VERSION = "0.3.301"
+HOST_BWRAP_PATH = "/usr/bin/bwrap"
 SANDBOX_ROOT = "/sandbox"
 SANDBOX_EMPTY_CLAUDE_CONFIG_DIR = "/run/oc-claude/empty-config"
 MAX_WORKSPACE_PATH_BYTES = 256
@@ -383,7 +384,7 @@ def build_holder_argv(launch: LaunchInputs, *, executable_path: str, holder_sess
         args.append(f"{_FLAG_EFFORT}={launch.effort}")
     args.extend([
         f"{_FLAG_ALLOWED_TOOLS}=mcp__opencode__*", f"{_FLAG_TOOLS}=", f"{_FLAG_SETTING_SOURCES}=",
-        _FLAG_STRICT_MCP, f"{_FLAG_PERMISSION_MODE}=dontAsk",
+        _FLAG_STRICT_MCP, f"{_FLAG_PERMISSION_MODE}=default",
     ])
     if launch.include_partial_messages:
         args.append(_FLAG_INCLUDE_PARTIAL)
@@ -432,4 +433,8 @@ def build_holder_env(
 
 
 def managed_settings_payload() -> dict[str, object]:
-    return {**_MANAGED_SETTINGS, "permissions": {"deny": ["SendMessage", "ListAgents"]}}
+    return {
+        **_MANAGED_SETTINGS,
+        "permissions": {"deny": ["SendMessage", "ListAgents"]},
+        "sandbox": {"bwrapPath": HOST_BWRAP_PATH},
+    }

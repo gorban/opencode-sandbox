@@ -699,15 +699,28 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             sfd = os.open(src_c, t2c_profiles._OPEN_DIR)
             dfd = os.open(dst_c, t2c_profiles._OPEN_DIR)
             try:
+                with patch.object(t2c_profiles.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFIFO | 0o600, st_size=0)):
+                    with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "not a regular file"):
+                        t2c_profiles._copy_reg_file_bounded(sfd, dfd, "f", mode=0o600, tree_bytes=[0])
                 with patch.object(t2c_profiles, "_MAX_FILE_BYTES", 2):
-                    with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "byte limit"):
-                        t2c_profiles._copy_reg_file_bounded(sfd, dfd, "f", mode=0o600)
+                    with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "1 GiB"):
+                        t2c_profiles._copy_reg_file_bounded(sfd, dfd, "f", mode=0o600, tree_bytes=[0])
+                with patch.object(t2c_profiles, "_MAX_TREE_BYTES", 2):
+                    with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "1 GiB"):
+                        t2c_profiles._copy_reg_file_bounded(sfd, dfd, "f", mode=0o600, tree_bytes=[0])
                 with (
                     patch.object(t2c_profiles, "_MAX_FILE_BYTES", 2),
                     patch.object(t2c_profiles.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=1)),
                 ):
-                    with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "byte limit"):
-                        t2c_profiles._copy_reg_file_bounded(sfd, dfd, "f", mode=0o600)
+                    with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "1 GiB"):
+                        t2c_profiles._copy_reg_file_bounded(sfd, dfd, "f", mode=0o600, tree_bytes=[0])
+                (dst_c / "f").unlink()
+                with (
+                    patch.object(t2c_profiles, "_MAX_TREE_BYTES", 2),
+                    patch.object(t2c_profiles.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=1)),
+                ):
+                    with self.assertRaisesRegex(t2c_profiles.ClaudeProfileError, "1 GiB"):
+                        t2c_profiles._copy_reg_file_bounded(sfd, dfd, "f", mode=0o600, tree_bytes=[0])
             finally:
                 os.close(sfd); os.close(dfd)
 
@@ -2688,6 +2701,95 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
             self.assertIn("extra_usage=operator-approved-overage", out_over)
             self.assertIn("WARNING: Paid Extra Usage overage is enabled", out_over)
             self.assertIn("additional Claude side-calls (title, summary, or compaction)", out_over)
+
+
+    def test_real_entry_connect_1gib_per_file_and_whole_tree_sparse_caps(self) -> None:
+        """Real cli_entry claude connect enforces 1 GiB per-file and 1 GiB whole-tree limits on sparse files."""
+        from oc_claude import cli_entry
+
+        one_gib = 1024 * 1024 * 1024
+        with tempfile.TemporaryDirectory(prefix="oc-1gib-") as td:
+            base = Path(td)
+            base.chmod(0o700)
+            home = base / "home"
+            cfg = home / ".config" / "oc-sandbox"
+            sbox = home / "opencode-sandbox"
+            state = home / ".local" / "state" / "oc-sandbox" / "claude"
+            for d in (home, cfg, sbox):
+                d.mkdir(parents=True, mode=0o700)
+            mgr = t2c_profiles.ClaudeProfileManager(
+                home_dir=home, config_root=cfg, sandbox_root=sbox, state_root=state,
+                allow_closed_live_route_for_testing=True,
+            )
+
+            def _fake_auth(bin_dir: Path, cfg_dir: Path) -> t2c_profiles.AuthStatusResult:
+                (cfg_dir / ".credentials.json").write_text('{"access":"synthetic"}', encoding="ascii")
+                (cfg_dir / ".credentials.json").chmod(0o600)
+                return t2c_profiles.AuthStatusResult("2.1.257", "claude")
+
+            with (
+                patch.object(cli_entry, "load_cli", return_value=t2c_profiles),
+                patch.object(t2c_profiles, "_default_billing_tty_prompt_fn", return_value="y"),
+            ):
+                # 1. Single sparse file just below 1 GiB (1 GiB - 4096) passes real cli_entry connect
+                (base / "ok_src").mkdir(mode=0o700)
+                inst_ok = _make_fake_install(base / "ok_src")
+                near_limit = inst_ok / "payload.bin"
+                with open(near_limit, "wb") as fh:
+                    os.ftruncate(fh.fileno(), one_gib - 4096)
+                near_limit.chmod(0o600)
+                out_ok, err_ok = io.StringIO(), io.StringIO()
+                rc_ok = cli_entry.run(
+                    ["local", "connect", "near1g", "--install-root", str(inst_ok)],
+                    stdout=out_ok, stderr=err_ok,
+                    manager_factory=lambda: mgr,
+                    auth_runner=_fake_auth,
+                    allow_closed_live_route_for_testing=True,
+                )
+                self.assertEqual(rc_ok, 0, err_ok.getvalue())
+                self.assertIn("Claude profile 'near1g' connected", out_ok.getvalue())
+                near_limit.unlink()
+                mgr.disconnect("near1g")
+
+                # 2. Single sparse file just over 1 GiB (1 GiB + 1) fails cleanly with size & limit
+                (base / "big_src").mkdir(mode=0o700)
+                inst_big = _make_fake_install(base / "big_src")
+                over_file = inst_big / "payload.bin"
+                with open(over_file, "wb") as fh:
+                    os.ftruncate(fh.fileno(), one_gib + 1)
+                over_file.chmod(0o600)
+                out_big, err_big = io.StringIO(), io.StringIO()
+                rc_big = cli_entry.run(
+                    ["local", "connect", "over1g", "--install-root", str(inst_big)],
+                    stdout=out_big, stderr=err_big,
+                    manager_factory=lambda: mgr,
+                    auth_runner=_fake_auth,
+                    allow_closed_live_route_for_testing=True,
+                )
+                self.assertEqual(rc_big, 1)
+                self.assertIn(str(one_gib + 1), err_big.getvalue())
+                self.assertIn("1 GiB", err_big.getvalue())
+                over_file.unlink()
+
+                # 3. Two 600 MiB sparse files fail whole-tree 1 GiB cap with total size & limit
+                (base / "tree_src").mkdir(mode=0o700)
+                inst_tree = _make_fake_install(base / "tree_src")
+                for idx in range(2):
+                    pf = inst_tree / f"chunk{idx}.bin"
+                    with open(pf, "wb") as fh:
+                        os.ftruncate(fh.fileno(), 600 * 1024 * 1024)
+                    pf.chmod(0o600)
+                out_tree, err_tree = io.StringIO(), io.StringIO()
+                rc_tree = cli_entry.run(
+                    ["local", "connect", "overtree", "--install-root", str(inst_tree)],
+                    stdout=out_tree, stderr=err_tree,
+                    manager_factory=lambda: mgr,
+                    auth_runner=_fake_auth,
+                    allow_closed_live_route_for_testing=True,
+                )
+                self.assertEqual(rc_tree, 1)
+                self.assertIn("1 GiB", err_tree.getvalue())
+                self.assertIn(str(one_gib), err_tree.getvalue())
 
 
 if __name__ == "__main__":
