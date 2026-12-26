@@ -5110,3 +5110,181 @@ class ClaudeCatalogIntegrationTests(unittest.TestCase):
                 )
             else:
                 self.assertNotIn("Claude ceiling is", joined)
+
+
+class MultiProviderNeedsVerifyReportingTests(unittest.TestCase):
+    @staticmethod
+    def _stub_adapter(specs, preflights):
+        class _Adapter:
+            def is_qualified(self, auth_mode, placement):
+                return auth_mode == "subscription" and placement == "sandbox"
+
+            def discover_instances(self):
+                return specs
+
+            def preflight_instance(self, spec):
+                return preflights[spec.label]
+
+            def active_label(self):
+                return None
+
+        return _Adapter()
+
+    def test_multi_provider_partial_ready_names_expired_and_launches_ready(self):
+        oa_exp = ProviderInstanceSpec(kind="openai", label="personal", enabled=True, auth_mode="subscription")
+        oa_ok = ProviderInstanceSpec(kind="openai", label="work", enabled=True, auth_mode="subscription")
+        adapters = {
+            "openai": self._stub_adapter(
+                (oa_exp, oa_ok),
+                {
+                    "personal": InstancePreflight(
+                        spec=oa_exp,
+                        readiness=ReadinessState.NEEDS_VERIFY,
+                        route_policy="sign_in_expired: Your ChatGPT sign-in has expired. Sign in again: oc-sandbox openai connect personal",
+                    ),
+                    "work": InstancePreflight(
+                        spec=oa_ok, readiness=ReadinessState.READY, models=("gpt-5",), route_policy="subscription",
+                    ),
+                },
+            )
+        }
+        term = _FakeTerminal(confirms=[True])
+        plan = plan_interactive_launch(
+            instance_name="default", cwd="construct", provider_filter="", cli_ui_mode="auto",
+            config=None, adapters=adapters, terminal=term,
+        )
+        self.assertEqual([item.spec.qualified_name for item in plan.admitted], ["openai/work"])
+        self.assertEqual([f"{ex.kind}/{ex.label}" for ex in plan.excluded], ["openai/personal"])
+        joined = "\n".join(term.lines)
+        self.assertIn("Excluded provider openai/personal: sign_in_expired:", joined)
+        self.assertIn("oc-sandbox openai connect personal", joined)
+
+    def test_multi_provider_none_ready_names_all_providers_and_causes_in_refusal(self):
+        oa_exp = ProviderInstanceSpec(kind="openai", label="personal", enabled=True, auth_mode="subscription")
+        gg_old = ProviderInstanceSpec(kind="google", label="work", enabled=True, auth_mode="subscription")
+        adapters = {
+            "openai": self._stub_adapter(
+                (oa_exp,),
+                {
+                    "personal": InstancePreflight(
+                        spec=oa_exp,
+                        readiness=ReadinessState.NEEDS_VERIFY,
+                        route_policy="sign_in_expired: Your ChatGPT sign-in has expired. Sign in again: oc-sandbox openai connect personal",
+                    ),
+                },
+            ),
+            "google": self._stub_adapter(
+                (gg_old,),
+                {
+                    "work": InstancePreflight(
+                        spec=gg_old,
+                        readiness=ReadinessState.NEEDS_VERIFY,
+                        route_policy="build_digest_mismatch: Google registration 'work' was enrolled with a different build; sign in again: `oc-sandbox google connect work`",
+                    ),
+                },
+            ),
+        }
+        term = _FakeTerminal(confirms=[True])
+        with self.assertRaises(LaunchRefusedError) as caught:
+            plan_interactive_launch(
+                instance_name="default", cwd="construct", provider_filter="", cli_ui_mode="auto",
+                config=None, adapters=adapters, terminal=term,
+            )
+        self.assertEqual(caught.exception.code, "no_admitted_providers")
+        self.assertIn("openai/personal: sign_in_expired:", str(caught.exception))
+        self.assertIn("google/work: build_digest_mismatch:", str(caught.exception))
+
+        # Empty discovery (no candidates AND no excluded) -> generic connect guidance (catalog.py:717)
+        empty_adapters = {"openai": self._stub_adapter((), {})}
+        with self.assertRaises(LaunchRefusedError) as caught_empty:
+            plan_interactive_launch(
+                instance_name="default", cwd="/sandbox", provider_filter=None, cli_ui_mode=None,
+                config=None, adapters=empty_adapters, terminal=term,
+            )
+        self.assertEqual(caught_empty.exception.code, "no_admitted_providers")
+        self.assertIn("oc-sandbox openai connect personal", str(caught_empty.exception))
+
+    def test_ready_with_empty_models_detail_is_not_bare_ready(self):
+        from oc_providers.catalog import _not_ready_detail
+
+        spec = ProviderInstanceSpec(kind="openai", label="personal", enabled=True, auth_mode="subscription")
+        checked = InstancePreflight(spec=spec, readiness=ReadinessState.READY, models=())
+        self.assertIn("empty_model_catalog", _not_ready_detail(checked))
+        disconnected = InstancePreflight(
+            spec=spec, readiness=ReadinessState.DISCONNECTED,
+            route_policy="not_signed_in: Not signed in. Run: oc-sandbox openai connect personal",
+        )
+        self.assertIn("Not signed in", _not_ready_detail(disconnected))
+
+    def test_signin_ui_helpers_are_pure_ascii_and_reject_unsafe_locations(self):
+        import email
+        import os
+        import time
+        from oc_providers import signin_ui
+
+        prev_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            window = signin_ui.format_signin_window(600, now=1_700_000_000.0)
+            self.assertTrue(window.isascii())
+            self.assertEqual(window, "Valid for 10 minutes (until 22:23 UTC).")
+            opened = signin_ui.format_link_opened(now=1_700_000_000.0)
+            self.assertTrue(opened.isascii())
+            self.assertEqual(opened, "Link opened at 22:13:20 UTC. Finish the sign-in in that browser.")
+        finally:
+            if prev_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = prev_tz
+            time.tzset()
+
+        redir = signin_ui.clean_redirect_response("/auth/received")
+        self.assertIn(b"HTTP/1.1 303 See Other\r\n", redir)
+        self.assertIn(b"Location: /auth/received\r\n", redir)
+        self.assertIn(b"Content-Security-Policy: default-src 'none'\r\n", redir)
+        for bad in (
+            "/auth/received?code=1",
+            "http://evil.example/",
+            "//evil.example/steal",
+            "/ok//bad",
+            "/a\r\nb",
+            "/../x",
+            "/nonascii\u00e9",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                signin_ui.clean_redirect_response(bad)
+
+        page = signin_ui.plain_page_response("200 OK", signin_ui.PAGE_RECEIVED)
+        self.assertIn(b"Cache-Control: no-store\r\n", page)
+        self.assertIn(b"X-Content-Type-Options: nosniff\r\n", page)
+        with self.assertRaises(ValueError):
+            signin_ui.plain_page_response("200 OK\r\nEvil: 1", "hi")
+
+        hdr_pf = email.message_from_string("Sec-Purpose: prefetch;prerender\n\n")
+        hdr_ok = email.message_from_string("Sec-Fetch-Site: none\n\n")
+        hdr_other = email.message_from_string("Sec-Purpose: navigate\n\n")
+        self.assertTrue(signin_ui.is_prefetch_request(hdr_pf))
+        self.assertFalse(signin_ui.is_prefetch_request(hdr_ok))
+        self.assertFalse(signin_ui.is_prefetch_request(hdr_other))
+        self.assertFalse(signin_ui.is_prefetch_request(None))
+        self.assertFalse(signin_ui.is_prefetch_request(object()))
+
+        class _NonStrHeaders:
+            def get_all(self, name):
+                return [123, "navigate"] if name == "Sec-Purpose" else None
+
+        self.assertFalse(signin_ui.is_prefetch_request(_NonStrHeaders()))
+
+        class _FakeMoment:
+            def __init__(self, tz, offset):
+                self._tz = tz
+                self._offset = offset
+            def tzname(self):
+                return self._tz
+            def strftime(self, fmt):
+                return self._offset
+
+        self.assertEqual(signin_ui._ascii_local_tz(_FakeMoment("UTC", "+0000")), "UTC")
+        self.assertEqual(signin_ui._ascii_local_tz(_FakeMoment("Hora estándar", "-0600")), "UTC-06:00")
+        self.assertEqual(signin_ui._ascii_local_tz(_FakeMoment("Hora estándar", "")), "UTC")

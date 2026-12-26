@@ -1350,7 +1350,7 @@ esac
                 env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(res_c.returncode, 2, f"argv={argv} stderr={res_c.stderr}")
-            self.assertIn("Claude is not available yet: sign-in and required protections are still missing.", res_c.stderr)
+            self.assertIn("Claude is not available yet: required protections are still missing.", res_c.stderr)
         for target in ("google", "google/personal"):
             if capture_file.exists():
                 capture_file.unlink()

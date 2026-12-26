@@ -536,7 +536,7 @@ class CommandTests(unittest.TestCase):
         terminal = Terminal()
         backend = SimpleNamespace(status=lambda: cli.ConnectionStatus(saved, None))
         self.assertEqual(cli.run(['status'], terminal=terminal, backend_factory=lambda: backend), 0)
-        self.assertEqual(terminal.output, ['personal (connected)', 'No saved registration is active.'])
+        self.assertEqual(terminal.output, ['personal (saved, not checked)', 'No saved registration is active.'])
 
     def test_sign_in_stops_if_the_terminal_leaves_the_foreground(self):
         answers = iter((True, False))

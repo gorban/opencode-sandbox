@@ -7,6 +7,7 @@ import os
 import stat
 import time
 
+from oc_providers.signin_ui import SIGNIN_TIMEOUT_SECONDS
 from .auth_offer import CallbackDiagnostic, Outcome
 from .enrollment_session import ColdMetadataObservation, serve_cold_metadata, serve_initial_metadata
 from .metadata_destination import MetadataDestinationError, MetadataRoute, _remaining
@@ -141,6 +142,8 @@ def _receive_callback(offer, gate, *, notify, deadline, owner, profile):
         except MetadataDestinationError as error:
             raise CallbackWorkflowError(CallbackDiagnostic.NO_MATCHING_CALLBACK) from error
         gate.serve_one()
+    if gate.outcome in (Outcome.FORWARDED, Outcome.DENIED) and owner.active():
+        gate.serve_result_page()
     if gate.outcome is not Outcome.FORWARDED:
         raise CallbackWorkflowError(gate.diagnostic or CallbackDiagnostic.NO_MATCHING_CALLBACK)
     if not owner.active():
@@ -195,7 +198,7 @@ def enroll_metadata(journal, runtime, *, disclose_offer, destination, authorized
     human input. The runtime contains no enrolled credential. The journal owns
     its distinct private profile and may retain a hold on failure.
     """
-    owner = _PhaseOwner(authorized, fence, 180)
+    owner = _PhaseOwner(authorized, fence, SIGNIN_TIMEOUT_SECONDS)
     with owner.fence:
         if not owner.authorized():
             raise MetadataWorkflowError("Google metadata enrollment owner is unavailable")

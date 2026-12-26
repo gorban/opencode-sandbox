@@ -726,8 +726,14 @@ class TerminalOwnerTest(unittest.TestCase):
             with self.assertRaises(connect.ConnectError):
                 self.owner.offer(SimpleNamespace(url="https://example.invalid/synthetic"))
             self.assertFalse(self.owner.authorized())
-        expected = b"Google sign-in link for this workstation\nhttps://example.invalid/synthetic\n"
-        write.assert_called_once_with(7, expected, len(expected))
+        write.assert_called_once()
+        fd_arg, payload, length = write.call_args.args
+        self.assertEqual((fd_arg, length), (7, len(payload)))
+        self.assertTrue(payload.decode("ascii").endswith(
+            "Google sign-in link for this workstation\nhttps://example.invalid/synthetic\n"
+        ))
+        self.assertIn(b"Copy this link into the browser you want to use.", payload)
+        self.assertIn(b"Valid for 10 minutes", payload)
 
     def test_lost_foreground_stays_revoked_after_return(self):
         self.identity.return_value = (1, 3)
@@ -4416,3 +4422,76 @@ class GoogleRevocationAndCleanupEndToEndTests(unittest.TestCase):
             self.assertRaisesRegex(connect.ConnectError, "was revoked at Google \\(via work\\)"),
         ):
             connect._reverify_refresh_under_lock("personal", _reg.RegistrationJournal("personal"), st, digest)
+
+    def test_connect_ctrl_c_and_timeout_raise_retry_connect_error_on_real_owner(self):
+        import io
+        import threading
+        from oc_google import cli_entry
+        from oc_providers.config import ProviderConfig
+        from oc_providers.contracts import ProviderInstanceSpec
+
+        cfg = ProviderConfig(
+            instances=(ProviderInstanceSpec(kind="google", label="work", enabled=True, auth_mode="subscription"),),
+            provider_defaults={},
+            launch=None,
+        )
+        master_fd, slave_fd = pty.openpty()
+        try:
+            real_owner = connect._TerminalOwner.__new__(connect._TerminalOwner)
+            real_owner.fd = slave_fd
+            real_owner.fence = threading.RLock()
+            real_owner.cancelled = False
+            real_owner.signal = None
+            real_owner.deadline = time.monotonic() + 60.0
+            real_owner.identity = (1, 1)
+            real_owner._identify = lambda: (1, 1)
+            real_owner.consent = lambda _label: True
+            real_owner.offer = lambda _offer: None
+
+            for mode, expected in (
+                ("signal", "Google sign-in cancelled. Start again: oc-sandbox google connect work"),
+                ("timeout", "Google sign-in timed out. Start again: oc-sandbox google connect work"),
+            ):
+                with self.subTest(mode=mode):
+                    real_owner.cancelled = False
+                    real_owner.signal = None
+                    real_owner.deadline = time.monotonic() + 60.0
+
+                    def _fail_enroll(*_args, **_kwargs):
+                        if mode == "signal":
+                            real_owner.mark_signal(signal.SIGINT, None)
+                        else:
+                            real_owner.deadline = time.monotonic() - 1.0
+                        # Real _TerminalOwner.authorized() is now False; write_once() raises ConnectError.
+                        self.assertFalse(real_owner.authorized())
+                        raise connect.CallbackWorkflowError(
+                            connect.CallbackDiagnostic.AUTHORITY_UNAVAILABLE,
+                        )
+
+                    @contextmanager
+                    def _fake_rt(_parent, _label, _cold, _owner):
+                        yield SimpleNamespace()
+
+                    from oc_google import native_artifacts as _na, registration as _reg
+                    from oc_providers import config as _cfg
+                    _rt = SimpleNamespace(Failure=RuntimeError, configure_host_mode=lambda _m: None)
+
+                    with (
+                        patch.object(cli_entry, "load_cli", return_value=(connect, _na, _reg, _rt, _cfg)),
+                        patch.object(connect, "load_managed_provider_config_with_digest", return_value=(cfg, "d")),
+                        patch.object(connect, "scratch_parent", return_value=self.runtime),
+                        patch.object(connect, "_attended_owner", return_value=nullcontext(real_owner)),
+                        patch.object(connect, "_preflight"),
+                        patch.object(connect, "_artifacts", return_value=nullcontext(SimpleNamespace())),
+                        patch.object(connect, "verify_standalone_source"),
+                        patch.object(connect, "_private_runtime", side_effect=_fake_rt),
+                        patch.object(connect, "_prepare_runtime", return_value=SimpleNamespace()),
+                        patch.object(connect, "enroll_metadata", side_effect=_fail_enroll),
+                    ):
+                        err_buf = io.StringIO()
+                        rc = cli_entry.run(["local", "connect", "work"], stdout=io.StringIO(), stderr=err_buf)
+                    self.assertEqual(rc, 1)
+                    self.assertIn(f"oc-sandbox google: {expected}", err_buf.getvalue())
+        finally:
+            os.close(master_fd)
+            os.close(slave_fd)

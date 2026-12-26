@@ -112,6 +112,7 @@ def _valid_leases_and_tokens(value):
         and isinstance(tokens.get("access"), str) and isinstance(tokens.get("refresh"), str)
         and _timestamp(tokens.get("expiry"))
         and (tokens.get("earliest") is None or _timestamp(tokens["earliest"]))
+        and (tokens.get("renewed_at") is None or _timestamp(tokens["renewed_at"]))
     )
 
 

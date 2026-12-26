@@ -7674,5 +7674,164 @@ class TestMultiModelPickerRuntimeAndGuardrails(unittest.TestCase):
         self.assertEqual(err.exception.code, "google_account_revoked")
 
 
+class GoogleNeedsVerifyDetailTests(unittest.TestCase):
+    def test_all_google_needs_verify_causes_have_closed_plain_english_details(self):
+        import types
+        from oc_google.session_adapter import GoogleProfileSnapshot, GoogleSessionAdapter
+        from oc_google.text_adapter import SyntheticGooglePolicy, SyntheticGoogleProfile, SyntheticGoogleTextAdapter
+        from oc_providers.contracts import ProviderInstanceSpec, ReadinessState
+        from oc_providers.ordinary_holds import OrdinaryHoldLockBusyError, OrdinaryHoldStore
+
+        spec = ProviderInstanceSpec(kind="google", label="personal", enabled=True, auth_mode="subscription")
+        with tempfile.TemporaryDirectory(dir=Path.home().resolve()) as tmp:
+            state = Path(tmp)
+            os.chmod(state, 0o700)
+
+            adapter_default = GoogleSessionAdapter(hold_state_dir=state)
+            with patch("oc_google.session_adapter.RegistrationJournal.list_labels", side_effect=OSError("boom")):
+                pf = adapter_default.preflight_instance(spec)
+            self.assertIs(pf.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("registration_store_unavailable", pf.route_policy)
+            self.assertIn("oc-sandbox google status", pf.route_policy)
+
+            adapter_load = GoogleSessionAdapter(
+                profile_loader=lambda: (_ for _ in ()).throw(OSError("bad")), hold_state_dir=state,
+            )
+            pf_load = adapter_load.preflight_instance(spec)
+            self.assertIs(pf_load.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("profile_load_failed", pf_load.route_policy)
+            self.assertIn("oc-sandbox google status", pf_load.route_policy)
+
+            snap_old = GoogleProfileSnapshot(
+                label="personal", generation="gen-1", profile_dir=state / "p",
+                build_digest="a" * 64, models=("gemini-2.5-pro",), account_hold_key="1" * 64,
+            )
+            pf_digest = GoogleSessionAdapter(
+                profile_loader=lambda: {"personal": snap_old},
+                expected_build_digest=lambda: "b" * 64, hold_state_dir=state,
+            ).preflight_instance(spec)
+            self.assertIs(pf_digest.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("build_digest_mismatch", pf_digest.route_policy)
+            self.assertIn("oc-sandbox google connect personal", pf_digest.route_policy)
+
+            snap_empty = GoogleProfileSnapshot(
+                label="personal", generation="gen-1", profile_dir=state / "p",
+                build_digest="b" * 64, models=(), account_hold_key="1" * 64,
+            )
+            pf_empty = GoogleSessionAdapter(
+                profile_loader=lambda: {"personal": snap_empty},
+                expected_build_digest=lambda: "b" * 64, hold_state_dir=state,
+            ).preflight_instance(spec)
+            self.assertIs(pf_empty.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("empty_model_catalog", pf_empty.route_policy)
+            self.assertIn("oc-sandbox google connect personal", pf_empty.route_policy)
+
+            snap_key = GoogleProfileSnapshot(
+                label="personal", generation="gen-1", profile_dir=state / "p",
+                build_digest="b" * 64, models=("gemini-2.5-pro",), account_hold_key="",
+            )
+            pf_key = GoogleSessionAdapter(
+                profile_loader=lambda: {"personal": snap_key},
+                expected_build_digest=lambda: "b" * 64, hold_state_dir=state,
+            ).preflight_instance(spec)
+            self.assertIs(pf_key.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("invalid_account_hold_key", pf_key.route_policy)
+            self.assertIn("reconnect needed", pf_key.route_policy)
+
+            snap_ok = GoogleProfileSnapshot(
+                label="personal", generation="gen-1", profile_dir=state / "p",
+                build_digest="b" * 64, models=("gemini-2.5-pro",), account_hold_key="1" * 64,
+            )
+            adapter_busy = GoogleSessionAdapter(
+                profile_loader=lambda: {"personal": snap_ok},
+                expected_build_digest=lambda: "b" * 64, hold_state_dir=state,
+            )
+            with patch.object(OrdinaryHoldStore, "inspect_account", side_effect=OrdinaryHoldLockBusyError("busy")):
+                pf_busy = adapter_busy.preflight_instance(spec)
+            self.assertIs(pf_busy.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("hold_lock_busy", pf_busy.route_policy)
+            self.assertIn("try again", pf_busy.route_policy)
+
+            fake_store = types.SimpleNamespace(
+                inspect_account=lambda k: (_ for _ in ()).throw(OrdinaryHoldLockBusyError("busy")),
+            )
+            text_adapter = SyntheticGoogleTextAdapter(
+                profiles=(
+                    SyntheticGoogleProfile(
+                        label="personal", generation="g1", selection_epoch="e1",
+                        models=("gemini-2.5-pro",), account_key="1" * 64,
+                    ),
+                ),
+                policy=SyntheticGooglePolicy(
+                    selected=lambda: "personal", config_digest="c" * 64, instructions_digest="d" * 64,
+                    output_limit=1024, receipt_dir=state, config_current=lambda: True,
+                    profile_current=lambda p: True, launch_approved=lambda: True,
+                    open_peer=lambda *a, **kw: None, ordinary_hold_store=fake_store,
+                ),
+            )
+            pf_text = text_adapter.preflight_instance(spec)
+            self.assertIs(pf_text.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn("hold_lock_busy", pf_text.route_policy)
+            self.assertIn("try again", pf_text.route_policy)
+
+            from oc_providers.catalog import LaunchRefusedError, plan_interactive_launch
+            from oc_providers.config import LaunchDefaults, ProviderConfig
+
+            with (
+                patch("oc_google.session_adapter.RegistrationJournal.list_labels", return_value=types.SimpleNamespace(valid=())),
+                patch.object(GoogleSessionAdapter, "_label_exists_but_unready", return_value=True),
+            ):
+                pf_inc = adapter_default.preflight_instance(spec)
+                self.assertIs(pf_inc.readiness, ReadinessState.NEEDS_VERIFY)
+                self.assertIn("registration_incomplete", pf_inc.route_policy)
+                self.assertIn("is not finished", pf_inc.route_policy)
+                self.assertIn("oc-sandbox google status", pf_inc.route_policy)
+                self.assertNotIn("google connect", pf_inc.route_policy)
+
+                pcfg = ProviderConfig(
+                    instances=(spec,),
+                    provider_defaults={"google": "personal"},
+                    launch=LaunchDefaults(default_provider=("google", "personal"), default_model="gemini-2.5-pro"),
+                )
+                with self.assertRaises(LaunchRefusedError) as launch_err:
+                    plan_interactive_launch(
+                        instance_name="default",
+                        cwd="app",
+                        provider_filter="google/personal",
+                        cli_ui_mode="full",
+                        config=pcfg,
+                        adapters={"google": adapter_default},
+                        terminal=types.SimpleNamespace(attended=lambda: False, confirm=lambda _p: False),
+                    )
+                launch_msg = str(launch_err.exception)
+                self.assertIn("registration_incomplete", launch_msg)
+                self.assertIn("is not finished", launch_msg)
+                self.assertIn("oc-sandbox google status", launch_msg)
+
+                pf_inc_bad = adapter_default.preflight_instance(
+                    ProviderInstanceSpec(kind="google", label="bad;rm", enabled=True, auth_mode="subscription"),
+                )
+                self.assertIn("registration_incomplete", pf_inc_bad.route_policy)
+                self.assertIn("<label>", pf_inc_bad.route_policy)
+                self.assertNotIn("bad;rm", pf_inc_bad.route_policy)
+
+        bad_spec = ProviderInstanceSpec(kind="google", label="bad;rm", enabled=True, auth_mode="subscription")
+        bad_snap = GoogleProfileSnapshot(
+            label="bad;rm",
+            profile_dir=Path("/tmp"),
+            generation="g" * 32,
+            build_digest="other",
+            models=("gemini-2.5-pro",),
+            account_hold_key="a" * 64,
+        )
+        bad_adapter = GoogleSessionAdapter(
+            profile_loader=lambda: {"bad;rm": bad_snap},
+            expected_build_digest=lambda: "expected",
+        )
+        pf_bad = bad_adapter.preflight_instance(bad_spec)
+        self.assertIn("oc-sandbox google connect <label>", pf_bad.route_policy)
+        self.assertNotIn("bad;rm", pf_bad.route_policy)
+
+
 if __name__ == "__main__":
     unittest.main()

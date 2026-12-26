@@ -6,6 +6,7 @@ import sys
 
 from oc_providers.ordinary_holds import (
     OrdinaryHoldError,
+    OrdinaryHoldLockBusyError,
     OrdinaryHoldStore,
     RecoveryPlan,
     derive_openai_account_key,
@@ -93,7 +94,7 @@ class ProfileBackend:
         try:
             subject = self._connection(target.directory).saved_account_subject(expected_client=target.client_id)
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=label) from None
         if not subject:
             raise RouteUnavailable(Reason.CONNECTION_CHANGED)
         account_key = derive_openai_account_key(subject)
@@ -116,31 +117,42 @@ class ProfileBackend:
 
     def status(self):
         view = self.profiles.snapshot()
+        current_label = None
         try:
             saved = []
             for profile in (*view.saved, *view.unpublished):
+                current_label = profile.label
                 connection = self._connection(profile.directory)
                 uncertain = connection.revocation_unconfirmed()
                 published = profile.client_id is not None
                 if published or uncertain or not connection.reclaimable_registration():
                     connected = published and not profile.retiring and connection.status() == "connected"
                     hold_reason = self._safe_profile_hold_reason(connection, profile.client_id)
-                    saved.append(SavedProfile(profile.label, connected, uncertain, published, hold_reason=hold_reason))
+                    renewed_fn = getattr(connection, "saved_renewed_date", None)
+                    last_renewed = renewed_fn() if (connected and callable(renewed_fn)) else None
+                    saved.append(
+                        SavedProfile(
+                            profile.label, connected, uncertain, published,
+                            hold_reason=hold_reason, last_renewed_date=last_renewed,
+                        )
+                    )
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=current_label) from None
         return ConnectionStatus(tuple(sorted(saved, key=lambda profile: profile.label)),
                                 view.active.label if view.active is not None else None)
 
     def _require_all_idle(self, profiles):
+        current_label = None
         try:
             for profile in profiles:
+                current_label = profile.label
                 bound = profile.client_id is not None
                 self._connection(profile.directory).require_switchable(
                     expected_client=profile.client_id if bound else None,
                     require_existing=bound,
                 )
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=current_label) from None
 
     def _require_idle(self, previous, target, *, allow_same=True):
         if previous is None or (allow_same and previous.directory == target.directory):
@@ -153,7 +165,7 @@ class ProfileBackend:
             )
             self.ledger.require_quiescent()
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=previous.label) from None
         except ExposureError as error:
             raise _mapped_exposure_error(error) from None
 
@@ -162,10 +174,41 @@ class ProfileBackend:
         try:
             self._connection(target.directory).binding(expected_client=target.client_id)
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=target.label) from None
 
     def select(self, label):
         self.profiles.select(label, self._select_ready, all_saved_check=self._require_all_idle)
+
+    def _require_not_held(self, label: str, subject: str) -> None:
+        try:
+            insp = self._ordinary_holds.inspect_account(derive_openai_account_key(subject))
+        except OrdinaryHoldLockBusyError:
+            raise RouteUnavailable(Reason.HOLD_LOCK_BUSY, label=label) from None
+        except OrdinaryHoldError:
+            raise RouteUnavailable(Reason.ORDINARY_HOLD, label=label, recoverable=False) from None
+        if insp.held:
+            raise RouteUnavailable(Reason.ORDINARY_HOLD, label=label, recoverable=insp.recoverable)
+
+    def _raise_unpublished_error(self, profile) -> None:
+        """Raise the exact RouteUnavailable for an unpublished profile without masking holds or scope."""
+        conn = self._connection(profile.directory)
+        try:
+            subject_fn = getattr(conn, "saved_account_subject", None)
+            if callable(subject_fn):
+                subject = subject_fn(expected_client=None)
+                if subject:
+                    self._require_not_held(profile.label, subject)
+            status = conn.status()
+            uncertain = conn.revocation_unconfirmed()
+        except ConnectionError as error:
+            raise _mapped_connection_error(error, label=profile.label) from None
+        if status == "chatgpt_plan_scope_missing":
+            raise RouteUnavailable(Reason.ROUTE_SCOPE, label=profile.label)
+        if uncertain or status == "disconnecting":
+            raise RouteUnavailable(Reason.MANAGED_RETIREMENT, label=profile.label)
+        if status == "connected":
+            raise RouteUnavailable(Reason.SIGN_IN_EXPIRED, label=profile.label)
+        raise RouteUnavailable(Reason.NOT_SIGNED_IN, label=profile.label)
 
     def verify(self):
         if not self._reviewed:
@@ -174,8 +217,14 @@ class ProfileBackend:
             profile = self.profiles.selected()
             if profile is None or profile.retiring:
                 raise RouteUnavailable(Reason.CONNECTION_CHANGED)
+            if profile.client_id is None:
+                self._raise_unpublished_error(profile)
             backend = self._backend(profile)
-            result = backend.verify(catalog_capture=capture)
+            result = backend.verify(
+                catalog_capture=capture,
+                expected_client=profile.client_id,
+                check_subject=lambda subject: self._require_not_held(profile.label, subject),
+            )
             if capture.completed:
                 self._retain_historical_catalog(profile, backend.connection_state, capture)
             return result
@@ -233,7 +282,7 @@ class ProfileBackend:
             reason = Reason.PROFILE_BUSY if error.code == "profile_storage_busy" else Reason.CONNECTION_CHANGED
             raise RouteUnavailable(reason) from None
         if binding_error is not None:
-            raise _mapped_connection_error(binding_error) from None
+            raise _mapped_connection_error(binding_error, label=profile.label) from None
         return profile.label, profile.epoch, conn, binding
 
     def profile_connection(self, label: str):
@@ -247,8 +296,13 @@ class ProfileBackend:
                 raise RouteUnavailable(Reason.PROFILE_BUSY) from None
             raise
         profile = next((item for item in view.saved if item.label == label), None)
-        if profile is None or profile.retiring or profile.client_id is None:
-            raise RouteUnavailable(Reason.PROFILE_NOT_FOUND if profile is None else Reason.CONNECTION_CHANGED)
+        if profile is None:
+            unpublished = next((item for item in view.unpublished if item.label == label), None)
+            if unpublished is not None and not unpublished.retiring:
+                self._raise_unpublished_error(unpublished)
+            raise RouteUnavailable(Reason.PROFILE_NOT_FOUND)
+        if profile.retiring or profile.client_id is None:
+            raise RouteUnavailable(Reason.CONNECTION_CHANGED)
         conn = self._connection(profile.directory)
         binding_error: ConnectionError | None = None
         binding = None
@@ -264,7 +318,7 @@ class ProfileBackend:
             reason = Reason.PROFILE_BUSY if error.code == "profile_storage_busy" else Reason.CONNECTION_CHANGED
             raise RouteUnavailable(reason) from None
         if binding_error is not None:
-            raise _mapped_connection_error(binding_error) from None
+            raise _mapped_connection_error(binding_error, label=profile.label) from None
         return profile, conn, binding
 
     def profile_valid(self, label: str, selection_epoch: str, *, directory: Path, client_id: str) -> bool:
@@ -297,12 +351,16 @@ class ProfileBackend:
 
     @contextmanager
     def _acquire_session_lease(
-        self, acquire_via, binding, job, *, release_gate=None, on_release_result=None,
+        self, acquire_via, binding, job, *, label=None, release_gate=None, on_release_result=None,
     ):
         if not self._reviewed:
             raise RouteUnavailable(Reason.QUALIFICATION)
 
+        lease_label = label
+
         def acquire(profile):
+            nonlocal lease_label
+            lease_label = profile.label
             conn = self._connection(profile.directory)
             lease_cm = conn.session_lease(
                 binding, job, release_gate=release_gate, on_release_result=on_release_result,
@@ -310,7 +368,7 @@ class ProfileBackend:
             try:
                 return lease_cm, lease_cm.__enter__()
             except ConnectionError as error:
-                raise _mapped_connection_error(error) from None
+                raise _mapped_connection_error(error, label=profile.label) from None
 
         try:
             lease_cm, lease = acquire_via(acquire)
@@ -328,7 +386,7 @@ class ProfileBackend:
             try:
                 lease_cm.__exit__(*exc)
             except ConnectionError as error:
-                mapped = _mapped_connection_error(error)
+                mapped = _mapped_connection_error(error, label=lease_label)
                 if exc[0] is None:
                     raise mapped from None
                 raise mapped from exc[1]
@@ -343,6 +401,7 @@ class ProfileBackend:
             ),
             binding,
             job,
+            label=label,
             release_gate=release_gate,
         )
 
@@ -360,6 +419,7 @@ class ProfileBackend:
             ),
             binding,
             job,
+            label=profile.label,
             release_gate=release_gate,
             on_release_result=on_release_result,
         )
@@ -382,7 +442,7 @@ class ProfileBackend:
         try:
             return conn.fenced_write(binding, lambda: self.selected_fence(label, selection_epoch), action)
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=label) from None
 
     def session_lease(self, label, selection_epoch, binding, job):
         """Acquire a concurrent session lease atomically under the profile registry mutex."""
@@ -390,6 +450,7 @@ class ProfileBackend:
             lambda acquire: self.profiles.with_selected(label, selection_epoch, acquire),
             binding,
             job,
+            label=label,
         )
 
     def connect(self, label, *, handoff=None):
@@ -398,7 +459,7 @@ class ProfileBackend:
         try:
             self._connection(self._state / "registrations").require_prerequisites()
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=label) from None
         with self.profiles.connect_candidate(
             label, reclaim=lambda profile: self._connection(profile.directory).reclaimable_registration(
                 abandoned_attempt=True,
@@ -425,7 +486,7 @@ class ProfileBackend:
                 with publish(client_id):
                     connection.require_active(binding)
         except ConnectionError as error:
-            raise _mapped_connection_error(error) from None
+            raise _mapped_connection_error(error, label=candidate.profile.label) from None
 
     def _collect_retirement_hosts(self):
         hosts = {}
@@ -450,7 +511,7 @@ class ProfileBackend:
                     require_existing=bound,
                 )
             except ConnectionError as error:
-                raise _mapped_connection_error(error) from None
+                raise _mapped_connection_error(error, label=profile.label) from None
 
         def retire(profile):
             if profile.directory in retired_dirs:
@@ -471,9 +532,9 @@ class ProfileBackend:
                     require_existing=bound,
                 )
             except ConnectionError as error:
-                raise _mapped_connection_error(error) from None
+                raise _mapped_connection_error(error, label=profile.label) from None
             retired_dirs.add(profile.directory)
-            retirements.append((connection, retirement))
+            retirements.append((profile.label, connection, retirement))
 
         self.profiles.begin_disconnect(retire, inactive_filter=has_leases, label=label)
 
@@ -491,14 +552,15 @@ class ProfileBackend:
                 # One retry with fresh host proofs. Directories retired by the first pass stay retired.
                 self._begin_disconnect_pass(self._collect_retirement_hosts(), retired_dirs, retirements, label=label)
         finally:
-            for connection, retirement in retirements:
+            for retired_label, connection, retirement in retirements:
                 try:
                     if not connection.finish_disconnect(retirement):
                         confirmed = False
                 except ConnectionError as error:
-                    errors.append(error)
+                    errors.append((retired_label, error))
         if errors:
-            raise _mapped_connection_error(errors[0]) from None
+            err_label, first_error = errors[0]
+            raise _mapped_connection_error(first_error, label=err_label) from None
         return confirmed
 
     def require_acceptance(self, proposal, *, recovery=None):

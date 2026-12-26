@@ -7,7 +7,7 @@ feature is merged.
 ## Workstation prerequisites
 
 - Fedora devbox system Python needs PyJWT with RSA support. In devbox,
-  install it with `sudo dnf install python3-jwt+crypto`.
+  install it with `sudo dnf install --repo=fedora,updates python3-jwt+crypto`.
 - Use a workstation browser that can reach `127.0.0.1`. Automatic opening
   uses `host-spawn` and the default browser's local-file access.
 - The proof needs rootless Podman with SELinux enforcing and the exact

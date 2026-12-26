@@ -2671,5 +2671,242 @@ class SessionRelayHalfCloseIdempotencyTests(unittest.TestCase):
         self.assertEqual(client.recv(128), b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
 
 
+class NeedsVerifyClosedMessageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory(dir=Path.home().resolve())
+        self.state = Path(self._tmp.name)
+        os.chmod(self.state, 0o700)
+        self.spec = ProviderInstanceSpec(kind='openai', label='personal', enabled=True, auth_mode='subscription')
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _adapter(self, *, conn=None, error=None):
+        backend = ScriptedBackend(connection=conn, error=error)
+        backend._state = self.state
+        return session_adapter.OpenAISessionAdapter(backend=backend)
+
+    def test_profile_connection_reasons_map_to_closed_plain_english(self):
+        from oc_openai import cli
+
+        cases = (
+            (Reason.SIGN_IN_EXPIRED, 'sign_in_expired', 'oc-sandbox openai connect personal', False),
+            (Reason.ROUTE_SCOPE, 'route_scope', 'oc-sandbox openai connect personal', False),
+            (Reason.PROFILE_BUSY, 'profile_busy', 'try again', True),
+            (Reason.PROFILE_CONNECT_BUSY, 'profile_connect_busy', 'try again', True),
+            (Reason.MANAGED_RETIREMENT, 'managed_retirement', 'try again', True),
+            (Reason.CONNECTION_CHANGED, 'connection_changed', 'oc-sandbox openai verify', True),
+            (Reason.QUALIFICATION, 'qualification', 'oc-sandbox openai verify', True),
+            (Reason.BROWSER_REQUIRED, 'verification_required', 'oc-sandbox openai verify', True),
+        )
+        with patch.object(cli, 'pyjwt_crypto_missing', return_value=False):
+            for reason, expected_code, expected_cmd, forbid_connect in cases:
+                with self.subTest(reason=reason):
+                    pf = self._adapter(error=RouteUnavailable(reason)).preflight_for_admission(self.spec)
+                    self.assertIs(pf.readiness, ReadinessState.NEEDS_VERIFY)
+                    self.assertIn(expected_code, pf.route_policy)
+                    self.assertIn(expected_cmd, pf.route_policy)
+                    self.assertNotIn('needs_verify', pf.route_policy)
+                    if forbid_connect:
+                        self.assertNotIn('openai connect', pf.route_policy)
+
+    def test_pyjwt_required_and_missing_pyjwt_hint(self):
+        from oc_openai import cli
+
+        with self.assertRaises(ProviderIntegrityError) as caught:
+            self._adapter(error=RouteUnavailable(Reason.PYJWT_REQUIRED)).preflight_for_admission(self.spec)
+        self.assertEqual(caught.exception.code, 'pyjwt_required')
+        self.assertIn(cli.PYJWT_INSTALL_CMD, str(caught.exception))
+
+        adapter = self._adapter(error=RouteUnavailable(Reason.SIGN_IN_EXPIRED))
+        with patch.object(cli, 'pyjwt_crypto_missing', return_value=True):
+            pf_missing = adapter.preflight_for_admission(self.spec)
+        self.assertIn('Your ChatGPT sign-in has expired. Sign in again: oc-sandbox openai connect personal',
+                      pf_missing.route_policy)
+        self.assertIn(cli.PYJWT_INSTALL_CMD, pf_missing.route_policy)
+        with patch.object(cli, 'pyjwt_crypto_missing', return_value=False):
+            pf_present = adapter.preflight_for_admission(self.spec)
+        self.assertNotIn(cli.PYJWT_INSTALL_CMD, pf_present.route_policy)
+
+    def test_missing_subject_and_hold_lock_busy_and_zero_leakage(self):
+        from oc_openai import cli
+        from oc_providers.ordinary_holds import OrdinaryHoldLockBusyError, OrdinaryHoldStore
+
+        with patch.object(cli, 'pyjwt_crypto_missing', return_value=False):
+            for code, expected_code, expected_cmd in (
+                ('invalid_openai_identity', 'invalid_openai_identity', 'oc-sandbox openai connect personal'),
+                ('connection_retired', 'connection_retired', 'oc-sandbox openai verify'),
+                ('connection_storage_busy', 'connection_storage_busy', 'try again'),
+                ('UPSTREAM_SECRET_TOKEN_LEAK', 'verification_required', 'oc-sandbox openai verify'),
+            ):
+                with self.subTest(code=code):
+                    conn = types.SimpleNamespace(
+                        account_subject=lambda b, c=code: (_ for _ in ()).throw(ConnectionError(c)),
+                        models_with_metadata=lambda b: (('gpt-5',), {}),
+                    )
+                    pf = self._adapter(conn=conn).preflight_for_admission(self.spec)
+                    self.assertIs(pf.readiness, ReadinessState.NEEDS_VERIFY)
+                    self.assertIn(expected_code, pf.route_policy)
+                    self.assertIn(expected_cmd, pf.route_policy)
+                    self.assertNotIn('UPSTREAM_SECRET_TOKEN_LEAK', pf.route_policy)
+
+        conn_bad = types.SimpleNamespace(
+            account_subject=lambda b: (_ for _ in ()).throw(ConnectionError('invalid_connection_state')),
+            models_with_metadata=lambda b: (('gpt-5',), {}),
+        )
+        with self.assertRaises(ProviderIntegrityError) as caught:
+            self._adapter(conn=conn_bad).preflight_for_admission(self.spec)
+        self.assertEqual(caught.exception.code, 'invalid_connection_state')
+
+        conn_busy = types.SimpleNamespace(
+            account_subject=lambda b: 'sub-123',
+            models_with_metadata=lambda b: (('gpt-5',), {}),
+        )
+        with patch.object(OrdinaryHoldStore, 'inspect_account', side_effect=OrdinaryHoldLockBusyError('busy')):
+            pf_busy = self._adapter(conn=conn_busy).preflight_for_admission(self.spec)
+        self.assertIs(pf_busy.readiness, ReadinessState.NEEDS_VERIFY)
+        self.assertIn('hold_lock_busy', pf_busy.route_policy)
+        self.assertIn('try again', pf_busy.route_policy)
+        self.assertNotIn('connect', pf_busy.route_policy)
+
+    def test_model_discovery_distinguishes_network_expired_and_empty_catalog(self):
+        from oc_openai import cli
+
+        network_codes = (
+            'provider_network_error', 'provider_tls_close_timeout', 'provider_send_uncertain',
+            'openai_operation_timed_out', 'invalid_provider_http', 'openai_refresh_failed',
+            'openai_refresh_deferred', 'chatgpt_unavailable', 'chatgpt_route_unavailable',
+            'chatgpt_usage_limit',
+        )
+        expired_codes = (
+            'openai_reconnect_required', 'openai_connection_required', 'chatgpt_auth_rejected',
+            'chatgpt_plan_scope_missing', 'invalid_openai_token_response', 'openai_account_mismatch',
+        )
+        verify_codes = (
+            'chatgpt_plan_ineligible', 'chatgpt_access_refused', 'chatgpt_request_unsupported',
+            'chatgpt_usage_unavailable', 'provider_response_failed', 'invalid_openai_models',
+            'invalid_provider_json', 'provider_response_too_large',
+        )
+        with patch.object(cli, 'pyjwt_crypto_missing', return_value=False), \
+                patch.object(session_adapter.OpenAISessionAdapter, '_inspect_shared_exposure', return_value=None):
+            for code in network_codes:
+                with self.subTest(network=code):
+                    conn = types.SimpleNamespace(
+                        models_with_metadata=lambda b, c=code: (_ for _ in ()).throw(ConnectionError(c)),
+                    )
+                    pf = self._adapter(conn=conn).preflight_for_admission(self.spec)
+                    self.assertIs(pf.readiness, ReadinessState.NEEDS_VERIFY)
+                    self.assertIn(code, pf.route_policy)
+                    if code == 'chatgpt_usage_limit':
+                        self.assertIn('try again later', pf.route_policy)
+                    else:
+                        self.assertIn('try again', pf.route_policy)
+                    self.assertNotIn('openai connect', pf.route_policy)
+            for code in expired_codes:
+                with self.subTest(expired=code):
+                    conn = types.SimpleNamespace(
+                        models_with_metadata=lambda b, c=code: (_ for _ in ()).throw(ConnectionError(c)),
+                    )
+                    pf = self._adapter(conn=conn).preflight_for_admission(self.spec)
+                    self.assertIs(pf.readiness, ReadinessState.NEEDS_VERIFY)
+                    self.assertIn(code, pf.route_policy)
+                    self.assertIn('oc-sandbox openai connect personal', pf.route_policy)
+            for code in verify_codes:
+                with self.subTest(verify=code):
+                    conn = types.SimpleNamespace(
+                        models_with_metadata=lambda b, c=code: (_ for _ in ()).throw(ConnectionError(c)),
+                    )
+                    pf = self._adapter(conn=conn).preflight_for_admission(self.spec)
+                    self.assertIs(pf.readiness, ReadinessState.NEEDS_VERIFY)
+                    self.assertIn(code, pf.route_policy)
+                    self.assertIn('oc-sandbox openai verify', pf.route_policy)
+                    self.assertNotIn('openai connect', pf.route_policy)
+
+            conn_empty = types.SimpleNamespace(models_with_metadata=lambda b: ((), {}))
+            pf_empty = self._adapter(conn=conn_empty).preflight_for_admission(self.spec)
+            self.assertIs(pf_empty.readiness, ReadinessState.NEEDS_VERIFY)
+            self.assertIn('empty_model_catalog', pf_empty.route_policy)
+            self.assertIn('oc-sandbox openai verify', pf_empty.route_policy)
+
+    def test_preflight_unpublished_hold_corrupt_store_not_signed_in_and_label_sanitization(self):
+        from oc_openai import cli
+        from oc_providers.ordinary_holds import AccountHoldInspection, OrdinaryHoldError, OrdinaryHoldStore
+
+        # 1. Unpublished NOT_SIGNED_IN -> DISCONNECTED with plain-English not_signed_in detail
+        backend_not_signed = types.SimpleNamespace(
+            _state=self.state,
+            profile_connection=lambda _lbl: (_ for _ in ()).throw(
+                cli.RouteUnavailable(cli.Reason.NOT_SIGNED_IN, label='personal')
+            ),
+        )
+        with patch.object(cli, 'pyjwt_crypto_missing', return_value=False):
+            pf_ns = session_adapter.OpenAISessionAdapter(backend=backend_not_signed).preflight_for_admission(self.spec)
+        self.assertIs(pf_ns.readiness, ReadinessState.DISCONNECTED)
+        self.assertIn('not_signed_in', pf_ns.route_policy)
+        self.assertIn('oc-sandbox openai connect personal', pf_ns.route_policy)
+
+        # 2. Unpublished ORDINARY_HOLD with resolve_saved_account_key -> exact HELD summary
+        backend_held_real = types.SimpleNamespace(
+            _state=self.state,
+            profile_connection=lambda _lbl: (_ for _ in ()).throw(
+                cli.RouteUnavailable(cli.Reason.ORDINARY_HOLD, label='personal', recoverable=True)
+            ),
+            resolve_saved_account_key=lambda _lbl: ('a' * 64, ('openai/personal',)),
+        )
+        with patch.object(
+            OrdinaryHoldStore, 'inspect_account',
+            return_value=AccountHoldInspection(
+                held=True, reason='ambiguous_send_hold', digest='d1', recoverable=True, detail='ambiguous',
+            ),
+        ):
+            pf_held = session_adapter.OpenAISessionAdapter(backend=backend_held_real).preflight_for_admission(self.spec)
+        self.assertIs(pf_held.readiness, ReadinessState.HELD)
+        self.assertEqual(pf_held.ordinary_hold.reason, 'ambiguous_send_hold')
+        self.assertEqual(pf_held.ordinary_hold.recovery_command, 'oc-sandbox openai recover-hold personal')
+
+        # 3. Unpublished ORDINARY_HOLD fallback (recoverable=True when resolve raises or absent) -> HELD
+        backend_held_stub = types.SimpleNamespace(
+            _state=self.state,
+            profile_connection=lambda _lbl: (_ for _ in ()).throw(
+                cli.RouteUnavailable(cli.Reason.ORDINARY_HOLD, label='personal', recoverable=True)
+            ),
+            resolve_saved_account_key=lambda _lbl: (_ for _ in ()).throw(OrdinaryHoldError('hold_store_untrusted', 'err')),
+        )
+        pf_held_fb = session_adapter.OpenAISessionAdapter(backend=backend_held_stub).preflight_for_admission(self.spec)
+        self.assertIs(pf_held_fb.readiness, ReadinessState.HELD)
+        self.assertEqual(pf_held_fb.ordinary_hold.recovery_command, 'oc-sandbox openai recover-hold personal')
+
+        # 4. Unpublished ORDINARY_HOLD with recoverable=False & no inspectable hold -> ProviderIntegrityError
+        backend_corrupt = types.SimpleNamespace(
+            _state=self.state,
+            profile_connection=lambda _lbl: (_ for _ in ()).throw(
+                cli.RouteUnavailable(cli.Reason.ORDINARY_HOLD, label='personal', recoverable=False)
+            ),
+        )
+        with self.assertRaises(ProviderIntegrityError) as caught:
+            session_adapter.OpenAISessionAdapter(backend=backend_corrupt).preflight_for_admission(self.spec)
+        self.assertEqual(caught.exception.code, 'ordinary_hold_untrusted')
+
+        # 5. Unpublished ORDINARY_HOLD where inspect returns not held (race) -> fallback HELD
+        backend_race = types.SimpleNamespace(
+            _state=self.state,
+            profile_connection=lambda _lbl: (_ for _ in ()).throw(
+                cli.RouteUnavailable(cli.Reason.ORDINARY_HOLD, label='personal', recoverable=True)
+            ),
+            resolve_saved_account_key=lambda _lbl: ('b' * 64, ('openai/personal',)),
+        )
+        with patch.object(OrdinaryHoldStore, 'inspect_account', return_value=AccountHoldInspection(held=False)):
+            pf_race = session_adapter.OpenAISessionAdapter(backend=backend_race).preflight_for_admission(self.spec)
+        self.assertIs(pf_race.readiness, ReadinessState.HELD)
+
+        # 6. Invalid label sanitized to <label> in _needs_verify_detail
+        with patch.object(cli, 'pyjwt_crypto_missing', return_value=False):
+            sanitized = session_adapter._needs_verify_detail('sign_in_expired', 'bad;rm -rf /')
+        self.assertIn('oc-sandbox openai connect <label>', sanitized)
+        self.assertNotIn('rm -rf', sanitized)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -118,7 +118,11 @@ class SyntheticGoogleTextAdapter:
         try:
             insp = store.inspect_account(profile.account_key)
         except OrdinaryHoldLockBusyError:
-            return InstancePreflight(instance, ReadinessState.NEEDS_VERIFY)
+            return InstancePreflight(
+                instance,
+                ReadinessState.NEEDS_VERIFY,
+                route_policy="hold_lock_busy: another hold check is in progress; try again",
+            )
         if not insp.held:
             return None
         cmd = f"oc-sandbox google recover-hold {instance.label}" if insp.recoverable else ""

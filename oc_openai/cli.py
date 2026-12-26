@@ -11,6 +11,12 @@ import re
 import termios
 from typing import Protocol, TextIO
 
+from oc_providers.signin_ui import (
+    COPY_LINK_HINT,
+    OPENER_FALLBACK_LINE,
+    SIGNIN_TIMEOUT_SECONDS,
+    format_signin_window,
+)
 from .exposure import Diagnostic, RecoveryMode
 from .profiles import ProfileError, valid_canonical_label, valid_label
 
@@ -23,6 +29,8 @@ ORCHESTRATOR_INPUT = (
 _LABEL_COMMANDS = ("connect", "select", "recover-hold")
 _LOCAL_COMMANDS = ("status", "verify", "disconnect")
 USAGE = "Usage: oc-sandbox openai {connect LABEL [--no-browser]|select LABEL|status|verify|disconnect [LABEL]|recover-hold LABEL}"
+PYJWT_INSTALL_CMD = "sudo dnf install --repo=fedora,updates python3-jwt+crypto"
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 BrowserHandoff = Callable[[str, Callable[[], bool]], None]
 # The Linux device identity also matches the PTY master, so exclude that side explicitly.
 _TIOCGDEV = 0x80045432
@@ -52,6 +60,7 @@ class SavedProfile:
     revocation_unconfirmed: bool = False
     published: bool = True
     hold_reason: str | None = None
+    last_renewed_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +90,11 @@ class Reason(Enum):
     PLACEMENT = "placement"
     MODEL_UNAVAILABLE = "model_unavailable"
     ROUTE_SCOPE = "route_scope"
+    SIGN_IN_EXPIRED = "sign_in_expired"
+    NOT_SIGNED_IN = "not_signed_in"
+    SIGN_IN_TIMED_OUT = "sign_in_timed_out"
+    ORDINARY_HOLD = "ordinary_hold"
+    HOLD_LOCK_BUSY = "hold_lock_busy"
     CONNECTION_CHANGED = "connection_changed"
     EXPOSURE = "exposure"
     EXPOSURE_FULL = "exposure_full"
@@ -115,11 +129,19 @@ class Reason(Enum):
 
 _UNAVAILABLE_MESSAGES = {
     Reason.QUALIFICATION: "The live ChatGPT plan route is disabled pending qualification.",
-    Reason.PYJWT_REQUIRED: "Sign in requires PyJWT with crypto support in the workstation Python.",
+    Reason.PYJWT_REQUIRED: (
+        "Sign in requires PyJWT with crypto support in the workstation Python. "
+        f"Install it with: {PYJWT_INSTALL_CMD}"
+    ),
     Reason.PLACEMENT: "The current placement did not pass the managed worker prerequisites.",
     Reason.MODEL_UNAVAILABLE: f"The selected ChatGPT connection does not list {MODEL}.",
     Reason.ROUTE_SCOPE: "The selected ChatGPT connection lacks the required plan scope.",
-    Reason.CONNECTION_CHANGED: "The selected ChatGPT connection changed. Start a new acceptance run.",
+    Reason.SIGN_IN_EXPIRED: "Your ChatGPT sign-in has expired. Sign in again: oc-sandbox openai connect <label>",
+    Reason.NOT_SIGNED_IN: "Not signed in. Run: oc-sandbox openai connect <label>",
+    Reason.SIGN_IN_TIMED_OUT: "ChatGPT sign-in timed out. Start again: oc-sandbox openai connect <label>",
+    Reason.ORDINARY_HOLD: "This ChatGPT account has an active hold. Recover it with: oc-sandbox openai recover-hold <label>",
+    Reason.HOLD_LOCK_BUSY: "Another hold check is in progress. Try again.",
+    Reason.CONNECTION_CHANGED: "The selected ChatGPT connection changed. Re-run the command.",
     Reason.EXPOSURE: (
         "A prior request is unsettled or exceeded its approved token bound. Further inference is suspended."
     ),
@@ -167,9 +189,60 @@ _PROFILE_REASONS = {
 class RouteUnavailable(RuntimeError):
     """The qualified live route is unavailable."""
 
-    def __init__(self, reason: Reason = Reason.QUALIFICATION):
+    def __init__(
+        self,
+        reason: Reason = Reason.QUALIFICATION,
+        *,
+        label: str | None = None,
+        recoverable: bool = True,
+    ):
         self.reason = reason if type(reason) is Reason else Reason.QUALIFICATION
+        self.label = label if type(label) is str and valid_label(label) else None
+        self.recoverable = bool(recoverable)
         super().__init__(self.reason.value)
+
+
+def pyjwt_crypto_missing() -> bool:
+    """Return True iff PyJWT with crypto support is missing in this Python."""
+    from .connection import ConnectionError as _ConnectionError, _usable_id_token_library
+
+    try:
+        _usable_id_token_library()
+    except _ConnectionError:
+        return True
+    return False
+
+
+def append_pyjwt_hint(message: str) -> str:
+    """Append the Fedora devbox PyJWT install command when PyJWT+crypto is unavailable."""
+    if pyjwt_crypto_missing():
+        return f"{message} (install PyJWT with crypto support first: {PYJWT_INSTALL_CMD})"
+    return message
+
+
+def _unavailable_message(error: RouteUnavailable) -> str:
+    target = error.label or "<label>"
+    if error.reason is Reason.SIGN_IN_EXPIRED:
+        return append_pyjwt_hint(
+            f"Your ChatGPT sign-in has expired. Sign in again: oc-sandbox openai connect {target}"
+        )
+    if error.reason is Reason.NOT_SIGNED_IN:
+        return append_pyjwt_hint(f"Not signed in. Run: oc-sandbox openai connect {target}")
+    if error.reason is Reason.SIGN_IN_TIMED_OUT:
+        return f"ChatGPT sign-in timed out. Start again: oc-sandbox openai connect {target}"
+    if error.reason is Reason.ROUTE_SCOPE:
+        return append_pyjwt_hint(
+            f"The selected ChatGPT connection lacks the required plan scope. "
+            f"Sign in again: oc-sandbox openai connect {target}"
+        )
+    if error.reason is Reason.ORDINARY_HOLD:
+        if error.recoverable:
+            return (
+                f"ChatGPT registration {target} has an active hold. "
+                f"Recover it with: oc-sandbox openai recover-hold {target}"
+            )
+        return "This ChatGPT account has an active hold that requires host storage inspection."
+    return _UNAVAILABLE_MESSAGES[error.reason]
 
 
 class ManagedCleanup(RouteUnavailable):
@@ -325,6 +398,9 @@ def _local_status(backend: Backend) -> ConnectionStatus:
             or type(entry.connected) is not bool or type(entry.revocation_unconfirmed) is not bool
             or type(entry.published) is not bool
             or (entry.hold_reason is not None and (type(entry.hold_reason) is not str or not entry.hold_reason))
+            or (entry.last_renewed_date is not None and (
+                type(entry.last_renewed_date) is not str or _ISO_DATE.fullmatch(entry.last_renewed_date) is None
+            ))
             or entry.label in labels
         ):
             raise RouteUnavailable
@@ -334,18 +410,28 @@ def _local_status(backend: Backend) -> ConnectionStatus:
     return status
 
 
+def _format_saved_profile_line(entry: SavedProfile, *, is_active: bool) -> str:
+    active = ", active" if is_active else ""
+    if not entry.published:
+        connection = "sign-in incomplete"
+    elif entry.connected:
+        connection = (
+            f"saved, last renewed on {entry.last_renewed_date}"
+            if entry.last_renewed_date is not None else "saved, not checked"
+        )
+    else:
+        connection = "disconnected"
+    revocation = ", remote revocation unconfirmed" if entry.revocation_unconfirmed else ""
+    held = f", held ({entry.hold_reason})" if entry.hold_reason else ""
+    return f"{entry.label} ({connection}{active}{revocation}{held})"
+
+
 def _show_status(terminal: Terminal, status: ConnectionStatus) -> None:
     if not status.saved:
         terminal.write("No ChatGPT registrations are saved.")
         return
     for entry in status.saved:
-        active = ", active" if entry.label == status.active else ""
-        connection = "connected" if entry.connected else "disconnected"
-        if not entry.published:
-            connection = "sign-in incomplete"
-        revocation = ", remote revocation unconfirmed" if entry.revocation_unconfirmed else ""
-        held = f", held ({entry.hold_reason})" if entry.hold_reason else ""
-        terminal.write(f"{entry.label} ({connection}{active}{revocation}{held})")
+        terminal.write(_format_saved_profile_line(entry, is_active=entry.label == status.active))
     if status.active is None:
         terminal.write("No saved registration is active.")
 
@@ -353,13 +439,22 @@ def _show_status(terminal: Terminal, status: ConnectionStatus) -> None:
 def _present_sign_in(terminal: Terminal, uri: str, launch: Callable[[], bool], *, manual: bool) -> None:
     if not terminal.attended():
         raise RouteUnavailable(Reason.FOREGROUND_REQUIRED)
+    terminal.write(COPY_LINK_HINT)
+    terminal.write(format_signin_window(SIGNIN_TIMEOUT_SECONDS))
     terminal.write(f"Sign-in link for this workstation\n{uri}")
     if manual:
         return
     if not terminal.attended():
         raise RouteUnavailable(Reason.FOREGROUND_REQUIRED)
     if not launch():
-        terminal.write("Could not start the default browser. Copy the sign-in link above into another browser.")
+        terminal.write(OPENER_FALLBACK_LINE)
+
+
+def _safe_terminal_write(terminal: Terminal, message: str) -> None:
+    try:
+        terminal.write(message)
+    except OSError:
+        return
 
 
 def report_failure(terminal: Terminal, error: BaseException, *, operation: str = "") -> int:
@@ -372,7 +467,7 @@ def report_failure(terminal: Terminal, error: BaseException, *, operation: str =
         if error.receipt_leaf is not None:
             terminal.error(f"Private receipt directory /tmp/{error.receipt_leaf}")
     elif isinstance(error, RouteUnavailable):
-        terminal.error(prefix + _UNAVAILABLE_MESSAGES[error.reason])
+        terminal.error(prefix + _unavailable_message(error))
     elif isinstance(error, ProfileError):
         terminal.error(prefix + _UNAVAILABLE_MESSAGES[_PROFILE_REASONS.get(error.code, Reason.QUALIFICATION)])
     else:
@@ -414,9 +509,21 @@ def _run_connect(terminal: Terminal, backend: Backend, label: str, *, manual: bo
     if not terminal.confirm(f"Continue with ChatGPT for {label}?"):
         terminal.error("Cancelled.")
         return 1
-    backend.connect(
-        label, handoff=lambda uri, launch: _present_sign_in(terminal, uri, launch, manual=manual),
-    )
+
+    def handoff(uri: str, launch: Callable[[], bool]) -> None:
+        _present_sign_in(terminal, uri, launch, manual=manual)
+
+    handoff.notify = lambda line: _safe_terminal_write(terminal, line)  # type: ignore[attr-defined]
+    try:
+        backend.connect(label, handoff=handoff)
+    except KeyboardInterrupt:
+        terminal.error(f"ChatGPT sign-in cancelled. Start again: oc-sandbox openai connect {label}")
+        return 130
+    except RouteUnavailable as error:
+        if error.reason is Reason.SIGN_IN_TIMED_OUT:
+            terminal.error(f"ChatGPT sign-in timed out. Start again: oc-sandbox openai connect {label}")
+            return 1
+        raise
     terminal.write(f"Connected ChatGPT registration {label} on this workstation.")
     return 0
 

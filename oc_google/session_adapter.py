@@ -112,6 +112,7 @@ from .registration import (
 
 
 _MAX_NEWEST_MESSAGE_BYTES = 262_144
+_FALLBACK_LABEL = "<label>"
 _MAX_COMBINED_PROMPT_BYTES = 393_216
 _MAX_INSTRUCTIONS_BYTES = 65_536
 _MAX_TOOL_OUTPUT_BYTES = 262_144
@@ -3417,12 +3418,13 @@ class GoogleSessionAdapter:
             if revoked.state == "revoked"
             else f"revocation was attempted via {revoked.trigger_label}"
         )
+        safe_label = instance.label if is_valid_instance_label(instance.label) else _FALLBACK_LABEL
         return InstancePreflight(
             spec=instance,
             readiness=ReadinessState.NEEDS_VERIFY,
             route_policy=(
-                f"{prefix} ({reason}; run `oc-sandbox google disconnect {instance.label} --local-only` "
-                f"and `oc-sandbox google connect {instance.label}`)"
+                f"{prefix} ({reason}; run `oc-sandbox google disconnect {safe_label} --local-only` "
+                f"and `oc-sandbox google connect {safe_label}`)"
             ),
         )
 
@@ -3433,10 +3435,15 @@ class GoogleSessionAdapter:
         try:
             insp = store.inspect_account(account_key)
         except OrdinaryHoldLockBusyError:
-            return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy="hold_lock_busy: another hold check is in progress; try again",
+            )
         if not insp.held:
             return None
-        recovery_cmd = f"oc-sandbox google recover-hold {instance.label}" if insp.recoverable else ""
+        safe_label = instance.label if is_valid_instance_label(instance.label) else _FALLBACK_LABEL
+        recovery_cmd = f"oc-sandbox google recover-hold {safe_label}" if insp.recoverable else ""
         detail = insp.detail
         if insp.reason == "hold_store_untrusted":
             detail = (
@@ -3495,6 +3502,42 @@ class GoogleSessionAdapter:
             return True
         return st is not None
 
+    def _preflight_snapshot_issue(
+        self, instance: ProviderInstanceSpec, snap: GoogleProfileSnapshot,
+    ) -> InstancePreflight | None:
+        safe_label = instance.label if is_valid_instance_label(instance.label) else _FALLBACK_LABEL
+        if snap.build_digest != self._expected_digest():
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=(
+                    f"build_digest_mismatch: Google registration '{safe_label}' was enrolled with a different "
+                    f"build; sign in again: `oc-sandbox google connect {safe_label}`"
+                ),
+            )
+        if not snap.models:
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=(
+                    f"empty_model_catalog: Google registration '{safe_label}' has no saved models; "
+                    f"sign in again: `oc-sandbox google connect {safe_label}`"
+                ),
+            )
+        if not _is_valid_account_hold_key(snap.account_hold_key):
+            return InstancePreflight(
+                spec=instance,
+                readiness=ReadinessState.NEEDS_VERIFY,
+                route_policy=(
+                    f"invalid_account_hold_key: reconnect needed: run `oc-sandbox google disconnect {safe_label}` "
+                    f"and `oc-sandbox google connect {safe_label}`"
+                ),
+            )
+        held = self._inspect_ordinary_hold(instance, snap.account_hold_key)
+        if held is not None:
+            return held
+        return self._inspect_account_revocation(instance, snap)
+
     def preflight_instance(self, instance: ProviderInstanceSpec) -> InstancePreflight:
         if instance.kind != "google" or not instance.enabled or not self.is_qualified(instance.auth_mode, "sandbox"):
             return InstancePreflight(spec=instance, readiness=ReadinessState.UNQUALIFIED)
@@ -3502,32 +3545,40 @@ class GoogleSessionAdapter:
             try:
                 RegistrationJournal.list_labels()
             except (RegistrationUnavailable, OSError):
-                return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
+                return InstancePreflight(
+                    spec=instance,
+                    readiness=ReadinessState.NEEDS_VERIFY,
+                    route_policy=(
+                        "registration_store_unavailable: Google registration storage could not be read; "
+                        "run `oc-sandbox google status`"
+                    ),
+                )
         snapshots, ok = self._safe_load_profiles()
         if not ok:
-            return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
-        snap = snapshots.get(instance.label)
-        if snap is None:
-            if self._profile_loader is _default_profile_loader and self._label_exists_but_unready(instance.label):
-                return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
-            return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
-        if snap.build_digest != self._expected_digest() or not snap.models:
-            return InstancePreflight(spec=instance, readiness=ReadinessState.NEEDS_VERIFY)
-        if not _is_valid_account_hold_key(snap.account_hold_key):
             return InstancePreflight(
                 spec=instance,
                 readiness=ReadinessState.NEEDS_VERIFY,
                 route_policy=(
-                    f"reconnect needed: run `oc-sandbox google disconnect {instance.label}` "
-                    f"and `oc-sandbox google connect {instance.label}`"
+                    "profile_load_failed: Google profile data could not be loaded; "
+                    "run `oc-sandbox google status`"
                 ),
             )
-        held = self._inspect_ordinary_hold(instance, snap.account_hold_key)
-        if held is not None:
-            return held
-        revoked = self._inspect_account_revocation(instance, snap)
-        if revoked is not None:
-            return revoked
+        snap = snapshots.get(instance.label)
+        if snap is None:
+            if self._profile_loader is _default_profile_loader and self._label_exists_but_unready(instance.label):
+                safe_label = instance.label if is_valid_instance_label(instance.label) else _FALLBACK_LABEL
+                return InstancePreflight(
+                    spec=instance,
+                    readiness=ReadinessState.NEEDS_VERIFY,
+                    route_policy=(
+                        f"registration_incomplete: Google sign-in for '{safe_label}' is not finished; "
+                        "run `oc-sandbox google status`"
+                    ),
+                )
+            return InstancePreflight(spec=instance, readiness=ReadinessState.DISCONNECTED)
+        issue = self._preflight_snapshot_issue(instance, snap)
+        if issue is not None:
+            return issue
         return InstancePreflight(
             spec=instance,
             readiness=ReadinessState.READY,

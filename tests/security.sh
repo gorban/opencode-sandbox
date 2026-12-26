@@ -2838,7 +2838,7 @@ check "--remote refuses conflicting action flags" grep -q -- '--remote accepts a
 remote_out=$(pathrun -- --remote --preflight --provider openai)
 check "--remote --preflight refuses --provider" grep -q -- '--provider cannot be combined with --preflight' <<<"$remote_out"
 remote_out=$(pathrun -- --remote --provider claude/work)
-check "--remote refuses --provider claude when live route closed" bash -c 'grep -q "Claude is not available yet: sign-in and required protections are still missing." <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
+check "--remote refuses --provider claude when live route closed" bash -c 'grep -q "Claude is not available yet: required protections are still missing." <<<"$1" && ! grep -q "^podman " "$2"' _ "$remote_out" "$T/stub.log"
 stage0_home=$T/stage0-remote-home
 mkdir -p "$stage0_home/.config/oc-sandbox" "$stage0_home/opencode-sandbox"
 chmod 700 "$stage0_home" "$stage0_home/.config" "$stage0_home/.config/oc-sandbox" "$stage0_home/opencode-sandbox"
@@ -2846,7 +2846,7 @@ printf 'authorized = true\nremote_authorized = true\n' > "$stage0_home/.config/o
 chmod 600 "$stage0_home/.config/oc-sandbox/claude-stage0.toml"
 remote_local_only=$(HOME=$stage0_home XDG_CONFIG_HOME=$stage0_home/.config XDG_DATA_HOME=$stage0_home/.local/share PATH=$T/bin:/usr/bin:/bin \
   "$SCRIPT" --remote --provider claude/work 2>&1 || true)
-check "--remote refuses --provider claude even when claude-stage0.toml enables both flags" bash -c 'grep -q "Claude is not available yet: sign-in and required protections are still missing." <<<"$1"' _ "$remote_local_only"
+check "--remote refuses --provider claude even when claude-stage0.toml enables both flags" bash -c 'grep -q "Claude is not available yet: required protections are still missing." <<<"$1"' _ "$remote_local_only"
 stage0_broken=$T/stage0-broken-script
 mkdir -p "$stage0_broken/oc_claude"
 cp "$SCRIPT" "$stage0_broken/oc-sandbox"

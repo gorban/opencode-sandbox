@@ -404,7 +404,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                     cli_entry.run(["local", "connect", "work", "--install-root", str(base)], stdout=out, stderr=err, manager_factory=lambda: mgr),
                     1,
                 )
-                self.assertIn("Claude is not available yet: sign-in and required protections are still missing.", err.getvalue())
+                self.assertIn("Claude is not available yet: required protections are still missing.", err.getvalue())
                 self.assertEqual(cli_entry.run(["local", "disconnect", "missing"], stdout=out, stderr=err, manager_factory=lambda: mgr), 1)
                 self.assertEqual(cli_entry.run(["local", "recover-hold", "missing"], stdout=out, stderr=err, manager_factory=lambda: mgr), 1)
             with patch.object(cli_entry, "load_cli", side_effect=ValueError("bad")):
@@ -429,7 +429,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 env=env_cli, capture_output=True, text=True, timeout=10.0,
             )
             self.assertEqual(r_st.returncode, 0, r_st.stderr)
-            self.assertIn("Claude is not available yet: sign-in and required protections are still missing.", r_st.stdout)
+            self.assertIn("Claude is not available yet: required protections are still missing.", r_st.stdout)
             self.assertNotIn("Stage 0", r_st.stdout)
             self.assertFalse(podman_log.exists())
 
@@ -439,7 +439,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
                 env=env_cli, capture_output=True, text=True, timeout=10.0,
             )
             self.assertNotEqual(r_cn.returncode, 0)
-            self.assertIn("Claude is not available yet: sign-in and required protections are still missing.", r_cn.stderr)
+            self.assertIn("Claude is not available yet: required protections are still missing.", r_cn.stderr)
             self.assertFalse(podman_log.exists())
 
             # 3. Invalid label & misplaced --install-root rejected by bash dispatcher
@@ -456,7 +456,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
 
             # 4. `oc-sandbox --provider claude` & `--provider claude/work` (local & --remote) fail closed on LIVE_ROUTE_OPEN
             #    offline before any DNS, SSH, key store, or Podman call!
-            unavail = "Claude is not available yet: sign-in and required protections are still missing."
+            unavail = "Claude is not available yet: required protections are still missing."
             for extra_args in ((), ("--remote",)):
                 for prov in ("claude", "claude/work"):
                     r_p = subprocess.run(
@@ -1477,7 +1477,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         from oc_providers.registry import default_session_adapters
         from tests.test_claude_t2c_multi_provider_e2e import _AutoTerminal, _StubHttpProviderAdapter
 
-        expected_msg = "Claude is not available yet: sign-in and required protections are still missing."
+        expected_msg = "Claude is not available yet: required protections are still missing."
         self.assertIs(live_route.LIVE_ROUTE_OPEN, False)
         self.assertEqual(live_route.CLAUDE_UNAVAILABLE_MESSAGE, expected_msg)
         self.assertNotIn("claude connect", expected_msg.lower())
@@ -1487,7 +1487,7 @@ class TestClaudeT2cProfilesAndCli(unittest.TestCase):
         self.assertFalse(
             any("t2c_launch.py" in item and "t2c_protocol.py" in item for item in live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN)
         )
-        self.assertEqual(len(live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN), 2)
+        self.assertEqual(len(live_route.REQUIRED_CLOSED_GAPS_BEFORE_OPEN), 1)
 
         # 1. Product code audit: live_route.py imports nothing beyond __future__ (no env/file/CLI reading);
         #    zero product code passes allow_closed_live_route_for_testing=True (or any literal override).

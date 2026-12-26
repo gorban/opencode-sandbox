@@ -20,6 +20,7 @@ from oc_orchestrator.runtime import Failure, check_private_directory, get_host_m
 from oc_providers.config import _account_home, _open_trusted_dir, load_managed_provider_config_with_digest
 from oc_providers.contracts import is_valid_instance_label, is_valid_model_slug
 from oc_providers.ordinary_holds import OrdinaryHoldError, OrdinaryHoldLockBusyError, OrdinaryHoldStore
+from oc_providers.signin_ui import COPY_LINK_HINT, SIGNIN_TIMEOUT_SECONDS, format_signin_window
 
 from .auth_offer import CallbackDiagnostic
 from .workstation_io import terminal
@@ -232,7 +233,7 @@ class _TerminalOwner:
         self.fence = RLock()
         self.cancelled = False
         self.signal = None
-        self.deadline = time.monotonic() + 260
+        self.deadline = time.monotonic() + SIGNIN_TIMEOUT_SECONDS
         self.identity = self._identify()
 
     def _identify(self):
@@ -336,7 +337,11 @@ class _TerminalOwner:
         return self.confirm_prompt(f"Google registration {label}\n{_CONSENT}")
 
     def offer(self, offer):
-        self.write_once(f"Google sign-in link for this workstation\n{offer.url}\n")
+        self.write_once(
+            f"{COPY_LINK_HINT}\n"
+            f"{format_signin_window(SIGNIN_TIMEOUT_SECONDS)}\n"
+            f"Google sign-in link for this workstation\n{offer.url}\n"
+        )
 
 
 @contextmanager
@@ -766,10 +771,28 @@ def _handle_connect_failure(
     *,
     runtime_parent,
     revoke_fn,
-) -> None:
+) -> ConnectError | None:
+    replacement: ConnectError | None = None
     if isinstance(error, (OSError, ValueError, RuntimeError)):
         try:
+            has_stage_diagnostic = (
+                token_diagnostic.stage(error) is not None
+                or post_diagnostic.stage(error) is not None
+            )
             _write_enrollment_detail(owner, error, token_diagnostic, post_diagnostic)
+            if (
+                captured is None
+                and not has_stage_diagnostic
+                and not needs_custody_inspection(error)
+            ):
+                if isinstance(owner.signal, int):
+                    replacement = ConnectError(
+                        f"Google sign-in cancelled. Start again: oc-sandbox google connect {label}"
+                    )
+                elif isinstance(owner.deadline, (int, float)) and time.monotonic() >= owner.deadline:
+                    replacement = ConnectError(
+                        f"Google sign-in timed out. Start again: oc-sandbox google connect {label}"
+                    )
         finally:
             post_diagnostic.clear()
     else:
@@ -781,6 +804,7 @@ def _handle_connect_failure(
             )
         finally:
             captured.clear()
+    return replacement
 
 
 def _clear_grant_slot(holder: list[RefreshTokenBuffer | None]) -> None:
@@ -839,10 +863,12 @@ def _connect_metadata_for(label, *, _revoke=None):
         except BaseException as error:
             captured = grant_holder[0]
             grant_holder[0] = None
-            _handle_connect_failure(
+            replacement = _handle_connect_failure(
                 owner, label, error, token_diagnostic, post_diagnostic, captured,
                 runtime_parent=parent, revoke_fn=revoke_fn,
             )
+            if replacement is not None:
+                raise replacement from None
             raise
         finally:
             _clear_grant_slot(grant_holder)
