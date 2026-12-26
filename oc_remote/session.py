@@ -101,14 +101,6 @@ _PUSH_REPLY_TIMEOUT_S = 90.0
 _PUSH_WRITE_TOTAL_TIMEOUT_S = 1800.0
 
 
-class _SessionStopRequested(BaseException):
-    """Raised once on SIGINT/SIGTERM/SIGHUP so cleanup completes uninterrupted."""
-
-    def __init__(self, signum: int) -> None:
-        self.signum = signum
-        super().__init__(f"signal {signum}")
-
-
 class _RemoteSignalGuard:
     """Turn INT/TERM/HUP into one stop request and ignore further signals during cleanup."""
 
@@ -124,7 +116,7 @@ class _RemoteSignalGuard:
             return
         self.stop_signal = signum
         self._cleaning_up = True
-        raise _SessionStopRequested(signum)
+        raise KeyboardInterrupt(f"signal {signum}")
 
     def begin_cleanup(self) -> None:
         self._cleaning_up = True
@@ -917,7 +909,7 @@ def _run_attach_with_watchdog(
                 _close_proc_pipes(attach_proc)
                 return 1, _STATE_DISCONNECTED
             time.sleep(0.05)
-    except _SessionStopRequested:
+    except KeyboardInterrupt:
         _revoke_and_close_slots(handles)
         terminate_process_group(attach_proc, grace_s=1.0)
         _close_proc_pipes(attach_proc)
@@ -1453,8 +1445,10 @@ def run_remote_session(
                     sig_guard=sig_guard,
                     push_tar_bytes=push_tar_bytes,
                 )
-        except _SessionStopRequested as exc:
-            return 128 + exc.signum
+        except KeyboardInterrupt:
+            if sig_guard.stop_signal is None:
+                raise
+            return 128 + sig_guard.stop_signal
         except (
             RemoteSessionError,
             SshTransportError,

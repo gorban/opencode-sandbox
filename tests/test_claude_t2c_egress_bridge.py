@@ -604,7 +604,20 @@ class TestClaudeT2cEgressBridge(unittest.TestCase):
             b_fail3.handle_connection(sf3, "api.anthropic.com")
             cf3.close()
             self.assertIn("sni_host_mismatch", refs[-1][1])
-        b_fail.close(); b_fail2.close(); b_fail3.close()
+        # Bytes that are no ClientHello are refused and reported before any name lookup or connection
+        b_fail4 = t2c_egress_bridge.ClaudeEgressBridge(
+            host_view=_FakeHostView(),
+            dns_resolver=lambda _h, _p: (_ for _ in ()).throw(AssertionError("must not resolve")),
+            dial_fn=lambda _ip, _p, _t: (_ for _ in ()).throw(AssertionError("must not dial")),
+            on_egress_refusal=lambda h, r: refs.append((h, r)),
+        )
+        cf4, sf4 = socket.socketpair()
+        cf4.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        reported = len(refs)
+        b_fail4.handle_connection(sf4, "api.anthropic.com")
+        cf4.close()
+        self.assertEqual([h for h, _ in refs[reported:]], ["api.anthropic.com"])
+        b_fail.close(); b_fail2.close(); b_fail3.close(); b_fail4.close()
 
     def test_egress_bridge_control_spec_holder_and_unit_edge_branches(self):
         """Complete unit & branch coverage for t2c_egress_bridge, t2c_namespace CA mounts, and t2c_holder egress/DNS errors."""
